@@ -3,6 +3,13 @@
   "title": "InternalActiveRunsResponse",
   "type": "object",
   "properties": {
+    "more": {
+      "description": "Left out by a cell from before it.",
+      "type": [
+        "boolean",
+        "null"
+      ]
+    },
     "protocol_version": {
       "default": "",
       "type": "string"
@@ -106,6 +113,14 @@
       },
       "additionalProperties": false
     },
+    "ChildOutcome": {
+      "type": "string",
+      "enum": [
+        "completed",
+        "escalated",
+        "halted"
+      ]
+    },
     "ChildRunState": {
       "description": "Where a child of a stage that waits for children stands.",
       "oneOf": [
@@ -141,6 +156,24 @@
       "properties": {
         "child_run_id": {
           "type": "string"
+        },
+        "completion_proof": {
+          "description": "In the answer of [`PATH_CONTINUE`] only: the completion proof of a child that ended, for the parent's fan-in ([`ChildRunSummary`]). Left out when the brain has none.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "outcome": {
+          "description": "How an ended child ended. Only with `completion_proof`.",
+          "anyOf": [
+            {
+              "$ref": "#/definitions/ChildOutcome"
+            },
+            {
+              "type": "null"
+            }
+          ]
         },
         "state": {
           "$ref": "#/definitions/ChildRunState"
@@ -699,8 +732,37 @@
         },
         "message": {
           "type": "string"
+        },
+        "open_actions": {
+          "description": "The cell ended the run while a step with these actions was handed out, in it or below it, and no receipt had come: they may have been done all the same.",
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "reason_code": {
+          "description": "Why, when the code does not say it.",
+          "anyOf": [
+            {
+              "$ref": "#/definitions/HaltReasonCode"
+            },
+            {
+              "type": "null"
+            }
+          ]
         }
       }
+    },
+    "HaltReasonCode": {
+      "oneOf": [
+        {
+          "description": "With `run_expired`: the computer sent no news of the run for too long (24 hours), so the cell closed it.",
+          "type": "string",
+          "enum": [
+            "no_news"
+          ]
+        }
+      ]
     },
     "HashBinding": {
       "description": "The locked hash a person's answer is for (Tamma #800).",
@@ -850,6 +912,15 @@
         },
         "started_at_ms": {
           "type": "integer",
+          "format": "uint64",
+          "minimum": 0.0
+        },
+        "step_waits_since_ms": {
+          "description": "Since when the step waits for a person on the computer.",
+          "type": [
+            "integer",
+            "null"
+          ],
           "format": "uint64",
           "minimum": 0.0
         },

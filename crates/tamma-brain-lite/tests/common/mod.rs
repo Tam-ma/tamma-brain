@@ -31,7 +31,7 @@ use tamma_brain_lite::{
 use tamma_brain_protocol::{
     CellPool, SeatTier, CAPABILITY_OPTIONAL_MAX_TURNS, CAPABILITY_READS_STAGES,
     CAPABILITY_STAGE_PROMPTS, CLIENT_CAPABILITIES_HEADER, DPOP_HEADER, IDEMPOTENT_REPLAY_HEADER,
-    LITE_START_PATH, LITE_WORKFLOW_CATALOG_PATH, PROTOCOL_VERSION_HEADER,
+    LITE_CONTINUE_PATH, LITE_START_PATH, LITE_WORKFLOW_CATALOG_PATH, PROTOCOL_VERSION_HEADER,
 };
 
 pub const ISSUER: &str = "tamma-desktop-id";
@@ -244,7 +244,7 @@ pub fn load(
     req: &LiteRequest,
     now: u64,
 ) -> Result<Rc<LitePacks>, CoreError> {
-    let need = Need::of(req, settings);
+    let need = Need::of(req, settings, seen);
     let log = |l: &str| eprintln!("{l}");
     now_or_never(cache.get(r2, settings, seen, &need, now, &log)).expect("in memory")
 }
@@ -879,6 +879,27 @@ pub fn run_contract(t: &dyn Transport, k: &ClientKeys) -> Vec<&'static str> {
     assert_eq!(r.status, 426, "v1 start: {}", r.body);
     assert_eq!(r.body["code"], "PROTOCOL.UPDATE_REQUIRED");
     done.push("v1 start → 426 PROTOCOL.UPDATE_REQUIRED");
+
+    // -- going on with a run after a lost answer -----------------------------
+    let r = a.start_v2(&k.main_flow);
+    let mut lost = Cursor::from_start(&r);
+    let id = r.body["run_id"].clone();
+    let r = a.post(LITE_CONTINUE_PATH, json!({"run_id": id}));
+    assert_eq!(r.status, 200, "continue: {}", r.body);
+    assert_eq!(r.body["outcome"], "continued");
+    let next = r.body["next"].clone();
+    assert_eq!(next["decision"]["body"]["step_seq"], lost.step_seq);
+    let old = a.next(&lost, receipt(&["plan"]));
+    assert_eq!(
+        (old.status, &old.body["reason"]),
+        (409, &json!("token_replaced"))
+    );
+    lost.run_token = next["run_token"].clone();
+    let r = a.post("/v1/workflows/cancel", json!({"run_token": lost.run_token}));
+    assert_eq!(r.status, 200, "cancel: {}", r.body);
+    let r = a.post(LITE_CONTINUE_PATH, json!({"run_id": id}));
+    assert_eq!(r.body["outcome"], "already_ended", "{}", r.body);
+    done.push("continue by run id → same step, old token refused, ended run says so");
 
     // -- a full v2 run with a human wait ------------------------------------
     let mut run = at_push(&a, k);

@@ -36,6 +36,21 @@ fn v1_schemas_raw() -> Vec<(&'static str, RootSchema)> {
         ("active_runs_request", schema_for!(v1::ActiveRunsRequest)),
         ("active_runs_response", schema_for!(v1::ActiveRunsResponse)),
         ("cancel_run_request", schema_for!(v1::CancelRunRequest)),
+        ("open_runs_request", schema_for!(v1::OpenRunsRequest)),
+        ("open_runs_response", schema_for!(v1::OpenRunsResponse)),
+        (
+            "cancel_open_run_request",
+            schema_for!(v1::CancelOpenRunRequest),
+        ),
+        (
+            "cancel_open_run_response",
+            schema_for!(v1::CancelOpenRunResponse),
+        ),
+        ("continue_run_request", schema_for!(v1::ContinueRunRequest)),
+        (
+            "continue_run_response",
+            schema_for!(v1::ContinueRunResponse),
+        ),
         ("evaluate_request", schema_for!(v1::EvaluateRequest)),
         ("evaluate_response", schema_for!(v1::EvaluateResponse)),
         ("orc_decide_request", schema_for!(v1::OrcDecideRequest)),
@@ -139,6 +154,18 @@ fn v1_schemas_raw() -> Vec<(&'static str, RootSchema)> {
         (
             "internal_active_runs_response",
             schema_for!(v1::internal::InternalActiveRunsResponse),
+        ),
+        (
+            "internal_cell_open_runs_request",
+            schema_for!(v1::internal::InternalCellOpenRunsRequest),
+        ),
+        (
+            "internal_open_runs_response",
+            schema_for!(v1::internal::InternalOpenRunsResponse),
+        ),
+        (
+            "internal_cell_continue_request",
+            schema_for!(v1::internal::InternalCellContinueRequest),
         ),
         (
             "internal_cell_cancel_request",

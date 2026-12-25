@@ -397,7 +397,7 @@ impl DurableObject for SeatObject {
                 &R2Store(&self.env, LITE_FLOWS),
                 &cfg,
                 svc.storage().as_ref(),
-                &Need::of(&lreq, &cfg),
+                &Need::of(&lreq, &cfg, svc.storage().as_ref()),
                 now(),
                 &log,
             )

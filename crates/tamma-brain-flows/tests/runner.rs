@@ -81,7 +81,7 @@ impl InProcess {
     fn send(&self, req: LiteRequest) -> Result<(u16, Value), String> {
         let r = match self.front.seat_for(&req, now_ms()) {
             Ok(_) => {
-                let need = Need::of(&req, &self.settings);
+                let need = Need::of(&req, &self.settings, self.service.storage().as_ref());
                 let seen = self.service.storage().as_ref();
                 let log = |l: &str| eprintln!("{l}");
                 let packs =

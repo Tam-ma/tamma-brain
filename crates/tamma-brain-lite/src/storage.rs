@@ -9,7 +9,10 @@
 //! calls on one storage is atomic for that seat (a Durable Object runs one
 //! request's synchronous code at a time).
 
-use std::{collections::HashMap, sync::Mutex};
+use std::{
+    collections::{HashMap, HashSet},
+    sync::Mutex,
+};
 
 use tamma_brain_protocol::{limits::MAX_RUN_EVENTS, RunEvent};
 
@@ -36,6 +39,31 @@ pub struct IdemRow {
     pub fingerprint: [u8; 32],
     pub body: Vec<u8>,
     pub stored_at_ms: u64,
+}
+
+/// What a run, root or child, goes on with after its client lost the last
+/// answer (`POST /v1/workflows/continue`).
+///
+/// It is deleted with the run's other data ([`Retention::run_idle_ms`] after
+/// `at_ms`, [`Retention::run_max_age_ms`] after `began_ms`), but never while
+/// the run, or a run it started, waits for a person: a wait has no end. A
+/// child of a run that is over protects nothing.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RunHeadRow {
+    /// The run's newest token, sealed. Of a run that is over, without the
+    /// request.
+    pub token: String,
+    /// The run went on with a new token at this time: every token with an
+    /// earlier `continued_at_ms` is refused. `0` when it never did.
+    pub since_ms: u64,
+    /// The run's start, or the last time it stopped waiting for a person.
+    pub began_ms: u64,
+    /// Its last step, or that of a run it started.
+    pub at_ms: u64,
+    pub waits: bool,
+    pub parent: Option<String>,
+    /// How it ended, as JSON.
+    pub ended: Option<String>,
 }
 
 pub trait SeatStorage: Send + Sync + 'static {
@@ -100,6 +128,11 @@ pub trait SeatStorage: Send + Sync + 'static {
     /// not be written.
     fn run_prompts_put(&self, run_id: &str, pins: &str, now_ms: u64) -> bool;
 
+    /// `Err` when the read failed.
+    fn head_get(&self, run_id: &str) -> Result<Option<RunHeadRow>, StorageError>;
+    /// `false` if it could not be written.
+    fn head_put(&self, run_id: &str, row: &RunHeadRow) -> bool;
+
     /// Small named values (channel sequence, daily counters).
     fn meta_get(&self, key: &str) -> Result<Option<String>, StorageError>;
     /// `false` if the value could not be written.
@@ -146,6 +179,7 @@ struct MemInner {
     runs: HashMap<String, MemRun>,
     run_last_seq: HashMap<String, (u32, u64)>,
     run_prompts: HashMap<String, (String, u64)>,
+    heads: HashMap<String, RunHeadRow>,
     meta: HashMap<String, String>,
 }
 
@@ -172,6 +206,7 @@ impl MemSeatStorage {
                 .iter()
                 .map(|(k, (v, at))| format!("prompts {k} {v} {at}")),
         );
+        out.extend(m.heads.iter().map(|(k, h)| format!("head {k} {h:?}")));
         out.extend(m.runs.iter().map(|(k, r)| {
             format!(
                 "run {k} {} {} {} {:?}",
@@ -187,6 +222,59 @@ fn run_expiry(run: &MemRun, r: &Retention) -> u64 {
     run.updated_ms
         .saturating_add(r.run_idle_ms)
         .min(run.started_ms.saturating_add(r.run_max_age_ms))
+}
+
+impl MemInner {
+    /// The runs that wait for a person, or for a run that does.
+    fn held(&self) -> HashSet<String> {
+        let live = |id: &String| self.heads.get(id).filter(|h| h.ended.is_none());
+        let mut held = HashSet::new();
+        for id in self.heads.keys() {
+            let mut line = Vec::new();
+            let mut at = Some(id.clone());
+            let waits = self.heads[id].waits;
+            while let Some(run) = at.take() {
+                // A run above it is over or gone: nobody waits for this one.
+                let Some(h) = live(&run) else {
+                    line.clear();
+                    break;
+                };
+                line.push(run);
+                at = h.parent.clone();
+            }
+            if waits {
+                held.extend(line);
+            }
+        }
+        // The runs below those: a run that goes on needs the ended ones too,
+        // for their proofs. Nobody waits for one below an ended run.
+        loop {
+            let more: Vec<String> = self
+                .heads
+                .iter()
+                .filter(|(id, _)| !held.contains(*id))
+                .filter(|(_, h)| {
+                    let above = h.parent.as_ref().filter(|p| held.contains(*p));
+                    above.is_some_and(|p| self.goes_on(p))
+                })
+                .map(|(id, _)| id.clone())
+                .collect();
+            if more.is_empty() {
+                return held;
+            }
+            held.extend(more);
+        }
+    }
+    /// Whether the run may still go on, so that what it needs is kept.
+    fn goes_on(&self, run_id: &str) -> bool {
+        self.heads.get(run_id).is_some_and(|h| h.ended.is_none())
+    }
+}
+
+fn head_expiry(h: &RunHeadRow, r: &Retention) -> u64 {
+    h.at_ms
+        .saturating_add(r.run_idle_ms)
+        .min(h.began_ms.saturating_add(r.run_max_age_ms))
 }
 
 impl MemSeatStorage {
@@ -336,6 +424,13 @@ impl SeatStorage for MemSeatStorage {
         });
         true
     }
+    fn head_get(&self, run_id: &str) -> Result<Option<RunHeadRow>, StorageError> {
+        Ok(self.with(|m| m.heads.get(run_id).cloned()))
+    }
+    fn head_put(&self, run_id: &str, row: &RunHeadRow) -> bool {
+        self.with(|m| m.heads.insert(run_id.to_string(), row.clone()));
+        true
+    }
     fn meta_get(&self, key: &str) -> Result<Option<String>, StorageError> {
         Ok(self.with(|m| m.meta.get(key).cloned()))
     }
@@ -359,6 +454,7 @@ impl SeatStorage for MemSeatStorage {
             m.runs.clear();
             m.run_last_seq.clear();
             m.run_prompts.clear();
+            m.heads.clear();
             // A repeated erase keeps the first erase time (never later), if
             // it is readable; a corrupt one is replaced.
             let first = m
@@ -384,10 +480,15 @@ impl SeatStorage for MemSeatStorage {
                 .retain(|_, i| i.stored_at_ms.saturating_add(r.idem_ttl_ms) > now_ms);
             m.hwm.retain(|_, h| h.1.saturating_add(r.hwm_ms) > now_ms);
             m.runs.retain(|_, run| run_expiry(run, r) > now_ms);
+            let held = m.held();
+            m.heads
+                .retain(|id, h| held.contains(id) || head_expiry(h, r) > now_ms);
+            let go_on: HashSet<String> = m.heads.keys().filter(|k| m.goes_on(k)).cloned().collect();
             m.run_last_seq
-                .retain(|_, s| s.1.saturating_add(r.hwm_ms) > now_ms);
-            m.run_prompts
-                .retain(|_, p| p.1.saturating_add(r.run_max_age_ms) > now_ms);
+                .retain(|id, s| go_on.contains(id) || s.1.saturating_add(r.hwm_ms) > now_ms);
+            m.run_prompts.retain(|id, p| {
+                go_on.contains(id) || p.1.saturating_add(r.run_max_age_ms) > now_ms
+            });
         });
         true
     }
@@ -401,13 +502,22 @@ impl SeatStorage for MemSeatStorage {
             let runs = m.runs.values().map(|run| run_expiry(run, r));
             let seqs = m
                 .run_last_seq
-                .values()
-                .map(|s| s.1.saturating_add(r.hwm_ms));
+                .iter()
+                .filter(|(id, _)| !m.goes_on(id))
+                .map(|(_, s)| s.1.saturating_add(r.hwm_ms));
             let prompts = m
                 .run_prompts
-                .values()
-                .map(|p| p.1.saturating_add(r.run_max_age_ms));
-            idem.chain(hwm).chain(runs).chain(seqs).chain(prompts).min()
+                .iter()
+                .filter(|(id, _)| !m.goes_on(id))
+                .map(|(_, p)| p.1.saturating_add(r.run_max_age_ms));
+            let held = m.held();
+            let heads = m
+                .heads
+                .iter()
+                .filter(|(id, _)| !held.contains(*id))
+                .map(|(_, h)| head_expiry(h, r));
+            let all = idem.chain(hwm).chain(runs).chain(seqs);
+            all.chain(prompts).chain(heads).min()
         }))
     }
 }

@@ -43,6 +43,8 @@ pub const DPOP_AUTHORIZER_HEADER: &str = "x-tamma-dpop-authorizer";
 /// seat with Tamma AI enabled (free and above); later calls of the run go to
 /// Lite by its run token. Same body and answer as `/v1/workflows/start`.
 pub const LITE_START_PATH: &str = "/v1/lite/workflows/start";
+/// `POST`: as `/v1/workflows/continue`, for a run on Lite.
+pub const LITE_CONTINUE_PATH: &str = "/v1/lite/workflows/continue";
 /// `GET`: the workflows this client may start on Tamma AI Lite
 /// ([`WorkflowCatalogResponse`]). Authenticated as [`LITE_START_PATH`] (seat
 /// bearer, Tamma AI, a DPoP proof bound to `GET` and this path) and negotiated
@@ -136,12 +138,25 @@ pub const GATEWAY_CAPABILITY_REFUSAL_TOOL_HASH: &str = "refusal_tool_hash";
 /// needs a name of its own here: this gateway knows a receipt with an unknown
 /// value as one without it, so a retry after the upgrade would be a `409`.
 pub const GATEWAY_CAPABILITY_REQUIREMENTS_SETTLED_BY: &str = CAPABILITY_REQUIREMENTS_SETTLED_BY;
+/// `POST /v1/workflows/open` and `POST /v1/workflows/open/cancel`: the
+/// seat's open runs, listed and cancelled without a run token.
+pub const GATEWAY_CAPABILITY_OPEN_RUNS: &str = "open_runs";
+/// [`RespondRequest::step_waits_for_person`]: a gateway before it refuses
+/// the field.
+pub const GATEWAY_CAPABILITY_STEP_WAITS_FOR_PERSON: &str = "step_waits_for_person";
+/// `POST /v1/workflows/continue`: go on with a run whose last answer was
+/// lost. Lite does not send the header; it has the call at
+/// [`LITE_CONTINUE_PATH`] and answers `404` before it did.
+pub const GATEWAY_CAPABILITY_CONTINUE_RUN: &str = "continue_run";
 /// Every entry of [`GATEWAY_CAPABILITIES_HEADER`]. An entry is contract with
 /// clients once released: `[a-z0-9_]+`, at most 32 of them and 1 KiB in all,
 /// and only for what this gateway does take.
 pub const GATEWAY_CAPABILITIES: &[&str] = &[
     GATEWAY_CAPABILITY_REFUSAL_TOOL_HASH,
     GATEWAY_CAPABILITY_REQUIREMENTS_SETTLED_BY,
+    GATEWAY_CAPABILITY_OPEN_RUNS,
+    GATEWAY_CAPABILITY_STEP_WAITS_FOR_PERSON,
+    GATEWAY_CAPABILITY_CONTINUE_RUN,
 ];
 
 /// Input bounds enforced server-side (exported for client-side pre-validation).
@@ -177,6 +192,8 @@ pub mod limits {
     pub const MAX_WAIT_QUESTION_OPTION_CHARS: usize = 256;
     /// Runs returned by `POST /v1/workflows/active`.
     pub const MAX_ACTIVE_RUNS: usize = 50;
+    /// Runs returned by `POST /v1/workflows/open`.
+    pub const MAX_OPEN_RUNS: usize = 100;
     /// Largest `debug` receipt object, serialized (`desktop-debug`). Fits
     /// the cell's own limits (5 intake questions of 500 characters with 4
     /// options each, all 3-byte UTF-8) with room for the other fields.
@@ -3014,6 +3031,27 @@ pub struct ChildState {
     /// is for, `target-0` up.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub target: Option<String>,
+    /// How an ended child ended. Only with `completion_proof`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub outcome: Option<ChildOutcome>,
+    /// In the answer of [`PATH_CONTINUE`] only: the completion proof of a
+    /// child that ended, for the parent's fan-in ([`ChildRunSummary`]).
+    /// Left out when the brain has none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub completion_proof: Option<String>,
+}
+
+impl ChildState {
+    /// Without an outcome or a proof.
+    pub fn new(child_run_id: String, state: ChildRunState, target: Option<String>) -> Self {
+        Self {
+            child_run_id,
+            state,
+            target,
+            outcome: None,
+            completion_proof: None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -3353,6 +3391,12 @@ pub struct RespondRequest {
     /// the bounded suspension window.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub resume_state: Option<ResumeState>,
+    /// Only with `resume_state`, at a step of a run on the cells: `true`
+    /// when the step waits for a person in a card on the computer, `false`
+    /// when it no longer does. While it waits, the cell never closes or
+    /// deletes the run for being quiet. The receipt of the step ends it too.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub step_waits_for_person: Option<bool>,
     /// Optional client idempotency key; retries with the same key return the
     /// original response.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -3552,6 +3596,10 @@ pub struct ActiveRun {
     pub stage_id: String,
     pub stage_label: String,
     pub waiting_for: WaitingFor,
+    /// Since when the step waits for a person in a card on the computer,
+    /// while the client says so ([`RespondRequest::step_waits_for_person`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub step_waits_since_ms: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub wait: Option<ActiveWait>,
     /// Tamma #888: the cell cannot read the step or wait this run is at, so
@@ -3592,6 +3640,9 @@ pub struct ActiveRunsResponse {
     pub protocol_version: String,
     /// Newest first, at most [`limits::MAX_ACTIVE_RUNS`].
     pub runs: Vec<ActiveRun>,
+    /// A run that fits the request is not in the list, so one that is
+    /// missing may still be open.
+    pub more: bool,
 }
 
 /// End a root or child run the caller owns. Answers its terminal decision:
@@ -3600,6 +3651,156 @@ pub struct ActiveRunsResponse {
 #[serde(deny_unknown_fields)]
 pub struct CancelRunRequest {
     pub run_token: String,
+}
+
+/// `POST /v1/workflows/open`: everything the seat still has open, on
+/// whatever computer it was started.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct OpenRunsRequest {
+    /// The last run of the page before; absent for the first page.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub after: Option<OpenRunsAfter>,
+}
+
+/// Where a page of open runs starts: behind the run with these two values.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct OpenRunsAfter {
+    pub waiting_since_ms: u64,
+    pub run_id: String,
+}
+
+/// An unfinished root run, for a person who looks for what still waits. No
+/// question, step or token.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct OpenRun {
+    pub run_id: String,
+    pub workflow_id: String,
+    pub workflow_version: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub flow_id: Option<String>,
+    /// Empty when the cell cannot read what the run is at.
+    pub stage_id: String,
+    pub stage_label: String,
+    /// What the root run is at.
+    pub waiting_for: WaitingFor,
+    /// A person is asked, by the run or by a run below it, or a step waits
+    /// for one in a card on the computer. That one has no `wait_kind`.
+    pub waits_for_person: bool,
+    /// Of the oldest open question, like the two after it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wait_kind: Option<HumanWaitKind>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason_code: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub action_key: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wait_id: Option<String>,
+    /// When the oldest open question was asked; without one, when the run
+    /// last moved.
+    pub waiting_since_ms: u64,
+    pub started_at_ms: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub run_context: Option<RunContext>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct OpenRunsResponse {
+    pub protocol_version: String,
+    /// The longest waiting first, at most [`limits::MAX_OPEN_RUNS`].
+    pub runs: Vec<OpenRun>,
+    /// There are more behind the last one: ask again with `after`.
+    pub more: bool,
+    /// A run was reported that this gateway cannot show: the list is not
+    /// everything.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub incomplete: bool,
+}
+
+/// `POST /v1/workflows/open/cancel`: end a root run of the seat, with the
+/// runs below it, by the `run_id` of [`OpenRun`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct CancelOpenRunRequest {
+    pub run_id: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum CancelOpenRunOutcome {
+    /// Cancelled, by this call or an earlier cancel.
+    Cancelled,
+    /// The run had ended another way.
+    AlreadyEnded,
+}
+
+/// How a run ended that a cancel found over.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum RunEnding {
+    Complete,
+    /// Verified, and nothing was delivered.
+    NotDelivered,
+    Escalate,
+    Halt,
+}
+
+/// Says that the run is over and what it leaves. Its proof goes to who has
+/// its token.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct CancelOpenRunResponse {
+    pub protocol_version: String,
+    pub run_id: String,
+    pub outcome: CancelOpenRunOutcome,
+    /// With `already_ended`: how, when the cell can tell.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ended: Option<RunEnding>,
+    /// The `reason_code` or the halt's `code` of that ending.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ended_code: Option<String>,
+    /// The actions the run had reported as done: they stay done.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub done_actions: Vec<String>,
+    /// As [`HaltReason::open_actions`].
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub open_actions: Vec<String>,
+}
+
+/// `POST /v1/workflows/continue`: the seat goes on with a run, root or
+/// child, after its computer lost the last answer.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ContinueRunRequest {
+    pub run_id: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum ContinueRunOutcome {
+    /// [`ContinueRunResponse::next`] is where the run stands.
+    Continued,
+    /// The run is over. No token.
+    AlreadyEnded,
+}
+
+/// Where a run stands. The run did not move: what `next` asks for may have
+/// been done before the answer was lost, so the client checks that before it
+/// does a step again that changes something.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct ContinueRunResponse {
+    pub protocol_version: String,
+    pub run_id: String,
+    pub outcome: ContinueRunOutcome,
+    /// With `continued`: the run's current step, question or child runs, and
+    /// the only token (and child tokens) that still count.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next: Option<Box<NextStepResponse>>,
+    /// With `already_ended`: as in [`CancelOpenRunResponse`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ended: Option<RunEnding>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ended_code: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -3743,6 +3944,26 @@ pub enum HaltCode {
 pub struct HaltReason {
     pub code: HaltCode,
     pub message: String,
+    /// Why, when the code does not say it.
+    #[serde(
+        default,
+        deserialize_with = "known_or_none",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub reason_code: Option<HaltReasonCode>,
+    /// The cell ended the run while a step with these actions was handed
+    /// out, in it or below it, and no receipt had come: they may have been
+    /// done all the same.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub open_actions: Vec<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum HaltReasonCode {
+    /// With `run_expired`: the computer sent no news of the run for too long
+    /// (24 hours), so the cell closed it.
+    NoNews,
 }
 
 // ---------------------------------------------------------------------------
@@ -4148,8 +4369,8 @@ pub mod internal {
     use super::{
         AnsweredBy, Assumption, AutonomyLevel, BudgetHint, CellPool, ChildOutcome, ChildState,
         DocumentSummary, EscalationDirective, EvaluateKind, ExactCall, HaltReason, HumanWaitKind,
-        IssueContext, ModelTier, ProviderOffer, ResumeState, Role, RunContext, SeatTier,
-        StepReceipt, WaitOption, WaitQuestion,
+        IssueContext, ModelTier, OpenRunsAfter, ProviderOffer, ResumeState, Role, RunContext,
+        SeatTier, StepReceipt, WaitOption, WaitQuestion,
     };
 
     /// Path prefix served by every Elsa cell.
@@ -4161,6 +4382,12 @@ pub mod internal {
     pub const PATH_EVALUATE: &str = "/internal/brain/v1/workflows/evaluate";
     pub const PATH_ORC_DECIDE: &str = "/internal/brain/v1/orc/decide";
     pub const PATH_ACTIVE: &str = "/internal/brain/v1/workflows/active";
+    /// Every unfinished root run of the caller ([`InternalCellOpenRunsRequest`]
+    /// → [`InternalOpenRunsResponse`]). Older cells answer `404`.
+    pub const PATH_OPEN: &str = "/internal/brain/v1/workflows/open";
+    /// Where a run stands ([`InternalCellContinueRequest`] →
+    /// [`InternalCellDirectiveResponse`]). Older cells answer `404`.
+    pub const PATH_CONTINUE: &str = "/internal/brain/v1/workflows/continue";
     pub const PATH_CANCEL: &str = "/internal/brain/v1/workflows/cancel";
     pub const PATH_ERASE_SEAT: &str = "/internal/brain/v1/seats/erase";
     /// The workflows a start from this caller could pin
@@ -4427,6 +4654,9 @@ pub mod internal {
         pub answered_by: Option<AnsweredBy>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pub resume_state: Option<ResumeState>,
+        /// As in the client's respond. A cell before it ignores it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub step_waits_for_person: Option<bool>,
         /// True when the gateway determined the client's bounded suspension
         /// window expired; instructs the cell to terminate the parked instance
         /// cleanly (`wait_expired` / `run_expired`) and record `run.finished`.
@@ -4611,6 +4841,10 @@ pub mod internal {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         #[schemars(with = "Option<Vec<String>>")]
         pub accepted_open_findings: Option<serde_json::Value>,
+        /// On a cancel by `run_id` alone: the actions that the receipts of
+        /// the run and of those below it reported as done.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        pub done_actions: Vec<String>,
     }
 
     /// Body of a `complete` decision (`desktop-requirements`).
@@ -4668,6 +4902,9 @@ pub mod internal {
         pub stage_label: String,
         /// `human`, `step` or `children`.
         pub waiting_for: String,
+        /// Since when the step waits for a person on the computer.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub step_waits_since_ms: Option<u64>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pub decision: Option<InternalCellDecision>,
         /// Tamma #888: `true` when the cell cannot read what it stored for
@@ -4708,6 +4945,9 @@ pub mod internal {
         pub protocol_version: String,
         #[serde(default)]
         pub runs: Vec<InternalActiveRun>,
+        /// Left out by a cell from before it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub more: Option<bool>,
     }
 
     /// The owning seat ends a root or child run (a parent's unfinished
@@ -4717,7 +4957,59 @@ pub mod internal {
     pub struct InternalCellCancelRequest {
         pub run_id: String,
         pub caller: InternalCaller,
+        /// From the run's token. Without it the seat cancels one of its root
+        /// runs by `run_id`; a cell without [`PATH_OPEN`] refuses that.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub elsa_instance_id: Option<String>,
+    }
+
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+    pub struct InternalCellContinueRequest {
+        pub run_id: String,
+        pub caller: InternalCaller,
         pub elsa_instance_id: String,
+    }
+
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+    pub struct InternalCellOpenRunsRequest {
+        pub caller: InternalCaller,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub after: Option<OpenRunsAfter>,
+    }
+
+    /// One open run as the cell reports it.
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+    pub struct InternalOpenRun {
+        pub run_id: String,
+        pub workflow_id: String,
+        pub workflow_version: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub flow_id: Option<String>,
+        pub stage_id: String,
+        pub stage_label: String,
+        /// `human`, `step` or `children`.
+        pub waiting_for: String,
+        pub waits_for_person: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub wait_kind: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub reason_code: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub action_key: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub wait_id: Option<String>,
+        pub waiting_since_ms: u64,
+        pub started_at_ms: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub run_context: Option<RunContext>,
+    }
+
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+    pub struct InternalOpenRunsResponse {
+        #[serde(default)]
+        pub protocol_version: String,
+        pub runs: Vec<InternalOpenRun>,
+        pub more: bool,
     }
 
     /// Account deletion: the cell deletes every run (any status, with its

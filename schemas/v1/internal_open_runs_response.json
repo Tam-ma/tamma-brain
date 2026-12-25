@@ -1,0 +1,157 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "title": "InternalOpenRunsResponse",
+  "type": "object",
+  "required": [
+    "more",
+    "runs"
+  ],
+  "properties": {
+    "more": {
+      "type": "boolean"
+    },
+    "protocol_version": {
+      "default": "",
+      "type": "string"
+    },
+    "runs": {
+      "type": "array",
+      "items": {
+        "$ref": "#/definitions/InternalOpenRun"
+      }
+    }
+  },
+  "definitions": {
+    "InternalOpenRun": {
+      "description": "One open run as the cell reports it.",
+      "type": "object",
+      "required": [
+        "run_id",
+        "stage_id",
+        "stage_label",
+        "started_at_ms",
+        "waiting_for",
+        "waiting_since_ms",
+        "waits_for_person",
+        "workflow_id",
+        "workflow_version"
+      ],
+      "properties": {
+        "action_key": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "flow_id": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "reason_code": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "run_context": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/RunContext"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "run_id": {
+          "type": "string"
+        },
+        "stage_id": {
+          "type": "string"
+        },
+        "stage_label": {
+          "type": "string"
+        },
+        "started_at_ms": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0.0
+        },
+        "wait_id": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "wait_kind": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "waiting_for": {
+          "description": "`human`, `step` or `children`.",
+          "type": "string"
+        },
+        "waiting_since_ms": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0.0
+        },
+        "waits_for_person": {
+          "type": "boolean"
+        },
+        "workflow_id": {
+          "type": "string"
+        },
+        "workflow_version": {
+          "type": "string"
+        }
+      }
+    },
+    "RunContext": {
+      "description": "Client-side ids of a run, for lookup and display only (ownership stays tenant + seat). Opaque ids; the cell enforces their formats.",
+      "type": "object",
+      "required": [
+        "device_id",
+        "origin",
+        "thread_id"
+      ],
+      "properties": {
+        "device_id": {
+          "type": "string"
+        },
+        "origin": {
+          "$ref": "#/definitions/RunOrigin"
+        },
+        "project_id": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "request_id": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "thread_id": {
+          "type": "string"
+        }
+      },
+      "additionalProperties": false
+    },
+    "RunOrigin": {
+      "description": "What started a run on the client.",
+      "type": "string",
+      "enum": [
+        "chat",
+        "issue",
+        "connector"
+      ]
+    }
+  }
+}

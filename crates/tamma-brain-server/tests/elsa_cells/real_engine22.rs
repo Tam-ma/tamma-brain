@@ -16,6 +16,7 @@
 //! Made-up runs only. The walks are those of Tamma's own
 //! DesktopCodingDisputeBridgeTests.
 
+use super::real_by_run_id::*;
 use super::real_engine23::*;
 use super::real_engine24::*;
 use super::real_engine25::*;
@@ -1347,6 +1348,30 @@ async fn real_cell_disputes() {
             "engine 25",
             failed("left to Tamma", async {
                 left_to_tamma(&seat("left-to-tamma").await).await;
+            }),
+        )
+        .await,
+        when(
+            by_run_id_found(),
+            "runs by their run id",
+            failed("by run id", async {
+                for (pool, own, other) in [
+                    (CellPool::Saas, "by-id-saas", "by-id-saas-other"),
+                    (CellPool::Desktop, "by-id", "by-id-other"),
+                ] {
+                    let own = h.client_on("disputes", own, pool).await;
+                    let other = h.client_on("disputes", other, pool).await;
+                    a_question_by_its_run_id(&own, &other).await;
+                    a_step_that_waits_for_a_person(&own).await;
+                }
+            }),
+        )
+        .await,
+        when(
+            by_run_id_found(),
+            "runs by their run id",
+            failed("a parent by its run id", async {
+                a_parent_with_its_parts(&seat("by-id-parent").await).await;
             }),
         )
         .await,

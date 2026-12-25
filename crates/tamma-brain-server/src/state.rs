@@ -84,6 +84,8 @@ pub struct Inner {
     pub limiter: RateLimiter,
     /// Second bucket that only test seats draw from.
     pub test_seat_limiter: RateLimiter,
+    /// `POST /v1/workflows/continue`, per seat ([`RateConfig::CONTINUE`]).
+    pub continue_limiter: RateLimiter,
     pub anomaly: AnomalyDetector,
     pub idem: Arc<dyn IdempotencyStore>,
     pub audit: WriteBehindAuditor,
@@ -140,6 +142,7 @@ impl AppState {
             },
             limiter: RateLimiter::new(s.rate),
             test_seat_limiter: RateLimiter::new(s.test_seat_rate),
+            continue_limiter: RateLimiter::new(RateConfig::CONTINUE),
             anomaly: AnomalyDetector::new(s.anomaly),
             idem: s.idempotency,
             audit,
@@ -165,6 +168,7 @@ impl AppState {
                 st.auth.devices.purge_erased(now);
                 st.limiter.purge_idle(now);
                 st.test_seat_limiter.purge_idle(now);
+                st.continue_limiter.purge_idle(now);
                 st.anomaly.purge_idle(now);
                 st.github.store().purge_expired(now);
                 st.github.waiters.purge();

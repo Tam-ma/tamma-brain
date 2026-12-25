@@ -5,7 +5,10 @@ use std::sync::Arc;
 use ed25519_dalek::VerifyingKey;
 use tamma_brain_core::{
     auth::{seat_key, DeviceRegistry, ReplayStore, ERASED_SEAT_MARKER},
-    store::{IdemKey, IdemOutcome, IdempotencyStore, Op, PositionWrite, RunMark, StoreUnavailable},
+    store::{
+        IdemKey, IdemOutcome, IdempotencyStore, Op, PositionWrite, RunHead, RunMark,
+        StoreUnavailable,
+    },
     util::ct_eq,
     CoreError, CoreResult,
 };
@@ -252,6 +255,24 @@ impl<S: SeatStorage> IdempotencyStore for SeatIdempotency<S> {
 
     fn clear_positions(&self, _scopes: &[[u8; 16]]) -> Result<(), StoreUnavailable> {
         Ok(())
+    }
+
+    // The seat service keeps a run's head itself, with more than these say
+    // (`SeatStorage::head_put`). Refused, so nothing here can seem kept.
+    fn head(&self, _: &[u8; 16]) -> Result<Option<RunHead>, StoreUnavailable> {
+        Err(StoreUnavailable)
+    }
+    fn head_note(&self, _: &[u8; 16], _: &str, _: u64) -> Result<bool, StoreUnavailable> {
+        Err(StoreUnavailable)
+    }
+    fn head_renew(&self, _: &[u8; 16], _: &str, _: u64) -> Result<bool, StoreUnavailable> {
+        Err(StoreUnavailable)
+    }
+    fn head_raise(&self, _: &[u8; 16], _: u64) -> Result<(), StoreUnavailable> {
+        Err(StoreUnavailable)
+    }
+    fn head_drop(&self, _: &[u8; 16]) -> Result<(), StoreUnavailable> {
+        Err(StoreUnavailable)
     }
 
     fn purge_expired(&self, _now_ms: u64) -> usize {

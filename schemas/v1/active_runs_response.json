@@ -3,10 +3,15 @@
   "title": "ActiveRunsResponse",
   "type": "object",
   "required": [
+    "more",
     "protocol_version",
     "runs"
   ],
   "properties": {
+    "more": {
+      "description": "A run that fits the request is not in the list, so one that is missing may still be open.",
+      "type": "boolean"
+    },
     "protocol_version": {
       "type": "string"
     },
@@ -96,6 +101,15 @@
         },
         "started_at_ms": {
           "type": "integer",
+          "format": "uint64",
+          "minimum": 0.0
+        },
+        "step_waits_since_ms": {
+          "description": "Since when the step waits for a person in a card on the computer, while the client says so ([`RespondRequest::step_waits_for_person`]).",
+          "type": [
+            "integer",
+            "null"
+          ],
           "format": "uint64",
           "minimum": 0.0
         },
@@ -325,6 +339,14 @@
       },
       "additionalProperties": true
     },
+    "ChildOutcome": {
+      "type": "string",
+      "enum": [
+        "completed",
+        "escalated",
+        "halted"
+      ]
+    },
     "ChildRunState": {
       "description": "Where a child of a stage that waits for children stands.",
       "oneOf": [
@@ -360,6 +382,24 @@
       "properties": {
         "child_run_id": {
           "type": "string"
+        },
+        "completion_proof": {
+          "description": "In the answer of [`PATH_CONTINUE`] only: the completion proof of a child that ended, for the parent's fan-in ([`ChildRunSummary`]). Left out when the brain has none.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "outcome": {
+          "description": "How an ended child ended. Only with `completion_proof`.",
+          "anyOf": [
+            {
+              "$ref": "#/definitions/ChildOutcome"
+            },
+            {
+              "type": "null"
+            }
+          ]
         },
         "state": {
           "$ref": "#/definitions/ChildRunState"

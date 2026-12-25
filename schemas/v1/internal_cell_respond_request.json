@@ -79,6 +79,13 @@
     "run_id": {
       "type": "string"
     },
+    "step_waits_for_person": {
+      "description": "As in the client's respond. A cell before it ignores it.",
+      "type": [
+        "boolean",
+        "null"
+      ]
+    },
     "wait_id": {
       "type": [
         "string",

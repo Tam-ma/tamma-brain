@@ -8198,6 +8198,8 @@ async fn child_runs_can_be_cancelled() {
             InternalCellDecision::Halt(HaltReason {
                 code: HaltCode::StepBudgetExhausted,
                 message: "budget".into(),
+                reason_code: None,
+                open_actions: Vec::new(),
             }),
             "halt",
             Some(("code", json!("step_budget_exhausted"))),
@@ -8224,6 +8226,8 @@ async fn child_runs_can_be_cancelled() {
         cell.cancel_next_with(InternalCellDecision::Halt(HaltReason {
             code,
             message: "ended by the cell".into(),
+            reason_code: None,
+            open_actions: Vec::new(),
         }));
         let r = cancel(&owner, &ch["child_run_token"]).await;
         assert_eq!(r.status, StatusCode::OK, "{wire}: {}", r.body);
@@ -8381,6 +8385,8 @@ async fn elsa_work_until_done_no_deadline_budget_rejection_and_unknown_instance(
         cell.next_step_with(InternalCellDecision::Halt(HaltReason {
             code,
             message: "budget".into(),
+            reason_code: None,
+            open_actions: Vec::new(),
         }));
         let r = owner
             .next(&c2.run_token, c2.step_seq, &c2.stage, receipt(&["plan"]))
@@ -10660,11 +10666,11 @@ async fn active_runs_name_children_by_their_client_run_ids() {
         .expect("child token");
     let instance = child_token.cell.expect("cursor").elsa_instance_id;
 
-    t.desktop[0].active_child_states(Some(vec![tamma_brain_protocol::ChildState {
-        child_run_id: instance.clone(),
-        state: tamma_brain_protocol::ChildRunState::WaitingForPerson,
-        target: None,
-    }]));
+    t.desktop[0].active_child_states(Some(vec![tamma_brain_protocol::ChildState::new(
+        instance.clone(),
+        tamma_brain_protocol::ChildRunState::WaitingForPerson,
+        None,
+    )]));
     let entry = |run_id: &str, instance: &str, children: Option<Vec<InternalActiveRun>>| {
         InternalActiveRun {
             run_id: run_id.into(),
@@ -10674,6 +10680,7 @@ async fn active_runs_name_children_by_their_client_run_ids() {
             stage_id: "red".into(),
             stage_label: "Red".into(),
             waiting_for: "step".into(),
+            step_waits_since_ms: None,
             decision: None,
             decision_unreadable: None,
             decision_unreadable_reason: None,
@@ -11993,8 +12000,8 @@ async fn a_lost_answer_is_recovered_by_a_reask() {
 
 use std::sync::atomic::Ordering::Relaxed;
 use tamma_brain_core::store::{
-    IdemKey, IdemOutcome, IdempotencyStore, InMemoryIdempotencyStore, Op, PositionWrite, RunMark,
-    RunPosition, StoreUnavailable,
+    IdemKey, IdemOutcome, IdempotencyStore, InMemoryIdempotencyStore, Op, PositionWrite, RunHead,
+    RunMark, RunPosition, StoreUnavailable,
 };
 
 /// What a held step write does to the run's position.
@@ -12006,6 +12013,9 @@ enum Held {
 
 /// A step write held back: the cell has moved, the store not yet.
 type HeldWrite = (IdemKey, [u8; 32], Arc<[u8]>, Held, u64);
+
+/// A run (its scope) and the terminal record it reads.
+type PlantedRecord = ([u8; 16], Arc<[u8]>);
 
 /// The in-memory store, scripted to fail or lag as Redis can: reads of a
 /// run's mark that fail, step writes that fail or land late, and a read
@@ -12023,6 +12033,8 @@ struct ScriptedStore {
     /// The next terminal-record read finds none (it ran before another
     /// request's claim landed).
     miss_terminal_once: std::sync::atomic::AtomicBool,
+    /// The terminal record this run reads instead of its own.
+    terminal_as: std::sync::Mutex<Option<PlantedRecord>>,
 }
 
 impl ScriptedStore {
@@ -12037,6 +12049,7 @@ impl ScriptedStore {
             held: Default::default(),
             read_as: Default::default(),
             miss_terminal_once: false.into(),
+            terminal_as: Default::default(),
         })
     }
 
@@ -12113,7 +12126,37 @@ impl IdempotencyStore for ScriptedStore {
     fn clear_positions(&self, scopes: &[[u8; 16]]) -> Result<(), StoreUnavailable> {
         self.inner.clear_positions(scopes)
     }
+    fn head(&self, scope: &[u8; 16]) -> Result<Option<RunHead>, StoreUnavailable> {
+        self.inner.head(scope)
+    }
+    fn head_note(
+        &self,
+        scope: &[u8; 16],
+        token: &str,
+        since: u64,
+    ) -> Result<bool, StoreUnavailable> {
+        self.inner.head_note(scope, token, since)
+    }
+    fn head_renew(
+        &self,
+        scope: &[u8; 16],
+        token: &str,
+        since: u64,
+    ) -> Result<bool, StoreUnavailable> {
+        self.inner.head_renew(scope, token, since)
+    }
+    fn head_raise(&self, scope: &[u8; 16], since: u64) -> Result<(), StoreUnavailable> {
+        self.inner.head_raise(scope, since)
+    }
+    fn head_drop(&self, scope: &[u8; 16]) -> Result<(), StoreUnavailable> {
+        self.inner.head_drop(scope)
+    }
     fn terminal(&self, scope: &[u8; 16]) -> Result<Option<Arc<[u8]>>, StoreUnavailable> {
+        if let Some((of, record)) = self.terminal_as.lock().expect("lock").clone() {
+            if of == *scope {
+                return Ok(Some(record));
+            }
+        }
         if self.miss_terminal_once.swap(false, Relaxed) {
             return Ok(None);
         }
@@ -12721,6 +12764,8 @@ async fn a_cancel_never_seals_a_second_proof_for_a_finished_child() {
     t.desktop[0].cancel_next_with(InternalCellDecision::Halt(HaltReason {
         code: HaltCode::WaitExpired,
         message: "the wait expired".into(),
+        reason_code: None,
+        open_actions: Vec::new(),
     }));
     let ended = cancel(&owner, &child.run_token).await;
     assert_eq!(ended.status, StatusCode::OK, "{}", ended.body);
@@ -12919,6 +12964,8 @@ fn halt(code: HaltCode) -> InternalCellDecision {
     InternalCellDecision::Halt(HaltReason {
         code,
         message: "ended by the cell".into(),
+        reason_code: None,
+        open_actions: Vec::new(),
     })
 }
 
@@ -13498,6 +13545,7 @@ async fn a_token_key_rotation_never_renames_a_child() {
         stage_id: "red".into(),
         stage_label: "Red".into(),
         waiting_for: "step".into(),
+        step_waits_since_ms: Some(1_700_000_000_000),
         decision: None,
         decision_unreadable: None,
         decision_unreadable_reason: None,
@@ -15809,10 +15857,8 @@ async fn active_runs_show_ended_children_and_their_targets() {
     let (kind, spawn) = cur.step(&owner, receipt(&["plan"])).await;
     assert_eq!(kind, "spawn_sub_workflows", "{}", spawn.body);
     let run_id = uuid_of(&start.body["run_id"]);
-    let state = |inst: &str, state, target: Option<&str>| ChildState {
-        child_run_id: inst.into(),
-        state,
-        target: target.map(Into::into),
+    let state = |inst: &str, state, target: Option<&str>| {
+        ChildState::new(inst.into(), state, target.map(Into::into))
     };
     let (owner, start) = (&owner, &start);
     let active = move || async move {
@@ -17587,6 +17633,7 @@ async fn an_active_run_that_does_not_decode_is_dropped_alone() {
     assert_eq!(r.status, StatusCode::OK, "{}", r.body);
     let runs = r.body["runs"].as_array().expect("runs");
     assert_eq!(runs.len(), 1, "{}", r.body);
+    assert_eq!(r.body["more"], true, "two open runs are not in it");
     assert_eq!(runs[0]["run_id"], json!(good));
     let children = runs[0]["children"].as_array().expect("children");
     assert_eq!(children.len(), 1, "{}", r.body);
@@ -17597,6 +17644,61 @@ async fn an_active_run_that_does_not_decode_is_dropped_alone() {
         "{}",
         String::from_utf8_lossy(&m)
     );
+}
+
+/// A client must not take a run that is missing from the list for one that
+/// has ended, unless the list has them all.
+#[tokio::test]
+async fn the_active_list_says_when_it_is_not_everything() {
+    let t = topology(&["desktop-cell-1"], &["saas-cell-1"]).await;
+    let owner =
+        t.h.client_on("tenant-am", "seat-am", CellPool::Desktop)
+            .await;
+    let runs = |n: usize| -> Vec<Value> {
+        (0..n)
+            .map(|_| active_entry(&uuid::Uuid::new_v4().to_string(), "red", 1))
+            .collect()
+    };
+    let child = {
+        let mut parent = runs(1).remove(0);
+        parent["children"] = json!([{"run_id": "no"}]);
+        vec![parent]
+    };
+    for (what, body, listed, more) in [
+        ("an older cell", json!({"runs": runs(1)}), 1, true),
+        ("all", json!({"runs": runs(1), "more": false}), 1, false),
+        (
+            "too many",
+            json!({"runs": runs(51), "more": false}),
+            50,
+            true,
+        ),
+        ("full", json!({"runs": runs(50), "more": false}), 50, false),
+        ("cut", json!({"runs": runs(50), "more": true}), 50, true),
+        (
+            "one is moving",
+            json!({"runs": runs(1), "more": true}),
+            1,
+            true,
+        ),
+        (
+            "only a child",
+            json!({"runs": child, "more": false}),
+            1,
+            false,
+        ),
+    ] {
+        t.desktop[0].fail_next_with_body(200, body);
+        let r = owner.post("/v1/workflows/active", json!({})).await;
+        assert_eq!(r.status, StatusCode::OK, "{what}: {}", r.body);
+        let runs = r.body["runs"].as_array().expect("runs");
+        assert_eq!(runs.len(), listed, "{what}");
+        assert_eq!(r.body["more"], more, "{what}");
+    }
+    // A cell that cannot say what it has: never an empty list that is all.
+    t.desktop[0].fail_next_with_body(404, json!({}));
+    let r = owner.post("/v1/workflows/active", json!({})).await;
+    assert_eq!(r.body["more"], true, "{}", r.body);
 }
 
 /// Tamma #888: a run or child whose stored step or wait the cell cannot
@@ -19620,6 +19722,17 @@ mod engine23;
 #[path = "elsa_cells/engine25.rs"]
 mod engine25;
 
+// Open runs, listed and cancelled by the seat without a run token.
+#[path = "elsa_cells/continue_run.rs"]
+mod continue_run;
+
+#[path = "elsa_cells/open_runs.rs"]
+mod open_runs;
+
+/// A step that waits for a person in a card on the computer.
+#[path = "elsa_cells/step_waits.rs"]
+mod step_waits;
+
 // Tamma engine 22 on the real cells (real_cell_contract, real_cell_disputes).
 #[path = "elsa_cells/real_engine22.rs"]
 mod real_engine22;
@@ -19635,6 +19748,10 @@ mod real_engine24;
 // Tamma engine 25 on the real cells (real_cell_disputes).
 #[path = "elsa_cells/real_engine25.rs"]
 mod real_engine25;
+
+/// Runs by their run id on the real cells: listed, cancelled, continued.
+#[path = "elsa_cells/real_by_run_id.rs"]
+mod real_by_run_id;
 
 // A flow version taken back while its runs are open (real_cell_disputes).
 #[path = "elsa_cells/real_way_back.rs"]

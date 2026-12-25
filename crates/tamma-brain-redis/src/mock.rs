@@ -34,6 +34,7 @@ const MAX_BULK: usize = 1 << 20;
 enum ScriptKind {
     IdemStore,
     TerminalClaim,
+    HeadWrite,
     DeviceRegister,
     DeviceRevoke,
     DeviceErase,
@@ -142,6 +143,7 @@ impl MockRedis {
         let scripts = [
             (scripts::IDEM_STORE, ScriptKind::IdemStore),
             (scripts::TERMINAL_CLAIM, ScriptKind::TerminalClaim),
+            (scripts::HEAD_WRITE, ScriptKind::HeadWrite),
             (scripts::DEVICE_REGISTER, ScriptKind::DeviceRegister),
             (scripts::DEVICE_REVOKE, ScriptKind::DeviceRevoke),
             (scripts::DEVICE_ERASE, ScriptKind::DeviceErase),
@@ -648,6 +650,34 @@ fn run_script(db: &mut Db, kind: ScriptKind, keys: &[Vec<u8>], argv: &[Vec<u8>])
                 db.set_str(k(0)?, a(0)?.clone(), None);
                 db.map.remove(k(1)?);
                 Ok(Reply::Bulk(a(0)?.clone()))
+            }
+            ScriptKind::HeadWrite => {
+                let cur = db.get_str(k(0)?)?;
+                let mut since = cur
+                    .as_deref()
+                    .and_then(|v| v.split(|b| *b == b'|').next())
+                    .map_or(b"0".to_vec(), <[u8]>::to_vec);
+                let how = a(0)?.as_slice();
+                let mut token = a(1)?.clone();
+                let kept = int_arg(&since).ok_or_else(bad)?;
+                if how == b"note" {
+                    if kept > num(2)? {
+                        return Ok(Reply::Int(0));
+                    }
+                } else {
+                    if kept >= num(2)? || (how == b"raise" && cur.is_none()) {
+                        return Ok(Reply::Int(0));
+                    }
+                    if how == b"raise" {
+                        let cur = cur.as_deref().unwrap_or_default();
+                        token = cur[since.len() + 1..].to_vec();
+                    }
+                    since = a(2)?.clone();
+                }
+                since.push(b'|');
+                since.extend_from_slice(&token);
+                db.set_str(k(0)?, since, None);
+                Ok(Reply::Int(1))
             }
             ScriptKind::DeviceRegister => {
                 let (active, revoked, dev) = (k(0)?, k(1)?, a(0)?);

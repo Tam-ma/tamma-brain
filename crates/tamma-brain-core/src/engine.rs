@@ -16,10 +16,10 @@ use tamma_brain_protocol::{
         labels_for_decision, TriageClarity, LITE_TRIAGE_WORKFLOW_ID,
     },
     ActionOutcome, AnsweredBy, AutonomyLevel, AwaitHumanDirective, BudgetHint, ChildOutcome,
-    Decision, EscalationDirective, EvaluateKind, EvaluateRequest, EvaluateResponse, Finding,
-    GateVerdict, HaltCode, HaltReason, HumanWaitKind, IssueContext, ModelTier, NextStepRequest,
-    NextStepResponse, OrcDecideRequest, OrcDecideResponse, ProviderSelection, ReceiptStatus,
-    RespondRequest, ReviewApproval, Role, RunOutcome, RunSummary, SpawnSubWorkflows,
+    ChildState, Decision, EscalationDirective, EvaluateKind, EvaluateRequest, EvaluateResponse,
+    Finding, GateVerdict, HaltCode, HaltReason, HumanWaitKind, IssueContext, ModelTier,
+    NextStepRequest, NextStepResponse, OrcDecideRequest, OrcDecideResponse, ProviderSelection,
+    ReceiptStatus, RespondRequest, ReviewApproval, Role, RunOutcome, RunSummary, SpawnSubWorkflows,
     StartRunRequest, StartRunResponse, StepDirective, StepReceipt, SubWorkflowSpawn, WaitOption,
     PROTOCOL_VERSION, PROTOCOL_VERSION_V2, PROTOCOL_VERSION_V3,
 };
@@ -952,6 +952,7 @@ impl Engine {
             ran_stages: 0,
             tracks_ran: wf.has_forward_reads(),
             sealed_capabilities: 0,
+            continued_at_ms: 0,
         };
         let directive = self.compile_directive(&pack, &wf, &claims, None, None, now_ms)?;
         mark_ran(&wf, &mut claims);
@@ -1054,6 +1055,25 @@ impl Engine {
         let c = self.open_bound_unchecked_expiry(auth, sealed)?;
         Self::check_resume_expiry(&c, now_ms, max_idle_ms)?;
         Ok(c)
+    }
+
+    /// The token of a run's head, for its seat on any of its computers.
+    /// Another tenant, seat or pool gets what a run that does not exist gets.
+    pub fn open_for_seat(&self, auth: &AuthContext, sealed: &str) -> CoreResult<RunClaims> {
+        // One that cannot be opened (a key that is gone) says nothing of the
+        // caller's own token.
+        let c = self
+            .tokens
+            .open_unchecked_expiry(sealed)
+            .map_err(|_| CoreError::UnknownInstance)?;
+        let owns = c.pool == auth.pool
+            && (ct_eq(c.tenant_id.as_bytes(), auth.tenant_id.as_bytes())
+                & ct_eq(c.seat_id.as_bytes(), auth.seat_id.as_bytes()));
+        if owns {
+            Ok(c)
+        } else {
+            Err(CoreError::UnknownInstance)
+        }
     }
 
     fn check_binding(auth: &AuthContext, c: &RunClaims) -> CoreResult<()> {
@@ -1220,6 +1240,10 @@ impl Engine {
             return Err(bad(
                 "resume_state cannot be combined with wait_id or choice",
             ));
+        }
+        // Lite has no clean-up of quiet runs to hold back.
+        if req.step_waits_for_person.is_some() {
+            return Err(bad("step_waits_for_person is for runs on the full Brain"));
         }
         // Tamma #803: a reason the client could not show a wait stands in
         // for the choice. No pack wait has a text to fill or questions to
@@ -1436,6 +1460,89 @@ impl Engine {
         )
     }
 
+    /// Where a run stands, given again: its open wait, its step, or the child
+    /// runs it waits for. Nothing is advanced: the same `step_seq`, `step_id`
+    /// and counts, with a new step expiry. As after a resume, a step's brief
+    /// has no part from the receipt before it.
+    ///
+    /// `children` are the claims of the pending children that are at a step,
+    /// and `states` how each unfinished or ended child stands.
+    pub fn stand(
+        &self,
+        claims: RunClaims,
+        children: Vec<RunClaims>,
+        states: Vec<ChildState>,
+        now_ms: u64,
+    ) -> CoreResult<Advanced> {
+        let (pack, wf) = self.registry.resolve_pinned(
+            &claims.pack_version,
+            &claims.workflow_id,
+            &claims.workflow_version,
+        )?;
+        if let Some(pw) = claims
+            .pending_wait
+            .clone()
+            .filter(|_| claims.is_awaiting_human())
+        {
+            return self.reshow_wait(&claims, &wf, &pw);
+        }
+        if claims.pending_children.is_empty() {
+            return self.execute(&pack, &wf, claims, None, None, now_ms);
+        }
+        let stage = wf
+            .stages
+            .get(claims.stage_idx as usize)
+            .ok_or(CoreError::InvalidRunToken)?;
+        let mut spawned = Vec::with_capacity(children.len());
+        for mut child in children {
+            let at = claims
+                .pending_children
+                .iter()
+                .position(|id| *id == child.run_id);
+            let sp = at.and_then(|i| stage.spawn.get(i));
+            let sp = sp.ok_or(CoreError::InvalidRunToken)?;
+            // Children are pinned to the parent's pack version.
+            let child_wf = pack
+                .workflows
+                .get(&child.workflow_id)
+                .ok_or(CoreError::InvalidRunToken)?;
+            child.expires_at_ms = step_expiry(child_wf, now_ms);
+            let directive = self.compile_directive(&pack, child_wf, &child, None, None, now_ms)?;
+            spawned.push(SubWorkflowSpawn {
+                child_run_id: child.run_id.to_string(),
+                child_run_token: self.tokens.seal(&child)?,
+                workflow_id: child.workflow_id.clone(),
+                role: sp.role,
+                depth: child.depth,
+                directive,
+                inputs: None,
+                reads_stages: None,
+                target: None,
+            });
+        }
+        Ok(Advanced {
+            response: NextStepResponse {
+                accepted_open_findings: None,
+                run_context: None,
+                protocol_version: claims.protocol_version().into(),
+                run_token: self.tokens.seal(&claims)?,
+                decision: Decision::SpawnSubWorkflows(SpawnSubWorkflows {
+                    step_seq: claims.step_seq,
+                    stage_id: stage.stage_id.clone(),
+                    await_all: stage.await_all,
+                    children: spawned,
+                    child_states: Some(states),
+                    for_each: None,
+                    output: None,
+                    count_targets: None,
+                }),
+            },
+            next_stage_id: Some(stage.stage_id.clone()),
+            watermark_ids: Vec::new(),
+            stored: None,
+        })
+    }
+
     /// Re-issue the current stage (execute, or re-spawn for a fan-out).
     fn reissue(
         &self,
@@ -1638,6 +1745,8 @@ impl Engine {
         a.response.decision = Decision::Halt(HaltReason {
             code,
             message: message.into(),
+            reason_code: None,
+            open_actions: Vec::new(),
         });
         Ok(a)
     }
@@ -1703,7 +1812,9 @@ impl Engine {
             _ => Decision::Halt(HaltReason {
                 code: HaltCode::PolicyViolation,
                 message: "halted".into(),
-            }),
+                reason_code: None,
+             open_actions: Vec::new(),
+}),
         };
         Ok(Advanced {
             response: NextStepResponse {
@@ -1780,6 +1891,7 @@ impl Engine {
                 ran_stages: 0,
                 tracks_ran: child_wf.has_forward_reads(),
                 sealed_capabilities: parent.sealed_capabilities,
+                continued_at_ms: parent.continued_at_ms,
             };
             let directive = self.compile_directive(pack, child_wf, &child, None, None, now_ms)?;
             mark_ran(child_wf, &mut child);
@@ -2399,6 +2511,17 @@ pub fn with_step_part(
     Ok(extras)
 }
 
+/// How the run of a terminal token ended.
+pub fn ended_as(claims: &RunClaims) -> ChildOutcome {
+    if claims.flags & FLAG_COMPLETED != 0 {
+        ChildOutcome::Completed
+    } else if claims.flags & FLAG_ESCALATED != 0 {
+        ChildOutcome::Escalated
+    } else {
+        ChildOutcome::Halted
+    }
+}
+
 /// Authenticate child completion proofs submitted at fan-in. Each proof must
 /// be a terminal token of a pending child of `parent`, on the same seat, pool
 /// and cell, with an outcome matching the claimed one; duplicates rejected.
@@ -2419,13 +2542,7 @@ pub fn verify_child_proofs(
         let child = tokens
             .open_unchecked_expiry(&s.completion_proof)
             .map_err(|_| invalid())?;
-        let flags_outcome = if child.flags & FLAG_COMPLETED != 0 {
-            ChildOutcome::Completed
-        } else if child.flags & FLAG_ESCALATED != 0 {
-            ChildOutcome::Escalated
-        } else {
-            ChildOutcome::Halted
-        };
+        let flags_outcome = ended_as(&child);
         let ok = child.is_terminal()
             && child.parent_run_id == Some(parent.run_id)
             && ct_eq(child.tenant_id.as_bytes(), parent.tenant_id.as_bytes())

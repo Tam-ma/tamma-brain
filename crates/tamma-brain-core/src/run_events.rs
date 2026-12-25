@@ -7,8 +7,8 @@
 //! to (a fan-out also starts child runs). `seq` is assigned by the store.
 
 use tamma_brain_protocol::{
-    ActionOutcome, Decision, HaltCode, NextStepRequest, RespondRequest, ResumeState, RunEvent,
-    RunOutcome, StartRunResponse,
+    ActionOutcome, Decision, HaltCode, NextStepRequest, RespondRequest, ResumeState, RunEnding,
+    RunEvent, RunOutcome, StartRunResponse,
 };
 
 use crate::engine::Advanced;
@@ -20,6 +20,7 @@ pub const EVENT_KINDS: &[&str] = &[
     "stage.changed",
     "action.outcome",
     "run.resumed",
+    "run.continued",
     "run.awaiting_human",
     "run.human_wait_expired",
     "run.finished",
@@ -105,6 +106,28 @@ pub fn action_outcome_str(o: ActionOutcome) -> &'static str {
         ActionOutcome::Denied => "denied",
         ActionOutcome::NothingToDo => "nothing_to_do",
     }
+}
+
+/// How a run ended, for a caller that gets no token: `None` for a decision
+/// that ends nothing.
+pub fn how_it_ended(d: &Decision) -> (Option<RunEnding>, Option<String>) {
+    match d {
+        Decision::Complete(s) if s.outcome == Some(RunOutcome::NotDelivered) => {
+            (Some(RunEnding::NotDelivered), None)
+        }
+        Decision::Complete(_) => (Some(RunEnding::Complete), None),
+        Decision::Escalate(e) => (Some(RunEnding::Escalate), Some(e.reason_code.clone())),
+        Decision::Halt(h) => (Some(RunEnding::Halt), Some(halt_code_str(h.code).into())),
+        _ => (None, None),
+    }
+}
+
+/// The seat went on with the run after its computer lost the last answer.
+pub fn on_continue(run_id: &str, flow: &FlowRef, stage: &str, now_ms: u64) -> Vec<RunScopedEvent> {
+    let ev = event("run.continued", now_ms, |e| {
+        e.stage_id = Some(stage.to_string());
+    });
+    stamped(flow, vec![(run_id.to_string(), ev)])
 }
 
 /// `run.started` and the first `stage.changed` of a new run of `flow_id`.

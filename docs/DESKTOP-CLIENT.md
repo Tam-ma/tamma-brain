@@ -30,7 +30,7 @@ older than the client: during a rollout, or after a rollback. So **a new field t
 may send has a name in this response header**:
 
 ```
-x-tamma-gateway-capabilities: refusal_tool_hash,requirements_settled_by
+x-tamma-gateway-capabilities: refusal_tool_hash,requirements_settled_by,open_runs,step_waits_for_person,continue_run
 ```
 
 - **Where.** On every answer the full Brain's gateway gives under `/v1/workflows/`: successes,
@@ -54,6 +54,9 @@ x-tamma-gateway-capabilities: refusal_tool_hash,requirements_settled_by
 |---|---|
 | `refusal_tool_hash` | `tool_sha256` on a fact of a `verification` (see "Which tool is missing") |
 | `requirements_settled_by` | `settled_by` on `requirements` of an `ask` receipt (see "Requirements runs") |
+| `step_waits_for_person` | `step_waits_for_person` on a resume (see "A step that waits for the person") |
+| `open_runs` | the calls `/v1/workflows/open` and `/v1/workflows/open/cancel` (see "Every open run") |
+| `continue_run` | the call `/v1/workflows/continue` (see "Going on after a lost answer") |
 
 **If a receipt is refused all the same.** The gateway can change between two requests. When a
 receipt with `tool_sha256` gets `400` with `code: "bad_request"` and a `message` that contains
@@ -167,10 +170,13 @@ All are `POST` with a JSON body.
 | `/v1/devices/revoke` | `{device_id}` → `{revoked}`. The router sends it to both engines. |
 | `/v1/workflows/start` (or `/v1/lite/workflows/start`) | `{workflow_id, issue:{title, summary, labels, language?, assumptions?}, client_request_id?, protocol_version:"v2", run_context?, capabilities?}` → `{protocol_version, run_id, pack_version, workflow_version, run_token, directive, run_context?}` |
 | `/v1/workflows/next-step` | `{run_token, step_seq, stage_id, receipt}` → `{protocol_version, run_token, decision}` |
-| `/v1/workflows/respond` | `{run_token, wait_id?, choice?, answer?, answered_by?: auto\|user, resume_state?: suspended\|interrupted, client_request_id?}` → `{protocol_version, run_token, decision}` |
+| `/v1/workflows/respond` | `{run_token, wait_id?, choice?, answer?, answered_by?: auto\|user, resume_state?: suspended\|interrupted, step_waits_for_person?, client_request_id?}` → `{protocol_version, run_token, decision}` |
 | `/v1/workflows/events` | `{run_token, after_seq}` → `{protocol_version, run_id, workflow_version, events:[{seq, at_ms, kind, stage_id?, from_stage?, to_stage?, action_key?, action_outcome?, wait_id?, choice?, answered_by?, outcome?, reason_code?}], history_incomplete?: true}` |
-| `/v1/workflows/active` | `{device_id?, thread_id?, project_id?}` → `{protocol_version, runs:[{run_id, workflow_id, workflow_version, stage_id, stage_label, waiting_for: human\|step\|children, wait?, decision_unreadable?, decision_unreadable_reason?, children, round, run_context?, started_at_ms, updated_at_ms}]}`. Full Brain only. |
+| `/v1/workflows/active` | `{device_id?, thread_id?, project_id?}` → `{protocol_version, runs:[{run_id, workflow_id, workflow_version, stage_id, stage_label, waiting_for: human\|step\|children, step_waits_since_ms?, wait?, decision_unreadable?, decision_unreadable_reason?, children, round, run_context?, started_at_ms, updated_at_ms}], more}`. Full Brain only. |
 | `/v1/workflows/cancel` | `{run_token}` → `{protocol_version, run_token, decision}` with `halt`, code `cancelled`. Full Brain only. |
+| `/v1/workflows/open` | `{after?: {waiting_since_ms, run_id}}` → `{protocol_version, runs:[{run_id, workflow_id, workflow_version, flow_id?, stage_id, stage_label, waiting_for: human\|step\|children, waits_for_person, wait_kind?, reason_code?, action_key?, wait_id?, waiting_since_ms, started_at_ms, run_context?}], more, incomplete?: true}`. Full Brain only. |
+| `/v1/workflows/open/cancel` | `{run_id}` → `{protocol_version, run_id, outcome: cancelled\|already_ended, ended?: complete\|not_delivered\|escalate\|halt, ended_code?, done_actions?, open_actions?}`. Full Brain only. |
+| `/v1/workflows/continue` (Lite: `/v1/lite/workflows/continue`) | `{run_id}` → `{protocol_version, run_id, outcome: continued\|already_ended, next?: {protocol_version, run_token, decision}, ended?, ended_code?}` |
 | `/v1/workflows/evaluate`, `/v1/orc/decide` | see `schemas/v1/` |
 
 `decision` is `{kind, body}`, where `kind` is one of:
@@ -238,7 +244,7 @@ All are `POST` with a JSON body.
   only `assumed` and `next_workflow_id`. Any run that assumed something (Elsa engine 20) adds
   `assumptions` (see [Assumptions](#assumptions-and-marked-answers-tamma-engine-20)).
 - `escalate`.
-- `halt`: `{code, message}`; `code` is `step_budget_exhausted`, `run_expired`,
+- `halt`: `{code, message, reason_code?, open_actions?}`; `code` is `step_budget_exhausted`, `run_expired`,
   `policy_violation`, `wait_expired` or `cancelled`.
 - `spawn_sub_workflows`.
 - `await_human`, with body `{wait_id, step_seq, stage_id, kind: question|plan_decision|action_approval|escalation, reason_code?, question, options:[{id, label, orchestrator?: true, approves?: true, action_key?}], purpose?: approval|technical_stop|question, questions?:[{id?, text, options:[string]}], action_key?, assumptions?, expires_at_ms}`. `assumptions` (Elsa engine 20) sits on the wait, never inside a question object. An option with `orchestrator: true` (Elsa engine 15) may be picked automatically with `answered_by: auto`; one without it is the person's, and the cell refuses an `auto` answer to it with `400 approval_requires_user`. An option with `approves: true` (Tamma #892) approves what the wait asks about when it is picked; one without it is not an approval, whatever its id. A cell from before the field never sends it. A missing `approves` alone is no reason to refuse a later step: the run may go on after a refusal. An option's `action_key` is the action of Desktop's matrix that picking it stands for, such as `git.push` on "Approve push" and `git.merge.local` on "Skip push and merge locally"; it can differ from the wait's own `action_key`. `purpose` says what the wait is for, beside its `kind`. Without either of the two, or with a value Desktop does not know, the person answers. An older cell and Lite send neither. Lite sends `approves` on `approve` of an action approval and of a `review_approval_unknown` wait, and on nothing else. Lite's waits never flag `orchestrator`. On Lite, an explicit `answered_by: auto` answer is judged by what it does: it may not approve, decline, fall back, end a run, or reset or go past a limit the run has spent. It may not pick `abort` on any wait, nor answer an action approval (`kind: action_approval`) either way (`approve` or `deny`), nor pick `use_fallback`, nor a review escalation's `approve` (`reason_code: review_approval_unknown`). Nor may it pick `retry` on a `retries_exhausted` wait (it resets the retry count) or a `loop_budget_exhausted` one (it lowers the loop count), `repair` on a `done_checks_failed` wait or `reverify` on a `change_unverified` one (each a round past `max_loops`). Lite refuses each with the same `400` (`{"code": "bad_request", "message": "bad request: approval_requires_user"}`), leaving the run at the wait. This is a safety floor for every Lite run and pack, whatever the engine. Nor may it send the run round past `max_loops` or try a stage again past `max_retries`. Lite reads the choice's route as it would take it, through a retry's `on_exhausted` fallback and a fan-out's `on_depth_limit`. Once the run has used the loops its flow allows, any choice whose route goes back to the same or an earlier stage is refused the same way, whatever its id. That covers a review escalation's `request_changes`, and a question's `answer`, `skip` or `needs-human` where the flow sends them back. A choice whose route tries the stage again (such as `request_changes` on a review whose `on_fail` is `retry`) adds to the stage's retry count, and once that count has reached `max_retries` it is refused too. Nor may `auto` end the run by a choice's route, as it may not `abort`: a route that halts, or an escalation that ends the run (on Lite an answer's escalation is always a new wait, which `auto` may give). Nor may it finish the work with known open findings: a route to `complete` from a `review_approval_unknown`, `done_checks_failed` or `change_unverified` wait. A route to `complete` from any other wait stays automatic. `auto` may pick any other option of any wait: `retry` and `resume` on a wait not raised because a limit is spent (such as `blocked`), and, within those budgets, a review escalation's `request_changes` and a question's `answer`, `skip` or `needs-human`. A refused answer changes nothing: no decision is recorded, no count moves, and the run stays at the wait. The same answers with `answered_by: user`, or with `answered_by` left out, are taken, as the cells take them. An automatic `retry` or `resume` at a `blocked`, `review_approval_unknown` or other escalation adds to the stage's retry count, as a failed attempt does, and gets an attempt only while the count is below the stage's `max_retries`. Otherwise Lite answers with the person's `retries_exhausted` wait instead of the attempt (on a deliver stage with a fallback it also offers `use_fallback`). The run waits there and does not end. The count can already be past `max_retries` when a stage with no non-terminal fallback has retried failed attempts, and then `auto` gets no attempt at all. A failure after `auto` spent the budget follows the stage's `on_exhausted`: its `goto` fallback if it has one, else the same wait. An automatic attempt counts like any other: the brief's attempt number goes up and `orc_decide` moves the model one tier up. A fan-out stage allows no retries, so an automatic `retry` there always goes to the person. The same answer from a person (`answered_by: user`, or left out) gives a fresh attempt and resets the count.
@@ -338,6 +344,10 @@ Full Brain only (Desktop pool).
     requirements are then written from the answers, and nothing is marked as assumed for it.
   - `left_to_tamma`: the person left the open points to Tamma. Also when they answered some and
     left the rest: mark only the ones they left as assumed in the document.
+    While the gateway does not list `left_by_settings`, a client may also send it for points that
+    Tamma settled itself because the person's settings allow it (level and dial both at 100). The
+    document must then say "decided by Tamma because your settings allow it", and nothing may tell
+    the person that they left the point to Tamma.
   - Left out, or any value the gateway does not know: nothing is settled. An unknown value is no
     error. The run does not write on it: `ask` comes once more, with a new `step_seq` and no wait
     between. Send the open point there as a question. If there is none again, the person gets a
@@ -355,7 +365,10 @@ Full Brain only (Desktop pool).
   document (`document`), whether Brain assumed answers (`assumed`), and the workflow to
   start next (`next_workflow_id`).
 - **Recovering after a restart.** `POST /v1/workflows/active` lists the seat's unfinished
-  root runs, newest first, up to 50. The filters only narrow the list, and another seat's
+  root runs, newest first, up to 50. `more: true` says that an open run is not in the list, over
+  that bound or because it is just moving or cannot be shown: then never take a run that is
+  missing for one that has ended. A gateway from before it sends no `more`, and can list a run
+  twice: take that as `true` from 25 runs on. `/v1/workflows/open` has pages and lists them all. The filters only narrow the list, and another seat's
   runs are never listed. The list carries no tokens: continue a run with the `run_token`
   you kept for its `run_id`. A run waiting on its children shows `waiting_for: children`
   and lists in `children` the child runs the gateway can show (at a step or a wait), each
@@ -398,6 +411,127 @@ Full Brain only (Desktop pool).
   stop asking until the person asks again or the cells change. A `run_unreadable` run can be
   cancelled now; a `needs_newer_cell` run only once the cells are newer (its cancel gets the
   same `409`). A `resume_state` gets them too, also at an open wait.
+- **A step that waits for the person.** The cell sees a card on the computer (a permission during
+  a coding turn, or any other card inside a step) only as a step without news, and closes a run
+  without news after 24 hours. So while such a card is open, say so:
+  `respond {run_token, resume_state: "interrupted", step_waits_for_person: true}`, and the same
+  with `false` when it is over. Only while the gateway lists `step_waits_for_person`; one
+  that does not refuses the field.
+  - It works at any step, of a root run or a child run (with the child's own token). The runs
+    above it then wait too. Nothing else is sent: no text, and not what is asked.
+  - While it waits, the run is never closed or deleted. When it is over, the 24 hours start again.
+  - The answer is that of any resume: the same step, with a fresh token. Go on with the newest.
+    A step token is good for an hour. After a longer card without a `false` that arrived,
+    resume first, and send the receipt with the token from that answer.
+  - Send them one after the other, and repeat only the newest: a late `true` that arrives after
+    `false` marks the step again, until its receipt.
+  - Both can be sent twice: the first `true` sets the time. The step's receipt ends the wait
+    too, so a lost `false` does no harm. After a restart with the card still open, nothing has to be
+    sent again. A report for a step that is over gets `409` and changes nothing.
+  - A cell from before it (after a rollback) ignores the field and answers `200`. `active` tells:
+    without `step_waits_since_ms` the wait is not kept, and the run ends after 24 hours.
+  - `active` shows it as `step_waits_since_ms`, and `/v1/workflows/open` as `waits_for_person`
+    without a `wait_kind`. It can be cancelled like any run.
+  - With several cards in one step, send `true` at the first and `false` when none is open.
+- **A run closed without news.** Its ending is `halt` with `run_expired` and
+  `reason_code: "no_news"`: the cell heard nothing from the computer for 24 hours, and no person was
+  asked. The work on the computer is untouched. The child runs closed with it have it too. A
+  window or timer that ran out has no `reason_code`, and nor has this ending on a cell from
+  before it.
+- **Going on after a lost answer.** The computer stopped, or its file was lost, before it kept the
+  answer to its last call. `POST /v1/workflows/continue {run_id}` says where the run stands, with a
+  new token. The run does not move.
+  - **The step in the answer may already have been done.** The gateway knows only that no receipt
+    came. So before you do a push, a pull request or a merge again, look whether it is there
+    already (the branch on the remote, an open pull request, a merged one). If it is, send the
+    receipt for it instead of doing it twice. The same goes for a commit.
+  - `continued`: `next` is what the lost answer was: a step, the open question, or the parts the
+    run waits for. Use its `run_token`, and the child tokens in it, from now on. `step_seq`,
+    `step_id`, `wait_id` and the questions are those from before.
+  - `already_ended`: the run is over, and there is no token. `ended` and `ended_code` are those of
+    `/v1/workflows/open/cancel`.
+  - **Every older token stops at once**, on every computer. A call with one gets `409`, `code: "conflict"`,
+    `reason: "token_replaced"`: another computer, or this one before a restart, has the run now.
+    Stop working on it, say so, and don't retry or call `continue` on your own. Only the person can
+    take it back. A receipt or an answer that was on its way when the other computer went on can
+    still have counted; its computer gets this `409` all the same.
+  - `409` with `stale_step`, or "a different receipt was already submitted for this step", at your first call with
+    the new token: a last call of the other computer got in just before. Call `continue` once more;
+    the answer is the step after it.
+  - `404`: no such run for this account. It is the same for another account's run, for one on the
+    other engine, and for a run that has not moved since before the gateway had this call. If you
+    still have a token, use that.
+  - Parts: ask for the parent first. `next` has the parts that are at a step, with new tokens, and
+    `child_states` for the others. One that waits for a person or for parts of its own, or whose
+    last step was not recorded (`running`, without a token), goes on by its own `run_id`. Take
+    `child_run_id` from there. The older tokens of every part stop with the parent's.
+  - A part that ended is in the parent's `child_states` as `ended`, with its `outcome` and its
+    `completion_proof`. Send both in the parent's receipt, as if you had them from the part's last
+    answer. A part that is `ended` without a proof, or that is in neither list, is one whose end the
+    Brain has no record of. The parent then cannot take it in and can only be cancelled.
+  - Only at a start of the app or when the person asks. Twenty at once per account, then one every
+    ten seconds (`429` with `retry_after_ms`). `503`: nothing was replaced, or the new answer was
+    not kept; ask again after `retry_after_ms`. After a rollback of the cells the `503` can last, so
+    try a few times and then tell the person.
+  - On the full Brain only while the gateway lists `continue_run`. On Lite the path is
+    `/v1/lite/workflows/continue`, and a Lite from before it answers `404`. A step's brief can lack
+    what the receipt before it added, as after a resume.
+  - A run on Lite at a step can go on for 47 hours after its last call. At a question it is kept until
+    the answer, and so are the runs above it. A token older than 48 hours is refused there (`401`),
+    also at a question: use this call to get a new one.
+  - Each use is an event of the run (`run.continued`).
+- **Every open run.** A run at a question is kept until the person answers or cancels it, also
+  when the computer with its token is gone. So the person must be able to see and end each one.
+  Use both calls only while the gateway lists `open_runs`; any registered computer of the seat
+  may.
+  - `POST /v1/workflows/open {}` lists the seat's unfinished root runs from all its computers,
+    the longest waiting first, at most 100. `more: true` says there are others: send
+    `after: {waiting_since_ms, run_id}` with the values of the last run you got. A run that
+    moves on between two pages can come again, so keep one per `run_id`.
+    Anything else in `after` is `400`.
+    `waits_for_person` is also true when a run below it asks or a step waits for the person, and `waiting_since_ms` is when the
+    oldest open question was asked (without a question: when the run last moved). There is no
+    question text and no token. `wait_kind` (`question`, `plan_decision`, `action_approval` or
+    `escalation`), `reason_code`, `action_key` and `wait_id` are those of that oldest question, each
+    left out when there is none or the gateway does not know it. Match `wait_id` together with the
+    `run_id`: it is the id the wait had when it was sent.
+    With `waiting_for: children` the question belongs to a run below, and two of those can have the
+    same id: then show every card that fits. Add names from your own data; `run_context` helps to find them.
+    Show a run you have no name for too, with its workflow, stage and time. An empty `stage_id`
+    means that the run is at nothing yet, or that the cell cannot read what it is at; it can
+    still be cancelled.
+  - A cell that cannot answer fails the whole list (`503` with `retry_after_ms`, or `502`).
+    Never take a failed request for an empty list. After a rollback of the cells the `503` can
+    last, so don't retry in a tight loop. `incomplete: true` (rare) says that a run was left
+    out because the gateway cannot show it: don't write "nothing is waiting" then.
+  - `POST /v1/workflows/open/cancel {run_id}` ends the run and every run below it. Ask the
+    person first, and never call it on your own. `cancelled` (also after an earlier cancel) and
+    `already_ended` both mean that the run is over. `404`: no such run of this seat. `409`
+    `conflict: needs_newer_cell`: it cannot be cancelled now, so keep it in the list. `503`: try again.
+  - **What a cancel finds.** With `already_ended`, `ended` says how: `complete` (it did what it was
+    for), `not_delivered` (checked, but nothing was delivered), `escalate` (it stopped at a problem; `ended_code` is its
+    `reason_code`) or `halt` (`ended_code` is `run_expired`, `wait_expired`, `step_budget_exhausted` or
+    `policy_violation`). Both are left out when the cell cannot tell; show a code you don't know as "ended". `done_actions` (`["push", "merge_pull_request"]`) names what the
+    run had reported as done, with either outcome. So a run whose merge just went through says so, also
+    when the cancel still came before its last stage: "merged; the rest was stopped". Whether
+    something was delivered is in `done_actions`, not in `ended`.
+  - A run that ended is kept for about two days. After that a cancel gets `404`.
+  - **An answer and a cancel at the same moment.** The cell takes them one after the other. A
+    cancel that comes first: the answer gets `200` with the ending (`halt`, `cancelled`), and
+    nothing it allowed is handed out. An answer that comes first: the run moves on and the cancel ends it at
+    the step it is at now. If that step was handed out and has no receipt yet, `open_actions` names its
+    actions (`["merge_pull_request"]`), here and in the run's ending. Don't say then that
+    nothing happened: say that it may have been done, and look at GitHub. Every ending the cell
+    makes can have it (`run_expired` too).
+  - **The receipt of such a step** gets `200` with that ending. It is not recorded, so the
+    computer that did the step tells the person from what it knows ("it was already merged"),
+    not from the ending.
+  - `stage_label` is a fixed English text or, for a flow of the store or of the person, the stage's id as its author
+    wrote it. It never holds anything from the request. Show it as text, not as markup.
+  - `run_context` is what the start sent, `device_id` included, for as long as the run exists. A run
+    started without one has none: say "another computer" only when the id is there and differs.
+  - The answer carries no proof. A computer that has the run's token gets the ending with its
+    proof on its next request, so with the token use `/v1/workflows/cancel`.
 - **Cancel** with `POST /v1/workflows/cancel {run_token}`, for a root run or a child run
   (send the child's own `child_run_token`, Tamma #633). The token is bound to the device
   that started the run, like every run route, and another seat's run answers `403` or

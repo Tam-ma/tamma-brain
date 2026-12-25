@@ -67,6 +67,11 @@ const V5_FLAG_TRACKS_RAN: u8 = 0x04;
 /// version is needed; a token that keeps none is the same bytes as before.
 const V5_SEALED_SHIFT: u32 = 3;
 const V5_SEALED_MASK: u8 = 0b0111_1000;
+/// Bit 7 of the v5 flags byte: [`RunClaims::continued_at_ms`] (u64) is the
+/// last thing in the token. Only a run that went on under a new token has
+/// it, so every other token is the same bytes as before. A gateway from
+/// before it refuses such a token until it is updated.
+const V5_FLAG_CONTINUED: u8 = 0x80;
 const PLAINTEXT_VERSION_V4: u8 = 4;
 const PLAINTEXT_VERSION: u8 = 3;
 const PLAINTEXT_VERSION_V2: u8 = 2;
@@ -223,6 +228,11 @@ pub struct RunClaims {
     /// inherit them. 0 in every token from before them, and for a run whose
     /// start declared none: such a run is moved on by any client, as before.
     pub sealed_capabilities: u8,
+    /// When the run last went on under a new token
+    /// ([`crate::store::RunHead::since_ms`]); `0` when it never did. A token
+    /// with an earlier one than the run's is of a computer that lost it. Not
+    /// `issued_at_ms`: a gateway's clock may be set back.
+    pub continued_at_ms: u64,
 }
 
 /// The [`RunClaims::sealed_capabilities`] of a start that declared these.
@@ -566,7 +576,12 @@ fn encode_claims(c: &RunClaims) -> Vec<u8> {
         && c.pending_children.len() <= MAX_PENDING_CHILDREN;
     let needs_v6 = c.tracks_ran && !needs_v7;
     let sealed = (c.sealed_capabilities << V5_SEALED_SHIFT) & V5_SEALED_MASK;
-    let needs_v5 = c.optional_max_turns || c.protocol_v3 || sealed != 0 || needs_v6 || needs_v7;
+    let needs_v5 = c.optional_max_turns
+        || c.protocol_v3
+        || sealed != 0
+        || needs_v6
+        || needs_v7
+        || c.continued_at_ms != 0;
     if !needs_v4 && !needs_v5 && c.pending_wait.is_none() && c.user_decisions.is_empty() {
         w.0[0] = PLAINTEXT_VERSION_V2;
         return w.0;
@@ -616,6 +631,9 @@ fn encode_claims(c: &RunClaims) -> Vec<u8> {
         w.u32(c.total_steps);
         if needs_v5 {
             let mut v5 = sealed;
+            if c.continued_at_ms != 0 {
+                v5 |= V5_FLAG_CONTINUED;
+            }
             if c.optional_max_turns {
                 v5 |= V5_FLAG_OPTIONAL_MAX_TURNS;
             }
@@ -638,6 +656,9 @@ fn encode_claims(c: &RunClaims) -> Vec<u8> {
             for t in &c.pending_child_spawns {
                 w.0.extend_from_slice(t);
             }
+        }
+        if c.continued_at_ms != 0 {
+            w.u64(c.continued_at_ms);
         }
     }
     w.0
@@ -779,6 +800,7 @@ fn decode_claims(b: &[u8]) -> Option<RunClaims> {
     let mut protocol_v3 = false;
     let mut sealed_capabilities = 0;
     let mut tracks_ran = version == PLAINTEXT_VERSION_V6;
+    let mut continued = false;
     if version >= PLAINTEXT_VERSION_V4 {
         total_steps = r.u32()?;
     }
@@ -787,6 +809,7 @@ fn decode_claims(b: &[u8]) -> Option<RunClaims> {
         optional_max_turns = v5 & V5_FLAG_OPTIONAL_MAX_TURNS != 0;
         protocol_v3 = v5 & V5_FLAG_PROTOCOL_V3 != 0;
         sealed_capabilities = (v5 & V5_SEALED_MASK) >> V5_SEALED_SHIFT;
+        continued = v5 & V5_FLAG_CONTINUED != 0;
         if version == PLAINTEXT_VERSION_V7 {
             tracks_ran = v5 & V5_FLAG_TRACKS_RAN != 0;
         }
@@ -808,6 +831,10 @@ fn decode_claims(b: &[u8]) -> Option<RunClaims> {
         for _ in 0..n {
             pending_child_spawns.push(r.take(16)?.try_into().ok()?);
         }
+    }
+    let mut continued_at_ms = 0;
+    if continued {
+        continued_at_ms = r.u64()?;
     }
     if !r.0.is_empty() {
         return None;
@@ -851,6 +878,7 @@ fn decode_claims(b: &[u8]) -> Option<RunClaims> {
         ran_stages,
         tracks_ran,
         sealed_capabilities,
+        continued_at_ms,
     })
 }
 
@@ -909,6 +937,7 @@ mod tests {
             ran_stages: 0,
             tracks_ran: false,
             sealed_capabilities: 0,
+            continued_at_ms: 0,
         }
     }
 
@@ -1267,6 +1296,35 @@ mod tests {
         let bytes = encode_claims(&c);
         assert_eq!(bytes[0], PLAINTEXT_VERSION_V5);
         assert_eq!(decode_claims(&bytes), Some(c));
+    }
+
+    /// A run that went on under a new token says when, at the end and
+    /// without a new version, whatever else its token carries. The token of
+    /// any other run is the same bytes as before.
+    #[test]
+    fn the_time_a_run_went_on_is_the_last_thing_in_its_token() {
+        let before = encode_claims(&fixed_claims());
+        let mut c = fixed_claims();
+        c.continued_at_ms = 0x0102_0304_0506_0708;
+        let bytes = encode_claims(&c);
+        assert_eq!(bytes[0], PLAINTEXT_VERSION_V5);
+        let at = before.len() - 1;
+        assert_eq!(bytes[..at], before[..at]);
+        assert_eq!(bytes[at], before[at] | V5_FLAG_CONTINUED);
+        assert_eq!(bytes[at + 1..], c.continued_at_ms.to_le_bytes());
+        assert_eq!(decode_claims(&bytes), Some(c.clone()));
+        assert_eq!(decode_claims(&bytes[..bytes.len() - 1]), None);
+
+        // Without `optional_max_turns`, with stages kept, and with children.
+        c.optional_max_turns = false;
+        assert_eq!(decode_claims(&encode_claims(&c)), Some(c.clone()));
+        c.tracks_ran = true;
+        c.ran_stages = 5;
+        assert_eq!(decode_claims(&encode_claims(&c)), Some(c.clone()));
+        c.pending_children = vec![Uuid::from_u128(7)];
+        c.pending_child_instances = vec!["inst".into()];
+        c.pending_child_spawns = vec![[3; 16]];
+        assert_eq!(decode_claims(&encode_claims(&c)), Some(c));
     }
 
     /// Sealed capabilities are as tamper-proof as the rest of the claims:

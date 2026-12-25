@@ -560,7 +560,13 @@ fn only_a_run_request_names_a_version_to_load() {
     let started = start.body;
     let token = started["run_token"].clone();
     let run_id = started["run_id"].as_str().expect("run_id").to_string();
-    let need = |path: &str, body: Value| Need::of(&s.request(path, &body), &t.fixture.settings);
+    let need = |path: &str, body: Value| {
+        Need::of(
+            &s.request(path, &body),
+            &t.fixture.settings,
+            &MemSeatStorage::default(),
+        )
+    };
     // The run's id too, for the stage prompts it pinned.
     let run = Need::Run("sample@1.1.0".into(), run_id);
     // Whole bodies, as the seat service takes them: one it would refuse
