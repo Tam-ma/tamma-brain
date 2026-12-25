@@ -17306,6 +17306,11 @@ async fn approving_wait_option_reaches_the_client_and_its_replay() {
             None,
         ),
         (
+            "not-a-purpose",
+            json!([{"id": "approve", "label": "Approve"}]),
+            None,
+        ),
+        (
             "not-an-action",
             json!([{"id": "approve", "label": "Approve", "action_key": "push it!"}]),
             None,
@@ -17328,6 +17333,12 @@ async fn approving_wait_option_reaches_the_client_and_its_replay() {
         let mut wait = example.clone();
         wait["wait_id"] = json!(format!("wait-{name}"));
         wait["options"] = options;
+        wait["purpose"] = json!(match name {
+            "left-out" => "made_up_later",
+            "not-a-purpose" => "for you!",
+            _ => "approval",
+        });
+        let purpose = wait["purpose"].clone();
         // The cell's own bytes, not our types: a dropped field would show.
         t.desktop[0].fail_next_with_text(
             200,
@@ -17351,7 +17362,7 @@ async fn approving_wait_option_reaches_the_client_and_its_replay() {
         assert_eq!(first.status, StatusCode::OK, "{name}: {}", first.body);
         let raw = String::from_utf8_lossy(&first.raw).into_owned();
         assert!(raw.contains(want), "{name}: {raw}");
-        assert_eq!(first.body["decision"]["body"]["purpose"], "approval");
+        assert_eq!(first.body["decision"]["body"]["purpose"], purpose);
 
         let again = owner
             .next(&cur.run_token, cur.step_seq, &cur.stage, receipt(&["plan"]))
@@ -17399,6 +17410,7 @@ async fn approving_wait_option_reaches_the_client_and_its_replay() {
         assert_eq!(active.status, StatusCode::OK, "{name}: {}", active.body);
         let raw = String::from_utf8_lossy(&active.raw).into_owned();
         assert!(raw.contains(want), "{name}: {raw}");
+        assert!(raw.contains(r#""purpose":"approval""#), "{name}: {raw}");
     }
 }
 

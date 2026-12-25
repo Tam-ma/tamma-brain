@@ -997,7 +997,7 @@ checked after its signature and before its delivery id is used up.
   approval or decision (question, plan decision, per-action approval, escalation), it
   suspends on a durable Elsa bookmark (`WaitForHumanResponseActivity`) with a durable
   expiry timer and returns `decision.kind = "await_human"` (`wait_id`, `kind`, optional
-  `reason_code`, optional `action_key`, `question`, `options: [{id, label, orchestrator?, approves?}]`,
+  `reason_code`, optional `action_key`, `question`, `options: [{id, label, orchestrator?, approves?, action_key?}]`, optional `purpose`,
   `expires_at_ms`). The gateway seals `FLAG_AWAITING_HUMAN` into the `run_token`, rejects
   `next-step` with `409` while paused, and forwards signed `POST /v1/workflows/respond`
   (same seat/DPoP auth, optional `client_request_id` idempotency, answers up to 4000 chars)
