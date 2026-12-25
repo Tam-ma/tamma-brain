@@ -345,7 +345,11 @@ async fn a_run_that_cannot_be_shown_makes_the_list_incomplete() {
     assert_eq!(ids(&list).len(), 2, "{list}");
 
     // A page of nothing else has no last run to go on from.
-    home.also_open((0..101).map(|n| waiting(n, &format!("odd-{n:03}"))).collect());
+    home.also_open(
+        (0..101)
+            .map(|n| waiting(n, &format!("odd-{n:03}")))
+            .collect(),
+    );
     let list = open(&c).await;
     assert!(ids(&list).is_empty(), "{list}");
     assert_eq!(list["incomplete"], true, "{list}");
