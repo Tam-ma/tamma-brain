@@ -12,10 +12,11 @@
 use super::real_engine22::*;
 use super::*;
 
-const FLOW: &str = "desktop-requirements";
+pub(super) const FLOW: &str = "desktop-requirements";
 /// A client of before.
-const OLDER: &str = "optional_max_turns, reads_stages, marked_answers";
-const CAPS: &str = "optional_max_turns, reads_stages, marked_answers, requirements_settled_by";
+pub(super) const OLDER: &str = "optional_max_turns, reads_stages, marked_answers";
+pub(super) const CAPS: &str =
+    "optional_max_turns, reads_stages, marked_answers, requirements_settled_by";
 /// A wait on questions that are still open after the answers so far.
 const UNSETTLED: &str = "questions_unsettled";
 
@@ -24,12 +25,12 @@ pub(super) fn engine_25_found() -> bool {
     required_or_found("ENGINE_25")
 }
 
-fn said_by_step(requirements: Value) -> Value {
+pub(super) fn said_by_step(requirements: Value) -> Value {
     json!({"status": "succeeded", "documents": [], "requirements": requirements})
 }
 
 /// `ask` that brings no question, and says `settled_by` when given.
-fn nothing_asked(settled_by: Option<&str>) -> Value {
+pub(super) fn nothing_asked(settled_by: Option<&str>) -> Value {
     let mut r = json!({"questions": []});
     if let Some(by) = settled_by {
         r["settled_by"] = json!(by);
@@ -43,7 +44,7 @@ fn written() -> Value {
 }
 
 /// One step, which must lead to `stage`.
-async fn to_stage(
+pub(super) async fn to_stage(
     c: &Client<'_>,
     cur: &mut Cursor,
     receipt: Value,
@@ -59,7 +60,7 @@ async fn to_stage(
 }
 
 /// One step, which must lead to a wait.
-async fn to_wait(c: &Client<'_>, cur: &mut Cursor, receipt: Value, caps: &str) -> Value {
+pub(super) async fn to_wait(c: &Client<'_>, cur: &mut Cursor, receipt: Value, caps: &str) -> Value {
     let from = cur.stage.clone();
     let (kind, wait) = step_as(c, cur, receipt, caps).await;
     eprintln!(
@@ -71,13 +72,13 @@ async fn to_wait(c: &Client<'_>, cur: &mut Cursor, receipt: Value, caps: &str) -
 }
 
 /// A run at its first `ask`: the assessment says that something is open.
-async fn at_ask(c: &Client<'_>, caps: &str) -> Cursor {
+pub(super) async fn at_ask(c: &Client<'_>, caps: &str) -> Cursor {
     let mut cur = started(c, FLOW, caps).await;
     clarify(c, &mut cur, caps).await;
     cur
 }
 
-async fn clarify(c: &Client<'_>, cur: &mut Cursor, caps: &str) {
+pub(super) async fn clarify(c: &Client<'_>, cur: &mut Cursor, caps: &str) {
     assert_eq!(cur.stage, "assess");
     to_stage(
         c,
@@ -90,7 +91,12 @@ async fn clarify(c: &Client<'_>, cur: &mut Cursor, caps: &str) {
 }
 
 /// The person answers, and the answers are folded in: at `assess` again.
-async fn answered_by_the_person(c: &Client<'_>, cur: &mut Cursor, wait: &Value, caps: &str) {
+pub(super) async fn answered_by_the_person(
+    c: &Client<'_>,
+    cur: &mut Cursor,
+    wait: &Value,
+    caps: &str,
+) {
     let (kind, step) = answered(c, cur, wait, ("answer", Some("user")), caps).await;
     assert_eq!(kind, "execute", "{}", shown(&step));
     assert_eq!(cur.stage, "incorporate", "{}", shown(&step));
@@ -127,7 +133,12 @@ async fn at_the_general_question(c: &Client<'_>, cur: &mut Cursor, round: u32) -
 
 /// The approval after `write`: whether the document rests on assumptions,
 /// and why.
-async fn at_approval(c: &Client<'_>, cur: &mut Cursor, assumed: Option<&str>, caps: &str) -> Value {
+pub(super) async fn at_approval(
+    c: &Client<'_>,
+    cur: &mut Cursor,
+    assumed: Option<&str>,
+    caps: &str,
+) -> Value {
     assert_eq!(cur.stage, "write");
     let wait = to_wait(c, cur, written(), caps).await;
     assert_eq!(wait["reason_code"], "requirements_review");
@@ -151,13 +162,18 @@ async fn at_approval(c: &Client<'_>, cur: &mut Cursor, assumed: Option<&str>, ca
 /// Returns its approval.
 async fn on_the_version_before(c: &Client<'_>, caps: &str) -> (Cursor, Value) {
     let mut cur = at_ask(c, caps).await;
-    let settled_by = (caps == CAPS).then_some("answers");
-    to_stage(c, &mut cur, nothing_asked(settled_by), "write", caps).await;
-    let wait = at_approval(c, &mut cur, Some("no_new_questions"), caps).await;
+    let wait = written_on_assumptions(c, &mut cur, caps).await;
     (cur, wait)
 }
 
-async fn listed_version(c: &Client<'_>, caps: &str) -> String {
+/// The same, for a run at its first `ask`.
+pub(super) async fn written_on_assumptions(c: &Client<'_>, cur: &mut Cursor, caps: &str) -> Value {
+    let settled_by = (caps == CAPS).then_some("answers");
+    to_stage(c, cur, nothing_asked(settled_by), "write", caps).await;
+    at_approval(c, cur, Some("no_new_questions"), caps).await
+}
+
+pub(super) async fn listed_version(c: &Client<'_>, caps: &str) -> String {
     let r = catalog_declaring(c, caps, &[]).await;
     assert_eq!(r.status, StatusCode::OK, "{}", shown(&r.body));
     let version = r.body["workflows"]

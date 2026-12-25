@@ -291,6 +291,11 @@ if reads_store "$TAMMA_CHECKOUT"; then
   NEXT_FLOWS=()
   if [[ "${CELL_CONTRACT_REFUSAL_DISPUTE:-0}" == 1 && "${CELL_CONTRACT_REFUSAL_FLOWS:-0}" == 1 ]]; then
     NEXT_FLOWS=(--next-flows tests/cell-contract/flows-next)
+    # And three that take a version back (real_way_back.rs): the version before is the active one,
+    # then the newer one again, and then a new version that is a copy of the one before.
+    if [[ "${CELL_CONTRACT_ENGINE_25:-0}" == 1 ]]; then
+      NEXT_FLOWS+=(--next-active desktop-requirements@1.0.0 --next-active desktop-requirements@1.1.0 --next-flows tests/cell-contract/flows-back)
+    fi
   fi
   store_key="$("$CELL_CONTRACT_RELAY_BIN" build --flows tests/cell-contract/flows --out "$STORE_DIR" \
     --channel "$FLOWS_CHANNEL" $(printf -- '--disable %s ' $CELL_CONTRACT_DISABLED_FLOWS) --prompts tests/cell-contract/prompts \
@@ -301,7 +306,7 @@ if reads_store "$TAMMA_CHECKOUT"; then
   # through their environment. So the relay container's user may read all of it
   # (mktemp -d makes the folder 0700, owned by the runner's user).
   unexpected="$(cd "$STORE_DIR" && find . -type f ! -path "./$FLOWS_CHANNEL/index.json" \
-    ! -path "./next/$FLOWS_CHANNEL/index.json" \
+    ! -path "./next/[2-5]/$FLOWS_CHANNEL/index.json" \
     ! -path "./$FLOWS_CHANNEL/flows/*/*.json" ! -path "./$FLOWS_CHANNEL/prompts/*/*/*.md" -print)"
   if [[ -n "$unexpected" ]]; then
     echo "::error::the flow store holds files it should not: $unexpected" >&2
@@ -648,6 +653,8 @@ fi
 # image of an older engine leaves runs for those cells too, then takes them on again.
 if [[ -n "$STORE_DIR" && "${#NEXT_FLOWS[@]}" -gt 0 ]]; then
   export CELL_CONTRACT_FORWARD_IMAGE="$TAMMA_ELSA_SERVER_IMAGE"
+  # The cells it starts look at the store every minute: a version is taken back while they run.
+  export FLOWS_DESKTOP_REFRESH_MINUTES=1 FLOWS_SAAS_REFRESH_MINUTES=1
   RUST_LOG="${RUST_LOG:-warn,tamma_brain_server=info}" \
     scripts/run-one-test.sh cargo test -p tamma-brain-server --test elsa_cells real_engine22::real_cell_disputes -- --ignored --exact --nocapture
   echo ">>> Refusal dispute check: passed"

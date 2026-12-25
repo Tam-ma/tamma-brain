@@ -19,6 +19,7 @@
 use super::real_engine23::*;
 use super::real_engine24::*;
 use super::real_engine25::*;
+use super::real_way_back::a_version_is_taken_back;
 use super::*;
 use std::{
     future::Future,
@@ -1114,16 +1115,20 @@ impl<'a> RunLeft<'a> {
     }
 }
 
-/// The store's next publish (cell_contract_store `--next-flows`): its index
-/// in the place of the one the relays serve.
-fn publish_next_index() {
+/// One of the store's next publishes (cell_contract_store `--next-flows` and
+/// `--next-active`): its index in the place of the one the relays serve.
+pub(super) fn publish_index(seq: u64) {
     use std::env::var;
     let store = std::path::PathBuf::from(var("CELL_CONTRACT_STORE_DIR").expect("the store"));
     let channel = var("FLOWS_CHANNEL").expect("the store's channel");
-    let next = store.join("next").join(&channel).join("index.json");
+    let next = store
+        .join("next")
+        .join(seq.to_string())
+        .join(&channel)
+        .join("index.json");
     std::fs::rename(&next, store.join(&channel).join("index.json"))
         .unwrap_or_else(|e| panic!("publish {}: {e}", next.display()));
-    eprintln!(">>> {CHECK}: the store's second index is published");
+    eprintln!(">>> {CHECK}: the store's index {seq} is published");
 }
 
 /// Runs `case` to its end: its name when it failed. The panic is printed as
@@ -1231,7 +1236,7 @@ async fn real_cell_disputes() {
     }
     let image = var("CELL_CONTRACT_FORWARD_IMAGE").expect("the cells' image");
     let files = var("CELL_CONTRACT_COMPOSE_FILES").expect("compose files");
-    publish_next_index();
+    publish_index(2);
     swap_cells(CHECK, "the second index", &image, &files, true);
     let (h, http) = contract_gateway();
     all_cells_ready(CHECK, &http, "the second index").await;
@@ -1360,6 +1365,9 @@ async fn real_cell_disputes() {
             "{RB}: this cell version has a rollback ref, but run.sh gave no rollback cells"
         );
         eprintln!(">>> {RB}: disputed refusals NOT CHECKED: no rollback cells");
+        if engine_25_found() {
+            a_version_is_taken_back(&h, &files).await;
+        }
         return;
     };
     let engine: u32 = var("CELL_CONTRACT_ROLLBACK_ENGINE")
@@ -1453,4 +1461,8 @@ async fn real_cell_disputes() {
         from_engine_22(&other, plain).await;
     }
     eprintln!(">>> {RB}: disputed refusals passed");
+    // Last: it publishes over the second index.
+    if engine_25_found() {
+        a_version_is_taken_back(&h, &files).await;
+    }
 }

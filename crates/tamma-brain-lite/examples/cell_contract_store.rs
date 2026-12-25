@@ -7,7 +7,7 @@
 //! ```text
 //! cell_contract_store build --flows <dir> --out <dir> --channel <channel>
 //!     [--prompts <dir>] [--max-engine <n>] [--disable <flow-id>]...
-//!     [--next-flows <dir>]
+//!     [--next-flows <dir> | --next-active <flow-id>@<x.y.z>]...
 //! cell_contract_store serve --store <dir> --listen <addr>
 //! ```
 //!
@@ -17,11 +17,14 @@
 //!   `--prompts` adds the prompt files `<dir>/<role>/<action>.md` (and
 //!   `<role>/_system.md`), listed under the index's `prompts` (Tamma engine
 //!   13). `--max-engine` leaves out the flows that need a newer cell engine,
-//!   so a cell under test skips none of the store's flows. `--next-flows` also
-//!   signs, with the same key, the index of the store's next publish (`seq` 2):
-//!   the flows and versions of that folder beside the others, the newest
-//!   version of each the active one. It goes to `next/<channel>/index.json`,
-//!   which no relay serves; a test publishes it by putting it in the place of
+//!   so a cell under test skips none of the store's flows.
+//!   Each `--next-flows` and `--next-active` also signs, with the same key, the
+//!   index of one more publish, in the order given (`seq` 2, 3, ...), on top of
+//!   the ones before. `--next-flows` adds the flows and versions of a folder,
+//!   the newest version of each flow the active one. `--next-active` takes an
+//!   older version as a flow's active one, for that publish only: every version
+//!   stays listed. The index goes to `next/<seq>/<channel>/index.json`, which no
+//!   relay serves; a test publishes it by putting it in the place of
 //!   `<channel>/index.json`. The files it lists are in the channel from the
 //!   start.
 //! - `serve` answers `GET /v1/lite/flow-store/<channel>/<key>` from that folder
@@ -55,7 +58,7 @@ const TARGET: &str = "brain";
 
 fn usage() -> ! {
     eprintln!(
-        "usage: cell_contract_store build --flows <dir> --out <dir> --channel <channel> [--prompts <dir>] [--max-engine <n>] [--disable <flow-id>]... [--next-flows <dir>]\n       cell_contract_store serve --store <dir> --listen <addr>"
+        "usage: cell_contract_store build --flows <dir> --out <dir> --channel <channel> [--prompts <dir>] [--max-engine <n>] [--disable <flow-id>]... [--next-flows <dir> | --next-active <flow-id>@<x.y.z>]...\n       cell_contract_store serve --store <dir> --listen <addr>"
     );
     std::process::exit(2)
 }
@@ -66,9 +69,20 @@ fn main() {
     let Some((command, rest)) = args.split_first() else {
         usage()
     };
+    let mut next = Vec::new();
     let mut it = rest.iter();
     while let Some(flag) = it.next() {
         let Some(value) = it.next() else { usage() };
+        match flag.as_str() {
+            "--next-flows" => next.push(Next::Flows(Path::new(value))),
+            "--next-active" => {
+                let Some((id, version)) = value.split_once('@') else {
+                    usage()
+                };
+                next.push(Next::Active(id, version));
+            }
+            _ => {}
+        }
         opts.entry(flag.as_str()).or_default().push(value.as_str());
     }
     let one = |name: &str| -> &str {
@@ -98,9 +112,9 @@ fn main() {
                 channel: one("--channel"),
                 disabled: &disabled,
                 max_engine,
+                active: None,
             };
-            let next = optional("--next-flows").map(Path::new);
-            let files = build_stores(&store, next, &key).unwrap_or_else(|e| {
+            let files = build_stores(&store, &next, &key).unwrap_or_else(|e| {
                 eprintln!("cell_contract_store build: {e}");
                 std::process::exit(1)
             });
@@ -133,6 +147,16 @@ struct Store<'a> {
     disabled: &'a [&'a str],
     /// Flows that need a newer engine (`requires.engine` `>=N`) are left out.
     max_engine: Option<u32>,
+    /// The flow whose active version is this one, not its newest.
+    active: Option<(&'a str, &'a str)>,
+}
+
+/// What one more publish changes.
+enum Next<'a> {
+    /// The flows and versions of a folder are there too.
+    Flows(&'a Path),
+    /// This version of a flow is its active one.
+    Active(&'a str, &'a str),
 }
 
 /// The `N` of a flow's `requires.engine` (`>=N`).
@@ -140,28 +164,36 @@ fn engine_of(requires: &str) -> Option<u32> {
     requires.strip_prefix(">=")?.parse().ok()
 }
 
-/// The store, and with `next` the index of its next publish beside it
-/// (`next/<channel>/index.json`), with the files only that one lists.
+/// The store, and beside it the index of each publish in `next`
+/// (`next/<seq>/<channel>/index.json`), with the files only those list.
 fn build_stores(
     store: &Store<'_>,
-    next: Option<&Path>,
+    next: &[Next<'_>],
     key: &SigningKey,
 ) -> Result<BTreeMap<String, Vec<u8>>, String> {
     let mut files = build_store(store, key)?;
-    let Some(next) = next else { return Ok(files) };
     let mut flows = store.flows.to_vec();
-    flows.push(next);
-    let published = Store {
-        flows: &flows,
-        seq: store.seq + 1,
-        ..*store
-    };
     let index = format!("{}/{INDEX_FILE}", store.channel);
-    for (name, bytes) in build_store(&published, key)? {
-        if name == index {
-            files.insert(format!("next/{name}"), bytes);
-        } else {
-            files.insert(name, bytes);
+    for (seq, next) in (store.seq + 1..).zip(next) {
+        let active = match *next {
+            Next::Flows(dir) => {
+                flows.push(dir);
+                None
+            }
+            Next::Active(id, version) => Some((id, version)),
+        };
+        let published = Store {
+            flows: &flows,
+            seq,
+            active,
+            ..*store
+        };
+        for (name, bytes) in build_store(&published, key)? {
+            if name == index {
+                files.insert(format!("next/{seq}/{name}"), bytes);
+            } else {
+                files.insert(name, bytes);
+            }
         }
     }
     Ok(files)
@@ -239,6 +271,13 @@ fn build_store(store: &Store<'_>, key: &SigningKey) -> Result<BTreeMap<String, V
             flow["enabled"] = json!(false);
         }
         index_flows.insert(id, flow);
+    }
+    if let Some((id, version)) = store.active {
+        let flow = index_flows
+            .get_mut(id)
+            .filter(|f| f["versions"].get(version).is_some())
+            .ok_or(format!("--next-active {id}@{version}: no such version"))?;
+        flow["active"] = json!(version);
     }
     for id in disabled {
         if !index_flows.contains_key(*id) {
@@ -502,6 +541,7 @@ mod tests {
             channel: "staging",
             disabled,
             max_engine: None,
+            active: None,
         }
     }
 
@@ -624,13 +664,13 @@ mod tests {
         let roots = [dir.path()];
         let store = plain(&roots, &["off"]);
         let alone = build_store(&store, &key).expect("store");
-        let files = build_stores(&store, Some(next.path()), &key).expect("stores");
+        let files = build_stores(&store, &[Next::Flows(next.path())], &key).expect("stores");
         assert_eq!(payload(&files), payload(&alone));
         for (name, bytes) in &alone {
             assert_eq!(&files[name], bytes, "{name}");
         }
         let trusted = [(TEST_KEY_ID.to_string(), key.verifying_key())];
-        let index = &files["next/staging/index.json"];
+        let index = &files["next/2/staging/index.json"];
         let t = verify_index(index, &trusted, TARGET, "staging").expect("verifies");
         assert_eq!(t.index.seq, 2);
         let p = payload_of(index);
@@ -645,7 +685,47 @@ mod tests {
             }
         }
         // The same version in both folders is a mistake.
-        assert!(build_stores(&store, Some(dir.path()), &key).is_err());
+        assert!(build_stores(&store, &[Next::Flows(dir.path())], &key).is_err());
+    }
+
+    /// `--next-active` takes a version back for one publish: the index still
+    /// lists it, and the publish after it has the newest one active again.
+    #[test]
+    fn a_later_index_takes_a_version_back() {
+        let key = SigningKey::from_bytes(&[7; 32]);
+        let dir = flows();
+        let folder = |version: &str| {
+            let d = tempfile::tempdir().expect("tmp");
+            std::fs::create_dir_all(d.path().join("child")).expect("dir");
+            std::fs::write(
+                d.path().join("child").join(format!("{version}.json")),
+                json!({"definitionId": "child", "requires": {"engine": ">=2"}}).to_string(),
+            )
+            .expect("write");
+            d
+        };
+        let (added, copy) = (folder("1.1.0"), folder("1.1.1"));
+        let roots = [dir.path()];
+        let store = plain(&roots, &[]);
+        let next = [
+            Next::Flows(added.path()),
+            Next::Active("child", "1.0.0"),
+            Next::Flows(copy.path()),
+        ];
+        let files = build_stores(&store, &next, &key).expect("stores");
+        let trusted = [(TEST_KEY_ID.to_string(), key.verifying_key())];
+        for (seq, active, versions) in [(2, "1.1.0", 2), (3, "1.0.0", 2), (4, "1.1.1", 3)] {
+            let index = &files[&format!("next/{seq}/staging/index.json")];
+            let t = verify_index(index, &trusted, TARGET, "staging").expect("verifies");
+            assert_eq!(t.index.seq, seq);
+            let child = &payload_of(index)["flows"]["child"];
+            assert_eq!(child["active"], active, "{seq}");
+            let listed = child["versions"].as_object().expect("versions").len();
+            assert_eq!(listed, versions, "{seq}");
+        }
+        for (id, version) in [("child", "1.2.0"), ("nope", "1.0.0")] {
+            assert!(build_stores(&store, &[Next::Active(id, version)], &key).is_err());
+        }
     }
 
     /// The relay answers a request signed with its key, as the cell signs
