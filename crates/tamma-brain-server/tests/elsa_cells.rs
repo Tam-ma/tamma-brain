@@ -6341,7 +6341,8 @@ async fn index_in_use(check: &str, files: &str, seq: Option<u64>) {
     });
     for (svc, _) in CONTRACT_CELLS {
         let mut in_use = false;
-        for _ in 0..60 {
+        // A running cell looks once a minute (run.sh).
+        for _ in 0..100 {
             if cell_log(files, svc)
                 .lines()
                 .any(|l| l.contains(&index) && l.contains("in use"))
@@ -19589,3 +19590,7 @@ mod real_engine24;
 // Tamma engine 25 on the real cells (real_cell_disputes).
 #[path = "elsa_cells/real_engine25.rs"]
 mod real_engine25;
+
+// A flow version taken back while its runs are open (real_cell_disputes).
+#[path = "elsa_cells/real_way_back.rs"]
+mod real_way_back;

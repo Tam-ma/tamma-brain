@@ -16,6 +16,7 @@ import json, os, sys
 
 OUT = os.path.dirname(os.path.abspath(__file__))
 NEXT = os.path.join(os.path.dirname(OUT), "flows-next")
+BACK = os.path.join(os.path.dirname(OUT), "flows-back")
 CATALOG_FILE = os.path.join(sys.argv[1], "apps/tamma-elsa/flows/brain/catalog/activity-catalog.json")
 STORAGE = "Elsa.Workflows.WorkflowInstanceStorageDriver, Elsa.Workflows.Core"
 
@@ -383,3 +384,10 @@ write(commit_flow("commit-notes", 24, nothing_to_do={"goto": "report"}), NEXT)
 # other one, and every older cell, keeps 1.0.0.
 write(desktop("desktop-requirements", "DesktopRequirements", {"untilAnswered": True, "maxChangeRounds": 1},
               engine=25, version="1.1.0"), NEXT)
+
+# --- ../flows-back: a version is taken back (real_way_back.rs) ---------------------------------
+# 1.1.0 of the requirements flow, taken back as the flows repo does it: a new version with exactly
+# what 1.0.0 has, which says so.
+back = desktop("desktop-requirements", "DesktopRequirements", version="1.1.1")
+back["customProperties"]["tamma:rollbackOf"] = "1.0.0"
+write(back, BACK)

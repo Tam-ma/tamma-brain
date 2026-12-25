@@ -921,6 +921,18 @@ takes this since #142, before the cells move; a cell of engine 24 ignores both.
   which refuses it (`needs_newer_cell`). A client that declares the capability there gets 1.0.0, and
   `settled_by` changes nothing.
 
+**Taking a flow version back.** A published file never changes, so a version is taken back by a
+later index. A cell knows two ways, and takes either at its next look at the store
+(`TAMMA_BRAIN_FLOWS_REFRESH_MINUTES`, 5 in production), without a restart:
+
+* A new version with the content of the older one and `tamma:rollbackOf`. The flows repo does
+  this. New starts get the new version.
+* The older version as the flow's `active` one again. A cell uses no version above `active`.
+
+A run that is open stays on the version it started on: it finishes, or is cancelled, as before.
+`"enabled": false` is not a way back: it switches off every version of the flow. CI checks both ways
+on running cells, with open runs of 1.1.0 (`real_way_back.rs`, `flows-back`).
+
 **Only known capabilities reach a cell.** The gateway sends a cell, on a start and on the
 catalog request, only the client's capabilities that it knows itself (`KNOWN_CAPABILITIES`),
 whether they came in the body or the `x-tamma-client-capabilities` header. A cell newer than
