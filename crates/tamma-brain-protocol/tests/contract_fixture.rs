@@ -1706,6 +1706,45 @@ fn an_orchestrator_option_round_trips_and_is_a_boolean() {
     round_trips::<RespondRequest>("waits.answer_by_orchestrator", &answer);
 }
 
+/// Engine 26: "Change something first" at an approval, the step that does the
+/// work again and its receipt.
+#[test]
+fn a_change_before_an_approval_round_trips() {
+    use tamma_brain_protocol::internal::{InternalAwaitHuman, InternalStep};
+    use tamma_brain_protocol::{step_capabilities, RespondRequest, StepReceipt};
+    let f = fixture();
+    let step = items(&f, "steps")
+        .iter()
+        .find(|s| s["rework"]["wait_id"] == "wait-push-7")
+        .expect("a step with rework");
+    round_trips::<InternalStep>("rework", step);
+    let extras = serde_json::from_value::<InternalStep>(step.clone())
+        .expect("step")
+        .extras;
+    assert_eq!(step_capabilities(&extras, &[]), ["approval_changes"]);
+    let wait = f["waits"]["kinds"]
+        .as_array()
+        .expect("kinds")
+        .iter()
+        .find(|w| w["wait_id"] == step["rework"]["wait_id"])
+        .expect("its approval");
+    round_trips::<InternalAwaitHuman>("approval", wait);
+    let option = &wait["options"][1];
+    assert_eq!(
+        option,
+        &serde_json::json!({"id": "request_changes", "label": "Change something first"})
+    );
+    let mut answer = f["waits"]["answer_request_changes"].clone();
+    assert_eq!(answer["wait_id"], wait["wait_id"]);
+    answer["run_token"] = Value::from("v1.sample-token");
+    round_trips::<RespondRequest>("waits.answer_request_changes", &answer);
+    let unchanged = items(&f, "receipts")
+        .iter()
+        .find(|r| r["changed"] == false)
+        .expect("a receipt of nothing changed");
+    round_trips::<StepReceipt>("unchanged", unchanged);
+}
+
 /// Tamma #893: `nothing_to_do` is an outcome of its own and round-trips; the
 /// list of outcomes stays closed.
 #[test]

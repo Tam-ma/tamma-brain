@@ -152,6 +152,53 @@ impl FromRequestParts<AppState> for SeatGate {
     }
 }
 
+/// Fully authenticated seat + registered device, together with the seat
+/// bearer's expiry (`bearer_exp_ms`) so routes that may wait for a closed pool
+/// can re-check authorization after an actual wait without consuming a second
+/// rate-limit token or DPoP proof.
+pub struct WaitAuthed {
+    pub ctx: AuthContext,
+    pub bearer_exp_ms: u64,
+}
+
+impl FromRequestParts<AppState> for WaitAuthed {
+    type Rejection = ApiError;
+
+    async fn from_request_parts(parts: &mut Parts, st: &AppState) -> Result<Self, Self::Rejection> {
+        Self::run(st, parts)
+    }
+}
+
+impl WaitAuthed {
+    fn run(st: &AppState, parts: &Parts) -> Result<Self, ApiError> {
+        let gate = SeatGate::run(st, parts)?;
+        let now = st.now();
+        let proof = header_str(parts, DPOP_HEADER);
+        match st.auth.verify_device(
+            &gate.claims,
+            &gate.bearer,
+            proof,
+            parts.method.as_str(),
+            parts.uri.path(),
+            now,
+        ) {
+            Ok(ctx) => Ok(WaitAuthed {
+                ctx,
+                bearer_exp_ms: gate.claims.exp.saturating_mul(1000),
+            }),
+            Err(e) => {
+                st.metrics.auth_failure();
+                let key = seat_key(&gate.claims.tid, &gate.claims.sub);
+                if let Err(ms) = st.anomaly.record(&key, Signal::AuthFailure, now) {
+                    st.metrics.anomaly_blocked();
+                    return Err(ApiError::rate_limited(ms));
+                }
+                Err(e.into())
+            }
+        }
+    }
+}
+
 /// Fully authenticated seat + registered device.
 pub struct Authed(pub AuthContext);
 
@@ -165,28 +212,7 @@ impl FromRequestParts<AppState> for Authed {
 
 impl Authed {
     fn run(st: &AppState, parts: &Parts) -> Result<Self, ApiError> {
-        let gate = SeatGate::run(st, parts)?;
-        let now = st.now();
-        let proof = header_str(parts, DPOP_HEADER);
-        match st.auth.verify_device(
-            &gate.claims,
-            &gate.bearer,
-            proof,
-            parts.method.as_str(),
-            parts.uri.path(),
-            now,
-        ) {
-            Ok(ctx) => Ok(Authed(ctx)),
-            Err(e) => {
-                st.metrics.auth_failure();
-                let key = seat_key(&gate.claims.tid, &gate.claims.sub);
-                if let Err(ms) = st.anomaly.record(&key, Signal::AuthFailure, now) {
-                    st.metrics.anomaly_blocked();
-                    return Err(ApiError::rate_limited(ms));
-                }
-                Err(e.into())
-            }
-        }
+        WaitAuthed::run(st, parts).map(|a| Authed(a.ctx))
     }
 }
 

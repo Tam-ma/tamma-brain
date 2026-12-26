@@ -37,7 +37,11 @@ use tamma_brain_protocol::{
     GATEWAY_CAPABILITIES_HEADER,
 };
 use tamma_brain_server::{
-    backend::ElsaCellSettings, build_router, state::ReadinessCheck, AppState, BrainSettings,
+    backend::ElsaCellSettings,
+    build_router,
+    client_version::PlainVersion,
+    state::{ClosedPoolWaitConfig, ReadinessCheck},
+    AppState, BrainSettings,
 };
 use tower::ServiceExt;
 
@@ -67,6 +71,11 @@ pub struct Options {
     /// Read the wall clock instead of the controllable one. For tests against
     /// real cells, which refuse signatures older than their freshness window.
     pub live_clock: bool,
+    /// Lowest supported Tamma Desktop version (`None` = off).
+    pub min_desktop_version: Option<PlainVersion>,
+    /// Closed-pool wait policy (off by default in the test harness so existing
+    /// offline-cell tests return `503` immediately).
+    pub closed_pool_wait: ClosedPoolWaitConfig,
 }
 
 /// Key material every replica of one deployment shares. Generated at runtime.
@@ -112,6 +121,11 @@ impl Default for Options {
             idempotency: None,
             github: tamma_brain_server::github::GitHubSettings::unconfigured(),
             live_clock: false,
+            min_desktop_version: None,
+            closed_pool_wait: ClosedPoolWaitConfig {
+                max_wait: std::time::Duration::ZERO,
+                ..ClosedPoolWaitConfig::default()
+            },
         }
     }
 }
@@ -230,6 +244,8 @@ impl Harness {
             cells: opts.cells,
             readiness,
             github: opts.github,
+            min_desktop_version: opts.min_desktop_version,
+            closed_pool_wait: opts.closed_pool_wait,
         });
         let h = Self {
             router: build_router(state.clone()),
@@ -336,7 +352,7 @@ impl Harness {
         if path.starts_with("/v1/workflows/") {
             assert_eq!(
                 lists,
-                ["refusal_tool_hash,requirements_settled_by,open_runs,step_waits_for_person,continue_run"],
+                ["refusal_tool_hash,requirements_settled_by,open_runs,step_waits_for_person,continue_run,approval_changes"],
                 "{path}: HTTP {status}"
             );
         } else {

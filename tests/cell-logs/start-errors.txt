@@ -1,0 +1,15 @@
+saas-cell-1  | [09:59:58 ERR] analytics.rollup.disabled_missing_data_seam missing=IDbContextFactory<ControlPlaneDbContext> — without the control-plane context factory not even the platform-wide rollup can run, so every dispatch would fault immediately. Compose it on this host or set HourlyAnalyticsRollup:Enabled=false.
+saas-cell-1  | [09:59:59 ERR] Unknown startup hiccup: FAKE-unknown-start-text must-not-print
+saas-cell-1  | [10:00:00 INF] Now listening on: http://[::]:8080
+saas-cell-1  | [10:00:00 INF] Application started. Press Ctrl+C to shut down.
+saas-cell-1  | [10:00:01 FTL] adl.loop.stalled — no live adl-orchestrator instance for 15m (threshold 10m). The autonomous loop has STOPPED.
+saas-cell-1  | [10:00:02 FTL] adl.loop.rearm_skipped reason=FAKE-reason — the loop stays DOWN until a human acts.
+saas-cell-1  | [10:00:03 FTL] adl.loop.rearm_failed — the autonomous loop is STOPPED and could not be restarted.
+saas-cell-1  | [10:00:04 ERR] adl.cycle.orphaned instance=FAKE-instance definition=issue-cycle strandedMinutes=45 — the host died inside a non-durable agent wait; terminating so the cycle stops holding a concurrency slot.
+saas-cell-1  | [10:00:05 ERR] Failed to terminate orphaned instance FAKE-instance
+saas-cell-1  | [10:00:06 ERR] Scheduled task FAKE-job failed (InvalidOperationException); it will be tried again
+saas-cell-1  | [10:00:07 ERR] pg.advisory_lock.connection_string_malformed site=FAKE-site — the configured control-plane connection string cannot be parsed by Npgsql
+saas-cell-1  | [10:00:08 ERR] pg.advisory_lock.lost site=FAKE-site key=FAKE-key — ABORTING the guarded work
+saas-cell-1  | [10:00:09 ERR] Note: analytics.rollup.disabled_missing_data_seam must-not-print
+saas-cell-1  | [10:00:10 ERR] Scheduled task TenantCleanupRequestedTrigger failed (TimeoutException)
+saas-cell-1  | [10:00:11 ERR] Scheduled task x failed (

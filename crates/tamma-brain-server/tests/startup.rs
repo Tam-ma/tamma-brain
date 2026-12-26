@@ -88,3 +88,31 @@ fn it_serves_elsa_cells_and_nothing_else() {
     // A gateway that could reach no cell does not start.
     assert_eq!(version(&[]), None);
 }
+
+#[test]
+fn min_desktop_version_setting_rejects_bad_values_and_allows_empty_or_xyz() {
+    let cell_key = key(4);
+    let base = ("TAMMA_BRAIN_CELL_KEY_DESKTOP", cell_key.as_str());
+
+    // Empty = off (starts).
+    assert!(version(&[base, ("TAMMA_BRAIN_MIN_DESKTOP_VERSION", "")]).is_some());
+    // Valid x.y.z (starts).
+    assert!(version(&[base, ("TAMMA_BRAIN_MIN_DESKTOP_VERSION", "0.1.69")]).is_some());
+
+    // Non-x.y.z values fail at startup.
+    for bad in [
+        "not-a-version",
+        "0.1",
+        "0.1.69.1",
+        "0.1.69-dev",
+        "0.1.69+build",
+        "v0.1.69",
+        "01.2.3",
+    ] {
+        assert_eq!(
+            version(&[base, ("TAMMA_BRAIN_MIN_DESKTOP_VERSION", bad)]),
+            None,
+            "expected startup failure for `{bad}`"
+        );
+    }
+}
