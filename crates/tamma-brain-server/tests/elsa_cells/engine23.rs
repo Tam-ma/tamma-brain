@@ -381,11 +381,11 @@ async fn a_changed_receipt_after_a_lost_answer_leaves_a_root_run_without_a_token
     assert_eq!(events.status, StatusCode::OK, "{}", events.body);
     assert!(events.body.get("run_token").is_none(), "{}", events.body);
 
-    // Past the replay window the stored answer is gone: both receipts are
-    // stale, and once the step's token has expired they are a `401`.
+    // Past the replay window the stored answer is gone: both receipts stay
+    // `409 stale_step`, also past an hour (cell step tokens do not expire on age).
     for (minutes, status, code) in [
         (16, StatusCode::CONFLICT, "stale_step"),
-        (60, StatusCode::UNAUTHORIZED, "run_token_expired"),
+        (60, StatusCode::CONFLICT, "stale_step"),
     ] {
         t.h.advance(minutes * 60_000);
         let owner = owner.refreshed();
