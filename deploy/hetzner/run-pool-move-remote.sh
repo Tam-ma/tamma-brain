@@ -20,6 +20,8 @@ ACCEPT_UNCLEAN="$5"
 [[ "$ACTION" =~ ^(upgrade|restore|reset_empty)$ ]] || { echo "invalid action" >&2; exit 2; }
 [[ "$POOL" =~ ^(desktop|saas)$ ]] || { echo "invalid pool" >&2; exit 2; }
 [[ "$ACCEPT_UNCLEAN" =~ ^(0|1)$ ]] || { echo "invalid accept_unclean_stop" >&2; exit 2; }
+RUN_MIGRATE_ONLY="${RUN_MIGRATE_ONLY:-0}"
+[[ "$RUN_MIGRATE_ONLY" =~ ^(0|1)$ ]] || { echo "invalid RUN_MIGRATE_ONLY" >&2; exit 2; }
 
 DEPLOY_DIR="${TAMMA_DEPLOY_DIR:-/opt/tamma-brain/deploy}"
 STATE_DIR="${TAMMA_STATE_DIR:-/opt/tamma-brain/upgrade-state}"
@@ -66,4 +68,5 @@ exec env \
   TARGET_IMAGE="$TARGET_IMAGE" \
   STATE_DIR="$STATE_DIR" \
   ACCEPT_UNCLEAN_STOP="$ACCEPT_UNCLEAN" \
+  RUN_MIGRATE_ONLY="$RUN_MIGRATE_ONLY" \
   bash "${DEPLOY_DIR}/upgrade-cell-pool.sh" "$ACTION" docker-compose.cells.yml "${PROFILES[@]}" -- "$POOL"

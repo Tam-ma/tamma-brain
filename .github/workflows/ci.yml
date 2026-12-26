@@ -469,3 +469,33 @@ jobs:
         env:
           ELSA_RELEASED_DIR: elsa-released
         run: tests/cell-upgrade/rehearse.sh
+
+  # Real end-to-end Elsa 3.5.3 -> 3.11.3 upgrade & restore rehearsal using the
+  # exact same deploy wrapper/script, PostgreSQL 16, shared Redis 7.4, and real
+  # gateway. Checks out both public Tam-ma/tamma commits directly (no GHCR
+  # publish or PAT needed) and builds both images with the same test store key.
+  elsa-311-upgrade-rehearsal:
+    name: Elsa 3.5.3 -> 3.11.3 upgrade & restore rehearsal
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/checkout@v4
+        with:
+          repository: Tam-ma/tamma
+          ref: 6ddd6c0feb22758234daa322f442d2be3559a416
+          path: elsa-old
+          sparse-checkout: apps/tamma-elsa
+      - uses: actions/checkout@v4
+        with:
+          repository: Tam-ma/tamma
+          ref: 5fd5159cec3a4bfdac2da2f7b340ac2975467e67
+          path: elsa-new
+          sparse-checkout: apps/tamma-elsa
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Rehearse 3.5.3 -> 3.11.3 upgrade, all 7 saved-run kinds, 3.5.3 restore, and reset_empty
+        env:
+          ELSA_OLD_DIR: elsa-old
+          ELSA_NEW_DIR: elsa-new
+        run: tests/cell-upgrade/rehearse.sh

@@ -21,6 +21,8 @@ SSH_PORT="$7"
 SSH_DIR="$8"
 
 : "${ADMIN_TOKEN:?ADMIN_TOKEN is required}"
+RUN_MIGRATE_ONLY="${RUN_MIGRATE_ONLY:-0}"
+[[ "$RUN_MIGRATE_ONLY" =~ ^(0|1)$ ]] || { echo "::error::Invalid RUN_MIGRATE_ONLY." >&2; exit 2; }
 SSH_BIN="${SSH_BIN:-ssh}"
 SCP_BIN="${SCP_BIN:-scp}"
 REMOTE_DEPLOY_DIR="${REMOTE_DEPLOY_DIR:-/opt/tamma-brain/deploy}"
@@ -56,7 +58,7 @@ trap 'rm -f "$out_file"' EXIT
 
 rc=0
 printf '%s' "$ADMIN_TOKEN" | "$SSH_BIN" -p "$SSH_PORT" "${COMMON_SSH_OPTS[@]}" -o ConnectTimeout=15 "$TARGET" \
-  "bash '${REMOTE_DEPLOY_DIR}/run-pool-move-remote.sh' '${OP_ID}' '${ACTION}' '${POOL}' '${IMAGE_TAG}' '${ACCEPT_UNCLEAN}'" \
+  "RUN_MIGRATE_ONLY='${RUN_MIGRATE_ONLY}' bash '${REMOTE_DEPLOY_DIR}/run-pool-move-remote.sh' '${OP_ID}' '${ACTION}' '${POOL}' '${IMAGE_TAG}' '${ACCEPT_UNCLEAN}'" \
   | tee "$out_file" || rc=$?
 
 if [ "$rc" -ne 0 ]; then

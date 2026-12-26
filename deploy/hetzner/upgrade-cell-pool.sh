@@ -35,6 +35,7 @@ if [ "$ADMIN_TOKEN_FD" = "0" ]; then exec </dev/null; else exec {ADMIN_TOKEN_FD}
 GATEWAY_URL="${GATEWAY_URL:-http://127.0.0.1:8080}"
 STATE_DIR="${STATE_DIR:-${COMPOSE_DIR}/.upgrade-state}"
 ACCEPT_UNCLEAN_STOP="${ACCEPT_UNCLEAN_STOP:-0}"
+RUN_MIGRATE_ONLY="${RUN_MIGRATE_ONLY:-0}"
 MIN_FREE_MIB="${MIN_FREE_MIB:-512}"
 CLOSED_WARN_SECONDS="${CLOSED_WARN_SECONDS:-90}"
 STOP_TIMEOUT="${STOP_TIMEOUT:-60}"
@@ -294,12 +295,17 @@ SQL
     fi
   fi
 
-  # Step 6a: set image & optional pool switch file, start both cells together.
+  # Step 6a: set image & optional pool switch file, optional migrate-only pass, start both cells together.
   assert_pool_stopped
   set_env_kv "TAMMA_ELSA_${POOL_UPPER}_IMAGE" "$NEW_IMAGE" || fail_stop "update_env" "Could not update pool image in .env."
   if [ "$NEW_RESUME" = "true" ] || [ "$NEW_RESUME" = "false" ]; then
     atomic_write "$POOL_ENV_FILE" "$(printf 'TAMMA_BRAIN_CELL_RESUME_UNCLAIMED=%s\n' "$NEW_RESUME")" || fail_stop "update_switch" "Could not write ${POOL_ENV_FILE}."
   else rm -f "$POOL_ENV_FILE" || fail_stop "update_switch" "Could not remove ${POOL_ENV_FILE}."; fi
+  if [ "$MOVE_ACTION" = "upgrade" ] && [ "$RUN_MIGRATE_ONLY" = "1" ]; then
+    echo ">>> [${POOL}] Running one-shot schema migration (TAMMA_MIGRATE_ONLY=true)"
+    "${DC[@]}" run --rm --no-deps -T -e TAMMA_MIGRATE_ONLY=true "$CELL1" </dev/null >>"$DETAIL_LOG" 2>&1 \
+      || fail_stop "migrate_only" "Schema migration (TAMMA_MIGRATE_ONLY=true) failed. Run restore (no image tag needed) or reset_empty."
+  fi
   echo ">>> [${POOL}] Starting ${CELL1} and ${CELL2} together"
   if [ "${TEST_KILL_AT:-}" = "after_one_started" ]; then
     "${DC[@]}" up -d --wait --wait-timeout "$WAIT_TIMEOUT" "$CELL1" </dev/null >>"$DETAIL_LOG" 2>&1 || fail_stop "start_cells" "Failed starting ${CELL1}."

@@ -46,9 +46,8 @@ grep -q 'required: false' "$compose"          || fail "compose env_file missing 
 if grep -q 'TAMMA_BRAIN_CELL_RESUME_UNCLAIMED' "$compose"; then
   fail "compose must not add TAMMA_BRAIN_CELL_RESUME_UNCLAIMED directly (changes config hash)"
 fi
-if grep -q 'TAMMA_MIGRATE_ONLY' "$compose" "$upgrade" "$wf"; then
-  fail "migrate-only hook must stay out of PR A"
-fi
+grep -q 'TAMMA_MIGRATE_ONLY=true' "$upgrade" || fail "upgrade-cell-pool.sh missing optional TAMMA_MIGRATE_ONLY=true hook"
+grep -q 'pool_upgrade_migrate_only:' "$wf"   || fail "deploy-hetzner.yml missing pool_upgrade_migrate_only input"
 if grep -q 'docker events' "$upgrade"; then
   fail "upgrade-cell-pool.sh must not look back at docker events"
 fi
@@ -184,12 +183,12 @@ hdr="$(cat || true)"
 grep -q 'Authorization: Bearer test-admin-secret' <<<"$hdr" || { echo "missing token" >&2; exit 22; }
 printf '%s %s %s\n' "$method" "$url" "$body" >> "$STUB_LOG"
 if [[ "$url" == */v1/admin/cells/offline ]]; then
-  cid="$(sed -n 's/.*"cell_id":"\([^"]*\)".*/\1/p' <<<"$body")"
+  cid="$(sed -n 's/.*"cell_id": *"\([^"]*\)".*/\1/p' <<<"$body")"
   echo "offline" > "$STUB_DIR/status.$cid"
   printf '{"ok":true}\n'; exit 0
 fi
 if [[ "$url" == */v1/admin/cells/register ]]; then
-  cid="$(sed -n 's/.*"cell_id":"\([^"]*\)".*/\1/p' <<<"$body")"
+  cid="$(sed -n 's/.*"cell_id": *"\([^"]*\)".*/\1/p' <<<"$body")"
   if [ "${STUB_HALF_REOPEN:-0}" = "1" ] && [ "$cid" = "desktop-cell-2" ]; then exit 22; fi
   echo "active" > "$STUB_DIR/status.$cid"
   printf '{"ok":true}\n'; exit 0
@@ -245,7 +244,7 @@ case "$cmd" in
     sub="${1:-}"; shift || true
     printf 'compose %s %s\n' "$sub" "$*" >> "$STUB_LOG"
     case "$sub" in
-      config|stop|up) exit 0 ;;
+      config|stop|up|run) exit 0 ;;
       ps) echo "cid-stub"; exit 0 ;;
       exec) printf '{"ready":true}\n'; exit 0 ;;
     esac
@@ -253,6 +252,10 @@ case "$cmd" in
 esac
 STUB
 chmod +x "$stub/u/bin/curl" "$stub/u/bin/docker"
+if ! command -v flock >/dev/null 2>&1; then
+  printf '#!/usr/bin/env bash\nexit 0\n' > "$stub/u/bin/flock"
+  chmod +x "$stub/u/bin/flock"
+fi
 
 run_u() {
   local op_id="$1" action="$2"; shift 2
@@ -271,6 +274,7 @@ run_u() {
 : > "$stub/u/log"
 out="$(run_u op-1 upgrade TARGET_IMAGE="ghcr.io/tam-ma/tamma-elsa:sha-next111" 2>&1)" || fail "happy move failed: $out"
 if grep -q '/v1/admin/cells/drain' "$stub/u/log"; then fail "must NEVER call /drain"; fi
+if grep -q 'TAMMA_MIGRATE_ONLY=true' "$stub/u/log"; then fail "migrate-only ran when RUN_MIGRATE_ONLY=0"; fi
 grep -q '^compose up -d --wait --wait-timeout 2 desktop-cell-1 desktop-cell-2$' "$stub/u/log" || fail "did not start both cells together"
 grep -q '^POOL_MOVE_DONE action=upgrade pool=desktop tag=sha-next111$' <<<"$out" || fail "missing POOL_MOVE_DONE"
 grep -q '^TAMMA_BRAIN_CELL_RESUME_UNCLAIMED=true$' "$stub/u/pool-desktop.env" || fail "pool-desktop.env not written"
@@ -279,6 +283,11 @@ grep -q '^TAMMA_BRAIN_CELL_RESUME_UNCLAIMED=true$' "$stub/u/pool-desktop.env" ||
 idem="$(run_u op-1 upgrade TARGET_IMAGE="ghcr.io/tam-ma/tamma-elsa:sha-next111" 2>&1)" || fail "same OP_ID failed: $idem"
 grep -q '^POOL_MOVE_DONE action=upgrade pool=desktop tag=sha-next111$' <<<"$idem" || fail "same OP_ID missing final line"
 [ ! -s "$stub/u/log" ] || fail "same OP_ID should not have called gateway/docker again"
+
+# 5a2. RUN_MIGRATE_ONLY=1 runs one-shot TAMMA_MIGRATE_ONLY=true before starting cells on upgrade.
+: > "$stub/u/log"
+out="$(run_u op-mig upgrade TARGET_IMAGE="ghcr.io/tam-ma/tamma-elsa:sha-next112" RUN_MIGRATE_ONLY=1 2>&1)" || fail "migrate-only move failed: $out"
+grep -q '^compose run --rm --no-deps -T -e TAMMA_MIGRATE_ONLY=true desktop-cell-1$' "$stub/u/log" || fail "migrate-only did not run"
 
 # 5b. Refuse closing desktop while saas is closed (true state: was not closed).
 rc=0; out="$(run_u op-other upgrade TARGET_IMAGE="ghcr.io/tam-ma/tamma-elsa:sha-next222" STUB_SAAS_STATUS=offline 2>&1)" || rc=$?

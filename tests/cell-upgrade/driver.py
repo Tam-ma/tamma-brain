@@ -24,6 +24,9 @@ from typing import Any
 
 CAP_BASE = "optional_max_turns"
 CAP_BY_RUN_ID = "optional_max_turns, open_runs, step_waits_for_person, continue_run"
+CAP_FOR_EACH = "optional_max_turns, for_each, for_each_flows"
+CAP_CODING = "optional_max_turns, file_issue"
+CAP_REQ = "optional_max_turns, reads_stages, marked_answers, requirements_settled_by"
 
 # Single place for closed-pool request wait budget:
 # Currently 0s (gateway answers 503 CELL.UNAVAILABLE immediately). Once the
@@ -670,14 +673,467 @@ def cmd_verify_empty(gateway_url: str, key_dir: Path, state_path: Path) -> None:
     print(f">>> [reset_empty] Fresh run started and advanced -> {body['decision']['body']['stage_id']}")
 
 
+def seat_client(gateway_url: str, key_dir: Path, name: str, surface: str = "desktop") -> SeatClient:
+    issuer = key_dir / "issuer.pem"
+    dev_pem = key_dir / f"dev-{name}.pem"
+    if not dev_pem.exists():
+        gen_ed25519(dev_pem)
+    c = SeatClient(
+        gateway_url,
+        issuer,
+        dev_pem,
+        "rehearsal-tenant",
+        f"seat-{name}",
+        f"dev-{name}",
+        surface,
+    )
+    c.register_device()
+    return c
+
+
+def coding_design_receipt() -> dict[str, Any]:
+    checks = [
+        {"id": cid, "status": "done", "evidence": f"ran check for {cid}: ok"}
+        for cid in ("conventions", "error_handling", "logging", "observability", "data")
+    ]
+    return {
+        "status": "succeeded",
+        "documents": [{"kind": "plan", "sha256": sha256_hex("plan"), "byte_len": 10, "summary": "plan done"}],
+        "coding": {"checks": checks},
+    }
+
+
+def cmd_seed_elsa_runs(gateway_url: str, key_dir: Path, state_path: Path, sets_csv: str) -> None:
+    """Seed a live 3.5.3 DB through the real gateway and cells with every saved-run kind.
+
+    Each set (e.g. `upgrade`, `restore`) gets its own seat & device so wait IDs and
+    Redis position high-water marks never collide across upgrade vs restore verification.
+    `repair916` seeds a dedicated mid-step kill target for Tam-ma/tamma#916 verification.
+    """
+    sets = [s.strip() for s in sets_csv.split(",") if s.strip()]
+    state: dict[str, Any] = {"sets": {}}
+
+    # Seed SaaS control run so check-saas has a registered SaaS client too.
+    build_clients(gateway_url, key_dir)["saas"].register_device()
+
+    full_sets: list[tuple[str, SeatClient]] = []
+    for set_name in sets:
+        c = seat_client(gateway_url, key_dir, f"elsa-{set_name}")
+        bucket: dict[str, Any] = {}
+
+        if set_name == "repair916":
+            st, _, body = c.request(
+                "POST",
+                "/v1/workflows/start",
+                {"workflow_id": "desktop-issue-cycle", "issue": make_issue("Repair 916 target", ["docs"]), "protocol_version": "v2"},
+                caps=CAP_BY_RUN_ID,
+            )
+            assert_ok("seed repair916", st, body)
+            bucket["kill_deleted_bookmark"] = cursor_from_start(body)
+            state["sets"][set_name] = bucket
+            continue
+
+        # 1. Waiting for a step (catalog `plan`)
+        st, _, body = c.request(
+            "POST",
+            "/v1/workflows/start",
+            {"workflow_id": "plan", "issue": make_issue(f"Step wait ({set_name})", []), "protocol_version": "v2"},
+            caps=CAP_BY_RUN_ID,
+        )
+        assert_ok(f"seed {set_name} step_wait", st, body)
+        cur = cursor_from_start(body)
+        cur["role"] = body["directive"].get("role", "developer")
+        bucket["step_wait"] = cur
+
+        # 2. Waiting for a person (`desktop-issue-cycle` at plan-approval wait)
+        st, _, body = c.request(
+            "POST",
+            "/v1/workflows/start",
+            {"workflow_id": "desktop-issue-cycle", "issue": make_issue(f"Person wait ({set_name})", ["docs", "plan-approval"]), "protocol_version": "v2"},
+            caps=CAP_BY_RUN_ID,
+        )
+        assert_ok(f"seed {set_name} person_wait start", st, body)
+        pw = cursor_from_start(body)
+        st, _, body = c.request(
+            "POST",
+            "/v1/workflows/next-step",
+            {"run_token": pw["run_token"], "step_seq": pw["step_seq"], "stage_id": pw["stage_id"], "receipt": make_receipt(["plan"])},
+            caps=CAP_BY_RUN_ID,
+        )
+        assert_ok(f"seed {set_name} person_wait step", st, body)
+        if body["decision"]["kind"] != "await_human":
+            raise RuntimeError(f"seed {set_name} person_wait expected await_human: {redact(body)}")
+        bucket["person_wait"] = {"run_id": pw["run_id"], "run_token": body["run_token"], "wait_id": body["decision"]["body"]["wait_id"]}
+
+        # 3. Coded flow (`desktop-coding` at design)
+        st, _, body = c.request(
+            "POST",
+            "/v1/workflows/start",
+            {
+                "workflow_id": "desktop-coding",
+                "issue": make_issue(f"Coded flow ({set_name})", []),
+                "protocol_version": "v2",
+                "run_context": {"device_id": c.device_id, "thread_id": f"thread-coding-{set_name}", "origin": "chat"},
+            },
+            caps=CAP_CODING,
+        )
+        assert_ok(f"seed {set_name} coded_flow", st, body)
+        if body["directive"]["stage_id"] != "design":
+            raise RuntimeError(f"seed {set_name} coded_flow expected design stage: {redact(body)}")
+        bucket["coded_flow"] = cursor_from_start(body)
+
+        # 4. Parent waiting on subtasks (`split-work` + 2 `contract-part` children)
+        st, _, body = c.request(
+            "POST",
+            "/v1/workflows/start",
+            {"workflow_id": "split-work", "issue": make_issue(f"Parent subtasks ({set_name})", []), "protocol_version": "v2"},
+            caps=CAP_FOR_EACH,
+        )
+        assert_ok(f"seed {set_name} parent start", st, body)
+        par = cursor_from_start(body)
+        par_role = body["directive"].get("role", "developer")
+        listed = make_receipt([], executed_role=par_role)
+        listed["targets"] = 2
+        st, _, body = c.request(
+            "POST",
+            "/v1/workflows/next-step",
+            {"run_token": par["run_token"], "step_seq": par["step_seq"], "stage_id": par["stage_id"], "receipt": listed},
+            caps=CAP_FOR_EACH,
+        )
+        assert_ok(f"seed {set_name} parent spawn", st, body)
+        if body["decision"]["kind"] != "spawn_sub_workflows":
+            raise RuntimeError(f"seed {set_name} parent expected spawn_sub_workflows: {redact(body)}")
+        dec_body = body["decision"]["body"]
+        children_raw = dec_body.get("children", [])
+        if len(children_raw) != 2:
+            raise RuntimeError(f"seed {set_name} parent expected 2 children")
+        bucket["parent_subtasks"] = {
+            "parent": {
+                "run_id": par["run_id"],
+                "run_token": body["run_token"],
+                "step_seq": dec_body["step_seq"],
+                "stage_id": dec_body["stage_id"],
+            },
+            "children": [
+                {
+                    "child_run_id": ch["child_run_id"],
+                    "target": ch["target"],
+                    "run_token": ch["child_run_token"],
+                    "step_seq": ch["directive"]["step_seq"],
+                    "stage_id": ch["directive"]["stage_id"],
+                    "role": ch["directive"].get("role", "developer"),
+                }
+                for ch in children_raw
+            ],
+        }
+
+        # 5. Pinned older version (`desktop-requirements@1.0.0` stepped assess -> ask)
+        st, _, body = c.request(
+            "POST",
+            "/v1/workflows/start",
+            {
+                "workflow_id": "desktop-requirements",
+                "issue": make_issue(f"Pinned version ({set_name})", []),
+                "protocol_version": "v2",
+                "run_context": {"device_id": c.device_id, "thread_id": f"thread-req-{set_name}", "origin": "chat"},
+            },
+            caps=CAP_REQ,
+        )
+        assert_ok(f"seed {set_name} pinned_version start", st, body)
+        if body.get("workflow_version") != "1.0.0":
+            raise RuntimeError(f"seed {set_name} expected desktop-requirements@1.0.0, got {body.get('workflow_version')!r}")
+        req_cur = cursor_from_start(body)
+        st, _, body = c.request(
+            "POST",
+            "/v1/workflows/next-step",
+            {
+                "run_token": req_cur["run_token"],
+                "step_seq": req_cur["step_seq"],
+                "stage_id": req_cur["stage_id"],
+                "receipt": {"status": "succeeded", "documents": [], "requirements": {"verdict": "clarify", "cause_unknown": False}},
+            },
+            caps=CAP_REQ,
+        )
+        assert_ok(f"seed {set_name} pinned_version clarify", st, body)
+        if body["decision"]["kind"] != "execute" or body["decision"]["body"]["stage_id"] != "ask":
+            raise RuntimeError(f"seed {set_name} pinned_version expected ask stage: {redact(body)}")
+        bucket["pinned_version"] = {
+            "run_id": req_cur["run_id"],
+            "run_token": body["run_token"],
+            "step_seq": body["decision"]["body"]["step_seq"],
+            "stage_id": body["decision"]["body"]["stage_id"],
+        }
+
+        # 6. Mid-step kill target (bookmark row will be deleted in Postgres before stop)
+        st, _, body = c.request(
+            "POST",
+            "/v1/workflows/start",
+            {"workflow_id": "desktop-issue-cycle", "issue": make_issue(f"Kill target ({set_name})", ["docs"]), "protocol_version": "v2"},
+            caps=CAP_BY_RUN_ID,
+        )
+        assert_ok(f"seed {set_name} kill_deleted_bookmark", st, body)
+        bucket["kill_deleted_bookmark"] = cursor_from_start(body)
+
+        state["sets"][set_name] = bucket
+        full_sets.append((set_name, c))
+
+    # 7. Overdue timers seeded LAST across all full sets so wait-timeout:15 expires
+    # while cells are stopped during upgrade / restore, never prematurely before stop.
+    for set_name, c in full_sets:
+        st, _, body = c.request(
+            "POST",
+            "/v1/workflows/start",
+            {
+                "workflow_id": "desktop-issue-cycle",
+                "issue": make_issue(f"Overdue timer ({set_name})", ["docs", "plan-approval", "wait-timeout:15"]),
+                "protocol_version": "v2",
+            },
+            caps=CAP_BY_RUN_ID,
+        )
+        assert_ok(f"seed {set_name} overdue_timer start", st, body)
+        ot = cursor_from_start(body)
+        st, _, body = c.request(
+            "POST",
+            "/v1/workflows/next-step",
+            {"run_token": ot["run_token"], "step_seq": ot["step_seq"], "stage_id": ot["stage_id"], "receipt": make_receipt(["plan"])},
+            caps=CAP_BY_RUN_ID,
+        )
+        assert_ok(f"seed {set_name} overdue_timer step", st, body)
+        if body["decision"]["kind"] != "await_human":
+            raise RuntimeError(f"seed {set_name} overdue_timer expected await_human: {redact(body)}")
+        state["sets"][set_name]["overdue_timer"] = {
+            "run_id": ot["run_id"],
+            "run_token": body["run_token"],
+            "wait_id": body["decision"]["body"]["wait_id"],
+        }
+
+    # Keep top-level step_run alias for verify-empty compatibility.
+    if "upgrade" in state["sets"]:
+        state["step_run"] = state["sets"]["upgrade"]["kill_deleted_bookmark"]
+
+    state_path.write_text(json.dumps(state), encoding="utf-8")
+    os.chmod(state_path, 0o600)
+    print(f">>> Seeded all 7 saved-run kinds for sets={sets_csv}")
+
+
+def cmd_verify_elsa_runs(gateway_url: str, key_dir: Path, state_path: Path, set_name: str, phase: str) -> None:
+    """Verify every saved-run kind in `set_name` advances by one real step (usable after upgrade AND after restore)."""
+    state = json.loads(state_path.read_text(encoding="utf-8"))
+    bucket = state["sets"][set_name]
+    c = seat_client(gateway_url, key_dir, f"elsa-{set_name}")
+
+    # 1. Step wait (`plan` -> complete)
+    sw = bucket["step_wait"]
+    plan_rcpt = make_receipt([], executed_role=sw["role"])
+    plan_rcpt["calls"] = [{"id": "call-0", "status": "done"}, {"id": "call-1", "status": "done"}]
+    st, _, body = c.request(
+        "POST",
+        "/v1/workflows/next-step",
+        {"run_token": sw["run_token"], "step_seq": sw["step_seq"], "stage_id": sw["stage_id"], "receipt": plan_rcpt},
+        caps=CAP_BY_RUN_ID,
+        retries=5,
+    )
+    assert_ok(f"[{phase}] step_wait", st, body)
+    if body["decision"]["kind"] != "complete":
+        raise RuntimeError(f"[{phase}] step_wait expected complete: {redact(body)}")
+    print(f">>> [{phase}] 1. step_wait (plan): advanced -> complete")
+
+    # 2. Person wait (`desktop-issue-cycle` /respond approve -> execute)
+    pw = bucket["person_wait"]
+    st, _, body = c.request(
+        "POST",
+        "/v1/workflows/respond",
+        {"run_token": pw["run_token"], "wait_id": pw["wait_id"], "choice": "approve", "answered_by": "user"},
+        caps=CAP_BY_RUN_ID,
+        retries=5,
+    )
+    assert_ok(f"[{phase}] person_wait", st, body)
+    if body["decision"]["kind"] != "execute":
+        raise RuntimeError(f"[{phase}] person_wait expected execute: {redact(body)}")
+    print(f">>> [{phase}] 2. person_wait: advanced -> {body['decision']['body']['stage_id']}")
+
+    # 3. Coded flow (`desktop-coding` design -> red)
+    cf = bucket["coded_flow"]
+    st, _, body = c.request(
+        "POST",
+        "/v1/workflows/next-step",
+        {"run_token": cf["run_token"], "step_seq": cf["step_seq"], "stage_id": cf["stage_id"], "receipt": coding_design_receipt()},
+        caps=CAP_CODING,
+        retries=5,
+    )
+    assert_ok(f"[{phase}] coded_flow", st, body)
+    if body["decision"]["kind"] != "execute" or body["decision"]["body"]["stage_id"] != "red":
+        raise RuntimeError(f"[{phase}] coded_flow expected execute(red): {redact(body)}")
+    print(f">>> [{phase}] 3. coded_flow (desktop-coding): advanced design -> red")
+
+    # 4. Parent waiting on subtasks (`split-work`: 2 children complete -> parent fan-in complete)
+    ps = bucket["parent_subtasks"]
+    summaries = []
+    items = []
+    for idx, ch in enumerate(ps["children"]):
+        st, _, body = c.request(
+            "POST",
+            "/v1/workflows/next-step",
+            {
+                "run_token": ch["run_token"],
+                "step_seq": ch["step_seq"],
+                "stage_id": ch["stage_id"],
+                "receipt": make_receipt([], executed_role=ch["role"]),
+            },
+            caps=CAP_FOR_EACH,
+            retries=5,
+        )
+        assert_ok(f"[{phase}] subtask[{idx}]", st, body)
+        if body["decision"]["kind"] != "complete":
+            raise RuntimeError(f"[{phase}] subtask[{idx}] expected complete: {redact(body)}")
+        summaries.append({"child_run_id": ch["child_run_id"], "outcome": "completed", "completion_proof": body["run_token"]})
+        items.append({"id": ch["target"], "status": "succeeded"})
+    fan_in = make_receipt([])
+    fan_in["child_summaries"] = summaries
+    fan_in["items"] = items
+    par = ps["parent"]
+    st, _, body = c.request(
+        "POST",
+        "/v1/workflows/next-step",
+        {"run_token": par["run_token"], "step_seq": par["step_seq"], "stage_id": par["stage_id"], "receipt": fan_in},
+        caps=CAP_FOR_EACH,
+        retries=5,
+    )
+    assert_ok(f"[{phase}] parent fan-in", st, body)
+    if body["decision"]["kind"] != "complete":
+        raise RuntimeError(f"[{phase}] parent fan-in expected complete: {redact(body)}")
+    print(f">>> [{phase}] 4. parent_subtasks (split-work + 2 children): advanced -> complete")
+
+    # 5. Pinned older version (`desktop-requirements@1.0.0` advances ask -> write on 1.0.0 semantics;
+    #    on after-upgrade, fresh start also gets active 1.1.0!)
+    pv = bucket["pinned_version"]
+    st, _, body = c.request(
+        "POST",
+        "/v1/workflows/next-step",
+        {
+            "run_token": pv["run_token"],
+            "step_seq": pv["step_seq"],
+            "stage_id": pv["stage_id"],
+            "receipt": {"status": "succeeded", "documents": [], "requirements": {"questions": []}},
+        },
+        caps=CAP_REQ,
+        retries=5,
+    )
+    assert_ok(f"[{phase}] pinned_version", st, body)
+    if body["decision"]["kind"] != "execute" or body["decision"]["body"]["stage_id"] != "write":
+        raise RuntimeError(f"[{phase}] pinned_version expected execute(write): {redact(body)}")
+    if phase == "after-upgrade":
+        fresh_c = seat_client(gateway_url, key_dir, "elsa-req-fresh")
+        st, _, fbody = fresh_c.request(
+            "POST",
+            "/v1/workflows/start",
+            {
+                "workflow_id": "desktop-requirements",
+                "issue": make_issue("Fresh 1.1.0 check", []),
+                "protocol_version": "v2",
+                "run_context": {"device_id": fresh_c.device_id, "thread_id": "thread-req-fresh", "origin": "chat"},
+            },
+            caps=CAP_REQ,
+            retries=5,
+        )
+        assert_ok(f"[{phase}] fresh 1.1.0 start", st, fbody)
+        if fbody.get("workflow_version") != "1.1.0":
+            raise RuntimeError(f"[{phase}] expected fresh desktop-requirements@1.1.0, got {fbody.get('workflow_version')!r}")
+        print(f">>> [{phase}] 5. pinned_version: saved 1.0.0 advanced ask -> write; fresh start got 1.1.0")
+    else:
+        print(f">>> [{phase}] 5. pinned_version: saved 1.0.0 advanced ask -> write")
+
+    # 6. Overdue timer: autonomous fire emits run.human_wait_expired + run.finished; late /respond -> halt
+    ot = bucket["overdue_timer"]
+    fired = False
+    for _ in range(90):
+        st, _, ev = c.request("POST", "/v1/workflows/events", {"run_token": ot["run_token"]}, caps=CAP_BY_RUN_ID, retries=3)
+        assert_ok(f"[{phase}] overdue_timer events", st, ev)
+        kinds = {e.get("kind") for e in ev.get("events", [])}
+        if "run.human_wait_expired" in kinds and "run.finished" in kinds:
+            fired = True
+            break
+        time.sleep(0.5)
+    if not fired:
+        raise RuntimeError(f"[{phase}] overdue_timer did not fire autonomously within 45s")
+    st, _, body = c.request(
+        "POST",
+        "/v1/workflows/respond",
+        {"run_token": ot["run_token"], "wait_id": ot["wait_id"], "choice": "approve", "answered_by": "user"},
+        caps=CAP_BY_RUN_ID,
+        retries=3,
+    )
+    assert_ok(f"[{phase}] overdue_timer late respond", st, body)
+    if body["decision"]["kind"] != "halt":
+        raise RuntimeError(f"[{phase}] overdue_timer late respond expected halt: {redact(body)}")
+    print(f">>> [{phase}] 6. overdue_timer: fired autonomously & late respond -> halt")
+
+
+def cmd_verify_916_repair(
+    gateway_url: str, key_dir: Path, state_path: Path, set_name: str, expect_stuck: bool
+) -> None:
+    """Reusable check for Tam-ma/tamma#916's repair of mid-step deleted-bookmark stuck runs.
+
+    - With `--expect-stuck` (pre-#916 images): verifies the killed run is rejected with HTTP 409.
+    - Without `--expect-stuck` (post-#916 images with TAMMA_BRAIN_CELL_RESUME_UNCLAIMED=true):
+      verifies the stuck run advances cleanly by one real step via next-step/continue.
+    """
+    state = json.loads(state_path.read_text(encoding="utf-8"))
+    kr = state["sets"][set_name]["kill_deleted_bookmark"]
+    c = seat_client(gateway_url, key_dir, f"elsa-{set_name}")
+    st, _, body = c.request(
+        "POST",
+        "/v1/workflows/next-step",
+        {
+            "run_token": kr["run_token"],
+            "step_seq": kr["step_seq"],
+            "stage_id": kr["stage_id"],
+            "receipt": make_receipt(["plan"]),
+        },
+        caps=CAP_BY_RUN_ID,
+        retries=3,
+    )
+    if expect_stuck:
+        if st != 409:
+            raise RuntimeError(f"[verify-916 --expect-stuck] expected HTTP 409, got HTTP {st}: {redact(body)}")
+        print(">>> [verify-916] pre-#916 deleted-bookmark run rejected with HTTP 409 as expected")
+        return
+    assert_ok("[verify-916] repaired next-step", st, body)
+    if body["decision"]["kind"] not in ("execute", "await_human", "complete"):
+        raise RuntimeError(f"[verify-916] repaired run did not advance: {redact(body)}")
+    print(f">>> [verify-916] repaired deleted-bookmark run advanced -> {body['decision']['kind']}")
+
+
+def cmd_dump_kill_sql(state_path: Path, sets_csv: str) -> None:
+    """Emit SQL to delete Elsa.Bookmarks rows for seeded kill targets (piped directly to psql, never logged)."""
+    state = json.loads(state_path.read_text(encoding="utf-8"))
+    sets = [s.strip() for s in sets_csv.split(",") if s.strip()]
+    for s in sets:
+        rid = state["sets"][s]["kill_deleted_bookmark"]["run_id"]
+        if not all(ch.isalnum() or ch in "-_" for ch in rid):
+            raise RuntimeError("unexpected run_id character")
+        print(f"DELETE FROM \"Elsa\".\"Bookmarks\" WHERE \"WorkflowInstanceId\" = '{rid}';")
+
+
 def main() -> None:
     if len(sys.argv) < 3:
-        raise SystemExit("usage: driver.py <gen-keys|seed|check-saas|check-closed-pool|verify-reopened|verify-empty> ...")
+        raise SystemExit(
+            "usage: driver.py <gen-keys|seed|seed-elsa-runs|verify-elsa-runs|verify-916-repair|dump-kill-sql|check-saas|check-closed-pool|check-pool-offline|verify-reopened|verify-empty> ..."
+        )
     cmd = sys.argv[1]
     if cmd == "gen-keys":
         cmd_gen_keys(Path(sys.argv[2]))
     elif cmd == "seed":
         cmd_seed(sys.argv[2], Path(sys.argv[3]), Path(sys.argv[4]))
+    elif cmd == "seed-elsa-runs":
+        cmd_seed_elsa_runs(sys.argv[2], Path(sys.argv[3]), Path(sys.argv[4]), sys.argv[5])
+    elif cmd == "verify-elsa-runs":
+        cmd_verify_elsa_runs(sys.argv[2], Path(sys.argv[3]), Path(sys.argv[4]), sys.argv[5], sys.argv[6])
+    elif cmd == "verify-916-repair":
+        expect_stuck = "--expect-stuck" in sys.argv[6:]
+        cmd_verify_916_repair(sys.argv[2], Path(sys.argv[3]), Path(sys.argv[4]), sys.argv[5], expect_stuck)
+    elif cmd == "dump-kill-sql":
+        cmd_dump_kill_sql(Path(sys.argv[2]), sys.argv[3])
     elif cmd == "check-saas":
         cmd_check_saas(sys.argv[2], Path(sys.argv[3]), Path(sys.argv[4]))
     elif cmd == "check-closed-pool":
