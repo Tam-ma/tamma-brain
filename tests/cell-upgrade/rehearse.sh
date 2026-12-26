@@ -84,6 +84,7 @@ chmod +x "${BIN_DIR}/scp" "${BIN_DIR}/ssh"
 # bounded command is deterministically held under deploy.lock until both exact Deploy locked
 # refusals have been observed, then released.
 REAL_DOCKER="$(command -v docker)"
+REAL_FLOCK="$(command -v flock)"
 BARRIER_BIN="${WORK_DIR}/barrier-bin"
 mkdir -p "$BARRIER_BIN"
 cat > "${BARRIER_BIN}/docker" <<WRAP
@@ -92,20 +93,32 @@ REAL_DOCKER="${REAL_DOCKER}"
 if [ -n "\${REHEARSAL_HOLD_KIND:-}" ] && [ -n "\${REHEARSAL_HOLD_RELEASE:-}" ]; then
   hold=0
   case "\${REHEARSAL_HOLD_KIND}" in
-    stop) [[ " \$* " == *" compose "*" stop "* ]] && hold=1 ;;
-    load) [[ " \$* " == *" exec "*" pg_restore "* ]] && hold=1 ;;
+    stop)
+      if [[ " \$* " == *" compose "*" stop "* ]] && [ ! -f "\${REHEARSAL_HOLD_RELEASE}" ]; then hold=1; fi ;;
+    load)
+      if [[ " \$* " == *" exec "*" pg_restore "*" -d elsa "* ]] && [ ! -f "\${REHEARSAL_HOLD_RELEASE}" ]; then hold=1; fi ;;
+    backup_dump)
+      if [[ " \$* " == *" exec "*" pg_dump "* ]] && [ ! -f "\${REHEARSAL_HOLD_RELEASE}" ]; then hold=1; fi ;;
   esac
   if [ "\$hold" -eq 1 ]; then
     if [ -n "\${REHEARSAL_HOLD_STARTED:-}" ]; then : > "\${REHEARSAL_HOLD_STARTED}"; fi
     w_end=\$((SECONDS + 60))
     while [ ! -f "\${REHEARSAL_HOLD_RELEASE}" ] && [ "\$SECONDS" -lt "\$w_end" ]; do
-      sleep 0.1 9>&-
+      sleep 0.1 </dev/null 9>&-
     done
   fi
 fi
 exec "\$REAL_DOCKER" "\$@"
 WRAP
-chmod +x "${BARRIER_BIN}/docker"
+cat > "${BARRIER_BIN}/flock" <<WRAP
+#!/usr/bin/env bash
+REAL_FLOCK="${REAL_FLOCK}"
+if [ -n "\${REHEARSAL_FLOCK_WAIT_MARKER:-}" ]; then
+  : > "\${REHEARSAL_FLOCK_WAIT_MARKER}"
+fi
+exec "\$REAL_FLOCK" "\$@"
+WRAP
+chmod +x "${BARRIER_BIN}/docker" "${BARRIER_BIN}/flock"
 
 # Direct psql helper: captures stderr so database error text never leaks to public CI output.
 run_rehearsal_psql() {
@@ -380,6 +393,7 @@ kill_pg_at() {
   done
   if [ "$reached" -ne 1 ]; then
     : > "$hold_release"
+    kill -9 -- "-${pgid}" 2>/dev/null || true
     wait "$pgid" 2>/dev/null || true
     echo "::error::wrapper never reached kill point '${point}'" >&2
     if [ -f "${WORK_DIR}/bg-${point}.log" ]; then
@@ -497,7 +511,7 @@ for pid, cmd in holders:
     if allowed == "stop":
         ok = ("timeout" in cmd and "stop" in cmd) or ("docker" in cmd and "stop" in cmd)
     elif allowed == "load":
-        ok = ("timeout" in cmd and "pg_restore" in cmd) or ("docker" in cmd and "pg_restore" in cmd)
+        ok = ("timeout" in cmd and "pg_restore" in cmd and "-d elsa" in cmd) or ("docker" in cmd and "pg_restore" in cmd and "-d elsa" in cmd)
     if not ok:
         bad.append(f"{pid}:{cmd}")
     print(f"holder pid={pid} cmd={cmd}")
@@ -827,7 +841,7 @@ SQL
 )"
 IFS='|' read -r t_cnt t_st t_fin_ms t_bms <<<"$timer_db"
 if [ "$t_cnt" != "1" ] || [ "$t_st" != "Finished" ] || [ "$t_bms" != "0" ] || [ "$t_fin_ms" -lt "$stop_confirmed_ms" ]; then
-  echo "::error::timer_run post-move DB check failed (count=${t_cnt} status=${t_st} bookmarks=${t_bms})" >&2; exit 1
+  echo "::error::timer_run post-move DB check did not match expected Finished state with 0 bookmarks" >&2; exit 1
 fi
 
 python3 tests/cell-upgrade/driver.py verify-reopened "$GATEWAY_URL" "$KEY_DIR" "$RUNS_JSON" after-move "$SEED_STATE_JSON"
@@ -1053,3 +1067,114 @@ fi
 python3 tests/cell-upgrade/driver.py verify-post-empty-survived "$GATEWAY_URL" "$KEY_DIR" "$RUNS_JSON"
 python3 tests/cell-upgrade/driver.py check-saas                 "$GATEWAY_URL" "$KEY_DIR" "$RUNS_JSON"
 section_done "8. reset_empty A killed -> B finished -> fresh run started -> stale retry A refused -> fresh run survived"
+
+# 9. Backup / move lock coordination with real containers, real deploy.lock, and real backup-stores.sh:
+#    (1) backup running (paused at pg_dump barrier) -> move refuses (Deploy locked), backup finishes & is readable;
+#    (2) move running (paused at stop barrier) -> backup waits on flock -w (barrier), then runs & is readable.
+if ! command -v age >/dev/null 2>&1 || ! command -v age-keygen >/dev/null 2>&1; then
+  sudo apt-get update -qq </dev/null >/dev/null
+  sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq age </dev/null >/dev/null
+fi
+bk_key="${WORK_DIR}/backup-rehearsal.key"
+rm -f "$bk_key"
+age-keygen -o "$bk_key" 2>/dev/null
+bk_recip="$(age-keygen -y "$bk_key")"
+
+verify_backup_manifest() {
+  local mf="$1" b_dir p
+  [ "$(grep -c '\.age ' "$mf")" = 3 ] || { echo "::error::backup manifest did not list 3 encrypted files" >&2; exit 1; }
+  b_dir="$(sed -n 's/^DIR //p' "$mf")"
+  if [ -z "$b_dir" ] || [ ! -d "$b_dir" ]; then echo "::error::backup manifest missing output directory" >&2; exit 1; fi
+  for p in desktop saas; do
+    age -d -i "$bk_key" "${b_dir}/elsa-${p}.pgdump.gz.age" \
+      | gunzip -c \
+      | dc exec -T "elsa-${p}-db" pg_restore -f /dev/null >/dev/null \
+      || { rm -rf -- "$b_dir"; echo "::error::decrypted ${p} backup archive could not be read by pg_restore" >&2; exit 1; }
+  done
+  local rdb_magic
+  rdb_magic="$(age -d -i "$bk_key" "${b_dir}/redis.rdb.gz.age" | gunzip -c | head -c 5 | tr -d '\0')"
+  if [ "$rdb_magic" != "REDIS" ]; then
+    rm -rf -- "$b_dir"
+    echo "::error::decrypted redis backup archive did not start with REDIS header" >&2; exit 1
+  fi
+  rm -rf -- "$b_dir"
+}
+
+# 9a: Backup running -> move refuses with Deploy locked -> backup finishes and is readable.
+rm -f "${WORK_DIR}/bk1.started" "${WORK_DIR}/bk1.release" "${WORK_DIR}/bk1.manifest"
+env PATH="${BARRIER_BIN}:${PATH}" \
+  AGE_RECIPIENT="$bk_recip" \
+  BACKUP_COMPOSE_PROJECT="$PROJ" \
+  TAMMA_STATE_DIR="$STATE_DIR" \
+  BACKUP_LOCK_WAIT=60 \
+  REHEARSAL_HOLD_KIND="backup_dump" \
+  REHEARSAL_HOLD_STARTED="${WORK_DIR}/bk1.started" \
+  REHEARSAL_HOLD_RELEASE="${WORK_DIR}/bk1.release" \
+  bash deploy/hetzner/backup-stores.sh > "${WORK_DIR}/bk1.manifest" 2>&1 &
+bk1_pid=$!
+bk1_ok=0
+for _ in $(seq 1 300); do
+  if [ -f "${WORK_DIR}/bk1.started" ]; then bk1_ok=1; break; fi
+  kill -0 "$bk1_pid" 2>/dev/null || break
+  sleep 0.1
+done
+if [ "$bk1_ok" -ne 1 ]; then
+  : > "${WORK_DIR}/bk1.release"; wait "$bk1_pid" 2>/dev/null || true
+  echo "::error::backup-stores.sh never reached pg_dump barrier in section 9a" >&2; exit 1
+fi
+bk1_mv_rc=0; bk1_mv_out="$(run_wrapper "rehearsal-bk1-upg" upgrade "$NEW_TAG" 0 DRAIN_WAIT=0 2>&1)" || bk1_mv_rc=$?
+: > "${WORK_DIR}/bk1.release"
+if [ "$bk1_mv_rc" -eq 0 ] || ! grep -q '^::error title=Deploy locked::' <<<"$bk1_mv_out"; then
+  wait "$bk1_pid" 2>/dev/null || true
+  echo "::error::move was not refused with Deploy locked while backup ran (rc=${bk1_mv_rc})" >&2; exit 1
+fi
+wait "$bk1_pid" || { echo "::error::backup-stores.sh failed after move refusal in section 9a" >&2; exit 1; }
+verify_backup_manifest "${WORK_DIR}/bk1.manifest"
+
+# 9b: Move running -> backup waits on deploy.lock -> move finishes -> backup runs and is readable.
+rm -f "${WORK_DIR}/bk2-mv.started" "${WORK_DIR}/bk2-mv.release" "${WORK_DIR}/bk2-mv.log" \
+  "${WORK_DIR}/bk2-flock.waiting" "${WORK_DIR}/bk2.manifest"
+run_wrapper "rehearsal-bk2-upg" upgrade "$NEW_TAG" 0 \
+  DRAIN_WAIT=0 \
+  PATH="${BARRIER_BIN}:${PATH}" \
+  REHEARSAL_HOLD_KIND="stop" \
+  REHEARSAL_HOLD_STARTED="${WORK_DIR}/bk2-mv.started" \
+  REHEARSAL_HOLD_RELEASE="${WORK_DIR}/bk2-mv.release" \
+  > "${WORK_DIR}/bk2-mv.log" 2>&1 &
+mv2_pid=$!
+mv2_ok=0
+for _ in $(seq 1 600); do
+  if [ -f "${WORK_DIR}/bk2-mv.started" ]; then mv2_ok=1; break; fi
+  kill -0 "$mv2_pid" 2>/dev/null || break
+  sleep 0.1
+done
+if [ "$mv2_ok" -ne 1 ]; then
+  : > "${WORK_DIR}/bk2-mv.release"; wait "$mv2_pid" 2>/dev/null || true
+  echo "::error::move never reached stop barrier in section 9b" >&2; exit 1
+fi
+env PATH="${BARRIER_BIN}:${PATH}" \
+  AGE_RECIPIENT="$bk_recip" \
+  BACKUP_COMPOSE_PROJECT="$PROJ" \
+  TAMMA_STATE_DIR="$STATE_DIR" \
+  BACKUP_LOCK_WAIT=180 \
+  REHEARSAL_FLOCK_WAIT_MARKER="${WORK_DIR}/bk2-flock.waiting" \
+  bash deploy/hetzner/backup-stores.sh > "${WORK_DIR}/bk2.manifest" 2>&1 &
+bk2_pid=$!
+bk2_wait_ok=0
+for _ in $(seq 1 300); do
+  if [ -f "${WORK_DIR}/bk2-flock.waiting" ]; then bk2_wait_ok=1; break; fi
+  kill -0 "$bk2_pid" 2>/dev/null || break
+  sleep 0.1
+done
+if [ "$bk2_wait_ok" -ne 1 ] || ! kill -0 "$bk2_pid" 2>/dev/null || [ -s "${WORK_DIR}/bk2.manifest" ]; then
+  : > "${WORK_DIR}/bk2-mv.release"; wait "$mv2_pid" "$bk2_pid" 2>/dev/null || true
+  echo "::error::backup did not wait on deploy.lock while move was running in section 9b" >&2; exit 1
+fi
+: > "${WORK_DIR}/bk2-mv.release"
+wait "$mv2_pid" || { echo "::error::move failed after release in section 9b" >&2; tail -n 25 "${WORK_DIR}/bk2-mv.log" >&2 || true; exit 1; }
+grep -q "^POOL_MOVE_DONE action=upgrade pool=desktop tag=${NEW_TAG}$" "${WORK_DIR}/bk2-mv.log" \
+  || { echo "::error::move missing POOL_MOVE_DONE in section 9b" >&2; exit 1; }
+wait "$bk2_pid" || { echo "::error::backup-stores.sh failed after move finished in section 9b" >&2; exit 1; }
+verify_backup_manifest "${WORK_DIR}/bk2.manifest"
+rm -f "$bk_key"
+section_done "9. backup/move lock coordination: move refused during backup, backup waited for move, both backups readable"

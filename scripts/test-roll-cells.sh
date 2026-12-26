@@ -545,7 +545,7 @@ grep -qE '^ +deploy/hetzner/roll-cells\.sh "\$\{TARGET\}:(\$\{STAGE_DIR\}|/opt/t
   || fail "$wf does not upload deploy/hetzner/roll-cells.sh"
 paused_line="$(grep -nF 'bash paused-runs.sh docker-compose.cells.yml desktop saas </dev/null || true' "$wf" | cut -d: -f1 || true)"
 roll_line="$(grep -n 'bash roll-cells\.sh docker-compose\.cells\.yml' "$wf" | head -n1 | cut -d: -f1 || true)"
-orphan_line="$(grep -n 'up -d --remove-orphans --wait' "$wf" | head -n1 | cut -d: -f1 || true)"
+orphan_line="$(grep -nE 'up (--pull never )?-d --remove-orphans --wait' "$wf" | head -n1 | cut -d: -f1 || true)"
 if [ -z "$roll_line" ]; then
   fail "$wf does not run roll-cells.sh"
 elif [ -z "$paused_line" ] || [ "$paused_line" -ge "$roll_line" ]; then
@@ -553,7 +553,7 @@ elif [ -z "$paused_line" ] || [ "$paused_line" -ge "$roll_line" ]; then
 elif [ -z "$orphan_line" ] || [ "$roll_line" -ge "$orphan_line" ]; then
   fail "$wf runs --remove-orphans before roll-cells.sh"
 fi
-grep -qE 'up -d --remove-orphans --wait --wait-timeout [0-9]+ gateway$' "$wf" \
+grep -qE 'up (--pull never )?-d --remove-orphans --wait --wait-timeout [0-9]+ gateway(; then)?$' "$wf" \
   || fail "$wf final --remove-orphans must target gateway without --no-deps"
 job_min="$(sed -nE 's/^    timeout-minutes: ([0-9]+)$/\1/p; s/^    timeout-minutes: \$\{\{.*\|\| ([0-9]+) \}\}$/\1/p' "$wf" | head -n1)"
 [ -n "$job_min" ] && [ "$job_min" -ge 25 ] || fail "$wf job timeout-minutes ($job_min) too small for roll budget + post-checks"
