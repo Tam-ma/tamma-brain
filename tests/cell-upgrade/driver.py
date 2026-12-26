@@ -1,0 +1,763 @@
+#!/usr/bin/env python3
+"""
+HTTP client driver for tests/cell-upgrade/rehearse.sh.
+Speaks real Ed25519 seat JWT + DPoP + device registration against the live
+tamma-brain gateway (stdlib + openssl CLI only; never prints tokens or secrets).
+"""
+
+from __future__ import annotations
+
+import base64
+import concurrent.futures
+import hashlib
+import json
+import os
+import subprocess
+import sys
+import tempfile
+import time
+import urllib.error
+import urllib.request
+import uuid
+from pathlib import Path
+from typing import Any
+
+CAP_BASE = "optional_max_turns"
+CAP_BY_RUN_ID = "optional_max_turns, open_runs, step_waits_for_person, continue_run"
+
+# Single place for closed-pool request wait budget:
+# Gateway holds requests to an intentionally closed pool for up to 45s before
+# answering 503 CELL.UNAVAILABLE (#167). Keep concurrent requests per seat <= 8
+# (per-seat waiter cap is 8; above 8 the gateway answers 503 immediately).
+CLOSED_POOL_HOLD_SECONDS = int(os.environ.get("CLOSED_POOL_HOLD_SECONDS", "45"))
+CLOSED_POOL_REQUEST_TIMEOUT = CLOSED_POOL_HOLD_SECONDS + 25
+
+
+def b64u(data: bytes) -> str:
+    return base64.urlsafe_b64encode(data).rstrip(b"=").decode("ascii")
+
+
+def sha256_bytes(data: bytes) -> bytes:
+    return hashlib.sha256(data).digest()
+
+
+def sha256_hex(text: str) -> str:
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+
+def gen_ed25519(pem_path: Path) -> bytes:
+    subprocess.run(
+        ["openssl", "genpkey", "-algorithm", "ED25519", "-out", str(pem_path)],
+        check=True,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+    os.chmod(pem_path, 0o600)
+    return pubkey_raw(pem_path)
+
+
+def pubkey_raw(pem_path: Path) -> bytes:
+    der = subprocess.check_output(
+        ["openssl", "pkey", "-in", str(pem_path), "-pubout", "-outform", "DER"],
+        stderr=subprocess.DEVNULL,
+    )
+    if len(der) != 44:
+        raise RuntimeError(f"unexpected Ed25519 SPKI DER length: {len(der)}")
+    return der[-32:]
+
+
+def sign_ed25519(pem_path: Path, message: bytes) -> bytes:
+    with tempfile.NamedTemporaryFile(delete=False) as tf:
+        tf.write(message)
+        msg_path = tf.name
+    try:
+        sig = subprocess.check_output(
+            ["openssl", "pkeyutl", "-sign", "-inkey", str(pem_path), "-rawin", "-in", msg_path],
+            stderr=subprocess.DEVNULL,
+        )
+        if len(sig) != 64:
+            raise RuntimeError(f"unexpected Ed25519 signature length: {len(sig)}")
+        return sig
+    finally:
+        os.unlink(msg_path)
+
+
+def err_code(obj: Any) -> str:
+    """Return ONLY a short error/decision code, never the full response body."""
+    if not isinstance(obj, dict):
+        return "none"
+    for k in ("code", "error"):
+        v = obj.get(k)
+        if isinstance(v, str) and v:
+            return v
+    dec = obj.get("decision")
+    if isinstance(dec, dict) and isinstance(dec.get("kind"), str):
+        return f"decision={dec['kind']}"
+    return "none"
+
+
+class SeatClient:
+    def __init__(
+        self,
+        gateway_url: str,
+        issuer_pem: Path,
+        device_pem: Path,
+        tenant: str,
+        seat: str,
+        device_id: str,
+        surface: str,
+    ) -> None:
+        self.gateway_url = gateway_url.rstrip("/")
+        self.issuer_pem = issuer_pem
+        self.device_pem = device_pem
+        self.device_pub = pubkey_raw(device_pem)
+        self.tenant = tenant
+        self.seat = seat
+        self.device_id = device_id
+        self.surface = surface
+        self.bearer = self._mint_bearer()
+
+    def _mint_bearer(self) -> str:
+        now_s = int(time.time())
+        header = b64u(
+            json.dumps({"alg": "EdDSA", "typ": "JWT", "kid": "rehearsal"}, separators=(",", ":")).encode()
+        )
+        claims = {
+            "iss": "tamma-desktop-id",
+            "aud": "tamma-brain",
+            "sub": self.seat,
+            "tid": self.tenant,
+            "iat": now_s,
+            "exp": now_s + 3000,
+            "seat_tier": "pro",
+            "tamma_ai_enabled": True,
+            "cnf": {"jkt": b64u(sha256_bytes(self.device_pub))},
+            "surface": self.surface,
+        }
+        payload = b64u(json.dumps(claims, separators=(",", ":")).encode())
+        signing_input = f"{header}.{payload}".encode("ascii")
+        sig = b64u(sign_ed25519(self.issuer_pem, signing_input))
+        return f"{header}.{payload}.{sig}"
+
+    def _dpop(self, method: str, path: str, bearer: str) -> str:
+        claims = {
+            "htm": method,
+            "htu": path,
+            "iat_ms": int(time.time() * 1000),
+            "jti": uuid.uuid4().hex,
+            "device_id": self.device_id,
+            "ath": b64u(sha256_bytes(bearer.encode("ascii"))),
+        }
+        payload = b64u(json.dumps(claims, separators=(",", ":")).encode())
+        sig = b64u(sign_ed25519(self.device_pem, payload.encode("ascii")))
+        return f"{payload}.{sig}"
+
+    def request(
+        self,
+        method: str,
+        path: str,
+        body: dict[str, Any] | None = None,
+        caps: str | None = None,
+        retries: int = 1,
+        timeout: int = 20,
+    ) -> tuple[int, dict[str, str], dict[str, Any]]:
+        last_status = 0
+        last_headers: dict[str, str] = {}
+        last_body: dict[str, Any] = {}
+        for attempt in range(retries):
+            bearer = self._mint_bearer()
+            headers = {
+                "Authorization": f"Bearer {bearer}",
+                "X-Tamma-DPoP": self._dpop(method, path, bearer),
+            }
+            if caps is not None:
+                headers["X-Tamma-Client-Capabilities"] = caps
+            data = None
+            if body is not None:
+                headers["Content-Type"] = "application/json"
+                data = json.dumps(body).encode("utf-8")
+            req = urllib.request.Request(
+                f"{self.gateway_url}{path}", data=data, headers=headers, method=method
+            )
+            try:
+                with urllib.request.urlopen(req, timeout=timeout) as resp:
+                    raw = resp.read()
+                    parsed = json.loads(raw.decode("utf-8")) if raw else {}
+                    hdrs = {k.lower(): v for k, v in resp.headers.items()}
+                    return resp.status, hdrs, parsed
+            except urllib.error.HTTPError as e:
+                raw = e.read()
+                try:
+                    parsed = json.loads(raw.decode("utf-8")) if raw else {}
+                except Exception:
+                    parsed = {"raw_status": e.code}
+                hdrs = {k.lower(): v for k, v in e.headers.items()} if e.headers else {}
+                last_status, last_headers, last_body = e.code, hdrs, parsed
+                if e.code in (502, 503, 504) and attempt + 1 < retries:
+                    time.sleep(1.5)
+                    continue
+                return last_status, last_headers, last_body
+            except Exception as e:
+                last_status, last_headers, last_body = 0, {}, {"error": str(e)}
+                if attempt + 1 < retries:
+                    time.sleep(1.5)
+                    continue
+                raise
+        return last_status, last_headers, last_body
+
+    def register_device(self) -> None:
+        st, _, body = self.request(
+            "POST",
+            "/v1/devices/register",
+            {
+                "device_id": self.device_id,
+                "public_key": b64u(self.device_pub),
+                "label": f"rehearsal-{self.seat}",
+            },
+            retries=5,
+        )
+        if st not in (200, 201):
+            raise RuntimeError(f"register_device({self.seat}) failed HTTP {st} code={err_code(body)}")
+
+
+def make_issue(title: str, labels: list[str]) -> dict[str, Any]:
+    return {
+        "title": title,
+        "summary": "Synthetic whole-pool move rehearsal task.",
+        "labels": labels,
+        "language": "rust",
+    }
+
+
+def make_receipt(doc_kinds: list[str], executed_role: str | None = None) -> dict[str, Any]:
+    r: dict[str, Any] = {
+        "status": "succeeded",
+        "documents": [
+            {"kind": k, "sha256": sha256_hex(k), "byte_len": 10, "summary": f"{k} done"}
+            for k in doc_kinds
+        ],
+        "tests_passed": True,
+        "lint_passed": True,
+        "review_approved": True,
+    }
+    if executed_role:
+        r["executed_role"] = executed_role
+    return r
+
+
+def cursor_from_start(body: dict[str, Any]) -> dict[str, Any]:
+    return {
+        "run_id": body["run_id"],
+        "run_token": body["run_token"],
+        "step_seq": body["directive"]["step_seq"],
+        "stage_id": body["directive"]["stage_id"],
+    }
+
+
+def assert_ok(label: str, status: int, body: dict[str, Any]) -> None:
+    if status != 200:
+        raise RuntimeError(f"{label} failed HTTP {status} code={err_code(body)}")
+
+
+def assert_pool_closed(
+    label: str,
+    status: int,
+    headers: dict[str, str],
+    body: dict[str, Any],
+    elapsed_s: float,
+) -> None:
+    if status != 503:
+        raise RuntimeError(f"[closed-pool] {label}: expected HTTP 503, got HTTP {status} code={err_code(body)}")
+    if body.get("code") != "CELL.UNAVAILABLE":
+        raise RuntimeError(f"[closed-pool] {label}: expected code CELL.UNAVAILABLE, got code={err_code(body)}")
+    ra_ms = body.get("retry_after_ms")
+    if not isinstance(ra_ms, int) or ra_ms <= 0:
+        raise RuntimeError(f"[closed-pool] {label}: expected positive retry_after_ms, got code={err_code(body)}")
+    ra_hdr = headers.get("retry-after", "")
+    if not ra_hdr.isdigit() or int(ra_hdr) < 1:
+        raise RuntimeError(f"[closed-pool] {label}: expected numeric Retry-After >= 1 header, got {ra_hdr!r}")
+    if CLOSED_POOL_HOLD_SECONDS > 0 and elapsed_s + 1.0 < CLOSED_POOL_HOLD_SECONDS:
+        raise RuntimeError(
+            f"[closed-pool] {label}: answered in {elapsed_s:.1f}s, expected >= {CLOSED_POOL_HOLD_SECONDS}s hold"
+        )
+    print(
+        f">>> [closed-pool] {label}: HTTP 503 code=CELL.UNAVAILABLE "
+        f"retry_after_ms={ra_ms} Retry-After={ra_hdr} (waited {elapsed_s:.1f}s)"
+    )
+
+
+def run_closed_pool_checks(
+    d: SeatClient, checks: list[tuple[str, str, dict[str, Any]]]
+) -> None:
+    def one(item: tuple[str, str, dict[str, Any]]) -> None:
+        label, path, payload = item
+        t0 = time.monotonic()
+        st, hdrs, body = d.request(
+            "POST",
+            path,
+            payload,
+            caps=CAP_BY_RUN_ID,
+            retries=1,
+            timeout=CLOSED_POOL_REQUEST_TIMEOUT,
+        )
+        assert_pool_closed(label, st, hdrs, body, time.monotonic() - t0)
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=len(checks)) as pool:
+        futs = [pool.submit(one, item) for item in checks]
+        for fut in futs:
+            fut.result()
+
+
+def build_clients(gateway_url: str, key_dir: Path) -> dict[str, SeatClient]:
+    issuer = key_dir / "issuer.pem"
+    dev_d = key_dir / "dev-desktop.pem"
+    dev_s = key_dir / "dev-saas.pem"
+    return {
+        "desktop": SeatClient(gateway_url, issuer, dev_d, "rehearsal-tenant", "seat-desktop", "dev-desktop", "desktop"),
+        "saas": SeatClient(gateway_url, issuer, dev_s, "rehearsal-tenant", "seat-saas", "dev-saas", "saas"),
+    }
+
+
+def cmd_gen_keys(key_dir: Path) -> None:
+    key_dir.mkdir(parents=True, exist_ok=True)
+    os.chmod(key_dir, 0o700)
+    issuer_pub = gen_ed25519(key_dir / "issuer.pem")
+    gen_ed25519(key_dir / "dev-desktop.pem")
+    gen_ed25519(key_dir / "dev-saas.pem")
+    print(f"rehearsal:{b64u(issuer_pub)}")
+
+
+def cmd_seed(gateway_url: str, key_dir: Path, state_path: Path) -> None:
+    clients = build_clients(gateway_url, key_dir)
+    for c in clients.values():
+        c.register_device()
+    d = clients["desktop"]
+    s = clients["saas"]
+
+    state: dict[str, Any] = {}
+
+    # SaaS control run (other pool stays live throughout)
+    st, _, body = s.request(
+        "POST",
+        "/v1/workflows/start",
+        {"workflow_id": "hosted-notes", "issue": make_issue("SaaS control run", []), "protocol_version": "v2"},
+        caps=CAP_BASE,
+    )
+    assert_ok("seed saas", st, body)
+    state["saas_run"] = cursor_from_start(body)
+
+    # Desktop run 1: paused at step wait (used for next-step closed-pool & post-move/restore checks)
+    st, _, body = d.request(
+        "POST",
+        "/v1/workflows/start",
+        {"workflow_id": "desktop-issue-cycle", "issue": make_issue("Step wait run", ["docs"]), "protocol_version": "v2"},
+        caps=CAP_BY_RUN_ID,
+    )
+    assert_ok("seed step_run", st, body)
+    state["step_run"] = cursor_from_start(body)
+
+    # Desktop run 2: paused at human wait (used for respond closed-pool & post-move/restore checks)
+    st, _, body = d.request(
+        "POST",
+        "/v1/workflows/start",
+        {
+            "workflow_id": "desktop-issue-cycle",
+            "issue": make_issue("Human wait run", ["docs", "plan-approval"]),
+            "protocol_version": "v2",
+        },
+        caps=CAP_BY_RUN_ID,
+    )
+    assert_ok("seed human_run start", st, body)
+    hr = cursor_from_start(body)
+    st, _, body = d.request(
+        "POST",
+        "/v1/workflows/next-step",
+        {
+            "run_token": hr["run_token"],
+            "step_seq": hr["step_seq"],
+            "stage_id": hr["stage_id"],
+            "receipt": make_receipt(["plan"]),
+        },
+        caps=CAP_BY_RUN_ID,
+    )
+    assert_ok("seed human_run step", st, body)
+    if body["decision"]["kind"] != "await_human":
+        raise RuntimeError(f"expected await_human, got {err_code(body)}")
+    state["human_run"] = {
+        "run_id": hr["run_id"],
+        "run_token": body["run_token"],
+        "wait_id": body["decision"]["body"]["wait_id"],
+    }
+
+    # Desktop run 3: paused at step wait (dedicated target for /v1/workflows/continue)
+    st, _, body = d.request(
+        "POST",
+        "/v1/workflows/start",
+        {"workflow_id": "hold-notes", "issue": make_issue("Continue target run", []), "protocol_version": "v2"},
+        caps=CAP_BY_RUN_ID,
+    )
+    assert_ok("seed continue_run", st, body)
+    state["continue_run"] = cursor_from_start(body)
+
+    # Desktop runs 4 & 5: untouched during after-move so they verify cleanly after backup restore
+    # without colliding with Redis position high-water marks from after-move.
+    st, _, body = d.request(
+        "POST",
+        "/v1/workflows/start",
+        {"workflow_id": "desktop-issue-cycle", "issue": make_issue("Restore step wait", ["docs"]), "protocol_version": "v2"},
+        caps=CAP_BY_RUN_ID,
+    )
+    assert_ok("seed restore_step_run", st, body)
+    state["restore_step_run"] = cursor_from_start(body)
+
+    st, _, body = d.request(
+        "POST",
+        "/v1/workflows/start",
+        {
+            "workflow_id": "desktop-issue-cycle",
+            "issue": make_issue("Restore human wait", ["docs", "plan-approval"]),
+            "protocol_version": "v2",
+        },
+        caps=CAP_BY_RUN_ID,
+    )
+    assert_ok("seed restore_human_run start", st, body)
+    rhr = cursor_from_start(body)
+    st, _, body = d.request(
+        "POST",
+        "/v1/workflows/next-step",
+        {
+            "run_token": rhr["run_token"],
+            "step_seq": rhr["step_seq"],
+            "stage_id": rhr["stage_id"],
+            "receipt": make_receipt(["plan"]),
+        },
+        caps=CAP_BY_RUN_ID,
+    )
+    assert_ok("seed restore_human_run step", st, body)
+    if body["decision"]["kind"] != "await_human":
+        raise RuntimeError(f"expected await_human for restore_human_run, got {err_code(body)}")
+    state["restore_human_run"] = {
+        "run_id": rhr["run_id"],
+        "run_token": body["run_token"],
+        "wait_id": body["decision"]["body"]["wait_id"],
+    }
+
+    state_path.write_text(json.dumps(state), encoding="utf-8")
+    os.chmod(state_path, 0o600)
+    print(">>> Seeded desktop runs (move + restore sets) and SaaS control run")
+
+
+def cmd_check_saas(gateway_url: str, key_dir: Path, state_path: Path) -> None:
+    s = build_clients(gateway_url, key_dir)["saas"]
+    st, _, body = s.request(
+        "POST",
+        "/v1/workflows/start",
+        {"workflow_id": "hosted-notes", "issue": make_issue("SaaS probe", []), "protocol_version": "v2"},
+        caps=CAP_BASE,
+        retries=3,
+    )
+    assert_ok("saas probe start", st, body)
+    cur = cursor_from_start(body)
+    role = body["directive"].get("role", "developer")
+    for _ in range(8):
+        st, _, body = s.request(
+            "POST",
+            "/v1/workflows/next-step",
+            {
+                "run_token": cur["run_token"],
+                "step_seq": cur["step_seq"],
+                "stage_id": cur["stage_id"],
+                "receipt": make_receipt([], executed_role=role),
+            },
+            caps=CAP_BASE,
+            retries=3,
+        )
+        assert_ok("saas probe step", st, body)
+        kind = body["decision"]["kind"]
+        if kind in ("complete", "halt", "escalate", "not_delivered"):
+            print(f">>> SaaS pool live probe passed ({kind})")
+            return
+        if kind != "execute":
+            raise RuntimeError(f"saas probe unexpected {err_code(body)}")
+        nxt = body["decision"]["body"]
+        cur = {
+            "run_token": body["run_token"],
+            "step_seq": nxt["step_seq"],
+            "stage_id": nxt["stage_id"],
+        }
+        role = nxt.get("role", role)
+    raise RuntimeError("saas probe did not finish within 8 steps")
+
+
+def cmd_check_closed_pool(gateway_url: str, key_dir: Path, state_path: Path) -> None:
+    """Verify all 6 Desktop endpoints return 503 CELL.UNAVAILABLE + Retry-After while pool is closed."""
+    state = json.loads(state_path.read_text(encoding="utf-8"))
+    d = build_clients(gateway_url, key_dir)["desktop"]
+    sr = state["step_run"]
+    hr = state["human_run"]
+    cr = state["continue_run"]
+
+    checks = [
+        (
+            "POST /v1/workflows/start",
+            "/v1/workflows/start",
+            {"workflow_id": "desktop-issue-cycle", "issue": make_issue("Closed start", ["docs"]), "protocol_version": "v2"},
+        ),
+        (
+            "POST /v1/workflows/next-step",
+            "/v1/workflows/next-step",
+            {
+                "run_token": sr["run_token"],
+                "step_seq": sr["step_seq"],
+                "stage_id": sr["stage_id"],
+                "receipt": make_receipt(["plan"]),
+            },
+        ),
+        (
+            "POST /v1/workflows/respond",
+            "/v1/workflows/respond",
+            {
+                "run_token": hr["run_token"],
+                "wait_id": hr["wait_id"],
+                "choice": "approve",
+                "answered_by": "user",
+            },
+        ),
+        ("POST /v1/workflows/continue", "/v1/workflows/continue", {"run_id": cr["run_id"]}),
+        ("POST /v1/workflows/active", "/v1/workflows/active", {}),
+        ("POST /v1/workflows/open", "/v1/workflows/open", {}),
+    ]
+    run_closed_pool_checks(d, checks)
+
+
+def cmd_check_pool_offline(gateway_url: str, key_dir: Path) -> None:
+    """Verify desktop pool remains closed (503 CELL.UNAVAILABLE + Retry-After) after a failure drill."""
+    d = build_clients(gateway_url, key_dir)["desktop"]
+    checks = [
+        (
+            "POST /v1/workflows/start",
+            "/v1/workflows/start",
+            {"workflow_id": "desktop-issue-cycle", "issue": make_issue("Closed probe", ["docs"]), "protocol_version": "v2"},
+        ),
+        ("POST /v1/workflows/active", "/v1/workflows/active", {}),
+        ("POST /v1/workflows/open", "/v1/workflows/open", {}),
+    ]
+    run_closed_pool_checks(d, checks)
+
+
+def cmd_check_hold_succeeds(gateway_url: str, key_dir: Path) -> None:
+    """Verify requests sent just before reopening are held while closed and return HTTP 200 on reopen."""
+    d = build_clients(gateway_url, key_dir)["desktop"]
+    checks = [
+        ("POST /v1/workflows/active", "/v1/workflows/active", {}),
+        ("POST /v1/workflows/open", "/v1/workflows/open", {}),
+    ]
+
+    def one(item: tuple[str, str, dict[str, Any]]) -> None:
+        label, path, payload = item
+        t0 = time.monotonic()
+        st, _, body = d.request(
+            "POST",
+            path,
+            payload,
+            caps=CAP_BY_RUN_ID,
+            retries=1,
+            timeout=CLOSED_POOL_REQUEST_TIMEOUT,
+        )
+        elapsed = time.monotonic() - t0
+        assert_ok(f"[hold-reopen] {label}", st, body)
+        if elapsed < 1.5:
+            raise RuntimeError(f"[hold-reopen] {label}: answered in {elapsed:.1f}s (expected >= 1.5s hold)")
+        if len(body.get("runs", [])) < 1:
+            raise RuntimeError(f"[hold-reopen] {label}: returned empty runs list")
+        print(f">>> [hold-reopen] {label}: held {elapsed:.1f}s -> HTTP 200")
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=len(checks)) as pool:
+        for fut in [pool.submit(one, item) for item in checks]:
+            fut.result()
+
+
+def cmd_verify_reopened(gateway_url: str, key_dir: Path, state_path: Path, phase: str) -> None:
+    """Verify Desktop requests succeed after reopening (or restoring) the pool."""
+    state = json.loads(state_path.read_text(encoding="utf-8"))
+    d = build_clients(gateway_url, key_dir)["desktop"]
+    if phase == "after-restore":
+        sr = state["restore_step_run"]
+        hr = state["restore_human_run"]
+    else:
+        sr = state["step_run"]
+        hr = state["human_run"]
+    cr = state["continue_run"]
+
+    # 1. /v1/workflows/active
+    st, _, body = d.request("POST", "/v1/workflows/active", {}, caps=CAP_BY_RUN_ID, retries=5)
+    assert_ok(f"[{phase}] /v1/workflows/active", st, body)
+    if len(body.get("runs", [])) < 2:
+        raise RuntimeError(f"[{phase}] /v1/workflows/active returned fewer runs than expected")
+    print(f">>> [{phase}] POST /v1/workflows/active: HTTP 200")
+
+    # 2. /v1/workflows/open
+    st, _, body = d.request("POST", "/v1/workflows/open", {}, caps=CAP_BY_RUN_ID, retries=5)
+    assert_ok(f"[{phase}] /v1/workflows/open", st, body)
+    if len(body.get("runs", [])) < 2:
+        raise RuntimeError(f"[{phase}] /v1/workflows/open returned fewer runs than expected")
+    print(f">>> [{phase}] POST /v1/workflows/open: HTTP 200")
+
+    # 3. /v1/workflows/continue (fresh on after-move; also works on restore_step_run)
+    cont_id = cr["run_id"] if phase != "after-restore" else sr["run_id"]
+    if phase != "after-restore":
+        st, _, body = d.request("POST", "/v1/workflows/continue", {"run_id": cont_id}, caps=CAP_BY_RUN_ID, retries=5)
+        assert_ok(f"[{phase}] /v1/workflows/continue", st, body)
+        if body.get("outcome") != "continued":
+            raise RuntimeError(f"[{phase}] /continue unexpected outcome={body.get('outcome')!r} code={err_code(body)}")
+        print(f">>> [{phase}] POST /v1/workflows/continue: HTTP 200 outcome=continued")
+
+    # 4. /v1/workflows/next-step
+    st, _, body = d.request(
+        "POST",
+        "/v1/workflows/next-step",
+        {
+            "run_token": sr["run_token"],
+            "step_seq": sr["step_seq"],
+            "stage_id": sr["stage_id"],
+            "receipt": make_receipt(["plan"]),
+        },
+        caps=CAP_BY_RUN_ID,
+        retries=5,
+    )
+    assert_ok(f"[{phase}] /v1/workflows/next-step", st, body)
+    if body["decision"]["kind"] != "execute":
+        raise RuntimeError(f"[{phase}] /next-step expected execute, got {err_code(body)}")
+    print(f">>> [{phase}] POST /v1/workflows/next-step: HTTP 200 -> {body['decision']['body']['stage_id']}")
+
+    # 5. /v1/workflows/respond
+    st, _, body = d.request(
+        "POST",
+        "/v1/workflows/respond",
+        {
+            "run_token": hr["run_token"],
+            "wait_id": hr["wait_id"],
+            "choice": "approve",
+            "answered_by": "user",
+        },
+        caps=CAP_BY_RUN_ID,
+        retries=5,
+    )
+    assert_ok(f"[{phase}] /v1/workflows/respond", st, body)
+    if body["decision"]["kind"] != "execute":
+        raise RuntimeError(f"[{phase}] /respond expected execute, got {err_code(body)}")
+    print(f">>> [{phase}] POST /v1/workflows/respond: HTTP 200 -> {body['decision']['body']['stage_id']}")
+
+    # 6. /v1/workflows/start
+    st, _, body = d.request(
+        "POST",
+        "/v1/workflows/start",
+        {"workflow_id": "desktop-issue-cycle", "issue": make_issue("Post-reopen start", ["docs"]), "protocol_version": "v2"},
+        caps=CAP_BY_RUN_ID,
+        retries=5,
+    )
+    assert_ok(f"[{phase}] /v1/workflows/start", st, body)
+    print(f">>> [{phase}] POST /v1/workflows/start: HTTP 200 -> {body['directive']['stage_id']}")
+
+
+def cmd_verify_empty(gateway_url: str, key_dir: Path, state_path: Path) -> None:
+    state = json.loads(state_path.read_text(encoding="utf-8"))
+    d = build_clients(gateway_url, key_dir)["desktop"]
+    # Start a run? No, use a seeded run whose token was never consumed in Redis or call /events:
+    # /v1/workflows/events checks the cell directly without Redis position replay rejection.
+    sr = state["step_run"]
+    st, _, body = d.request(
+        "POST",
+        "/v1/workflows/events",
+        {"run_token": sr["run_token"]},
+        caps=CAP_BY_RUN_ID,
+        retries=3,
+    )
+    if st != 404:
+        raise RuntimeError(f"[reset_empty] expected 404 unknown_instance for old run, got HTTP {st} code={err_code(body)}")
+    print(">>> [reset_empty] Old run token returned HTTP 404 (unknown_instance)")
+
+    st, _, body = d.request(
+        "POST",
+        "/v1/workflows/start",
+        {"workflow_id": "desktop-issue-cycle", "issue": make_issue("Fresh post-reset", ["docs"]), "protocol_version": "v2"},
+        caps=CAP_BY_RUN_ID,
+        retries=5,
+    )
+    assert_ok("[reset_empty] fresh start", st, body)
+    cur = cursor_from_start(body)
+    st, _, body = d.request(
+        "POST",
+        "/v1/workflows/next-step",
+        {
+            "run_token": cur["run_token"],
+            "step_seq": cur["step_seq"],
+            "stage_id": cur["stage_id"],
+            "receipt": make_receipt(["plan"]),
+        },
+        caps=CAP_BY_RUN_ID,
+        retries=5,
+    )
+    assert_ok("[reset_empty] fresh step", st, body)
+    if body["decision"]["kind"] != "execute":
+        raise RuntimeError(f"[reset_empty] fresh run did not advance, got {err_code(body)}")
+    state["post_empty_run"] = {
+        "run_id": cur["run_id"],
+        "run_token": body["run_token"],
+        "step_seq": body["decision"]["body"]["step_seq"],
+        "stage_id": body["decision"]["body"]["stage_id"],
+    }
+    state_path.write_text(json.dumps(state), encoding="utf-8")
+    os.chmod(state_path, 0o600)
+    print(f">>> [reset_empty] Fresh run started and advanced -> {body['decision']['body']['stage_id']}")
+
+
+def cmd_verify_post_empty_survived(gateway_url: str, key_dir: Path, state_path: Path) -> None:
+    """Verify the run started after reset_empty B is still alive after stale retry A was refused."""
+    state = json.loads(state_path.read_text(encoding="utf-8"))
+    pr = state["post_empty_run"]
+    d = build_clients(gateway_url, key_dir)["desktop"]
+    st, _, body = d.request("POST", "/v1/workflows/active", {}, caps=CAP_BY_RUN_ID, retries=3)
+    assert_ok("[stale-retry] /v1/workflows/active", st, body)
+    active_ids = {r.get("run_id") for r in body.get("runs", []) if isinstance(r, dict)}
+    if pr["run_id"] not in active_ids:
+        raise RuntimeError("[stale-retry] post-reset run disappeared after stale retry A!")
+    st, _, ev = d.request(
+        "POST",
+        "/v1/workflows/events",
+        {"run_token": pr["run_token"]},
+        caps=CAP_BY_RUN_ID,
+        retries=3,
+    )
+    assert_ok("[stale-retry] /v1/workflows/events", st, ev)
+    print(">>> [stale-retry] Post-reset run survived stale retry A intact (active + events HTTP 200)")
+
+
+def main() -> None:
+    if len(sys.argv) < 3:
+        raise SystemExit("usage: driver.py <gen-keys|seed|check-saas|check-closed-pool|check-pool-offline|check-hold-succeeds|verify-reopened|verify-empty|verify-post-empty-survived> ...")
+    cmd = sys.argv[1]
+    if cmd == "gen-keys":
+        cmd_gen_keys(Path(sys.argv[2]))
+    elif cmd == "seed":
+        cmd_seed(sys.argv[2], Path(sys.argv[3]), Path(sys.argv[4]))
+    elif cmd == "check-saas":
+        cmd_check_saas(sys.argv[2], Path(sys.argv[3]), Path(sys.argv[4]))
+    elif cmd == "check-closed-pool":
+        cmd_check_closed_pool(sys.argv[2], Path(sys.argv[3]), Path(sys.argv[4]))
+    elif cmd == "check-pool-offline":
+        cmd_check_pool_offline(sys.argv[2], Path(sys.argv[3]))
+    elif cmd == "check-hold-succeeds":
+        cmd_check_hold_succeeds(sys.argv[2], Path(sys.argv[3]))
+    elif cmd == "verify-reopened":
+        cmd_verify_reopened(sys.argv[2], Path(sys.argv[3]), Path(sys.argv[4]), sys.argv[5])
+    elif cmd == "verify-empty":
+        cmd_verify_empty(sys.argv[2], Path(sys.argv[3]), Path(sys.argv[4]))
+    elif cmd == "verify-post-empty-survived":
+        cmd_verify_post_empty_survived(sys.argv[2], Path(sys.argv[3]), Path(sys.argv[4]))
+    else:
+        raise SystemExit(f"unknown command: {cmd}")
+
+
+if __name__ == "__main__":
+    main()

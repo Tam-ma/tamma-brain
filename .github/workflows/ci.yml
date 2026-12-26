@@ -227,6 +227,10 @@ jobs:
           DOCKER_CONFIG="$dir" scripts/test-roll-cells.sh --docker
       - name: Stuck-run check after new cells are healthy
         run: scripts/test-stuck-runs.sh --postgres
+      - name: Unexpected unfinished runs check (non-brain & disabled-brain)
+        run: scripts/test-unexpected-runs.sh --postgres
+      - name: Whole-pool cell move script & wiring (stub + structural)
+        run: scripts/test-upgrade-cell-pool.sh
 
   guard:
     name: no-secret / no-instance guard
@@ -440,3 +444,36 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - run: test "${{ needs.cell-contract-run.result }}" = success
+
+  # Real end-to-end whole-pool move rehearsal using the exact production
+  # upgrade-cell-pool.sh, PostgreSQL 16, shared Redis 7.4, real gateway, and
+  # two pools of two cells each (two genuinely different images: live
+  # sha-c9dc5e4 -> next sha-6ddd6c0). Verifies closed-pool 503 CELL.UNAVAILABLE +
+  # Retry-After on start, next-step, respond, continue, /active, and /open,
+  # TAMMA_BRAIN_CELL_RESUME_UNCLAIMED activation, failure at each step,
+  # lost-connection retry, restore, and reset_empty while SaaS keeps working.
+  cell-pool-move-rehearsal:
+    name: Whole-pool cell move rehearsal
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/checkout@v4
+        with:
+          repository: Tam-ma/tamma
+          ref: c9dc5e4a3c40d6edc0e7fff998dd8f7feed92bcf
+          path: elsa-live
+          sparse-checkout: apps/tamma-elsa
+      - uses: actions/checkout@v4
+        with:
+          repository: Tam-ma/tamma
+          ref: 6ddd6c0feb22758234daa322f442d2be3559a416
+          path: elsa-next
+          sparse-checkout: apps/tamma-elsa
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Rehearse whole-pool move, closed-pool 503s, failures, restore, and reset_empty
+        env:
+          ELSA_LIVE_DIR: elsa-live
+          ELSA_NEXT_DIR: elsa-next
+        run: tests/cell-upgrade/rehearse.sh

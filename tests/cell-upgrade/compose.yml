@@ -1,0 +1,34 @@
+# Compose override for the CI single-pool Elsa upgrade rehearsal
+# (tests/cell-upgrade/rehearse.sh). Runs the locally built tamma-brain-server
+# binary inside the real `gateway` service alongside Redis, both Postgres 16
+# databases, both flow relays, and all four Elsa cells.
+services:
+  gateway:
+    image: ubuntu:24.04
+    command: ["/bin/tamma-brain-server"]
+    volumes:
+      - ${TAMMA_BRAIN_SERVER_BIN:?}:/bin/tamma-brain-server:ro
+    depends_on:
+      redis:
+        condition: service_started
+  desktop-cell-1:
+    environment:
+      Tamma__ApiUrl: http://dispatch-observer
+      OpenSearch__Enabled: "false"
+      TAMMA_BRAIN_FLOWS_REFRESH_MINUTES: "1"
+  desktop-cell-2:
+    environment:
+      Tamma__ApiUrl: http://dispatch-observer
+      OpenSearch__Enabled: "false"
+      TAMMA_BRAIN_FLOWS_REFRESH_MINUTES: "1"
+  saas-cell-1:
+    environment:
+      OpenSearch__Enabled: "false"
+      TAMMA_BRAIN_FLOWS_REFRESH_MINUTES: "1"
+  saas-cell-2:
+    environment:
+      OpenSearch__Enabled: "false"
+      TAMMA_BRAIN_FLOWS_REFRESH_MINUTES: "1"
+  dispatch-observer:
+    image: nginx:alpine
+    networks: [cells-desktop]

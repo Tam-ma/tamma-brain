@@ -215,11 +215,11 @@ elif [ -z "$up_line" ] || [ "$count_line" -ge "$up_line" ]; then
 fi
 # Copied on its own: a failed upload of this diagnostic never stops the
 # deploy, and the host then says so instead of running an old copy.
-grep -qE '^ +deploy/docker-compose\.cells\.yml "\$\{TARGET\}:/opt/tamma-brain/deploy/docker-compose\.cells\.yml"$' "$wf" \
+grep -qE '^ +deploy/docker-compose\.cells\.yml "\$\{TARGET\}:(\$\{STAGE_DIR\}|/opt/tamma-brain/deploy)/docker-compose\.cells\.yml"$' "$wf" \
   || fail "the compose file is not copied on its own"
 # shellcheck disable=SC2016 # a literal ${TARGET}
 [ "$(grep -c 'paused-runs\.sh "\${TARGET}' "$wf")" = 1 ] || fail "paused-runs.sh is not copied exactly once"
-grep -qE '^ +deploy/hetzner/paused-runs\.sh "\$\{TARGET\}:/opt/tamma-brain/deploy/paused-runs\.sh"; then$' "$wf" \
+grep -qE '^ +deploy/hetzner/paused-runs\.sh "\$\{TARGET\}:(\$\{STAGE_DIR\}|/opt/tamma-brain/deploy)/paused-runs\.sh"; then$' "$wf" \
   || fail "the copy of paused-runs.sh is not guarded"
 grep -qF "PAUSED_RUNS_UPLOADED='\$PAUSED_RUNS_UPLOADED' bash -s" "$wf" || fail "the host is not told whether the script was uploaded"
 grep -qF 'echo "paused runs: unknown (script not uploaded)"' "$wf" || fail "no message when the script was not uploaded"
