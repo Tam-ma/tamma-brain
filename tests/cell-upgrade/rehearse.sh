@@ -204,6 +204,10 @@ hc_ids = [hc["run_id"]] + [c["child_run_id"] for c in hc["children"]]
 stmts.append(f'UPDATE "Elsa"."WorkflowInstances" SET "UpdatedAt" = NOW() - interval \'48 hours\' WHERE "CorrelationId" IN ({",".join(q(x) for x in hc_ids)});')
 # (c) single run close to 24h limit
 stmts.append(f'UPDATE "Elsa"."WorkflowInstances" SET "UpdatedAt" = NOW() - interval \'23 hours\' WHERE "CorrelationId" = {q(runs["tl_close_to_limit_run"]["run_id"])};')
+# (d) tree with one recently finished subtask (1h) under an old root + open sibling (48h)
+pc = runs["tl_partial_close_run"]
+stmts.append(f'UPDATE "Elsa"."WorkflowInstances" SET "UpdatedAt" = NOW() - interval \'48 hours\' WHERE "CorrelationId" IN ({q(pc["run_id"])}, {q(pc["children"][1]["child_run_id"])});')
+stmts.append(f'UPDATE "Elsa"."WorkflowInstances" SET "UpdatedAt" = NOW() - interval \'1 hour\' WHERE "CorrelationId" = {q(pc["children"][0]["child_run_id"])};')
 # control run well over 24h (must be closed by the sweep on both versions)
 stmts.append(f'UPDATE "Elsa"."WorkflowInstances" SET "UpdatedAt" = NOW() - interval \'48 hours\' WHERE "CorrelationId" = {q(runs[ctrl_key]["run_id"])};')
 stmts.append("COMMIT;")
@@ -228,7 +232,7 @@ verify_time_limit_sweep() {
     exit 1
   fi
   local check_key cid st
-  for check_key in tl_question_run tl_parent_under_run tl_parent_recent_child_run tl_parent_human_child_run tl_close_to_limit_run; do
+  for check_key in tl_question_run tl_parent_under_run tl_parent_recent_child_run tl_parent_human_child_run tl_close_to_limit_run tl_partial_close_run; do
     cid="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))[sys.argv[2]]["run_id"])' "$RUNS_JSON" "$check_key")"
     st="$(run_rehearsal_psql elsa-desktop-db -t -A -v run_id="$cid" -c 'SELECT COALESCE(MIN("Status"), '\'''\'') || '\''|'\'' || COALESCE(MIN("FinishedAt"::text), '\''NULL'\'') FROM "Elsa"."WorkflowInstances" WHERE "CorrelationId" = :'run_id' AND "ParentWorkflowInstanceId" IS NULL;')"
     if [ "$st" != "Running|NULL" ]; then
@@ -236,7 +240,7 @@ verify_time_limit_sweep() {
       exit 1
     fi
   done
-  echo ">>> [time-limit:${phase}] sweep confirmed (${ctrl_key}=Finished); all 5 protected runs (a, b1, b2, b3, c) stayed Running"
+  echo ">>> [time-limit:${phase}] sweep confirmed (${ctrl_key}=Finished); all 6 protected runs (a, b1, b2, b3, c, d) stayed Running"
 }
 
 # 1. Build gateway + relay binaries and released cell image.
@@ -393,8 +397,18 @@ section_done "1. booted on main compose, applied new compose: all 4 container ID
 python3 tests/cell-upgrade/driver.py seed       "$GATEWAY_URL" "$KEY_DIR" "$RUNS_JSON"
 python3 tests/cell-upgrade/driver.py check-saas "$GATEWAY_URL" "$KEY_DIR" "$RUNS_JSON"
 # Time-limit parity pre-move check on 7b9904a: age UpdatedAt while desktop cells are stopped,
-# restart 7b9904a so its startup sweep runs, verify control closes and all 5 protected runs stay Running.
+# mark case (e) middle subtask finished normally while grandchild stays live, restart 7b9904a
+# so its startup sweep runs, verify control closes and all 6 protected runs stay Running.
 dc stop -t 30 desktop-cell-1 desktop-cell-2 >/dev/null
+mid_3l_id="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["cancel_3level_run"]["mid_run_id"])' "$RUNS_JSON")"
+run_rehearsal_psql elsa-desktop-db -v mid_id="$mid_3l_id" <<'SQL' >/dev/null
+UPDATE "Elsa"."WorkflowInstances"
+SET "Status" = 'Finished', "SubStatus" = 'Finished', "FinishedAt" = NOW()
+WHERE "CorrelationId" = :'mid_id';
+DELETE FROM "Elsa"."Bookmarks" b
+USING "Elsa"."WorkflowInstances" w
+WHERE b."WorkflowInstanceId" = w."Id" AND w."CorrelationId" = :'mid_id';
+SQL
 age_time_limit_runs tl_control_pre_run
 dc up -d --wait --wait-timeout 180 desktop-cell-1 desktop-cell-2 >/dev/null
 verify_time_limit_sweep "pre-move-7b9904a" tl_control_pre_run

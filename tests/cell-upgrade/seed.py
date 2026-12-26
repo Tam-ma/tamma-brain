@@ -147,6 +147,22 @@ def stage_synthetic_store_inputs(
     if read_notes_src.is_dir() and not (flows_dir / "read-notes").exists():
         shutil.copytree(read_notes_src, flows_dir / "read-notes")
 
+    # 3-level rehearsal flow (tree-root -> tree-mid -> contract-part) for deep-tree cancel checks.
+    split_tpl = json.loads((base_flows_dir / "split-work" / "1.0.0.json").read_text(encoding="utf-8"))
+    for fid, child_fid in (("tree-mid", "contract-part"), ("tree-root", "tree-mid")):
+        flow = json.loads(json.dumps(split_tpl))
+        flow["definitionId"] = fid
+        flow["name"] = f"Rehearsal {fid}"
+        for stg in flow["customProperties"]["tamma:catalogSpec"]["stages"]:
+            if isinstance(stg.get("sub_flow"), dict):
+                stg["sub_flow"]["workflow_id"] = child_fid
+        out_dir = flows_dir / fid
+        out_dir.mkdir(parents=True, exist_ok=True)
+        (out_dir / "1.0.0.json").write_text(
+            json.dumps(flow, indent=2, ensure_ascii=False) + "\n",
+            encoding="utf-8",
+        )
+
     template_path = base_flows_dir / "hold-notes" / "1.0.0.json"
     template_flow = json.loads(template_path.read_text(encoding="utf-8"))
 
@@ -961,6 +977,7 @@ def expected_desktop_open_originals(runs: dict[str, Any], phase: str) -> set[str
         "tl_parent_under_run",
         "tl_parent_recent_child_run",
         "tl_parent_human_child_run",
+        "tl_partial_close_run",
     ]
     move_finish_keys = [
         "step_run",
@@ -970,6 +987,7 @@ def expected_desktop_open_originals(runs: dict[str, Any], phase: str) -> set[str
         "read_notes_run",
         "cancel_parent_run",
         "cancel_wide_run",
+        "cancel_3level_run",
         "tl_question_run",
         "tl_close_to_limit_run",
     ]

@@ -642,7 +642,107 @@ def cmd_seed(gateway_url: str, key_dir: Path, state_path: Path) -> None:
 
     state["nested_subflow_run"] = seed_split_work("Nested sub-flow move")
     state["cancel_parent_run"] = seed_split_work("Cancel parent with children", targets=2)
-    state["cancel_wide_run"] = seed_split_work("Wide fan-out cancel run", targets=6)
+
+    # Widest fan-out run (desktop-issue-cycle with fanout:8 -> 8 children) for DB connection peak check.
+    st_w, _, b_w = d.request(
+        "POST",
+        "/v1/workflows/start",
+        {
+            "workflow_id": "desktop-issue-cycle",
+            "issue": make_issue("Wide fan-out cancel run", ["docs", "fanout:8"]),
+            "protocol_version": "v2",
+        },
+        caps=CAP_BY_RUN_ID,
+    )
+    assert_ok("seed cancel_wide_run start", st_w, b_w)
+    w_cur = cursor_from_start(b_w)
+    st_w2, _, b_w2 = d.request(
+        "POST",
+        "/v1/workflows/next-step",
+        {
+            "run_token": w_cur["run_token"],
+            "step_seq": w_cur["step_seq"],
+            "stage_id": w_cur["stage_id"],
+            "receipt": make_receipt(["plan"]),
+        },
+        caps=CAP_BY_RUN_ID,
+    )
+    assert_ok("seed cancel_wide_run spawn", st_w2, b_w2)
+    if b_w2["decision"]["kind"] != "spawn_sub_workflows":
+        raise RuntimeError(f"expected spawn_sub_workflows for cancel_wide_run, got {err_code(b_w2)}")
+    w_kids = [
+        {"child_run_id": ch["child_run_id"], "run_token": ch["child_run_token"]}
+        for ch in b_w2["decision"]["body"]["children"]
+    ]
+    if len(w_kids) != 8:
+        raise RuntimeError(f"expected 8 children for cancel_wide_run, got {len(w_kids)}")
+    state["cancel_wide_run"] = {"run_id": w_cur["run_id"], "children": w_kids}
+
+    # Case (e): 3-level tree (tree-root -> tree-mid -> contract-part); rehearse.sh marks tree-mid
+    # finished normally while contract-part stays live before testing explicit cancel after the move.
+    st_3r, _, b_3r = d.request(
+        "POST",
+        "/v1/workflows/start",
+        {"workflow_id": "tree-root", "issue": make_issue("Three-level cancel tree", []), "protocol_version": "v2"},
+        caps=CAP_BY_RUN_ID,
+    )
+    assert_ok("seed cancel_3level_run start", st_3r, b_3r)
+    c3_root = cursor_from_start(b_3r)
+    rcpt_3r = make_receipt([], executed_role=b_3r["directive"].get("role", "architect"))
+    rcpt_3r["targets"] = 1
+    st_3m, _, b_3m = d.request(
+        "POST",
+        "/v1/workflows/next-step",
+        {
+            "run_token": c3_root["run_token"],
+            "step_seq": c3_root["step_seq"],
+            "stage_id": c3_root["stage_id"],
+            "receipt": rcpt_3r,
+        },
+        caps=CAP_BY_RUN_ID,
+    )
+    assert_ok("seed cancel_3level_run spawn mid", st_3m, b_3m)
+    mid_ch = b_3m["decision"]["body"]["children"][0]
+    rcpt_3m = make_receipt([], executed_role=mid_ch["directive"].get("role", "architect"))
+    rcpt_3m["targets"] = 1
+    st_3g, _, b_3g = d.request(
+        "POST",
+        "/v1/workflows/next-step",
+        {
+            "run_token": mid_ch["child_run_token"],
+            "step_seq": mid_ch["directive"]["step_seq"],
+            "stage_id": mid_ch["directive"]["stage_id"],
+            "receipt": rcpt_3m,
+        },
+        caps=CAP_BY_RUN_ID,
+    )
+    assert_ok("seed cancel_3level_run spawn leaf", st_3g, b_3g)
+    leaf_ch = b_3g["decision"]["body"]["children"][0]
+    state["cancel_3level_run"] = {
+        "run_id": c3_root["run_id"],
+        "mid_run_id": mid_ch["child_run_id"],
+        "leaf_run_id": leaf_ch["child_run_id"],
+        "leaf_run_token": leaf_ch["child_run_token"],
+    }
+
+    # Case (d): parent tree where one subtask ended normally (recently) while root & sibling stay open.
+    pc_run = seed_split_work("Time-limit partial close tree", targets=2)
+    pc_ch0 = pc_run["children"][0]
+    st_pc0, _, b_pc0 = d.request(
+        "POST",
+        "/v1/workflows/next-step",
+        {
+            "run_token": pc_ch0["run_token"],
+            "step_seq": pc_ch0["step_seq"],
+            "stage_id": pc_ch0["stage_id"],
+            "receipt": make_receipt([], executed_role=pc_ch0["role"]),
+        },
+        caps=CAP_BY_RUN_ID,
+    )
+    assert_ok("seed tl_partial_close_run finish child0", st_pc0, b_pc0)
+    if b_pc0["decision"]["kind"] != "complete":
+        raise RuntimeError(f"expected complete for tl_partial_close_run child0, got {err_code(b_pc0)}")
+    state["tl_partial_close_run"] = pc_run
 
     # Reading flow (read-notes, git_read/forge_read/web): delivers_changes is true on 7b9904a,
     # false on b1be75c (#939). Save client_request_id to verify repeated-start replay keeps true.
@@ -1759,6 +1859,53 @@ def cmd_verify_reopened(
             print(
                 ">>> [after-move] #923 cancel_parent_run: parent & 2 children cancelled; "
                 "repeated cancel matched outcome, done_actions, and open_actions"
+            )
+
+        # Case (e): explicit cancel of 3-level tree where middle subtask finished normally
+        # while grandchild stayed live -> every unfinished part ends; repeated cancel matches.
+        if "cancel_3level_run" in state:
+            c3 = state["cancel_3level_run"]
+            st_3c1, _, b_3c1 = d.request(
+                "POST",
+                "/v1/workflows/open/cancel",
+                {"run_id": c3["run_id"]},
+                caps=CAP_BY_RUN_ID,
+                retries=5,
+            )
+            assert_ok("[after-move] cancel_3level_run 1st cancel", st_3c1, b_3c1)
+            if b_3c1.get("outcome") != "cancelled":
+                raise RuntimeError(f"[after-move] cancel_3level_run expected cancelled, got {err_code(b_3c1)}")
+            st_3c2, _, b_3c2 = d.request(
+                "POST",
+                "/v1/workflows/open/cancel",
+                {"run_id": c3["run_id"]},
+                caps=CAP_BY_RUN_ID,
+                retries=5,
+            )
+            assert_ok("[after-move] cancel_3level_run 2nd cancel", st_3c2, b_3c2)
+            if (
+                b_3c2.get("outcome") != b_3c1.get("outcome")
+                or b_3c2.get("done_actions") != b_3c1.get("done_actions")
+                or b_3c2.get("open_actions") != b_3c1.get("open_actions")
+            ):
+                raise RuntimeError("[after-move] cancel_3level_run repeated cancel differed")
+            st_le, _, b_le = d.request(
+                "POST",
+                "/v1/workflows/events",
+                {"run_token": c3["leaf_run_token"]},
+                caps=CAP_BY_RUN_ID,
+                retries=5,
+            )
+            assert_ok("[after-move] cancel_3level_run leaf /events", st_le, b_le)
+            leaf_fin = [
+                e for e in b_le.get("events", [])
+                if isinstance(e, dict) and e.get("kind") == "run.finished"
+            ]
+            if len(leaf_fin) != 1:
+                raise RuntimeError("[after-move] cancel_3level_run grandchild did not finish on parent cancel")
+            print(
+                ">>> [after-move] case (e) cancel_3level_run: root & live grandchild below finished subtask ended; "
+                "repeated cancel matched"
             )
 
         # 9c (Time-limit parity): answer >24h tl_question_run and finish it;

@@ -277,6 +277,8 @@ PUBLIC_DEFINITION_IDS = frozenset({
     "split-work",
     "tidy-branches",
     "tool-availability",
+    "tree-mid",
+    "tree-root",
 })
 # END PUBLIC_DEFINITION_IDS
 
