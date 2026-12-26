@@ -744,7 +744,8 @@ fn set_flags(c: &mut RunClaims, flags: u8) {
 }
 
 /// Checks among `build`, `lint`, `typecheck` that `stage` asks for and accepts
-/// in `checks_absent` when a project does not define them.
+/// in `checks_absent` when a project does not define them. `lint` only where the
+/// stage requires `lint_pass`: elsewhere its result decides nothing.
 pub fn stage_accepts_checks_absent(
     stage: &CompiledStage,
 ) -> Vec<tamma_brain_protocol::AbsentCheck> {
@@ -757,7 +758,8 @@ pub fn stage_accepts_checks_absent(
         {
             for name in required_checks {
                 if let Some(check) = AbsentCheck::from_check_name(name) {
-                    if !out.contains(&check) {
+                    let decides = check != AbsentCheck::Lint || stage.requires.lint_pass;
+                    if decides && !out.contains(&check) {
                         out.push(check);
                     }
                 }
@@ -771,8 +773,9 @@ pub fn stage_accepts_checks_absent(
 }
 
 /// Absent-check names both announced on the issued step and accepted on `r`.
-/// Returns empty on a contradictory lint report (`lint_passed: Some(true)` with
-/// announced `lint` absent), and excludes `lint` when `lint_passed: Some(false)`.
+/// A contradictory lint report (`lint_passed: Some(true)` with announced `lint`
+/// absent) returns `lint` alone, so the next brief can name the contradiction;
+/// `lint` is left out when `lint_passed: Some(false)`.
 pub fn accepted_checks_absent(
     issued_accepts: &[tamma_brain_protocol::AbsentCheck],
     r: &StepReceipt,
@@ -789,7 +792,7 @@ pub fn accepted_checks_absent(
     }
     if accepted.contains(&AbsentCheck::Lint) {
         match r.lint_passed {
-            Some(true) => return Vec::new(),
+            Some(true) => return vec![AbsentCheck::Lint],
             Some(false) => accepted.retain(|c| *c != AbsentCheck::Lint),
             None => {}
         }
@@ -836,12 +839,14 @@ pub fn classify_with_accepts(
                 let lint_absent = issued_accepts.contains(&tamma_brain_protocol::AbsentCheck::Lint)
                     && r.checks_absent
                         .contains(&tamma_brain_protocol::AbsentCheck::Lint);
-                match r.lint_passed {
-                    Some(true) if lint_absent => return Outcome::Fail,
-                    Some(true) => {}
-                    Some(false) => return revise_or_fail,
-                    None if lint_absent => {}
-                    None => return Outcome::Fail,
+                // Exactly one of the two: passed, or absent as the step allows.
+                let lint_ok = match r.lint_passed {
+                    Some(true) => !lint_absent,
+                    Some(false) => false,
+                    None => lint_absent,
+                };
+                if !lint_ok {
+                    return Outcome::Fail;
                 }
             }
             if !req.documents.iter().all(|k| {

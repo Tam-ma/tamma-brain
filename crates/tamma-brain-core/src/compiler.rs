@@ -226,15 +226,16 @@ fn write_prior_summary(
         out.push_str("No prior step output.");
         return;
     };
-    let lint_label = if p.lint_passed.is_none()
-        && prior_checks_absent.contains(&tamma_brain_protocol::AbsentCheck::Lint)
-    {
-        "absent"
-    } else {
-        flag(p.lint_passed)
+    let named_absent = prior_checks_absent.contains(&tamma_brain_protocol::AbsentCheck::Lint);
+    let contradictory = named_absent && p.lint_passed == Some(true);
+    let lint_label = match p.lint_passed {
+        _ if contradictory => "contradictory (reported both passed and absent)",
+        None if named_absent => "absent",
+        passed => flag(passed),
     };
     let _ = write!(out, "Tests {}, lint {}.", flag(p.tests_passed), lint_label);
-    if let Some(note) = tamma_brain_protocol::checks_absent_review_note(prior_checks_absent) {
+    let note = tamma_brain_protocol::checks_absent_review_note(prior_checks_absent);
+    if let Some(note) = note.filter(|_| !contradictory) {
         let _ = write!(out, " {note}");
     }
     if let Some(approved) = p.review_approved {

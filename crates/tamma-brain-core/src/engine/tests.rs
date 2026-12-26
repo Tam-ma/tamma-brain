@@ -4085,10 +4085,23 @@ fn lite_prior_summary_mentions_only_announced_and_accepted_absent_checks() {
         "contradictory lint report must not produce an absent-check sentence: {}",
         retry_dir.compiled_brief
     );
+    assert!(
+        !retry_dir.compiled_brief.contains("lint passed")
+            && retry_dir.compiled_brief.contains("lint contradictory"),
+        "the next brief names the contradiction: {}",
+        retry_dir.compiled_brief
+    );
+}
+
+/// The same token as a server that never announced an absent check sealed it.
+fn without_announcement(e: &Engine, sealed: &str) -> String {
+    let mut claims = e.open_bound(&auth(), sealed, NOW + 1).expect("open");
+    claims.step_accepts_checks_absent.clear();
+    e.tokens().seal(&claims).expect("seal")
 }
 
 #[test]
-fn lint_passed_false_with_accepted_absent_lint_routes_to_on_revise() {
+fn a_failed_or_contradictory_lint_takes_on_fail_with_or_without_the_announcement() {
     use tamma_brain_protocol::AbsentCheck;
     let pack_json = serde_json::json!({
         "pack_id": "revise-lint",
@@ -4113,17 +4126,6 @@ fn lint_passed_false_with_accepted_absent_lint_routes_to_on_revise() {
                 },
                 "stages": [
                     {
-                        "stage_id": "repair",
-                        "title": "Repair",
-                        "role": "implementer",
-                        "tier": "balanced",
-                        "kind": "work",
-                        "template": "Fix {{issue.title}}.",
-                        "max_retries": 0,
-                        "on_pass": {"goto": "verify"},
-                        "on_fail": "escalate"
-                    },
-                    {
                         "stage_id": "verify",
                         "title": "Verify",
                         "role": "tester",
@@ -4136,7 +4138,7 @@ fn lint_passed_false_with_accepted_absent_lint_routes_to_on_revise() {
                             "lint_pass": true
                         },
                         "on_pass": "complete",
-                        "on_revise": {"goto": "repair"},
+                        "on_revise": "complete",
                         "on_fail": "escalate"
                     }
                 ]
@@ -4147,55 +4149,73 @@ fn lint_passed_false_with_accepted_absent_lint_routes_to_on_revise() {
     let reg = Arc::new(PlaybookRegistry::new(compiled, NOW));
     let e = Engine::new(reg, TokenCodec::generate(1), Watermarker::generate());
 
-    // lint_passed=false alone -> on_revise (repair)
-    let (mut run1, _) = start_with(&e, "split-routes", Some("v1"));
-    assert_eq!(run1.stage, "verify");
-    let d1 = step(
-        &e,
-        &mut run1,
-        StepReceipt {
-            tests_passed: Some(true),
-            lint_passed: Some(false),
-            checks_absent: Vec::new(),
-            ..ok(&[])
-        },
-    );
-    assert_eq!(stage_of(&d1), "repair", "lint_passed=false takes on_revise");
+    // A verify stage may send a revision straight to `complete`: a lint that did
+    // not pass never takes that way, also on a step issued without announcement.
+    for (lint, absent, announced) in [
+        (Some(false), false, true),
+        (Some(false), true, true),
+        (Some(true), true, true),
+        (None, false, true),
+        (Some(false), false, false),
+        (Some(false), true, false),
+        (None, true, false),
+    ] {
+        let (mut run, _) = start_with(&e, "split-routes", Some("v1"));
+        assert_eq!(run.stage, "verify");
+        if !announced {
+            run.sealed = without_announcement(&e, &run.sealed);
+        }
+        let d = step(
+            &e,
+            &mut run,
+            StepReceipt {
+                tests_passed: Some(true),
+                lint_passed: lint,
+                checks_absent: if absent {
+                    vec![AbsentCheck::Lint]
+                } else {
+                    Vec::new()
+                },
+                ..ok(&[])
+            },
+        );
+        assert!(
+            matches!(d, Decision::Escalate(_)),
+            "lint {lint:?}, absent {absent}, announced {announced}: {d:?}"
+        );
+    }
+}
 
-    // lint_passed=false + accepted absent lint -> same route (on_revise -> repair)
-    let (mut run2, _) = start_with(&e, "split-routes", Some("v1"));
-    let d2 = step(
-        &e,
-        &mut run2,
-        StepReceipt {
-            tests_passed: Some(true),
-            lint_passed: Some(false),
-            checks_absent: vec![AbsentCheck::Lint],
-            ..ok(&[])
-        },
-    );
-    assert_eq!(
-        stage_of(&d2),
-        "repair",
-        "lint_passed=false + absent lint takes on_revise"
-    );
-
-    // lint_passed=true + accepted absent lint -> contradiction stays on_fail (escalate)
-    let (mut run3, _) = start_with(&e, "split-routes", Some("v1"));
-    let d3 = step(
-        &e,
-        &mut run3,
-        StepReceipt {
-            tests_passed: Some(true),
-            lint_passed: Some(true),
-            checks_absent: vec![AbsentCheck::Lint],
-            ..ok(&[])
-        },
-    );
-    assert!(
-        matches!(d3, Decision::Escalate(_)),
-        "contradiction stays on_fail: {d3:?}"
-    );
+#[test]
+fn a_gate_naming_lint_announces_it_only_where_lint_is_required() {
+    use tamma_brain_protocol::AbsentCheck;
+    let accepts = |lint_pass: bool| {
+        let pack = serde_json::json!({
+            "pack_id": "gate-lint", "version": "1.0.0",
+            "workflows": [{
+                "workflow_id": "w", "title": "W", "version": "1.0.0", "entry": "verify",
+                "limits": {"max_total_steps": 16, "max_loops": 4, "run_ttl_ms": 3600000, "step_ttl_ms": 300000},
+                "gates": {
+                    "ambiguity": {"pass_at": 0.7, "revise_at": 0.4},
+                    "plan": {"pass_at": 0.7, "revise_at": 0.4},
+                    "gate": {"pass_at": 0.7, "revise_at": 0.4},
+                    "autonomy": {"guided": 0.5, "autonomous": 0.8}
+                },
+                "stages": [{
+                    "stage_id": "verify", "title": "Verify", "role": "tester", "tier": "balanced",
+                    "kind": "verify", "template": "Verify {{issue.title}}.", "max_retries": 0,
+                    "requires": {"tests_pass": true, "lint_pass": lint_pass},
+                    "exact_calls": [{"type": "verify_gate", "gate_id": "verify", "required_checks": ["build", "lint"]}],
+                    "on_pass": "complete", "on_fail": "escalate"
+                }]
+            }]
+        });
+        let compiled = CompiledPack::compile(&pack.to_string(), &|_| None).expect("compile");
+        let wf = compiled.workflows.get("w").expect("workflow").clone();
+        stage_accepts_checks_absent(&wf.stages[0])
+    };
+    assert_eq!(accepts(true), vec![AbsentCheck::Build, AbsentCheck::Lint]);
+    assert_eq!(accepts(false), vec![AbsentCheck::Build]);
 }
 
 #[test]
