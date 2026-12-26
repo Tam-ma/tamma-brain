@@ -51,6 +51,14 @@ const BUCKETS_US: [u64; 11] = [
     100, 250, 500, 1_000, 2_500, 5_000, 10_000, 15_000, 25_000, 50_000, 100_000,
 ];
 
+/// Fixed-label outcome for `tamma_brain_client_version_total`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ClientVersionOutcome {
+    Refused,
+    NoVersion,
+    Unreadable,
+}
+
 #[derive(Default)]
 struct RouteStats {
     status: [AtomicU64; 3], // 2xx (and 1xx/3xx), 4xx, 5xx
@@ -77,6 +85,7 @@ pub struct Metrics {
     test_seat_runs_started: AtomicU64,
     test_seat_children_spawned: AtomicU64,
     test_seat_rate_limited: AtomicU64,
+    client_version: [AtomicU64; 3], // refused, no_version, unreadable
 }
 
 impl Default for Metrics {
@@ -105,6 +114,7 @@ impl Metrics {
             test_seat_runs_started: AtomicU64::new(0),
             test_seat_children_spawned: AtomicU64::new(0),
             test_seat_rate_limited: AtomicU64::new(0),
+            client_version: [AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0)],
         }
     }
 
@@ -142,6 +152,15 @@ impl Metrics {
     /// A test seat hit the stricter test-seat rate limit.
     pub fn test_seat_rate_limited(&self) {
         self.test_seat_rate_limited.fetch_add(1, Relaxed);
+    }
+
+    pub fn client_version(&self, outcome: ClientVersionOutcome) {
+        let idx = match outcome {
+            ClientVersionOutcome::Refused => 0,
+            ClientVersionOutcome::NoVersion => 1,
+            ClientVersionOutcome::Unreadable => 2,
+        };
+        self.client_version[idx].fetch_add(1, Relaxed);
     }
 
     pub fn device_revoked(&self) {
@@ -310,6 +329,18 @@ impl Metrics {
                 o,
                 "# HELP {name} {help}\n# TYPE {name} counter\n{name} {}",
                 v.load(Relaxed)
+            );
+        }
+        let _ = writeln!(
+            o,
+            "# HELP tamma_brain_client_version_total Client version gate outcomes."
+        );
+        let _ = writeln!(o, "# TYPE tamma_brain_client_version_total counter");
+        for (i, label) in ["refused", "no_version", "unreadable"].iter().enumerate() {
+            let _ = writeln!(
+                o,
+                "tamma_brain_client_version_total{{outcome=\"{label}\"}} {}",
+                self.client_version[i].load(Relaxed)
             );
         }
         let _ = writeln!(o, "# TYPE tamma_brain_audit_events_written_total counter\ntamma_brain_audit_events_written_total {audit_written}");

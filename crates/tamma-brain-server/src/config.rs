@@ -22,6 +22,7 @@
 //! | `TAMMA_BRAIN_REDIS_POOL_SIZE` | Max Redis connections per replica (default 16) |
 //! | `TAMMA_BRAIN_REDIS_TIMEOUT_MS` | Redis connect / command timeout (default 500) |
 //! | `TAMMA_BRAIN_CELL_SYNC_MS` | Cell registry poll interval with Redis (default 1000; one `GET` when unchanged) |
+//! | `TAMMA_BRAIN_MIN_DESKTOP_VERSION` | Lowest supported Tamma Desktop version `x.y.z` (empty or unset = off) |
 //! | `TAMMA_BRAIN_CLOSED_POOL_WAIT_SECS` | Hold requests while a pool or pinned cell is intentionally offline/closed (default 45, 0 = off, clamped to at most 45) |
 //! | `TAMMA_BRAIN_CLOSED_POOL_MAX_WAITERS` | Max concurrent requests waiting for a closed pool (default 256; above it, 503 at once) |
 //! | `GH_APP_*` | The Tamma Desktop GitHub App; see [`crate::github`] (each endpoint answers 503 until its secrets are set) |
@@ -57,6 +58,7 @@ use tamma_brain_redis::{RedisConfig, RedisStores, StoreSettings};
 
 use crate::{
     backend::{build_cell_http_client, ElsaCellSettings},
+    client_version::PlainVersion,
     state::{
         system_clock, BrainSettings, ClosedPoolWaitConfig, ReadinessCheck,
         DEFAULT_CLOSED_POOL_MAX_WAITERS, DEFAULT_CLOSED_POOL_WAIT_SECS, MAX_CLOSED_POOL_WAIT_SECS,
@@ -419,6 +421,13 @@ impl ServerConfig {
         };
         let github = crate::github::GitHubSettings::from_env(github_store)?;
 
+        let min_desktop_version = match var("TAMMA_BRAIN_MIN_DESKTOP_VERSION") {
+            Some(raw) => Some(PlainVersion::parse(&raw).ok_or_else(|| {
+                "TAMMA_BRAIN_MIN_DESKTOP_VERSION must be x.y.z (for example 0.1.69)".to_string()
+            })?),
+            None => None,
+        };
+
         Ok(Self {
             addr,
             settings: BrainSettings {
@@ -440,6 +449,7 @@ impl ServerConfig {
                 clock: system_clock(),
                 readiness,
                 github,
+                min_desktop_version,
                 closed_pool_wait,
             },
             shared_stores,

@@ -37,7 +37,7 @@ pub(super) const NONE: &str = "optional_max_turns, red_tests_edited";
 const DISPUTE: &str = "optional_max_turns, red_tests_edited, refusal_dispute";
 pub(super) const BOTH: &str =
     "optional_max_turns, red_tests_edited, refusal_dispute, refusal_flows";
-const START: &str = "/v1/workflows/start";
+pub(super) const START: &str = "/v1/workflows/start";
 const RESPOND: &str = "/v1/workflows/respond";
 const ACTIVE: &str = "/v1/workflows/active";
 pub(super) const CHECK: &str = "Refusal dispute check";
