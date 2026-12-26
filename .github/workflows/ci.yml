@@ -211,6 +211,10 @@ jobs:
         run: scripts/test-run-one-test.sh
       - name: Paused-run count before the cells are recreated
         run: scripts/test-paused-runs.sh --postgres
+      - name: Clean rolling cell stop and stop_grace_period
+        run: scripts/test-roll-cells.sh
+      - name: Stuck-run check after new cells are healthy
+        run: scripts/test-stuck-runs.sh --postgres
 
   guard:
     name: no-secret / no-instance guard

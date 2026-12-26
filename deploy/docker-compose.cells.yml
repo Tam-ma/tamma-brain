@@ -100,6 +100,10 @@ x-logging: &logging
 x-cell: &cell
   logging: *logging
   restart: unless-stopped
+  # Longer than .NET's 30s default HostOptions.ShutdownTimeout so SIGTERM lets
+  # open requests finish and the cell exit cleanly instead of Docker sending
+  # SIGKILL after its 10s default (Tam-ma/tamma#914).
+  stop_grace_period: 60s
   read_only: true
   security_opt: ["no-new-privileges:true"]
   tmpfs: [/tmp, /app/App_Data:mode=1777]
