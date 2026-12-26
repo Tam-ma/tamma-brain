@@ -2362,6 +2362,10 @@ pub const CELL_ERROR_UNEXPECTED_REASON_CODE: &str = "unexpected_reason_code";
 /// refusal for an option the person must pick, and Lite's for an action
 /// approval (`400`, `bad request: approval_requires_user`).
 pub const CELL_ERROR_APPROVAL_REQUIRES_USER: &str = "approval_requires_user";
+/// A malformed automatic direction marker on `desktop-debug` or
+/// `desktop-coding` `retry` (Tamma #918): `400`,
+/// `bad request: invalid_direction_answer`.
+pub const CELL_ERROR_INVALID_DIRECTION_ANSWER: &str = "invalid_direction_answer";
 
 /// Reasons a stage with `after_calls` fails with (Tamma #803). They reach
 /// the client as an escalation's or a wait's `reason_code`, unchanged.

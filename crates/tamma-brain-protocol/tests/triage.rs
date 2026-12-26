@@ -478,3 +478,82 @@ fn directive_optional_review_vote_output_schema_and_labels_round_trip() {
     );
     assert!(labels.iter().all(|l| is_allowed_tamma_label(l)));
 }
+
+#[test]
+fn answer_may_cross_allows_only_debug_retry_direction_document_hash() {
+    let hex64 = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+    let exact = format!("direction document sha256:{hex64}");
+
+    // The one exception: desktop-debug + choice "retry", in any case as the
+    // cell reads it, + exact hash marker.
+    for retry in ["retry", "RETRY", " retry "] {
+        assert!(
+            answer_may_cross(DESKTOP_DEBUG_WORKFLOW_ID, Some(retry), &exact),
+            "choice {retry:?} must cross"
+        );
+    }
+
+    // Other choices or missing choice on desktop-debug drop even the exact string.
+    for other_choice in [
+        None,
+        Some("abort"),
+        Some("escalate"),
+        Some("no_repro"),
+        Some("retry-now"),
+    ] {
+        assert!(
+            !answer_may_cross(DESKTOP_DEBUG_WORKFLOW_ID, other_choice, &exact),
+            "choice {other_choice:?} must drop"
+        );
+    }
+
+    // Near misses on desktop-debug + "retry" are all dropped.
+    let near_misses = [
+        format!("Direction document sha256:{hex64}"),
+        format!("direction document SHA256:{hex64}"),
+        format!("direction document sha256:{}", hex64.to_ascii_uppercase()),
+        format!(" direction document sha256:{hex64}"),
+        format!("direction document sha256:{hex64} "),
+        format!("direction document sha256:{hex64}\n"),
+        format!("direction  document sha256:{hex64}"),
+        format!("direction document sha256: {hex64}"),
+        format!("see direction document sha256:{hex64}"),
+        format!("direction document sha256:{hex64} please"),
+        format!("direction document sha256:{}", &hex64[..63]),
+        format!("direction document sha256:{hex64}0"),
+        format!("direction document sha256:{}g", &hex64[..63]),
+        "ordinary person note".to_string(),
+        String::new(),
+    ];
+    for miss in &near_misses {
+        assert!(
+            !answer_may_cross(DESKTOP_DEBUG_WORKFLOW_ID, Some("retry"), miss),
+            "near miss must drop: {miss:?}"
+        );
+    }
+
+    // Other local-answer workflows still drop even the exact string on "retry".
+    for wf in [
+        DESKTOP_REQUIREMENTS_WORKFLOW_ID,
+        DESKTOP_TRIAGE_WORKFLOW_ID,
+        LITE_TRIAGE_WORKFLOW_ID,
+    ] {
+        assert!(answers_stay_local(wf));
+        assert!(
+            !answer_may_cross(wf, Some("retry"), &exact),
+            "{wf} must still drop answer"
+        );
+    }
+
+    // Non-local workflows (coding, cycle, etc.) are unchanged.
+    for wf in [
+        DESKTOP_CODING_WORKFLOW_ID,
+        "desktop-issue-cycle",
+        "single-issue-cycle",
+    ] {
+        assert!(!answers_stay_local(wf));
+        assert!(answer_may_cross(wf, Some("retry"), "keep this note"));
+        assert!(answer_may_cross(wf, Some("abort"), "keep this note"));
+        assert!(answer_may_cross(wf, None, "keep this note"));
+    }
+}

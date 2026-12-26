@@ -25,7 +25,10 @@ use tamma_brain_core::{
         FLAG_AWAITING_HUMAN, FLAG_COMPLETED, FLAG_ESCALATED, FLAG_HALTED, FLAG_PROTOCOL_V2,
         FLAG_REWORK_STEP, FLAG_TERMINAL, MAX_PENDING_CHILDREN,
     },
-    util::{ct_eq, is_hex_sha256, is_valid_id, sanitize_line, sanitize_text, sha256},
+    util::{
+        check_direction_answer, ct_eq, is_hex_sha256, is_valid_id, sanitize_line, sanitize_text,
+        sha256,
+    },
     CoreError, CoreResult,
 };
 use tamma_brain_protocol::{
@@ -46,7 +49,7 @@ use tamma_brain_protocol::{
     },
     is_sha256_hex, limits as L, receipt_result_ok,
     triage::{
-        answers_stay_local, check_receipt_fields, check_receipt_fields_for_rework,
+        answer_may_cross, check_receipt_fields, check_receipt_fields_for_rework,
         is_allowed_tamma_label, is_closed_vocabulary_workflow, needs_run_context,
     },
     trim_assumption_extras, ActiveRun, ActiveRunsRequest, ActiveRunsResponse, ActiveWait,
@@ -4079,6 +4082,14 @@ impl ElsaCellBackend {
             }
             (Some(w.to_string()), choice.map(str::to_string), false)
         };
+        // Checked on the raw answer before filtering, sanitising, or calling
+        // the cell (Tamma #918).
+        check_direction_answer(
+            &claims.workflow_id,
+            choice.as_deref(),
+            req.answered_by,
+            req.answer.as_deref(),
+        )?;
         let (cell, cursor) = self.pinned_cell(&claims)?;
         let next_step_seq = claims
             .step_seq
@@ -4089,6 +4100,14 @@ impl ElsaCellBackend {
             cursor.bookmark_token.clone(),
         );
         let sent = capabilities_for_cell(&claims, declared);
+        // Answers to requirements, triage and debug waits stay on the
+        // computer; only the choice crosses (except a desktop-debug `retry`
+        // carrying an exact direction document hash, Tamma #918).
+        let answer = req
+            .answer
+            .as_deref()
+            .filter(|a| answer_may_cross(&claims.workflow_id, choice.as_deref(), a))
+            .map(|a| sanitize_text(a, L::MAX_ANSWER_CHARS));
         let body = InternalCellRespondRequest {
             run_id: claims.run_id.to_string(),
             caller: caller(ctx),
@@ -4097,13 +4116,7 @@ impl ElsaCellBackend {
             wait_id,
             choice,
             reason_code: req.reason_code,
-            // Answers to requirements, triage and debug waits stay on the
-            // computer; only the choice crosses.
-            answer: req
-                .answer
-                .as_deref()
-                .filter(|_| !answers_stay_local(&claims.workflow_id))
-                .map(|a| sanitize_text(a, L::MAX_ANSWER_CHARS)),
+            answer,
             answered_by: req.answered_by,
             resume_state: req.resume_state,
             step_waits_for_person: req.step_waits_for_person,
