@@ -64,10 +64,11 @@ grep -q '9>&-' deploy/hetzner/unexpected-runs.sh                           || fa
 [ "$(grep -c 'bash stuck-runs\.sh docker-compose\.cells\.yml desktop saas' "$wf")" -eq 1 ] \
   || fail "deploy-hetzner.yml has duplicate stuck-runs.sh block"
 
-# Point 3 structural check: every background launch in roll-cells.sh and upgrade-cell-pool.sh closes FD 9.
+# Point 3 structural check: every background launch in roll-cells.sh and upgrade-cell-pool.sh closes FD 9,
+# but a compose command that starts or stops cells keeps the lock for as long as it runs.
 grep -q '2>/dev/null 9>&- &' "$roll"    || fail "roll-cells.sh background docker events missing 9>&-"
 # shellcheck disable=SC2016
-grep -q '>>"\$DETAIL_LOG" 2>&1 9>&- &' "$upgrade" || fail "upgrade-cell-pool.sh background compose stop missing 9>&-"
+if grep -E '"\$\{DC\[@\]\}" (up|stop) ' "$upgrade" | grep -q '9>&-'; then fail "a compose up or stop must hold the deploy lock until it ends"; fi
 # shellcheck disable=SC2016
 grep -q 'wait_cell_ready "\$CELL1" 9>&- &' "$upgrade" || fail "upgrade-cell-pool.sh background wait_cell_ready missing 9>&-"
 
@@ -186,7 +187,29 @@ run_login 1 '::error title=Registry login::' 1 reset_empty
 run_login 1 '::error title=Registry login::' 1 ''
 
 # 3. apply-pool-pins.sh: unfinished move, one-off tag keeps pin, saved var clears pin
-mkdir -p "$stub/pins/state"
+mkdir -p "$stub/pins/state" "$stub/pins/bin"
+# Containers: PINS_CELLS="<service>=<image id> ...". Local images: PINS_IMAGES="<tag>=<image id> ...".
+cat > "$stub/pins/bin/docker" <<'STUB'
+#!/usr/bin/env bash
+case "${1:-}" in
+  ps)
+    [ "${PINS_DOCKER_DOWN:-0}" = "0" ] || exit 1
+    for c in ${PINS_CELLS:-}; do
+      if [[ "$*" == *"label=com.docker.compose.service=${c%%=*}"* ]]; then echo "cid-${c%%=*}"; fi
+    done ;;
+  inspect)
+    for c in ${PINS_CELLS:-}; do
+      if [ "${!#}" = "cid-${c%%=*}" ]; then echo "${c#*=}"; exit 0; fi
+    done; exit 1 ;;
+  image)
+    for i in ${PINS_IMAGES:-}; do
+      if [[ "${!#}" == *":${i%%=*}" ]]; then echo "${i#*=}"; exit 0; fi
+    done; exit 1 ;;
+  *) exit 1 ;;
+esac
+STUB
+chmod +x "$stub/pins/bin/docker"
+PINS_PATH_BEFORE="$PATH"; PATH="$stub/pins/bin:$PATH"
 cat > "$stub/pins/old.env" <<'ENV'
 TAMMA_ELSA_DESKTOP_IMAGE=ghcr.io/tam-ma/tamma-elsa:sha-aaaaaaa
 TAMMA_ELSA_SAAS_IMAGE=ghcr.io/tam-ma/tamma-elsa:sha-aaaaaaa
@@ -240,6 +263,38 @@ done
 rm -f "$stub/pins/state/pin-desktop.env"
 bash "$pins" "$stub/pins/none.env" "$stub/pins/new.env" "$stub/pins/state" "desktop-cell-1=desktop" >/dev/null 2>&1 \
   || fail "a new host was refused"
+
+# 3c. The same tag is not enough: what counts is the image the pool's containers run. A tag that
+#     points to another image here, cells that differ, or an unreadable answer refuse the deploy,
+#     also when .env is missing or names no image. Only a host without cells and images is new.
+printf 'TAMMA_ELSA_DESKTOP_IMAGE=ghcr.io/tam-ma/tamma-elsa:sha-ccccccc\nTAMMA_ELSA_SAAS_IMAGE=ghcr.io/tam-ma/tamma-elsa:sha-aaaaaaa\n' > "$stub/pins/new.env"
+run_pins() {
+  local want_rc="$1" what="$2" old_env="$3"; shift 3
+  local rc=0 out=""
+  out="$(env "$@" bash "$pins" "$old_env" "$stub/pins/new.env" "$stub/pins/state" "desktop-cell-1=desktop desktop-cell-2=desktop saas-cell-1=saas saas-cell-2=saas" 2>&1)" || rc=$?
+  [ "$rc" -eq "$want_rc" ] || fail "engine check ($what): rc=$rc, want $want_rc ($out)"
+  if [ "$want_rc" -ne 0 ] && ! grep -q 'Engine change refused' <<<"$out"; then fail "engine check ($what): no clear refusal ($out)"; fi
+}
+same="desktop-cell-1=sha256:c desktop-cell-2=sha256:c saas-cell-1=sha256:a saas-cell-2=sha256:a"
+local_imgs="sha-ccccccc=sha256:c sha-aaaaaaa=sha256:a"
+run_pins 0 "same image" "$stub/pins/old.env" PINS_CELLS="$same" PINS_IMAGES="$local_imgs"
+run_pins 0 "same image, no recorded .env" "$stub/pins/none.env" PINS_CELLS="$same" PINS_IMAGES="$local_imgs"
+run_pins 0 "recorded image, no containers" "$stub/pins/old.env" PINS_CELLS="" PINS_IMAGES=""
+run_pins 3 "tag points to another image" "$stub/pins/old.env" PINS_CELLS="$same" PINS_IMAGES="sha-ccccccc=sha256:new sha-aaaaaaa=sha256:a"
+run_pins 3 "other image, no recorded .env" "$stub/pins/none.env" PINS_CELLS="$same" PINS_IMAGES="sha-ccccccc=sha256:new sha-aaaaaaa=sha256:a"
+run_pins 3 "image not on the host" "$stub/pins/none.env" PINS_CELLS="$same" PINS_IMAGES="sha-aaaaaaa=sha256:a"
+run_pins 3 "cells of one pool differ" "$stub/pins/old.env" PINS_CELLS="${same/saas-cell-2=sha256:a/saas-cell-2=sha256:b}" PINS_IMAGES="$local_imgs"
+run_pins 3 "docker does not answer" "$stub/pins/none.env" PINS_DOCKER_DOWN=1
+PATH="$PINS_PATH_BEFORE"
+# Such a pool's image is never pulled again, so the checked one is the one that starts.
+grep -q 'pull --policy missing "${CELL_SVCS\[@\]}"' "$wf" || fail "deploy-hetzner.yml may pull a cell image that is already here"
+if grep -q 'PULL_SVCS+=("${entry%%=\*}")' "$wf"; then fail "deploy-hetzner.yml pulls the cells with the other images"; fi
+# The workflow's own lines: a refusal ends the script before .env is replaced.
+apply_block="$(awk '/^          CELLS="\$\(SAVED_ELSA_TAG_DESKTOP=/{on=1} on{print substr($0, 11)} on && /\.env\.incoming" \/opt\/tamma-brain\/deploy\/\.env$/{exit}' "$wf" | sed "s#/opt/tamma-brain/deploy#$stub/pins/deploy#g")"
+mkdir -p "$stub/pins/deploy" "$stub/pins/stage"; echo OLD > "$stub/pins/deploy/.env"; echo NEW > "$stub/pins/stage/.env.incoming"
+printf 'exit 3\n' > "$stub/pins/deploy/apply-pool-pins.sh"
+rc=0; STAGE_DIR="$stub/pins/stage" STATE_DIR="$stub/pins/state" CELLS=x SAVED_ELSA_TAG_DESKTOP="" SAVED_ELSA_TAG_SAAS="" bash -euo pipefail -c "$apply_block" >/dev/null 2>&1 || rc=$?
+if [ "$rc" -ne 3 ] || [ "$(cat "$stub/pins/deploy/.env")" != "OLD" ]; then fail "a refused deploy replaced .env or went on (rc=$rc)"; fi
 # The workflow takes the script's answer in a plain assignment under set -e, before it replaces .env.
 awk '/apply-pool-pins.sh \\$/{a=NR} /mv "\$\{STAGE_DIR\}\/.env.incoming"/{m=NR} /bash roll-cells.sh/{r=NR} END{exit !(a && m && r && a<m && m<r)}' "$wf" \
   || fail "deploy-hetzner.yml must run apply-pool-pins.sh before it replaces .env and rolls cells"
@@ -286,6 +341,7 @@ printf 'TAMMA_ELSA_DESKTOP_IMAGE=ghcr.io/tam-ma/tamma-elsa:sha-c9dc5e4\n' > "$st
 
 cat > "$stub/u/stuck-runs.sh" <<'STUB'
 #!/usr/bin/env bash
+if [ -n "${STUB_LOG:-}" ]; then echo stuck_report >> "$STUB_LOG"; fi
 echo "stuck runs: $2 ${STUB_STUCK:-none}"
 STUB
 cat > "$stub/u/unexpected-runs.sh" <<'STUB'
@@ -302,6 +358,7 @@ echo "unexpected runs (non-brain): $2 ${nb}"
 if [ "$nb" = "some" ] && [ -n "${STUB_UNEXP_NB_DEFS:-}" ]; then echo "unexpected runs (non-brain) definitions: $2 ${STUB_UNEXP_NB_DEFS}"; fi
 echo "unexpected runs (disabled-brain): $2 ${db}"
 if [ "$db" = "some" ] && [ -n "${STUB_UNEXP_DB_DEFS:-}" ]; then echo "unexpected runs (disabled-brain) definitions: $2 ${STUB_UNEXP_DB_DEFS}"; fi
+if [ -n "${STUB_UNEXP_EXTRA:-}" ]; then echo "$STUB_UNEXP_EXTRA"; fi
 if [ -n "${STUB_UNEXP_RC:-}" ]; then exit "$STUB_UNEXP_RC"; fi
 [ "$nb" = "none" ] && [ "$db" = "none" ] && exit 0
 exit 1
@@ -375,6 +432,7 @@ case "$cmd" in
     img_arg="${*: -1}"
     if [[ "$*" == *"{{.Id}}"* ]]; then
       tag_key="$(printf '%s' "$img_arg" | tr '/:@' '___')"
+      if [ "${STUB_OLD_IMAGE_LATE_GONE:-0}" = "1" ] && [[ "$img_arg" == sha256:* ]] && [ -f "$STUB_DIR/state/move-desktop.env" ]; then exit 1; fi
       if [ -f "$STUB_DIR/tag.${tag_key}" ]; then
         cat "$STUB_DIR/tag.${tag_key}"
       elif [[ "$img_arg" == sha256:* ]]; then
@@ -419,6 +477,7 @@ case "$cmd" in
   exec)
     while [[ "${1:-}" == -* ]]; do shift; done
     shift
+    if [ "${1:-}" = "timeout" ]; then shift 2; fi
     case "${1:-}" in
       pg_isready) printf 'db_isready\n' >> "$STUB_LOG"; exit 0 ;;
       pg_dump) printf 'db_dump\n' >> "$STUB_LOG"; if [ "${STUB_DUMP_FAILS:-0}" = "1" ]; then exit 1; fi; printf 'PGDMP-stub\n'; exit 0 ;;
@@ -440,7 +499,17 @@ case "$cmd" in
     sub="${1:-}"; shift || true
     printf 'compose %s %s\n' "$sub" "$*" >> "$STUB_LOG"
     case "$sub" in
-      config|stop|up) exit 0 ;;
+      stop)
+        # A signal while cells are still stopping; the docker command goes on for a moment.
+        if [ -n "${STUB_SIGNAL_IN_STOP:-}" ]; then kill -s "$STUB_SIGNAL_IN_STOP" "$PPID"; sleep 1; fi
+        printf 'stop_ended\n' >> "$STUB_LOG"; exit 0 ;;
+      up)
+        if [[ "$*" == *--no-recreate* ]]; then
+          for s in ${STUB_SIGNALS_IN_BACK:-}; do kill -s "$s" "$PPID"; sleep 0.1; done
+          if [ -n "${STUB_BACK_MARKER:-}" ]; then echo "$PPID" > "$STUB_BACK_MARKER.tmp"; mv "$STUB_BACK_MARKER.tmp" "$STUB_BACK_MARKER"; sleep 3; fi
+        fi
+        exit 0 ;;
+      config) exit 0 ;;
       ps)
         ps_svc="stub" ps_only_running=1
         for a in "$@"; do
@@ -551,6 +620,9 @@ STUB
   out="$(run_u op-1 upgrade TARGET_IMAGE="ghcr.io/tam-ma/tamma-elsa:sha-next111" 2>&1)" || fail "happy move failed: $out"
   if grep -q '/v1/admin/cells/drain' "$stub/u/log"; then fail "must NEVER call /drain"; fi
   grep -q '^compose up -d --wait --wait-timeout 2 desktop-cell-1 desktop-cell-2$' "$stub/u/log" || fail "did not start both cells together"
+  # Stuck runs are read while the pool is open, again while it is stopped, and with the new cells.
+  order="$(grep -oE '^(stuck_report|compose stop|compose up)' "$stub/u/log" | tr '\n' ',')"
+  [ "$order" = "stuck_report,compose stop,stuck_report,compose up,stuck_report," ] || fail "stuck runs were read in the wrong places: $order"
   grep -q '^POOL_MOVE_DONE action=upgrade pool=desktop tag=sha-next111$' <<<"$out" || fail "missing POOL_MOVE_DONE"
   grep -qE '^>>> \[desktop\] pool closed duration \(upgrade\): [0-9]+s \(drain=[0-9]+s stop=[0-9]+s backup=[0-9]+s check=[0-9]+s db=[0-9]+s start_health=[0-9]+s stuck=[0-9]+s reopen=[0-9]+s\); the gateway holds requests up to 45s while closed unless waiter limits are reached$' <<<"$out" \
     || fail "missing per-phase closed duration line (with stuck & 45s wording): $out"
@@ -705,6 +777,40 @@ STUB
     went_back "signal $sig" "$(cat "$stub/u/sig.out")" "$img_now"
   done
 
+  # What was fine before closing may fail after it.
+  : > "$stub/u/log"
+  rc=0; out="$(run_u op-back-image upgrade TARGET_IMAGE="ghcr.io/tam-ma/tamma-elsa:sha-next340" STUB_OLD_IMAGE_LATE_GONE=1 2>&1)" || rc=$?
+  if [ "$rc" -eq 0 ] || ! grep -q '/offline' "$stub/u/log"; then fail "an old image that went missing after closing did not fail the move: $out"; fi
+  went_back "old image gone after closing" "$out" "$img_now"
+
+  # A signal while the cells are stopping: the old cells start only once that has ended.
+  : > "$stub/u/log"
+  rc=0; out="$(run_u op-back-instop upgrade TARGET_IMAGE="ghcr.io/tam-ma/tamma-elsa:sha-next340" STUB_SIGNAL_IN_STOP=TERM 2>&1)" || rc=$?
+  [ "$rc" -eq 143 ] || fail "a signal while stopping ended with rc=$rc, want 143"
+  went_back "signal while stopping" "$out" "$img_now"
+  [ "$(grep -E '^(stop_ended|compose up )' "$stub/u/log" | head -n1)" = "stop_ended" ] || fail "the old cells were started while the stop was still running"
+
+  # Signals during the way back do not cut it short, whether an error or a signal began it.
+  for start in STUB_UNCLEAN=1 STUB_SIGNAL_IN_STOP=HUP; do
+    : > "$stub/u/log"
+    rc=0; out="$(run_u op-back-again upgrade TARGET_IMAGE="ghcr.io/tam-ma/tamma-elsa:sha-next340" "$start" STUB_SIGNALS_IN_BACK="HUP INT TERM PIPE" 2>&1)" || rc=$?
+    [ "$rc" -ne 0 ] || fail "$start with signals in the way back did not fail the move"
+    went_back "signals in the way back ($start)" "$out" "$img_now"
+  done
+
+  # Only the script is killed in the way back: the lock holds until its docker command has ended.
+  rm -f "$stub/u/back.marker"
+  ( run_u op-back-killed upgrade TARGET_IMAGE="ghcr.io/tam-ma/tamma-elsa:sha-next340" STUB_UNCLEAN=1 STUB_BACK_MARKER="$stub/u/back.marker" >/dev/null 2>&1 ) &
+  back_job=$!
+  for _ in $(seq 1 200); do [ -f "$stub/u/back.marker" ] && break; sleep 0.1; done
+  kill -9 "$(cat "$stub/u/back.marker")"; wait "$back_job" || true
+  if flock -n "$stub/u/state/deploy.lock" true; then fail "the deploy lock was free while the way back was still starting cells"; fi
+  sleep 4
+  flock -n "$stub/u/state/deploy.lock" true || fail "the deploy lock is still held after the way back's docker command ended"
+  : > "$stub/u/log"
+  rc=0; out="$(run_u op-back-taken upgrade TARGET_IMAGE="ghcr.io/tam-ma/tamma-elsa:sha-next340" STUB_UNCLEAN=1 2>&1)" || rc=$?
+  went_back "takeover of a killed way back" "$out" "$img_now"
+
   # A way back that does not work leaves the pool closed, and says so; it never claims "open".
   rc=0; out="$(run_u op-back-fails upgrade TARGET_IMAGE="ghcr.io/tam-ma/tamma-elsa:sha-next340" STUB_UNEXP_LATE=1 STUB_UNEXP_NB=some STUB_UNHEALTHY=1 2>&1)" || rc=$?
   if [ "$rc" -eq 0 ] || ! grep -q "Could not open pool 'desktop' again" <<<"$out" || ! grep -q "remains CLOSED" <<<"$out" || grep -q "is OPEN again" <<<"$out"; then
@@ -783,6 +889,18 @@ STUB
   if [ "$rc" -eq 0 ] || ! grep -q '^unexpected runs (non-brain): desktop unknown$' <<<"$out" || ! grep -q "was not closed" <<<"$out"; then
     fail "a check that broke off after none/none was taken as clean: $out"
   fi
+  # A second or a contradicting line is not an answer.
+  for extra in "unexpected runs (non-brain): desktop some" "unexpected runs (disabled-brain): desktop none" "unexpected runs (non-brain) definitions: desktop create-issues"; do
+    rc=0; out="$(run_u op-unexp-twice upgrade TARGET_IMAGE="ghcr.io/tam-ma/tamma-elsa:sha-next342" STUB_UNEXP_EXTRA="$extra" 2>&1)" || rc=$?
+    if [ "$rc" -eq 0 ] || ! grep -q '^unexpected runs (non-brain): desktop unknown$' <<<"$out" || ! grep -q "was not closed" <<<"$out"; then
+      fail "a report with the extra line [$extra] was taken as clean: $out"
+    fi
+  done
+  # A trial backup left by a killed run is removed before the space is checked.
+  echo old > "$stub/u/state/.trial-desktop.pgdump.gz"; echo old > "$stub/u/state/elsa-desktop-x.pgdump.gz.tmp.1"
+  run_u op-trial-left upgrade TARGET_IMAGE="ghcr.io/tam-ma/tamma-elsa:sha-next342" MIN_FREE_MIB=99999999 >/dev/null 2>&1 || true
+  if compgen -G "$stub/u/state/.trial-*" >/dev/null || compgen -G "$stub/u/state/*.tmp.1" >/dev/null; then fail "an abandoned trial backup was left"; fi
+
   rc=0; out="$(run_u op-reset-peer reset_empty TARGET_IMAGE="ghcr.io/tam-ma/tamma-elsa:sha-next342" STUB_UNHEALTHY_CELL=saas-cell-2 2>&1)" || rc=$?
   if [ "$rc" -eq 0 ] || ! grep -q "Both saas cells must pass" <<<"$out"; then fail "reset_empty started while saas-cell-2 was unhealthy: $out"; fi
 
@@ -933,7 +1051,7 @@ STUB
   # Normal deploy via apply-pool-pins.sh: stale var keeps pin, matching saved var clears pin!
   cp "$stub/u/.env" "$stub/u/nd-new.env"
   SAVED_ELSA_TAG_DESKTOP="sha-6ddd6c0" SAVED_ELSA_TAG_SAAS="sha-6ddd6c0" \
-    bash "$pins" "$stub/u/.env" "$stub/u/nd-new.env" "$stub/u/state" "desktop-cell-1=desktop saas-cell-1=saas" >/dev/null 2>&1
+    PATH="$stub/pins/bin:$PATH" bash "$pins" "$stub/u/.env" "$stub/u/nd-new.env" "$stub/u/state" "desktop-cell-1=desktop saas-cell-1=saas" >/dev/null 2>&1
   [ ! -f "$stub/u/state/pin-desktop.env" ] || fail "Point 2: normal deploy did not clear pin after restore"
   # Next move cleanly upgrades sha-6ddd6c0 -> sha-7b9904a!
   out_next="$(run_u op-r6-p3-next upgrade TARGET_IMAGE="ghcr.io/tam-ma/tamma-elsa:sha-7b9904a" 2>&1)" \
@@ -1312,7 +1430,7 @@ LEG
     p_sha_before="$(sha256sum "$stub/pins/new.env" | cut -d' ' -f1)"
     chmod 000 "$stub/pins/new.env"
     rc=0; SAVED_ELSA_TAG_DESKTOP="sha-aaaaaaa" SAVED_ELSA_TAG_SAAS="sha-aaaaaaa" \
-      bash "$pins" "$stub/pins/old.env" "$stub/pins/new.env" "$stub/pins/state" "desktop-cell-1=desktop saas-cell-1=saas" >/dev/null 2>&1 || rc=$?
+      PATH="$stub/pins/bin:$PATH" bash "$pins" "$stub/pins/old.env" "$stub/pins/new.env" "$stub/pins/state" "desktop-cell-1=desktop saas-cell-1=saas" >/dev/null 2>&1 || rc=$?
     chmod 600 "$stub/pins/new.env"
     p_sha_after="$(sha256sum "$stub/pins/new.env" | cut -d' ' -f1)"
     [ "$rc" -ne 0 ] || fail "F5b: apply-pool-pins.sh did not fail on unreadable .env"

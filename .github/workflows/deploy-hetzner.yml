@@ -683,8 +683,14 @@ jobs:
 
           PULL_SVCS=(redis redis-aof-compactor "${DB_SVCS[@]}" gateway)
           for pool in "${FLOWS_ON[@]}"; do PULL_SVCS+=("flow-store-$pool"); done
-          for entry in $CELLS; do PULL_SVCS+=("${entry%%=*}"); done
           docker compose -f docker-compose.cells.yml "${PROFILES[@]}" pull "${PULL_SVCS[@]}"
+          # A cell image that is here is not pulled again: apply-pool-pins.sh has checked that it is
+          # the one the pool runs, and a tag that was published again must not replace it.
+          CELL_SVCS=()
+          for entry in $CELLS; do CELL_SVCS+=("${entry%%=*}"); done
+          if [ "${#CELL_SVCS[@]}" -gt 0 ]; then
+            docker compose -f docker-compose.cells.yml "${PROFILES[@]}" pull --policy missing "${CELL_SVCS[@]}"
+          fi
 
           # Before the cells, which read the store as they start. Stops here if
           # a forwarder does not find the store's address.
