@@ -887,6 +887,15 @@ def cmd_check_pool_offline(gateway_url: str, key_dir: Path) -> None:
     run_closed_pool_checks(d, checks)
 
 
+def cmd_check_pool_open(gateway_url: str, key_dir: Path) -> None:
+    """Verify the desktop pool answers right away after a move went back by itself."""
+    d = build_clients(gateway_url, key_dir)["desktop"]
+    for path in ("/v1/workflows/active", "/v1/workflows/open"):
+        st, _, body = d.request("POST", path, {}, caps=CAP_BY_RUN_ID, retries=5)
+        assert_ok(f"[went-back] POST {path}", st, body)
+    print(">>> [went-back] desktop pool answers again")
+
+
 def cmd_check_hold_succeeds(gateway_url: str, key_dir: Path) -> None:
     """Verify requests sent just before reopening are held while closed and return HTTP 200 on reopen."""
     d = build_clients(gateway_url, key_dir)["desktop"]
@@ -1262,7 +1271,7 @@ def cmd_verify_post_empty_survived(gateway_url: str, key_dir: Path, state_path: 
 
 def main() -> None:
     if len(sys.argv) < 3:
-        raise SystemExit("usage: driver.py <gen-keys|seed|seed-timer|verify-before-move|verify-timer|verify-finished-cell|check-saas|check-closed-pool|check-pool-offline|check-hold-succeeds|verify-reopened|verify-empty|verify-post-empty-survived> ...")
+        raise SystemExit("usage: driver.py <gen-keys|seed|seed-timer|verify-before-move|verify-timer|verify-finished-cell|check-saas|check-closed-pool|check-pool-offline|check-pool-open|check-hold-succeeds|verify-reopened|verify-empty|verify-post-empty-survived> ...")
     cmd = sys.argv[1]
     if cmd == "gen-keys":
         cmd_gen_keys(Path(sys.argv[2]))
@@ -1282,6 +1291,8 @@ def main() -> None:
         cmd_check_closed_pool(sys.argv[2], Path(sys.argv[3]), Path(sys.argv[4]))
     elif cmd == "check-pool-offline":
         cmd_check_pool_offline(sys.argv[2], Path(sys.argv[3]))
+    elif cmd == "check-pool-open":
+        cmd_check_pool_open(sys.argv[2], Path(sys.argv[3]))
     elif cmd == "check-hold-succeeds":
         cmd_check_hold_succeeds(sys.argv[2], Path(sys.argv[3]))
     elif cmd == "verify-reopened":

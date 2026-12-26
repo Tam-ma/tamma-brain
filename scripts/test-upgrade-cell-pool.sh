@@ -193,7 +193,7 @@ TAMMA_ELSA_SAAS_IMAGE=ghcr.io/tam-ma/tamma-elsa:sha-aaaaaaa
 ENV
 cat > "$stub/pins/new.env" <<'ENV'
 TAMMA_ELSA_DESKTOP_IMAGE=ghcr.io/tam-ma/tamma-elsa:sha-bbbbbbb
-TAMMA_ELSA_SAAS_IMAGE=ghcr.io/tam-ma/tamma-elsa:sha-bbbbbbb
+TAMMA_ELSA_SAAS_IMAGE=ghcr.io/tam-ma/tamma-elsa:sha-aaaaaaa
 ENV
 
 printf 'MOVE_ACTION=upgrade\n' > "$stub/pins/state/move-desktop.env"
@@ -204,13 +204,15 @@ grep -q 'unfinished whole-pool move' "$stub/pins/err" || fail "missing unfinishe
 grep -q '^TAMMA_ELSA_DESKTOP_IMAGE=ghcr.io/tam-ma/tamma-elsa:sha-aaaaaaa$' "$stub/pins/new.env" || fail "unfinished move image overwritten"
 rm -f "$stub/pins/state/move-desktop.env"
 
+# After a pool move .env has the new image, and the pin holds it until the saved variable follows.
+printf 'TAMMA_ELSA_DESKTOP_IMAGE=ghcr.io/tam-ma/tamma-elsa:sha-ccccccc\nTAMMA_ELSA_SAAS_IMAGE=ghcr.io/tam-ma/tamma-elsa:sha-aaaaaaa\n' > "$stub/pins/old.env"
 printf 'PIN_IMAGE=ghcr.io/tam-ma/tamma-elsa:sha-ccccccc\nPIN_TAG=sha-ccccccc\n' > "$stub/pins/state/pin-desktop.env"
 printf 'TAMMA_ELSA_DESKTOP_IMAGE=ghcr.io/tam-ma/tamma-elsa:sha-ccccccc\nTAMMA_ELSA_SAAS_IMAGE=ghcr.io/tam-ma/tamma-elsa:sha-aaaaaaa\n' > "$stub/pins/new.env"
 SAVED_ELSA_TAG_DESKTOP="sha-aaaaaaa" SAVED_ELSA_TAG_SAAS="sha-aaaaaaa" \
   bash "$pins" "$stub/pins/old.env" "$stub/pins/new.env" "$stub/pins/state" "desktop-cell-1=desktop saas-cell-1=saas" >/dev/null 2>&1
 [ -f "$stub/pins/state/pin-desktop.env" ] || fail "one-off tag cleared pin while saved variable was still old"
 
-cp "$stub/pins/old.env" "$stub/pins/new.env"
+printf 'TAMMA_ELSA_DESKTOP_IMAGE=ghcr.io/tam-ma/tamma-elsa:sha-aaaaaaa\nTAMMA_ELSA_SAAS_IMAGE=ghcr.io/tam-ma/tamma-elsa:sha-aaaaaaa\n' > "$stub/pins/new.env"
 SAVED_ELSA_TAG_DESKTOP="sha-aaaaaaa" SAVED_ELSA_TAG_SAAS="sha-aaaaaaa" \
   bash "$pins" "$stub/pins/old.env" "$stub/pins/new.env" "$stub/pins/state" "desktop-cell-1=desktop saas-cell-1=saas" >/dev/null 2>&1
 grep -q '^TAMMA_ELSA_DESKTOP_IMAGE=ghcr.io/tam-ma/tamma-elsa:sha-ccccccc$' "$stub/pins/new.env" || fail "pin did not override old tag"
@@ -219,6 +221,28 @@ printf 'TAMMA_ELSA_DESKTOP_IMAGE=ghcr.io/tam-ma/tamma-elsa:sha-ccccccc\nTAMMA_EL
 SAVED_ELSA_TAG_DESKTOP="sha-ccccccc" SAVED_ELSA_TAG_SAAS="sha-aaaaaaa" \
   bash "$pins" "$stub/pins/old.env" "$stub/pins/new.env" "$stub/pins/state" "desktop-cell-1=desktop saas-cell-1=saas" >/dev/null 2>&1
 [ ! -f "$stub/pins/state/pin-desktop.env" ] || fail "pin not cleared when saved variable matched"
+
+# 3b. A normal deploy never changes a pool's engine image, whichever pool, tag or input it comes
+#     from; the refusal leaves pins and the running .env alone. A host without images takes any.
+printf 'PIN_IMAGE=ghcr.io/tam-ma/tamma-elsa:sha-ccccccc\nPIN_TAG=sha-ccccccc\n' > "$stub/pins/state/pin-desktop.env"
+sha_old="$(sha256sum < "$stub/pins/old.env")"
+for imgs in "ddddddd aaaaaaa" "ccccccc ddddddd"; do
+  read -r d_tag s_tag <<<"$imgs"
+  printf 'TAMMA_ELSA_DESKTOP_IMAGE=ghcr.io/tam-ma/tamma-elsa:sha-%s\nTAMMA_ELSA_SAAS_IMAGE=ghcr.io/tam-ma/tamma-elsa:sha-%s\n' "$d_tag" "$s_tag" > "$stub/pins/new.env"
+  rc=0; out="$(SAVED_ELSA_TAG_DESKTOP="sha-ccccccc" SAVED_ELSA_TAG_SAAS="sha-$s_tag" \
+    bash "$pins" "$stub/pins/old.env" "$stub/pins/new.env" "$stub/pins/state" "desktop-cell-1=desktop saas-cell-1=saas" 2>&1)" || rc=$?
+  if [ "$rc" -ne 3 ] || ! grep -q 'Engine change refused' <<<"$out" || grep -q 'cell-1=' <<<"$out"; then
+    fail "a normal deploy may change a pool's engine ($imgs): rc=$rc $out"
+  fi
+  [ -f "$stub/pins/state/pin-desktop.env" ] || fail "a refused deploy cleared a pin"
+  [ "$(sha256sum < "$stub/pins/old.env")" = "$sha_old" ] || fail "a refused deploy changed the running .env"
+done
+rm -f "$stub/pins/state/pin-desktop.env"
+bash "$pins" "$stub/pins/none.env" "$stub/pins/new.env" "$stub/pins/state" "desktop-cell-1=desktop" >/dev/null 2>&1 \
+  || fail "a new host was refused"
+# The workflow takes the script's answer in a plain assignment under set -e, before it replaces .env.
+awk '/apply-pool-pins.sh \\$/{a=NR} /mv "\$\{STAGE_DIR\}\/.env.incoming"/{m=NR} /bash roll-cells.sh/{r=NR} END{exit !(a && m && r && a<m && m<r)}' "$wf" \
+  || fail "deploy-hetzner.yml must run apply-pool-pins.sh before it replaces .env and rolls cells"
 
 # 4. Input guards in invoke-pool-move.sh (restore rejects typed tag, requires RESTORE_MOVE_ID; upgrade rejects RESTORE_MOVE_ID)
 mkdir -p "$stub/ssh"
@@ -278,6 +302,7 @@ echo "unexpected runs (non-brain): $2 ${nb}"
 if [ "$nb" = "some" ] && [ -n "${STUB_UNEXP_NB_DEFS:-}" ]; then echo "unexpected runs (non-brain) definitions: $2 ${STUB_UNEXP_NB_DEFS}"; fi
 echo "unexpected runs (disabled-brain): $2 ${db}"
 if [ "$db" = "some" ] && [ -n "${STUB_UNEXP_DB_DEFS:-}" ]; then echo "unexpected runs (disabled-brain) definitions: $2 ${STUB_UNEXP_DB_DEFS}"; fi
+if [ -n "${STUB_UNEXP_RC:-}" ]; then exit "$STUB_UNEXP_RC"; fi
 [ "$nb" = "none" ] && [ "$db" = "none" ] && exit 0
 exit 1
 STUB
@@ -396,7 +421,7 @@ case "$cmd" in
     shift
     case "${1:-}" in
       pg_isready) printf 'db_isready\n' >> "$STUB_LOG"; exit 0 ;;
-      pg_dump) printf 'db_dump\n' >> "$STUB_LOG"; printf 'PGDMP-stub\n'; exit 0 ;;
+      pg_dump) printf 'db_dump\n' >> "$STUB_LOG"; if [ "${STUB_DUMP_FAILS:-0}" = "1" ]; then exit 1; fi; printf 'PGDMP-stub\n'; exit 0 ;;
       pg_restore) printf 'db_restore_verify\n' >> "$STUB_LOG"; cat >/dev/null; exit 0 ;;
       df) printf 'Filesystem 1024-blocks Used Available Capacity Mounted on\n/dev/vda 9999999 1000 9998999 1%% /var/lib/postgresql/data\n'; exit 0 ;;
       sh)
@@ -431,6 +456,8 @@ case "$cmd" in
         for a in "$@"; do
           if [[ "$a" =~ ^(desktop|saas)-cell-[12]$ ]]; then svc="$a"; break; fi
         done
+        # The two switches for every cell mean the pool that moves (desktop in all tests).
+        if [[ "$svc" == saas-* ]] && [ "$svc" != "${STUB_UNHEALTHY_CELL:-}" ]; then printf '{"ready":true}\n'; exit 0; fi
         hc_fail=0
         if [ -n "${STUB_FAIL_HEALTH_AFTER:-}" ]; then
           hc_file="${STUB_DIR}/hc.count"
@@ -637,31 +664,92 @@ STUB
       fail "a move refused for unexpected runs ($verdict) changed something"
     fi
   done
-  # Found only once the pool is stopped.
+  # Found only once the pool is stopped: the script itself opens the pool again on the old image.
+  went_back() {
+    local what="$1" out="$2" img="$3"
+    grep -q "Pool 'desktop' is OPEN again on its old image; nothing was changed" <<<"$out" || fail "$what: did not say the pool is open again: $out"
+    [ "$(cat "$stub/u/status.desktop-cell-1" "$stub/u/status.desktop-cell-2" | sort -u)" = "active" ] || fail "$what: the pool is still closed"
+    [ ! -f "$stub/u/state/move-desktop.env" ] || fail "$what: the move file is still there"
+    grep -q "^TAMMA_ELSA_DESKTOP_IMAGE=${img}$" "$stub/u/.env" || fail "$what: .env does not have the old image"
+    grep -q '^compose up -d --no-recreate .*desktop-cell-1 desktop-cell-2$' "$stub/u/log" || fail "$what: the old cells were not started"
+    if grep '^compose up ' "$stub/u/log" | grep -qv -- '--no-recreate'; then fail "$what: new cells were started"; fi
+    if grep -q '^POOL_MOVE_DONE' <<<"$out"; then fail "$what: reported as done"; fi
+  }
+  img_now="$(grep -m1 '^TAMMA_ELSA_DESKTOP_IMAGE=' "$stub/u/.env" | cut -d= -f2-)"
+  resume_now="$(cat "$stub/u/pool-desktop.env" 2>/dev/null || true)"
   : > "$stub/u/log"
   rc=0; out="$(run_u op-unexp-a upgrade TARGET_IMAGE="ghcr.io/tam-ma/tamma-elsa:sha-next340" STUB_UNEXP_LATE=1 STUB_UNEXP_NB=some STUB_UNEXP_NB_DEFS="create-issues" 2>&1)" || rc=$?
-  if [ "$rc" -eq 0 ] || ! grep -q "unexpected_runs" <<<"$out" || ! grep -q "pool_upgrade_accept_unexpected_runs=true" <<<"$out"; then
-    fail "unexpected non-brain runs did not stop with clear decision message: $out"
-  fi
+  [ "$rc" -ne 0 ] || fail "unexpected runs found after closing did not fail the move"
   grep -q '^unexpected runs (non-brain): desktop some$' <<<"$out" || fail "missing non-brain=some line"
   grep -q '^unexpected runs (non-brain) definitions: desktop create-issues$' <<<"$out" || fail "missing non-brain definitions line: $out"
-  grep -q '^unexpected runs (disabled-brain): desktop none$' <<<"$out" || fail "missing disabled-brain=none line"
-  if grep -q '^compose up ' "$stub/u/log"; then fail "started new cells despite unexpected non-brain runs"; fi
+  went_back "unexpected runs after closing" "$out" "$img_now"
+  [ "$(cat "$stub/u/pool-desktop.env" 2>/dev/null || true)" = "$resume_now" ] || fail "going back changed the resume switch"
+
+  # The same for an unclean stop and for a signal or a lost connection while the pool is closed.
+  : > "$stub/u/log"
+  rc=0; out="$(run_u op-back-unclean upgrade TARGET_IMAGE="ghcr.io/tam-ma/tamma-elsa:sha-next340" STUB_UNCLEAN=1 2>&1)" || rc=$?
+  [ "$rc" -ne 0 ] || fail "an unclean stop did not fail the move"
+  went_back "unclean stop" "$out" "$img_now"
+  for sig in TERM HUP PIPE; do
+    : > "$stub/u/log"; rm -f "$stub/u/sig.marker"
+    ( run_u "op-back-$sig" upgrade TARGET_IMAGE="ghcr.io/tam-ma/tamma-elsa:sha-next340" \
+        TEST_KILL_AT=after_stop TEST_KILL_MARKER="$stub/u/sig.marker" > "$stub/u/sig.out" 2>&1 ) &
+    sig_job=$!
+    for _ in $(seq 1 100); do [ -f "$stub/u/sig.marker" ] && break; sleep 0.1; done
+    [ "$(cat "$stub/u/status.desktop-cell-1")" = "offline" ] || fail "signal $sig: the pool was not closed yet"
+    # The lock holder is the script itself.
+    sig_pid="$(pgrep -f "upgrade-cell-pool.sh upgrade $stub/u/docker-compose.cells.yml" | head -n1)"
+    kill -s "$sig" "$sig_pid"
+    pkill -P "$sig_pid" sleep || true
+    wait "$sig_job" || true
+    went_back "signal $sig" "$(cat "$stub/u/sig.out")" "$img_now"
+  done
+
+  # A way back that does not work leaves the pool closed, and says so; it never claims "open".
+  rc=0; out="$(run_u op-back-fails upgrade TARGET_IMAGE="ghcr.io/tam-ma/tamma-elsa:sha-next340" STUB_UNEXP_LATE=1 STUB_UNEXP_NB=some STUB_UNHEALTHY=1 2>&1)" || rc=$?
+  if [ "$rc" -eq 0 ] || ! grep -q "Could not open pool 'desktop' again" <<<"$out" || ! grep -q "remains CLOSED" <<<"$out" || grep -q "is OPEN again" <<<"$out"; then
+    fail "a failed way back is not reported as closed: $out"
+  fi
+  [ -f "$stub/u/state/move-desktop.env" ] || fail "a failed way back removed the move file"
+  # The next dispatch may still go back, also when it fails before it does anything itself.
+  : > "$stub/u/log"
+  rc=0; out="$(run_u op-back-next upgrade TARGET_IMAGE="ghcr.io/tam-ma/tamma-elsa:sha-next340" STUB_SAAS_STATUS=offline 2>&1)" || rc=$?
+  [ "$rc" -ne 0 ] || fail "the takeover did not refuse the closed other pool"
+  went_back "takeover that is refused" "$out" "$img_now"
+
+  # Once a new cell may have started, nothing goes back by itself: the database may have changed.
+  : > "$stub/u/log"
+  rc=0; out="$(run_u op-noback upgrade TARGET_IMAGE="ghcr.io/tam-ma/tamma-elsa:sha-next340" STUB_UNHEALTHY=1 2>&1)" || rc=$?
+  if [ "$rc" -eq 0 ] || grep -q "is OPEN again" <<<"$out" || grep -q -- '--no-recreate' "$stub/u/log" || [ ! -f "$stub/u/state/move-desktop.env" ]; then
+    fail "went back although new cells had started: $out"
+  fi
   # shellcheck disable=SC1091
   bak_unexp="$(. "$stub/u/state/move-desktop.env" && printf '%s' "$BACKUP_FILE")"
-  [ -n "$bak_unexp" ] && [ -f "$bak_unexp" ] || fail "backup was not kept when unexpected runs stopped move"
-
-  rc=0; out="$(run_u op-unexp-b upgrade TARGET_IMAGE="ghcr.io/tam-ma/tamma-elsa:sha-next340" STUB_UNEXP_DB=some STUB_UNEXP_DB_DEFS="research" 2>&1)" || rc=$?
+  [ -n "$bak_unexp" ] && [ -f "$bak_unexp" ] || fail "the backup was not kept"
+  : > "$stub/u/log"
+  rc=0; out="$(run_u op-noback-b upgrade TARGET_IMAGE="ghcr.io/tam-ma/tamma-elsa:sha-next340" STUB_UNEXP_DB=some STUB_UNEXP_DB_DEFS="research" 2>&1)" || rc=$?
   if [ "$rc" -eq 0 ] || ! grep -q '^unexpected runs (disabled-brain): desktop some$' <<<"$out" \
-     || ! grep -q '^unexpected runs (disabled-brain) definitions: desktop research$' <<<"$out"; then
-    fail "unexpected disabled-brain runs did not stop move with definition list: $out"
+     || ! grep -q '^unexpected runs (disabled-brain) definitions: desktop research$' <<<"$out" \
+     || ! grep -q "pool_upgrade_accept_unexpected_runs=true" <<<"$out" || grep -q '^compose up ' "$stub/u/log"; then
+    fail "unexpected disabled-brain runs in a takeover did not stop the move with its next step: $out"
   fi
-  out="$(run_u op-unexp-acc upgrade TARGET_IMAGE="ghcr.io/tam-ma/tamma-elsa:sha-next340" STUB_UNEXP_DB=some ACCEPT_UNEXPECTED_RUNS=1 2>&1)" \
+  # An unhealthy other pool stops only a new move: one that has begun can always be finished.
+  out="$(run_u op-unexp-acc upgrade TARGET_IMAGE="ghcr.io/tam-ma/tamma-elsa:sha-next340" STUB_UNHEALTHY_CELL=saas-cell-1 STUB_UNEXP_DB=some ACCEPT_UNEXPECTED_RUNS=1 2>&1)" \
     || fail "explicit ACCEPT_UNEXPECTED_RUNS=1 did not allow continuing: $out"
   grep -q '^POOL_MOVE_DONE action=upgrade pool=desktop tag=sha-next340$' <<<"$out" || fail "missing POOL_MOVE_DONE after accepting unexpected runs"
   # shellcheck disable=SC1091
   bak_unexp_after="$(. "$stub/u/state/done-desktop.env" && printf '%s' "$BACKUP_FILE")"
   [ "$bak_unexp" = "$bak_unexp_after" ] || fail "accepting unexpected runs created a second backup"
+
+  # Backup, old image and space are tried out before the pool is closed.
+  for early in STUB_DUMP_FAILS=1 STUB_LOCAL_ID_MISSING=1 MIN_FREE_MIB=99999999; do
+    : > "$stub/u/log"
+    rc=0; out="$(run_u op-early upgrade TARGET_IMAGE="ghcr.io/tam-ma/tamma-elsa:sha-next341" "$early" 2>&1)" || rc=$?
+    if [ "$rc" -eq 0 ] || ! grep -q "was not closed" <<<"$out" || grep -qE '/offline|^compose (stop|up) ' "$stub/u/log" \
+       || [ -f "$stub/u/state/move-desktop.env" ] || [ -f "$stub/u/state/.trial-desktop.pgdump.gz" ]; then
+      fail "$early did not refuse the move before closing: $out"
+    fi
+  done
 
   rc=0; out="$(run_u op-unexp-reason upgrade TARGET_IMAGE="ghcr.io/tam-ma/tamma-elsa:sha-next341" STUB_UNEXP_NB=unknown STUB_UNEXP_DB=unknown STUB_UNEXP_REASON="database" STUB_UNEXP_RAW_ERR="FATAL: secret_table" 2>&1)" || rc=$?
   if [ "$rc" -eq 0 ] || ! grep -q '^unexpected runs reason: database$' <<<"$out" || grep -q 'secret_table' <<<"$out"; then
@@ -674,6 +762,13 @@ STUB
   out="$(run_u op-unexp-unk-acc upgrade TARGET_IMAGE="ghcr.io/tam-ma/tamma-elsa:sha-next341" UNEXPECTED_RUNS_SCRIPT="$stub/nope.sh" ACCEPT_UNEXPECTED_RUNS=1 2>&1)" \
     || fail "ACCEPT_UNEXPECTED_RUNS=1 did not allow continuing past unknown: $out"
   grep -q '^POOL_MOVE_DONE ' <<<"$out" || fail "missing POOL_MOVE_DONE after accepting unknown"
+
+  rc=0; out="$(run_u op-unexp-broken upgrade TARGET_IMAGE="ghcr.io/tam-ma/tamma-elsa:sha-next342" STUB_UNEXP_RC=137 2>&1)" || rc=$?
+  if [ "$rc" -eq 0 ] || ! grep -q '^unexpected runs (non-brain): desktop unknown$' <<<"$out" || ! grep -q "was not closed" <<<"$out"; then
+    fail "a check that broke off after none/none was taken as clean: $out"
+  fi
+  rc=0; out="$(run_u op-reset-peer reset_empty TARGET_IMAGE="ghcr.io/tam-ma/tamma-elsa:sha-next342" STUB_UNHEALTHY_CELL=saas-cell-2 2>&1)" || rc=$?
+  if [ "$rc" -eq 0 ] || ! grep -q "Both saas cells must pass" <<<"$out"; then fail "reset_empty started while saas-cell-2 was unhealthy: $out"; fi
 
   out="$(run_u op-unexp-reset reset_empty TARGET_IMAGE="ghcr.io/tam-ma/tamma-elsa:sha-next342" STUB_UNEXP_NB=some STUB_UNEXP_DB=some 2>&1)" \
     || fail "reset_empty should skip unexpected-runs check: $out"
@@ -1071,14 +1166,12 @@ LEG
   [ "$(grep -c 'cells/offline {"cell_id":"desktop-cell-2"}' "$stub/u/log")" -eq 3 ] \
     || fail "E1: expected 3 offline tries for desktop-cell-2, got $(grep -c 'cells/offline {"cell_id":"desktop-cell-2"}' "$stub/u/log")"
 
-  # E2: closing never works -> MUST fail reporting UNKNOWN (never closed / not closed)!
+  # E2: closing never works (one cell stays open): both are registered again, nothing was stopped.
   rm -f "$stub/u/offline.fail.desktop-cell-2"
   rc=0; out="$(run_u op-close-never upgrade TARGET_IMAGE="ghcr.io/tam-ma/tamma-elsa:sha-next618" STUB_FAIL_OFFLINE_CELL=desktop-cell-2 STUB_FAIL_OFFLINE_COUNT=99 2>&1)" || rc=$?
-  if [ "$rc" -eq 0 ] || ! grep -q "state is UNKNOWN" <<<"$out" || grep -qE "remains CLOSED|was not closed" <<<"$out"; then
-    fail "E2: failed close did not report UNKNOWN! rc=$rc out=$out"
+  if [ "$rc" -eq 0 ] || ! grep -q "is OPEN again on its old image" <<<"$out" || [ -f "$stub/u/state/move-desktop.env" ]; then
+    fail "E2: a close that failed halfway did not open the pool again! rc=$rc out=$out"
   fi
-  # Cleanly finish op-close-never via attempt 2 now that gateway works.
-  out="$(run_u op-close-never upgrade TARGET_IMAGE="ghcr.io/tam-ma/tamma-elsa:sha-next618" RUN_ATTEMPT=2 2>&1)" || fail "E2 cleanup failed: $out"
 
   # Point 2a: cell turns unhealthy AFTER initial wait_cell_ready (2 probes) and BEFORE register ->
   # MUST fail pre_reopen_health, open NOTHING (no /register call), and keep pool CLOSED!
@@ -1142,7 +1235,8 @@ LEG
   rm -f "$f1"
 
   # F2: Offline POSTs succeed, but read-back fails OR shows a cell still active ->
-  #     no further step (no compose stop, no db_dump) and state is UNKNOWN!
+  #     no further step (no compose stop, no backup after closing). Without a read-back the way
+  #     back can't be confirmed either: UNKNOWN. With one, the pool is opened again.
   for rb_mode in fail active; do
     : > "$stub/u/log"
     if [ "$rb_mode" = "fail" ]; then
@@ -1150,13 +1244,15 @@ LEG
     else
       rc=0; out="$(run_u "op-f2-${rb_mode}" upgrade TARGET_IMAGE="ghcr.io/tam-ma/tamma-elsa:sha-next702" STUB_OFFLINE_STAYS_ACTIVE=desktop-cell-2 2>&1)" || rc=$?
     fi
-    if [ "$rc" -eq 0 ] || ! grep -q "state is UNKNOWN" <<<"$out" || grep -qE "remains CLOSED|was not closed" <<<"$out"; then
-      fail "F2 (readback ${rb_mode}): did not stop with UNKNOWN! rc=$rc out=$out"
+    if [ "$rb_mode" = "fail" ]; then want="state is UNKNOWN"; else want="is OPEN again on its old image"; fi
+    if [ "$rc" -eq 0 ] || ! grep -q "$want" <<<"$out" || grep -qE "remains CLOSED|was not closed" <<<"$out"; then
+      fail "F2 (readback ${rb_mode}): did not say '$want'! rc=$rc out=$out"
     fi
-    if grep -qE '^compose stop |^db_dump$' "$stub/u/log"; then
+    if awk '/cells\/offline/{c=1} c' "$stub/u/log" | grep -qE '^compose stop |^db_dump$'; then
       fail "F2 (readback ${rb_mode}): continued past failed close read-back! log=$(cat "$stub/u/log")"
     fi
-    # Cleanly finish op-f2-* so state returns open.
+    # Cleanly finish op-f2-fail so state returns open.
+    [ "$rb_mode" = "fail" ] || continue
     out="$(run_u "op-f2-${rb_mode}" upgrade TARGET_IMAGE="ghcr.io/tam-ma/tamma-elsa:sha-next702" RUN_ATTEMPT=2 2>&1)" || fail "F2 (${rb_mode}) cleanup failed: $out"
   done
 

@@ -14,6 +14,9 @@
 #      input never clears the pin while the saved variable is still old);
 #    - While pinned, override TAMMA_ELSA_<POOL>_IMAGE=PIN_IMAGE so a queued normal
 #      deploy cannot roll the pool back to the old image.
+# 3. The engine image of a pool that already has one never changes here: a normal deploy rolls
+#    one cell after the other, and two engine versions must not write to one database. The
+#    deploy is refused before any container is touched; the whole-pool move is the only way.
 # (The TAMMA_BRAIN_CELL_RESUME_UNCLAIMED switch lives in optional ./pool-<pool>.env,
 # which normal deploys never touch.)
 #
@@ -55,6 +58,7 @@ preserve_pool_env() {
 }
 
 SKIP_POOLS=()
+CLEAR_PINS=()
 
 for pool in desktop saas; do
   POOL_UPPER="$(tr '[:lower:]' '[:upper:]' <<<"$pool")"
@@ -76,7 +80,7 @@ for pool in desktop saas; do
     # shellcheck disable=SC1090
     . "$pin_f"
     if [ -n "$PIN_TAG" ] && [ "$saved_tag" = "$PIN_TAG" ]; then
-      rm -f "$pin_f"
+      CLEAR_PINS+=("$pin_f")
       echo "Pool ${pool} saved variable now matches pinned tag ${PIN_TAG}; cleared pin." >&2
     else
       echo "Pool ${pool} is pinned to ${PIN_TAG}; keeping pinned image for this deploy." >&2
@@ -91,7 +95,16 @@ for pool in desktop saas; do
       done
     fi
   fi
+
+  old_img="$(get_kv "$OLD_ENV" "$img_k")"
+  if [ -z "$old_img" ]; then old_img="$(get_kv "$OLD_ENV" TAMMA_ELSA_SERVER_IMAGE)"; fi
+  new_img="$(get_kv "$NEW_ENV" "$img_k")"
+  if [ -n "$old_img" ] && [ "$new_img" != "$old_img" ]; then
+    echo "::error title=Engine change refused::Pool ${pool} runs ${old_img##*:}, this deploy has ${new_img##*:}. A normal deploy does not change a pool's engine: use pool_upgrade_action=upgrade, or set TAMMA_ELSA_TAG_${POOL_UPPER} back to ${old_img##*:}. Nothing was changed." >&2
+    exit 3
+  fi
 done
+for f in "${CLEAR_PINS[@]+"${CLEAR_PINS[@]}"}"; do rm -f "$f"; done
 
 out_cells=()
 for entry in $CELLS_IN; do

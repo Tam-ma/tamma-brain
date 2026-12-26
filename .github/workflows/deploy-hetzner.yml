@@ -26,7 +26,7 @@ on:
         default: "latest"
         type: string
       elsa_image_tag:
-        description: "tamma-elsa tag for both cell pools, for this deploy only (empty: each pool's variable)"
+        description: "tamma-elsa tag for both cell pools (empty: each pool's variable). A pool that already has another one refuses it: use pool_upgrade_action"
         required: false
         default: ""
         type: string
@@ -75,7 +75,7 @@ on:
         default: false
         type: boolean
       pool_upgrade_accept_unexpected_runs:
-        description: "Only for pool upgrade: continue even if non-Brain or disabled-Brain unfinished runs (or unknown) are found while the pool is stopped"
+        description: "Only for pool upgrade: continue even if non-Brain or disabled-Brain unfinished runs (or unknown) are found, before closing or while the pool is stopped"
         required: false
         default: false
         type: boolean
