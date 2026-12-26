@@ -187,23 +187,40 @@ async fn wait_aware_timeout(
     mut req: Request,
     next: middleware::Next,
 ) -> Response {
-    let (deadline, mut rx) =
+    let (deadline, rx) =
         WaitDeadline::new(tokio::time::Instant::now(), st.closed_pool_wait.max_wait());
     req.extensions_mut().insert(deadline);
-    let run = next.run(req);
-    tokio::pin!(run);
+    drive_wait_timeout(next.run(req), rx).await
+}
+
+async fn drive_wait_timeout<F>(
+    fut: F,
+    mut rx: tokio::sync::watch::Receiver<tokio::time::Instant>,
+) -> Response
+where
+    F: std::future::Future<Output = Response>,
+{
+    tokio::pin!(fut);
     let sleep = tokio::time::sleep_until(*rx.borrow_and_update());
     tokio::pin!(sleep);
     let mut watch_open = true;
     loop {
         tokio::select! {
-            resp = &mut run => return resp,
-            () = &mut sleep => return StatusCode::REQUEST_TIMEOUT.into_response(),
+            biased;
+            resp = &mut fut => return resp,
             changed = rx.changed(), if watch_open => {
                 match changed {
                     Ok(()) => sleep.as_mut().reset(*rx.borrow_and_update()),
                     Err(_) => watch_open = false,
                 }
+            }
+            () = &mut sleep => {
+                let latest = *rx.borrow_and_update();
+                if tokio::time::Instant::now() < latest {
+                    sleep.as_mut().reset(latest);
+                    continue;
+                }
+                return StatusCode::REQUEST_TIMEOUT.into_response();
             }
         }
     }
@@ -919,34 +936,32 @@ async fn start_run(
     )
     .await?;
     // Serialize concurrent callers with the same client_request_id within one
-    // gateway (e.g. a retry sent while the first waited for a closed pool) so
-    // the first caches its answer and the second replays it without starting a
-    // second run on the cell.
-    let (_inflight, contended) = match idem {
-        Some((key, _)) => {
-            let (g, c) = st.inflight.lock(key).await;
-            (Some(g), c)
-        }
-        None => (None, false),
+    // gateway (e.g. a retry sent while the first waited for a closed pool) and
+    // always re-check the idempotency store under the lock so a peer that
+    // finished and freed the lock beforehand still replays instead of starting
+    // a second run on the cell.
+    let _inflight = match idem {
+        Some((key, _)) => Some(st.inflight.lock(key).await),
+        None => None,
     };
-    if waited || contended {
+    if waited {
         now = st.now();
         check_after_wait(&st, &auth, WaitTokenCheck::None, now)?;
-        if let Some((key, fp)) = idem {
-            match st.idem.lookup(&key, &fp, now) {
-                IdemOutcome::Hit(body) => {
-                    st.metrics.idempotent_replay();
-                    return Ok(json_bytes(body, true));
-                }
-                IdemOutcome::Unavailable => return Err(store_unavailable().into()),
-                IdemOutcome::Conflict => {
-                    return Err(CoreError::Conflict(
-                        "client_request_id reused with a different request",
-                    )
-                    .into())
-                }
-                IdemOutcome::Miss => {}
+    }
+    if let Some((key, fp)) = idem {
+        match st.idem.lookup(&key, &fp, now) {
+            IdemOutcome::Hit(body) => {
+                st.metrics.idempotent_replay();
+                return Ok(json_bytes(body, true));
             }
+            IdemOutcome::Unavailable => return Err(store_unavailable().into()),
+            IdemOutcome::Conflict => {
+                return Err(CoreError::Conflict(
+                    "client_request_id reused with a different request",
+                )
+                .into())
+            }
+            IdemOutcome::Miss => {}
         }
     }
     // Dummy-run harvesting detection.
@@ -1209,23 +1224,29 @@ async fn next_step(
         deadline.as_ref().map(|Extension(d)| d),
     )
     .await?;
-    let (_inflight, contended) = st.inflight.lock(key).await;
-    if waited || contended {
+    let _inflight = st.inflight.lock(key).await;
+    if waited {
         now = st.now();
         st.backend.require_not_replaced(&claims)?;
-        match st.idem.lookup(&key, &fp, now) {
-            IdemOutcome::Hit(body) => {
+    }
+    // Always re-check the idempotency store under the lock so a peer that
+    // finished and freed the lock before we acquired it still replays.
+    match st.idem.lookup(&key, &fp, now) {
+        IdemOutcome::Hit(body) => {
+            if waited {
                 check_after_wait(&st, &auth, WaitTokenCheck::None, now)?;
-                st.metrics.idempotent_replay();
-                return deliver(body, true, &workflow_id, &declared);
             }
-            IdemOutcome::Unavailable => return Err(store_unavailable().into()),
-            IdemOutcome::Conflict => {
-                signal(&st, &seat, Signal::OutOfOrder, now)?;
-                return Err(CoreError::Conflict(tamma_brain_core::error::DIFFERENT_RECEIPT).into());
-            }
-            IdemOutcome::Miss => {}
+            st.metrics.idempotent_replay();
+            return deliver(body, true, &workflow_id, &declared);
         }
+        IdemOutcome::Unavailable => return Err(store_unavailable().into()),
+        IdemOutcome::Conflict => {
+            signal(&st, &seat, Signal::OutOfOrder, now)?;
+            return Err(CoreError::Conflict(tamma_brain_core::error::DIFFERENT_RECEIPT).into());
+        }
+        IdemOutcome::Miss => {}
+    }
+    if waited {
         if let Some(ended) = check_after_wait(&st, &auth, WaitTokenCheck::Step(&claims), now)? {
             return Ok(ended);
         }
@@ -1450,22 +1471,24 @@ async fn respond(
     )
     .await?;
     // Serialize concurrent answers (not read-only resumes) for this wait
-    // within one gateway so a retry sent while the first waited for a closed
-    // pool replays from the idempotency store instead of calling the cell
-    // twice.
-    let (_inflight, contended) = if req.resume_state.is_none() {
-        let (g, c) = st.inflight.lock(key).await;
-        (Some(g), c)
+    // within one gateway and always re-check the idempotency store under the
+    // lock so a peer that finished and freed the lock beforehand still replays.
+    let _inflight = if req.resume_state.is_none() {
+        Some(st.inflight.lock(key).await)
     } else {
-        (None, false)
+        None
     };
-    if waited || contended {
+    if waited {
         now = st.now();
         st.backend.require_not_replaced(&claims)?;
+    }
+    if req.resume_state.is_none() || waited {
         if let Some(cid_key) = cid_idem {
             match st.idem.lookup(&cid_key, &fp, now) {
                 IdemOutcome::Hit(body) => {
-                    check_after_wait(&st, &auth, WaitTokenCheck::None, now)?;
+                    if waited {
+                        check_after_wait(&st, &auth, WaitTokenCheck::None, now)?;
+                    }
                     st.metrics.idempotent_replay();
                     return deliver(body, true, &workflow_id, &declared);
                 }
@@ -1478,7 +1501,9 @@ async fn respond(
         }
         match st.idem.lookup(&key, &fp, now) {
             IdemOutcome::Hit(body) => {
-                check_after_wait(&st, &auth, WaitTokenCheck::None, now)?;
+                if waited {
+                    check_after_wait(&st, &auth, WaitTokenCheck::None, now)?;
+                }
                 st.metrics.idempotent_replay();
                 return deliver(body, true, &workflow_id, &declared);
             }
@@ -1488,7 +1513,9 @@ async fn respond(
             }
             IdemOutcome::Miss => {}
         }
-        check_after_wait(&st, &auth, WaitTokenCheck::Resume(&claims), now)?;
+        if waited {
+            check_after_wait(&st, &auth, WaitTokenCheck::Resume(&claims), now)?;
+        }
         if cid_conflict {
             return Err(
                 CoreError::Conflict("client_request_id reused with a different request").into(),
@@ -1506,11 +1533,12 @@ async fn respond(
             )
             .into());
         }
-        if st
-            .idem
-            .high_water(&key.scope, now)
-            .map_err(|_| ApiError::from(store_unavailable()))?
-            .is_some_and(|h| h >= step_seq)
+        if waited
+            && st
+                .idem
+                .high_water(&key.scope, now)
+                .map_err(|_| ApiError::from(store_unavailable()))?
+                .is_some_and(|h| h >= step_seq)
         {
             if req.resume_state.is_some() {
                 if let Some(ended) = recorded_ending(&st, &claims)? {
@@ -2036,5 +2064,76 @@ mod version_tests {
         assert_eq!(commit_value(Some(HEX.into())), None);
         assert_eq!(commit_value(Some("1:c2VjcmV0".into())), None);
         assert_eq!(commit_value(Some("ghijklm".into())), None);
+    }
+}
+
+#[cfg(test)]
+mod timeout_tests {
+    use super::drive_wait_timeout;
+    use crate::state::WaitDeadline;
+    use axum::{http::StatusCode, response::IntoResponse};
+    use std::time::Duration;
+
+    #[tokio::test]
+    async fn wait_timeout_pauses_during_wait_and_cuts_slow_execution_at_10s() {
+        tokio::time::pause();
+
+        // 1. A 30 s wait followed by 5 s of execution must succeed (not 408).
+        let started = tokio::time::Instant::now();
+        let (deadline, rx) = WaitDeadline::new(started, Duration::from_secs(45));
+        let resp = drive_wait_timeout(
+            async move {
+                // Brief pre-wait work so the initial 10 s timer is already
+                // armed before `begin_wait` extends it.
+                tokio::time::sleep(Duration::from_secs(1)).await;
+                deadline.begin_wait(Duration::from_secs(45));
+                tokio::time::sleep(Duration::from_secs(30)).await;
+                deadline.finish_wait(Duration::from_secs(30));
+                tokio::time::sleep(Duration::from_secs(5)).await;
+                StatusCode::OK.into_response()
+            },
+            rx,
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert!(started.elapsed() >= Duration::from_secs(36));
+        assert!(started.elapsed() < Duration::from_secs(37));
+
+        // 2. Execution over 10 s without a wait ends in 408 at 10 s.
+        let started = tokio::time::Instant::now();
+        let (deadline, rx) = WaitDeadline::new(started, Duration::from_secs(45));
+        let resp = drive_wait_timeout(
+            async move {
+                tokio::time::sleep(Duration::from_secs(15)).await;
+                drop(deadline);
+                StatusCode::OK.into_response()
+            },
+            rx,
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::REQUEST_TIMEOUT);
+        assert!(started.elapsed() >= Duration::from_secs(10));
+        assert!(started.elapsed() < Duration::from_secs(11));
+
+        // 3. After a 30 s wait, slow execution still times out at 40 s
+        //    (30 s wait + 10 s execution), not at the 55 s hard cap.
+        let started = tokio::time::Instant::now();
+        let (deadline, rx) = WaitDeadline::new(started, Duration::from_secs(45));
+        let resp = drive_wait_timeout(
+            async move {
+                deadline.begin_wait(Duration::from_secs(45));
+                tokio::time::sleep(Duration::from_secs(30)).await;
+                deadline.finish_wait(Duration::from_secs(30));
+                tokio::time::sleep(Duration::from_secs(15)).await;
+                StatusCode::OK.into_response()
+            },
+            rx,
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::REQUEST_TIMEOUT);
+        assert!(started.elapsed() >= Duration::from_secs(40));
+        assert!(started.elapsed() < Duration::from_secs(41));
+
+        tokio::time::resume();
     }
 }

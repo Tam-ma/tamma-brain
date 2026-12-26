@@ -417,36 +417,56 @@ async fn one_usable_cell_never_waits() {
 
     // Find which cell holds the run and take ONLY that cell offline; the other
     // stays `Active`.
-    let (pinned_id, other_id) = if !t.desktop[0].hits_on(PATH_START).is_empty() {
-        ("d-1", "d-2")
+    let (pinned_idx, other_id) = if !t.desktop[0].hits_on(PATH_START).is_empty() {
+        (0, "d-2")
     } else {
-        ("d-2", "d-1")
+        (1, "d-1")
     };
+    let pinned_id = t.desktop[pinned_idx].registration().cell_id;
     t.h.state
         .cells
-        .set_offline(pinned_id)
+        .set_offline(&pinned_id)
         .expect("offline pinned");
 
-    // Pinned `next-step` gets 503 immediately (pool is NOT closed because
-    // `other_id` is still usable).
-    let wall = std::time::Instant::now();
-    let pinned_err = d
-        .next(&cur.run_token, cur.step_seq, &cur.stage, receipt(&["plan"]))
-        .await;
-    assert_cell_unavailable(&pinned_err, "one cell offline, other active");
-    assert!(
-        wall.elapsed() < Duration::from_secs(5),
-        "should not wait when another cell is active: {:?}",
-        wall.elapsed()
-    );
-
-    // New `start` routes immediately to `other_id` without waiting.
+    // Free requests (`start`, `/active`, `/open`) never wait while `other_id`
+    // is active.
     let ok = d.start_v2("single-issue-cycle").await;
     assert_eq!(ok.status, StatusCode::OK, "{}", ok.body);
+    assert_eq!(d.post(ACTIVE, json!({})).await.status, StatusCode::OK);
+    assert_eq!(d.post(OPEN, json!({})).await.status, StatusCode::OK);
 
-    // Now drain `other_id` too: `pinned_id` is Offline and `other_id` is
-    // Draining. `/active` and `/open` still have one usable (`Draining`) cell
-    // so they never wait, whereas `start` sees no `Active` cell and waits.
+    // Meanwhile, a request pinned to the offline cell (`pinned_id`) DOES wait
+    // even while `other_id` is open (e.g. Desktop's retry after A came back
+    // before B), and succeeds when `pinned_id` opens.
+    tokio::time::pause();
+    let (pinned_ok, ()) = tokio::join!(
+        d.next(&cur.run_token, cur.step_seq, &cur.stage, receipt(&["plan"])),
+        async {
+            wait_for_waiters(&t.h, 1).await;
+            tokio::time::advance(Duration::from_secs(15)).await;
+            t.h.advance(15_000);
+            assert_eq!(t.h.state.closed_pool_wait.active_waiters(), 1);
+            tokio::time::resume();
+            t.h.state
+                .cells
+                .register_cell(&t.desktop[pinned_idx].registration())
+                .expect("reopen pinned");
+        }
+    );
+    assert_eq!(
+        pinned_ok.status,
+        StatusCode::OK,
+        "pinned retry waits for its own offline cell even when other is open: {}",
+        pinned_ok.body
+    );
+
+    // Take `pinned_id` offline again and drain `other_id`: `/active` and
+    // `/open` still have one usable (`Draining`) cell so they never wait,
+    // whereas `start` sees no `Active` cell and waits.
+    t.h.state
+        .cells
+        .set_offline(&pinned_id)
+        .expect("offline pinned again");
     t.h.state.cells.drain_cell(other_id).expect("drain other");
     assert_eq!(d.post(ACTIVE, json!({})).await.status, StatusCode::OK);
     assert_eq!(d.post(OPEN, json!({})).await.status, StatusCode::OK);
@@ -791,6 +811,36 @@ async fn pinned_request_waits_for_its_own_cell_while_free_request_wakes_on_first
     );
     tokio::time::resume();
     assert_cell_unavailable(&timed_out, "pinned cell never returned");
+
+    // Retry while `other` is ALREADY open and `pinned` is STILL offline:
+    // the new pinned request must still wait for `pinned` and succeed once
+    // `pinned` comes back.
+    tokio::time::pause();
+    let (retry_ok, ()) = tokio::join!(
+        d.next(
+            &cur.run_token,
+            cur.step_seq,
+            &cur.stage,
+            receipt(&["patch"])
+        ),
+        async {
+            wait_for_waiters(&t.h, 1).await;
+            tokio::time::advance(Duration::from_secs(15)).await;
+            t.h.advance(15_000);
+            assert_eq!(t.h.state.closed_pool_wait.active_waiters(), 1);
+            tokio::time::resume();
+            t.h.state
+                .cells
+                .register_cell(&t.desktop[pinned_idx].registration())
+                .expect("reopen pinned for retry");
+        }
+    );
+    assert_eq!(
+        retry_ok.status,
+        StatusCode::OK,
+        "pinned retry when other cell is open must wait and succeed: {}",
+        retry_ok.body
+    );
 }
 
 /// Authorization is re-checked after an actual wait (revoked device or expired
@@ -1100,4 +1150,89 @@ async fn normal_traffic_keeps_10s_timeout_when_pool_is_open() {
         elapsed >= Duration::from_secs(10) && elapsed < Duration::from_secs(15),
         "expected ~10 s timeout, got {elapsed:?}"
     );
+}
+
+/// Two identical requests both miss the initial idempotency lookup, and the
+/// first completes and frees the per-key lock *before* the second acquires it.
+/// Because the second always re-checks the idempotency cache under the lock,
+/// it replays instead of running a second time on the cell (start, next-step,
+/// and respond).
+#[tokio::test]
+async fn second_request_after_first_frees_lock_still_replays_from_cache() {
+    let t = topology_wait(&["d-1"], &["s-1"], 45, 16).await;
+    let d =
+        t.h.client_on("tenant-lof", "seat-lof", CellPool::Desktop)
+            .await;
+
+    // 1. `start`: req2 misses pre-wait lookup and parks before the lock;
+    //    reopen pool; req1 runs to completion and frees the lock; req2 resumes,
+    //    acquires the now-uncontended lock, re-checks the cache, and replays.
+    close_desktop_offline(&t);
+    let body = start_body("desktop-requirements", Some("cid-lof-start"));
+    tokio::time::pause();
+    let mut start2 = Box::pin(d.post(START, body.clone()));
+    tokio::select! {
+        _ = &mut start2 => panic!("start2 should be waiting"),
+        () = wait_for_waiters(&t.h, 1) => {}
+    }
+    tokio::time::resume();
+    reopen_desktop(&t);
+    let s1 = d.post(START, body).await;
+    assert_eq!(s1.status, StatusCode::OK, "s1: {}", s1.body);
+    assert!(s1.headers.get(IDEMPOTENT_REPLAY_HEADER).is_none());
+    let s2 = start2.await;
+    assert_eq!(s2.status, StatusCode::OK, "s2: {}", s2.body);
+    assert!(s2.headers.get(IDEMPOTENT_REPLAY_HEADER).is_some());
+    assert_eq!(s1.body["run_id"], s2.body["run_id"]);
+    assert_eq!(t.desktop[0].hits_on(PATH_START).len(), 1);
+    let mut cur = Cursor::from_start(&s1);
+
+    // 2. `next-step`: exact same order.
+    close_desktop_offline(&t);
+    tokio::time::pause();
+    let mut next2 = Box::pin(d.next(&cur.run_token, cur.step_seq, &cur.stage, clarify_receipt()));
+    tokio::select! {
+        _ = &mut next2 => panic!("next2 should be waiting"),
+        () = wait_for_waiters(&t.h, 1) => {}
+    }
+    tokio::time::resume();
+    reopen_desktop(&t);
+    let n1 = d
+        .next(&cur.run_token, cur.step_seq, &cur.stage, clarify_receipt())
+        .await;
+    assert_eq!(n1.status, StatusCode::OK, "n1: {}", n1.body);
+    assert!(n1.headers.get(IDEMPOTENT_REPLAY_HEADER).is_none());
+    let n2 = next2.await;
+    assert_eq!(n2.status, StatusCode::OK, "n2: {}", n2.body);
+    assert!(n2.headers.get(IDEMPOTENT_REPLAY_HEADER).is_some());
+    assert_eq!(n1.raw, n2.raw);
+    assert_eq!(t.desktop[0].hits_on(PATH_NEXT_STEP).len(), 1);
+    assert_eq!(cur.apply(&n1), "await_human");
+    let wait = n1.body["decision"]["body"].clone();
+
+    // 3. `respond`: exact same order.
+    close_desktop_offline(&t);
+    tokio::time::pause();
+    let mut resp2 = Box::pin(answer_wait(
+        &d,
+        &cur,
+        &wait,
+        "answer",
+        Some("user"),
+        "cid-lof-resp",
+    ));
+    tokio::select! {
+        _ = &mut resp2 => panic!("resp2 should be waiting"),
+        () = wait_for_waiters(&t.h, 1) => {}
+    }
+    tokio::time::resume();
+    reopen_desktop(&t);
+    let r1 = answer_wait(&d, &cur, &wait, "answer", Some("user"), "cid-lof-resp").await;
+    assert_eq!(r1.status, StatusCode::OK, "r1: {}", r1.body);
+    assert!(r1.headers.get(IDEMPOTENT_REPLAY_HEADER).is_none());
+    let r2 = resp2.await;
+    assert_eq!(r2.status, StatusCode::OK, "r2: {}", r2.body);
+    assert!(r2.headers.get(IDEMPOTENT_REPLAY_HEADER).is_some());
+    assert_eq!(r1.raw, r2.raw);
+    assert_eq!(t.desktop[0].hits_on(PATH_RESPOND).len(), 1);
 }

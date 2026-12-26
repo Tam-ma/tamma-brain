@@ -49,12 +49,12 @@ impl ReadinessCheck {
     }
 }
 
-/// Default maximum seconds to hold a request when its pool is intentionally
-/// closed (all cells offline, or draining/offline for `start`).
+/// Default maximum seconds to hold a request when its pool (or pinned cell) is
+/// intentionally closed.
 pub const DEFAULT_CLOSED_POOL_WAIT_SECS: u64 = 45;
-/// Maximum allowed `TAMMA_BRAIN_CLOSED_POOL_WAIT_SECS` (below Desktop's 60 s
-/// request timeout).
-pub const MAX_CLOSED_POOL_WAIT_SECS: u64 = 50;
+/// Maximum allowed `TAMMA_BRAIN_CLOSED_POOL_WAIT_SECS` (higher values are
+/// clamped to 45 s so wait + 10 s execution stays under Desktop's 60 s timeout).
+pub const MAX_CLOSED_POOL_WAIT_SECS: u64 = 45;
 /// Default cap on requests held concurrently per pool waiting for a closed pool.
 pub const DEFAULT_CLOSED_POOL_MAX_WAITERS: usize = 256;
 /// Default cap on requests one seat may hold concurrently waiting for a closed
@@ -62,14 +62,14 @@ pub const DEFAULT_CLOSED_POOL_MAX_WAITERS: usize = 256;
 pub const DEFAULT_CLOSED_POOL_MAX_WAITERS_PER_SEAT: usize = 8;
 /// Normal execution timeout for seat routes (kept unchanged when no wait occurs).
 pub const ROUTE_EXEC_TIMEOUT: Duration = Duration::from_secs(10);
-/// Hard upper bound for routes that wait on a closed pool, strictly below
-/// Desktop's 60 s HTTP request timeout.
-pub const MAX_WAIT_ROUTE_TIMEOUT: Duration = Duration::from_secs(59);
+/// Hard upper bound for routes that wait on a closed pool (`10 s + 45 s = 55 s`,
+/// below Desktop's 60 s HTTP request timeout).
+pub const MAX_WAIT_ROUTE_TIMEOUT: Duration = Duration::from_secs(55);
 
 /// Request-scoped timeout handle installed by the route timeout middleware.
 /// Normal traffic keeps the 10 s [`ROUTE_EXEC_TIMEOUT`]; while a request
 /// actually waits on a closed pool, the deadline is extended and then tightened
-/// back to `started + 10 s + time_actually_waited` (capped at 59 s).
+/// back to `started + 10 s + time_actually_waited` (capped at 55 s).
 #[derive(Clone)]
 pub struct WaitDeadline {
     started: tokio::time::Instant,
@@ -82,7 +82,8 @@ impl WaitDeadline {
         started: tokio::time::Instant,
         max_wait: Duration,
     ) -> (Self, watch::Receiver<tokio::time::Instant>) {
-        let max_total = (ROUTE_EXEC_TIMEOUT + max_wait).min(MAX_WAIT_ROUTE_TIMEOUT);
+        let clamped_wait = max_wait.min(Duration::from_secs(MAX_CLOSED_POOL_WAIT_SECS));
+        let max_total = (ROUTE_EXEC_TIMEOUT + clamped_wait).min(MAX_WAIT_ROUTE_TIMEOUT);
         let hard_cap = started + max_total;
         let initial = (started + ROUTE_EXEC_TIMEOUT).min(hard_cap);
         let (tx, rx) = watch::channel(initial);
@@ -96,12 +97,12 @@ impl WaitDeadline {
         )
     }
 
-    fn begin_wait(&self, max_wait: Duration) {
+    pub(crate) fn begin_wait(&self, max_wait: Duration) {
         let extended = (self.started + ROUTE_EXEC_TIMEOUT + max_wait).min(self.hard_cap);
         let _ = self.tx.send_replace(extended);
     }
 
-    fn finish_wait(&self, waited: Duration) {
+    pub(crate) fn finish_wait(&self, waited: Duration) {
         let tightened = (self.started + ROUTE_EXEC_TIMEOUT + waited).min(self.hard_cap);
         let _ = self.tx.send_replace(tightened);
     }
@@ -253,9 +254,10 @@ pub struct InFlightLocks {
 }
 
 impl InFlightLocks {
-    /// Acquire the per-key lock. Returns `(guard, contended)` where `contended`
-    /// is `true` if another request held the lock before us.
-    pub async fn lock(&self, key: IdemKey) -> (InFlightGuard, bool) {
+    /// Acquire the per-key lock. Callers always check the idempotency store
+    /// under this guard so a request whose peer finished and freed the lock
+    /// beforehand still sees the cached reply.
+    pub async fn lock(&self, key: IdemKey) -> InFlightGuard {
         let mutex = {
             let mut map = self.map.lock().unwrap_or_else(|p| p.into_inner());
             if let Some(existing) = map.get(&key).and_then(Weak::upgrade) {
@@ -269,15 +271,9 @@ impl InFlightLocks {
                 fresh
             }
         };
-        if let Ok(guard) = Arc::clone(&mutex).try_lock_owned() {
-            return (InFlightGuard { _guard: guard }, false);
+        InFlightGuard {
+            _guard: mutex.lock_owned().await,
         }
-        (
-            InFlightGuard {
-                _guard: mutex.lock_owned().await,
-            },
-            true,
-        )
     }
 
     pub fn prune(&self) {
@@ -611,11 +607,12 @@ mod tests {
         d.finish_wait(Duration::from_secs(20));
         assert_eq!(*rx.borrow_and_update(), started + Duration::from_secs(30));
 
-        // At the maximum 50 s wait setting, total stays strictly below Desktop's 60 s timeout.
-        let (d_max, mut rx_max) = WaitDeadline::new(started, Duration::from_secs(50));
-        d_max.begin_wait(Duration::from_secs(50));
+        // Higher configured waits clamp to 45 s (total capped at 55 s < 60 s).
+        let (d_max, mut rx_max) = WaitDeadline::new(started, Duration::from_secs(90));
+        d_max.begin_wait(Duration::from_secs(90));
         let cap = *rx_max.borrow_and_update();
         assert_eq!(cap, started + MAX_WAIT_ROUTE_TIMEOUT);
+        assert_eq!(cap - started, Duration::from_secs(55));
         assert!(cap - started < Duration::from_secs(60));
         tokio::time::resume();
     }

@@ -22,7 +22,7 @@
 //! | `TAMMA_BRAIN_REDIS_POOL_SIZE` | Max Redis connections per replica (default 16) |
 //! | `TAMMA_BRAIN_REDIS_TIMEOUT_MS` | Redis connect / command timeout (default 500) |
 //! | `TAMMA_BRAIN_CELL_SYNC_MS` | Cell registry poll interval with Redis (default 1000; one `GET` when unchanged) |
-//! | `TAMMA_BRAIN_CLOSED_POOL_WAIT_SECS` | Hold requests while a pool is intentionally closed (default 45, 0 = off, allowed 0–50) |
+//! | `TAMMA_BRAIN_CLOSED_POOL_WAIT_SECS` | Hold requests while a pool or pinned cell is intentionally offline/closed (default 45, 0 = off, clamped to at most 45) |
 //! | `TAMMA_BRAIN_CLOSED_POOL_MAX_WAITERS` | Max concurrent requests waiting for a closed pool (default 256; above it, 503 at once) |
 //! | `GH_APP_*` | The Tamma Desktop GitHub App; see [`crate::github`] (each endpoint answers 503 until its secrets are set) |
 //!
@@ -153,12 +153,9 @@ fn parse_closed_pool_wait_secs(raw: Option<&str>) -> Result<u64, String> {
     match raw {
         Some(v) => v
             .parse::<u64>()
-            .ok()
-            .filter(|s| *s <= MAX_CLOSED_POOL_WAIT_SECS)
-            .ok_or_else(|| {
-                format!(
-                    "TAMMA_BRAIN_CLOSED_POOL_WAIT_SECS must be an integer from 0 to {MAX_CLOSED_POOL_WAIT_SECS}"
-                )
+            .map(|s| s.min(MAX_CLOSED_POOL_WAIT_SECS))
+            .map_err(|_| {
+                "TAMMA_BRAIN_CLOSED_POOL_WAIT_SECS must be a non-negative integer".to_string()
             }),
         None => Ok(DEFAULT_CLOSED_POOL_WAIT_SECS),
     }
@@ -459,9 +456,11 @@ mod tests {
     fn closed_pool_wait_secs_bounds() {
         assert_eq!(parse_closed_pool_wait_secs(None), Ok(45));
         assert_eq!(parse_closed_pool_wait_secs(Some("0")), Ok(0));
+        assert_eq!(parse_closed_pool_wait_secs(Some("30")), Ok(30));
         assert_eq!(parse_closed_pool_wait_secs(Some("45")), Ok(45));
-        assert_eq!(parse_closed_pool_wait_secs(Some("50")), Ok(50));
-        assert!(parse_closed_pool_wait_secs(Some("51")).is_err());
+        // Higher values clamp to 45 s.
+        assert_eq!(parse_closed_pool_wait_secs(Some("50")), Ok(45));
+        assert_eq!(parse_closed_pool_wait_secs(Some("120")), Ok(45));
         assert!(parse_closed_pool_wait_secs(Some("-1")).is_err());
         assert!(parse_closed_pool_wait_secs(Some("abc")).is_err());
     }

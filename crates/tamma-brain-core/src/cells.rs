@@ -302,9 +302,9 @@ pub enum PoolNeed<'a> {
     /// any non-`Offline` (`Active` or `Draining`) cell can serve it.
     Reachable,
     /// An in-flight run pinned to a specific cell (`next-step`, `respond`,
-    /// `continue`, `cancel`): enters a wait only while the whole pool is
-    /// closed, and once waiting stays parked until its own pinned cell is
-    /// usable (`Active` or `Draining`) or the wait budget expires.
+    /// `continue`, `cancel`): waits whenever its own pinned cell is
+    /// deliberately set `Offline` (regardless of other cells in the pool) until
+    /// that cell is usable (`Active` or `Draining`) or the wait budget expires.
     Pinned(&'a str),
 }
 
@@ -515,13 +515,17 @@ impl CellDirectory {
         }
     }
 
-    /// `true` when `pool` has at least one registered cell and none of them
-    /// can serve `need` because every one is taken out of service on purpose
-    /// (`Offline`, or `Draining`/`Offline` for [`PoolNeed::Active`]).
+    /// `true` when `need` should wait because the target cell(s) were taken
+    /// out of service on purpose:
+    /// - [`PoolNeed::Active`]: non-empty pool with no `Active` cell (all
+    ///   `Draining` or `Offline`).
+    /// - [`PoolNeed::Reachable`]: non-empty pool with every cell `Offline`.
+    /// - [`PoolNeed::Pinned`]: the pinned cell is registered in `pool` and
+    ///   currently `Offline`, whatever the other cells in `pool` are doing.
     ///
-    /// Returns `false` for an empty (unconfigured) pool and whenever at least
-    /// one usable cell is present (even if that cell is unhealthy, crashed, or
-    /// not the caller's pinned cell).
+    /// Returns `false` for an empty/unconfigured pool, an unregistered cell id,
+    /// and whenever the target cell(s) are `Active` (even if unhealthy/crashed)
+    /// or `Draining` (for reachable/pinned requests).
     pub fn is_pool_closed(&self, pool: CellPool, need: PoolNeed<'_>) -> bool {
         let snap = self.pool(pool).load();
         if snap.cells.is_empty() {
@@ -529,9 +533,10 @@ impl CellDirectory {
         }
         match need {
             PoolNeed::Active => !snap.cells.iter().any(|c| c.status == CellStatus::Active),
-            PoolNeed::Reachable | PoolNeed::Pinned(_) => {
-                !snap.cells.iter().any(|c| c.status != CellStatus::Offline)
-            }
+            PoolNeed::Reachable => !snap.cells.iter().any(|c| c.status != CellStatus::Offline),
+            PoolNeed::Pinned(cell_id) => snap
+                .get(cell_id)
+                .is_some_and(|c| c.status == CellStatus::Offline),
         }
     }
 
