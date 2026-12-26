@@ -1236,3 +1236,391 @@ async fn second_request_after_first_frees_lock_still_replays_from_cache() {
     assert_eq!(r1.raw, r2.raw);
     assert_eq!(t.desktop[0].hits_on(PATH_RESPOND).len(), 1);
 }
+
+async fn topology_wait_cell_timeout(wait_secs: u64, cell_timeout: Duration) -> Topology {
+    let cells = Arc::new(CellDirectory::default());
+    let (_, desktop_material) = CellServiceKey::generate();
+    let (_, saas_material) = CellServiceKey::generate();
+    let d = MockCell::spawn("d-1", CellPool::Desktop, &desktop_material);
+    cells.register_cell(&d.registration()).expect("register d");
+    let s = MockCell::spawn("s-1", CellPool::Saas, &saas_material);
+    cells.register_cell(&s.registration()).expect("register s");
+    let http = build_cell_http_client(Duration::from_secs(1), cell_timeout, true).expect("http");
+    let mut settings = ElsaCellSettings::new(http);
+    settings.desktop_key = CellServiceKey::new(&desktop_material);
+    settings.saas_key = CellServiceKey::new(&saas_material);
+    let h = Harness::with(Options {
+        cell_settings: Some(settings),
+        cells: cells.clone(),
+        closed_pool_wait: ClosedPoolWaitConfig {
+            max_wait: Duration::from_secs(wait_secs),
+            max_waiters: 16,
+            ..ClosedPoolWaitConfig::default()
+        },
+        ..Options::default()
+    });
+    d.set_clock(h.clock());
+    s.set_clock(h.clock());
+    Topology {
+        h,
+        desktop: vec![d],
+        saas: vec![s],
+        desktop_material,
+        saas_material,
+        cells,
+    }
+}
+
+fn assert_retry_shortly_503(r: &Resp, what: &str) {
+    assert_eq!(
+        r.status,
+        StatusCode::SERVICE_UNAVAILABLE,
+        "{what}: expected 503, got {} ({})",
+        r.status,
+        r.body
+    );
+    assert_eq!(r.body["code"], "unavailable", "{what}: {}", r.body);
+    assert!(
+        r.body["retry_after_ms"].as_u64().is_some_and(|ms| ms > 0),
+        "{what}: missing retry_after_ms: {}",
+        r.body
+    );
+    assert!(
+        r.headers.get("retry-after").is_some(),
+        "{what}: missing Retry-After header"
+    );
+}
+
+/// A duplicate that queued behind another request on the per-key lock on an
+/// open pool (`waited == false`) must still re-check authorization (revoked
+/// device or expired bearer) once it wakes from the lock.
+#[tokio::test]
+async fn contended_duplicate_rechecks_auth_on_open_pool() {
+    let t = topology_wait(&["d-1"], &["s-1"], 45, 16).await;
+
+    // 1. `start`: device revoked while duplicate is queued on per-key lock.
+    let d1 =
+        t.h.client_on("tenant-cauth", "seat-cauth-1", CellPool::Desktop)
+            .await;
+    let gate = t.desktop[0].hold_next_request();
+    let body = start_body("desktop-requirements", Some("cid-cauth-start"));
+    let mut r1 = Box::pin(d1.post(START, body.clone()));
+    tokio::select! {
+        _ = &mut r1 => panic!("r1 should be held in cell"),
+        () = gate.held() => {}
+    }
+    let mut r2 = Box::pin(d1.post(START, body));
+    tokio::select! {
+        _ = &mut r2 => panic!("r2 should be waiting on per-key lock"),
+        () = async {
+            for _ in 0..8 {
+                tokio::task::yield_now().await;
+            }
+        } => {}
+    }
+    assert!(t
+        .h
+        .state
+        .auth
+        .devices
+        .revoke("tenant-cauth", "seat-cauth-1", &d1.device_id));
+    gate.open();
+    let (resp1, resp2) = tokio::join!(r1, r2);
+    assert_eq!(resp1.status, StatusCode::OK, "start r1: {}", resp1.body);
+    assert_eq!(
+        resp2.status,
+        StatusCode::UNAUTHORIZED,
+        "contended start duplicate with revoked device must get 401: {}",
+        resp2.body
+    );
+
+    // 2. `next-step`: bearer expires while duplicate is queued on per-key lock.
+    let base =
+        t.h.client_on("tenant-cauth", "seat-cauth-2", CellPool::Desktop)
+            .await;
+    let now_s = t.h.now() / 1_000;
+    let short_bearer = auth_client::mint_seat_jwt(
+        &t.h.issuer,
+        "test-kid",
+        &SeatClaims {
+            iss: "tamma-id".into(),
+            aud: "tamma-brain".into(),
+            sub: "seat-cauth-2".into(),
+            tid: "tenant-cauth".into(),
+            exp: now_s + 10,
+            iat: now_s,
+            nbf: None,
+            seat_tier: SeatTier::Pro,
+            tamma_ai_enabled: true,
+            cnf: None,
+            surface: CellPool::Desktop,
+            test_seat: false,
+        },
+    );
+    let d2 = Client {
+        h: base.h,
+        bearer: short_bearer,
+        device: base.device.clone(),
+        device_id: base.device_id.clone(),
+    };
+    let started = d2
+        .post(START, start_body("desktop-requirements", None))
+        .await;
+    assert_eq!(started.status, StatusCode::OK, "{}", started.body);
+    let cur = Cursor::from_start(&started);
+
+    let gate = t.desktop[0].hold_next_request();
+    let mut n1 = Box::pin(d2.next(&cur.run_token, cur.step_seq, &cur.stage, clarify_receipt()));
+    tokio::select! {
+        _ = &mut n1 => panic!("n1 should be held in cell"),
+        () = gate.held() => {}
+    }
+    let mut n2 = Box::pin(d2.next(&cur.run_token, cur.step_seq, &cur.stage, clarify_receipt()));
+    tokio::select! {
+        _ = &mut n2 => panic!("n2 should be waiting on per-key lock"),
+        () = async {
+            for _ in 0..8 {
+                tokio::task::yield_now().await;
+            }
+        } => {}
+    }
+    t.h.advance(20_000);
+    gate.open();
+    let (nresp1, nresp2) = tokio::join!(n1, n2);
+    assert_eq!(
+        nresp1.status,
+        StatusCode::OK,
+        "next-step n1: {}",
+        nresp1.body
+    );
+    assert_eq!(
+        nresp2.status,
+        StatusCode::UNAUTHORIZED,
+        "contended next-step duplicate with expired bearer must get 401: {}",
+        nresp2.body
+    );
+
+    // 3. `respond`: device revoked while duplicate is queued on per-key lock.
+    let d3 =
+        t.h.client_on("tenant-cauth", "seat-cauth-3", CellPool::Desktop)
+            .await;
+    let started3 = d3
+        .post(START, start_body("desktop-requirements", None))
+        .await;
+    assert_eq!(started3.status, StatusCode::OK, "{}", started3.body);
+    let mut cur3 = Cursor::from_start(&started3);
+    let stepped3 = d3
+        .next(
+            &cur3.run_token,
+            cur3.step_seq,
+            &cur3.stage,
+            clarify_receipt(),
+        )
+        .await;
+    assert_eq!(stepped3.status, StatusCode::OK, "{}", stepped3.body);
+    assert_eq!(cur3.apply(&stepped3), "await_human");
+    let wait = stepped3.body["decision"]["body"].clone();
+
+    let gate = t.desktop[0].hold_next_request();
+    let mut a1 = Box::pin(answer_wait(
+        &d3,
+        &cur3,
+        &wait,
+        "answer",
+        Some("user"),
+        "cid-cauth-resp",
+    ));
+    tokio::select! {
+        _ = &mut a1 => panic!("a1 should be held in cell"),
+        () = gate.held() => {}
+    }
+    let mut a2 = Box::pin(answer_wait(
+        &d3,
+        &cur3,
+        &wait,
+        "answer",
+        Some("user"),
+        "cid-cauth-resp",
+    ));
+    tokio::select! {
+        _ = &mut a2 => panic!("a2 should be waiting on per-key lock"),
+        () = async {
+            for _ in 0..8 {
+                tokio::task::yield_now().await;
+            }
+        } => {}
+    }
+    assert!(t
+        .h
+        .state
+        .auth
+        .devices
+        .revoke("tenant-cauth", "seat-cauth-3", &d3.device_id));
+    gate.open();
+    let (aresp1, aresp2) = tokio::join!(a1, a2);
+    assert_eq!(aresp1.status, StatusCode::OK, "respond a1: {}", aresp1.body);
+    assert_eq!(
+        aresp2.status,
+        StatusCode::UNAUTHORIZED,
+        "contended respond duplicate with revoked device must get 401: {}",
+        aresp2.body
+    );
+}
+
+/// When two identical requests wake together and the first reaches the cell
+/// but its answer times out (leaving nothing in the idempotency cache), the
+/// contended duplicate must NOT call the cell a second time and must return a
+/// retryable 503 with `Retry-After` — never a 408 — for `start`, `next-step`,
+/// and `respond` alike.
+#[tokio::test]
+async fn contended_duplicate_returns_503_not_second_call_or_408_when_first_times_out() {
+    // Part A: cell answer times out at cell HTTP timeout (300 ms).
+    let t = topology_wait_cell_timeout(45, Duration::from_millis(300)).await;
+    let d =
+        t.h.client_on("tenant-dup503", "seat-dup503", CellPool::Desktop)
+            .await;
+
+    // 1. `start`: both wake together; first reaches cell and times out; second
+    //    must get retryable 503 and cell must only see 1 hit / 1 instance.
+    close_desktop_offline(&t);
+    let gate = t.desktop[0].hold_next_request();
+    let body = start_body("desktop-requirements", Some("cid-dup503-start"));
+    let (s1, s2, ()) = tokio::join!(d.post(START, body.clone()), d.post(START, body), async {
+        wait_for_waiters(&t.h, 2).await;
+        reopen_desktop(&t);
+        gate.held().await;
+    });
+    gate.open();
+    assert_eq!(
+        s1.status,
+        StatusCode::SERVICE_UNAVAILABLE,
+        "start s1: {}",
+        s1.body
+    );
+    assert_eq!(
+        s2.status,
+        StatusCode::SERVICE_UNAVAILABLE,
+        "start s2: {}",
+        s2.body
+    );
+    let codes = [s1.body["code"].as_str(), s2.body["code"].as_str()];
+    assert!(
+        codes.contains(&Some("CELL.UNAVAILABLE")) && codes.contains(&Some("unavailable")),
+        "expected one CELL.UNAVAILABLE (first) and one retryable unavailable (duplicate), got {codes:?}"
+    );
+    let dup = if s1.body["code"] == "unavailable" {
+        &s1
+    } else {
+        &s2
+    };
+    assert_retry_shortly_503(dup, "contended start duplicate after first timeout");
+    assert_eq!(
+        t.desktop[0].hits_on(PATH_START).len(),
+        1,
+        "duplicate start must not call the cell a second time"
+    );
+    assert_eq!(
+        t.desktop[0].instances_of("tenant-dup503", "seat-dup503"),
+        1,
+        "duplicate start must not create a second run"
+    );
+
+    // 2. `next-step`: start a fresh run, then close pool and send two identical
+    //    next-steps; first reaches cell and times out; duplicate gets 503, 1 hit.
+    let started = d
+        .post(START, start_body("desktop-requirements", None))
+        .await;
+    assert_eq!(started.status, StatusCode::OK, "{}", started.body);
+    let mut cur = Cursor::from_start(&started);
+
+    close_desktop_offline(&t);
+    let gate = t.desktop[0].hold_next_request();
+    let (n1, n2, ()) = tokio::join!(
+        d.next(&cur.run_token, cur.step_seq, &cur.stage, clarify_receipt()),
+        d.next(&cur.run_token, cur.step_seq, &cur.stage, clarify_receipt()),
+        async {
+            wait_for_waiters(&t.h, 2).await;
+            reopen_desktop(&t);
+            gate.held().await;
+        }
+    );
+    gate.open();
+    let dup_n = if n1.body["code"] == "unavailable" {
+        &n1
+    } else {
+        &n2
+    };
+    assert_retry_shortly_503(dup_n, "contended next-step duplicate after first timeout");
+    assert_eq!(
+        t.desktop[0].hits_on(PATH_NEXT_STEP).len(),
+        1,
+        "duplicate next-step must not call the cell a second time"
+    );
+
+    // 3. `respond`: start a second run and advance it to `await_human`, then
+    //    close pool and send two identical responds; first times out; duplicate
+    //    gets retryable 503 and cell sees only 1 respond hit.
+    let started2 = d
+        .post(START, start_body("desktop-requirements", None))
+        .await;
+    assert_eq!(started2.status, StatusCode::OK, "{}", started2.body);
+    cur = Cursor::from_start(&started2);
+    let stepped = d
+        .next(&cur.run_token, cur.step_seq, &cur.stage, clarify_receipt())
+        .await;
+    assert_eq!(stepped.status, StatusCode::OK, "{}", stepped.body);
+    assert_eq!(cur.apply(&stepped), "await_human");
+    let wait = stepped.body["decision"]["body"].clone();
+
+    close_desktop_offline(&t);
+    let gate = t.desktop[0].hold_next_request();
+    let (a1, a2, ()) = tokio::join!(
+        answer_wait(&d, &cur, &wait, "answer", Some("user"), "cid-dup503-resp"),
+        answer_wait(&d, &cur, &wait, "answer", Some("user"), "cid-dup503-resp"),
+        async {
+            wait_for_waiters(&t.h, 2).await;
+            reopen_desktop(&t);
+            gate.held().await;
+        }
+    );
+    gate.open();
+    let dup_a = if a1.body["code"] == "unavailable" {
+        &a1
+    } else {
+        &a2
+    };
+    assert_retry_shortly_503(dup_a, "contended respond duplicate after first timeout");
+    assert_eq!(
+        t.desktop[0].hits_on(PATH_RESPOND).len(),
+        1,
+        "duplicate respond must not call the cell a second time"
+    );
+
+    // Part B: first request hangs longer than the 10 s route execution budget
+    // (cell timeout 15 s) — the contended duplicate must exit with retryable
+    // 503 before the route timeout fires, NEVER 408.
+    let t_slow = topology_wait_cell_timeout(45, Duration::from_secs(15)).await;
+    let d_slow = t_slow
+        .h
+        .client_on("tenant-no408", "seat-no408", CellPool::Desktop)
+        .await;
+    let gate = t_slow.desktop[0].hold_next_request();
+    let slow_body = start_body("desktop-requirements", Some("cid-no408-start"));
+    let mut first = Box::pin(d_slow.post(START, slow_body.clone()));
+    tokio::select! {
+        _ = &mut first => panic!("first should be held in cell"),
+        () = gate.held() => {}
+    }
+    tokio::time::pause();
+    let second = d_slow.post(START, slow_body).await;
+    tokio::time::resume();
+    assert_retry_shortly_503(&second, "contended duplicate must never become 408");
+    assert_eq!(
+        t_slow.desktop[0].hits_on(PATH_START).len(),
+        1,
+        "contended duplicate must not call the cell"
+    );
+    gate.open();
+    let first_resp = first.await;
+    assert_eq!(first_resp.status, StatusCode::OK, "{}", first_resp.body);
+}

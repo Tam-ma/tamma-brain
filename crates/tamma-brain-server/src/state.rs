@@ -106,6 +106,10 @@ impl WaitDeadline {
         let tightened = (self.started + ROUTE_EXEC_TIMEOUT + waited).min(self.hard_cap);
         let _ = self.tx.send_replace(tightened);
     }
+
+    pub(crate) fn current_deadline(&self) -> tokio::time::Instant {
+        *self.tx.borrow()
+    }
 }
 
 struct ExtendGuard<'a> {
@@ -253,11 +257,25 @@ pub struct InFlightLocks {
     map: Mutex<HashMap<IdemKey, Weak<tokio::sync::Mutex<()>>>>,
 }
 
+/// Returned by [`InFlightLocks::lock_within`] when another request holds the
+/// per-key lock past the caller's remaining budget.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct InFlightBusy;
+
 impl InFlightLocks {
-    /// Acquire the per-key lock. Callers always check the idempotency store
-    /// under this guard so a request whose peer finished and freed the lock
-    /// beforehand still sees the cached reply.
-    pub async fn lock(&self, key: IdemKey) -> InFlightGuard {
+    /// Acquire the per-key lock within `max_wait`, returning `(guard, contended)`
+    /// where `contended` is `true` if this caller actually waited behind another
+    /// request holding the lock.
+    ///
+    /// Callers always check the idempotency store under this guard so a peer
+    /// that finished and freed the lock beforehand still replays. When
+    /// `contended` is `true` (or `Err(InFlightBusy)` is returned), callers must
+    /// re-check authorization and must not forward a cache miss to the cell.
+    pub async fn lock_within(
+        &self,
+        key: IdemKey,
+        max_wait: Duration,
+    ) -> Result<(InFlightGuard, bool), InFlightBusy> {
         let mutex = {
             let mut map = self.map.lock().unwrap_or_else(|p| p.into_inner());
             if let Some(existing) = map.get(&key).and_then(Weak::upgrade) {
@@ -271,8 +289,17 @@ impl InFlightLocks {
                 fresh
             }
         };
-        InFlightGuard {
-            _guard: mutex.lock_owned().await,
+        match mutex.clone().try_lock_owned() {
+            Ok(guard) => Ok((InFlightGuard { _guard: guard }, false)),
+            Err(_) => {
+                if max_wait.is_zero() {
+                    return Err(InFlightBusy);
+                }
+                match tokio::time::timeout(max_wait, mutex.lock_owned()).await {
+                    Ok(guard) => Ok((InFlightGuard { _guard: guard }, true)),
+                    Err(_) => Err(InFlightBusy),
+                }
+            }
         }
     }
 

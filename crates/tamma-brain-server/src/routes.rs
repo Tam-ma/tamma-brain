@@ -24,12 +24,12 @@ use tamma_brain_core::{
 use tamma_brain_protocol::{
     limits::MAX_BODY_BYTES, ActiveRunsRequest, CancelOpenRunOutcome, CancelOpenRunRequest,
     CancelRunRequest, ContinueRunOutcome, ContinueRunRequest, Decision, EraseSeatRequest,
-    EraseSeatResponse, EvaluateRequest, NextStepRequest, OpenRunsRequest, OrcDecideRequest,
-    RegisterDeviceRequest, RespondRequest, RevokeDeviceRequest, RevokeDeviceResponse,
-    RunEventsRequest, StartRunRequest, CLIENT_CAPABILITIES_HEADER, DPOP_AUTHORIZER_HEADER,
-    DPOP_HEADER, GATEWAY_CAPABILITIES, GATEWAY_CAPABILITIES_HEADER, IDEMPOTENT_REPLAY_HEADER,
-    PROTOCOL_VERSION, PROTOCOL_VERSION_HEADER, PROTOCOL_VERSION_V2, PROTOCOL_VERSION_V3,
-    WORKFLOW_CATALOG_PATH,
+    EraseSeatResponse, ErrorCode, EvaluateRequest, NextStepRequest, OpenRunsRequest,
+    OrcDecideRequest, RegisterDeviceRequest, RespondRequest, RevokeDeviceRequest,
+    RevokeDeviceResponse, RunEventsRequest, StartRunRequest, CLIENT_CAPABILITIES_HEADER,
+    DPOP_AUTHORIZER_HEADER, DPOP_HEADER, GATEWAY_CAPABILITIES, GATEWAY_CAPABILITIES_HEADER,
+    IDEMPOTENT_REPLAY_HEADER, PROTOCOL_VERSION, PROTOCOL_VERSION_HEADER, PROTOCOL_VERSION_V2,
+    PROTOCOL_VERSION_V3, WORKFLOW_CATALOG_PATH,
 };
 use tower::ServiceBuilder;
 use tower_http::{
@@ -291,6 +291,43 @@ async fn wait_pool(
         Err(e) => {
             cell_failure(st, &e);
             Err(e.into())
+        }
+    }
+}
+
+/// Headroom kept before `wait_aware_timeout` would fire `408` so a duplicate
+/// queued behind an in-flight request exits with retryable `503` instead of
+/// becoming a `408`.
+const INFLIGHT_LOCK_MARGIN: Duration = Duration::from_secs(1);
+
+fn inflight_retry_shortly() -> ApiError {
+    let mut e = ApiError::new(
+        StatusCode::SERVICE_UNAVAILABLE,
+        ErrorCode::Unavailable,
+        "an identical request is already in flight; try again shortly",
+    );
+    e.body.retry_after_ms = Some(STORE_RETRY_MS);
+    e
+}
+
+async fn acquire_inflight(
+    st: &AppState,
+    auth: &WaitAuthed,
+    key: IdemKey,
+    deadline: Option<&WaitDeadline>,
+) -> Result<(crate::state::InFlightGuard, bool), ApiError> {
+    let lock_deadline = deadline
+        .map(WaitDeadline::current_deadline)
+        .unwrap_or_else(|| tokio::time::Instant::now() + ROUTE_EXEC_TIMEOUT);
+    let wait_budget = lock_deadline
+        .saturating_duration_since(tokio::time::Instant::now())
+        .saturating_sub(INFLIGHT_LOCK_MARGIN);
+    match st.inflight.lock_within(key, wait_budget).await {
+        Ok(locked) => Ok(locked),
+        Err(_) => {
+            let now = st.now();
+            check_after_wait(st, auth, WaitTokenCheck::None, now)?;
+            Err(inflight_retry_shortly())
         }
     }
 }
@@ -938,13 +975,18 @@ async fn start_run(
     // Serialize concurrent callers with the same client_request_id within one
     // gateway (e.g. a retry sent while the first waited for a closed pool) and
     // always re-check the idempotency store under the lock so a peer that
-    // finished and freed the lock beforehand still replays instead of starting
-    // a second run on the cell.
-    let _inflight = match idem {
-        Some((key, _)) => Some(st.inflight.lock(key).await),
-        None => None,
+    // finished and freed the lock beforehand still replays. A contended
+    // duplicate re-checks auth and returns retryable 503 on cache miss rather
+    // than starting a second run on the cell.
+    let (_inflight, contended) = match idem {
+        Some((key, _)) => {
+            let (g, c) =
+                acquire_inflight(&st, &auth, key, deadline.as_ref().map(|Extension(d)| d)).await?;
+            (Some(g), c)
+        }
+        None => (None, false),
     };
-    if waited {
+    if waited || contended {
         now = st.now();
         check_after_wait(&st, &auth, WaitTokenCheck::None, now)?;
     }
@@ -961,7 +1003,11 @@ async fn start_run(
                 )
                 .into())
             }
-            IdemOutcome::Miss => {}
+            IdemOutcome::Miss => {
+                if contended {
+                    return Err(inflight_retry_shortly());
+                }
+            }
         }
     }
     // Dummy-run harvesting detection.
@@ -1224,18 +1270,17 @@ async fn next_step(
         deadline.as_ref().map(|Extension(d)| d),
     )
     .await?;
-    let _inflight = st.inflight.lock(key).await;
-    if waited {
+    let (_inflight, contended) =
+        acquire_inflight(&st, &auth, key, deadline.as_ref().map(|Extension(d)| d)).await?;
+    if waited || contended {
         now = st.now();
         st.backend.require_not_replaced(&claims)?;
+        check_after_wait(&st, &auth, WaitTokenCheck::None, now)?;
     }
     // Always re-check the idempotency store under the lock so a peer that
     // finished and freed the lock before we acquired it still replays.
     match st.idem.lookup(&key, &fp, now) {
         IdemOutcome::Hit(body) => {
-            if waited {
-                check_after_wait(&st, &auth, WaitTokenCheck::None, now)?;
-            }
             st.metrics.idempotent_replay();
             return deliver(body, true, &workflow_id, &declared);
         }
@@ -1246,7 +1291,7 @@ async fn next_step(
         }
         IdemOutcome::Miss => {}
     }
-    if waited {
+    if waited || contended {
         if let Some(ended) = check_after_wait(&st, &auth, WaitTokenCheck::Step(&claims), now)? {
             return Ok(ended);
         }
@@ -1262,6 +1307,9 @@ async fn next_step(
             signal(&st, &seat, Signal::OutOfOrder, now)?;
             return Err(CoreError::StaleStep.into());
         }
+    }
+    if contended {
+        return Err(inflight_retry_shortly());
     }
     let run_id = claims.run_id.to_string();
     let is_cell = claims.cell.is_some();
@@ -1473,22 +1521,24 @@ async fn respond(
     // Serialize concurrent answers (not read-only resumes) for this wait
     // within one gateway and always re-check the idempotency store under the
     // lock so a peer that finished and freed the lock beforehand still replays.
-    let _inflight = if req.resume_state.is_none() {
-        Some(st.inflight.lock(key).await)
+    // A contended duplicate re-checks auth and returns retryable 503 on cache
+    // miss rather than calling the cell a second time.
+    let (_inflight, contended) = if req.resume_state.is_none() {
+        let (g, c) =
+            acquire_inflight(&st, &auth, key, deadline.as_ref().map(|Extension(d)| d)).await?;
+        (Some(g), c)
     } else {
-        None
+        (None, false)
     };
-    if waited {
+    if waited || contended {
         now = st.now();
         st.backend.require_not_replaced(&claims)?;
+        check_after_wait(&st, &auth, WaitTokenCheck::None, now)?;
     }
     if req.resume_state.is_none() || waited {
         if let Some(cid_key) = cid_idem {
             match st.idem.lookup(&cid_key, &fp, now) {
                 IdemOutcome::Hit(body) => {
-                    if waited {
-                        check_after_wait(&st, &auth, WaitTokenCheck::None, now)?;
-                    }
                     st.metrics.idempotent_replay();
                     return deliver(body, true, &workflow_id, &declared);
                 }
@@ -1501,9 +1551,6 @@ async fn respond(
         }
         match st.idem.lookup(&key, &fp, now) {
             IdemOutcome::Hit(body) => {
-                if waited {
-                    check_after_wait(&st, &auth, WaitTokenCheck::None, now)?;
-                }
                 st.metrics.idempotent_replay();
                 return deliver(body, true, &workflow_id, &declared);
             }
@@ -1513,7 +1560,7 @@ async fn respond(
             }
             IdemOutcome::Miss => {}
         }
-        if waited {
+        if waited || contended {
             check_after_wait(&st, &auth, WaitTokenCheck::Resume(&claims), now)?;
         }
         if cid_conflict {
@@ -1533,7 +1580,7 @@ async fn respond(
             )
             .into());
         }
-        if waited
+        if (waited || contended)
             && st
                 .idem
                 .high_water(&key.scope, now)
@@ -1548,6 +1595,9 @@ async fn respond(
             signal(&st, &seat, Signal::OutOfOrder, now)?;
             return Err(CoreError::StaleStep.into());
         }
+    }
+    if contended {
+        return Err(inflight_retry_shortly());
     }
     let run_id = claims.run_id.to_string();
     let is_cell = claims.cell.is_some();
