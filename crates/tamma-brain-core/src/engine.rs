@@ -993,9 +993,16 @@ impl Engine {
     /// [`Self::open_bound_unchecked_expiry`]: a request served from the
     /// idempotency cache (within its replay window) skips it, and every
     /// other request must pass it.
+    ///
+    /// For full (cell) runs (`c.cell.is_some()`), the step token's age does
+    /// not refuse the request: the cell's bookmark, the gateway's kept
+    /// position (no TTL), and the terminal record (no TTL) hold the run's
+    /// state. Lite runs (`c.cell.is_none()`) keep their expiry rules unchanged.
     pub fn check_step_expiry(c: &RunClaims, now_ms: u64) -> CoreResult<()> {
-        if c.cell.is_none()
-            && !c.is_terminal()
+        if c.cell.is_some() {
+            return Ok(());
+        }
+        if !c.is_terminal()
             && now_ms
                 >= c.issued_at_ms
                     .saturating_add(crate::store::DEFAULT_HIGH_WATER_TTL_MS)

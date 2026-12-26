@@ -281,9 +281,11 @@ async fn recorded_ending_wins(error: &str) {
         let ended = cancel(&owner, &cur.run_token).await;
         is_ending(&ended, "halt");
         for (n, (route, path, body)) in requests.into_iter().enumerate() {
-            // A resume at a wait reads the record before it asks the cell:
-            // here that read ran just before the ending landed.
-            let late = what == "at a wait" && n == 0;
+            // A resume at a wait and a `next-step` receipt read the terminal
+            // record before asking the cell: here that read ran just before
+            // the ending landed.
+            let late =
+                (what == "at a wait" && n == 0) || (what == "at a step" && route == "next-step");
             store.miss_terminal_once.store(late, Relaxed);
             let asked = t.desktop[0].hits_on(path).len();
             t.desktop[0].fail_next_with_body(409, refusal(error));

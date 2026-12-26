@@ -8120,13 +8120,15 @@ async fn child_runs_can_be_cancelled() {
     let terminal = cancel(&owner, &done.body["run_token"]).await;
     assert_eq!(terminal.status, StatusCode::CONFLICT, "{}", terminal.body);
     assert_eq!(terminal.body["code"], "instance_finished");
-    // The cancelled child cannot advance any more.
+    // The cancelled child cannot advance any more: a receipt gets its recorded
+    // cancelled ending without moving the run.
     let stage = ch["directive"]["stage_id"].as_str().expect("stage");
     let seq = ch["directive"]["step_seq"].as_u64().expect("seq");
     let stuck = owner
         .next(&token, seq, stage, receipt(&["test_report"]))
         .await;
-    assert_eq!(stuck.status, StatusCode::CONFLICT, "{}", stuck.body);
+    assert_eq!(stuck.status, StatusCode::OK, "{}", stuck.body);
+    assert_eq!(stuck.raw, done.raw);
     // Fan-in with the halted proof: the parent escalates, it does not hang.
     let mut fan_in = receipt(&[]);
     fan_in["child_summaries"] = json!([{
@@ -12668,22 +12670,22 @@ async fn a_lost_answer_is_replayed_after_its_token_expired_within_the_window() {
             .map(|v| v.as_bytes()),
         Some(&b"true"[..])
     );
-    // A different receipt is not a replay: the expired token answers 401.
+    // A different receipt is not a replay: within the window it is `409 conflict`.
     let other = send(&owner, &["summary"]).await;
-    assert_eq!(other.status, StatusCode::UNAUTHORIZED, "{}", other.body);
+    assert_eq!(other.status, StatusCode::CONFLICT, "{}", other.body);
+    assert_eq!(other.body["code"], "conflict", "{}", other.body);
     // Another seat never gets the cached answer.
     let stranger =
         t.h.client_on("tenant-xw", "seat-other", CellPool::Desktop)
             .await;
     let r = send(&stranger, &["test_report"]).await;
     assert_eq!(r.status, StatusCode::FORBIDDEN, "{}", r.body);
-    // Past the window the step is gone for good.
+    // Past the replay window the step is stale (`409 stale_step`).
     t.h.advance(16 * 60_000);
     let owner = owner.refreshed();
-    assert_eq!(
-        send(&owner, &["test_report"]).await.status,
-        StatusCode::UNAUTHORIZED
-    );
+    let stale = send(&owner, &["test_report"]).await;
+    assert_eq!(stale.status, StatusCode::CONFLICT, "{}", stale.body);
+    assert_eq!(stale.body["code"], "stale_step", "{}", stale.body);
 }
 
 /// A child that spawned children of its own is not at a step, so the
@@ -19083,12 +19085,7 @@ async fn a_refused_run_is_carried_on_hours_later_by_a_client_that_declares_it() 
         t.h.advance(6 * 60 * 60_000);
         let with = &[(header, caps)];
         let c = owner.refreshed();
-        // The step token has run out, as for any run left that long.
-        let r = c
-            .post_with_headers("/v1/workflows/next-step", next.clone(), with)
-            .await;
-        assert_eq!(r.status, StatusCode::UNAUTHORIZED, "{}", r.body);
-        assert_eq!(r.body["code"], "run_token_expired", "{}", r.body);
+        // `respond {resume_state}` still renews a step token on a cell run.
         let resumed = c
             .post_with_headers(
                 "/v1/workflows/respond",
