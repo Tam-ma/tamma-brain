@@ -1316,7 +1316,7 @@ async fn next_step(
     match st.idem.lookup(&key, &fp, now) {
         IdemOutcome::Hit(body) => {
             st.metrics.idempotent_replay();
-            return deliver(body, true, &workflow_id, &declared);
+            return deliver(body, true, &workflow_id, &declared, opted_in);
         }
         IdemOutcome::Unavailable => return Err(store_unavailable().into()),
         IdemOutcome::Conflict => {
@@ -1577,7 +1577,7 @@ async fn respond(
             match st.idem.lookup(&cid_key, &fp, now) {
                 IdemOutcome::Hit(body) => {
                     st.metrics.idempotent_replay();
-                    return deliver(body, true, &workflow_id, &declared);
+                    return deliver(body, true, &workflow_id, &declared, opted_in);
                 }
                 IdemOutcome::Unavailable => return Err(store_unavailable().into()),
                 IdemOutcome::Conflict => {
@@ -1589,7 +1589,7 @@ async fn respond(
         match st.idem.lookup(&key, &fp, now) {
             IdemOutcome::Hit(body) => {
                 st.metrics.idempotent_replay();
-                return deliver(body, true, &workflow_id, &declared);
+                return deliver(body, true, &workflow_id, &declared, opted_in);
             }
             IdemOutcome::Unavailable => return Err(store_unavailable().into()),
             IdemOutcome::Conflict => {
