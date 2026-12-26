@@ -169,13 +169,44 @@ check_cell_healthy() {
   is_healthy_state "$st" "$hl"
 }
 
+stop_event_format='{{.Action}} {{index .Actor.Attributes "exitCode"}} {{index .Actor.Attributes "signal"}}'
+events_file=""
+events_pid=""
+
+# Follow the old container's events while it is replaced. Docker keeps only its last
+# 256 events and every health probe makes three, so the stop can be gone from the
+# history by the time the new cell is healthy.
+watch_events() {
+  events_file="$(mktemp)"
+  docker events --since "$2" --filter "type=container" --filter "container=$1" \
+    --format "$stop_event_format" </dev/null >"$events_file" 2>/dev/null &
+  events_pid=$!
+}
+
+# Sets WATCHED_EVENTS to what was seen since watch_events.
+end_watch_events() {
+  WATCHED_EVENTS=""
+  if [ -n "$events_pid" ]; then
+    kill "$events_pid" 2>/dev/null || true
+    wait "$events_pid" 2>/dev/null || true
+    events_pid=""
+  fi
+  if [ -n "$events_file" ]; then
+    WATCHED_EVENTS="$(cat "$events_file" 2>/dev/null || true)"
+    rm -f "$events_file"
+    events_file=""
+  fi
+}
+trap end_watch_events EXIT
+
 check_stopped_cleanly() {
-  local cell="$1" old_cid="$2" since_ts="$3" until_ts ev_out ev_rc=0
-  until_ts=$(( $(date +%s) + 1 ))
-  ev_out="$(docker events --since "$since_ts" --until "$until_ts" \
-    --filter "type=container" --filter "container=$old_cid" \
-    --format '{{.Action}} {{index .Actor.Attributes "exitCode"}} {{index .Actor.Attributes "signal"}}' \
-    </dev/null 2>/dev/null)" || ev_rc=$?
+  local cell="$1" old_cid="$2" since_ts="$3" until_ts ev_out="$WATCHED_EVENTS" ev_rc=0
+  if ! grep -qE '^die( |$)' <<<"$ev_out"; then
+    until_ts=$(( $(date +%s) + 1 ))
+    ev_out="$(docker events --since "$since_ts" --until "$until_ts" \
+      --filter "type=container" --filter "container=$old_cid" \
+      --format "$stop_event_format" </dev/null 2>/dev/null)" || ev_rc=$?
+  fi
   if [ "$ev_rc" -ne 0 ] || ! grep -qE '^(die|oom)( |$)' <<<"$ev_out"; then
     echo "::warning title=Elsa cell stop::$cell: unknown whether it stopped cleanly"
   elif grep -qE '^die 0( |$)' <<<"$ev_out" && ! grep -qE '^oom( |$)|^kill [^ ]* 9$' <<<"$ev_out"; then
@@ -223,6 +254,9 @@ roll_one_cell() {
     cell_deadline=$roll_deadline
   fi
 
+  WATCHED_EVENTS=""
+  if [ "$was_running" -eq 1 ]; then watch_events "$old_cid" "$since_ts"; fi
+
   # Omit `--no-deps` so Compose < 2.29.3 keeps `depends_on` in the config hash
   # (matching containers created by a full-project `up`). The DBs are already
   # running and healthy from the step before `roll-cells.sh`.
@@ -248,6 +282,8 @@ roll_one_cell() {
     fi
     break
   done
+
+  end_watch_events
 
   if cell_cid "$cell"; then
     new_cid="$CELL_CID"

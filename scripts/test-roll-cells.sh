@@ -54,7 +54,8 @@ STUB
 #   up-after.<svc>      (status after an `up` that exits 0; default "running healthy")
 #   up-breaks.<svc>     ("ps" or "inspect" => Docker stops answering after `up`)
 #   up-fail.<svc>       ("always", or count of failures before succeeding)
-#   die-events.<cid>    (events output; "__FAIL__" => exit 1; "__EMPTY__" => empty)
+#   live-events.<cid>   (output of the event stream opened before `up`; default none)
+#   die-events.<cid>    (event history read afterwards; events output; "__FAIL__" => exit 1; "__EMPTY__" => empty)
 cat > "$stub/bin/docker" <<'STUB'
 #!/usr/bin/env bash
 set -euo pipefail
@@ -65,7 +66,7 @@ read_state() {
 }
 
 if [ "${1:-}" = "events" ]; then
-  cid=""
+  cid="" live=1
   shift
   while [ "$#" -gt 0 ]; do
     case "$1" in
@@ -74,10 +75,19 @@ if [ "${1:-}" = "events" ]; then
           container=*) cid="${2#container=}" ;;
         esac
         shift 2 ;;
-      --since|--until|--format) shift 2 ;;
+      --until) live=0; shift 2 ;;
+      --since|--format) shift 2 ;;
       *) shift ;;
     esac
   done
+  if [ "$live" -eq 1 ]; then
+    # A live stream, started before `up`: prints and then stays open.
+    ev="$(read_state "live-events.$cid" "")"
+    [ -n "$ev" ] || exit 0
+    printf '%s\n' "$ev"
+    printf '%s' "$$" > "$STUB_DIR/state/live-pid"
+    exec /bin/sleep 60
+  fi
   printf 'events %s\n' "$cid" >> "$STUB_DIR/events"
   ev="$(read_state "die-events.$cid" $'kill  15\ndie 0 ')"
   if [ "$ev" = "__FAIL__" ]; then exit 1; fi
@@ -155,6 +165,12 @@ if [ "${1:-}" = "compose" ]; then
         esac
       done
       printf 'up d=%s no_deps=%s t=%s wait=%s wt=%s %s\n' "$detach" "$no_deps" "$st" "$wait_flag" "$wt" "$svc" >> "$STUB_DIR/events"
+      if [ -f "$STUB_DIR/state/live-events.cid-$svc-v1" ]; then
+        for _ in $(seq 1 100); do
+          [ ! -f "$STUB_DIR/state/live-pid" ] || break
+          /bin/sleep 0.05
+        done
+      fi
       mode="$(read_state "up-fail.$svc" "0")"
       if [ "$mode" = "always" ]; then
         if [ "$(read_state "up-change.$svc" "0")" = "1" ]; then
@@ -289,6 +305,27 @@ printf '__EMPTY__' > "$stub/state/die-events.cid-desktop-cell-1-v1"
 run_roll 0 "$stub/docker-compose.cells.yml" -- desktop-cell-1=desktop
 [ "$OUT" = "::warning title=Elsa cell stop::desktop-cell-1: unknown whether it stopped cleanly" ] \
   || fail "empty event history did not log unknown: [$OUT]"
+
+# 4b. Docker keeps only its last 256 events and every health probe makes three, so the
+#     stop can be gone from the history once the new cell is healthy. The stream opened
+#     before `up` still has it, and it must not be left running.
+for case in "clean|die 0 |desktop-cell-1: stopped cleanly" \
+            "killed|kill  9
+die 137 |::warning title=Elsa cell stop::desktop-cell-1: was killed"; do
+  reset_stub
+  rest="${case#*|}"
+  printf '1' > "$stub/state/up-change.desktop-cell-1"
+  printf '%s' "${rest%|*}" > "$stub/state/live-events.cid-desktop-cell-1-v1"
+  printf '__EMPTY__' > "$stub/state/die-events.cid-desktop-cell-1-v1"
+  run_roll 0 "$stub/docker-compose.cells.yml" -- desktop-cell-1=desktop
+  [ "$OUT" = "${rest##*|}" ] || fail "stop only in the live stream (${case%%|*}): [$OUT]"
+  if [ ! -f "$stub/state/live-pid" ]; then
+    fail "no event stream was opened before up (${case%%|*})"
+  elif kill -0 "$(cat "$stub/state/live-pid")" 2>/dev/null; then
+    fail "the event stream was left running (${case%%|*})"
+    kill "$(cat "$stub/state/live-pid")" 2>/dev/null || true
+  fi
+done
 
 # 5. First cell fails to become healthy: second cell and other pools are NEVER touched.
 reset_stub
@@ -480,7 +517,9 @@ if [ "${1:-}" = "--docker" ]; then
   mkdir -p "$dc_dir"
   dc_file="$dc_dir/compose.yml"
   dc_env="$dc_dir/.env"
+  stop_events_pid=""
   cleanup_dc() {
+    [ -z "$stop_events_pid" ] || kill "$stop_events_pid" 2>/dev/null || true
     docker compose -p "$proj" -f "$dc_file" --env-file "$dc_env" down -v --remove-orphans >/dev/null 2>&1 || true
     rm -rf "$stub"
   }
@@ -588,20 +627,30 @@ YAML
   dc() { docker compose -p "$proj" -f "$dc_file" --env-file "$dc_env" "$@"; }
   cid_of() { dc ps -a -q "$1" | head -n1; }
   started_of() { docker inspect --format '{{.State.StartedAt}}' "$(cid_of "$1")"; }
-  # Measure stop duration (in integer ms) of container $1 between SIGTERM (kill 15) and die.
+  # Record container $1's events live: Docker keeps only its last 256 events, and with
+  # a health probe every second they are gone before a roll ends.
+  record_stop() {
+    stop_events="$dc_dir/stop-events"
+    docker events --since "$(( $(date +%s) - 1 ))" \
+      --filter "type=container" --filter "container=$1" \
+      --format '{{.TimeNano}} {{.Action}} {{index .Actor.Attributes "signal"}}' \
+      </dev/null > "$stop_events" 2>&1 &
+    stop_events_pid=$!
+  }
+  end_record_stop() {
+    kill "$stop_events_pid" 2>/dev/null || true
+    wait "$stop_events_pid" 2>/dev/null || true
+    stop_events_pid=""
+  }
+  # Stop duration in ms of the recorded container, from SIGTERM (kill 15) to die.
   stop_duration_ms() {
-    local cid="$1" since="$2" until_ts ev
-    until_ts=$(( $(date +%s) + 1 ))
-    ev="$(docker events --since "$since" --until "$until_ts" \
-      --filter "type=container" --filter "container=$cid" \
-      --format '{{.TimeNano}} {{.Action}} {{index .Actor.Attributes "signal"}}' 2>/dev/null || true)"
     python3 -c '
 import sys
 term_ns = None
 die_ns = None
 for line in sys.stdin:
     parts = line.strip().split()
-    if len(parts) < 2: continue
+    if len(parts) < 2 or not parts[0].isdigit(): continue
     ts, act = int(parts[0]), parts[1]
     sig = parts[2] if len(parts) >= 3 else ""
     if act == "kill" and sig == "15" and term_ns is None:
@@ -612,7 +661,7 @@ if term_ns is None or die_ns is None or die_ns < term_ns:
     print(-1)
 else:
     print((die_ns - term_ns) // 1_000_000)
-' <<<"$ev"
+' < "$stop_events"
   }
   roll_real() {
     COMPOSE_PROJECT_NAME="$proj" CELL_WAIT_TIMEOUT=30 CELL_ROLL_BUDGET=180 \
@@ -671,31 +720,33 @@ else:
 
   # C1. Slow clean stop (~13s, > Docker's 10s default!) with `-t 20`:
   #     proves `-t` actually overrides Docker's 10s default on the replaced container!
-  since_slow=$(( $(date +%s) - 1 ))
+  record_stop "$s1_slow_id"
   printf 'GW_TAG=v2\nDESKTOP_TAG=v1\nSAAS_TAG=v3\nSAAS_C1_MODE=hang\nSAAS_C1_DELAY=1\n' > "$dc_env"
   OUT="$(COMPOSE_PROJECT_NAME="$proj" CELL_STOP_TIMEOUT=20 CELL_WAIT_TIMEOUT=30 CELL_ROLL_BUDGET=180 \
     bash "$script" "$dc_file" -- \
     desktop-cell-1=desktop desktop-cell-2=desktop saas-cell-1=saas saas-cell-2=saas 2>&1)"
-  slow_ms="$(stop_duration_ms "$s1_slow_id" "$since_slow")"
+  end_record_stop
+  slow_ms="$(stop_duration_ms)"
   printf -- '--- real docker: 13s slow clean stop (event stop time: %sms)\n%s\n' "$slow_ms" "$OUT"
   grep -q '^saas-cell-1: stopped cleanly$' <<<"$OUT" \
     || fail "real docker: 13s clean-stop cell was killed instead of stopped cleanly: [$OUT]"
-  [ "$slow_ms" -ge 12000 ] || fail "real docker: 13s cell stop duration was ${slow_ms}ms (expected >= 12000ms)"
+  [ "$slow_ms" -ge 12000 ] || fail "real docker: 13s cell stop duration was ${slow_ms}ms (expected >= 12000ms); recorded: $(tail -n 20 "$stop_events")"
 
   # C2. Hung cell (ignores SIGTERM) with `-t 3`:
   #     proves `-t 3` bounds that cell's own stop time (measured from its events: 2.5s..8s, < 10s default!).
   s1_hang_id="$(cid_of saas-cell-1)"
-  since_hang=$(( $(date +%s) - 1 ))
+  record_stop "$s1_hang_id"
   printf 'GW_TAG=v2\nDESKTOP_TAG=v1\nSAAS_TAG=v4\nSAAS_C1_MODE=clean\nSAAS_C1_DELAY=1\n' > "$dc_env"
   OUT="$(COMPOSE_PROJECT_NAME="$proj" CELL_STOP_TIMEOUT=3 CELL_WAIT_TIMEOUT=30 CELL_ROLL_BUDGET=180 \
     bash "$script" "$dc_file" -- \
     desktop-cell-1=desktop desktop-cell-2=desktop saas-cell-1=saas saas-cell-2=saas 2>&1)"
-  hang_ms="$(stop_duration_ms "$s1_hang_id" "$since_hang")"
+  end_record_stop
+  hang_ms="$(stop_duration_ms)"
   printf -- '--- real docker: hung cell with -t 3 (event stop time: %sms)\n%s\n' "$hang_ms" "$OUT"
   grep -q '^::warning title=Elsa cell stop::saas-cell-1: was killed$' <<<"$OUT" \
     || fail "real docker: hung saas-cell-1 did not warn killed: [$OUT]"
   [ "$hang_ms" -ge 2500 ] && [ "$hang_ms" -le 8000 ] \
-    || fail "real docker: hung cell stop duration was ${hang_ms}ms (expected 2500..8000ms for -t 3)"
+    || fail "real docker: hung cell stop duration was ${hang_ms}ms (expected 2500..8000ms for -t 3); recorded: $(tail -n 20 "$stop_events")"
 
   # D. First cell fails to become healthy: second cell and DB stay untouched!
   printf 'GW_TAG=v2\nDESKTOP_TAG=bad\nDESKTOP_C1_MODE=unhealthy\nSAAS_TAG=v4\n' > "$dc_env"
