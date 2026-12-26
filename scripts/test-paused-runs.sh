@@ -166,12 +166,10 @@ rm -f "$stub/.env"
 [ ! -e "$stub/stdin-newer" ] || fail "asked a database that is down again"
 # Every cell image CI tests has its engine in the script, as CI names it.
 engine_of() { sed -nE "s/^  $1\) echo ([0-9]+) ;;.*/\1/p" "$script"; }
-pinned=0
+# There may be no "engine" entry: none is there while no newer cell waits for its move.
 while read -r engine sha; do
-  pinned=$((pinned + 1))
   [ "$(engine_of "${sha:0:7}")" = "$engine" ] || fail "$script does not say sha-${sha:0:7} has engine $engine"
 done < <(sed -nE 's/^ +- name: engine ([0-9]+), ([0-9a-f]{8})$/\1 \2/p' .github/workflows/ci.yml)
-[ "$pinned" -ge 1 ] || fail "no engine entries found in ci.yml"
 live_sha="$(sed -nE 's/^ +- name: live sha-([0-9a-f]{7})$/\1/p' .github/workflows/ci.yml)"
 [ -n "$live_sha" ] && [ -n "$(engine_of "$live_sha")" ] || fail "$script does not know the live image's engine"
 
