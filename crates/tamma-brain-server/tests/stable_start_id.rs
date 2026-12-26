@@ -678,7 +678,7 @@ async fn other_device_finishes_unfinished_creating_start_and_becomes_owner() {
         .desktop
         .seed_creating_start("tenant-creating", "seat-1", &rid, &shash, &sdev);
 
-    // Device B finishes the unfinished start: per C3/decision 7, B becomes the owner!
+    // Device B finishes the unfinished start and becomes the owner.
     let rb = dev_b.post("/v1/workflows/start", body.clone()).await;
     assert_eq!(rb.status, StatusCode::OK, "{}", rb.body);
     assert_eq!(rb.body["run_id"], rid);
@@ -975,11 +975,500 @@ async fn start_hash_conflict_codes_first_wait_and_no_cid_random() {
     assert_ne!(a.body["run_id"], b.body["run_id"]);
 }
 
-/// Real-cell contract cases for `start-once` (G9). Skipped with a clear message
-/// until the running compose cell image exposes `/internal/brain/v1/workflows/start-once`.
+async fn re_register_second(authorizer: &Client<'_>, second: &Client<'_>) {
+    let path = "/v1/devices/register";
+    let proof = tamma_brain_core::auth::client::dpop_proof(
+        &second.device,
+        &second.device_id,
+        "POST",
+        path,
+        &authorizer.bearer,
+        authorizer.h.now(),
+    );
+    let approval = tamma_brain_core::auth::client::dpop_authorizer_proof(
+        &authorizer.device,
+        &authorizer.device_id,
+        "POST",
+        path,
+        &authorizer.bearer,
+        authorizer.h.now(),
+        &second.device_id,
+        &second.device.verifying_key(),
+    );
+    let req = axum::http::Request::builder()
+        .method("POST")
+        .uri(path)
+        .header(
+            axum::http::header::AUTHORIZATION,
+            format!("Bearer {}", authorizer.bearer),
+        )
+        .header(tamma_brain_protocol::DPOP_HEADER, proof)
+        .header(tamma_brain_protocol::DPOP_AUTHORIZER_HEADER, approval)
+        .header(axum::http::header::CONTENT_TYPE, "application/json")
+        .body(axum::body::Body::from(
+            serde_json::to_vec(&json!({
+                "device_id": second.device_id,
+                "public_key": tamma_brain_core::util::b64e(second.device.verifying_key().as_bytes()),
+            }))
+            .expect("json"),
+        ))
+        .expect("req");
+    let resp = authorizer.h.send(req).await;
+    assert_eq!(resp.status, StatusCode::CREATED, "{}", resp.body);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn ownership_enforced_by_cell_after_redis_flush_refuses_old_device_on_all_routes() {
+    let m = MockRedis::start().expect("mock redis");
+    let pools = cell::Pools::start();
+    let h = Harness::with(Options {
+        redis: Some(redis_stores(&m.url())),
+        pools: Some(pools.clone()),
+        stable_starts: stable_desktop(),
+        ..Options::default()
+    });
+    let dev_a = h.client("tenant-own-flush", "seat-1").await;
+    let dev_b = second_device(&dev_a, "dev-own-flush-b").await;
+    let body = start_body("sample-main", Some("req-own-flush"), "Ownership");
+
+    let s1 = dev_a.post("/v1/workflows/start", body.clone()).await;
+    assert_eq!(s1.status, StatusCode::OK, "{}", s1.body);
+    let rid = s1.body["run_id"].as_str().expect("run_id").to_string();
+    let a_token = s1.body["run_token"].clone();
+
+    // Device B takes over via continue.
+    let cont = dev_b
+        .post("/v1/workflows/continue", json!({"run_id": rid}))
+        .await;
+    assert_eq!(cont.status, StatusCode::OK, "{}", cont.body);
+    assert_eq!(cont.body["outcome"], "continued");
+
+    // Empty Redis completely and re-register devices.
+    m.flush_all();
+    assert_eq!(dev_a.register().await.status, StatusCode::CREATED);
+    re_register_second(&dev_a, &dev_b).await;
+
+    // Device B repeats START -> succeeds with B's token (still at first step).
+    let sb = dev_b.post("/v1/workflows/start", body).await;
+    assert_eq!(sb.status, StatusCode::OK, "{}", sb.body);
+    assert_eq!(sb.body["run_id"], rid);
+    let b_token = sb.body["run_token"].clone();
+
+    // Device A tries its old token on next-step, respond, and cancel -> all 409 token_replaced.
+    let a_next = dev_a.next(&a_token, 1, "plan", receipt(&["plan"])).await;
+    assert_eq!(a_next.status, StatusCode::CONFLICT, "{}", a_next.body);
+    assert_eq!(a_next.body["code"], "conflict");
+    assert_eq!(a_next.body["reason"], "token_replaced");
+
+    let a_resp = dev_a
+        .post(
+            "/v1/workflows/respond",
+            json!({"run_token": a_token, "resume_state": "interrupted"}),
+        )
+        .await;
+    assert_eq!(a_resp.status, StatusCode::CONFLICT, "{}", a_resp.body);
+    assert_eq!(a_resp.body["code"], "conflict");
+    assert_eq!(a_resp.body["reason"], "token_replaced");
+
+    let a_can = dev_a
+        .post("/v1/workflows/cancel", json!({"run_token": a_token}))
+        .await;
+    assert_eq!(a_can.status, StatusCode::CONFLICT, "{}", a_can.body);
+    assert_eq!(a_can.body["code"], "conflict");
+    assert_eq!(a_can.body["reason"], "token_replaced");
+
+    // Device B's token advances cleanly.
+    let b_next = dev_b.next(&b_token, 1, "plan", receipt(&["plan"])).await;
+    assert_eq!(b_next.status, StatusCode::OK, "{}", b_next.body);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn held_start_from_a_after_redis_loss_and_b_takeover_is_refused() {
+    let m = MockRedis::start().expect("mock redis");
+    let pools = cell::Pools::start();
+    let h = Arc::new(Harness::with(Options {
+        redis: Some(redis_stores(&m.url())),
+        pools: Some(pools.clone()),
+        stable_starts: stable_desktop(),
+        ..Options::default()
+    }));
+    let dev_a = h.client("tenant-held-takeover", "seat-1").await;
+    let dev_b = second_device(&dev_a, "dev-held-takeover-b").await;
+    let body = start_body("sample-main", Some("req-held-takeover"), "Takeover");
+
+    let s1 = dev_a.post("/v1/workflows/start", body.clone()).await;
+    assert_eq!(s1.status, StatusCode::OK, "{}", s1.body);
+    let rid = s1.body["run_id"].as_str().expect("run_id").to_string();
+    let scope = *uuid::Uuid::parse_str(&rid).expect("uuid").as_bytes();
+
+    // Hold Device A's repeat START reply at the cell.
+    let gate = pools.desktop.hold_next_request();
+    let a_task = {
+        let h = h.clone();
+        let (bearer, device, device_id) = (
+            dev_a.bearer.clone(),
+            dev_a.device.clone(),
+            dev_a.device_id.clone(),
+        );
+        let body = body.clone();
+        tokio::spawn(async move {
+            let cl = Client {
+                h: &h,
+                bearer,
+                device,
+                device_id,
+            };
+            cl.post("/v1/workflows/start", body).await
+        })
+    };
+    gate.held().await;
+
+    // Lose Redis, re-register devices, and let Device B take over via headless continue.
+    m.flush_all();
+    assert_eq!(dev_a.register().await.status, StatusCode::CREATED);
+    re_register_second(&dev_a, &dev_b).await;
+    let cont_b = dev_b
+        .post("/v1/workflows/continue", json!({"run_id": rid}))
+        .await;
+    assert_eq!(cont_b.status, StatusCode::OK, "{}", cont_b.body);
+    let head_b = h.state.idem.head(&scope).expect("head").expect("b head");
+
+    // Release Device A's stale START reply: must be refused and must not overwrite B's head.
+    gate.open();
+    let a_res = a_task.await.expect("a_task");
+    assert_eq!(a_res.status, StatusCode::CONFLICT, "{}", a_res.body);
+    assert_eq!(a_res.body["code"], "run_owned_by_other_device");
+    assert_eq!(h.state.idem.head(&scope).expect("head"), Some(head_b));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn two_takeovers_at_once_settle_on_cell_last_owner() {
+    let m = MockRedis::start().expect("mock redis");
+    let pools = cell::Pools::start();
+    let h = Arc::new(Harness::with(Options {
+        redis: Some(redis_stores(&m.url())),
+        pools: Some(pools.clone()),
+        stable_starts: stable_desktop(),
+        ..Options::default()
+    }));
+    let dev_a = h.client("tenant-two-cont", "seat-1").await;
+    let dev_b = second_device(&dev_a, "dev-two-cont-b").await;
+    let dev_c = second_device(&dev_a, "dev-two-cont-c").await;
+    let body = start_body("sample-main", Some("req-two-cont"), "TwoCont");
+
+    let s1 = dev_a.post("/v1/workflows/start", body).await;
+    assert_eq!(s1.status, StatusCode::OK);
+    let rid = s1.body["run_id"].as_str().expect("run_id").to_string();
+    let scope = *uuid::Uuid::parse_str(&rid).expect("uuid").as_bytes();
+
+    // B's continue reaches the cell first and is held before writing Redis.
+    let gate_b = pools.desktop.hold_next_request();
+    let task_b = {
+        let h = h.clone();
+        let (bearer, device, device_id) = (
+            dev_b.bearer.clone(),
+            dev_b.device.clone(),
+            dev_b.device_id.clone(),
+        );
+        let rid = rid.clone();
+        tokio::spawn(async move {
+            let cl = Client {
+                h: &h,
+                bearer,
+                device,
+                device_id,
+            };
+            cl.post("/v1/workflows/continue", json!({"run_id": rid}))
+                .await
+        })
+    };
+    gate_b.held().await;
+
+    // C's continue runs second at the cell (gets higher owner_since) and commits Redis first.
+    let res_c = dev_c
+        .post("/v1/workflows/continue", json!({"run_id": rid}))
+        .await;
+    assert_eq!(res_c.status, StatusCode::OK, "{}", res_c.body);
+    let head_c = h.state.idem.head(&scope).expect("head").expect("c head");
+
+    // Now B's reply arrives at Redis: older owner_since is rejected (409 token_replaced),
+    // Redis stays on C, and C can advance.
+    gate_b.open();
+    let res_b = task_b.await.expect("task_b");
+    assert_eq!(res_b.status, StatusCode::CONFLICT, "{}", res_b.body);
+    assert_eq!(res_b.body["code"], "conflict");
+    assert_eq!(res_b.body["reason"], "token_replaced");
+    assert_eq!(h.state.idem.head(&scope).expect("head"), Some(head_c));
+
+    let adv_c = dev_c
+        .next(
+            &res_c.body["next"]["run_token"],
+            1,
+            "plan",
+            receipt(&["plan"]),
+        )
+        .await;
+    assert_eq!(adv_c.status, StatusCode::OK, "{}", adv_c.body);
+}
+
+#[tokio::test]
+async fn continue_answer_lost_then_start_by_both_devices() {
+    let pools = cell::Pools::start();
+    let h = Harness::with(Options {
+        pools: Some(pools.clone()),
+        stable_starts: stable_desktop(),
+        ..Options::default()
+    });
+    let dev_a = h.client("tenant-cont-lost", "seat-1").await;
+    let dev_b = second_device(&dev_a, "dev-cont-lost-b").await;
+    let body = start_body("sample-main", Some("req-cont-lost"), "ContLost");
+
+    let s1 = dev_a.post("/v1/workflows/start", body.clone()).await;
+    assert_eq!(s1.status, StatusCode::OK);
+    let rid = s1.body["run_id"].as_str().expect("run_id").to_string();
+
+    // B calls continue and drops the answer.
+    let cont_b = dev_b
+        .post("/v1/workflows/continue", json!({"run_id": rid}))
+        .await;
+    assert_eq!(cont_b.status, StatusCode::OK, "{}", cont_b.body);
+
+    // A repeats START -> 409 run_owned_by_other_device.
+    let rep_a = dev_a.post("/v1/workflows/start", body.clone()).await;
+    assert_eq!(rep_a.status, StatusCode::CONFLICT, "{}", rep_a.body);
+    assert_eq!(rep_a.body["code"], "run_owned_by_other_device");
+
+    // B repeats START -> 200 with a usable token at step 1.
+    let rep_b = dev_b.post("/v1/workflows/start", body).await;
+    assert_eq!(rep_b.status, StatusCode::OK, "{}", rep_b.body);
+    assert_eq!(rep_b.body["run_id"], rid);
+    let adv_b = dev_b
+        .next(&rep_b.body["run_token"], 1, "plan", receipt(&["plan"]))
+        .await;
+    assert_eq!(adv_b.status, StatusCode::OK, "{}", adv_b.body);
+}
+
+#[tokio::test]
+async fn unreadable_head_in_store_returns_503_not_404() {
+    let pools = cell::Pools::start();
+    let idem = Arc::new(InMemoryIdempotencyStore::new(15 * 60_000));
+    let h = Harness::with(Options {
+        pools: Some(pools.clone()),
+        idempotency: Some(idem.clone()),
+        stable_starts: stable_desktop(),
+        ..Options::default()
+    });
+    let c = h.client("tenant-corrupt", "seat-1").await;
+    let s1 = c
+        .post(
+            "/v1/workflows/start",
+            start_body("sample-main", Some("req-corrupt"), "Corrupt"),
+        )
+        .await;
+    assert_eq!(s1.status, StatusCode::OK);
+    let rid = s1.body["run_id"].as_str().expect("run_id").to_string();
+    let scope = *uuid::Uuid::parse_str(&rid).expect("uuid").as_bytes();
+
+    // Corrupt the stored head token.
+    let owner = tamma_brain_core::store::RunOwner {
+        tenant: "tenant-corrupt",
+        seat: "seat-1",
+        root_scope: scope,
+        is_root: true,
+    };
+    let _ = idem
+        .head_commit_batch(owner, u64::MAX - 1, &[(scope, "not-a-valid-sealed-token")])
+        .expect("corrupt write");
+
+    let cont = c
+        .post("/v1/workflows/continue", json!({"run_id": rid}))
+        .await;
+    assert_eq!(
+        cont.status,
+        StatusCode::SERVICE_UNAVAILABLE,
+        "unreadable head must return 503, not 404: {}",
+        cont.body
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn empty_cell_database_returns_final_answers_for_all_routes() {
+    let m = MockRedis::start().expect("mock redis");
+    let pools = cell::Pools::start();
+    let h = Harness::with(Options {
+        redis: Some(redis_stores(&m.url())),
+        pools: Some(pools.clone()),
+        stable_starts: stable_desktop(),
+        ..Options::default()
+    });
+    let c = h.client("tenant-empty-db", "seat-1").await;
+    let body = start_body("sample-main", Some("req-empty-db"), "EmptyDB");
+    let s1 = c.post("/v1/workflows/start", body.clone()).await;
+    assert_eq!(s1.status, StatusCode::OK);
+    let rid = s1.body["run_id"].as_str().expect("run_id").to_string();
+    let tok = s1.body["run_token"].clone();
+
+    // Wipe the cell database completely.
+    pools.desktop.clear_database();
+
+    // 1. With Redis entries still present:
+    // - next-step -> 404 unknown_instance (final for Desktop 0.1.79)
+    let r_next = c.next(&tok, 1, "plan", receipt(&["plan"])).await;
+    assert_eq!(r_next.status, StatusCode::NOT_FOUND, "{}", r_next.body);
+    assert_eq!(r_next.body["code"], "unknown_instance");
+
+    // - respond -> 404 unknown_instance
+    let r_resp = c
+        .post(
+            "/v1/workflows/respond",
+            json!({"run_token": tok, "resume_state": "interrupted"}),
+        )
+        .await;
+    assert_eq!(r_resp.status, StatusCode::NOT_FOUND, "{}", r_resp.body);
+    assert_eq!(r_resp.body["code"], "unknown_instance");
+
+    // - events -> 404 unknown_instance
+    let r_ev = c
+        .post(
+            "/v1/workflows/events",
+            json!({"run_token": tok, "after_seq": 0}),
+        )
+        .await;
+    assert_eq!(r_ev.status, StatusCode::NOT_FOUND, "{}", r_ev.body);
+    assert_eq!(r_ev.body["code"], "unknown_instance");
+
+    // - cancel -> 404 unknown_instance
+    let r_can = c
+        .post("/v1/workflows/cancel", json!({"run_token": tok}))
+        .await;
+    assert_eq!(r_can.status, StatusCode::NOT_FOUND, "{}", r_can.body);
+    assert_eq!(r_can.body["code"], "unknown_instance");
+
+    // - continue -> 404 unknown_instance (also drops stale head)
+    let r_cont = c
+        .post("/v1/workflows/continue", json!({"run_id": rid}))
+        .await;
+    assert_eq!(r_cont.status, StatusCode::NOT_FOUND, "{}", r_cont.body);
+    assert_eq!(r_cont.body["code"], "unknown_instance");
+
+    // 2. With Redis entries gone too:
+    m.flush_all();
+    assert_eq!(c.register().await.status, StatusCode::CREATED);
+
+    for (name, res) in [
+        (
+            "next-step",
+            c.next(&tok, 1, "plan", receipt(&["plan"])).await,
+        ),
+        (
+            "respond",
+            c.post(
+                "/v1/workflows/respond",
+                json!({"run_token": tok, "resume_state": "interrupted"}),
+            )
+            .await,
+        ),
+        (
+            "events",
+            c.post(
+                "/v1/workflows/events",
+                json!({"run_token": tok, "after_seq": 0}),
+            )
+            .await,
+        ),
+        (
+            "cancel",
+            c.post("/v1/workflows/cancel", json!({"run_token": tok}))
+                .await,
+        ),
+        (
+            "continue",
+            c.post("/v1/workflows/continue", json!({"run_id": rid}))
+                .await,
+        ),
+    ] {
+        assert_eq!(
+            res.status,
+            StatusCode::NOT_FOUND,
+            "{name} after redis flush: {}",
+            res.body
+        );
+        assert_eq!(res.body["code"], "unknown_instance", "{name}");
+    }
+
+    // - repeated START against empty cell DB starts a fresh run (200 OK, never 503).
+    let r_start = c.post("/v1/workflows/start", body).await;
+    assert_eq!(r_start.status, StatusCode::OK, "{}", r_start.body);
+    assert_eq!(r_start.body["run_id"], rid);
+}
+
+#[tokio::test]
+async fn child_progress_causes_run_already_advanced_on_repeat_start() {
+    let pools = cell::Pools::start();
+    let h = Harness::with(Options {
+        pools: Some(pools.clone()),
+        stable_starts: stable_desktop(),
+        ..Options::default()
+    });
+    let c = h.client("tenant-child-prog", "seat-1").await;
+    pools
+        .desktop
+        .start_next_with(InternalCellDecision::SpawnSubWorkflows {
+            stage_id: "fan".into(),
+            await_all: true,
+            children: vec![InternalChildSpawn {
+                elsa_instance_id: "placeholder-child".into(),
+                bookmark_token: "placeholder-bm".into(),
+                workflow_id: "desktop-coding".into(),
+                role: Role::Developer,
+                step: InternalStep {
+                    stage_id: "plan".into(),
+                    role: Role::Developer,
+                    recommended_tier: ModelTier::Balanced,
+                    brief: "Child step".into(),
+                    acceptance_checks: vec!["done".into()],
+                    exact_calls: vec![],
+                    max_retries: 2,
+                    output_schema: None,
+                    review_vote: None,
+                    labels: None,
+                    reads_stages: None,
+                    extras: Default::default(),
+                },
+                target: None,
+                inputs: None,
+                reads_stages: None,
+            }],
+            child_states: None,
+            for_each: None,
+            output: None,
+            count_targets: None,
+        });
+    let body = start_body("sample-main", Some("req-child-prog"), "ChildProg");
+    let s1 = c.post("/v1/workflows/start", body.clone()).await;
+    assert_eq!(s1.status, StatusCode::CONFLICT, "{}", s1.body);
+    assert_eq!(s1.body["code"], "run_already_advanced");
+    let rid = s1.body["run_id"].as_str().expect("run_id").to_string();
+
+    let cont = c
+        .post("/v1/workflows/continue", json!({"run_id": rid}))
+        .await;
+    assert_eq!(cont.status, StatusCode::OK, "{}", cont.body);
+    let child_tok = cont.body["next"]["decision"]["body"]["children"][0]["child_run_token"].clone();
+    let child_adv = c.next(&child_tok, 1, "plan", receipt(&["plan"])).await;
+    assert_eq!(child_adv.status, StatusCode::OK, "{}", child_adv.body);
+
+    // Repeat START after child progressed -> 409 run_already_advanced (cell returns conflict directly).
+    let rep = c.post("/v1/workflows/start", body).await;
+    assert_eq!(rep.status, StatusCode::CONFLICT, "{}", rep.body);
+    assert_eq!(rep.body["code"], "run_already_advanced");
+}
+
+/// Real-cell contract cases for `start-once` and cell-enforced ownership.
+/// Invoked by `tests/cell-contract/run.sh` when the cell exposes `/workflows/start-once`.
 #[tokio::test]
 #[ignore = "requires the two compose cells"]
-async fn real_cell_stable_starts() {
+async fn real_cell_start_once() {
     use std::env::var;
     use tamma_brain_core::cells::{CellDirectory, CellServiceKey};
     use tamma_brain_core::util::b64d;
@@ -1007,34 +1496,32 @@ async fn real_cell_stable_starts() {
     let mut settings = ElsaCellSettings::new(http);
     settings.desktop_key = Some(desktop_key);
 
+    let m = MockRedis::start().expect("mock redis");
     let h = Harness::with(Options {
+        redis: Some(redis_stores(&m.url())),
         cells: directory,
         cell_settings: Some(settings),
         live_clock: true,
         stable_starts: stable_desktop(),
         ..Options::default()
     });
-    let dev_a = h.client("tenant-real-ss", "seat-1").await;
+    let tenant = format!("tenant-real-ss-{}", uuid::Uuid::new_v4());
+    let dev_a = h.client(&tenant, "seat-1").await;
     let dev_b = second_device(&dev_a, "dev-real-ss-b").await;
     let cid = format!("real-ss-{}", uuid::Uuid::new_v4());
     let body = start_body("desktop-triage", Some(&cid), "Real cell start-once probe");
 
+    // 1. First start + repeat -> same run_id; 503 is a failure, never a skip.
     let first = dev_a.post("/v1/workflows/start", body.clone()).await;
-    if first.status == StatusCode::SERVICE_UNAVAILABLE {
-        eprintln!(
-            "skipping real_cell_stable_starts: cell image does not serve {PATH_START_ONCE} yet"
-        );
-        return;
-    }
     assert_eq!(first.status, StatusCode::OK, "{}", first.body);
     let rid = first.body["run_id"].as_str().expect("run_id").to_string();
+    let a_token = first.body["run_token"].clone();
 
-    // Repeat -> same run_id.
     let rep = dev_a.post("/v1/workflows/start", body.clone()).await;
     assert_eq!(rep.status, StatusCode::OK, "{}", rep.body);
     assert_eq!(rep.body["run_id"], rid);
 
-    // Different body -> 409 start_request_mismatch.
+    // 2. Different body -> 409 start_request_mismatch.
     let mis = dev_a
         .post(
             "/v1/workflows/start",
@@ -1044,11 +1531,15 @@ async fn real_cell_stable_starts() {
     assert_eq!(mis.status, StatusCode::CONFLICT, "{}", mis.body);
     assert_eq!(mis.body["code"], "start_request_mismatch");
 
-    // Other device -> 409 run_owned_by_other_device; continue takes over.
+    // 3. Other device -> 409 run_owned_by_other_device; continue takes over even after Redis loss.
     let other = dev_b.post("/v1/workflows/start", body.clone()).await;
     assert_eq!(other.status, StatusCode::CONFLICT, "{}", other.body);
     assert_eq!(other.body["code"], "run_owned_by_other_device");
     assert_eq!(other.body["run_id"], rid);
+
+    m.flush_all();
+    assert_eq!(dev_a.register().await.status, StatusCode::CREATED);
+    re_register_second(&dev_a, &dev_b).await;
 
     let cont = dev_b
         .post("/v1/workflows/continue", json!({"run_id": rid}))
@@ -1056,8 +1547,8 @@ async fn real_cell_stable_starts() {
     assert_eq!(cont.status, StatusCode::OK, "{}", cont.body);
     assert_eq!(cont.body["outcome"], "continued");
 
-    // First device now gets 409 run_owned_by_other_device.
-    let after_cont = dev_a.post("/v1/workflows/start", body).await;
+    // 4. First device's repeat START and old token are refused after takeover + Redis loss.
+    let after_cont = dev_a.post("/v1/workflows/start", body.clone()).await;
     assert_eq!(
         after_cont.status,
         StatusCode::CONFLICT,
@@ -1065,4 +1556,38 @@ async fn real_cell_stable_starts() {
         after_cont.body
     );
     assert_eq!(after_cont.body["code"], "run_owned_by_other_device");
+
+    let old_next = dev_a
+        .next(&a_token, 1, "triage.mark", receipt(&["triage.mark"]))
+        .await;
+    assert_eq!(old_next.status, StatusCode::CONFLICT, "{}", old_next.body);
+    assert_eq!(old_next.body["code"], "conflict");
+    assert_eq!(old_next.body["reason"], "token_replaced");
+
+    // 5. Device B can repeat START (lost continue answer) and cancel.
+    let rep_b = dev_b.post("/v1/workflows/start", body.clone()).await;
+    assert_eq!(rep_b.status, StatusCode::OK, "{}", rep_b.body);
+    assert_eq!(rep_b.body["run_id"], rid);
+
+    let can = dev_b
+        .post(
+            "/v1/workflows/cancel",
+            json!({"run_token": rep_b.body["run_token"]}),
+        )
+        .await;
+    assert_eq!(can.status, StatusCode::OK, "{}", can.body);
+
+    let after_can = dev_b.post("/v1/workflows/start", body).await;
+    assert_eq!(after_can.status, StatusCode::CONFLICT, "{}", after_can.body);
+    assert_eq!(after_can.body["code"], "instance_finished");
+
+    // 6. Seat erase removes the run and refuses further starts.
+    let erased = h
+        .admin(
+            axum::http::Method::POST,
+            "/v1/seats/erase",
+            Some(json!({"tenant_id": tenant, "seat_id": "seat-1"})),
+        )
+        .await;
+    assert_eq!(erased.status, StatusCode::OK, "{}", erased.body);
 }

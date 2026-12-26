@@ -32,6 +32,16 @@
       "description": "Opaque Elsa bookmark to resume from (sealed; never shown).",
       "type": "string"
     },
+    "capabilities": {
+      "description": "On a start-once or continue response: the run's capability list from its start record.",
+      "type": [
+        "array",
+        "null"
+      ],
+      "items": {
+        "type": "string"
+      }
+    },
     "decision": {
       "$ref": "#/definitions/InternalCellDecision"
     },
@@ -60,9 +70,32 @@
         "null"
       ]
     },
+    "owner_since": {
+      "description": "On a start-once or continue response: the run's current monotonic ownership epoch (ms).",
+      "type": [
+        "integer",
+        "null"
+      ],
+      "format": "uint64",
+      "minimum": 0.0
+    },
     "pack_version": {
       "description": "Deployment/package version of the cell's workflow set.",
       "type": "string"
+    },
+    "protocol_version": {
+      "description": "On a start-once or continue response: the run's negotiated protocol version.",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "repeated": {
+      "description": "On a start-once response: `false` when this call created the run (or finished an interrupted start), `true` on a replay.",
+      "type": [
+        "boolean",
+        "null"
+      ]
     },
     "run_context": {
       "anyOf": [
@@ -72,6 +105,13 @@
         {
           "type": "null"
         }
+      ]
+    },
+    "start_device": {
+      "description": "On a start-once or continue response: the current device tag stored on the start record.",
+      "type": [
+        "string",
+        "null"
       ]
     },
     "workflow_version": {

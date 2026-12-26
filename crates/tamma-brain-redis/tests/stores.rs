@@ -1452,11 +1452,7 @@ fn head_conformance(a: &RedisStores, b: &RedisStores) {
     // Lower since_ms returns NewerExists and writes nothing (even for a new key in the batch).
     let s2_extra: [u8; 16] = rand::random();
     assert_eq!(
-        a.head_commit_batch(
-            own_s2,
-            100,
-            &[(s2_extra, "extra-100"), (s2, "tok-100")]
-        ),
+        a.head_commit_batch(own_s2, 100, &[(s2_extra, "extra-100"), (s2, "tok-100")]),
         Ok(tamma_brain_core::store::HeadCommit::NewerExists(
             tamma_brain_core::store::RunHead {
                 token: "tok-500".into(),
@@ -1476,11 +1472,7 @@ fn head_conformance(a: &RedisStores, b: &RedisStores) {
     };
     dev_a.erase_seat(&tenant, "seat-1", at).expect("erase");
     assert_eq!(
-        b.head_commit_batch(
-            own_s3,
-            0,
-            &[(s3, "tok-erased"), (s3_child, "child-erased")]
-        ),
+        b.head_commit_batch(own_s3, 0, &[(s3, "tok-erased"), (s3_child, "child-erased")]),
         Ok(tamma_brain_core::store::HeadCommit::SeatErased)
     );
     assert_eq!(b.head(&s3), Ok(None));

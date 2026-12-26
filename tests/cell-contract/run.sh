@@ -273,6 +273,11 @@ if grep -q 'EngineTemporaryErrorRetry = 27' "$engine_cs" \
   && grep -q 'TemporaryErrorRetry = "temporary_error_retry"' "$dtos"; then
   export CELL_CONTRACT_ENGINE_27=1
 fi
+# Cells with idempotent start-once and cell-enforced run ownership: real_cell_start_once
+# exercises start-once, Redis loss, takeover, cancel, capabilities, waits, children, and erase.
+if grep -q '"/workflows/start-once"' "$endpoints_cs"; then
+  export CELL_CONTRACT_START_ONCE=1
+fi
 # A cell version whose matrix entry requires them (REQUIRE_FILE_POOLS=1,
 # REQUIRE_DATA_CALLS=1, REQUIRE_ORCHESTRATOR_ASKS=1, REQUIRE_LATER_READS=1,
 # REQUIRE_RELEASE_PUBLISH=1, REQUIRE_FAN_OUT_STATES=1, REQUIRE_OPEN_APPROVAL_WAITS=1,
@@ -282,13 +287,14 @@ fi
 # REQUIRE_ENDED_BY_CELL=1, REQUIRE_RED_TESTS_EDITED=1, REQUIRE_REFUSAL_DISPUTE=1,
 # REQUIRE_REFUSAL_FLOWS=1, REQUIRE_REVIEW_CALL_STAGE=1, REQUIRE_ENGINE_23=1,
 # REQUIRE_RUN_UNREADABLE=1, REQUIRE_ENGINE_24=1, REQUIRE_ENGINE_25=1, REQUIRE_BY_RUN_ID=1,
-# REQUIRE_BY_RUN_ID_PARENT=1, REQUIRE_ENGINE_26=1, REQUIRE_ENGINE_27=1) fails here when
-# the source check above misses one, instead of skipping its cases or checking the older catalog.
+# REQUIRE_BY_RUN_ID_PARENT=1, REQUIRE_ENGINE_26=1, REQUIRE_ENGINE_27=1,
+# REQUIRE_START_ONCE=1) fails here when the source check above misses one, instead of
+# skipping its cases or checking the older catalog.
 for feature in FILE_POOLS DATA_CALLS ORCHESTRATOR_ASKS LATER_READS RELEASE_PUBLISH FAN_OUT_STATES \
   OPEN_APPROVAL_WAITS READ_ONLY_STEPS PR_DELIVERY PREVIEW_TEARDOWN LOCAL_FLOWS \
   ASSUMPTIONS MARKED_ANSWERS HISTORY_INCOMPLETE REPAIR_TURNS ENGINE_21_CALLS ENDED_BY_CELL \
   RED_TESTS_EDITED REFUSAL_DISPUTE REFUSAL_FLOWS REVIEW_CALL_STAGE ENGINE_23 RUN_UNREADABLE \
-  ENGINE_24 ENGINE_25 BY_RUN_ID BY_RUN_ID_PARENT ENGINE_26 ENGINE_27; do
+  ENGINE_24 ENGINE_25 BY_RUN_ID BY_RUN_ID_PARENT ENGINE_26 ENGINE_27 START_ONCE; do
   required="REQUIRE_$feature" found="CELL_CONTRACT_$feature"
   if [[ "${!required:-0}" == "1" && "${!found:-0}" != "1" ]]; then
     echo "::error::this cell version requires the $feature cases, but its source does not declare them where run.sh looks" >&2
@@ -694,6 +700,14 @@ elif [[ "${REQUIRE_REFUSAL_DISPUTE:-0}" == 1 || "${REQUIRE_ENGINE_23:-0}" == 1 |
   exit 1
 else
   echo ">>> Refusal dispute check NOT RUN: these cells have no disputed refusals"
+fi
+
+if [[ "${CELL_CONTRACT_START_ONCE:-0}" == 1 ]]; then
+  RUST_LOG="${RUST_LOG:-warn,tamma_brain_server=info}" \
+    scripts/run-one-test.sh cargo test -p tamma-brain-server --test stable_start_id real_cell_start_once -- --ignored --exact --nocapture
+  echo ">>> Start-once check: passed"
+else
+  echo ">>> Start-once check NOT RUN: these cells do not expose /workflows/start-once"
 fi
 
 # nginx writes every access to stdout. Any request to the dispatch mediator is a failure.

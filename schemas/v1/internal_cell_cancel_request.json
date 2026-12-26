@@ -18,6 +18,15 @@
         "null"
       ]
     },
+    "owner_since": {
+      "description": "Optional ownership epoch from the caller's token (cancel by token only); smaller than the run's current `owner_since` returns `409 run_replaced`.",
+      "type": [
+        "integer",
+        "null"
+      ],
+      "format": "uint64",
+      "minimum": 0.0
+    },
     "run_id": {
       "type": "string"
     }

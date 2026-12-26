@@ -267,10 +267,13 @@ struct MockStartLedger {
     seat_id: String,
     start_hash: Option<String>,
     start_device: Option<String>,
+    owner_since: u64,
     instance_id: Option<String>,
     state: MockStartState,
     first_bookmark: Option<String>,
+    first_child_bookmarks: Vec<(String, String)>,
     delivers_changes: Option<bool>,
+    approval_changes: Option<bool>,
     first_spawn: Option<InternalCellDecision>,
     capabilities: Option<Vec<String>>,
     protocol_version: Option<String>,
@@ -477,10 +480,13 @@ impl MockCell {
                 seat_id: seat_id.to_string(),
                 start_hash: Some(start_hash.to_string()),
                 start_device: Some(start_device.to_string()),
+                owner_since: 0,
                 instance_id: None,
                 state: MockStartState::Creating,
                 first_bookmark: None,
+                first_child_bookmarks: Vec::new(),
                 delivers_changes: None,
+                approval_changes: None,
                 first_spawn: None,
                 capabilities: None,
                 protocol_version: None,
@@ -754,6 +760,14 @@ impl MockCell {
     /// Drop every stored workflow instance, simulating cell retention pruning.
     pub fn prune_instances(&self) {
         self.inner.instances.lock().expect("lock").clear();
+    }
+
+    /// Drop every stored workflow instance and start-ledger row, simulating a
+    /// fresh empty cell database.
+    pub fn clear_database(&self) {
+        let db = database_of(&self.inner);
+        db.start_ledger.lock().expect("lock").clear();
+        db.instances.lock().expect("lock").clear();
     }
 
     /// Every instance id and bookmark this cell has issued.
@@ -1067,28 +1081,28 @@ fn directive(
         ended_by_cell: None,
         accepted_open_findings: None,
         done_actions: Vec::new(),
+        repeated: None,
+        start_device: None,
+        capabilities: None,
+        protocol_version: None,
+        owner_since: None,
     }
 }
 
-fn start_directive_json(
-    dir: InternalCellDirectiveResponse,
+fn with_start_meta(
+    mut dir: InternalCellDirectiveResponse,
     repeated: Option<bool>,
+    start_device: Option<String>,
     capabilities: Option<Vec<String>>,
     protocol_version: Option<String>,
+    owner_since: Option<u64>,
 ) -> Response {
-    let mut v = serde_json::to_value(dir).expect("directive json");
-    if let Some(obj) = v.as_object_mut() {
-        if let Some(rep) = repeated {
-            obj.insert("repeated".into(), Value::Bool(rep));
-        }
-        if let Some(caps) = capabilities {
-            obj.insert("capabilities".into(), serde_json::json!(caps));
-        }
-        if let Some(pv) = protocol_version {
-            obj.insert("protocol_version".into(), Value::String(pv));
-        }
-    }
-    Json(v).into_response()
+    dir.repeated = repeated;
+    dir.start_device = start_device;
+    dir.capabilities = capabilities;
+    dir.protocol_version = protocol_version;
+    dir.owner_since = owner_since;
+    Json(dir).into_response()
 }
 
 /// An ending as an engine 21 cell answers it: `ended_by_cell: true` when
@@ -1142,26 +1156,13 @@ async fn start_impl(
     if once && (req.start_hash.is_none() || req.start_device.is_none()) {
         return StatusCode::BAD_REQUEST.into_response();
     }
-    if req.workflow_id == "unknown-workflow" {
-        return if once {
-            (
-                StatusCode::NOT_FOUND,
-                Json(serde_json::json!({"error": "workflow_not_found"})),
-            )
-                .into_response()
-        } else {
-            StatusCode::NOT_FOUND.into_response()
-        };
-    }
-    if req.workflow_id == "desktop-requirements" && req.run_context.is_none() {
-        return StatusCode::BAD_REQUEST.into_response();
-    }
 
+    let now = inner.clock.get().map(|c| c()).unwrap_or(BASE_MS);
     let omit_repeated = inner.omit_repeated_start.swap(false, Ordering::Relaxed);
     let ledger_key = (req.caller.tenant_id.clone(), req.run_id.clone());
     let mut ledger = db.start_ledger.lock().expect("lock");
     if let Some(entry) = ledger.get(&ledger_key).cloned() {
-        // C4.1: seat
+        // Seat ownership check.
         if entry.seat_id != req.caller.seat_id {
             return (
                 StatusCode::CONFLICT,
@@ -1169,7 +1170,7 @@ async fn start_impl(
             )
                 .into_response();
         }
-        // C4.2: hash
+        // Request hash check.
         if let (Some(stored), Some(sent)) = (&entry.start_hash, &req.start_hash) {
             if stored != sent {
                 return (
@@ -1179,7 +1180,7 @@ async fn start_impl(
                     .into_response();
             }
         }
-        // C4.3: ended
+        // Ended check.
         if entry.state == MockStartState::Ended {
             return (
                 StatusCode::CONFLICT,
@@ -1188,10 +1189,18 @@ async fn start_impl(
                 .into_response();
         }
         if entry.state == MockStartState::Created {
-            let inst_opt = entry
-                .instance_id
-                .as_deref()
-                .and_then(|iid| db.instances.lock().expect("lock").get(iid).cloned());
+            let (inst_opt, child_progressed) = {
+                let m = db.instances.lock().expect("lock");
+                let inst_opt = entry
+                    .instance_id
+                    .as_deref()
+                    .and_then(|iid| m.get(iid).cloned());
+                let child_progressed = entry.first_child_bookmarks.iter().any(|(cid, bm)| {
+                    m.get(cid)
+                        .map_or(true, |ci| ci.finished || ci.bookmark != *bm)
+                });
+                (inst_opt, child_progressed)
+            };
             let Some(inst) = inst_opt else {
                 if let Some(e) = ledger.get_mut(&ledger_key) {
                     e.state = MockStartState::Ended;
@@ -1212,7 +1221,7 @@ async fn start_impl(
                 )
                     .into_response();
             }
-            // C4.4 / C3: device
+            // Device ownership check.
             if once && entry.start_device != req.start_device {
                 return (
                     StatusCode::CONFLICT,
@@ -1225,15 +1234,15 @@ async fn start_impl(
             }
             let iid = entry.instance_id.clone().expect("instance_id");
             let (_, _, _, ctx) = inst.root.as_ref().expect("root");
-            // C4.6: moved on past first directive -> 409 run_already_advanced.
-            if entry.first_bookmark.as_deref() != Some(inst.bookmark.as_str()) {
+            // Moved on past first directive (or a spawned child moved on) -> 409 run_already_advanced.
+            if entry.first_bookmark.as_deref() != Some(inst.bookmark.as_str()) || child_progressed {
                 return (
                     StatusCode::CONFLICT,
                     Json(serde_json::json!({"error": "run_already_advanced"})),
                 )
                     .into_response();
             }
-            // C4.7 / C5: capability check before handing out directive.
+            // Capability check before handing out directive.
             if once {
                 let caller_caps = req.capabilities.as_deref().unwrap_or(&[]);
                 if let Some(req_caps) = entry.capabilities.as_deref() {
@@ -1249,24 +1258,34 @@ async fn start_impl(
                     }
                 }
             }
-            // C4.8: still at first directive -> 200 with repeated: true, capabilities, protocol_version.
+            // Still at first directive -> 200 with repeated: true and stored metadata.
             let repeated = (!omit_repeated && once).then_some(true);
-            let ret_caps = once.then(|| entry.capabilities.clone()).flatten();
-            let ret_proto = once.then(|| entry.protocol_version.clone()).flatten();
+            let ret_caps = once.then(|| entry.capabilities.clone().unwrap_or_default());
+            let ret_proto = once.then(|| {
+                entry
+                    .protocol_version
+                    .clone()
+                    .unwrap_or_else(|| "v2".into())
+            });
+            let ret_owner_since = once.then_some(entry.owner_since);
+            let ret_dev = once.then(|| entry.start_device.clone()).flatten();
             let decision = if inst.pending_wait.is_some() {
                 InternalCellDecision::AwaitHuman(inst.last_wait.expect("open wait"))
             } else if inst.stage == "fan" {
                 let first_spawn = entry.first_spawn.clone();
                 drop(ledger);
                 if let Some(spawn_dec) = first_spawn {
-                    return start_directive_json(
+                    return with_start_meta(
                         InternalCellDirectiveResponse {
                             delivers_changes: entry.delivers_changes,
+                            approval_changes: entry.approval_changes,
                             ..directive(iid, inst.bookmark, spawn_dec, ctx.clone())
                         },
                         repeated,
+                        ret_dev,
                         ret_caps,
                         ret_proto,
+                        ret_owner_since,
                     );
                 }
                 return if inst.each.is_some() {
@@ -1295,22 +1314,39 @@ async fn start_impl(
                 };
                 InternalCellDecision::Execute(replay_step)
             };
-            return start_directive_json(
+            return with_start_meta(
                 InternalCellDirectiveResponse {
                     delivers_changes: entry.delivers_changes,
+                    approval_changes: entry.approval_changes,
                     ..directive(iid, inst.bookmark, decision, ctx.clone())
                 },
                 repeated,
+                ret_dev,
                 ret_caps,
                 ret_proto,
+                ret_owner_since,
             );
         }
-        // C4.5 / C3 (decision 7): state == Creating without a finished instance:
-        // caller becomes the owner under the same lock and creates the run.
+        // Unfinished Creating entry: check workflow admission before creating,
+        // and let this caller take ownership under the same lock.
+        if req.workflow_id == "unknown-workflow" {
+            return if once {
+                (
+                    StatusCode::NOT_FOUND,
+                    Json(serde_json::json!({"error": "workflow_not_found"})),
+                )
+                    .into_response()
+            } else {
+                StatusCode::NOT_FOUND.into_response()
+            };
+        }
+        if req.workflow_id == "desktop-requirements" && req.run_context.is_none() {
+            return StatusCode::BAD_REQUEST.into_response();
+        }
         if let Some(e) = ledger.get_mut(&ledger_key) {
             e.start_device = req.start_device.clone();
-            e.capabilities = req.capabilities.clone();
-            e.protocol_version = req.protocol_version.clone();
+            e.capabilities = Some(req.capabilities.clone().unwrap_or_default());
+            e.protocol_version = Some(req.protocol_version.clone().unwrap_or_else(|| "v2".into()));
         }
     } else {
         if req.only_existing == Some(true) {
@@ -1320,19 +1356,36 @@ async fn start_impl(
             )
                 .into_response();
         }
+        if req.workflow_id == "unknown-workflow" {
+            return if once {
+                (
+                    StatusCode::NOT_FOUND,
+                    Json(serde_json::json!({"error": "workflow_not_found"})),
+                )
+                    .into_response()
+            } else {
+                StatusCode::NOT_FOUND.into_response()
+            };
+        }
+        if req.workflow_id == "desktop-requirements" && req.run_context.is_none() {
+            return StatusCode::BAD_REQUEST.into_response();
+        }
         ledger.insert(
             ledger_key.clone(),
             MockStartLedger {
                 seat_id: req.caller.seat_id.clone(),
                 start_hash: req.start_hash.clone(),
                 start_device: req.start_device.clone(),
+                owner_since: 0,
                 instance_id: None,
                 state: MockStartState::Creating,
                 first_bookmark: None,
+                first_child_bookmarks: Vec::new(),
                 delivers_changes: None,
+                approval_changes: None,
                 first_spawn: None,
-                capabilities: req.capabilities.clone(),
-                protocol_version: req.protocol_version.clone(),
+                capabilities: Some(req.capabilities.clone().unwrap_or_default()),
+                protocol_version: Some(req.protocol_version.clone().unwrap_or_else(|| "v2".into())),
             },
         );
     }
@@ -1352,20 +1405,26 @@ async fn start_impl(
         ));
     }
     let override_decision = inner.start_first_directive.lock().expect("lock").take();
-    let decision = if let Some(d) = override_decision {
+    let mut first_child_bookmarks = Vec::new();
+    let decision = if let Some(mut d) = override_decision {
         if let InternalCellDecision::AwaitHuman(ref w) = d {
             if let Some(i) = db.instances.lock().expect("lock").get_mut(&id) {
                 i.pending_wait = Some(w.wait_id.clone());
                 i.last_wait = Some(w.clone());
             }
-        } else if let InternalCellDecision::SpawnSubWorkflows { ref children, .. } = d {
+        } else if let InternalCellDecision::SpawnSubWorkflows {
+            ref mut children, ..
+        } = d
+        {
             let mut cids = Vec::new();
-            for ch in children {
-                let (cid, _) = new_instance(&db, &ch.workflow_id, &ch.step.stage_id);
+            for ch in children.iter_mut() {
+                let (cid, cbm) = new_instance(&db, &ch.workflow_id, &ch.step.stage_id);
                 if let Some(ci) = db.instances.lock().expect("lock").get_mut(&cid) {
-                    ci.bookmark = ch.bookmark_token.clone();
                     ci.parent = Some(id.clone());
                 }
+                ch.elsa_instance_id = cid.clone();
+                ch.bookmark_token = cbm.clone();
+                first_child_bookmarks.push((cid.clone(), cbm));
                 cids.push(cid);
             }
             if let Some(i) = db.instances.lock().expect("lock").get_mut(&id) {
@@ -1396,22 +1455,6 @@ async fn start_impl(
         InternalCellDecision::Execute(first_step)
     };
     let delivers_changes = *inner.start_delivers_changes.lock().expect("lock");
-    let (ret_caps, ret_proto) = {
-        let e = ledger.get_mut(&ledger_key).expect("ledger entry");
-        e.instance_id = Some(id.clone());
-        e.state = MockStartState::Created;
-        e.first_bookmark = Some(bookmark.clone());
-        e.delivers_changes = delivers_changes;
-        e.first_spawn = matches!(decision, InternalCellDecision::SpawnSubWorkflows { .. })
-            .then(|| decision.clone());
-        (e.capabilities.clone(), e.protocol_version.clone())
-    };
-    drop(ledger);
-    if let Some(status) = inner.fail_after_start_create.lock().expect("lock").take() {
-        return StatusCode::from_u16(status)
-            .unwrap_or(StatusCode::INTERNAL_SERVER_ERROR)
-            .into_response();
-    }
     let asks_approvals = matches!(
         req.workflow_id.as_str(),
         "single-issue-cycle"
@@ -1428,15 +1471,41 @@ async fn start_impl(
             tamma_brain_protocol::CAPABILITY_APPROVAL_CHANGES,
         ))
     .then_some(true);
-    start_directive_json(
+    let (ret_caps, ret_proto, ret_owner_since, ret_dev) = {
+        let e = ledger.get_mut(&ledger_key).expect("ledger entry");
+        e.owner_since = now.max(e.owner_since.saturating_add(1));
+        e.instance_id = Some(id.clone());
+        e.state = MockStartState::Created;
+        e.first_bookmark = Some(bookmark.clone());
+        e.first_child_bookmarks = first_child_bookmarks;
+        e.delivers_changes = delivers_changes;
+        e.approval_changes = approval_changes;
+        e.first_spawn = matches!(decision, InternalCellDecision::SpawnSubWorkflows { .. })
+            .then(|| decision.clone());
+        (
+            e.capabilities.clone(),
+            e.protocol_version.clone(),
+            e.owner_since,
+            e.start_device.clone(),
+        )
+    };
+    drop(ledger);
+    if let Some(status) = inner.fail_after_start_create.lock().expect("lock").take() {
+        return StatusCode::from_u16(status)
+            .unwrap_or(StatusCode::INTERNAL_SERVER_ERROR)
+            .into_response();
+    }
+    with_start_meta(
         InternalCellDirectiveResponse {
             delivers_changes,
             approval_changes,
             ..directive(id, bookmark, decision, req.run_context)
         },
         (!omit_repeated && once).then_some(false),
+        once.then_some(ret_dev).flatten(),
         once.then_some(ret_caps).flatten(),
         once.then_some(ret_proto).flatten(),
+        once.then_some(ret_owner_since),
     )
 }
 
@@ -1668,6 +1737,44 @@ fn advance_bookmark(inner: &Inner, id: &str, stage: &str) -> String {
     i.bookmark.clone()
 }
 
+/// Checks the cell's start ledger `owner_since` for `instance_id` (walking up
+/// to its root if it is a child). Returns `true` if `req_owner_since` is older
+/// than the current `owner_since` (caller must refuse with `409 run_replaced`).
+fn is_owner_replaced(
+    db: &Inner,
+    tenant: &str,
+    instance_id: &str,
+    req_owner_since: Option<u64>,
+) -> bool {
+    let Some(sent) = req_owner_since else {
+        return false;
+    };
+    let root_run_id = {
+        let m = db.instances.lock().expect("lock");
+        let mut cur = m.get(instance_id);
+        let mut depth = 0;
+        while let Some(i) = cur {
+            if let Some(p) = &i.parent {
+                if depth >= 8 {
+                    break;
+                }
+                depth += 1;
+                cur = m.get(p);
+            } else {
+                break;
+            }
+        }
+        cur.and_then(|r| r.root.as_ref()).map(|r| r.0.clone())
+    };
+    let Some(root_run_id) = root_run_id else {
+        return false;
+    };
+    let ledger = db.start_ledger.lock().expect("lock");
+    ledger
+        .get(&(tenant.to_string(), root_run_id))
+        .is_some_and(|e| e.owner_since > sent)
+}
+
 async fn next(
     State(inner): State<Arc<Inner>>,
     Extension(VerifiedTenant(tenant)): Extension<VerifiedTenant>,
@@ -1676,11 +1783,12 @@ async fn next(
     if let Some(fail) = record(&inner, PATH_NEXT_STEP, &tenant, &req) {
         return fail;
     }
+    let db = database_of(&inner);
     let inner = &*inner;
     if req.caller.tenant_id != tenant || req.caller.pool != inner.pool {
         return StatusCode::BAD_REQUEST.into_response();
     }
-    let Some(inst) = inner
+    let Some(inst) = db
         .instances
         .lock()
         .expect("lock")
@@ -1693,6 +1801,9 @@ async fn next(
         )
             .into_response();
     };
+    if is_owner_replaced(&db, &tenant, &req.elsa_instance_id, req.owner_since) {
+        return bridge_conflict("run_replaced");
+    }
     if inner.bridge_conflicts.load(Ordering::Relaxed) {
         if inst.finished {
             return bridge_conflict("instance_finished");
@@ -2387,7 +2498,8 @@ async fn respond_now(
     if req.caller.tenant_id != tenant || req.caller.pool != inner.pool {
         return StatusCode::BAD_REQUEST.into_response();
     }
-    let Some(inst) = inner
+    let db = database_of(&inner);
+    let Some(inst) = db
         .instances
         .lock()
         .expect("lock")
@@ -2400,6 +2512,9 @@ async fn respond_now(
         )
             .into_response();
     };
+    if is_owner_replaced(&db, &tenant, &req.elsa_instance_id, req.owner_since) {
+        return bridge_conflict("run_replaced");
+    }
     if inst.finished && inner.engine_21_endings.load(Ordering::Relaxed) {
         let by_cell = inner
             .ended_by_cell
@@ -2840,58 +2955,152 @@ async fn continue_run(
     if let Some(fail) = record(&inner, PATH_CONTINUE, &tenant, &req) {
         return fail;
     }
+    let now = inner.clock.get().map(|c| c()).unwrap_or(BASE_MS);
     let inner = database_of(&inner);
-    let id = req.elsa_instance_id;
-    let (inst, root) = {
+    // Hold ledger and instances locks together (same order as start_impl) so
+    // ownership change and instance decision happen atomically.
+    let (
+        id,
+        inst,
+        run_ctx,
+        owner_since,
+        ret_caps,
+        ret_proto,
+        delivers_changes,
+        approval_changes,
+        ret_dev,
+        first_spawn,
+    ) = {
+        let mut ledger = inner.start_ledger.lock().expect("lock");
         let m = inner.instances.lock().expect("lock");
+        let id = match req.elsa_instance_id {
+            Some(id) => id,
+            None => m
+                .iter()
+                .find(|(_, i)| {
+                    i.root.as_ref().is_some_and(|(rid, t, seat, _)| {
+                        *rid == req.run_id
+                            && *t == tenant
+                            && *t == req.caller.tenant_id
+                            && *seat == req.caller.seat_id
+                    })
+                })
+                .map(|(id, _)| id.clone())
+                .unwrap_or_default(),
+        };
         let inst = m.get(&id).cloned();
-        let of = inst.as_ref().map(|i| match &i.parent {
+        let root = inst.as_ref().and_then(|i| match &i.parent {
             Some(p) => m.get(p).and_then(|p| p.root.clone()),
             None => i.root.clone(),
         });
-        (inst, of.flatten())
-    };
-    let Some((root_run_id, t, seat, _)) = root else {
-        return (
-            StatusCode::NOT_FOUND,
-            Json(serde_json::json!({"error": "unknown_instance"})),
-        )
-            .into_response();
-    };
-    let theirs = t == tenant && t == req.caller.tenant_id && seat == req.caller.seat_id;
-    let (Some(inst), true) = (inst, theirs) else {
-        return (
-            StatusCode::NOT_FOUND,
-            Json(serde_json::json!({"error": "unknown_instance"})),
-        )
-            .into_response();
-    };
-    if inst.finished {
-        return match inst.outcome {
-            Some(ended) => ending(id, inst.bookmark, ended, false, None),
-            None => bridge_conflict("instance_finished"),
+        drop(m);
+        let Some((root_run_id, t, seat, run_ctx)) = root else {
+            return (
+                StatusCode::NOT_FOUND,
+                Json(serde_json::json!({"error": "unknown_instance"})),
+            )
+                .into_response();
         };
-    }
-    // C2: update the start record's current device tag when handing the run out.
-    if let Some(dev_tag) = req.start_device {
-        let mut ledger = inner.start_ledger.lock().expect("lock");
-        if let Some(entry) = ledger.get_mut(&(tenant.clone(), root_run_id)) {
-            entry.start_device = Some(dev_tag);
+        let theirs = t == tenant && t == req.caller.tenant_id && seat == req.caller.seat_id;
+        let (Some(inst), true) = (inst, theirs) else {
+            return (
+                StatusCode::NOT_FOUND,
+                Json(serde_json::json!({"error": "unknown_instance"})),
+            )
+                .into_response();
+        };
+        if inst.finished {
+            return match inst.outcome {
+                Some(ended) => ending(id, inst.bookmark, ended, false, None),
+                None => bridge_conflict("instance_finished"),
+            };
         }
-    }
-    if inst.pending_wait.is_some() {
+        let (owner_since, ret_caps, ret_proto, delivers_changes, approval_changes, ret_dev) =
+            if let Some(entry) = ledger.get_mut(&(tenant.clone(), root_run_id.clone())) {
+                let next_since = now
+                    .max(entry.owner_since.saturating_add(1))
+                    .max(req.owner_since.unwrap_or(0).saturating_add(1));
+                entry.owner_since = next_since;
+                if let Some(dev_tag) = req.start_device {
+                    entry.start_device = Some(dev_tag);
+                }
+                (
+                    Some(next_since),
+                    entry.capabilities.clone().or_else(|| Some(Vec::new())),
+                    entry.protocol_version.clone().or_else(|| Some("v2".into())),
+                    entry.delivers_changes,
+                    entry.approval_changes,
+                    entry.start_device.clone(),
+                )
+            } else {
+                let next_since = now.max(req.owner_since.unwrap_or(0).saturating_add(1));
+                (
+                    Some(next_since),
+                    Some(Vec::new()),
+                    Some("v2".into()),
+                    None,
+                    None,
+                    req.start_device,
+                )
+            };
+        let first_spawn = ledger
+            .get(&(tenant.clone(), root_run_id))
+            .and_then(|e| e.first_spawn.clone());
+        (
+            id,
+            inst,
+            run_ctx,
+            owner_since,
+            ret_caps,
+            ret_proto,
+            delivers_changes,
+            approval_changes,
+            ret_dev,
+            first_spawn,
+        )
+    };
+    let decision = if inst.pending_wait.is_some() {
         let wait = inst.last_wait.expect("the open question");
-        return respond(id, inst.bookmark, InternalCellDecision::AwaitHuman(wait));
-    }
-    if inst.stage == "fan" {
-        return if inst.each.is_some() {
-            each_answer(&inner, id, inst.bookmark)
+        InternalCellDecision::AwaitHuman(wait)
+    } else if inst.stage == "fan" {
+        if let Some(spawn_dec) = first_spawn {
+            spawn_dec
         } else {
-            subflow_answer(&inner, id, inst.bookmark)
-        };
-    }
-    let again = step(&inst.stage, "where it stands");
-    respond(id, inst.bookmark, InternalCellDecision::Execute(again))
+            let resp = if inst.each.is_some() {
+                each_answer(&inner, id.clone(), inst.bookmark.clone())
+            } else {
+                subflow_answer(&inner, id.clone(), inst.bookmark.clone())
+            };
+            // Attach ownership metadata for stable-starts continue.
+            if let Ok(bytes) = to_bytes(resp.into_body(), MAX_BODY_BYTES).await {
+                if let Ok(mut d) = serde_json::from_slice::<InternalCellDirectiveResponse>(&bytes) {
+                    d.owner_since = owner_since;
+                    d.capabilities = ret_caps;
+                    d.protocol_version = ret_proto;
+                    d.delivers_changes = delivers_changes;
+                    d.approval_changes = approval_changes;
+                    d.start_device = ret_dev;
+                    return Json(d).into_response();
+                }
+            }
+            return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+        }
+    } else {
+        let again = step(&inst.stage, "where it stands");
+        InternalCellDecision::Execute(again)
+    };
+    with_start_meta(
+        InternalCellDirectiveResponse {
+            delivers_changes,
+            approval_changes,
+            ..directive(id, inst.bookmark, decision, run_ctx)
+        },
+        None,
+        ret_dev,
+        ret_caps,
+        ret_proto,
+        owner_since,
+    )
 }
 
 async fn cancel(
@@ -2903,6 +3112,7 @@ async fn cancel(
         return fail;
     }
     let inner = database_of(&inner);
+    let mut ledger = inner.start_ledger.lock().expect("lock");
     let mut m = inner.instances.lock().expect("lock");
     // Without an instance: the seat's root run of that id.
     let instance_id = req.elsa_instance_id.clone().unwrap_or_else(|| {
@@ -2937,6 +3147,14 @@ async fn cancel(
         )
             .into_response();
     }
+    if let Some(sent) = req.owner_since {
+        if ledger
+            .get(&(tenant.clone(), run_id.clone()))
+            .is_some_and(|e| e.owner_since > sent)
+        {
+            return bridge_conflict("run_replaced");
+        }
+    }
     let ctx = if is_child { None } else { ctx };
     let bookmark = i.bookmark.clone();
     let children = i.children.clone();
@@ -2955,6 +3173,11 @@ async fn cancel(
                     ended_by_cell: None,
                     accepted_open_findings: None,
                     done_actions: Vec::new(),
+                    repeated: None,
+                    start_device: None,
+                    capabilities: None,
+                    protocol_version: None,
+                    owner_since: None,
                 })
                 .expect("json");
                 v["decision"]["body"] = body;
@@ -3005,6 +3228,11 @@ async fn cancel(
             i.finished = true;
             i.outcome = Some(halted.clone());
             inner.ended_by_cell.lock().expect("lock").insert(id.clone());
+        }
+    }
+    if !is_child {
+        if let Some(e) = ledger.get_mut(&(tenant, run_id)) {
+            e.state = MockStartState::Ended;
         }
     }
     if engine_21 {

@@ -45,6 +45,15 @@
     "elsa_instance_id": {
       "type": "string"
     },
+    "owner_since": {
+      "description": "Optional ownership epoch from the caller's token; smaller than the run's current `owner_since` returns `409 run_replaced`.",
+      "type": [
+        "integer",
+        "null"
+      ],
+      "format": "uint64",
+      "minimum": 0.0
+    },
     "receipt": {
       "description": "Client receipt with `child_summaries` removed (the gateway verifies completion proofs itself and forwards `children` instead).",
       "allOf": [

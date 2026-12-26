@@ -2518,7 +2518,6 @@ mod timeout_tests {
                 StatusCode::OK.into_response()
             },
             rx,
-            None,
         )
         .await;
         assert_eq!(resp.status(), StatusCode::OK);
@@ -2535,7 +2534,6 @@ mod timeout_tests {
                 StatusCode::OK.into_response()
             },
             rx,
-            None,
         )
         .await;
         assert_eq!(resp.status(), StatusCode::REQUEST_TIMEOUT);
@@ -2555,34 +2553,11 @@ mod timeout_tests {
                 StatusCode::OK.into_response()
             },
             rx,
-            None,
         )
         .await;
         assert_eq!(resp.status(), StatusCode::REQUEST_TIMEOUT);
         assert!(started.elapsed() >= Duration::from_secs(40));
         assert!(started.elapsed() < Duration::from_secs(41));
-
-        // 4. When marked retryable (start-once), hitting the outer 10 s limit
-        //    answers 503 with retry_after_ms.
-        let started = tokio::time::Instant::now();
-        let (deadline, rx) = WaitDeadline::new(started, Duration::from_secs(45));
-        let check = deadline.clone();
-        let resp = drive_wait_timeout(
-            async move {
-                deadline.mark_retryable_timeout();
-                tokio::time::sleep(Duration::from_secs(15)).await;
-                StatusCode::OK.into_response()
-            },
-            rx,
-            Some(check),
-        )
-        .await;
-        assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE);
-        let body_bytes = axum::body::to_bytes(resp.into_body(), 4096)
-            .await
-            .expect("body");
-        let v: serde_json::Value = serde_json::from_slice(&body_bytes).expect("json");
-        assert!(v["retry_after_ms"].as_u64().is_some());
 
         tokio::time::resume();
     }

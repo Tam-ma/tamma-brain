@@ -76,7 +76,7 @@
       "type": "string"
     },
     "start_device": {
-      "description": "Opaque tag (hash) of the starting device, never the raw `device_id`. Echoed back on repeated starts so the gateway can check device ownership even when no Redis head exists.",
+      "description": "Opaque tag (hash) of the starting device, never the raw `device_id`. Stored on the cell's start record so the cell enforces device ownership on repeated starts.",
       "type": [
         "string",
         "null"
