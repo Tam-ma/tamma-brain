@@ -470,7 +470,7 @@ if [[ "$url" == */v1/admin/cells/offline ]]; then
   if [ -n "${STUB_OFFLINE_STARTED_MARKER:-}" ]; then : > "$STUB_OFFLINE_STARTED_MARKER"; fi
   if [ -n "${STUB_OFFLINE_SLEEP:-}" ]; then
     trap '' TERM
-    sleep "$STUB_OFFLINE_SLEEP"
+    sleep "$STUB_OFFLINE_SLEEP" 9>&-
   fi
   cid="$(sed -n 's/.*"cell_id": *"\([^"]*\)".*/\1/p' <<<"$body")"
   if [ -n "${STUB_FAIL_OFFLINE_CELL:-}" ] && [ "$cid" = "$STUB_FAIL_OFFLINE_CELL" ]; then
@@ -491,7 +491,7 @@ if [[ "$url" == */v1/admin/cells/register ]]; then
   if [ -n "${STUB_REGISTER_STARTED_MARKER:-}" ]; then : > "$STUB_REGISTER_STARTED_MARKER"; fi
   if [ -n "${STUB_REGISTER_SLEEP:-}" ]; then
     trap '' TERM
-    sleep "$STUB_REGISTER_SLEEP"
+    sleep "$STUB_REGISTER_SLEEP" 9>&-
   fi
   cid="$(sed -n 's/.*"cell_id": *"\([^"]*\)".*/\1/p' <<<"$body")"
   if [ "${STUB_HALF_REOPEN:-0}" = "1" ] && [ "$cid" = "desktop-cell-2" ]; then exit 22; fi
@@ -604,6 +604,8 @@ case "$cmd" in
         if [[ "$target" == *-cell-2 ]] && [ -n "${STUB_RUNNING_IMAGE_REF_CELL2:-}" ]; then ref="$STUB_RUNNING_IMAGE_REF_CELL2"; fi
         if [[ "$target" == *-cell-1 ]] && [ -n "${STUB_RUNNING_IMAGE_ID_CELL1:-}" ]; then img_id="$STUB_RUNNING_IMAGE_ID_CELL1"; fi
         if [[ "$target" == *-cell-2 ]] && [ -n "${STUB_RUNNING_IMAGE_ID_CELL2:-}" ]; then img_id="$STUB_RUNNING_IMAGE_ID_CELL2"; fi
+        svc_name="${target#cid-}"
+        if [ ! -f "$STUB_DIR/running_img.${svc_name}" ]; then printf '%s\n' "$img_id" > "$STUB_DIR/running_img.${svc_name}"; fi
         printf '%s %s\n' "$ref" "$img_id" ;;
       "{{.Image}}")
         svc_name="${target#cid-}"
@@ -617,13 +619,31 @@ case "$cmd" in
           env_img="$(grep -m1 "^TAMMA_ELSA_${pool_key}_IMAGE=" "$STUB_DIR/.env" 2>/dev/null | cut -d= -f2- || echo "ghcr.io/tam-ma/tamma-elsa:sha-c9dc5e4")"
           id_for_ref "$env_img"
         fi ;;
-      *".State.Running"*) echo "exited false" ;;
+      *".State.Running"*)
+        svc_name="${target#cid-}"
+        if [ "${STUB_INSPECT_FAILS_LATE:-0}" = "1" ] && [ -f "$STUB_DIR/state/move-desktop.env" ]; then
+          exit 1
+        fi
+        if [ "${STUB_CONFIRM_STOP_FAILS:-0}" = "1" ] && [ -f "$STUB_DIR/stop_attempted" ]; then
+          echo "running true"
+        elif [ -f "$STUB_DIR/cell_state.${svc_name}" ]; then
+          cat "$STUB_DIR/cell_state.${svc_name}"
+        else
+          echo "exited false"
+        fi ;;
       *) if [ "${STUB_UNCLEAN:-0}" = "1" ]; then echo "exited 137 false"; else echo "exited 0 false"; fi ;;
     esac
     exit 0 ;;
   exec)
     while [[ "${1:-}" == -* ]]; do shift; done
     shift
+    if [ "${1:-}" = "env" ]; then
+      shift
+      while [[ "${1:-}" == *=* ]]; do
+        printf 'db_env %s\n' "$1" >> "$STUB_LOG"
+        shift
+      done
+    fi
     if [ "${1:-}" = "timeout" ]; then
       shift
       if [ "${1:-}" = "-k" ]; then shift 2; fi
@@ -636,17 +656,21 @@ case "$cmd" in
       df) printf 'Filesystem 1024-blocks Used Available Capacity Mounted on\n/dev/vda 9999999 1000 9998999 1%% /var/lib/postgresql/data\n'; exit 0 ;;
       sh)
         printf 'db_sh\n' >> "$STUB_LOG"
+        if grep -q 'PGAPPNAME' <<<"$*"; then printf 'db_pgappname\n' >> "$STUB_LOG"; fi
         sql="$(cat || true)"
         if grep -q "pg_terminate_backend" <<<"$sql"; then
           printf 'db_terminate_sessions\n' >> "$STUB_LOG"
+          if grep -q "application_name" <<<"$sql"; then printf 'db_terminate_app_name\n' >> "$STUB_LOG"; fi
           if [ "${STUB_STUCK_DB_SESSIONS:-0}" = "1" ]; then
             echo "1"
             exit 0
           fi
           rm -f "$STUB_DIR/leftover_sessions"
+          if grep -q "application_name" <<<"$sql"; then rm -f "$STUB_DIR/leftover_postgres_app_session"; fi
           if grep -q "COUNT" <<<"$sql"; then echo "0"; fi
         elif grep -q "pg_stat_activity" <<<"$sql" && grep -q "COUNT" <<<"$sql"; then
-          if [ "${STUB_STUCK_DB_SESSIONS:-0}" = "1" ] || [ -f "$STUB_DIR/leftover_sessions" ]; then
+          if [ "${STUB_STUCK_DB_SESSIONS:-0}" = "1" ] || [ -f "$STUB_DIR/leftover_sessions" ] \
+            || { [ -f "$STUB_DIR/leftover_postgres_app_session" ] && grep -q "application_name" <<<"$sql"; }; then
             echo "1"
           else
             echo "0"
@@ -667,32 +691,57 @@ case "$cmd" in
     case "$sub" in
       stop)
         if [ -n "${STUB_STOP_STARTED_MARKER:-}" ]; then : > "$STUB_STOP_STARTED_MARKER"; fi
+        if [ "${STUB_STOP_FAIL_ONCE_KEEP_RUNNING:-0}" = "1" ] && [ ! -f "$STUB_DIR/stop_attempted" ]; then
+          : > "$STUB_DIR/stop_attempted"
+          echo "running true" > "$STUB_DIR/cell_state.desktop-cell-1"
+          echo "running true" > "$STUB_DIR/cell_state.desktop-cell-2"
+          exit 1
+        fi
+        : > "$STUB_DIR/stop_attempted"
         if [ -n "${STUB_STOP_SLEEP:-}" ]; then
           trap '' TERM
-          sleep "$STUB_STOP_SLEEP"
+          sleep "$STUB_STOP_SLEEP" 9>&-
+          echo "exited false" > "$STUB_DIR/cell_state.desktop-cell-1"
+          echo "exited false" > "$STUB_DIR/cell_state.desktop-cell-2"
           printf 'stop_ended\n' >> "$STUB_LOG"; exit 0
         fi
-        if [ "${STUB_LIMIT_HIT:-}" = "stop" ]; then exec sleep 60; fi
+        if [ "${STUB_LIMIT_HIT:-}" = "stop" ] && [ ! -f "$STUB_DIR/limit_stop_hit" ]; then
+          : > "$STUB_DIR/limit_stop_hit"
+          exec sleep 60
+        fi
         # A signal while cells are still stopping; the docker command goes on for a moment.
         if [ -n "${STUB_SIGNAL_IN_STOP:-}" ]; then
           sig_target="$(find_script_pid)"
           [ -n "$sig_target" ] && kill -s "$STUB_SIGNAL_IN_STOP" "$sig_target"
-          sleep 1
+          sleep 1 9>&-
         fi
+        echo "exited false" > "$STUB_DIR/cell_state.desktop-cell-1"
+        echo "exited false" > "$STUB_DIR/cell_state.desktop-cell-2"
         printf 'stop_ended\n' >> "$STUB_LOG"; exit 0 ;;
       up)
         if [ "${STUB_LIMIT_HIT:-}" = "up" ]; then exec sleep 60; fi
         if [[ "$*" == *--no-recreate* ]]; then
+          if [ "${STUB_GOBACK_UP_FAILS:-0}" = "1" ]; then
+            echo "exited false" > "$STUB_DIR/cell_state.desktop-cell-1"
+            echo "exited false" > "$STUB_DIR/cell_state.desktop-cell-2"
+            exit 1
+          fi
           up_target="$(find_script_pid)"
-          for s in ${STUB_SIGNALS_IN_BACK:-}; do [ -n "$up_target" ] && kill -s "$s" "$up_target"; sleep 0.1; done
-          if [ -n "${STUB_BACK_MARKER:-}" ]; then echo "$up_target" > "$STUB_BACK_MARKER.tmp"; mv "$STUB_BACK_MARKER.tmp" "$STUB_BACK_MARKER"; sleep 3; fi
+          for s in ${STUB_SIGNALS_IN_BACK:-}; do [ -n "$up_target" ] && kill -s "$s" "$up_target"; sleep 0.1 9>&-; done
+          if [ -n "${STUB_BACK_MARKER:-}" ]; then echo "$up_target" > "$STUB_BACK_MARKER.tmp"; mv "$STUB_BACK_MARKER.tmp" "$STUB_BACK_MARKER"; sleep 3 9>&-; fi
+        elif [ "${STUB_UP_FAILS_NO_CONTAINER:-0}" = "1" ]; then
+          : > "$STUB_DIR/no_containers"
+          rm -f "$STUB_DIR/running_img.desktop-cell-1" "$STUB_DIR/running_img.desktop-cell-2" "$STUB_DIR/cell_state.desktop-cell-1" "$STUB_DIR/cell_state.desktop-cell-2"
+          exit 1
         fi
+        rm -f "$STUB_DIR/no_containers"
         # Record running container image IDs from .env (matching real Compose recreate/start).
         for a in "$@"; do
           if [[ "$a" =~ ^(desktop|saas)-cell-[12]$ ]]; then
             pk="$( [ "${a%%-*}" = desktop ] && echo DESKTOP || echo SAAS )"
             eimg="$(grep -m1 "^TAMMA_ELSA_${pk}_IMAGE=" "$STUB_DIR/.env" 2>/dev/null | cut -d= -f2- || true)"
             if [ -n "$eimg" ]; then id_for_ref "$eimg" > "$STUB_DIR/running_img.${a}"; fi
+            echo "running true" > "$STUB_DIR/cell_state.${a}"
           fi
         done
         exit 0 ;;
@@ -707,6 +756,9 @@ case "$cmd" in
           if [ "$a" = "-aq" ] || [ "$a" = "-a" ]; then ps_only_running=0; fi
           if [[ "$a" =~ ^(desktop|saas)-cell-[12]$ ]]; then ps_svc="$a"; fi
         done
+        if [ -f "$STUB_DIR/no_containers" ] && [[ "$ps_svc" == desktop-* ]]; then
+          exit 0
+        fi
         if [ -n "${STUB_MISSING_CONTAINER:-}" ] && [ "$ps_svc" = "$STUB_MISSING_CONTAINER" ] && [ -f "$STUB_DIR/state/move-desktop.env" ]; then
           if ! grep -q '^compose up --pull never -d --no-recreate' "$STUB_LOG" 2>/dev/null; then
             exit 0
@@ -741,6 +793,21 @@ case "$cmd" in
 esac
 STUB
 chmod +x "$stub/u/bin/curl" "$stub/u/bin/docker"
+REAL_PYTHON3="$(command -v python3)"
+cat > "$stub/u/bin/python3" <<STUB
+#!/usr/bin/env bash
+REAL_PY="${REAL_PYTHON3}"
+if [ "\${STUB_FAIL_CELLS_STARTED_WRITE:-0}" = "1" ] && [[ "\$*" == *"CELLS_STARTED=yes"* ]]; then
+  exit 1
+fi
+if [ -n "\${STUB_ATOMIC_WRITE_MARKER:-}" ] && [[ "\$*" == *"os.replace(tmp, path)"* ]] && [ ! -f "\${STUB_ATOMIC_WRITE_MARKER}" ]; then
+  : > "\${STUB_ATOMIC_WRITE_MARKER}"
+  trap '' TERM
+  sleep "\${STUB_ATOMIC_WRITE_SLEEP:-2}" 9>&-
+fi
+exec "\$REAL_PY" "\$@"
+STUB
+chmod +x "$stub/u/bin/python3"
 
 run_u() {
   local op_id="$1" action="$2"; shift 2
@@ -1010,6 +1077,7 @@ STUB
 
   for late in STUB_TARGET_LATE=gone STUB_TARGET_LATE=other STUB_CONFIG_LATE_FAILS=1 STUB_LIMIT_HIT=stop; do
     : > "$stub/u/log"
+    rm -f "$stub/u/limit_stop_hit"
     rc=0; out="$(run_u op-back-late upgrade TARGET_IMAGE="ghcr.io/tam-ma/tamma-elsa:sha-next340" "$late" 2>&1)" || rc=$?
     if [ "$rc" -eq 0 ] || ! grep -q '/offline' "$stub/u/log"; then fail "$late after closing did not fail the move: $out"; fi
     went_back "$late after closing" "$out" "$img_now"
@@ -1322,7 +1390,7 @@ LEG
     if [ "$rc" -eq 0 ] || ! grep -q "legacy_move_file" <<<"$out_leg" || ! grep -q "finish that move with the script version that started it" <<<"$out_leg" || ! grep -q "Nothing was changed" <<<"$out_leg"; then
       fail "Point 3 (legacy ${leg_act}): missing clear refusal message! rc=$rc out=$out_leg"
     fi
-    if grep -qE '^db_|^compose |/v1/admin/cells/offline|/v1/admin/cells/register' "$stub/u/log"; then
+    if grep -qE '^db_|^compose (up|stop|rm|down|exec) |/v1/admin/cells/offline|/v1/admin/cells/register' "$stub/u/log"; then
       fail "Point 3 (legacy ${leg_act}): touched gateway/docker/DB! log=$(cat "$stub/u/log")"
     fi
   done
@@ -2004,7 +2072,7 @@ print(p.pid)
   rm -f "$stub/u/state/move-desktop.env" "$stub/u/p4.off"
   echo "active" > "$stub/u/status.desktop-cell-1"; echo "active" > "$stub/u/status.desktop-cell-2"
 
-  # P5: Staging loop failure stops before changing anything and names the failing file.
+  # P5 / Q10: Staging loop failure stops before changing the pool and names the failing file.
   if [ "$(id -u)" -ne 0 ]; then
     mkdir -p "$stub/u/.stage-p5-1"
     printf 'BAD-STAGE\n' > "$stub/u/.stage-p5-1/stuck-runs.sh"
@@ -2016,8 +2084,8 @@ print(p.pid)
     chmod 600 "$stub/u/.stage-p5-1/stuck-runs.sh" 2>/dev/null || true
     rm -rf "$stub/u/.stage-p5-1"
     p5_after="$(sha256sum "$stub/u/stuck-runs.sh")"
-    if [ "$rc" -eq 0 ] || ! grep -q "stuck-runs.sh" <<<"$out_p5" || [ "$p5_before" != "$p5_after" ] || grep -q '/offline' "$stub/u/log"; then
-      fail "P5: staging failure did not stop cleanly with filename! rc=$rc out=$out_p5"
+    if [ "$rc" -eq 0 ] || ! grep -q "stuck-runs.sh" <<<"$out_p5" || ! grep -q "the pool was not changed" <<<"$out_p5" || [ "$p5_before" != "$p5_after" ] || grep -q '/offline' "$stub/u/log"; then
+      fail "P5/Q10: staging failure did not stop cleanly with filename and 'the pool was not changed'! rc=$rc out=$out_p5"
     fi
   fi
 
@@ -2034,24 +2102,25 @@ print(p.pid)
     fail "P6: half-registered gateway did not report UNKNOWN via report_final_state! rc=$rc out=$out_p6"
   fi
 
-  # P7: Time limits on remaining commands + whole-run deadline calculation checked against 85m job limit.
+  # P7 / Q8: Time limits on remaining commands + complete worst-case budget calculation + step capping.
   grep -q '^run_bounded()' "$pins" || fail "P7: apply-pool-pins.sh missing run_bounded helper"
   grep -q 'timeout -k 10' "$wf" || fail "P7: deploy-hetzner.yml missing timeout -k on pull/up/inspect calls"
+  grep -q 'GO_BACK_BUDGET=' "$upgrade" || fail "Q8: upgrade-cell-pool.sh missing GO_BACK_BUDGET calculation"
   grep -q 'CLOSE_TO_END_BUDGET=' "$upgrade" || fail "P7: upgrade-cell-pool.sh missing CLOSE_TO_END_BUDGET calculation"
   grep -q 'TOTAL_WORST_CASE_BUDGET=' "$upgrade" || fail "P7: upgrade-cell-pool.sh missing TOTAL_WORST_CASE_BUDGET calculation"
   job_move_min="$(sed -nE 's/^    timeout-minutes: \$\{\{ inputs\.pool_upgrade_action != '\'''\'' && ([0-9]+) \|\| 30 \}\}$/\1/p' "$wf" | head -n1)"
   p7_calc="$(bash -c '
     CMD_TIMEOUT=30 STOP_TIMEOUT=60 WAIT_TIMEOUT=240 DRAIN_WAIT=10 DUMP_TIMEOUT=300 PULL_TIMEOUT=900
     STOP_LIMIT=$((STOP_TIMEOUT + 60)) UP_LIMIT=$((WAIT_TIMEOUT + 60)) DUMP_LIMIT=$((DUMP_TIMEOUT + 30)) PULL_LIMIT="$PULL_TIMEOUT"
-    eval "$(awk "/^RUN_DEADLINE_SECONDS=/,/^TOTAL_WORST_CASE_BUDGET=/ { print }" "$1")"
-    printf "%s %s %s\n" "${CLOSE_TO_END_BUDGET:-0}" "${TOTAL_WORST_CASE_BUDGET:-0}" "${RUN_DEADLINE_SECONDS:-0}"
+    eval "$(awk "/^KILL_GRACE=/,/^TOTAL_WORST_CASE_BUDGET=/ { print }" "$1")"
+    printf "%s %s %s %s\n" "${GO_BACK_BUDGET:-0}" "${CLOSE_TO_END_BUDGET:-0}" "${TOTAL_WORST_CASE_BUDGET:-0}" "${RUN_DEADLINE_SECONDS:-0}"
   ' _ "$upgrade")"
-  read -r p7_close p7_total p7_deadline <<<"$p7_calc"
-  if [ "$p7_close" -le 0 ] || [ "$p7_total" -le "$p7_close" ] || [ "$p7_total" -gt "$p7_deadline" ] || [ "$p7_deadline" -ge $((job_move_min * 60)) ]; then
-    fail "P7: budget check failed (close=${p7_close}s total=${p7_total}s deadline=${p7_deadline}s job=${job_move_min}m)"
+  read -r p7_goback p7_close p7_total p7_deadline <<<"$p7_calc"
+  if [ "$p7_goback" -le 0 ] || [ "$p7_close" -le "$p7_goback" ] || [ "$p7_total" -le "$p7_close" ] || [ "$p7_total" -gt "$p7_deadline" ] || [ "$p7_deadline" -ge $((job_move_min * 60)) ]; then
+    fail "P7/Q8: budget check failed (goback=${p7_goback}s close=${p7_close}s total=${p7_total}s deadline=${p7_deadline}s job=${job_move_min}m)"
   fi
   : > "$stub/u/log"
-  rc=0; out_p7="$(run_u op-p7-deadline upgrade TARGET_IMAGE="ghcr.io/tam-ma/tamma-elsa:sha-p7test" RUN_DEADLINE_SECONDS=10 2>&1)" || rc=$?
+  rc=0; out_p7="$(run_u op-p7-deadline upgrade TARGET_IMAGE="ghcr.io/tam-ma/tamma-elsa:sha-p7test" RUN_DEADLINE_SECONDS=120 2>&1)" || rc=$?
   if [ "$rc" -eq 0 ] || ! grep -q "nothing was changed" <<<"$out_p7" || grep -q '/offline' "$stub/u/log" || [ -f "$stub/u/state/move-desktop.env" ]; then
     fail "P7: insufficient time left did not stop before closing pool! rc=$rc out=$out_p7"
   fi
@@ -2114,6 +2183,176 @@ print(p.pid)
   grep -q '^db_terminate_sessions$' "$stub/u/log" || fail "P8b: restore did not terminate leftover DB sessions"
   grep -q '^POOL_MOVE_DONE action=restore pool=desktop tag=sha-6ddd6c0$' <<<"$out_p8ok" || fail "P8b: restore missing POOL_MOVE_DONE"
   rm -f "$stub/u/running_img."* "$stub/u/state/move-desktop.env" "$stub/u/state/done-desktop.env"
+
+  # Q1: atomic_write keeps FD 9 so a surviving writer blocks concurrent upgrade & restore with Deploy locked.
+  rm -f "$stub/u/q1.aw" "$stub/u/cell_state."* "$stub/u/no_containers" "$stub/u/stop_attempted"
+  printf 'TAMMA_ELSA_DESKTOP_IMAGE=ghcr.io/tam-ma/tamma-elsa:sha-c9dc5e4\n' > "$stub/u/.env"
+  echo "active" > "$stub/u/status.desktop-cell-1"; echo "active" > "$stub/u/status.desktop-cell-2"
+  q1_pgid="$(python3 -c '
+import subprocess, sys
+p = subprocess.Popen(sys.argv[1:], start_new_session=True, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+p.stdin.write(b"test-admin-secret"); p.stdin.close()
+print(p.pid)
+' env PATH="$stub/u/bin:$PATH" OP_ID=op-q1 RUN_ATTEMPT=1 STUB_DIR="$stub/u" STUB_LOG="$stub/u/log" STATE_DIR="$stub/u/state" \
+    STUCK_RUNS_SCRIPT="$stub/u/stuck-runs.sh" UNEXPECTED_RUNS_SCRIPT="$stub/u/unexpected-runs.sh" \
+    MIN_FREE_MIB=1 DRAIN_WAIT=0 WAIT_TIMEOUT=2 CLOSE_RETRY_WAIT=0 \
+    TARGET_IMAGE="ghcr.io/tam-ma/tamma-elsa:sha-q1new" \
+    STUB_ATOMIC_WRITE_MARKER="$stub/u/q1.aw" STUB_ATOMIC_WRITE_SLEEP=2 \
+    bash "$upgrade" upgrade "$stub/u/docker-compose.cells.yml" -- desktop)"
+  for _ in $(seq 1 100); do [ -f "$stub/u/q1.aw" ] && break; sleep 0.1; done
+  kill -9 -- "-${q1_pgid}" 2>/dev/null || true
+  for _ in $(seq 1 50); do
+    ps -o pgid= -e 2>/dev/null | awk -v g="$q1_pgid" '$1 == g { found=1 } END { exit !found }' || break
+    sleep 0.1
+  done
+  if flock -n "$stub/u/state/deploy.lock" true 2>/dev/null; then
+    fail "Q1: deploy.lock was NOT held while surviving atomic_write writer waited before os.replace"
+  else
+    q1_u_rc=0; q1_u_out="$(STUB_RUN_ATTEMPT=2 run_u op-q1 upgrade TARGET_IMAGE="ghcr.io/tam-ma/tamma-elsa:sha-q1new" 2>&1)" || q1_u_rc=$?
+    if [ "$q1_u_rc" -eq 0 ] || ! grep -q '^::error title=Deploy locked::' <<<"$q1_u_out"; then
+      fail "Q1: concurrent upgrade did not get Deploy locked (rc=$q1_u_rc out=$q1_u_out)"
+    fi
+    q1_r_rc=0; q1_r_out="$(run_u op-q1-rest restore RESTORE_MOVE_ID="op-q1" 2>&1)" || q1_r_rc=$?
+    if [ "$q1_r_rc" -eq 0 ] || ! grep -q '^::error title=Deploy locked::' <<<"$q1_r_out"; then
+      fail "Q1: concurrent restore did not get Deploy locked (rc=$q1_r_rc out=$q1_r_out)"
+    fi
+  fi
+  q1_freed=0
+  for _ in $(seq 1 60); do flock -n "$stub/u/state/deploy.lock" true 2>/dev/null && { q1_freed=1; break; }; sleep 0.1; done
+  [ "$q1_freed" -eq 1 ] || fail "Q1: deploy.lock was not released after atomic_write finished"
+  rm -f "$stub/u/q1.aw" "$stub/u/state/move-desktop.env" "$stub/u/state/done-desktop.env" "$stub/u/cell_state."*
+  echo "active" > "$stub/u/status.desktop-cell-1"; echo "active" > "$stub/u/status.desktop-cell-2"
+
+  # Q2a: go_back stays armed until CELLS_STARTED=yes is really saved; a failed write goes back.
+  : > "$stub/u/log"
+  rc=0; out_q2a="$(run_u op-q2a upgrade TARGET_IMAGE="ghcr.io/tam-ma/tamma-elsa:sha-q2anew" \
+    STUB_FAIL_CELLS_STARTED_WRITE=1 2>&1)" || rc=$?
+  [ "$rc" -ne 0 ] || fail "Q2a: failed CELLS_STARTED=yes write should exit non-zero"
+  went_back "Q2a failed CELLS_STARTED=yes write" "$out_q2a" "ghcr.io/tam-ma/tamma-elsa:sha-c9dc5e4"
+
+  # Q2b-1: compose up fails before any container exists -> final state must NOT claim new_started/old_running,
+  #        must report absent containers and "possibly touched by the new engine".
+  : > "$stub/u/log"
+  rm -f "$stub/u/no_containers" "$stub/u/cell_state."* "$stub/u/running_img."* "$stub/u/state/move-desktop.env"
+  rc=0; out_q2b1="$(run_u op-q2b1 upgrade TARGET_IMAGE="ghcr.io/tam-ma/tamma-elsa:sha-q2b1new" \
+    STUB_UP_FAILS_NO_CONTAINER=1 2>&1)" || rc=$?
+  if [ "$rc" -eq 0 ] || grep -qE 'cells=(new_started|new_running|old_running)' <<<"$out_q2b1" \
+     || ! grep -q 'cells=absent' <<<"$out_q2b1" \
+     || ! grep -q 'possibly touched by the new engine' <<<"$out_q2b1"; then
+    fail "Q2b-1: compose up failure before containers existed printed wrong state! rc=$rc out=$out_q2b1"
+  fi
+  rm -f "$stub/u/no_containers" "$stub/u/state/move-desktop.env" "$stub/u/cell_state."* "$stub/u/running_img."*
+  printf 'TAMMA_ELSA_DESKTOP_IMAGE=ghcr.io/tam-ma/tamma-elsa:sha-c9dc5e4\n' > "$stub/u/.env"
+  echo "active" > "$stub/u/status.desktop-cell-1"; echo "active" > "$stub/u/status.desktop-cell-2"
+
+  # Q2b-2: go_back's own start fails -> must NOT claim old_running or was not closed; reports stopped & CLOSED.
+  : > "$stub/u/log"
+  rc=0; out_q2b2="$(run_u op-q2b2 upgrade TARGET_IMAGE="ghcr.io/tam-ma/tamma-elsa:sha-q2b2new" \
+    STUB_UNEXP_LATE=1 STUB_UNEXP_NB=some STUB_GOBACK_UP_FAILS=1 2>&1)" || rc=$?
+  if [ "$rc" -eq 0 ] || grep -q 'cells=old_running' <<<"$out_q2b2" || grep -q 'was not closed' <<<"$out_q2b2" \
+     || ! grep -q 'cells=stopped' <<<"$out_q2b2" || ! grep -q 'remains CLOSED' <<<"$out_q2b2"; then
+    fail "Q2b-2: failed go_back start claimed wrong state! rc=$rc out=$out_q2b2"
+  fi
+  rm -f "$stub/u/state/move-desktop.env" "$stub/u/cell_state."* "$stub/u/running_img."*
+  echo "active" > "$stub/u/status.desktop-cell-1"; echo "active" > "$stub/u/status.desktop-cell-2"
+
+  # Q3: After an interrupted/failed stop whose containers kept running, go_back stops BOTH cells again
+  #     and confirms them stopped under lock BEFORE starting them; if it cannot confirm, state is unknown,
+  #     move file is kept, and pool stays closed.
+  : > "$stub/u/log"
+  rm -f "$stub/u/stop_attempted" "$stub/u/cell_state."* "$stub/u/state/move-desktop.env"
+  rc=0; out_q3a="$(run_u op-q3a upgrade TARGET_IMAGE="ghcr.io/tam-ma/tamma-elsa:sha-q3anew" \
+    STUB_STOP_FAIL_ONCE_KEEP_RUNNING=1 2>&1)" || rc=$?
+  [ "$rc" -ne 0 ] || fail "Q3a: failed stop should exit non-zero"
+  went_back "Q3a re-stop before start" "$out_q3a" "ghcr.io/tam-ma/tamma-elsa:sha-c9dc5e4"
+  q3_stops="$(grep -n '^compose stop -t 60 desktop-cell-1 desktop-cell-2$' "$stub/u/log" | cut -d: -f1)"
+  q3_stop2="$(sed -n '2p' <<<"$q3_stops")"
+  q3_up="$(grep -n '^compose up --pull never -d --no-recreate' "$stub/u/log" | head -n1 | cut -d: -f1 || true)"
+  if [ -z "$q3_stop2" ] || [ -z "$q3_up" ] || [ "$q3_stop2" -ge "$q3_up" ]; then
+    fail "Q3a: go_back did not re-stop both cells before starting them! log=$(cat "$stub/u/log")"
+  fi
+  : > "$stub/u/log"
+  rm -f "$stub/u/stop_attempted" "$stub/u/cell_state."* "$stub/u/state/move-desktop.env"
+  rc=0; out_q3b="$(run_u op-q3b upgrade TARGET_IMAGE="ghcr.io/tam-ma/tamma-elsa:sha-q3bnew" \
+    STUB_STOP_FAIL_ONCE_KEEP_RUNNING=1 STUB_CONFIRM_STOP_FAILS=1 2>&1)" || rc=$?
+  if [ "$rc" -eq 0 ] || grep -q '^compose up --pull never -d --no-recreate' "$stub/u/log" \
+     || ! grep -qi 'unknown' <<<"$out_q3b" || [ ! -f "$stub/u/state/move-desktop.env" ] \
+     || [ "$(cat "$stub/u/status.desktop-cell-1")" != "offline" ] || [ "$(cat "$stub/u/status.desktop-cell-2")" != "offline" ]; then
+    fail "Q3b: unconfirmed stop in go_back did not stay unknown/closed with move file kept! rc=$rc out=$out_q3b log=$(cat "$stub/u/log")"
+  fi
+  rm -f "$stub/u/stop_attempted" "$stub/u/cell_state."* "$stub/u/state/move-desktop.env" "$stub/u/running_img."*
+  echo "active" > "$stub/u/status.desktop-cell-1"; echo "active" > "$stub/u/status.desktop-cell-2"
+
+  # Q4: Finished move A->B records prior image IDs in done file and refuses upgrading back to A
+  #     (or an alias of A), also after B->C (refusing both A and B); A->A and B->B stay allowed.
+  rm -f "$stub/u/tag."* "$stub/u/running_img."* "$stub/u/cell_state."* "$stub/u/state/move-desktop.env" "$stub/u/state/done-desktop.env"
+  printf 'TAMMA_ELSA_DESKTOP_IMAGE=ghcr.io/tam-ma/tamma-elsa:sha-q4a\n' > "$stub/u/.env"
+  out_q4aa="$(run_u op-q4-aa upgrade TARGET_IMAGE="ghcr.io/tam-ma/tamma-elsa:sha-q4a" 2>&1)" || fail "Q4: A->A failed: $out_q4aa"
+  grep -q '^POOL_MOVE_DONE action=upgrade pool=desktop tag=sha-q4a$' <<<"$out_q4aa" || fail "Q4: A->A missing POOL_MOVE_DONE"
+  out_q4ab="$(run_u op-q4-ab upgrade TARGET_IMAGE="ghcr.io/tam-ma/tamma-elsa:sha-q4b" 2>&1)" || fail "Q4: A->B failed: $out_q4ab"
+  grep -q '^POOL_MOVE_DONE action=upgrade pool=desktop tag=sha-q4b$' <<<"$out_q4ab" || fail "Q4: A->B missing POOL_MOVE_DONE"
+  : > "$stub/u/log"
+  rc=0; out_q4ba="$(run_u op-q4-ba upgrade TARGET_IMAGE="ghcr.io/tam-ma/tamma-elsa:sha-q4a" 2>&1)" || rc=$?
+  if [ "$rc" -eq 0 ] || ! grep -q "upgrade_to_prior_image" <<<"$out_q4ba" || grep -qE '/offline|^compose stop ' "$stub/u/log"; then
+    fail "Q4: upgrade back to A after finished A->B was not refused with nothing changed! rc=$rc out=$out_q4ba"
+  fi
+  : > "$stub/u/log"
+  rc=0; out_q4alias="$(run_u op-q4-alias upgrade TARGET_IMAGE="ghcr.io/tam-ma/tamma-elsa:sha-q4a-alias" \
+    STUB_ALIAS_TAG="sha-q4a-alias" STUB_ALIAS_TARGET_ID="sha256:stub-sha-q4a" 2>&1)" || rc=$?
+  if [ "$rc" -eq 0 ] || ! grep -q "upgrade_to_prior_image" <<<"$out_q4alias" || grep -qE '/offline|^compose stop ' "$stub/u/log"; then
+    fail "Q4: alias of A after finished A->B was not refused! rc=$rc out=$out_q4alias"
+  fi
+  out_q4bc="$(run_u op-q4-bc upgrade TARGET_IMAGE="ghcr.io/tam-ma/tamma-elsa:sha-q4c" 2>&1)" || fail "Q4: B->C failed: $out_q4bc"
+  grep -q '^POOL_MOVE_DONE action=upgrade pool=desktop tag=sha-q4c$' <<<"$out_q4bc" || fail "Q4: B->C missing POOL_MOVE_DONE"
+  for prior_t in sha-q4a sha-q4b; do
+    : > "$stub/u/log"
+    rc=0; out_q4p="$(run_u "op-q4-ref-${prior_t}" upgrade TARGET_IMAGE="ghcr.io/tam-ma/tamma-elsa:${prior_t}" 2>&1)" || rc=$?
+    if [ "$rc" -eq 0 ] || ! grep -q "upgrade_to_prior_image" <<<"$out_q4p" || grep -qE '/offline|^compose stop ' "$stub/u/log"; then
+      fail "Q4: prior image ${prior_t} after B->C was not refused! rc=$rc out=$out_q4p"
+    fi
+  done
+  rm -f "$stub/u/state/move-desktop.env" "$stub/u/state/done-desktop.env" "$stub/u/running_img."* "$stub/u/cell_state."*
+  printf 'TAMMA_ELSA_DESKTOP_IMAGE=ghcr.io/tam-ma/tamma-elsa:sha-c9dc5e4\n' > "$stub/u/.env"
+
+  # Q5: No error/next-action message in upgrade-cell-pool.sh suggests reset_empty.
+  if grep -E 'fail_(stop|preflight) ' "$upgrade" | grep -E "run ['\"]?reset_empty|or reset_empty"; then
+    fail "Q5: upgrade-cell-pool.sh still suggests reset_empty in an error message"
+  fi
+
+  # Q8 (step capping): cap_secs caps step limits by time left while keeping GO_BACK_BUDGET reserved.
+  grep -q '^cap_secs()' "$upgrade" || fail "Q8: upgrade-cell-pool.sh missing cap_secs()"
+  q8_cap_out="$(bash -c '
+    CMD_TIMEOUT=30 STOP_TIMEOUT=60 WAIT_TIMEOUT=240 DRAIN_WAIT=10 DUMP_TIMEOUT=300 PULL_TIMEOUT=900
+    STOP_LIMIT=$((STOP_TIMEOUT + 60)) UP_LIMIT=$((WAIT_TIMEOUT + 60)) DUMP_LIMIT=$((DUMP_TIMEOUT + 30)) PULL_LIMIT="$PULL_TIMEOUT"
+    eval "$(awk "/^KILL_GRACE=/,/^TOTAL_WORST_CASE_BUDGET=/ { print }" "$1")"
+    eval "$(awk "/^cap_secs\(\)/,/^}/ { print }" "$1")"
+    RUN_START_SECONDS=0 SECONDS=0 RUN_DEADLINE_SECONDS=$((GO_BACK_BUDGET + 25))
+    CAN_GO_BACK=1 IN_GO_BACK=0
+    c1="$(cap_secs 300 || echo 0)"
+    IN_GO_BACK=1
+    c2="$(cap_secs 300 || echo 0)"
+    printf "%s %s\n" "$c1" "$c2"
+  ' _ "$upgrade")"
+  read -r q8_c1 q8_c2 <<<"$q8_cap_out"
+  if [ "$q8_c1" != "15" ] || [ "$q8_c2" != "300" ]; then
+    fail "Q8: cap_secs did not cap normal step (got $q8_c1, want 15) or release reserve in go_back (got $q8_c2, want 300)"
+  fi
+
+  # Q9: All DB clients set application_name and clear_elsa_sessions terminates those sessions on postgres too.
+  grep -q 'PGAPPNAME' "$upgrade" || fail "Q9: upgrade-cell-pool.sh missing PGAPPNAME on DB clients"
+  grep -q 'application_name' "$upgrade" || fail "Q9: clear_elsa_sessions does not terminate application_name sessions"
+  : > "$stub/u/leftover_postgres_app_session"
+  : > "$stub/u/log"
+  out_q9="$(run_u op-q9-app upgrade TARGET_IMAGE="ghcr.io/tam-ma/tamma-elsa:sha-q9new" 2>&1)" || fail "Q9: upgrade with leftover app session failed: $out_q9"
+  grep -q '^db_terminate_app_name$' "$stub/u/log" || fail "Q9: clear_elsa_sessions did not query application_name"
+  [ ! -f "$stub/u/leftover_postgres_app_session" ] || fail "Q9: leftover postgres application_name session was not terminated"
+  rm -f "$stub/u/state/move-desktop.env" "$stub/u/state/done-desktop.env" "$stub/u/running_img."* "$stub/u/cell_state."*
+
+  # Q11: deploy-hetzner.yml bounds the shared-stores/DB/gateway up and remove-orphans up calls with timeout -k 10.
+  grep -q 'timeout -k 10 [0-9]* docker compose -f docker-compose.cells.yml "\${PROFILES\[@\]}" up -d --wait --wait-timeout 60' "$wf" \
+    || fail "Q11: deploy-hetzner.yml missing timeout -k 10 on shared-stores/DB/gateway up"
+  grep -q 'timeout -k 10 [0-9]* docker compose -f docker-compose.cells.yml "\${PROFILES\[@\]}" up -d --remove-orphans --wait --wait-timeout 60 gateway' "$wf" \
+    || fail "Q11: deploy-hetzner.yml missing timeout -k 10 on remove-orphans gateway up"
 fi
 
 if [ "$failures" -gt 0 ]; then echo "test-upgrade-cell-pool.sh: $failures failure(s)" >&2; exit 1; fi

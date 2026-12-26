@@ -77,6 +77,44 @@ exec bash -c "$cmd"
 STUB
 chmod +x "${BIN_DIR}/scp" "${BIN_DIR}/ssh"
 
+# Paused docker shim used only at during_stop / during_load kill points so the surviving
+# bounded command is deterministically held under deploy.lock until both exact Deploy locked
+# refusals have been observed, then released.
+REAL_DOCKER="$(command -v docker)"
+BARRIER_BIN="${WORK_DIR}/barrier-bin"
+mkdir -p "$BARRIER_BIN"
+cat > "${BARRIER_BIN}/docker" <<WRAP
+#!/usr/bin/env bash
+REAL_DOCKER="${REAL_DOCKER}"
+if [ -n "\${REHEARSAL_HOLD_KIND:-}" ] && [ -n "\${REHEARSAL_HOLD_RELEASE:-}" ]; then
+  hold=0
+  case "\${REHEARSAL_HOLD_KIND}" in
+    stop) [[ " \$* " == *" compose "*" stop "* ]] && hold=1 ;;
+    load) [[ " \$* " == *" exec "*" pg_restore "* ]] && hold=1 ;;
+  esac
+  if [ "\$hold" -eq 1 ]; then
+    if [ -n "\${REHEARSAL_HOLD_STARTED:-}" ]; then : > "\${REHEARSAL_HOLD_STARTED}"; fi
+    w_end=\$((SECONDS + 60))
+    while [ ! -f "\${REHEARSAL_HOLD_RELEASE}" ] && [ "\$SECONDS" -lt "\$w_end" ]; do
+      sleep 0.1 9>&-
+    done
+  fi
+fi
+exec "\$REAL_DOCKER" "\$@"
+WRAP
+chmod +x "${BARRIER_BIN}/docker"
+
+# Direct psql helper: captures stderr so database error text never leaks to public CI output.
+run_rehearsal_psql() {
+  local db_svc="$1"; shift
+  local rc=0
+  dc exec -T "$db_svc" psql -X -q -v ON_ERROR_STOP=1 -U elsa -d elsa "$@" 2>/dev/null || rc=$?
+  if [ "$rc" -ne 0 ]; then
+    echo "::error::direct psql query on ${db_svc} failed (exit ${rc})" >&2
+    return "$rc"
+  fi
+}
+
 # 1. Build gateway + relay binaries and released cell image.
 if [ -z "${TAMMA_BRAIN_SERVER_BIN:-}" ] || [ -z "${CELL_CONTRACT_RELAY_BIN:-}" ]; then
   cargo build --release -p tamma-brain-server
@@ -212,9 +250,9 @@ check_resume_env() {
 }
 for c in desktop-cell-1 desktop-cell-2 saas-cell-1 saas-cell-2; do check_resume_env "$c" ""; done
 # Proof on real Elsa DB: print KeyValuePairs column names and whether flow-index row exists (no values).
-kv_cols="$(dc exec -T elsa-desktop-db psql -X -q -t -A -U elsa -d elsa \
+kv_cols="$(run_rehearsal_psql elsa-desktop-db -t -A \
   -c "SELECT string_agg(column_name, ',' ORDER BY ordinal_position) FROM information_schema.columns WHERE table_schema='Elsa' AND table_name='KeyValuePairs';")"
-kv_has="$(dc exec -T elsa-desktop-db psql -X -q -t -A -U elsa -d elsa \
+kv_has="$(run_rehearsal_psql elsa-desktop-db -t -A \
   -c "SELECT CASE WHEN EXISTS (SELECT 1 FROM \"Elsa\".\"KeyValuePairs\" WHERE \"Id\" IN ('tamma:brain-flows:${FLOWS_CHANNEL}:index', 'tamma:brain-flows:test-store:${FLOWS_CHANNEL}:index')) THEN 'yes' ELSE 'no' END;")"
 echo ">>> [proof] Elsa.KeyValuePairs columns=${kv_cols} flow_index_row=${kv_has}"
 [ "$kv_has" = "yes" ] || { echo "::error::flow index row missing in Elsa.KeyValuePairs" >&2; exit 1; }
@@ -225,7 +263,7 @@ section_done "1. booted on main compose, applied new compose: all 4 container ID
 python3 tests/cell-upgrade/driver.py seed       "$GATEWAY_URL" "$KEY_DIR" "$RUNS_JSON"
 # An interrupted resume: delete its bookmark row from Elsa.Bookmarks while WorkflowInstances stays Suspended.
 resume_run_id="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["interrupted_resume_run"]["run_id"])' "$RUNS_JSON")"
-deleted_bm="$(dc exec -T elsa-desktop-db psql -X -q -t -A -U elsa -d elsa -v run_id="$resume_run_id" <<'SQL' | wc -l | tr -d ' '
+deleted_bm="$(run_rehearsal_psql elsa-desktop-db -t -A -v run_id="$resume_run_id" <<'SQL' | wc -l | tr -d ' '
 DELETE FROM "Elsa"."Bookmarks" b
 USING "Elsa"."WorkflowInstances" w
 WHERE b."WorkflowInstanceId" = w."Id"
@@ -235,7 +273,7 @@ SQL
 )"
 [ "$deleted_bm" -ge 1 ] || { echo "::error::failed to delete bookmark row for interrupted_resume_run" >&2; exit 1; }
 finished_run_id="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["finished_run"]["run_id"])' "$RUNS_JSON")"
-pre_fin_row="$(dc exec -T elsa-desktop-db psql -X -q -t -A -U elsa -d elsa -v run_id="$finished_run_id" <<'SQL'
+pre_fin_row="$(run_rehearsal_psql elsa-desktop-db -t -A -v run_id="$finished_run_id" <<'SQL'
 SELECT COUNT(*) || '|' || COALESCE(MIN("Id"), '') || '|' || COALESCE(MIN("Status"), '') || '|' || COALESCE(MIN("FinishedAt"::text), '')
 FROM "Elsa"."WorkflowInstances" WHERE "CorrelationId" = :'run_id';
 SQL
@@ -282,8 +320,21 @@ kill_pg_at() {
   local point="$1" op_id="$2" action="$3" tag="$4"; shift 4
   local pool="${MOVE_POOL:-desktop}"
   local marker="${WORK_DIR}/kill-marker-${point}"
-  rm -f "$marker"
+  local allowed_kind="" lock_deadline_s=0
+  case "$point" in
+    during_stop) allowed_kind="stop"; lock_deadline_s=$(( ${STOP_TIMEOUT:-60} + 60 + 10 )) ;;
+    during_load) allowed_kind="load"; lock_deadline_s=$(( ${DUMP_TIMEOUT:-300} + 30 + 10 )) ;;
+  esac
+  local hold_started="${WORK_DIR}/hold-started-${point}"
+  local hold_release="${WORK_DIR}/hold-release-${point}"
+  local run_path="$PATH"
+  rm -f "$marker" "$hold_started" "$hold_release"
+  if [ -n "$allowed_kind" ]; then run_path="${BARRIER_BIN}:${PATH}"; fi
   setsid env \
+    PATH="$run_path" \
+    REHEARSAL_HOLD_KIND="$allowed_kind" \
+    REHEARSAL_HOLD_STARTED="$hold_started" \
+    REHEARSAL_HOLD_RELEASE="$hold_release" \
     ADMIN_TOKEN="$ADMIN_TOK" \
     RUN_ATTEMPT="${RUN_ATTEMPT:-1}" \
     RESTORE_MOVE_ID="${RESTORE_MOVE_ID:-}" \
@@ -312,11 +363,12 @@ kill_pg_at() {
 
   local reached=0
   for _ in $(seq 1 600); do
-    if [ -f "$marker" ]; then reached=1; break; fi
+    if [ -f "$marker" ] && { [ -z "$allowed_kind" ] || [ -f "$hold_started" ]; }; then reached=1; break; fi
     kill -0 "$pgid" 2>/dev/null || break
     sleep 0.2
   done
   if [ "$reached" -ne 1 ]; then
+    : > "$hold_release"
     wait "$pgid" 2>/dev/null || true
     echo "::error::wrapper never reached kill point '${point}'" >&2
     if [ -f "${WORK_DIR}/bg-${point}.log" ]; then
@@ -328,6 +380,7 @@ kill_pg_at() {
 
   # Single server-wide deploy.lock MUST be held while process group is alive.
   if flock -n "${STATE_DIR}/deploy.lock" true 2>/dev/null; then
+    : > "$hold_release"
     kill -9 -- "-${pgid}" 2>/dev/null || true
     echo "::error::deploy.lock was NOT held at kill point '${point}'" >&2
     exit 1
@@ -338,8 +391,11 @@ kill_pg_at() {
     RUN_ATTEMPT=2 run_wrapper "$op_id" "$action" "$tag" 0 >/dev/null 2>&1 || lock_rc=$?
     [ "$lock_rc" -ne 0 ] || { kill -9 -- "-${pgid}" 2>/dev/null || true; echo "::error::deploy.lock allowed 2nd move" >&2; exit 1; }
     dc_after="$(sha256sum "${WORK_DIR}/docker-compose.cells.yml" | cut -d' ' -f1)"
-    [ "$dc_before" = "$dc_after" ] && [ ! -d "${WORK_DIR}/.stage-${op_id}-2" ] \
-      || { kill -9 -- "-${pgid}" 2>/dev/null || true; echo "::error::rejected 2nd move modified shared files or left staging dir" >&2; exit 1; }
+    if [ "$dc_before" != "$dc_after" ] || [ -d "${WORK_DIR}/.stage-${op_id}-2" ]; then
+      kill -9 -- "-${pgid}" 2>/dev/null || true
+      echo "::error::rejected 2nd move modified shared files or left staging dir" >&2
+      exit 1
+    fi
 
     # Point 8: normal deploy's lock step while a move holds deploy.lock must stop cleanly
     # with the exact message and leave .env untouched!
@@ -377,16 +433,15 @@ kill_pg_at() {
   [ "$alive" -eq 0 ] || { echo "::error::process group ${pgid} still has live processes after kill at '${point}'" >&2; exit 1; }
 
   # Verify deploy.lock release. At kill points where a bounded command runs under GNU timeout
-  # with FD 9 kept on purpose (during_stop: compose stop; during_load: pg_restore), GNU timeout
-  # puts that command in its own process group so it survives -PGID kill until it finishes or
-  # hits its timeout + -k deadline. Verify ONLY that bounded command holds the lock, that a
-  # concurrent move and restore are refused in the meantime, and that the lock frees in time.
-  local allowed_kind="" lock_deadline_s=0
-  case "$point" in
-    during_stop) allowed_kind="stop"; lock_deadline_s=$(( ${STOP_TIMEOUT:-60} + 60 + 10 )) ;;
-    during_load) allowed_kind="load"; lock_deadline_s=$(( ${DUMP_TIMEOUT:-300} + 30 + 10 )) ;;
-  esac
-  if ! flock -n "${STATE_DIR}/deploy.lock" true 2>/dev/null; then
+  # with FD 9 kept on purpose (during_stop: compose stop; during_load: pg_restore), the barrier
+  # shim holds that surviving command until BOTH exact Deploy locked refusals are observed;
+  # if deploy.lock is NOT held at first look, FAIL immediately instead of skipping probes.
+  if [ -n "$allowed_kind" ]; then
+    if flock -n "${STATE_DIR}/deploy.lock" true 2>/dev/null; then
+      : > "$hold_release"
+      echo "::error::deploy.lock was NOT held by surviving ${allowed_kind} at first look after killing process group at '${point}'" >&2
+      exit 1
+    fi
     local holders_out="" holders_rc=0
     holders_out="$(python3 - "${STATE_DIR}/deploy.lock" "$allowed_kind" <<'PY'
 import os, sys
@@ -440,12 +495,13 @@ if bad:
     sys.exit(2)
 PY
 )" || holders_rc=$?
-    if [ -z "$allowed_kind" ] || [ "$holders_rc" -ne 0 ]; then
+    if [ "$holders_rc" -ne 0 ]; then
+      : > "$hold_release"
       echo "::error::deploy.lock held by unexpected or missing holder after killing process group at '${point}': ${holders_out}" >&2
       exit 1
     fi
-    # While the surviving bounded command holds deploy.lock, invoke upgrade-cell-pool.sh directly
-    # (no scp/ssh latency) with valid tag and valid move_id and require the exact Deploy locked error.
+    # While the barrier holds the surviving bounded command under deploy.lock, invoke
+    # upgrade-cell-pool.sh directly with valid tag and valid move_id and require Deploy locked.
     local probe_move_id probe_tag c_upg_log c_rest_log c_upg_pid c_rest_pid c_upg_rc=0 c_rest_rc=0
     probe_move_id="$(grep -m1 '^MOVE_ID=' "${STATE_DIR}/move-${pool}.env" 2>/dev/null | cut -d= -f2- | tr -d "'" || true)"
     [ -n "$probe_move_id" ] || probe_move_id="$op_id"
@@ -470,6 +526,7 @@ PY
     c_rest_pid=$!
     wait "$c_upg_pid" || c_upg_rc=$?
     wait "$c_rest_pid" || c_rest_rc=$?
+    : > "$hold_release"
     if [ "$c_upg_rc" -eq 0 ] || ! grep -q '^::error title=Deploy locked::' "$c_upg_log"; then
       echo "::error::concurrent upgrade probe did not fail with Deploy locked while surviving ${allowed_kind} held deploy.lock at '${point}' (rc=${c_upg_rc})" >&2
       tail -n 15 "$c_upg_log" >&2 || true
@@ -492,7 +549,10 @@ PY
       echo "::error::deploy.lock remained held past ${lock_deadline_s}s limit at '${point}' (${holders_out})" >&2
       exit 1
     fi
-    echo ">>> [kill_pg_at:${point}] surviving bounded ${allowed_kind} held deploy.lock, refused concurrent upgrade/restore, released in $((SECONDS - lock_t0))s (limit ${lock_deadline_s}s)"
+    echo ">>> [kill_pg_at:${point}] surviving bounded ${allowed_kind} held deploy.lock behind barrier, refused concurrent upgrade/restore, released in $((SECONDS - lock_t0))s (limit ${lock_deadline_s}s)"
+  elif ! flock -n "${STATE_DIR}/deploy.lock" true 2>/dev/null; then
+    echo "::error::deploy.lock remained held after killing process group at '${point}'" >&2
+    exit 1
   fi
   if [ "$pool" = "desktop" ]; then
     python3 tests/cell-upgrade/driver.py check-saas "$GATEWAY_URL" "$KEY_DIR" "$RUNS_JSON"
@@ -537,10 +597,10 @@ fi
 section_done "3b. restore kill #2 during_load: PGID & lock gone, upgrade refused, SaaS OK"
 
 kill_pg_at "after_one_started" "$OP_REST" restore "" RESTORE_MOVE_ID="$OP_PRE_REST"
-dc exec -T elsa-desktop-db psql -X -q -v ON_ERROR_STOP=1 -U elsa -d elsa \
+run_rehearsal_psql elsa-desktop-db \
   -c 'CREATE TABLE _restore_marker (v int); INSERT INTO _restore_marker VALUES (42);' >/dev/null
 kill_pg_at "after_pin" "$OP_REST" restore "" RESTORE_MOVE_ID="$OP_PRE_REST"
-m1="$(dc exec -T elsa-desktop-db psql -X -q -t -A -U elsa -d elsa -c 'SELECT v FROM _restore_marker;')"
+m1="$(run_rehearsal_psql elsa-desktop-db -t -A -c 'SELECT v FROM _restore_marker;')"
 [ "$m1" = "42" ] || { echo "::error::repeated restore after after_one_started dropped DB and lost marker!" >&2; exit 1; }
 section_done "3c. restore kills (after_one_started + after_pin): PHASE=db_done preserved marker row"
 
@@ -551,9 +611,9 @@ dc stop -t 10 desktop-cell-2 >/dev/null
 rest_out="$(RUN_ATTEMPT=2 RESTORE_MOVE_ID="$OP_PRE_REST" run_wrapper "$OP_REST" restore "" 0 2>&1)"
 grep -q "^POOL_MOVE_DONE action=restore pool=desktop tag=${OLD_TAG}$" <<<"$rest_out" \
   || { echo "::error::restore did not finish after after_one_registered kill" >&2; exit 1; }
-m2="$(dc exec -T elsa-desktop-db psql -X -q -t -A -U elsa -d elsa -c 'SELECT v FROM _restore_marker;')"
+m2="$(run_rehearsal_psql elsa-desktop-db -t -A -c 'SELECT v FROM _restore_marker;')"
 [ "$m2" = "42" ] || { echo "::error::repeated restore after after_pin/after_one_registered wiped DB!" >&2; exit 1; }
-dc exec -T elsa-desktop-db psql -X -q -v ON_ERROR_STOP=1 -U elsa -d elsa -c 'DROP TABLE _restore_marker;' >/dev/null
+run_rehearsal_psql elsa-desktop-db -c 'DROP TABLE _restore_marker;' >/dev/null
 check_resume_env desktop-cell-1 ""
 check_resume_env desktop-cell-2 ""
 python3 tests/cell-upgrade/driver.py verify-reopened "$GATEWAY_URL" "$KEY_DIR" "$RUNS_JSON" after-restore
@@ -601,7 +661,7 @@ timer_exp_ms="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))[
   || { echo "::error::timer deadline (${timer_exp_ms}) already passed before old containers stopped (${stop_confirmed_ms})!" >&2; exit 1; }
 check_timer_stopped_db() {
   local phase_lbl="$1" row
-  row="$(dc exec -T elsa-desktop-db psql -X -q -t -A -U elsa -d elsa -v run_id="$timer_run_id" <<'SQL'
+  row="$(run_rehearsal_psql elsa-desktop-db -t -A -v run_id="$timer_run_id" <<'SQL'
 SELECT COUNT(DISTINCT w."Id") || '|' || COALESCE(MIN(w."Status"), '') || '|' ||
        COALESCE(MIN(w."FinishedAt"::text), 'NULL') || '|' ||
        COUNT(b."Id") FILTER (WHERE b."Name" = 'Elsa.Delay')
@@ -611,7 +671,7 @@ WHERE w."CorrelationId" = :'run_id';
 SQL
 )"
   [ "$row" = "1|Running|NULL|1" ] \
-    || { echo "::error::[timer ${phase_lbl}] expected '1|Running|NULL|1' (1 unfinished run + 1 Elsa.Delay bookmark), got '${row}'" >&2; exit 1; }
+    || { echo "::error::[timer ${phase_lbl}] timer_run stopped-DB check did not match expected running/bookmark state" >&2; exit 1; }
 }
 check_timer_stopped_db "before-deadline"
 after_before_query_ms="$(python3 -c 'import time; print(int(time.time()*1000))')"
@@ -651,8 +711,10 @@ fi
 section_done "4d2. kill after_one_registered on desktop: restore refused (reopening_locked) & saas refused"
 
 kill_pg_at "before_final_line" "$OP_UPG" upgrade "$NEW_TAG"
-[ ! -f "${STATE_DIR}/move-desktop.env" ] && [ -f "${STATE_DIR}/done-desktop.env" ] \
-  || { echo "::error::expected done-desktop.env after before_final_line kill" >&2; exit 1; }
+if [ -f "${STATE_DIR}/move-desktop.env" ] || [ ! -f "${STATE_DIR}/done-desktop.env" ]; then
+  echo "::error::expected done-desktop.env after before_final_line kill" >&2
+  exit 1
+fi
 
 # Re-run with the SAME OP_ID as attempt 2: done file prints final line and does nothing!
 idem_out="$(RUN_ATTEMPT=2 run_wrapper "$OP_UPG" upgrade "$NEW_TAG" 0 2>&1)"
@@ -671,7 +733,7 @@ check_resume_env saas-cell-2    ""
 
 # Point 7 (part 2): read /v1/workflows/events FIRST (WITHOUT /continue!) and verify DB state.
 python3 tests/cell-upgrade/driver.py verify-timer "$GATEWAY_URL" "$KEY_DIR" "$RUNS_JSON" "$stop_confirmed_ms"
-timer_db="$(dc exec -T elsa-desktop-db psql -X -q -t -A -U elsa -d elsa -v run_id="$timer_run_id" <<'SQL'
+timer_db="$(run_rehearsal_psql elsa-desktop-db -t -A -v run_id="$timer_run_id" <<'SQL'
 SELECT COUNT(DISTINCT w."Id") || '|' || COALESCE(MIN(w."Status"), '') || '|' ||
        COALESCE(CAST(FLOOR(EXTRACT(EPOCH FROM MIN(w."FinishedAt")) * 1000) AS bigint)::text, '0') || '|' ||
        COUNT(b."Id")
@@ -694,7 +756,7 @@ python3 tests/cell-upgrade/driver.py verify-finished-cell "$GATEWAY_URL" "$KEY_D
 ev_hits_after="$(dc logs --no-color desktop-cell-1 desktop-cell-2 2>/dev/null | grep -c 'HTTP POST /internal/brain/v1/workflows/events responded 200' || true)"
 [ "$ev_hits_after" -eq $((ev_hits_before + 1)) ] \
   || { echo "::error::finished_run /events did not hit upgraded desktop cell (before=${ev_hits_before} after=${ev_hits_after})" >&2; exit 1; }
-post_fin_row="$(dc exec -T elsa-desktop-db psql -X -q -t -A -U elsa -d elsa -v run_id="$finished_run_id" <<'SQL'
+post_fin_row="$(run_rehearsal_psql elsa-desktop-db -t -A -v run_id="$finished_run_id" <<'SQL'
 SELECT COUNT(*) || '|' || COALESCE(MIN("Id"), '') || '|' || COALESCE(MIN("Status"), '') || '|' || COALESCE(MIN("FinishedAt"::text), '')
 FROM "Elsa"."WorkflowInstances" WHERE "CorrelationId" = :'run_id';
 SQL
@@ -793,8 +855,10 @@ assert_went_back() {
   fi
   for c in desktop-cell-1 desktop-cell-2; do
     cid="$(dc ps -q "$c" | head -n1)"
-    [ -n "$cid" ] && [ "$(docker inspect --format '{{.State.Health.Status}}' "$cid")" = "healthy" ] \
-      || { echo "::error::${what}: ${c} is not healthy" >&2; exit 1; }
+    if [ -z "$cid" ] || [ "$(docker inspect --format '{{.State.Health.Status}}' "$cid")" != "healthy" ]; then
+      echo "::error::${what}: ${c} is not healthy" >&2
+      exit 1
+    fi
   done
   python3 tests/cell-upgrade/driver.py check-pool-open "$GATEWAY_URL" "$KEY_DIR"
 }
@@ -815,7 +879,7 @@ fi
 assert_went_back "unclean stop" "$unc_out"
 run_wrapper "rehearsal-unclean" upgrade "$NEW_TAG" 1 >/dev/null
 
-dc exec -T elsa-desktop-db psql -X -q -v ON_ERROR_STOP=1 -U elsa -d elsa <<'SQL'
+run_rehearsal_psql elsa-desktop-db <<'SQL'
 CREATE TEMP TABLE _tpl AS SELECT * FROM "Elsa"."WorkflowInstances" LIMIT 1;
 UPDATE _tpl SET
   "Id" = 'drill-stuck-run', "Status" = 'Running', "SubStatus" = 'Suspended',
@@ -835,7 +899,7 @@ grep -q '^stuck runs: desktop unknown$' <<<"$miss_out" || { echo "::error::missi
 section_done "7a. other-pool-closed refusal, unclean-stop, stuck-runs some/unknown, backup retention <=2"
 
 # 7b. Unexpected unfinished runs on Desktop: (a) create-issues, (b) switched-off research child.
-dc exec -T elsa-desktop-db psql -X -q -v ON_ERROR_STOP=1 -U elsa -d elsa <<'SQL'
+run_rehearsal_psql elsa-desktop-db <<'SQL'
 CREATE TEMP TABLE _tpl AS SELECT * FROM "Elsa"."WorkflowInstances" WHERE "Status" = 'Running' LIMIT 1;
 UPDATE _tpl SET "Id" = 'drill-nonbrain-1', "DefinitionId" = 'create-issues', "Status" = 'Running', "SubStatus" = 'Suspended', "ParentWorkflowInstanceId" = NULL;
 INSERT INTO "Elsa"."WorkflowInstances" SELECT * FROM _tpl;
@@ -853,11 +917,11 @@ fi
 if grep -q 'drill-nonbrain-1' <<<"$unexp_a"; then
   echo "::error::public log leaked non-brain run ID" >&2; exit 1
 fi
-dc exec -T elsa-desktop-db psql -X -q -v ON_ERROR_STOP=1 -U elsa -d elsa \
+run_rehearsal_psql elsa-desktop-db \
   -c "DELETE FROM \"Elsa\".\"WorkflowInstances\" WHERE \"Id\" = 'drill-nonbrain-1';" >/dev/null
 # (b) appears only once the pool is closed and its cells are stopped.
 kill_pg_at "after_stop" "rehearsal-unexp-b" upgrade "$NEW_TAG"
-dc exec -T elsa-desktop-db psql -X -q -v ON_ERROR_STOP=1 -U elsa -d elsa <<'SQL'
+run_rehearsal_psql elsa-desktop-db <<'SQL'
 CREATE TEMP TABLE _tpl AS SELECT * FROM "Elsa"."WorkflowInstances" WHERE "Status" = 'Running' AND "ParentWorkflowInstanceId" IS NULL LIMIT 1;
 UPDATE _tpl SET "ParentWorkflowInstanceId" = "Id", "Id" = 'drill-disabled-child-1', "DefinitionId" = 'research', "Status" = 'Running', "SubStatus" = 'Suspended';
 INSERT INTO "Elsa"."WorkflowInstances" SELECT * FROM _tpl;
@@ -875,7 +939,7 @@ fi
 unexp_acc="$(run_wrapper "rehearsal-unexp-acc" upgrade "$NEW_TAG" 0 ACCEPT_UNEXPECTED_RUNS=1 2>&1)"
 grep -q "^POOL_MOVE_DONE action=upgrade pool=desktop tag=${NEW_TAG}$" <<<"$unexp_acc" \
   || { echo "::error::explicit ACCEPT_UNEXPECTED_RUNS=1 did not complete upgrade" >&2; exit 1; }
-dc exec -T elsa-desktop-db psql -X -q -v ON_ERROR_STOP=1 -U elsa -d elsa \
+run_rehearsal_psql elsa-desktop-db \
   -c "DELETE FROM \"Elsa\".\"WorkflowInstances\" WHERE \"Id\" = 'drill-disabled-child-1';" >/dev/null
 section_done "7b. desktop unexpected runs: (a) non-brain & (b) switched-off child: refused before closing, went back after closing, explicit accept continued"
 
@@ -890,7 +954,7 @@ saas_rest_line="$(extract_timing saas restore "$saas_rest_out")"
 echo "$saas_rest_line"
 echo "DOWNTIME_SUMMARY pool=saas upgrade=$(total_of "$saas_upg_line")s restore=$(total_of "$saas_rest_line")s (the gateway holds requests up to 45s while closed unless waiter limits are reached)"
 
-dc exec -T elsa-saas-db psql -X -q -v ON_ERROR_STOP=1 -U elsa -d elsa <<'SQL'
+run_rehearsal_psql elsa-saas-db <<'SQL'
 CREATE TEMP TABLE _tpl AS SELECT * FROM "Elsa"."WorkflowInstances" LIMIT 1;
 UPDATE _tpl SET "Id" = 'drill-saas-analytics-1', "DefinitionId" = 'hourly-analytics-rollup', "Status" = 'Running', "SubStatus" = 'Suspended', "ParentWorkflowInstanceId" = NULL;
 INSERT INTO "Elsa"."WorkflowInstances" SELECT * FROM _tpl;
@@ -904,7 +968,7 @@ fi
 if grep -q 'drill-saas-analytics-1' <<<"$saas_unexp"; then
   echo "::error::public log leaked saas analytics run ID" >&2; exit 1
 fi
-dc exec -T elsa-saas-db psql -X -q -v ON_ERROR_STOP=1 -U elsa -d elsa \
+run_rehearsal_psql elsa-saas-db \
   -c "DELETE FROM \"Elsa\".\"WorkflowInstances\" WHERE \"Id\" = 'drill-saas-analytics-1';" >/dev/null
 MOVE_POOL=saas run_wrapper "rehearsal-saas-unexp" upgrade "$NEW_TAG" 0 >/dev/null
 python3 tests/cell-upgrade/driver.py check-saas "$GATEWAY_URL" "$KEY_DIR" "$RUNS_JSON"
