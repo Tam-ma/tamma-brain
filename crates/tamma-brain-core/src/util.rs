@@ -77,7 +77,7 @@ const DIRECTION_DOCUMENT_MARKER: &str = "direction document";
 ///
 /// Applies only when:
 /// - `workflow_id` is `desktop-debug` or `desktop-coding`,
-/// - `choice` is `"retry"`,
+/// - `choice` is `"retry"` as the cell reads it (trimmed, any case),
 /// - `answered_by` is not `Some(AnsweredBy::User)`,
 /// - `raw_answer`, after [`sanitize_text`] and trimming, starts with
 ///   `"direction document"` (ASCII case-insensitive), and
@@ -93,7 +93,8 @@ pub fn check_direction_answer(
 ) -> crate::CoreResult<()> {
     use tamma_brain_protocol::{
         triage::{
-            is_direction_document_hash, DESKTOP_CODING_WORKFLOW_ID, DESKTOP_DEBUG_WORKFLOW_ID,
+            is_direction_document_hash, is_retry_choice, DESKTOP_CODING_WORKFLOW_ID,
+            DESKTOP_DEBUG_WORKFLOW_ID,
         },
         AnsweredBy, CELL_ERROR_INVALID_DIRECTION_ANSWER,
     };
@@ -103,7 +104,7 @@ pub fn check_direction_answer(
     if !matches!(
         workflow_id,
         DESKTOP_DEBUG_WORKFLOW_ID | DESKTOP_CODING_WORKFLOW_ID
-    ) || choice != Some("retry")
+    ) || !is_retry_choice(choice)
         || answered_by == Some(AnsweredBy::User)
     {
         return Ok(());
@@ -198,6 +199,8 @@ mod tests {
                         err,
                         crate::CoreError::BadRequest(CELL_ERROR_INVALID_DIRECTION_ANSWER.into())
                     );
+                    assert!(check_direction_answer(wf, Some("RETRY"), by, Some(bad)).is_err());
+                    assert!(check_direction_answer(wf, Some(" Retry "), by, Some(bad)).is_err());
                     assert!(check_direction_answer(wf, Some("abort"), by, Some(bad)).is_ok());
                 }
             }

@@ -431,11 +431,17 @@ pub fn is_direction_document_hash(answer: &str) -> bool {
         .is_some_and(crate::is_sha256_hex)
 }
 
+/// Whether `choice` is `retry` the way the cell reads it: trimmed and in any
+/// case.
+pub fn is_retry_choice(choice: Option<&str>) -> bool {
+    choice.is_some_and(|c| c.trim().eq_ignore_ascii_case("retry"))
+}
+
 /// Whether `answer` on a `respond` for `workflow_id` and `choice` may cross to
 /// the cell or engine.
 ///
 /// Workflows where [`answers_stay_local`] holds drop answer text, with one
-/// exception (Tamma #918): on `desktop-debug`, choice `"retry"` with an answer
+/// exception (Tamma #918): on `desktop-debug`, choice `retry` with an answer
 /// of exactly `direction document sha256:<64 lowercase hex>` passes on
 /// unchanged.
 pub fn answer_may_cross(workflow_id: &str, choice: Option<&str>, answer: &str) -> bool {
@@ -443,7 +449,7 @@ pub fn answer_may_cross(workflow_id: &str, choice: Option<&str>, answer: &str) -
         return true;
     }
     workflow_id == DESKTOP_DEBUG_WORKFLOW_ID
-        && choice == Some("retry")
+        && is_retry_choice(choice)
         && is_direction_document_hash(answer)
 }
 

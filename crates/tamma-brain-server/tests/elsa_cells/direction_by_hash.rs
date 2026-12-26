@@ -27,9 +27,9 @@ fn stuck_review_wait(wait_id: &str) -> InternalCellDecision {
         purpose: None,
         assumptions: None,
         wait_id: wait_id.into(),
-        stage_id: "review".into(),
+        stage_id: "settle_orchestrator".into(),
         kind: HumanWaitKind::Escalation,
-        reason_code: Some("review_stuck".into()),
+        reason_code: Some("stuck".into()),
         question: "The review loop is stuck. How should we proceed?".into(),
         options: vec![
             WaitOption {
@@ -226,9 +226,35 @@ async fn automatic_malformed_direction_marker_is_refused_and_corrected_retry_wor
             }
         }
 
-        // Now send the corrected exact marker with the SAME run token -> 200 OK.
-        let ok = respond_at(&owner, &cur, &wait_id, "retry", Some("auto"), Some(&exact)).await;
+        // The cell reads the choice in any case, so the check does too. Then the
+        // corrected exact marker with the SAME run token and request id -> 200
+        // OK, and once more -> the same answer without a second cell call.
+        let send = |choice: &'static str, answer: String| {
+            owner.post(
+                RESPOND,
+                json!({
+                    "run_token": cur.run_token,
+                    "wait_id": wait_id,
+                    "choice": choice,
+                    "answered_by": "auto",
+                    "answer": answer,
+                    "client_request_id": format!("req-direction-{wf}"),
+                }),
+            )
+        };
+        let bad = send("RETRY", format!("{exact}\r")).await;
+        assert_eq!(bad.status, StatusCode::BAD_REQUEST, "{wf}: {}", bad.body);
+        assert_eq!(cell.hits_on(PATH_RESPOND).len(), before);
+        let ok = send("retry", exact.clone()).await;
         assert_eq!(ok.status, StatusCode::OK, "{wf} corrected: {}", ok.body);
+        let again = send("retry", exact.clone()).await;
+        assert_eq!(
+            again.status,
+            StatusCode::OK,
+            "{wf} repeated: {}",
+            again.body
+        );
+        assert_eq!(again.body, ok.body, "{wf} repeated");
         let hits = cell.hits_on(PATH_RESPOND);
         assert_eq!(hits.len(), before + 1);
         assert_eq!(hits.last().expect("hit").body["answer"], json!(exact));

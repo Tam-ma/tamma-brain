@@ -443,12 +443,14 @@ fn answer_may_cross_allows_only_debug_retry_direction_document_hash() {
     let hex64 = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
     let exact = format!("direction document sha256:{hex64}");
 
-    // The one exception: desktop-debug + choice "retry" + exact hash marker.
-    assert!(answer_may_cross(
-        DESKTOP_DEBUG_WORKFLOW_ID,
-        Some("retry"),
-        &exact
-    ));
+    // The one exception: desktop-debug + choice "retry", in any case as the
+    // cell reads it, + exact hash marker.
+    for retry in ["retry", "RETRY", " retry "] {
+        assert!(
+            answer_may_cross(DESKTOP_DEBUG_WORKFLOW_ID, Some(retry), &exact),
+            "choice {retry:?} must cross"
+        );
+    }
 
     // Other choices or missing choice on desktop-debug drop even the exact string.
     for other_choice in [
@@ -456,9 +458,7 @@ fn answer_may_cross_allows_only_debug_retry_direction_document_hash() {
         Some("abort"),
         Some("escalate"),
         Some("no_repro"),
-        Some("RETRY"),
-        Some("retry "),
-        Some(" retry"),
+        Some("retry-now"),
     ] {
         assert!(
             !answer_may_cross(DESKTOP_DEBUG_WORKFLOW_ID, other_choice, &exact),
