@@ -477,7 +477,7 @@ elif [ -z "$bootstrap_end" ] || [ "$preflight_line" -le "$bootstrap_end" ]; then
 elif [ -z "$upload_line" ] || [ "$preflight_line" -ge "$upload_line" ]; then
   fail "$wf preflight compose check runs after host files are modified"
 fi
-grep -qE '^ +deploy/hetzner/roll-cells\.sh "\$\{TARGET\}:/opt/tamma-brain/deploy/roll-cells\.sh"$' "$wf" \
+grep -qE '^ +deploy/hetzner/roll-cells\.sh "\$\{TARGET\}:(\$\{STAGE_DIR\}|/opt/tamma-brain/deploy)/roll-cells\.sh"$' "$wf" \
   || fail "$wf does not upload deploy/hetzner/roll-cells.sh"
 paused_line="$(grep -nF 'bash paused-runs.sh docker-compose.cells.yml desktop saas </dev/null || true' "$wf" | cut -d: -f1 || true)"
 roll_line="$(grep -n 'bash roll-cells\.sh docker-compose\.cells\.yml' "$wf" | head -n1 | cut -d: -f1 || true)"

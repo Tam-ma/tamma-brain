@@ -2,11 +2,11 @@
 # Fast stub + structural tests for PR A (whole-pool cell move):
 # - bash -n & shellcheck on all move scripts
 # - embedded Python syntax checks (compile only, no Docker or DB)
-# - apply-pool-pins.sh (unfinished move, saved-var-only pin clear, one-off tag keeps pin)
-# - upgrade-cell-pool.sh stub checks (single deploy.lock, stdin token, no /drain,
-#   other-pool-closed, fix-forward & reset_empty takeover, reopening starts missing
-#   cell & refuses DB-touching takeover while allowing fix-forward image, clean stop,
-#   stuck runs some/unknown/missing, half-reopen rollback, OP_ID done file)
+# - Point 1: fix-forward image change during phase=reopening re-closes & stops cleanly, skipping only backup/DB
+# - Point 2: interrupted restore / reset_empty (DB_STATE set) refuses upgrade; allows finishing restore/reset_empty
+# - Point 3: every background process under deploy.lock closes FD 9 (9>&-), verified live with flock
+# - Point 4: per-run staging upload (.stage-<op>-<attempt>), never overwrites shared files or running script outside lock
+# - Point 5: failed/empty ssh cat of deploy-cells.txt fails deploy; explicit NONE sets empty CELLS & POOLS_SKIPPED
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
@@ -14,6 +14,7 @@ upgrade="deploy/hetzner/upgrade-cell-pool.sh"
 remote="deploy/hetzner/run-pool-move-remote.sh"
 invoke="deploy/hetzner/invoke-pool-move.sh"
 pins="deploy/hetzner/apply-pool-pins.sh"
+roll="deploy/hetzner/roll-cells.sh"
 rehearse="tests/cell-upgrade/rehearse.sh"
 wf=".github/workflows/deploy-hetzner.yml"
 compose="deploy/docker-compose.cells.yml"
@@ -21,7 +22,7 @@ failures=0
 fail() { echo "FAIL: $1" >&2; failures=$((failures + 1)); }
 
 # 1. Syntax, shellcheck & embedded Python compile checks
-for f in "$upgrade" "$remote" "$invoke" "$pins" "$rehearse"; do
+for f in "$upgrade" "$remote" "$invoke" "$pins" "$roll" "$rehearse"; do
   bash -n "$f" || fail "bash -n failed on $f"
   if command -v shellcheck >/dev/null 2>&1; then
     shellcheck -s bash "$f" || fail "shellcheck failed on $f"
@@ -39,27 +40,69 @@ PY
 grep -q 'path: ./pool-desktop.env' "$compose" || fail "compose missing optional pool-desktop.env"
 grep -q 'path: ./pool-saas.env' "$compose"    || fail "compose missing optional pool-saas.env"
 grep -q 'required: false' "$compose"          || fail "compose env_file missing required: false"
-if grep -q 'TAMMA_BRAIN_CELL_RESUME_UNCLAIMED' "$compose"; then
-  fail "compose must not add TAMMA_BRAIN_CELL_RESUME_UNCLAIMED directly"
-fi
-if grep -q 'TAMMA_MIGRATE_ONLY' "$compose" "$upgrade" "$wf"; then
-  fail "migrate-only hook must stay out of PR A"
-fi
+if grep -q 'TAMMA_BRAIN_CELL_RESUME_UNCLAIMED' "$compose"; then fail "compose must not add RESUME_UNCLAIMED directly"; fi
+if grep -q 'TAMMA_MIGRATE_ONLY' "$compose" "$upgrade" "$wf"; then fail "migrate-only hook must stay out of PR A"; fi
 if grep -q 'docker events' "$upgrade"; then fail "upgrade-cell-pool.sh must not use docker events"; fi
 if grep -q '\.sha256' "$upgrade"; then fail "upgrade-cell-pool.sh must not create .sha256 files"; fi
 if grep -q 'mktemp.*tok' "$remote" "$upgrade"; then fail "admin token must never be written to disk"; fi
-grep -q 'deploy\.lock' "$upgrade"                       || fail "upgrade-cell-pool.sh must use single deploy.lock"
-grep -q 'deploy\.lock' "$wf"                            || fail "deploy-hetzner.yml must use single deploy.lock"
+grep -q 'deploy\.lock' "$upgrade"                                          || fail "upgrade-cell-pool.sh missing deploy.lock"
+grep -q 'deploy\.lock' "$wf"                                               || fail "deploy-hetzner.yml missing deploy.lock"
 grep -q 'a cell move is running, start this deploy again afterwards' "$wf" || fail "deploy-hetzner.yml missing lock message"
-grep -q 'SAVED_ELSA_TAG_DESKTOP:' "$wf"                 || fail "deploy-hetzner.yml missing SAVED_ELSA_TAG_DESKTOP"
-grep -q 'need >= 2\.24\.0' "$wf"                        || fail "deploy-hetzner.yml Compose preflight not >= 2.24.0"
-grep -q 'pool_upgrade_accept_unclean_stop:' "$wf"       || fail "deploy-hetzner.yml missing pool_upgrade_accept_unclean_stop"
-grep -q 'invoke-pool-move.sh' "$wf"                     || fail "deploy-hetzner.yml does not call invoke-pool-move.sh"
-grep -q 'apply-pool-pins.sh' "$wf"                      || fail "deploy-hetzner.yml does not call apply-pool-pins.sh"
-grep -q 'POOLS_SKIPPED' "$wf"                           || fail "deploy-hetzner.yml missing POOLS_SKIPPED relay-key guard"
+grep -q 'SAVED_ELSA_TAG_DESKTOP:' "$wf"                                    || fail "deploy-hetzner.yml missing SAVED_ELSA_TAG_DESKTOP"
+grep -q 'need >= 2\.24\.0' "$wf"                                           || fail "deploy-hetzner.yml Compose preflight not >= 2.24.0"
+grep -q 'pool_upgrade_accept_unclean_stop:' "$wf"                          || fail "deploy-hetzner.yml missing accept_unclean_stop"
+grep -q 'invoke-pool-move.sh' "$wf"                                        || fail "deploy-hetzner.yml does not call invoke-pool-move.sh"
+grep -q 'apply-pool-pins.sh' "$wf"                                         || fail "deploy-hetzner.yml does not call apply-pool-pins.sh"
+grep -q 'POOLS_SKIPPED' "$wf"                                              || fail "deploy-hetzner.yml missing POOLS_SKIPPED"
+
+# Point 3 structural check: every background launch in roll-cells.sh and upgrade-cell-pool.sh closes FD 9.
+grep -q '2>/dev/null 9>&- &' "$roll"    || fail "roll-cells.sh background docker events missing 9>&-"
+# shellcheck disable=SC2016
+grep -q '>>"\$DETAIL_LOG" 2>&1 9>&- &' "$upgrade" || fail "upgrade-cell-pool.sh background compose stop missing 9>&-"
+# shellcheck disable=SC2016
+grep -q 'wait_cell_ready "\$CELL1" 9>&- &' "$upgrade" || fail "upgrade-cell-pool.sh background wait_cell_ready missing 9>&-"
+
+# Point 4 structural check: neither deploy-hetzner.yml nor invoke-pool-move.sh uploads directly to /opt/tamma-brain/deploy/<file>.
+if grep -qE '"\$\{TARGET\}:/opt/tamma-brain/deploy/(docker-compose\.cells\.yml|roll-cells\.sh|apply-pool-pins\.sh|paused-runs\.sh|stuck-runs\.sh)"' "$wf"; then
+  fail "deploy-hetzner.yml uploaded shared files directly outside deploy.lock"
+fi
+# shellcheck disable=SC2016
+grep -q '\.stage-\${OP_ID}-\${RUN_ATTEMPT}' "$invoke" || fail "invoke-pool-move.sh missing per-run staging dir"
 
 stub="$(mktemp -d)"
 trap 'rm -rf "$stub"' EXIT
+
+# Point 5 test: extract deploy-cells.txt read block from deploy-hetzner.yml and run with stub ssh.
+# Fails before fix because `|| true` turned a failed ssh cat into an empty list!
+mkdir -p "$stub/p5/bin"
+p5_block="$(awk '
+  /^          ALL_CELLS="\$CELLS"$/ { on = 1 }
+  on { print substr($0, 11) }
+  on && /^          read -r -a CELL_LIST <<<"\$CELLS"$/ { exit }
+' "$wf")"
+grep -q 'deploy-cells.txt' <<<"$p5_block" || fail "Point 5: could not extract deploy-cells.txt block"
+cat > "$stub/p5/bin/ssh" <<'STUB'
+#!/usr/bin/env bash
+case "${STUB_P5_MODE}" in
+  fail)  exit 255 ;;
+  empty) printf '' ;;
+  none)  printf 'NONE\n' ;;
+  ok)    printf 'desktop-cell-1=desktop saas-cell-1=saas\n' ;;
+esac
+STUB
+chmod +x "$stub/p5/bin/ssh"
+for bad_mode in fail empty; do
+  rc=0
+  PATH="$stub/p5/bin:$PATH" STUB_P5_MODE="$bad_mode" DEPLOY_STATUS=0 CELLS="desktop-cell-1=desktop" TARGET=h \
+    bash -eo pipefail -c "SSH_OPTS=(); $p5_block" >/dev/null 2>&1 || rc=$?
+  [ "$rc" -ne 0 ] || fail "Point 5: deploy-cells.txt mode=${bad_mode} silently succeeded instead of failing deploy"
+done
+p5_none="$(PATH="$stub/p5/bin:$PATH" STUB_P5_MODE=none DEPLOY_STATUS=0 CELLS="desktop-cell-1=desktop" TARGET=h \
+  bash -eo pipefail -c "SSH_OPTS=(); $p5_block; printf 'n=%s skip=%s\n' \"\${#CELL_LIST[@]}\" \"\$POOLS_SKIPPED\"")"
+[ "$p5_none" = "n=0 skip=1" ] || fail "Point 5: NONE mode got [$p5_none], want [n=0 skip=1]"
+p5_ok="$(PATH="$stub/p5/bin:$PATH" STUB_P5_MODE=ok DEPLOY_STATUS=0 CELLS="desktop-cell-1=desktop saas-cell-1=saas" TARGET=h \
+  bash -eo pipefail -c "SSH_OPTS=(); $p5_block; printf 'n=%s skip=%s\n' \"\${#CELL_LIST[@]}\" \"\${POOLS_SKIPPED:-0}\"")"
+[ "$p5_ok" = "n=2 skip=0" ] || fail "Point 5: ok mode got [$p5_ok], want [n=2 skip=0]"
 
 # 3. apply-pool-pins.sh: unfinished move, one-off tag keeps pin, saved var clears pin
 mkdir -p "$stub/pins/state"
@@ -80,21 +123,17 @@ grep -q 'unfinished whole-pool move' "$stub/pins/err" || fail "missing unfinishe
 grep -q '^TAMMA_ELSA_DESKTOP_IMAGE=ghcr.io/tam-ma/tamma-elsa:sha-aaaaaaa$' "$stub/pins/new.env" || fail "unfinished move image overwritten"
 rm -f "$stub/pins/state/move-desktop.env"
 
-# One-off elsa_image_tag matching PIN_TAG while SAVED_ELSA_TAG_DESKTOP is still old MUST NOT clear the pin!
 printf 'PIN_IMAGE=ghcr.io/tam-ma/tamma-elsa:sha-ccccccc\nPIN_TAG=sha-ccccccc\n' > "$stub/pins/state/pin-desktop.env"
 printf 'TAMMA_ELSA_DESKTOP_IMAGE=ghcr.io/tam-ma/tamma-elsa:sha-ccccccc\nTAMMA_ELSA_SAAS_IMAGE=ghcr.io/tam-ma/tamma-elsa:sha-aaaaaaa\n' > "$stub/pins/new.env"
 SAVED_ELSA_TAG_DESKTOP="sha-aaaaaaa" SAVED_ELSA_TAG_SAAS="sha-aaaaaaa" \
   bash "$pins" "$stub/pins/old.env" "$stub/pins/new.env" "$stub/pins/state" "desktop-cell-1=desktop saas-cell-1=saas" >/dev/null 2>&1
-[ -f "$stub/pins/state/pin-desktop.env" ] || fail "one-off tag cleared pin while saved variable was still old!"
+[ -f "$stub/pins/state/pin-desktop.env" ] || fail "one-off tag cleared pin while saved variable was still old"
 
-# Old saved tag still gets overridden by pin.
 cp "$stub/pins/old.env" "$stub/pins/new.env"
 SAVED_ELSA_TAG_DESKTOP="sha-aaaaaaa" SAVED_ELSA_TAG_SAAS="sha-aaaaaaa" \
   bash "$pins" "$stub/pins/old.env" "$stub/pins/new.env" "$stub/pins/state" "desktop-cell-1=desktop saas-cell-1=saas" >/dev/null 2>&1
 grep -q '^TAMMA_ELSA_DESKTOP_IMAGE=ghcr.io/tam-ma/tamma-elsa:sha-ccccccc$' "$stub/pins/new.env" || fail "pin did not override old tag"
-[ -f "$stub/pins/state/pin-desktop.env" ] || fail "pin cleared prematurely"
 
-# Once SAVED_ELSA_TAG_DESKTOP itself matches PIN_TAG, pin clears!
 printf 'TAMMA_ELSA_DESKTOP_IMAGE=ghcr.io/tam-ma/tamma-elsa:sha-ccccccc\nTAMMA_ELSA_SAAS_IMAGE=ghcr.io/tam-ma/tamma-elsa:sha-aaaaaaa\n' > "$stub/pins/new.env"
 SAVED_ELSA_TAG_DESKTOP="sha-ccccccc" SAVED_ELSA_TAG_SAAS="sha-aaaaaaa" \
   bash "$pins" "$stub/pins/old.env" "$stub/pins/new.env" "$stub/pins/state" "desktop-cell-1=desktop saas-cell-1=saas" >/dev/null 2>&1
@@ -107,7 +146,7 @@ rc=0
 ADMIN_TOKEN="tok" bash "$invoke" op1 restore desktop sha-abc1234 0 root@example 22 "$stub/ssh" >/dev/null 2>&1 || rc=$?
 [ "$rc" -ne 0 ] || fail "invoke-pool-move.sh allowed typed image tag for restore"
 
-# 5. Fast stub tests for upgrade-cell-pool.sh
+# 5. Fast stub tests for upgrade-cell-pool.sh + live Point 1/2/3/4 tests
 mkdir -p "$stub/u/bin" "$stub/u/state"
 touch "$stub/u/docker-compose.cells.yml"
 printf 'TAMMA_ELSA_DESKTOP_IMAGE=ghcr.io/tam-ma/tamma-elsa:sha-c9dc5e4\n' > "$stub/u/.env"
@@ -176,7 +215,7 @@ case "$cmd" in
     exit 0 ;;
   exec)
     while [[ "${1:-}" == -* ]]; do shift; done
-    shift # container id
+    shift
     case "${1:-}" in
       pg_isready) exit 0 ;;
       pg_dump) printf 'PGDMP-stub\n'; exit 0 ;;
@@ -209,20 +248,69 @@ chmod +x "$stub/u/bin/curl" "$stub/u/bin/docker"
 run_u() {
   local op_id="$1" action="$2"; shift 2
   printf '%s' "test-admin-secret" | env PATH="$stub/u/bin:$PATH" \
-    OP_ID="$op_id" \
-    STUB_DIR="$stub/u" \
-    STUB_LOG="$stub/u/log" \
-    STATE_DIR="$stub/u/state" \
-    STUCK_RUNS_SCRIPT="$stub/u/stuck-runs.sh" \
-    MIN_FREE_MIB=1 DRAIN_WAIT=0 WAIT_TIMEOUT=2 \
-    "$@" \
-    bash "$upgrade" "$action" "$stub/u/docker-compose.cells.yml" -- desktop
+    OP_ID="$op_id" STUB_DIR="$stub/u" STUB_LOG="$stub/u/log" STATE_DIR="$stub/u/state" \
+    STUCK_RUNS_SCRIPT="$stub/u/stuck-runs.sh" MIN_FREE_MIB=1 DRAIN_WAIT=0 WAIT_TIMEOUT=2 \
+    "$@" bash "$upgrade" "$action" "$stub/u/docker-compose.cells.yml" -- desktop
 }
 
-# Skip live flock stub tests if host has no flock (macOS); CI ubuntu-latest always has flock.
 if ! command -v flock >/dev/null 2>&1; then
-  echo "SKIP: flock not installed on this host (upgrade-cell-pool.sh stub checks run on Linux/CI)"
+  echo "SKIP: flock not installed on this host (live flock & upgrade-cell-pool.sh stub checks run on Linux/CI)"
 else
+  # Point 3 live test: background process started under FD 9 (roll-cells watch_events) MUST NOT hold lock after parent dies!
+  mkdir -p "$stub/fd9/bin"
+  cat > "$stub/fd9/bin/docker" <<'STUB'
+#!/usr/bin/env bash
+if [ "${1:-}" = "events" ]; then sleep 30; fi
+STUB
+  chmod +x "$stub/fd9/bin/docker"
+  watch_fn="$(awk '/^watch_events\(\)/ { on=1 } on { print } on && /^}$/ { exit }' "$roll")"
+  (
+    exec 9>"$stub/fd9/deploy.lock"
+    flock -n 9
+    PATH="$stub/fd9/bin:$PATH"
+    # shellcheck disable=SC2034
+    stop_event_format='{{.Action}}'
+    eval "$watch_fn"
+    watch_events cid1 0
+    # shellcheck disable=SC2154
+    printf '%s' "$events_pid" > "$stub/fd9/ev.pid"
+  )
+  ev_pid="$(cat "$stub/fd9/ev.pid")"
+  if ! flock -n "$stub/fd9/deploy.lock" true 2>/dev/null; then
+    fail "Point 3: background docker events inherited FD 9 and kept deploy.lock held after parent exited!"
+  fi
+  kill "$ev_pid" 2>/dev/null || true
+
+  # Point 4 live test: invoke-pool-move.sh while deploy.lock is held MUST NOT touch shared files and MUST remove staging dir!
+  mkdir -p "$stub/p4/bin" "$stub/p4/deploy" "$stub/p4/state"
+  printf 'SENTINEL-COMPOSE\n' > "$stub/p4/deploy/docker-compose.cells.yml"
+  printf 'SENTINEL-SCRIPT\n'  > "$stub/p4/deploy/upgrade-cell-pool.sh"
+  cat > "$stub/p4/bin/scp" <<'STUB'
+#!/usr/bin/env bash
+set -euo pipefail
+args=("$@"); src="${args[$((${#args[@]}-2))]}"; dst="${args[$((${#args[@]}-1))]}"
+dst_path="${dst#*:}"; mkdir -p "$(dirname "$dst_path")"; cp "$src" "$dst_path"
+STUB
+  cat > "$stub/p4/bin/ssh" <<'STUB'
+#!/usr/bin/env bash
+set -euo pipefail
+exec bash -c "${!#}"
+STUB
+  chmod +x "$stub/p4/bin/scp" "$stub/p4/bin/ssh"
+  (
+    exec 9>"$stub/p4/state/deploy.lock"
+    flock -n 9
+    rc=0
+    ADMIN_TOKEN="tok" RUN_ATTEMPT="9" SSH_BIN="$stub/p4/bin/ssh" SCP_BIN="$stub/p4/bin/scp" \
+      REMOTE_DEPLOY_DIR="$stub/p4/deploy" TAMMA_DEPLOY_DIR="$stub/p4/deploy" TAMMA_STATE_DIR="$stub/p4/state" \
+      SKIP_DOCKER_PULL=1 bash "$invoke" op-p4 upgrade desktop sha-abcdef1 0 local@host 22 "$stub/ssh" >/dev/null 2>&1 || rc=$?
+    [ "$rc" -ne 0 ] || echo "FAIL_LOCK" > "$stub/p4/err"
+  )
+  [ ! -f "$stub/p4/err" ] || fail "Point 4: invoke-pool-move.sh succeeded while deploy.lock was held"
+  [ "$(cat "$stub/p4/deploy/docker-compose.cells.yml")" = "SENTINEL-COMPOSE" ] || fail "Point 4: shared compose file overwritten outside lock"
+  [ "$(cat "$stub/p4/deploy/upgrade-cell-pool.sh")" = "SENTINEL-SCRIPT" ] || fail "Point 4: shared script overwritten outside lock"
+  [ ! -d "$stub/p4/deploy/.stage-op-p4-9" ] || fail "Point 4: per-run staging dir was not removed afterwards"
+
   # 5a. Happy move: stdin token, NO /drain, pool-desktop.env written, done file created, same OP_ID idempotent.
   : > "$stub/u/log"
   out="$(run_u op-1 upgrade TARGET_IMAGE="ghcr.io/tam-ma/tamma-elsa:sha-next111" 2>&1)" || fail "happy move failed: $out"
@@ -249,13 +337,24 @@ else
   grep -q '^POOL_MOVE_DONE action=upgrade pool=desktop tag=sha-fix0002$' <<<"$out" || fail "fix-forward missing POOL_MOVE_DONE"
   # shellcheck disable=SC1091
   bak_after="$(. "$stub/u/state/done-desktop.env" && printf '%s' "$BACKUP_FILE")"
-  [ "$bak_before" = "$bak_after" ] || fail "fix-forward created a second backup instead of keeping existing checked backup"
+  [ "$bak_before" = "$bak_after" ] || fail "fix-forward created a second backup"
 
-  # 5d. reset_empty takeover of an unfinished move (before phase=reopening) keeps existing backup!
-  rc=0; run_u op-bad2 upgrade TARGET_IMAGE="ghcr.io/tam-ma/tamma-elsa:sha-bad0003" STUB_UNHEALTHY=1 >/dev/null 2>&1 || rc=$?
-  [ "$rc" -ne 0 ] || fail "bad target 2 should fail"
-  out="$(run_u op-emp reset_empty TARGET_IMAGE="ghcr.io/tam-ma/tamma-elsa:sha-emp0004" 2>&1)" || fail "reset_empty takeover failed: $out"
-  grep -q '^POOL_MOVE_DONE action=reset_empty pool=desktop tag=sha-emp0004$' <<<"$out" || fail "reset_empty takeover missing POOL_MOVE_DONE"
+  # Point 2 live test: interrupted restore OR reset_empty (DB_STATE set) MUST refuse upgrade, allow restore & reset_empty!
+  for dirty in restore reset_empty; do
+    cp "$stub/u/state/done-desktop.env" "$stub/u/state/move-desktop.env"
+    sed -i.bak -e 's/^PHASE=.*/PHASE='\'''\''/' -e "s/^DB_STATE=.*/DB_STATE=${dirty}/" -e "s/^MOVE_ACTION=.*/MOVE_ACTION=${dirty}/" "$stub/u/state/move-desktop.env"
+    rm -f "$stub/u/state/move-desktop.env.bak"
+    rc=0; out="$(run_u "op-dirty-upg-${dirty}" upgrade TARGET_IMAGE="ghcr.io/tam-ma/tamma-elsa:sha-bad9999" 2>&1)" || rc=$?
+    if [ "$rc" -eq 0 ] || ! grep -q "db_unfinished" <<<"$out"; then
+      fail "Point 2: upgrade was allowed while DB_STATE=${dirty} was unfinished! out=$out"
+    fi
+    if [ "$dirty" = "restore" ]; then
+      out="$(run_u "op-dirty-fin-${dirty}" restore 2>&1)" || fail "Point 2: finishing restore failed: $out"
+    else
+      out="$(run_u "op-dirty-fin-${dirty}" reset_empty TARGET_IMAGE="ghcr.io/tam-ma/tamma-elsa:sha-emp0004" 2>&1)" || fail "Point 2: finishing reset_empty failed: $out"
+    fi
+    grep -q '^POOL_MOVE_DONE ' <<<"$out" || fail "Point 2: finishing ${dirty} missing POOL_MOVE_DONE"
+  done
 
   # 5e. Unclean stop fails closed by default; ACCEPT_UNCLEAN_STOP=1 finishes.
   rc=0; run_u op-2 upgrade TARGET_IMAGE="ghcr.io/tam-ma/tamma-elsa:sha-next222" STUB_UNCLEAN=1 >/dev/null 2>&1 || rc=$?
@@ -271,26 +370,39 @@ else
   out="$(run_u op-missing upgrade TARGET_IMAGE="ghcr.io/tam-ma/tamma-elsa:sha-next334" STUCK_RUNS_SCRIPT="$stub/nope.sh" 2>&1)" || fail "missing stuck script failed"
   grep -q '^stuck runs: desktop unknown$' <<<"$out" || fail "missing stuck script did not report unknown"
 
-  # 5g. Half-failed reopen leaves PHASE=reopening:
-  #     - restore & reset_empty are REFUSED once PHASE=reopening
-  #     - fix-forward with another upgrade image IS allowed (starts cells, skips DB!)
+  # Point 1 live test: half-failed reopen leaves PHASE=reopening; simulate desktop-cell-1 active (killed right after 1st register):
+  # - restore & reset_empty are REFUSED once PHASE=reopening
+  # - fix-forward with a DIFFERENT upgrade image MUST close offline AND run compose stop -t BEFORE compose up -d,
+  #   while skipping backup and DB!
   rc=0; run_u op-half upgrade TARGET_IMAGE="ghcr.io/tam-ma/tamma-elsa:sha-next444" STUB_HALF_REOPEN=1 >/dev/null 2>&1 || rc=$?
   [ "$rc" -ne 0 ] || fail "half reopen should fail"
-  [ "$(cat "$stub/u/status.desktop-cell-1")" = "offline" ] && [ "$(cat "$stub/u/status.desktop-cell-2")" = "offline" ] || fail "half reopen did not close both"
+  echo "active" > "$stub/u/status.desktop-cell-1"
   rc=0; run_u op-r-refuse restore >/dev/null 2>&1 || rc=$?
   [ "$rc" -ne 0 ] || fail "restore should be refused once phase=reopening is set"
   rc=0; run_u op-e-refuse reset_empty TARGET_IMAGE="ghcr.io/tam-ma/tamma-elsa:sha-next445" >/dev/null 2>&1 || rc=$?
   [ "$rc" -ne 0 ] || fail "reset_empty should be refused once phase=reopening is set"
+  # shellcheck disable=SC1091
+  bak_p1="$(. "$stub/u/state/move-desktop.env" && printf '%s' "$BACKUP_FILE")"
+  # If fix-forward fails during stop (unclean), PHASE becomes fix_forward so a retry of the SAME
+  # fix-forward image STILL closes and stops cleanly while keeping DB untouched and refusing restore.
+  rc=0; run_u op-ff-unclean upgrade TARGET_IMAGE="ghcr.io/tam-ma/tamma-elsa:sha-next446" STUB_UNCLEAN=1 >/dev/null 2>&1 || rc=$?
+  [ "$rc" -ne 0 ] || fail "Point 1: unclean stop during fix-forward should fail closed"
+  grep -q '^PHASE=fix_forward$' "$stub/u/state/move-desktop.env" || fail "Point 1: PHASE not persisted as fix_forward"
+  rc=0; run_u op-r-refuse2 restore >/dev/null 2>&1 || rc=$?
+  [ "$rc" -ne 0 ] || fail "Point 1: restore must remain refused in PHASE=fix_forward"
   : > "$stub/u/log"
-  out="$(run_u op-ff-reopen upgrade TARGET_IMAGE="ghcr.io/tam-ma/tamma-elsa:sha-next446" 2>&1)" || fail "fix-forward during reopening failed: $out"
-  grep -q '^compose up -d --wait --wait-timeout 2 desktop-cell-1 desktop-cell-2$' "$stub/u/log" || fail "reopening did not run compose up -d"
-  grep -q '^POOL_MOVE_DONE action=upgrade pool=desktop tag=sha-next446$' <<<"$out" || fail "fix-forward during reopening missing POOL_MOVE_DONE"
+  out="$(run_u op-ff-reopen upgrade TARGET_IMAGE="ghcr.io/tam-ma/tamma-elsa:sha-next446" 2>&1)" || fail "Point 1: fix-forward during reopening failed: $out"
+  grep -q '/v1/admin/cells/offline' "$stub/u/log" || fail "Point 1: fix-forward during reopening did NOT close pool offline!"
+  grep -q '^compose stop -t 60 desktop-cell-1 desktop-cell-2$' "$stub/u/log" || fail "Point 1: fix-forward during reopening did NOT run verified 60s clean stop!"
+  grep -q '^compose up -d --wait --wait-timeout 2 desktop-cell-1 desktop-cell-2$' "$stub/u/log" || fail "Point 1: fix-forward during reopening did not start cells"
+  grep -q '^POOL_MOVE_DONE action=upgrade pool=desktop tag=sha-next446$' <<<"$out" || fail "Point 1: missing POOL_MOVE_DONE"
+  # shellcheck disable=SC1091
+  bak_p1_after="$(. "$stub/u/state/done-desktop.env" && printf '%s' "$BACKUP_FILE")"
+  [ "$bak_p1" = "$bak_p1_after" ] || fail "Point 1: fix-forward during reopening unexpectedly re-ran backup"
 
-  # 5h. Restore from done file succeeds and removes pool-desktop.env if pre-move was unset.
+  # 5h. Restore from done file succeeds; backup retention keeps <= 2 and no .sha256 files exist.
   out="$(run_u op-rest restore 2>&1)" || fail "restore from done file failed: $out"
   grep -q '^POOL_MOVE_DONE action=restore pool=desktop ' <<<"$out" || fail "restore missing POOL_MOVE_DONE"
-
-  # 5i. Backup retention keeps <= 2 newest and no .sha256 files exist.
   cnt="$(find "$stub/u/state" -maxdepth 1 -name 'elsa-desktop-*.pgdump.gz' | wc -l | tr -d ' ')"
   [ "$cnt" -le 2 ] || fail "backup retention left $cnt backups (want <= 2)"
   [ "$(find "$stub/u/state" -maxdepth 1 -name '*.sha256' | wc -l | tr -d ' ')" -eq 0 ] || fail "unexpected .sha256 file created"

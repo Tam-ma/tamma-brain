@@ -287,9 +287,13 @@ kill_pg_at() {
     exit 1
   fi
   if [ "$point" = "during_stop" ]; then
-    local lock_rc=0
-    run_wrapper "$op_id" "$action" "$tag" 0 >/dev/null 2>&1 || lock_rc=$?
+    local lock_rc=0 dc_before dc_after
+    dc_before="$(sha256sum "${WORK_DIR}/docker-compose.cells.yml" | cut -d' ' -f1)"
+    RUN_ATTEMPT=2 run_wrapper "$op_id" "$action" "$tag" 0 >/dev/null 2>&1 || lock_rc=$?
     [ "$lock_rc" -ne 0 ] || { kill -9 -- "-${pgid}" 2>/dev/null || true; echo "::error::deploy.lock allowed 2nd move" >&2; exit 1; }
+    dc_after="$(sha256sum "${WORK_DIR}/docker-compose.cells.yml" | cut -d' ' -f1)"
+    [ "$dc_before" = "$dc_after" ] && [ ! -d "${WORK_DIR}/.stage-${op_id}-2" ] \
+      || { kill -9 -- "-${pgid}" 2>/dev/null || true; echo "::error::rejected 2nd move modified shared files or left staging dir" >&2; exit 1; }
 
     # Point 8: normal deploy's lock step while a move holds deploy.lock must stop cleanly
     # with the exact message and leave .env untouched!
@@ -469,7 +473,13 @@ kill_pg_at "between_drop_and_create" "$OP_REST" restore ""
 section_done "6a. kill #6 between_drop_and_create: PGID & lock gone, SaaS OK"
 
 kill_pg_at "during_load" "$OP_REST" restore ""
-section_done "6b. kill #7 during_load (live pg_restore killed): PGID & lock gone, SaaS OK"
+# Point 2 live test: pg_restore interrupted mid-stream leaves DB_STATE=restore;
+# upgrade MUST be refused so cells never reopen on incomplete data!
+rc=0; bad_upg="$(run_wrapper "rehearsal-upg-mid-restore" upgrade "$NEW_TAG" 0 2>&1)" || rc=$?
+if [ "$rc" -eq 0 ] || ! grep -q "db_unfinished" <<<"$bad_upg"; then
+  echo "::error::upgrade was allowed after interrupted pg_restore!" >&2; exit 1
+fi
+section_done "6b. kill #7 during_load (live pg_restore killed): PGID & lock gone, upgrade refused, SaaS OK"
 
 kill_pg_at "after_one_registered" "$OP_REST" restore ""
 # Point 2 & 3 proof during PHASE=reopening:

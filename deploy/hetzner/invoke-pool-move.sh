@@ -1,9 +1,8 @@
 #!/usr/bin/env bash
 # Runner-side workflow wrapper for whole-pool moves (.github/workflows/deploy-hetzner.yml).
-# Uploads upgrade-cell-pool.sh and run-pool-move-remote.sh first, then pipes ONLY the
-# gateway admin token on stdin over SSH (never written to disk, no heredoc).
-# Succeeds ONLY when the remote command exits 0 AND its final non-empty line reports
-# POOL_MOVE_DONE with the expected action, pool, and tag.
+# Uploads scripts and compose files to a per-run staging folder (.stage-<op>-<attempt>)
+# so shared files and any running script are NEVER overwritten outside deploy.lock.
+# Pipes ONLY the admin token on stdin over SSH and requires POOL_MOVE_DONE as the last line.
 #
 # Usage:
 #   invoke-pool-move.sh <op_id> <action> <pool> <image_tag_or_empty> <accept_unclean_0_or_1> <target> <ssh_port> <ssh_dir>
@@ -21,11 +20,13 @@ SSH_PORT="$7"
 SSH_DIR="$8"
 
 : "${ADMIN_TOKEN:?ADMIN_TOKEN is required}"
+RUN_ATTEMPT="${RUN_ATTEMPT:-${GITHUB_RUN_ATTEMPT:-1}}"
 SSH_BIN="${SSH_BIN:-ssh}"
 SCP_BIN="${SCP_BIN:-scp}"
 REMOTE_DEPLOY_DIR="${REMOTE_DEPLOY_DIR:-/opt/tamma-brain/deploy}"
 
 [[ "$OP_ID" =~ ^[A-Za-z0-9._-]+$ ]] || { echo "::error::Invalid operation id." >&2; exit 2; }
+[[ "$RUN_ATTEMPT" =~ ^[A-Za-z0-9._-]+$ ]] || { echo "::error::Invalid run attempt." >&2; exit 2; }
 [[ "$ACTION" =~ ^(upgrade|restore|reset_empty)$ ]] || { echo "::error::Invalid pool_upgrade_action." >&2; exit 2; }
 [[ "$POOL" =~ ^(desktop|saas)$ ]] || { echo "::error::Invalid pool_upgrade_pool." >&2; exit 2; }
 [[ "$ACCEPT_UNCLEAN" =~ ^(0|1)$ ]] || { echo "::error::Invalid accept_unclean_stop." >&2; exit 2; }
@@ -46,17 +47,24 @@ COMMON_SSH_OPTS=(
   -o UserKnownHostsFile="$SSH_DIR/known_hosts"
 )
 
-"$SCP_BIN" -P "$SSH_PORT" "${COMMON_SSH_OPTS[@]}" \
-  deploy/hetzner/upgrade-cell-pool.sh "${TARGET}:${REMOTE_DEPLOY_DIR}/upgrade-cell-pool.sh"
-"$SCP_BIN" -P "$SSH_PORT" "${COMMON_SSH_OPTS[@]}" \
-  deploy/hetzner/run-pool-move-remote.sh "${TARGET}:${REMOTE_DEPLOY_DIR}/run-pool-move-remote.sh"
-
+STAGE_DIR="${REMOTE_DEPLOY_DIR}/.stage-${OP_ID}-${RUN_ATTEMPT}"
 out_file="$(mktemp)"
-trap 'rm -f "$out_file"' EXIT
+cleanup_invoke() {
+  rm -f "$out_file"
+  "$SSH_BIN" -p "$SSH_PORT" "${COMMON_SSH_OPTS[@]}" -o ConnectTimeout=10 "$TARGET" \
+    "rm -rf '${STAGE_DIR}'" </dev/null >/dev/null 2>&1 || true
+}
+trap cleanup_invoke EXIT
+
+"$SSH_BIN" -p "$SSH_PORT" "${COMMON_SSH_OPTS[@]}" -o ConnectTimeout=15 "$TARGET" \
+  "mkdir -p '${STAGE_DIR}' && chmod 700 '${STAGE_DIR}'" </dev/null
+for f in deploy/hetzner/upgrade-cell-pool.sh deploy/hetzner/run-pool-move-remote.sh deploy/docker-compose.cells.yml deploy/hetzner/stuck-runs.sh; do
+  "$SCP_BIN" -P "$SSH_PORT" "${COMMON_SSH_OPTS[@]}" "$f" "${TARGET}:${STAGE_DIR}/$(basename "$f")"
+done
 
 rc=0
 printf '%s' "$ADMIN_TOKEN" | "$SSH_BIN" -p "$SSH_PORT" "${COMMON_SSH_OPTS[@]}" -o ConnectTimeout=15 "$TARGET" \
-  "bash '${REMOTE_DEPLOY_DIR}/run-pool-move-remote.sh' '${OP_ID}' '${ACTION}' '${POOL}' '${IMAGE_TAG}' '${ACCEPT_UNCLEAN}'" \
+  "bash '${STAGE_DIR}/run-pool-move-remote.sh' '${OP_ID}' '${ACTION}' '${POOL}' '${IMAGE_TAG}' '${ACCEPT_UNCLEAN}'" \
   | tee "$out_file" || rc=$?
 
 if [ "$rc" -ne 0 ]; then

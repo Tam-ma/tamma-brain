@@ -321,33 +321,64 @@ jobs:
           fi
           REMOTE_PREFLIGHT
 
-          # For a normal deploy, check the single server-wide deploy lock BEFORE
-          # uploading or modifying any shared file on the host.
-          if [ -z "$POOL_UPGRADE_ACTION" ]; then
-            ssh "${SSH_OPTS[@]}" "$TARGET" 'mkdir -p /opt/tamma-brain/upgrade-state && chmod 700 /opt/tamma-brain/upgrade-state && exec 9>/opt/tamma-brain/upgrade-state/deploy.lock && flock -n 9' \
-              || { echo "::error title=Cell move in progress::a cell move is running, start this deploy again afterwards"; exit 1; }
+          # Optional GHCR auth for private images (e.g. tamma-elsa) over stdin.
+          if [ -n "$GHCR_PULL_TOKEN" ]; then
+            printf '%s' "$GHCR_PULL_TOKEN" | ssh "${SSH_OPTS[@]}" "$TARGET" "docker login ghcr.io -u '$GHCR_PULL_USER' --password-stdin >/dev/null"
           fi
 
-          # Ensure target directory exists and upload tracked compose file and cell rollout script.
-          ssh "${SSH_OPTS[@]}" "$TARGET" "mkdir -p /opt/tamma-brain/deploy/build-info && chmod 700 /opt/tamma-brain/deploy"
+          # Whole-pool move / restore / reset_empty path (workflow_dispatch only):
+          # Runs BEFORE normal deploy staging or .env overwrite. invoke-pool-move.sh
+          # stages into a per-run folder (.stage-<run>-<attempt>), executes from there
+          # (never overwriting shared files or a running script outside deploy.lock),
+          # pipes ONLY the admin token on stdin, and requires POOL_MOVE_DONE last.
+          if [ -n "$POOL_UPGRADE_ACTION" ]; then
+            UPGRADE_STATUS=0
+            ADMIN_TOKEN="$ADMIN_TOKEN" RUN_ATTEMPT="${GITHUB_RUN_ATTEMPT:-1}" bash deploy/hetzner/invoke-pool-move.sh \
+              "${GITHUB_RUN_ID}" "$POOL_UPGRADE_ACTION" "$POOL_UPGRADE_POOL" "$POOL_UPGRADE_IMAGE_TAG" \
+              "$POOL_UPGRADE_ACCEPT_UNCLEAN" "$TARGET" "$SSH_PORT" "$SSH_DIR" || UPGRADE_STATUS=$?
+            for n in 1 2; do
+              svc="${POOL_UPGRADE_POOL}-cell-${n}"
+              bash deploy/hetzner/cell-log-summary.sh "$svc" -- ssh "${SSH_OPTS[@]}" "$TARGET" \
+                "cd /opt/tamma-brain/deploy && timeout --kill-after=5s 30s docker compose -f docker-compose.cells.yml logs --no-color --since 30m --tail 20000 '$svc'" \
+                || echo "log summary: $svc unknown"
+            done
+            exit "$UPGRADE_STATUS"
+          fi
+
+          # Check the single server-wide deploy lock early before staging or relay work.
+          ssh "${SSH_OPTS[@]}" "$TARGET" 'mkdir -p /opt/tamma-brain/upgrade-state && chmod 700 /opt/tamma-brain/upgrade-state && exec 9>/opt/tamma-brain/upgrade-state/deploy.lock && flock -n 9' \
+            || { echo "::error title=Cell move in progress::a cell move is running, start this deploy again afterwards"; exit 1; }
+
+          # Upload ALL deploy files to a per-run staging folder; copied into
+          # /opt/tamma-brain/deploy only AFTER deploy.lock is held inside REMOTE_DEPLOY.
+          STAGE_DIR="/opt/tamma-brain/deploy/.stage-${GITHUB_RUN_ID:-local}-${GITHUB_RUN_ATTEMPT:-1}"
+          RELAY_DIR=""
+          cleanup_deploy() {
+            if [ -n "${STAGE_DIR:-}" ] && [[ "$STAGE_DIR" == /opt/tamma-brain/deploy/.stage-* ]] && [ -d "${SSH_DIR:-}" ]; then
+              ssh "${SSH_OPTS[@]}" "$TARGET" "rm -rf '${STAGE_DIR}'" </dev/null >/dev/null 2>&1 || true
+            fi
+            rm -rf "${SSH_DIR:-}" "${RELAY_DIR:-}"
+          }
+          trap cleanup_deploy EXIT
+          ssh "${SSH_OPTS[@]}" "$TARGET" "mkdir -p /opt/tamma-brain/deploy/build-info '${STAGE_DIR}/log-retention' && chmod 700 /opt/tamma-brain/deploy '${STAGE_DIR}'"
           scp -P "$SSH_PORT" \
             -i "$SSH_DIR/id" \
             -o BatchMode=yes \
             -o StrictHostKeyChecking=yes \
             -o UserKnownHostsFile="$SSH_DIR/known_hosts" \
-            deploy/docker-compose.cells.yml "${TARGET}:/opt/tamma-brain/deploy/docker-compose.cells.yml"
+            deploy/docker-compose.cells.yml "${TARGET}:${STAGE_DIR}/docker-compose.cells.yml"
           scp -P "$SSH_PORT" \
             -i "$SSH_DIR/id" \
             -o BatchMode=yes \
             -o StrictHostKeyChecking=yes \
             -o UserKnownHostsFile="$SSH_DIR/known_hosts" \
-            deploy/hetzner/roll-cells.sh "${TARGET}:/opt/tamma-brain/deploy/roll-cells.sh"
+            deploy/hetzner/roll-cells.sh "${TARGET}:${STAGE_DIR}/roll-cells.sh"
           scp -P "$SSH_PORT" \
             -i "$SSH_DIR/id" \
             -o BatchMode=yes \
             -o StrictHostKeyChecking=yes \
             -o UserKnownHostsFile="$SSH_DIR/known_hosts" \
-            deploy/hetzner/apply-pool-pins.sh "${TARGET}:/opt/tamma-brain/deploy/apply-pool-pins.sh"
+            deploy/hetzner/apply-pool-pins.sh "${TARGET}:${STAGE_DIR}/apply-pool-pins.sh"
           # The paused-run count (a diagnostic) is copied on its own: if this
           # fails the deploy goes on, and the host says the count is unknown.
           PAUSED_RUNS_UPLOADED=""
@@ -356,7 +387,7 @@ jobs:
             -o BatchMode=yes \
             -o StrictHostKeyChecking=yes \
             -o UserKnownHostsFile="$SSH_DIR/known_hosts" \
-            deploy/hetzner/paused-runs.sh "${TARGET}:/opt/tamma-brain/deploy/paused-runs.sh"; then
+            deploy/hetzner/paused-runs.sh "${TARGET}:${STAGE_DIR}/paused-runs.sh"; then
             PAUSED_RUNS_UPLOADED=1
           else
             echo "::warning::Could not upload paused-runs.sh; the deploy goes on without the paused-run count."
@@ -369,41 +400,25 @@ jobs:
             -o BatchMode=yes \
             -o StrictHostKeyChecking=yes \
             -o UserKnownHostsFile="$SSH_DIR/known_hosts" \
-            deploy/hetzner/stuck-runs.sh "${TARGET}:/opt/tamma-brain/deploy/stuck-runs.sh"; then
+            deploy/hetzner/stuck-runs.sh "${TARGET}:${STAGE_DIR}/stuck-runs.sh"; then
             STUCK_RUNS_UPLOADED=1
           else
             echo "::warning::Could not upload stuck-runs.sh; the deploy goes on without the stuck-run check."
           fi
-
-          # 30-day log retention on the host (journald, Docker logs, wtmp/btmp,
-          # daily cleanup timer). Idempotent; re-applied on every deploy. Needs
-          # root or passwordless sudo: without either, warn and continue
-          # (exit 87 below, a code the installer never uses); a failure of the installer itself fails the deploy.
-          ssh "${SSH_OPTS[@]}" "$TARGET" "mkdir -p /opt/tamma-brain/log-retention && chmod 700 /opt/tamma-brain/log-retention"
           scp -P "$SSH_PORT" \
             -i "$SSH_DIR/id" \
             -o BatchMode=yes \
             -o StrictHostKeyChecking=yes \
             -o UserKnownHostsFile="$SSH_DIR/known_hosts" \
-            deploy/hetzner/log-retention/* "${TARGET}:/opt/tamma-brain/log-retention/"
-          LR_STATUS=0
-          ssh "${SSH_OPTS[@]}" "$TARGET" 'if [ "$(id -u)" -eq 0 ]; then bash /opt/tamma-brain/log-retention/install.sh; elif sudo -n true 2>/dev/null; then sudo -n bash /opt/tamma-brain/log-retention/install.sh; else exit 87; fi' || LR_STATUS=$?
-          if [ "$LR_STATUS" -eq 87 ]; then
-            echo "::warning title=Log retention not applied::The deploy user is not root and has no passwordless sudo, so the 30-day log retention was not installed. See docs/HETZNER-DEPLOYMENT.md, Log retention."
-          elif [ "$LR_STATUS" -ne 0 ]; then
-            echo "::error title=Log retention failed::install.sh exited with $LR_STATUS."
-            exit "$LR_STATUS"
-          fi
+            deploy/hetzner/log-retention/* "${TARGET}:${STAGE_DIR}/log-retention/"
 
           # The flow-store relay key (deploy/hetzner/flow-relay-keys.sh): kept on
           # the host, set on the Lite Worker, probed through the relay before
           # any cell gets it. Production only: staging has no relay. Key
           # values travel on stdin and through 0600 files, never argv or logs.
-          RELAY_DIR=""
           if [ "$DEPLOY_ENV" = production ]; then
             RELAY_DIR="$(mktemp -d)"
             chmod 700 "$RELAY_DIR"
-            trap 'rm -rf "$SSH_DIR" "$RELAY_DIR"' EXIT
             state=/opt/tamma-brain/deploy/flow-relay.state
             ssh_cmd="$(printf '%q ' ssh "${SSH_OPTS[@]}" "$TARGET")"
             hook() { printf '#!/usr/bin/env bash\nset -euo pipefail\n%s\n' "$2" > "$RELAY_DIR/$1"; chmod 700 "$RELAY_DIR/$1"; }
@@ -442,32 +457,8 @@ jobs:
           fi
           CELL_ENV="$(bash deploy/hetzner/flow-store-env.sh)"
 
-          # Optional GHCR auth for private images (e.g. tamma-elsa) over stdin.
-          if [ -n "$GHCR_PULL_TOKEN" ]; then
-            printf '%s' "$GHCR_PULL_TOKEN" | ssh "${SSH_OPTS[@]}" "$TARGET" "docker login ghcr.io -u '$GHCR_PULL_USER' --password-stdin >/dev/null"
-          fi
-
-          # Whole-pool move / restore / reset_empty path (workflow_dispatch only):
-          # Runs BEFORE normal .env overwrite so the move script reads the true
-          # pre-move image and switch from the host. Uses invoke-pool-move.sh
-          # (uploads scripts first, pipes ONLY the admin token on stdin, requires
-          # POOL_MOVE_DONE as the final line). Never touches the other pool.
-          if [ -n "$POOL_UPGRADE_ACTION" ]; then
-            UPGRADE_STATUS=0
-            ADMIN_TOKEN="$ADMIN_TOKEN" bash deploy/hetzner/invoke-pool-move.sh \
-              "${GITHUB_RUN_ID}" "$POOL_UPGRADE_ACTION" "$POOL_UPGRADE_POOL" "$POOL_UPGRADE_IMAGE_TAG" \
-              "$POOL_UPGRADE_ACCEPT_UNCLEAN" "$TARGET" "$SSH_PORT" "$SSH_DIR" || UPGRADE_STATUS=$?
-            for n in 1 2; do
-              svc="${POOL_UPGRADE_POOL}-cell-${n}"
-              bash deploy/hetzner/cell-log-summary.sh "$svc" -- ssh "${SSH_OPTS[@]}" "$TARGET" \
-                "cd /opt/tamma-brain/deploy && timeout --kill-after=5s 30s docker compose -f docker-compose.cells.yml logs --no-color --since 30m --tail 20000 '$svc'" \
-                || echo "log summary: $svc unknown"
-            done
-            exit "$UPGRADE_STATUS"
-          fi
-
-          # Write 0600 .env.incoming over SSH stdin (never printed or passed on CLI);
-          # reconciled against any unfinished move or post-move pin below before moving into .env.
+          # Write 0600 .env.incoming into STAGE_DIR over SSH stdin (never printed or passed
+          # on CLI); copied into /opt/tamma-brain/deploy/.env only after deploy.lock is held.
           {
             printf 'TAMMA_BRAIN_IMAGE=ghcr.io/tam-ma/tamma-brain:%s\n' "$BRAIN_TAG"
             printf 'TAMMA_BRAIN_HOST_BIND=127.0.0.1:8080\n'
@@ -500,7 +491,7 @@ jobs:
             printf 'GH_APP_SLUG=%s\n' "$GH_APP_SLUG"
             printf 'GH_LINK_CLEANUP=%s\n' "$GH_LINK_CLEANUP"
             printf '%s\n' "$CELL_ENV"
-          } | ssh "${SSH_OPTS[@]}" "$TARGET" 'umask 077 && cat > /opt/tamma-brain/deploy/.env.incoming'
+          } | ssh "${SSH_OPTS[@]}" "$TARGET" "umask 077 && cat > '${STAGE_DIR}/.env.incoming'"
 
           USE_TUNNEL="false"
           if [ -n "$CLOUDFLARE_TUNNEL_TOKEN" ]; then
@@ -522,8 +513,9 @@ jobs:
           # that pool (settings, DB, forwarder, cells) untouched and skips relay-key
           # retirement.
           DEPLOY_STATUS=0
-          ssh "${SSH_OPTS[@]}" "$TARGET" "USE_TUNNEL='$USE_TUNNEL' CELLS='$CELLS' SAVED_ELSA_TAG_DESKTOP='$SAVED_ELSA_TAG_DESKTOP' SAVED_ELSA_TAG_SAAS='$SAVED_ELSA_TAG_SAAS' PAUSED_RUNS_UPLOADED='$PAUSED_RUNS_UPLOADED' bash -s" <<'REMOTE_DEPLOY' || DEPLOY_STATUS=$?
+          ssh "${SSH_OPTS[@]}" "$TARGET" "STAGE_DIR='$STAGE_DIR' USE_TUNNEL='$USE_TUNNEL' CELLS='$CELLS' SAVED_ELSA_TAG_DESKTOP='$SAVED_ELSA_TAG_DESKTOP' SAVED_ELSA_TAG_SAAS='$SAVED_ELSA_TAG_SAAS' PAUSED_RUNS_UPLOADED='$PAUSED_RUNS_UPLOADED' bash -s" <<'REMOTE_DEPLOY' || DEPLOY_STATUS=$?
           set -euo pipefail
+          trap 'if [ -n "${STAGE_DIR:-}" ] && [[ "$STAGE_DIR" == /opt/tamma-brain/deploy/.stage-* ]]; then rm -rf "$STAGE_DIR"; fi' EXIT
           cd /opt/tamma-brain/deploy
 
           STATE_DIR=/opt/tamma-brain/upgrade-state
@@ -534,12 +526,39 @@ jobs:
             exit 1
           fi
 
+          # Install staged files into shared /opt/tamma-brain/deploy only while holding deploy.lock.
+          for sf in docker-compose.cells.yml roll-cells.sh apply-pool-pins.sh paused-runs.sh stuck-runs.sh; do
+            if [ -f "${STAGE_DIR}/${sf}" ]; then
+              cp "${STAGE_DIR}/${sf}" "/opt/tamma-brain/deploy/${sf}.tmp.$$"
+              mv "/opt/tamma-brain/deploy/${sf}.tmp.$$" "/opt/tamma-brain/deploy/${sf}"
+            fi
+          done
+          if [ -d "${STAGE_DIR}/log-retention" ]; then
+            mkdir -p /opt/tamma-brain/log-retention && chmod 700 /opt/tamma-brain/log-retention
+            cp "${STAGE_DIR}/log-retention/"* /opt/tamma-brain/log-retention/
+            lr_rc=0
+            if [ "$(id -u)" -eq 0 ]; then bash /opt/tamma-brain/log-retention/install.sh || lr_rc=$?
+            elif sudo -n true 2>/dev/null; then sudo -n bash /opt/tamma-brain/log-retention/install.sh || lr_rc=$?
+            else lr_rc=87; fi
+            if [ "$lr_rc" -eq 87 ]; then
+              echo "::warning title=Log retention not applied::The deploy user is not root and has no passwordless sudo, so the 30-day log retention was not installed. See docs/HETZNER-DEPLOYMENT.md, Log retention."
+            elif [ "$lr_rc" -ne 0 ]; then
+              echo "::error title=Log retention failed::install.sh exited with $lr_rc."
+              exit "$lr_rc"
+            fi
+          fi
+
           rm -f cell-health.tsv cell-collect.sh deploy-cells.txt
           CELLS="$(SAVED_ELSA_TAG_DESKTOP="$SAVED_ELSA_TAG_DESKTOP" SAVED_ELSA_TAG_SAAS="$SAVED_ELSA_TAG_SAAS" \
             bash /opt/tamma-brain/deploy/apply-pool-pins.sh \
-              /opt/tamma-brain/deploy/.env /opt/tamma-brain/deploy/.env.incoming "$STATE_DIR" "$CELLS")"
-          mv /opt/tamma-brain/deploy/.env.incoming /opt/tamma-brain/deploy/.env
-          printf '%s\n' "$CELLS" > deploy-cells.txt
+              /opt/tamma-brain/deploy/.env "${STAGE_DIR}/.env.incoming" "$STATE_DIR" "$CELLS")"
+          mv "${STAGE_DIR}/.env.incoming" /opt/tamma-brain/deploy/.env
+          rm -rf "$STAGE_DIR"
+          if [ -n "${CELLS// /}" ]; then
+            printf '%s\n' "$CELLS" > deploy-cells.txt
+          else
+            printf 'NONE\n' > deploy-cells.txt
+          fi
 
           PROFILES=(--profile shared-stores)
           if [ "$USE_TUNNEL" = "true" ]; then
@@ -731,8 +750,21 @@ jobs:
 
           ALL_CELLS="$CELLS"
           POOLS_SKIPPED=""
-          if ssh "${SSH_OPTS[@]}" "$TARGET" "test -f /opt/tamma-brain/deploy/deploy-cells.txt" 2>/dev/null; then
-            CELLS="$(ssh "${SSH_OPTS[@]}" "$TARGET" "cat /opt/tamma-brain/deploy/deploy-cells.txt" || true)"
+          if [ "$DEPLOY_STATUS" -eq 0 ]; then
+            DEPLOYED_CELLS="$(ssh "${SSH_OPTS[@]}" "$TARGET" "cat /opt/tamma-brain/deploy/deploy-cells.txt")" \
+              || { echo "::error::Could not read deployed cells list from host; refusing to skip health check."; exit 1; }
+            if [ "$DEPLOYED_CELLS" = "NONE" ]; then
+              CELLS=""
+            elif [[ "$DEPLOYED_CELLS" =~ ^([a-z0-9-]+=[a-z0-9]+(\ +)?)+$ ]]; then
+              CELLS="$DEPLOYED_CELLS"
+            else
+              echo "::error::Invalid or empty deploy-cells.txt from host; refusing to skip health check."
+              exit 1
+            fi
+          else
+            if DEPLOYED_CELLS="$(ssh "${SSH_OPTS[@]}" "$TARGET" "cat /opt/tamma-brain/deploy/deploy-cells.txt" 2>/dev/null)"; then
+              if [ "$DEPLOYED_CELLS" = "NONE" ]; then CELLS=""; elif [ -n "$DEPLOYED_CELLS" ]; then CELLS="$DEPLOYED_CELLS"; fi
+            fi
           fi
           if [ "${CELLS// /}" != "${ALL_CELLS// /}" ]; then
             POOLS_SKIPPED=1

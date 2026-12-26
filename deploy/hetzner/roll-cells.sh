@@ -179,7 +179,7 @@ events_pid=""
 watch_events() {
   events_file="$(mktemp)"
   docker events --since "$2" --filter "type=container" --filter "container=$1" \
-    --format "$stop_event_format" </dev/null >"$events_file" 2>/dev/null &
+    --format "$stop_event_format" </dev/null >"$events_file" 2>/dev/null 9>&- &
   events_pid=$!
 }
 
