@@ -11,3 +11,5 @@ saas-cell-1  | [10:00:06 ERR] Scheduled task FAKE-job failed (InvalidOperationEx
 saas-cell-1  | [10:00:07 ERR] pg.advisory_lock.connection_string_malformed site=FAKE-site — the configured control-plane connection string cannot be parsed by Npgsql
 saas-cell-1  | [10:00:08 ERR] pg.advisory_lock.lost site=FAKE-site key=FAKE-key — ABORTING the guarded work
 saas-cell-1  | [10:00:09 ERR] Note: analytics.rollup.disabled_missing_data_seam must-not-print
+saas-cell-1  | [10:00:10 ERR] Scheduled task TenantCleanupRequestedTrigger failed (TimeoutException)
+saas-cell-1  | [10:00:11 ERR] Scheduled task x failed (

@@ -105,21 +105,23 @@ errors (since last start): c 1 x workflow seeding
 log summary: c skipped=0 errors=12 errors_since_start=12 last start not in window"
 
 # Start errors from background services and startup infrastructure: each gets
-# its own fixed label; an unknown message or non-anchored mention stays
-# "other (no type)" and never prints text from the log.
+# its own fixed label; existing labels still win over new ones; malformed
+# forms, unknown messages and non-anchored mentions stay "other (no type)"
+# and never print text from the log.
 run "cell start errors" saas-cell-1 "$fixtures/start-errors.txt"
 want "cell start errors" "errors (before last start): saas-cell-1 1 x analytics rollup missing data seam
 errors (before last start): saas-cell-1 1 x other (no type)
+errors (since last start): saas-cell-1 2 x other (no type)
 errors (since last start): saas-cell-1 1 x ADL loop rearm failed
 errors (since last start): saas-cell-1 1 x ADL loop rearm skipped
 errors (since last start): saas-cell-1 1 x ADL loop stalled
+errors (since last start): saas-cell-1 1 x TenantCleanupRequestedTrigger
 errors (since last start): saas-cell-1 1 x advisory lock connection string malformed
 errors (since last start): saas-cell-1 1 x advisory lock lost
 errors (since last start): saas-cell-1 1 x orphaned ADL cycle
 errors (since last start): saas-cell-1 1 x orphaned cycle terminate failed
-errors (since last start): saas-cell-1 1 x other (no type)
 errors (since last start): saas-cell-1 1 x scheduled task failed
-log summary: saas-cell-1 skipped=0 errors=11 errors_since_start=9"
+log summary: saas-cell-1 skipped=0 errors=13 errors_since_start=11"
 
 # platform_events 3 lines after the poller's error, and 4 after the DbCommand
 # one: known. Without it: their own labels.
@@ -262,6 +264,16 @@ OUT="$(bash "$script" c -- false)" || fail "failed command: exit status"
 [ "$OUT" = "log summary: c unknown" ] || fail "failed command: $OUT"
 OUT="$(bash "$script" c -- cat "$fixtures/skip.txt")" || fail "command: exit status"
 grep -q '^log summary: c skipped=1 errors=0 errors_since_start=0 last start not in window$' <<<"$OUT" || fail "command: $OUT"
+
+# No timeout/gtimeout/python3 in PATH: clear error on stderr, "unknown" on
+# stdout, exit 0.
+mkdir -p "$tmp/empty-bin"
+status=0
+OUT="$(PATH="$tmp/empty-bin" /bin/bash "$script" c -- true 2>"$tmp/no-timeout.err")" || status=$?
+ERR="$(cat "$tmp/no-timeout.err")"
+printf -- '--- no timeout tool (exit %s)\nstdout: %s\nstderr: %s\n' "$status" "$OUT" "$ERR"
+[ "$status" -eq 0 ] && [ "$OUT" = "log summary: c unknown" ] || fail "no timeout tool: stdout=$OUT"
+grep -q 'needs timeout' <<<"$ERR" || fail "no timeout tool: missing clear stderr message ($ERR)"
 
 run "bad cell name" 'x;echo hi' "$fixtures/empty.txt"
 want "bad cell name" "log summary: invalid-cell unknown"

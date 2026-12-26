@@ -78,21 +78,10 @@ except subprocess.TimeoutExpired:
     sys.exit(124)
 ' "$secs" "$@"
     return $?
+  else
+    echo "cell-log-summary: needs timeout (GNU coreutils) or python3" >&2
+    return 127
   fi
-  "$@" </dev/null 2>/dev/null &
-  local pid=$!
-  (
-    sleep "$secs"
-    kill -TERM "$pid" 2>/dev/null || exit 0
-    sleep 5
-    kill -KILL "$pid" 2>/dev/null || true
-  ) >/dev/null 2>&1 &
-  local watcher=$!
-  local rc=0
-  wait "$pid" 2>/dev/null || rc=$?
-  kill "$watcher" 2>/dev/null || true
-  wait "$watcher" 2>/dev/null || true
-  return "$rc"
 }
 
 if [ "${1:-}" = "--" ]; then
@@ -234,16 +223,16 @@ function category(i, msg,    rest, st, k) {
   if (index(msg, "Brain flow store check failed") == 1) return "Brain flow store check"
   if (index(msg, "Workflow seeding failed after") == 1) return "workflow seeding"
   if (index(msg, "Failed to seed JSON workflow from") == 1) return "JSON workflow seed"
+  for (k = 2; k <= ncat; k++) if (index(msg, pat[k])) return label[k]
   if (msg ~ /^analytics\.rollup\.disabled_missing_data_seam( |$)/) return "analytics rollup missing data seam"
   if (msg ~ /^adl\.loop\.stalled( |$)/) return "ADL loop stalled"
   if (msg ~ /^adl\.loop\.rearm_skipped( |$)/) return "ADL loop rearm skipped"
   if (msg ~ /^adl\.loop\.rearm_failed( |$)/) return "ADL loop rearm failed"
   if (msg ~ /^adl\.cycle\.orphaned( |$)/) return "orphaned ADL cycle"
   if (index(msg, "Failed to terminate orphaned instance ") == 1) return "orphaned cycle terminate failed"
-  if (index(msg, "Scheduled task ") == 1 && index(msg, " failed (")) return "scheduled task failed"
+  if (msg ~ /^Scheduled task .+ failed \([A-Za-z][A-Za-z0-9_]*\)(; it will be tried again)?$/) return "scheduled task failed"
   if (msg ~ /^pg\.advisory_lock\.connection_string_malformed( |$)/) return "advisory lock connection string malformed"
   if (msg ~ /^pg\.advisory_lock\.lost( |$)/) return "advisory lock lost"
-  for (k = 2; k <= ncat; k++) if (index(msg, pat[k])) return label[k]
   return "other (" exc_type(i) ")"
 }
 # report(which, cnt): "errors (<which>): ..." lines, most frequent first,
