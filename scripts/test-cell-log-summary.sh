@@ -256,7 +256,8 @@ wf=".github/workflows/deploy-hetzner.yml"
 block="$(awk '
   /^          read -r -a CELL_LIST <<<"\$CELLS"$/ { on = 1 }
   on { print substr($0, 11) }
-  on && /^            ssh .*timeout --kill-after=5s 30s bash -s"$/ { exit }
+  on && /^              ssh .*timeout --kill-after=5s 30s bash -s"$/ { wait_seen = 1 }
+  wait_seen && /^          fi$/ { exit }
 ' "$wf")"
 grep -q 'cell-log-summary.sh' <<<"$block" || fail "workflow: no log summary in the runner block"
 grep -q 'bash deploy/hetzner/cell-health-wait.sh ' <<<"$block" || fail "workflow: no health wait in the runner block"
