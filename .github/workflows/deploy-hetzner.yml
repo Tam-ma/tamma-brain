@@ -26,7 +26,7 @@ on:
         default: "latest"
         type: string
       elsa_image_tag:
-        description: "tamma-elsa tag for both cell pools, for this deploy only (empty: each pool's variable)"
+        description: "tamma-elsa tag for both cell pools (empty: each pool's variable). A pool that already has another one refuses it: use pool_upgrade_action"
         required: false
         default: ""
         type: string
@@ -75,7 +75,7 @@ on:
         default: false
         type: boolean
       pool_upgrade_accept_unexpected_runs:
-        description: "Only for pool upgrade: continue even if non-Brain or disabled-Brain unfinished runs (or unknown) are found while the pool is stopped"
+        description: "Only for pool upgrade: continue even if non-Brain or disabled-Brain unfinished runs (or unknown) are found, before closing or while the pool is stopped"
         required: false
         default: false
         type: boolean
@@ -683,8 +683,14 @@ jobs:
 
           PULL_SVCS=(redis redis-aof-compactor "${DB_SVCS[@]}" gateway)
           for pool in "${FLOWS_ON[@]}"; do PULL_SVCS+=("flow-store-$pool"); done
-          for entry in $CELLS; do PULL_SVCS+=("${entry%%=*}"); done
           docker compose -f docker-compose.cells.yml "${PROFILES[@]}" pull "${PULL_SVCS[@]}"
+          # A cell image that is here is not pulled again: apply-pool-pins.sh has checked that it is
+          # the one the pool runs, and a tag that was published again must not replace it.
+          CELL_SVCS=()
+          for entry in $CELLS; do CELL_SVCS+=("${entry%%=*}"); done
+          if [ "${#CELL_SVCS[@]}" -gt 0 ]; then
+            docker compose -f docker-compose.cells.yml "${PROFILES[@]}" pull --policy missing "${CELL_SVCS[@]}"
+          fi
 
           # Before the cells, which read the store as they start. Stops here if
           # a forwarder does not find the store's address.

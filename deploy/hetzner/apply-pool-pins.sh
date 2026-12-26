@@ -14,6 +14,12 @@
 #      input never clears the pin while the saved variable is still old);
 #    - While pinned, override TAMMA_ELSA_<POOL>_IMAGE=PIN_IMAGE so a queued normal
 #      deploy cannot roll the pool back to the old image.
+# 3. The engine image of a pool that already has one never changes here: a normal deploy rolls
+#    one cell after the other, and two engine versions must not write to one database. The
+#    deploy is refused before any container is touched; the whole-pool move is the only way.
+#    A tag can be published again, and .env can be missing, so what decides is the image ID of
+#    the pool's containers: the new image must be on this host already and be that very image.
+#    Only a pool with no containers and no recorded image is new and takes any image.
 # (The TAMMA_BRAIN_CELL_RESUME_UNCLAIMED switch lives in optional ./pool-<pool>.env,
 # which normal deploys never touch.)
 #
@@ -54,7 +60,23 @@ preserve_pool_env() {
   done
 }
 
+refuse_engine() {
+  echo "::error title=Engine change refused::Pool ${pool} $1. A normal deploy does not change a pool's engine: use pool_upgrade_action=upgrade${2:-}. No container, setting or pin was changed." >&2
+  exit 3
+}
+
+# Prints the image ID of each container (running or not) of this pool's cells.
+pool_image_ids() {
+  local entry cids cid
+  for entry in $CELLS_IN; do
+    if [ "${entry#*=}" != "$1" ]; then continue; fi
+    cids="$(docker ps -aq --no-trunc --filter "label=com.docker.compose.service=${entry%%=*}" --filter "label=com.docker.compose.oneoff=False" </dev/null)" || return 1
+    for cid in $cids; do docker inspect --format '{{.Image}}' "$cid" </dev/null || return 1; done
+  done
+}
+
 SKIP_POOLS=()
+CLEAR_PINS=()
 
 for pool in desktop saas; do
   POOL_UPPER="$(tr '[:lower:]' '[:upper:]' <<<"$pool")"
@@ -76,8 +98,8 @@ for pool in desktop saas; do
     # shellcheck disable=SC1090
     . "$pin_f"
     if [ -n "$PIN_TAG" ] && [ "$saved_tag" = "$PIN_TAG" ]; then
-      rm -f "$pin_f"
-      echo "Pool ${pool} saved variable now matches pinned tag ${PIN_TAG}; cleared pin." >&2
+      CLEAR_PINS+=("$pin_f")
+      echo "Pool ${pool} saved variable now matches pinned tag ${PIN_TAG}." >&2
     else
       echo "Pool ${pool} is pinned to ${PIN_TAG}; keeping pinned image for this deploy." >&2
       set_kv "$NEW_ENV" "$img_k" "$PIN_IMAGE"
@@ -91,6 +113,25 @@ for pool in desktop saas; do
       done
     fi
   fi
+
+  old_img="$(get_kv "$OLD_ENV" "$img_k")"
+  if [ -z "$old_img" ]; then old_img="$(get_kv "$OLD_ENV" TAMMA_ELSA_SERVER_IMAGE)"; fi
+  new_img="$(get_kv "$NEW_ENV" "$img_k")"
+  if [ -n "$old_img" ] && [ "$new_img" != "$old_img" ]; then
+    refuse_engine "runs ${old_img##*:}, this deploy has ${new_img##*:}" ", or set TAMMA_ELSA_TAG_${POOL_UPPER} back to ${old_img##*:}"
+  fi
+  run_ids="$(pool_image_ids "$pool")" || refuse_engine "could not be asked which image its cells run"
+  run_ids="$(sort -u <<<"$run_ids")"
+  if [ -n "$run_ids" ]; then
+    new_id="$(docker image inspect --format '{{.Id}}' "$new_img" </dev/null 2>/dev/null || true)"
+    if [ "$run_ids" != "$new_id" ]; then
+      refuse_engine "has cells that do not all run the image that ${new_img##*:} names on this host"
+    fi
+  fi
+done
+for f in "${CLEAR_PINS[@]+"${CLEAR_PINS[@]}"}"; do
+  rm -f "$f"
+  echo "Cleared $(basename "$f" .env)." >&2
 done
 
 out_cells=()

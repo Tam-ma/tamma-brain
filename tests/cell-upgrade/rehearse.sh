@@ -660,14 +660,27 @@ if [ "$rc" -eq 0 ] || ! grep -q "preflight_old_image" <<<"$fresh_stop_out" || [ 
   echo "::error::fresh move with stopped cell was not refused at preflight" >&2; exit 1
 fi
 dc up -d --wait --wait-timeout 120 desktop-cell-1 >/dev/null
-# Resumed move with an uncleanly stopped cell MUST fail closed with unclean_stop until ALLOW_UNCLEAN_STOP=1.
+# A failure while the pool is closed and no new cell has started: the script opens it again itself.
+assert_went_back() {
+  local what="$1" out="$2" c cid
+  if ! grep -q "Pool 'desktop' is OPEN again on its old image; nothing was changed" <<<"$out" || [ -f "${STATE_DIR}/move-desktop.env" ]; then
+    echo "::error::${what}: the pool was not opened again" >&2; exit 1
+  fi
+  for c in desktop-cell-1 desktop-cell-2; do
+    cid="$(dc ps -q "$c" | head -n1)"
+    [ -n "$cid" ] && [ "$(docker inspect --format '{{.State.Health.Status}}' "$cid")" = "healthy" ] \
+      || { echo "::error::${what}: ${c} is not healthy" >&2; exit 1; }
+  done
+  python3 tests/cell-upgrade/driver.py check-pool-open "$GATEWAY_URL" "$KEY_DIR"
+}
+# A resumed move with an uncleanly stopped cell fails with unclean_stop and goes back.
 kill_pg_at "after_one_offline" "rehearsal-unclean" upgrade "$NEW_TAG"
 dc stop -t 0 desktop-cell-1 >/dev/null
 rc=0; unc_out="$(run_wrapper "rehearsal-unclean" upgrade "$NEW_TAG" 0 2>&1)" || rc=$?
 if [ "$rc" -eq 0 ] || ! grep -q "unclean_stop" <<<"$unc_out"; then
-  echo "::error::unclean stop did not fail closed" >&2; exit 1
+  echo "::error::unclean stop did not fail the move" >&2; exit 1
 fi
-python3 tests/cell-upgrade/driver.py check-pool-offline "$GATEWAY_URL" "$KEY_DIR"
+assert_went_back "unclean stop" "$unc_out"
 run_wrapper "rehearsal-unclean" upgrade "$NEW_TAG" 1 >/dev/null
 
 dc exec -T elsa-desktop-db psql -X -q -v ON_ERROR_STOP=1 -U elsa -d elsa <<'SQL'
@@ -702,11 +715,17 @@ if [ "$rc" -eq 0 ] || ! grep -q '^unexpected runs (non-brain): desktop some$' <<
    || ! grep -q 'pool_upgrade_accept_unexpected_runs=true' <<<"$unexp_a"; then
   echo "::error::unexpected non-brain drill did not fail closed as expected" >&2; exit 1
 fi
+if ! grep -q "was not closed" <<<"$unexp_a" || [ -f "${STATE_DIR}/move-desktop.env" ]; then
+  echo "::error::unexpected runs found before closing did not refuse the move" >&2; exit 1
+fi
 if grep -q 'drill-nonbrain-1' <<<"$unexp_a"; then
   echo "::error::public log leaked non-brain run ID" >&2; exit 1
 fi
+dc exec -T elsa-desktop-db psql -X -q -v ON_ERROR_STOP=1 -U elsa -d elsa \
+  -c "DELETE FROM \"Elsa\".\"WorkflowInstances\" WHERE \"Id\" = 'drill-nonbrain-1';" >/dev/null
+# (b) appears only once the pool is closed and its cells are stopped.
+kill_pg_at "after_stop" "rehearsal-unexp-b" upgrade "$NEW_TAG"
 dc exec -T elsa-desktop-db psql -X -q -v ON_ERROR_STOP=1 -U elsa -d elsa <<'SQL'
-DELETE FROM "Elsa"."WorkflowInstances" WHERE "Id" = 'drill-nonbrain-1';
 CREATE TEMP TABLE _tpl AS SELECT * FROM "Elsa"."WorkflowInstances" WHERE "Status" = 'Running' AND "ParentWorkflowInstanceId" IS NULL LIMIT 1;
 UPDATE _tpl SET "ParentWorkflowInstanceId" = "Id", "Id" = 'drill-disabled-child-1', "DefinitionId" = 'research', "Status" = 'Running', "SubStatus" = 'Suspended';
 INSERT INTO "Elsa"."WorkflowInstances" SELECT * FROM _tpl;
@@ -717,6 +736,7 @@ if [ "$rc" -eq 0 ] || ! grep -q '^unexpected runs (non-brain): desktop none$' <<
    || ! grep -q '^unexpected runs (disabled-brain) definitions: desktop research$' <<<"$unexp_b"; then
   echo "::error::unexpected disabled-brain child drill did not fail closed as expected" >&2; exit 1
 fi
+assert_went_back "unexpected runs after closing" "$unexp_b"
 if grep -q 'drill-disabled-child-1' <<<"$unexp_b"; then
   echo "::error::public log leaked disabled-brain run ID" >&2; exit 1
 fi
@@ -725,7 +745,7 @@ grep -q "^POOL_MOVE_DONE action=upgrade pool=desktop tag=${NEW_TAG}$" <<<"$unexp
   || { echo "::error::explicit ACCEPT_UNEXPECTED_RUNS=1 did not complete upgrade" >&2; exit 1; }
 dc exec -T elsa-desktop-db psql -X -q -v ON_ERROR_STOP=1 -U elsa -d elsa \
   -c "DELETE FROM \"Elsa\".\"WorkflowInstances\" WHERE \"Id\" = 'drill-disabled-child-1';" >/dev/null
-section_done "7b. desktop unexpected runs: (a) non-brain & (b) switched-off child stopped move, explicit accept continued"
+section_done "7b. desktop unexpected runs: (a) non-brain & (b) switched-off child: refused before closing, went back after closing, explicit accept continued"
 
 # 7c. SaaS pool: clean SaaS upgrade (OLD->NEW) & unfinished-move restore timings FIRST (on a clean DB),
 #     then (a) hourly-analytics-rollup drill so the drill row is never restored from an earlier backup!
