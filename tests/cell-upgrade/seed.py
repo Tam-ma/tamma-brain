@@ -197,16 +197,14 @@ def verify_built_store(store_dir: Path, channel: str) -> dict[str, int]:
 
     envelope = json.loads(raw_bytes.decode("utf-8"))
     if envelope.get("schema") != "tamma.signed-flow-index.v1":
-        raise RuntimeError(f"unexpected envelope schema: {envelope.get('schema')!r}")
+        raise RuntimeError("unexpected envelope schema")
     payload = json.loads(decode_b64u(envelope["payload"]).decode("utf-8"))
     if payload.get("schema") != "tamma.flow-index.v1":
-        raise RuntimeError(f"unexpected index schema: {payload.get('schema')!r}")
+        raise RuntimeError("unexpected index schema")
     if payload.get("target") != "brain" or payload.get("channel") != channel:
-        raise RuntimeError(
-            f"unexpected target/channel: {payload.get('target')!r}/{payload.get('channel')!r}"
-        )
+        raise RuntimeError("unexpected index target or channel")
     if payload.get("seq") != 1:
-        raise RuntimeError(f"unexpected index seq: {payload.get('seq')!r}")
+        raise RuntimeError("unexpected index seq")
 
     flows = payload.get("flows")
     if not isinstance(flows, dict):
@@ -310,7 +308,7 @@ def decode_workflow_data(data: str, algo: str | None) -> str:
         return data
     if alg.lower() == "gzip":
         return gzip.decompress(base64.b64decode(data)).decode("utf-8")
-    raise RuntimeError(f"unsupported DataCompressionAlgorithm: {algo!r}")
+    raise RuntimeError("unsupported DataCompressionAlgorithm")
 
 
 def encode_workflow_data(text: str, algo: str | None) -> str:
@@ -319,7 +317,7 @@ def encode_workflow_data(text: str, algo: str | None) -> str:
         return text
     if alg.lower() == "gzip":
         return base64.b64encode(gzip.compress(text.encode("utf-8"))).decode("ascii")
-    raise RuntimeError(f"unsupported DataCompressionAlgorithm: {algo!r}")
+    raise RuntimeError("unsupported DataCompressionAlgorithm")
 
 
 def _unwrap_elsa_list(val: Any) -> list[Any]:
@@ -367,14 +365,12 @@ def extract_template_ids(
 
     if expected_open:
         if wi.get("Status") != "Running" or wi.get("SubStatus") != "Suspended":
-            raise RuntimeError(
-                f"open template expected Running/Suspended, got {wi.get('Status')}/{wi.get('SubStatus')}"
-            )
+            raise RuntimeError("open template did not have expected Running/Suspended state")
         if not bookmarks:
             raise RuntimeError("open template has no rows in Elsa.Bookmarks")
     else:
         if wi.get("Status") != "Finished":
-            raise RuntimeError(f"finished template expected Finished, got {wi.get('Status')}")
+            raise RuntimeError("finished template did not have expected Finished state")
         if bookmarks:
             raise RuntimeError(f"finished template has {len(bookmarks)} bookmark rows, expected 0")
 
@@ -782,8 +778,7 @@ def run_psql(
 def check_health_payload(svc: str, payload: Any, phase: str) -> None:
     """Fail unless the cell health JSON reports ready: true."""
     if not isinstance(payload, dict) or payload.get("ready") is not True:
-        ready_val = payload.get("ready") if isinstance(payload, dict) else "<non-object>"
-        raise RuntimeError(f"[{phase}] {svc} unhealthy: ready={ready_val!r}")
+        raise RuntimeError(f"[{phase}] {svc} unhealthy: ready is not true")
 
 
 def collect_and_verify_open_runs(
@@ -808,9 +803,7 @@ def collect_and_verify_open_runs(
         if not isinstance(body, dict):
             raise RuntimeError(f"{label} page {pages}: non-object response")
         if body.get("incomplete", False) is not False:
-            raise RuntimeError(
-                f"{label} page {pages}: refused incomplete response (incomplete={body.get('incomplete')!r})"
-            )
+            raise RuntimeError(f"{label} page {pages}: refused incomplete response")
         page_runs = body.get("runs")
         if not isinstance(page_runs, list):
             raise RuntimeError(f"{label} page {pages}: missing runs list")
@@ -2093,6 +2086,133 @@ def cmd_self_test(repo_root: Path, relay_bin: str | None = None) -> None:
         assert "SECRET_STATUS_R10" not in str(exc) and "SECRET_SUBSTATUS_R10" not in str(exc), (
             f"seed.py:865 leaked status/sub_status: {exc!r}"
         )
+
+    # 7d) M9: sentinel tests over all response/DB failure paths in seed.py and driver.py.
+    for fn, args, sentinel in [
+        (decode_workflow_data, ("{}", "SECRET_ALGO_DEC_M9"), "SECRET_ALGO_DEC_M9"),
+        (encode_workflow_data, ("{}", "SECRET_ALGO_ENC_M9"), "SECRET_ALGO_ENC_M9"),
+        (check_health_payload, ("desktop-cell-1", {"ready": "SECRET_READY_M9"}, "after-move"), "SECRET_READY_M9"),
+        (
+            collect_and_verify_open_runs,
+            (lambda _c: {"incomplete": "SECRET_OPEN_INC_M9", "runs": []}, {"r1"}, "self-test-m9-open"),
+            "SECRET_OPEN_INC_M9",
+        ),
+        (
+            extract_template_ids,
+            (
+                {
+                    "workflow_instance": {
+                        "Id": "aaaaaaaaaaaa1111",
+                        "CorrelationId": "bbbbbbbbbbbb2222",
+                        "ParentWorkflowInstanceId": None,
+                        "DataCompressionAlgorithm": "None",
+                        "Data": "{}",
+                        "Status": "SECRET_OPEN_ST_M9",
+                        "SubStatus": "SECRET_OPEN_SUB_M9",
+                    },
+                    "bookmarks": [],
+                    "activities": [],
+                    "logs": [],
+                },
+                True,
+            ),
+            "SECRET_OPEN_ST_M9",
+        ),
+        (
+            extract_template_ids,
+            (
+                {
+                    "workflow_instance": {
+                        "Id": "aaaaaaaaaaaa1111",
+                        "CorrelationId": "bbbbbbbbbbbb2222",
+                        "ParentWorkflowInstanceId": None,
+                        "DataCompressionAlgorithm": "None",
+                        "Data": "{}",
+                        "Status": "SECRET_FIN_ST_M9",
+                        "SubStatus": "Finished",
+                    },
+                    "bookmarks": [],
+                    "activities": [],
+                    "logs": [],
+                },
+                False,
+            ),
+            "SECRET_FIN_ST_M9",
+        ),
+        (
+            driver.assert_pool_closed,
+            ("self-test-m9-hdr", 503, {"retry-after": "SECRET_HDR_M9"}, {"code": "CELL.UNAVAILABLE", "retry_after_ms": 1000}, 50.0),
+            "SECRET_HDR_M9",
+        ),
+        (
+            driver.verify_seed_finished_events,
+            ({"events": [{"kind": "run.finished", "outcome": "SECRET_SEED_OUT_M9"}]},),
+            "SECRET_SEED_OUT_M9",
+        ),
+        (
+            driver.verify_active_runs,
+            ({"incomplete": "SECRET_ACT_INC_M9", "runs": []}, {"r1"}, {"r1"}, "self-test-m9-act"),
+            "SECRET_ACT_INC_M9",
+        ),
+    ]:
+        try:
+            fn(*args)
+            raise AssertionError(f"M9: expected {fn.__name__} to fail for {sentinel}")
+        except RuntimeError as exc:
+            assert sentinel not in str(exc), f"M9: {fn.__name__} leaked {sentinel}: {exc!r}"
+            assert "SECRET_OPEN_SUB_M9" not in str(exc), f"M9: leaked SubStatus: {exc!r}"
+
+    # M9: cmd_seed_timer expires_at_ms & cmd_verify_reopened /continue outcome sentinels
+    with tempfile.TemporaryDirectory(prefix="rehearsal-m9-") as m9_tmp:
+        m9_state = Path(m9_tmp) / "runs.json"
+        m9_state.write_text(
+            json.dumps(
+                {
+                    "step_run": {"run_id": "orig-1", "run_token": "t1", "step_seq": 1, "stage_id": "s1"},
+                    "human_run": {"run_id": "orig-2", "run_token": "t2", "wait_id": "w1"},
+                    "continue_run": {"run_id": "orig-3"},
+                    "interrupted_resume_run": {"run_id": "orig-4", "run_token": "t4", "step_seq": 1, "stage_id": "s4"},
+                    "fanout_cycle_run": {"run_id": "orig-5"},
+                    "nested_subflow_run": {"run_id": "orig-6", "run_token": "t6", "step_seq": 1, "stage_id": "s6", "children": []},
+                    "restore_step_run": {"run_id": "orig-7", "run_token": "t7", "step_seq": 1, "stage_id": "s7"},
+                    "restore_human_run": {"run_id": "orig-8", "run_token": "t8", "wait_id": "w8"},
+                }
+            ),
+            encoding="utf-8",
+        )
+        fake_seed_timer = _FakeClient(
+            [
+                (200, {"run_id": "r-t", "run_token": "tok-t", "directive": {"step_seq": 1, "stage_id": "s1"}}),
+                (200, {"run_token": "tok-t2", "decision": {"kind": "await_human", "body": {"expires_at_ms": "SECRET_EXP_MS_M9", "wait_id": "w"}}}),
+            ]
+        )
+        with mock.patch.object(driver, "build_clients", return_value={"desktop": fake_seed_timer}):
+            try:
+                driver.cmd_seed_timer("http://127.0.0.1:1", Path(m9_tmp), m9_state, 60)
+                raise AssertionError("M9: expected cmd_seed_timer to fail on bad expires_at_ms")
+            except RuntimeError as exc:
+                assert "SECRET_EXP_MS_M9" not in str(exc), f"M9: cmd_seed_timer leaked expires_at_ms: {exc!r}"
+
+        orig_list = [{"run_id": f"orig-{i}"} for i in range(1, 9)]
+        fake_reopen_cont = _FakeClient(
+            [
+                (200, {"runs": orig_list}),
+                (200, {"runs": orig_list, "more": False}),
+                (200, {"outcome": "SECRET_CONT_OUT_M9"}),
+            ]
+        )
+        with mock.patch.object(driver, "build_clients", return_value={"desktop": fake_reopen_cont}):
+            try:
+                driver.cmd_verify_reopened("http://127.0.0.1:1", Path(m9_tmp), m9_state, "after-move")
+                raise AssertionError("M9: expected /continue unexpected outcome to fail")
+            except RuntimeError as exc:
+                assert "SECRET_CONT_OUT_M9" not in str(exc), f"M9: /continue leaked outcome: {exc!r}"
+
+        try:
+            driver.assert_continue_outcome("[after-move] fanout_cycle /continue", {"outcome": "SECRET_FAN_OUT_M9"})
+            raise AssertionError("M9: expected fanout_cycle /continue unexpected outcome to fail")
+        except RuntimeError as exc:
+            assert "SECRET_FAN_OUT_M9" not in str(exc), f"M9: fanout_cycle /continue leaked outcome: {exc!r}"
 
     # R5 & R10 (rehearse.sh + ci.yml): NEW2_TAG is valid hex matching invoke-pool-move.sh:49,
     # validated before build, rehearse.sh does not print ${t_st}, and ci.yml runs seed.py self-test.

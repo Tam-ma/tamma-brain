@@ -275,7 +275,7 @@ def assert_pool_closed(
         raise RuntimeError(f"[closed-pool] {label}: expected positive retry_after_ms, got code={err_code(body)}")
     ra_hdr = headers.get("retry-after", "")
     if not ra_hdr.isdigit() or int(ra_hdr) < 1:
-        raise RuntimeError(f"[closed-pool] {label}: expected numeric Retry-After >= 1 header, got {ra_hdr!r}")
+        raise RuntimeError(f"[closed-pool] {label}: expected numeric Retry-After >= 1 header")
     if CLOSED_POOL_HOLD_SECONDS > 0 and elapsed_s + 1.0 < CLOSED_POOL_HOLD_SECONDS:
         raise RuntimeError(
             f"[closed-pool] {label}: answered in {elapsed_s:.1f}s, expected >= {CLOSED_POOL_HOLD_SECONDS}s hold"
@@ -325,6 +325,19 @@ def cmd_gen_keys(key_dir: Path) -> None:
     gen_ed25519(key_dir / "dev-desktop.pem")
     gen_ed25519(key_dir / "dev-saas.pem")
     print(f"rehearsal:{b64u(issuer_pub)}")
+
+
+def verify_seed_finished_events(pre_ev: dict[str, Any]) -> None:
+    fin_evs = [e for e in pre_ev.get("events", []) if isinstance(e, dict) and e.get("kind") == "run.finished"]
+    if len(fin_evs) != 1 or fin_evs[0].get("outcome") != "completed":
+        raise RuntimeError(
+            f"seed finished_run expected 1 completed run.finished event, got {len(fin_evs)}"
+        )
+
+
+def assert_continue_outcome(label: str, body: dict[str, Any]) -> None:
+    if body.get("outcome") != "continued":
+        raise RuntimeError(f"{label} did not return outcome=continued")
 
 
 def cmd_seed(gateway_url: str, key_dir: Path, state_path: Path) -> None:
@@ -585,12 +598,7 @@ def cmd_seed(gateway_url: str, key_dir: Path, state_path: Path) -> None:
         caps=CAP_BY_RUN_ID,
     )
     assert_ok("seed finished_run /events", st_ev, pre_ev)
-    fin_evs = [e for e in pre_ev.get("events", []) if isinstance(e, dict) and e.get("kind") == "run.finished"]
-    if len(fin_evs) != 1 or fin_evs[0].get("outcome") != "completed":
-        got_outcomes = [e.get("outcome") for e in fin_evs]
-        raise RuntimeError(
-            f"seed finished_run expected 1 completed run.finished event, got {len(fin_evs)} (outcomes={got_outcomes!r})"
-        )
+    verify_seed_finished_events(pre_ev)
     state["finished_run"] = {
         "run_id": fr["run_id"],
         "last_run_token": s1["run_token"],
@@ -639,7 +647,7 @@ def cmd_seed_timer(gateway_url: str, key_dir: Path, state_path: Path, timeout_s:
         raise RuntimeError(f"expected await_human for timer_run, got {err_code(body)}")
     exp_ms = body["decision"]["body"].get("expires_at_ms")
     if not isinstance(exp_ms, int) or exp_ms <= int(time.time() * 1000) + 15000:
-        raise RuntimeError(f"timer_run missing future expires_at_ms: {exp_ms!r}")
+        raise RuntimeError("timer_run missing future expires_at_ms")
     state["timer_run"] = {
         "run_id": tr["run_id"],
         "run_token": body["run_token"],
@@ -949,7 +957,7 @@ def verify_active_runs(
     if not isinstance(body, dict):
         raise RuntimeError(f"{label}: non-object response")
     if body.get("incomplete", False) is not False:
-        raise RuntimeError(f"{label}: returned incomplete={body.get('incomplete')!r}")
+        raise RuntimeError(f"{label}: refused incomplete response")
     runs = body.get("runs")
     if not isinstance(runs, list):
         raise RuntimeError(f"{label}: missing runs list")
@@ -1052,8 +1060,7 @@ def cmd_verify_reopened(
     if phase != "after-restore":
         st, _, body = d.request("POST", "/v1/workflows/continue", {"run_id": cont_id}, caps=CAP_BY_RUN_ID, retries=5)
         assert_ok(f"[{phase}] /v1/workflows/continue", st, body)
-        if body.get("outcome") != "continued":
-            raise RuntimeError(f"[{phase}] /continue unexpected outcome={body.get('outcome')!r} code={err_code(body)}")
+        assert_continue_outcome(f"[{phase}] /continue", body)
         print(f">>> [{phase}] POST /v1/workflows/continue: HTTP 200 outcome=continued")
 
     # 4. /v1/workflows/next-step
@@ -1186,8 +1193,7 @@ def cmd_verify_reopened(
                 retries=5,
             )
             assert_ok(f"[after-move] fanout_cycle /continue ({left} left)", st, body)
-            if body.get("outcome") != "continued":
-                raise RuntimeError(f"[after-move] fanout_cycle /continue outcome={body.get('outcome')!r}")
+            assert_continue_outcome("[after-move] fanout_cycle /continue", body)
             dec = body["next"]["decision"]
             children = dec["body"].get("children", [])
             if len(children) != left:
