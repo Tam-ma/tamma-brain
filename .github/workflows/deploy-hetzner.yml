@@ -99,16 +99,21 @@ jobs:
       contents: read
       packages: read
     runs-on: ubuntu-latest
-    # Normal deploy: 30m (15m CELL_ROLL_BUDGET=900 plus setup, pull, and post-checks).
-    # Whole-pool move/restore/reset_empty: 170m, above the complete worst-case sum of all
+    # Normal deploy: 80m, above the sum of bounded pull/up/roll/check steps:
+    #   cloudflared pull+up (310s+130s) + shared/DB/gw pull (610s) + cells pull (610s)
+    #   + flow-store up x2 (380s) + shared/DB/gw up (610s) + roll-cells (900s)
+    #   + gateway remove-orphans up (610s) + flow-store rm x2 (140s) + readyz/checks (~120s)
+    #   = ~4420s (~73.7m) + checkout/SSH margin -> 80m.
+    # Whole-pool move/restore/reset_empty: 180m, above the complete worst-case sum of all
     # bounded steps (including +10s timeout -k grace, two checksum passes per dump, repeated
-    # session checks, inspections, state writes) + go-back (upgrade-cell-pool.sh):
-    #   pre-close 3380s (stage 120s + pull 910s + preflight 880s + trial dump 1360s + checks 110s)
-    #   + close-to-new 3308s (close/drain 454s + stop/studio/inspect 620s + backup/sessions 1924s
-    #     + post-stop checks 230s + settings/move writes 80s)
-    #   + go-back 2524s (re-stop 130s + checks 640s + up 310s + wait_ready 400s + open/live/fallback/report 1044s)
-    #   = 9212s (~153.5m) <= RUN_DEADLINE_SECONDS=9600s (160m) + 10m checkout/SSH/upload margin -> 170m.
-    timeout-minutes: ${{ inputs.pool_upgrade_action != '' && 170 || 30 }}
+    # space checks, history reads, foreign backup checks, second stopped check, repeated
+    # session checks, inspections, state writes, and final state report) + go-back (upgrade-cell-pool.sh):
+    #   pre-close 3820s (history/backup-checks/stage 360s + pull 910s + preflight/space 1080s + trial dump 1360s + checks 110s)
+    #   + close-to-new 3468s (close/drain 454s + stop/studio/inspect 620s + backup/sessions 1924s
+    #     + second stopped/post-stop checks 390s + settings/move writes 80s)
+    #   + go-back 2604s (re-stop 130s + checks 600s + up 310s + wait_ready 400s + open/live/fallback/report 1164s)
+    #   = 9892s (~164.9m) <= RUN_DEADLINE_SECONDS=10200s (170m) + 10m checkout/SSH/upload margin -> 180m.
+    timeout-minutes: ${{ inputs.pool_upgrade_action != '' && 180 || 80 }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
@@ -670,7 +675,7 @@ jobs:
           # Start Cloudflare Tunnel early (public image) so edge connectivity is live immediately.
           if [ "$USE_TUNNEL" = "true" ]; then
             timeout -k 10 300 docker compose -f docker-compose.cells.yml --profile tunnel pull cloudflared
-            timeout -k 10 120 docker compose -f docker-compose.cells.yml --profile tunnel up -d --no-deps cloudflared
+            timeout -k 10 120 docker compose -f docker-compose.cells.yml --profile tunnel up --pull never -d --no-deps cloudflared
           fi
 
           # Only touch pools not left out by an unfinished move (DB, forwarder, cells).
@@ -702,7 +707,7 @@ jobs:
           # Before the cells, which read the store as they start. Stops here if
           # a forwarder does not find the store's address.
           for pool in "${FLOWS_ON[@]}"; do
-            timeout -k 10 120 docker compose -f docker-compose.cells.yml "${PROFILES[@]}" up -d --no-deps --wait --wait-timeout 60 "flow-store-$pool"
+            timeout -k 10 180 docker compose -f docker-compose.cells.yml "${PROFILES[@]}" up --pull never -d --no-deps --wait --wait-timeout 60 "flow-store-$pool"
           done
 
           # Record the pulled images' digests for GET /version (the gateway
@@ -785,8 +790,11 @@ jobs:
 
           # Bring up shared stores, non-skipped databases, and the gateway first,
           # without touching the cells or removing orphans yet.
-          timeout -k 10 120 docker compose -f docker-compose.cells.yml "${PROFILES[@]}" up -d --wait --wait-timeout 60 \
-            redis redis-aof-compactor "${DB_SVCS[@]}" gateway
+          if ! timeout -k 10 600 docker compose -f docker-compose.cells.yml "${PROFILES[@]}" up --pull never -d --wait --wait-timeout 60 \
+            redis redis-aof-compactor "${DB_SVCS[@]}" gateway; then
+            timeout -k 10 30 docker compose -f docker-compose.cells.yml "${PROFILES[@]}" ps || true
+            exit 1
+          fi
 
           # Roll cells one by one within each pool using `up -d -t 60 --wait`
           # (no `--no-deps`, so Compose < 2.29.3 keeps the same config hash):
@@ -817,7 +825,10 @@ jobs:
           # Remove any orphaned containers without recreating or starting any cell
           # (gateway has no depends_on, so omitting --no-deps never pulls cells in
           # and keeps gateway's config hash identical across Compose versions).
-          timeout -k 10 120 docker compose -f docker-compose.cells.yml "${PROFILES[@]}" up -d --remove-orphans --wait --wait-timeout 60 gateway
+          if ! timeout -k 10 600 docker compose -f docker-compose.cells.yml "${PROFILES[@]}" up --pull never -d --remove-orphans --wait --wait-timeout 60 gateway; then
+            timeout -k 10 30 docker compose -f docker-compose.cells.yml "${PROFILES[@]}" ps || true
+            exit 1
+          fi
 
           for pool in "${FLOWS_OFF[@]}"; do
             timeout -k 10 60 docker compose -f docker-compose.cells.yml --profile "flows-$pool" rm -sf "flow-store-$pool"
