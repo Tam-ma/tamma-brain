@@ -51,9 +51,12 @@ grep -q 'a cell move is running, start this deploy again afterwards' "$wf" || fa
 grep -q 'SAVED_ELSA_TAG_DESKTOP:' "$wf"                                    || fail "deploy-hetzner.yml missing SAVED_ELSA_TAG_DESKTOP"
 grep -q 'need >= 2\.24\.0' "$wf"                                           || fail "deploy-hetzner.yml Compose preflight not >= 2.24.0"
 grep -q 'pool_upgrade_accept_unclean_stop:' "$wf"                          || fail "deploy-hetzner.yml missing accept_unclean_stop"
+grep -q 'pool_upgrade_accept_unexpected_runs:' "$wf"                       || fail "deploy-hetzner.yml missing accept_unexpected_runs"
 grep -q 'invoke-pool-move.sh' "$wf"                                        || fail "deploy-hetzner.yml does not call invoke-pool-move.sh"
 grep -q 'apply-pool-pins.sh' "$wf"                                         || fail "deploy-hetzner.yml does not call apply-pool-pins.sh"
 grep -q 'POOLS_SKIPPED' "$wf"                                              || fail "deploy-hetzner.yml missing POOLS_SKIPPED"
+grep -q 'unexpected-runs.sh' "$invoke"                                     || fail "invoke-pool-move.sh missing unexpected-runs.sh upload"
+grep -q '9>&-' deploy/hetzner/unexpected-runs.sh                           || fail "unexpected-runs.sh missing 9>&-"
 
 # Point 3 structural check: every background launch in roll-cells.sh and upgrade-cell-pool.sh closes FD 9.
 grep -q '2>/dev/null 9>&- &' "$roll"    || fail "roll-cells.sh background docker events missing 9>&-"
@@ -155,7 +158,16 @@ cat > "$stub/u/stuck-runs.sh" <<'STUB'
 #!/usr/bin/env bash
 echo "stuck runs: $2 ${STUB_STUCK:-none}"
 STUB
-chmod +x "$stub/u/stuck-runs.sh"
+cat > "$stub/u/unexpected-runs.sh" <<'STUB'
+#!/usr/bin/env bash
+nb="${STUB_UNEXP_NB:-none}"
+db="${STUB_UNEXP_DB:-none}"
+echo "unexpected runs (non-brain): $2 ${nb}"
+echo "unexpected runs (disabled-brain): $2 ${db}"
+[ "$nb" = "none" ] && [ "$db" = "none" ] && exit 0
+exit 1
+STUB
+chmod +x "$stub/u/stuck-runs.sh" "$stub/u/unexpected-runs.sh"
 
 cat > "$stub/u/bin/curl" <<'STUB'
 #!/usr/bin/env bash
@@ -249,7 +261,8 @@ run_u() {
   local op_id="$1" action="$2"; shift 2
   printf '%s' "test-admin-secret" | env PATH="$stub/u/bin:$PATH" \
     OP_ID="$op_id" STUB_DIR="$stub/u" STUB_LOG="$stub/u/log" STATE_DIR="$stub/u/state" \
-    STUCK_RUNS_SCRIPT="$stub/u/stuck-runs.sh" MIN_FREE_MIB=1 DRAIN_WAIT=0 WAIT_TIMEOUT=2 \
+    STUCK_RUNS_SCRIPT="$stub/u/stuck-runs.sh" UNEXPECTED_RUNS_SCRIPT="$stub/u/unexpected-runs.sh" \
+    MIN_FREE_MIB=1 DRAIN_WAIT=0 WAIT_TIMEOUT=2 \
     "$@" bash "$upgrade" "$action" "$stub/u/docker-compose.cells.yml" -- desktop
 }
 
@@ -317,6 +330,8 @@ STUB
   if grep -q '/v1/admin/cells/drain' "$stub/u/log"; then fail "must NEVER call /drain"; fi
   grep -q '^compose up -d --wait --wait-timeout 2 desktop-cell-1 desktop-cell-2$' "$stub/u/log" || fail "did not start both cells together"
   grep -q '^POOL_MOVE_DONE action=upgrade pool=desktop tag=sha-next111$' <<<"$out" || fail "missing POOL_MOVE_DONE"
+  grep -qE '^>>> \[desktop\] pool closed duration \(upgrade\): [0-9]+s \(drain=[0-9]+s stop=[0-9]+s backup=[0-9]+s check=[0-9]+s db=[0-9]+s start_health=[0-9]+s reopen=[0-9]+s\)$' <<<"$out" \
+    || fail "missing per-phase closed duration line: $out"
   grep -q '^TAMMA_BRAIN_CELL_RESUME_UNCLAIMED=true$' "$stub/u/pool-desktop.env" || fail "pool-desktop.env not written"
   [ ! -f "$stub/u/state/move-desktop.env" ] && [ -f "$stub/u/state/done-desktop.env" ] || fail "move not renamed to done"
   : > "$stub/u/log"
@@ -399,6 +414,47 @@ STUB
   # shellcheck disable=SC1091
   bak_p1_after="$(. "$stub/u/state/done-desktop.env" && printf '%s' "$BACKUP_FILE")"
   [ "$bak_p1" = "$bak_p1_after" ] || fail "Point 1: fix-forward during reopening unexpectedly re-ran backup"
+
+  # 5g. Unexpected unfinished runs check (while stopped, after backup, before start):
+  #     - some of (a) non-brain stops move with cells stopped & backup kept, clear decision message
+  #     - some of (b) disabled-brain stops move; explicit ACCEPT_UNEXPECTED_RUNS=1 continues with same backup
+  #     - unknown (missing script) stops move; ACCEPT_UNEXPECTED_RUNS=1 continues
+  #     - reset_empty skips the check even when unexpected runs exist
+  : > "$stub/u/log"
+  rc=0; out="$(run_u op-unexp-a upgrade TARGET_IMAGE="ghcr.io/tam-ma/tamma-elsa:sha-next340" STUB_UNEXP_NB=some 2>&1)" || rc=$?
+  if [ "$rc" -eq 0 ] || ! grep -q "unexpected_runs" <<<"$out" || ! grep -q "pool_upgrade_accept_unexpected_runs=true" <<<"$out"; then
+    fail "unexpected non-brain runs did not stop with clear decision message: $out"
+  fi
+  grep -q '^unexpected runs (non-brain): desktop some$' <<<"$out" || fail "missing non-brain=some line"
+  grep -q '^unexpected runs (disabled-brain): desktop none$' <<<"$out" || fail "missing disabled-brain=none line"
+  if grep -q '^compose up ' "$stub/u/log"; then fail "started new cells despite unexpected non-brain runs"; fi
+  # shellcheck disable=SC1091
+  bak_unexp="$(. "$stub/u/state/move-desktop.env" && printf '%s' "$BACKUP_FILE")"
+  [ -n "$bak_unexp" ] && [ -f "$bak_unexp" ] || fail "backup was not kept when unexpected runs stopped move"
+
+  rc=0; out="$(run_u op-unexp-b upgrade TARGET_IMAGE="ghcr.io/tam-ma/tamma-elsa:sha-next340" STUB_UNEXP_DB=some 2>&1)" || rc=$?
+  if [ "$rc" -eq 0 ] || ! grep -q '^unexpected runs (disabled-brain): desktop some$' <<<"$out"; then
+    fail "unexpected disabled-brain runs did not stop move: $out"
+  fi
+  out="$(run_u op-unexp-acc upgrade TARGET_IMAGE="ghcr.io/tam-ma/tamma-elsa:sha-next340" STUB_UNEXP_DB=some ACCEPT_UNEXPECTED_RUNS=1 2>&1)" \
+    || fail "explicit ACCEPT_UNEXPECTED_RUNS=1 did not allow continuing: $out"
+  grep -q '^POOL_MOVE_DONE action=upgrade pool=desktop tag=sha-next340$' <<<"$out" || fail "missing POOL_MOVE_DONE after accepting unexpected runs"
+  # shellcheck disable=SC1091
+  bak_unexp_after="$(. "$stub/u/state/done-desktop.env" && printf '%s' "$BACKUP_FILE")"
+  [ "$bak_unexp" = "$bak_unexp_after" ] || fail "accepting unexpected runs created a second backup"
+
+  rc=0; out="$(run_u op-unexp-unk upgrade TARGET_IMAGE="ghcr.io/tam-ma/tamma-elsa:sha-next341" UNEXPECTED_RUNS_SCRIPT="$stub/nope.sh" 2>&1)" || rc=$?
+  if [ "$rc" -eq 0 ] || ! grep -q '^unexpected runs (non-brain): desktop unknown$' <<<"$out"; then
+    fail "missing unexpected-runs script did not stop with unknown: $out"
+  fi
+  out="$(run_u op-unexp-unk-acc upgrade TARGET_IMAGE="ghcr.io/tam-ma/tamma-elsa:sha-next341" UNEXPECTED_RUNS_SCRIPT="$stub/nope.sh" ACCEPT_UNEXPECTED_RUNS=1 2>&1)" \
+    || fail "ACCEPT_UNEXPECTED_RUNS=1 did not allow continuing past unknown: $out"
+  grep -q '^POOL_MOVE_DONE ' <<<"$out" || fail "missing POOL_MOVE_DONE after accepting unknown"
+
+  out="$(run_u op-unexp-reset reset_empty TARGET_IMAGE="ghcr.io/tam-ma/tamma-elsa:sha-next342" STUB_UNEXP_NB=some STUB_UNEXP_DB=some 2>&1)" \
+    || fail "reset_empty should skip unexpected-runs check: $out"
+  if grep -q '^unexpected runs ' <<<"$out"; then fail "reset_empty ran unexpected-runs check"; fi
+  grep -q '^POOL_MOVE_DONE action=reset_empty pool=desktop tag=sha-next342$' <<<"$out" || fail "reset_empty missing POOL_MOVE_DONE"
 
   # 5h. Restore from done file succeeds; backup retention keeps <= 2 and no .sha256 files exist.
   out="$(run_u op-rest restore 2>&1)" || fail "restore from done file failed: $out"

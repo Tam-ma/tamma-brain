@@ -9,17 +9,19 @@
 set -euo pipefail
 umask 077
 
-[ "$#" -eq 5 ] || { echo "usage: run-pool-move-remote.sh <op_id> <action> <pool> <image_tag_or_empty> <accept_unclean_stop>" >&2; exit 2; }
+[ "$#" -eq 5 ] || [ "$#" -eq 6 ] || { echo "usage: run-pool-move-remote.sh <op_id> <action> <pool> <image_tag_or_empty> <accept_unclean_stop> [accept_unexpected_runs]" >&2; exit 2; }
 OP_ID="$1"
 ACTION="$2"
 POOL="$3"
 IMAGE_TAG="$4"
 ACCEPT_UNCLEAN="$5"
+ACCEPT_UNEXPECTED="${6:-0}"
 
 [[ "$OP_ID" =~ ^[A-Za-z0-9._-]+$ ]] || { echo "invalid op_id" >&2; exit 2; }
 [[ "$ACTION" =~ ^(upgrade|restore|reset_empty)$ ]] || { echo "invalid action" >&2; exit 2; }
 [[ "$POOL" =~ ^(desktop|saas)$ ]] || { echo "invalid pool" >&2; exit 2; }
 [[ "$ACCEPT_UNCLEAN" =~ ^(0|1)$ ]] || { echo "invalid accept_unclean_stop" >&2; exit 2; }
+[[ "$ACCEPT_UNEXPECTED" =~ ^(0|1)$ ]] || { echo "invalid accept_unexpected_runs" >&2; exit 2; }
 
 STAGE_DIR="$(cd "$(dirname "$0")" && pwd)"
 cleanup_stage() { if [[ "$STAGE_DIR" == */.stage-* ]]; then rm -rf "$STAGE_DIR"; fi; }
@@ -72,4 +74,5 @@ exec env \
   TARGET_IMAGE="$TARGET_IMAGE" \
   STATE_DIR="$STATE_DIR" \
   ACCEPT_UNCLEAN_STOP="$ACCEPT_UNCLEAN" \
+  ACCEPT_UNEXPECTED_RUNS="$ACCEPT_UNEXPECTED" \
   bash "${STAGE_DIR}/upgrade-cell-pool.sh" "$ACTION" "${DEPLOY_DIR}/docker-compose.cells.yml" "${PROFILES[@]}" -- "$POOL"

@@ -214,6 +214,7 @@ section_done "2. seeded desktop runs & verified SaaS probe"
 # run-pool-move-remote.sh -> upgrade-cell-pool.sh).
 run_wrapper() {
   local op_id="$1" action="$2" tag="$3" accept="$4"; shift 4
+  local pool="${MOVE_POOL:-desktop}"
   env \
     ADMIN_TOKEN="$ADMIN_TOK" \
     SSH_BIN="${BIN_DIR}/ssh" \
@@ -233,7 +234,7 @@ run_wrapper() {
     WAIT_TIMEOUT=180 \
     "$@" \
     bash deploy/hetzner/invoke-pool-move.sh \
-      "$op_id" "$action" desktop "$tag" "$accept" "rehearsal@local" 22 "$SSH_DIR"
+      "$op_id" "$action" "$pool" "$tag" "$accept" "rehearsal@local" 22 "$SSH_DIR"
 }
 
 # Launch wrapper in its own process group (setsid), wait for exact kill point,
@@ -451,6 +452,84 @@ grep -q '^stuck runs: desktop unknown$' <<<"$miss_out" || { echo "::error::missi
 [ "$(find "$STATE_DIR" -maxdepth 1 -name 'elsa-desktop-*.pgdump.gz' | wc -l | tr -d ' ')" -le 2 ] \
   || { echo "::error::backup retention kept >2 backups" >&2; exit 1; }
 section_done "5. other-pool-closed refusal, unclean-stop, stuck-runs some/unknown, backup retention <=2"
+
+# 5b. Unexpected unfinished runs drills while stopped:
+#     (a) non-Brain legacy workflow (create-issues) stops upgrade, keeps backup, no names/IDs leaked
+#     (b) switched-off Brain flow (research) as child under an unfinished enabled parent stops upgrade;
+#         re-running with ACCEPT_UNEXPECTED_RUNS=1 continues and reopens!
+dc exec -T elsa-desktop-db psql -X -q -v ON_ERROR_STOP=1 -U elsa -d elsa <<'SQL'
+CREATE TEMP TABLE _tpl AS SELECT * FROM "Elsa"."WorkflowInstances" WHERE "Status" = 'Running' LIMIT 1;
+UPDATE _tpl SET "Id" = 'drill-nonbrain-1', "DefinitionId" = 'create-issues', "Status" = 'Running', "SubStatus" = 'Suspended', "ParentWorkflowInstanceId" = NULL;
+INSERT INTO "Elsa"."WorkflowInstances" SELECT * FROM _tpl;
+SQL
+rc=0; unexp_a="$(run_wrapper "rehearsal-unexp-a" upgrade "$NEW_TAG" 0 2>&1)" || rc=$?
+if [ "$rc" -eq 0 ] || ! grep -q '^unexpected runs (non-brain): desktop some$' <<<"$unexp_a" \
+   || ! grep -q '^unexpected runs (disabled-brain): desktop none$' <<<"$unexp_a" \
+   || ! grep -q 'pool_upgrade_accept_unexpected_runs=true' <<<"$unexp_a"; then
+  echo "::error::unexpected non-brain drill did not fail closed as expected" >&2; exit 1
+fi
+if grep -qE 'create-issues|drill-nonbrain-1' <<<"$unexp_a"; then
+  echo "::error::public log leaked non-brain workflow name or run ID" >&2; exit 1
+fi
+# Replace non-brain row with switched-off child ('research') under an unfinished enabled parent!
+dc exec -T elsa-desktop-db psql -X -q -v ON_ERROR_STOP=1 -U elsa -d elsa <<'SQL'
+DELETE FROM "Elsa"."WorkflowInstances" WHERE "Id" = 'drill-nonbrain-1';
+CREATE TEMP TABLE _tpl AS SELECT * FROM "Elsa"."WorkflowInstances" WHERE "Status" = 'Running' AND "ParentWorkflowInstanceId" IS NULL LIMIT 1;
+UPDATE _tpl SET "ParentWorkflowInstanceId" = "Id", "Id" = 'drill-disabled-child-1', "DefinitionId" = 'research', "Status" = 'Running', "SubStatus" = 'Suspended';
+INSERT INTO "Elsa"."WorkflowInstances" SELECT * FROM _tpl;
+SQL
+rc=0; unexp_b="$(run_wrapper "rehearsal-unexp-b" upgrade "$NEW_TAG" 0 2>&1)" || rc=$?
+if [ "$rc" -eq 0 ] || ! grep -q '^unexpected runs (non-brain): desktop none$' <<<"$unexp_b" \
+   || ! grep -q '^unexpected runs (disabled-brain): desktop some$' <<<"$unexp_b"; then
+  echo "::error::unexpected disabled-brain child drill did not fail closed as expected" >&2; exit 1
+fi
+if grep -qE 'research|drill-disabled-child-1' <<<"$unexp_b"; then
+  echo "::error::public log leaked disabled-brain workflow name or run ID" >&2; exit 1
+fi
+unexp_acc="$(run_wrapper "rehearsal-unexp-acc" upgrade "$NEW_TAG" 0 ACCEPT_UNEXPECTED_RUNS=1 2>&1)"
+grep -q "^POOL_MOVE_DONE action=upgrade pool=desktop tag=${NEW_TAG}$" <<<"$unexp_acc" \
+  || { echo "::error::explicit ACCEPT_UNEXPECTED_RUNS=1 did not complete upgrade" >&2; exit 1; }
+dc exec -T elsa-desktop-db psql -X -q -v ON_ERROR_STOP=1 -U elsa -d elsa \
+  -c "DELETE FROM \"Elsa\".\"WorkflowInstances\" WHERE \"Id\" = 'drill-disabled-child-1';" >/dev/null
+section_done "5b. unexpected unfinished runs: (a) non-brain & (b) switched-off child stopped move, explicit accept continued"
+
+# 5c. Clean uninterrupted timing measurements (upgrade + restore) for BOTH desktop and saas pools,
+#     plus saas pool (a) drill with an unfinished timer-started `hourly-analytics-rollup` workflow!
+check_timing_line() {
+  local pool="$1" action="$2" out="$3" line
+  line="$(grep -m1 -E "^>>> \[${pool}\] pool closed duration \(${action}\): [0-9]+s \(drain=[0-9]+s stop=[0-9]+s backup=[0-9]+s check=[0-9]+s db=[0-9]+s start_health=[0-9]+s reopen=[0-9]+s\)$" <<<"$out" || true)"
+  [ -n "$line" ] || { echo "::error::missing per-phase closed duration line for ${pool} ${action}" >&2; exit 1; }
+  echo "$line"
+}
+desk_upg_t="$(run_wrapper "rehearsal-time-desk-upg" upgrade "$NEW_TAG" 0 2>&1)"
+check_timing_line desktop upgrade "$desk_upg_t"
+desk_rest_t="$(run_wrapper "rehearsal-time-desk-rest" restore "" 0 2>&1)"
+check_timing_line desktop restore "$desk_rest_t"
+
+# SaaS pool: plant unfinished `hourly-analytics-rollup` -> must report non-brain=some & stop!
+dc exec -T elsa-saas-db psql -X -q -v ON_ERROR_STOP=1 -U elsa -d elsa <<'SQL'
+CREATE TEMP TABLE _tpl AS SELECT * FROM "Elsa"."WorkflowInstances" LIMIT 1;
+UPDATE _tpl SET "Id" = 'drill-saas-analytics-1', "DefinitionId" = 'hourly-analytics-rollup', "Status" = 'Running', "SubStatus" = 'Suspended', "ParentWorkflowInstanceId" = NULL;
+INSERT INTO "Elsa"."WorkflowInstances" SELECT * FROM _tpl;
+SQL
+rc=0; saas_unexp="$(MOVE_POOL=saas run_wrapper "rehearsal-saas-unexp" upgrade "$NEW_TAG" 0 2>&1)" || rc=$?
+if [ "$rc" -eq 0 ] || ! grep -q '^unexpected runs (non-brain): saas some$' <<<"$saas_unexp" \
+   || ! grep -q '^unexpected runs (disabled-brain): saas none$' <<<"$saas_unexp"; then
+  echo "::error::saas hourly-analytics-rollup drill did not fail closed with non-brain=some" >&2; exit 1
+fi
+if grep -qE 'hourly-analytics-rollup|drill-saas-analytics-1' <<<"$saas_unexp"; then
+  echo "::error::public log leaked saas analytics workflow name or run ID" >&2; exit 1
+fi
+# Clean up the synthetic row, finish saas upgrade & restore cleanly, and print per-phase timings for both!
+dc exec -T elsa-saas-db psql -X -q -v ON_ERROR_STOP=1 -U elsa -d elsa \
+  -c "DELETE FROM \"Elsa\".\"WorkflowInstances\" WHERE \"Id\" = 'drill-saas-analytics-1';" >/dev/null
+MOVE_POOL=saas run_wrapper "rehearsal-saas-unexp" upgrade "$NEW_TAG" 0 >/dev/null
+saas_upg_t="$(MOVE_POOL=saas run_wrapper "rehearsal-time-saas-upg" upgrade "$NEW_TAG" 0 2>&1)"
+check_timing_line saas upgrade "$saas_upg_t"
+saas_rest_t="$(MOVE_POOL=saas run_wrapper "rehearsal-time-saas-rest" restore "" 0 2>&1)"
+check_timing_line saas restore "$saas_rest_t"
+python3 tests/cell-upgrade/driver.py check-saas "$GATEWAY_URL" "$KEY_DIR" "$RUNS_JSON"
+section_done "5c. saas hourly-analytics-rollup blocked as (a), per-phase closed durations printed for desktop & saas (upgrade + restore)"
 
 # 6. Restore kill drills 6..8 (NO image tag typed in!):
 #    between_drop_and_create -> during_load -> after_one_registered (prove PHASE=reopening skips step 5!)

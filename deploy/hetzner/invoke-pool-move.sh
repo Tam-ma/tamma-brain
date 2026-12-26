@@ -21,6 +21,7 @@ SSH_DIR="$8"
 
 : "${ADMIN_TOKEN:?ADMIN_TOKEN is required}"
 RUN_ATTEMPT="${RUN_ATTEMPT:-${GITHUB_RUN_ATTEMPT:-1}}"
+ACCEPT_UNEXPECTED_RUNS="${ACCEPT_UNEXPECTED_RUNS:-0}"
 SSH_BIN="${SSH_BIN:-ssh}"
 SCP_BIN="${SCP_BIN:-scp}"
 REMOTE_DEPLOY_DIR="${REMOTE_DEPLOY_DIR:-/opt/tamma-brain/deploy}"
@@ -30,6 +31,7 @@ REMOTE_DEPLOY_DIR="${REMOTE_DEPLOY_DIR:-/opt/tamma-brain/deploy}"
 [[ "$ACTION" =~ ^(upgrade|restore|reset_empty)$ ]] || { echo "::error::Invalid pool_upgrade_action." >&2; exit 2; }
 [[ "$POOL" =~ ^(desktop|saas)$ ]] || { echo "::error::Invalid pool_upgrade_pool." >&2; exit 2; }
 [[ "$ACCEPT_UNCLEAN" =~ ^(0|1)$ ]] || { echo "::error::Invalid accept_unclean_stop." >&2; exit 2; }
+[[ "$ACCEPT_UNEXPECTED_RUNS" =~ ^(0|1)$ ]] || { echo "::error::Invalid accept_unexpected_runs." >&2; exit 2; }
 if [ "$ACTION" = "restore" ]; then
   if [ -n "$IMAGE_TAG" ]; then
     echo "::error::Do not provide pool_upgrade_image_tag for restore; restore uses the saved old image." >&2
@@ -58,13 +60,13 @@ trap cleanup_invoke EXIT
 
 "$SSH_BIN" -p "$SSH_PORT" "${COMMON_SSH_OPTS[@]}" -o ConnectTimeout=15 "$TARGET" \
   "mkdir -p '${STAGE_DIR}' && chmod 700 '${STAGE_DIR}'" </dev/null
-for f in deploy/hetzner/upgrade-cell-pool.sh deploy/hetzner/run-pool-move-remote.sh deploy/docker-compose.cells.yml deploy/hetzner/stuck-runs.sh; do
+for f in deploy/hetzner/upgrade-cell-pool.sh deploy/hetzner/run-pool-move-remote.sh deploy/docker-compose.cells.yml deploy/hetzner/stuck-runs.sh deploy/hetzner/unexpected-runs.sh; do
   "$SCP_BIN" -P "$SSH_PORT" "${COMMON_SSH_OPTS[@]}" "$f" "${TARGET}:${STAGE_DIR}/$(basename "$f")"
 done
 
 rc=0
 printf '%s' "$ADMIN_TOKEN" | "$SSH_BIN" -p "$SSH_PORT" "${COMMON_SSH_OPTS[@]}" -o ConnectTimeout=15 "$TARGET" \
-  "bash '${STAGE_DIR}/run-pool-move-remote.sh' '${OP_ID}' '${ACTION}' '${POOL}' '${IMAGE_TAG}' '${ACCEPT_UNCLEAN}'" \
+  "bash '${STAGE_DIR}/run-pool-move-remote.sh' '${OP_ID}' '${ACTION}' '${POOL}' '${IMAGE_TAG}' '${ACCEPT_UNCLEAN}' '${ACCEPT_UNEXPECTED_RUNS}'" \
   | tee "$out_file" || rc=$?
 
 if [ "$rc" -ne 0 ]; then

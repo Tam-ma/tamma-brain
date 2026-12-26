@@ -227,6 +227,8 @@ jobs:
           DOCKER_CONFIG="$dir" scripts/test-roll-cells.sh --docker
       - name: Stuck-run check after new cells are healthy
         run: scripts/test-stuck-runs.sh --postgres
+      - name: Unexpected unfinished runs check (non-brain & disabled-brain)
+        run: scripts/test-unexpected-runs.sh --postgres
       - name: Whole-pool cell move script & wiring (stub + structural)
         run: scripts/test-upgrade-cell-pool.sh
 
