@@ -4671,6 +4671,20 @@ impl ElsaCellBackend {
         self.engine.tokens().seal(&claims)
     }
 
+    /// Read-only lookup of the cell id a `continue` call is pinned to, so a
+    /// closed-pool wait can wait for that run's own cell before consuming
+    /// `continue_limiter`. Returns `None` if the run is already terminal,
+    /// unknown, or unreadable (leaving `continue_run` to handle it normally).
+    pub fn continue_pinned_cell(&self, ctx: &AuthContext, run_id: Uuid) -> Option<String> {
+        let scope = *run_id.as_bytes();
+        if self.positions.terminal(&scope).ok().flatten().is_some() {
+            return None;
+        }
+        let head = self.positions.head(&scope).ok()??;
+        let claims = self.engine.open_for_seat(ctx, &head.token).ok()?;
+        claims.cell_id
+    }
+
     /// The seat goes on with a run, root or child, under a new token: at the
     /// step, question or children the cell says it is at. The run does not
     /// move. From here on every older token of it is refused, and with it

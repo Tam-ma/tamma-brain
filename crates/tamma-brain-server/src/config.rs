@@ -413,6 +413,7 @@ impl ServerConfig {
             max_waiters: parse_closed_pool_max_waiters(
                 var("TAMMA_BRAIN_CLOSED_POOL_MAX_WAITERS").as_deref(),
             )?,
+            ..ClosedPoolWaitConfig::default()
         };
 
         let github_store: Arc<dyn tamma_brain_core::github::GitHubStore> = match &redis {

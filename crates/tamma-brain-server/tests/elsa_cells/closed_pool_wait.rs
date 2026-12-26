@@ -6,8 +6,16 @@
 
 use std::future::Future;
 
-use tamma_brain_core::limits::AnomalyConfig;
-use tamma_brain_protocol::IDEMPOTENT_REPLAY_HEADER;
+use axum::{
+    body::{Body, Bytes},
+    http::Request,
+};
+use futures_util::stream;
+use tamma_brain_core::{
+    auth::{client as auth_client, SeatClaims},
+    limits::{AnomalyConfig, RateConfig},
+};
+use tamma_brain_protocol::{DPOP_HEADER, IDEMPOTENT_REPLAY_HEADER};
 use tamma_brain_server::state::ClosedPoolWaitConfig;
 
 use super::*;
@@ -34,6 +42,7 @@ async fn topology_wait(
             closed_pool_wait: ClosedPoolWaitConfig {
                 max_wait: Duration::from_secs(wait_secs),
                 max_waiters,
+                ..ClosedPoolWaitConfig::default()
             },
             ..Options::default()
         },
@@ -144,10 +153,10 @@ fn start_body(workflow: &str, cid: Option<&str>) -> Value {
 async fn reopened_while_waiting_succeeds_for_all_routes() {
     let t = topology_wait(&["d-1"], &["s-1"], 45, 32).await;
     let d =
-        t.h.client_on("tenant-all", "seat-all", CellPool::Desktop)
+        t.h.client_on("tenant-all", "seat-all-d", CellPool::Desktop)
             .await;
     let s =
-        t.h.client_on("tenant-all", "seat-all", CellPool::Saas)
+        t.h.client_on("tenant-all", "seat-all-s", CellPool::Saas)
             .await;
 
     // 1. `start` waits when all cells in the pool are draining (and SaaS is unaffected).
@@ -295,6 +304,7 @@ async fn time_runs_out_returns_503_without_consuming_quotas_or_idempotency() {
             closed_pool_wait: ClosedPoolWaitConfig {
                 max_wait: Duration::from_secs(45),
                 max_waiters: 16,
+                ..ClosedPoolWaitConfig::default()
             },
             ..Options::default()
         },
@@ -475,6 +485,7 @@ async fn client_hangup_ends_wait_and_frees_slot() {
             closed_pool_wait: ClosedPoolWaitConfig {
                 max_wait: Duration::from_secs(45),
                 max_waiters: 1,
+                ..ClosedPoolWaitConfig::default()
             },
             ..Options::default()
         },
@@ -569,6 +580,26 @@ async fn shutdown_ends_all_waits_with_503() {
     assert_cell_unavailable(&after_sd, "open after shutdown");
     assert_eq!(t.h.state.closed_pool_wait.active_waiters(), 0);
     assert_eq!(t.desktop[0].hits_on(PATH_START).len(), 0);
+
+    // Shutdown signalled when zero waiters are listening (`send_replace(true)`)
+    // must still prevent a later request from waiting 45 s.
+    let t2 = topology_wait(&["d-1"], &["s-1"], 45, 8).await;
+    let d2 =
+        t2.h.client_on("tenant-sd2", "seat-sd2", CellPool::Desktop)
+            .await;
+    close_desktop_offline(&t2);
+    assert_eq!(t2.h.state.closed_pool_wait.active_waiters(), 0);
+    t2.h.state.begin_shutdown();
+    tokio::time::pause();
+    let started_at = tokio::time::Instant::now();
+    let r_after = d2.post(ACTIVE, json!({})).await;
+    let elapsed = started_at.elapsed();
+    tokio::time::resume();
+    assert_cell_unavailable(&r_after, "arrival after shutdown with no prior waiters");
+    assert!(
+        elapsed < Duration::from_secs(1),
+        "must not wait after shutdown, elapsed {elapsed:?}"
+    );
 }
 
 /// Sending the exact same request twice while the first is still waiting must
@@ -667,5 +698,406 @@ async fn same_request_sent_twice_while_waiting_runs_once_via_idempotency_store()
         t.desktop[0].hits_on(PATH_RESPOND).len(),
         1,
         "cell must receive respond only once"
+    );
+}
+
+/// A pinned request stays waiting for its own pinned cell even when another
+/// cell in the pool opens first, while a free request (`/active`) wakes on the
+/// first open cell. If the pinned cell never comes back within the wait budget,
+/// the pinned request times out with 503.
+#[tokio::test]
+async fn pinned_request_waits_for_its_own_cell_while_free_request_wakes_on_first() {
+    let t = topology_wait(&["d-1", "d-2"], &["s-1"], 45, 16).await;
+    let d =
+        t.h.client_on("tenant-pin", "seat-pin", CellPool::Desktop)
+            .await;
+
+    let started = d.start_v2("single-issue-cycle").await;
+    assert_eq!(started.status, StatusCode::OK, "{}", started.body);
+    let mut cur = Cursor::from_start(&started);
+    let (pinned_idx, other_idx) = if !t.desktop[0].hits_on(PATH_START).is_empty() {
+        (0, 1)
+    } else {
+        (1, 0)
+    };
+
+    // Close the whole pool; send a pinned `next-step` and a free `/active`.
+    close_desktop_offline(&t);
+    tokio::time::pause();
+    let (stepped, active, ()) = tokio::join!(
+        d.next(&cur.run_token, cur.step_seq, &cur.stage, receipt(&["plan"])),
+        d.post(ACTIVE, json!({})),
+        async {
+            wait_for_waiters(&t.h, 2).await;
+            tokio::time::advance(Duration::from_secs(15)).await;
+            t.h.advance(15_000);
+            // Resume before reopening `other` so `/active` talks to MockCell on real time.
+            tokio::time::resume();
+            t.h.state
+                .cells
+                .register_cell(&t.desktop[other_idx].registration())
+                .expect("reopen other");
+            // Wait until `/active` finishes; the pinned `next-step` must stay parked.
+            for _ in 0..1_000 {
+                if t.h.state.closed_pool_wait.active_waiters() == 1 {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+            assert_eq!(
+                t.h.state.closed_pool_wait.active_waiters(),
+                1,
+                "pinned request must keep waiting for its own cell"
+            );
+            // Now bring the pinned cell back.
+            t.h.state
+                .cells
+                .register_cell(&t.desktop[pinned_idx].registration())
+                .expect("reopen pinned");
+        }
+    );
+    assert_eq!(active.status, StatusCode::OK, "active: {}", active.body);
+    assert_eq!(
+        stepped.status,
+        StatusCode::OK,
+        "pinned next-step: {}",
+        stepped.body
+    );
+    assert_eq!(cur.apply(&stepped), "execute");
+    assert_eq!(t.h.state.closed_pool_wait.active_waiters(), 0);
+
+    // If only `other` reopens and the pinned cell never returns within 45 s,
+    // the pinned request times out with 503.
+    close_desktop_offline(&t);
+    tokio::time::pause();
+    let (timed_out, ()) = tokio::join!(
+        d.next(
+            &cur.run_token,
+            cur.step_seq,
+            &cur.stage,
+            receipt(&["patch"])
+        ),
+        async {
+            wait_for_waiters(&t.h, 1).await;
+            tokio::time::advance(Duration::from_secs(15)).await;
+            t.h.state
+                .cells
+                .register_cell(&t.desktop[other_idx].registration())
+                .expect("reopen other only");
+            tokio::task::yield_now().await;
+            assert_eq!(t.h.state.closed_pool_wait.active_waiters(), 1);
+            tokio::time::advance(Duration::from_secs(30)).await;
+        }
+    );
+    tokio::time::resume();
+    assert_cell_unavailable(&timed_out, "pinned cell never returned");
+}
+
+/// Authorization is re-checked after an actual wait (revoked device or expired
+/// bearer is rejected with 401 before calling the cell) without consuming a
+/// second rate-limit token or DPoP proof.
+#[tokio::test]
+async fn revoked_device_and_expired_bearer_are_rejected_after_waiting() {
+    // 1. Device revoked during the wait -> 401, cell never called.
+    let t = topology_wait(&["d-1"], &["s-1"], 45, 16).await;
+    let d =
+        t.h.client_on("tenant-rev", "seat-rev", CellPool::Desktop)
+            .await;
+    close_desktop_offline(&t);
+    tokio::time::pause();
+    let (r_rev, ()) = tokio::join!(
+        d.post(START, start_body("single-issue-cycle", Some("cid-rev"))),
+        async {
+            wait_for_waiters(&t.h, 1).await;
+            assert!(t
+                .h
+                .state
+                .auth
+                .devices
+                .revoke("tenant-rev", "seat-rev", &d.device_id));
+            tokio::time::resume();
+            reopen_desktop(&t);
+        }
+    );
+    assert_eq!(r_rev.status, StatusCode::UNAUTHORIZED, "{}", r_rev.body);
+    assert_eq!(t.desktop[0].hits_on(PATH_START).len(), 0);
+
+    // 2. Seat bearer expires during the wait -> 401, cell never called.
+    let base =
+        t.h.client_on("tenant-exp", "seat-exp", CellPool::Desktop)
+            .await;
+    let now_s = t.h.now() / 1_000;
+    let short_bearer = auth_client::mint_seat_jwt(
+        &t.h.issuer,
+        "test-kid",
+        &SeatClaims {
+            iss: "tamma-id".into(),
+            aud: "tamma-brain".into(),
+            sub: "seat-exp".into(),
+            tid: "tenant-exp".into(),
+            exp: now_s + 10,
+            iat: now_s,
+            nbf: None,
+            seat_tier: SeatTier::Pro,
+            tamma_ai_enabled: true,
+            cnf: None,
+            surface: CellPool::Desktop,
+            test_seat: false,
+        },
+    );
+    let short = Client {
+        h: base.h,
+        bearer: short_bearer,
+        device: base.device.clone(),
+        device_id: base.device_id.clone(),
+    };
+    close_desktop_offline(&t);
+    let r_exp = hold_then_reopen(
+        &t,
+        20,
+        short.post(START, start_body("single-issue-cycle", Some("cid-exp"))),
+    )
+    .await;
+    assert_eq!(r_exp.status, StatusCode::UNAUTHORIZED, "{}", r_exp.body);
+    assert_eq!(t.desktop[0].hits_on(PATH_START).len(), 0);
+
+    // 3. Valid wait does not spend a second rate-limit token (burst = 2: 1 for
+    //    device registration, 1 for the waiting `start`).
+    let t_rl = topology_opts(
+        &["d-1"],
+        &["s-1"],
+        None,
+        true,
+        Options {
+            rate: RateConfig {
+                burst: 2,
+                per_second: 0.000_1,
+            },
+            closed_pool_wait: ClosedPoolWaitConfig {
+                max_wait: Duration::from_secs(45),
+                max_waiters: 8,
+                ..ClosedPoolWaitConfig::default()
+            },
+            ..Options::default()
+        },
+    )
+    .await;
+    let d_rl = t_rl
+        .h
+        .client_on("tenant-rl", "seat-rl", CellPool::Desktop)
+        .await;
+    close_desktop_offline(&t_rl);
+    let r_ok = hold_then_reopen(
+        &t_rl,
+        20,
+        d_rl.post(START, start_body("single-issue-cycle", Some("cid-rl"))),
+    )
+    .await;
+    assert_eq!(r_ok.status, StatusCode::OK, "{}", r_ok.body);
+}
+
+/// A step token with 1 s left that waits 30 s is rejected with 401
+/// `run_token_expired` after the lock and replay lookup, whereas a stored
+/// replay for an expired token still returns 200.
+#[tokio::test]
+async fn step_token_expiring_during_wait_is_rejected_while_stored_replay_succeeds() {
+    let t = topology_wait(&["d-1"], &["s-1"], 45, 16).await;
+    let d =
+        t.h.client_on("tenant-tok", "seat-tok", CellPool::Desktop)
+            .await;
+
+    // 1. Step token expires while waiting -> 401 run_token_expired, cell not called.
+    let started = d.start_v2("single-issue-cycle").await;
+    assert_eq!(started.status, StatusCode::OK, "{}", started.body);
+    let cur = Cursor::from_start(&started);
+    // Advance to 1 s before the 1-hour step TTL; refresh seat bearer so only
+    // the step token expires during the 30 s wait.
+    t.h.advance(3_599_000);
+    let d = d.refreshed();
+
+    close_desktop_offline(&t);
+    let expired = hold_then_reopen(
+        &t,
+        30,
+        d.next(&cur.run_token, cur.step_seq, &cur.stage, receipt(&["plan"])),
+    )
+    .await;
+    assert_eq!(expired.status, StatusCode::UNAUTHORIZED, "{}", expired.body);
+    assert_eq!(
+        expired.body["code"], "run_token_expired",
+        "{}",
+        expired.body
+    );
+    assert_eq!(t.desktop[0].hits_on(PATH_NEXT_STEP).len(), 0);
+
+    // 2. Stored replay still answers 200 even after the step token expires.
+    let started2 = d.start_v2("single-issue-cycle").await;
+    assert_eq!(started2.status, StatusCode::OK, "{}", started2.body);
+    let cur2 = Cursor::from_start(&started2);
+    t.h.advance(3_599_000);
+    let d = d.refreshed();
+    let first = d
+        .next(
+            &cur2.run_token,
+            cur2.step_seq,
+            &cur2.stage,
+            receipt(&["plan"]),
+        )
+        .await;
+    assert_eq!(first.status, StatusCode::OK, "{}", first.body);
+    t.h.advance(30_000);
+    let d = d.refreshed();
+    let replay = d
+        .next(
+            &cur2.run_token,
+            cur2.step_seq,
+            &cur2.stage,
+            receipt(&["plan"]),
+        )
+        .await;
+    assert_eq!(replay.status, StatusCode::OK, "{}", replay.body);
+    assert!(replay.headers.get(IDEMPOTENT_REPLAY_HEADER).is_some());
+    assert_eq!(replay.raw, first.raw);
+}
+
+/// One seat cannot fill all waiting places of its pool, and one closed pool
+/// cannot use up the other pool's waiting places.
+#[tokio::test]
+async fn per_seat_and_per_pool_waiter_limits_are_isolated() {
+    // 1. Per-seat cap (2 per seat, 8 per pool): seat A's 3rd request fails
+    //    immediately while seat B still waits and succeeds.
+    let t = topology_opts(
+        &["d-1"],
+        &["s-1"],
+        None,
+        true,
+        Options {
+            closed_pool_wait: ClosedPoolWaitConfig {
+                max_wait: Duration::from_secs(45),
+                max_waiters: 8,
+                max_waiters_per_seat: 2,
+            },
+            ..Options::default()
+        },
+    )
+    .await;
+    let seat_a =
+        t.h.client_on("tenant-cap", "seat-a", CellPool::Desktop)
+            .await;
+    let seat_b =
+        t.h.client_on("tenant-cap", "seat-b", CellPool::Desktop)
+            .await;
+    close_desktop_offline(&t);
+
+    tokio::time::pause();
+    let (a1, a2, a3_and_b) = tokio::join!(
+        seat_a.post(ACTIVE, json!({})),
+        seat_a.post(OPEN, json!({})),
+        async {
+            wait_for_waiters(&t.h, 2).await;
+            let a3 = seat_a.post(ACTIVE, json!({})).await;
+            // Seat B still gets a waiting slot.
+            let (b1, ()) = tokio::join!(seat_b.post(ACTIVE, json!({})), async {
+                wait_for_waiters(&t.h, 3).await;
+                tokio::time::resume();
+                reopen_desktop(&t);
+            });
+            (a3, b1)
+        }
+    );
+    assert_cell_unavailable(&a3_and_b.0, "seat A above per-seat limit");
+    assert_eq!(a1.status, StatusCode::OK, "a1: {}", a1.body);
+    assert_eq!(a2.status, StatusCode::OK, "a2: {}", a2.body);
+    assert_eq!(a3_and_b.1.status, StatusCode::OK, "b1: {}", a3_and_b.1.body);
+
+    // 2. Per-pool cap (2 per pool): filling Desktop's 2 slots leaves SaaS's
+    //    slots untouched when SaaS is also closed.
+    let t2 = topology_opts(
+        &["d-1"],
+        &["s-1"],
+        None,
+        true,
+        Options {
+            closed_pool_wait: ClosedPoolWaitConfig {
+                max_wait: Duration::from_secs(45),
+                max_waiters: 2,
+                max_waiters_per_seat: 2,
+            },
+            ..Options::default()
+        },
+    )
+    .await;
+    let d =
+        t2.h.client_on("tenant-pool", "seat-d", CellPool::Desktop)
+            .await;
+    let s =
+        t2.h.client_on("tenant-pool", "seat-s", CellPool::Saas)
+            .await;
+    close_desktop_offline(&t2);
+    t2.h.state.cells.set_offline("s-1").expect("offline saas");
+
+    tokio::time::pause();
+    let (d1, d2, (d3, s1)) =
+        tokio::join!(d.post(ACTIVE, json!({})), d.post(OPEN, json!({})), async {
+            wait_for_waiters(&t2.h, 2).await;
+            assert_eq!(
+                t2.h.state
+                    .closed_pool_wait
+                    .active_waiters_in(CellPool::Desktop),
+                2
+            );
+            let d3 = d.post(ACTIVE, json!({})).await;
+            let (s1, ()) = tokio::join!(s.post(ACTIVE, json!({})), async {
+                wait_for_waiters(&t2.h, 3).await;
+                assert_eq!(
+                    t2.h.state
+                        .closed_pool_wait
+                        .active_waiters_in(CellPool::Saas),
+                    1
+                );
+                tokio::time::resume();
+                reopen_desktop(&t2);
+                t2.h.state
+                    .cells
+                    .register_cell(&t2.saas[0].registration())
+                    .expect("reopen saas");
+            });
+            (d3, s1)
+        });
+    assert_cell_unavailable(&d3, "desktop pool full");
+    assert_eq!(d1.status, StatusCode::OK, "d1: {}", d1.body);
+    assert_eq!(d2.status, StatusCode::OK, "d2: {}", d2.body);
+    assert_eq!(s1.status, StatusCode::OK, "s1: {}", s1.body);
+}
+
+/// Normal traffic on an open pool keeps its 10 s execution timeout even when
+/// closed-pool waiting is enabled at 45 s.
+#[tokio::test]
+async fn normal_traffic_keeps_10s_timeout_when_pool_is_open() {
+    let t = topology_wait(&["d-1"], &["s-1"], 45, 16).await;
+    let d =
+        t.h.client_on("tenant-tmo", "seat-tmo", CellPool::Desktop)
+            .await;
+    let path = "/v1/workflows/next-step";
+    let never = Body::from_stream(stream::pending::<Result<Bytes, std::io::Error>>());
+    let req = Request::builder()
+        .method(Method::POST)
+        .uri(path)
+        .header("authorization", format!("Bearer {}", d.bearer))
+        .header("content-type", "application/json")
+        .header(DPOP_HEADER, d.proof("POST", path))
+        .body(never)
+        .expect("request");
+    tokio::time::pause();
+    let started_at = tokio::time::Instant::now();
+    let r = tokio::time::timeout(Duration::from_secs(20), t.h.send(req))
+        .await
+        .expect("normal 10 s timeout must fire well before 20 s");
+    let elapsed = started_at.elapsed();
+    tokio::time::resume();
+    assert_eq!(r.status, StatusCode::REQUEST_TIMEOUT);
+    assert!(
+        elapsed >= Duration::from_secs(10) && elapsed < Duration::from_secs(15),
+        "expected ~10 s timeout, got {elapsed:?}"
     );
 }

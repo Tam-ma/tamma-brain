@@ -3,7 +3,7 @@
 use std::{sync::Arc, time::Duration};
 
 use axum::{
-    extract::{DefaultBodyLimit, Request, State},
+    extract::{DefaultBodyLimit, Extension, Request, State},
     http::{header, HeaderMap, HeaderName, HeaderValue, Method, StatusCode, Uri},
     middleware,
     response::{IntoResponse, Response},
@@ -45,9 +45,9 @@ use tamma_brain_protocol::github as gh;
 use crate::{
     admin,
     error::ApiError,
-    extract::{Admin, Authed, RevokeCaller, SeatGate, WireJson},
+    extract::{Admin, Authed, RevokeCaller, SeatGate, WaitAuthed, WireJson},
     github, metrics,
-    state::AppState,
+    state::{AppState, WaitDeadline, ROUTE_EXEC_TIMEOUT},
 };
 
 /// Timeout of `POST /v1/seats/erase`: room for the Redis work plus the cells'
@@ -56,7 +56,6 @@ use crate::{
 pub const ERASE_ROUTE_TIMEOUT: Duration = Duration::from_secs(20);
 
 pub fn build_router(state: AppState) -> Router {
-    let wait_timeout = Duration::from_secs(10) + state.closed_pool_wait.max_wait();
     let pool_wait_api = Router::new()
         .route("/v1/workflows/start", post(start_run))
         .route("/v1/workflows/next-step", post(next_step))
@@ -67,9 +66,9 @@ pub fn build_router(state: AppState) -> Router {
         .route("/v1/workflows/continue", post(continue_run))
         .route("/v1/workflows/cancel", post(cancel_run))
         .layer(DefaultBodyLimit::max(MAX_BODY_BYTES))
-        .layer(TimeoutLayer::with_status_code(
-            StatusCode::REQUEST_TIMEOUT,
-            wait_timeout,
+        .layer(middleware::from_fn_with_state(
+            state.clone(),
+            wait_aware_timeout,
         ));
     let seat_api = Router::new()
         .route("/v1/devices/register", post(register_device))
@@ -149,7 +148,7 @@ pub fn build_router(state: AppState) -> Router {
         .merge(ops)
         .layer(TimeoutLayer::with_status_code(
             StatusCode::REQUEST_TIMEOUT,
-            Duration::from_secs(10),
+            ROUTE_EXEC_TIMEOUT,
         ))
         .merge(pool_wait_api)
         .merge(github_api)
@@ -178,6 +177,105 @@ pub fn build_router(state: AppState) -> Router {
         // on every answer (tests/gateway_capabilities.rs).
         .layer(middleware::from_fn_with_state(takes, list_capabilities))
         .with_state(state)
+}
+
+/// Keeps the 10 s execution timeout for normal traffic and adds only the time
+/// actually spent waiting for a closed pool, capped below Desktop's 60 s
+/// timeout ([`crate::state::MAX_WAIT_ROUTE_TIMEOUT`]).
+async fn wait_aware_timeout(
+    State(st): State<AppState>,
+    mut req: Request,
+    next: middleware::Next,
+) -> Response {
+    let (deadline, mut rx) =
+        WaitDeadline::new(tokio::time::Instant::now(), st.closed_pool_wait.max_wait());
+    req.extensions_mut().insert(deadline);
+    let run = next.run(req);
+    tokio::pin!(run);
+    let sleep = tokio::time::sleep_until(*rx.borrow_and_update());
+    tokio::pin!(sleep);
+    let mut watch_open = true;
+    loop {
+        tokio::select! {
+            resp = &mut run => return resp,
+            () = &mut sleep => return StatusCode::REQUEST_TIMEOUT.into_response(),
+            changed = rx.changed(), if watch_open => {
+                match changed {
+                    Ok(()) => sleep.as_mut().reset(*rx.borrow_and_update()),
+                    Err(_) => watch_open = false,
+                }
+            }
+        }
+    }
+}
+
+/// Run-token expiry check paired with [`check_after_wait`].
+enum WaitTokenCheck<'a> {
+    None,
+    Step(&'a tamma_brain_core::token::RunClaims),
+    Resume(&'a tamma_brain_core::token::RunClaims),
+}
+
+/// Re-check authorization (bearer expiry + device still active, without
+/// consuming a second rate-limit token or DPoP proof) and, when supplied,
+/// run-token expiry after an actual closed-pool wait.
+///
+/// For [`WaitTokenCheck::Step`], returns `Ok(Some(ended))` when the token
+/// expired during the wait and the run already has a recorded ending.
+fn check_after_wait(
+    st: &AppState,
+    auth: &WaitAuthed,
+    token: WaitTokenCheck<'_>,
+    now: u64,
+) -> Result<Option<Response>, ApiError> {
+    if auth.bearer_exp_ms <= now {
+        st.metrics.auth_failure();
+        return Err(CoreError::Unauthorized("bearer expired").into());
+    }
+    if st
+        .auth
+        .devices
+        .get(&auth.ctx.tenant_id, &auth.ctx.seat_id, &auth.ctx.device_id)
+        .is_none()
+    {
+        st.metrics.auth_failure();
+        return Err(CoreError::Unauthorized("unknown device").into());
+    }
+    match token {
+        WaitTokenCheck::None => {}
+        WaitTokenCheck::Step(claims) => {
+            if let Err(e) = tamma_brain_core::engine::Engine::check_step_expiry(claims, now) {
+                if let Some(ended) = recorded_ending(st, claims)? {
+                    return Ok(Some(ended));
+                }
+                return Err(e.into());
+            }
+        }
+        WaitTokenCheck::Resume(claims) => {
+            tamma_brain_core::engine::Engine::check_resume_expiry(
+                claims,
+                now,
+                st.backend.run_ttl_ms(),
+            )?;
+        }
+    }
+    Ok(None)
+}
+
+async fn wait_pool(
+    st: &AppState,
+    pool: tamma_brain_protocol::CellPool,
+    need: PoolNeed<'_>,
+    seat_key: &str,
+    deadline: Option<&WaitDeadline>,
+) -> Result<bool, ApiError> {
+    match st.wait_for_pool(pool, need, seat_key, deadline).await {
+        Ok(waited) => Ok(waited),
+        Err(e) => {
+            cell_failure(st, &e);
+            Err(e.into())
+        }
+    }
 }
 
 /// Adds [`GATEWAY_CAPABILITIES_HEADER`] to every answer under
@@ -764,10 +862,12 @@ async fn workflow_catalog(
 
 async fn start_run(
     State(st): State<AppState>,
-    Authed(ctx): Authed,
+    auth: WaitAuthed,
+    deadline: Option<Extension<WaitDeadline>>,
     headers: HeaderMap,
     WireJson(mut req): WireJson<StartRunRequest>,
 ) -> Result<Response, ApiError> {
+    let ctx = &auth.ctx;
     let mut now = st.now();
     let seat = ctx.seat_key();
     negotiate(&headers, &mut req)?;
@@ -810,19 +910,29 @@ async fn start_run(
         }
         None => None,
     };
-    if let Err(e) = st.wait_for_pool(ctx.pool, PoolNeed::Active).await {
-        cell_failure(&st, &e);
-        return Err(e.into());
-    }
-    now = st.now();
-    // Serialize concurrent callers with the same client_request_id (e.g. a
-    // retry sent while the first waited for a closed pool) so the first runs
-    // and caches its answer and the second replays it from the 15-minute
-    // idempotency store without starting a second run on the cell.
-    let _inflight = match idem {
-        Some((key, fp)) => {
-            let guard = st.inflight.lock(key).await;
-            now = st.now();
+    let waited = wait_pool(
+        &st,
+        ctx.pool,
+        PoolNeed::Active,
+        &seat,
+        deadline.as_ref().map(|Extension(d)| d),
+    )
+    .await?;
+    // Serialize concurrent callers with the same client_request_id within one
+    // gateway (e.g. a retry sent while the first waited for a closed pool) so
+    // the first caches its answer and the second replays it without starting a
+    // second run on the cell.
+    let (_inflight, contended) = match idem {
+        Some((key, _)) => {
+            let (g, c) = st.inflight.lock(key).await;
+            (Some(g), c)
+        }
+        None => (None, false),
+    };
+    if waited || contended {
+        now = st.now();
+        check_after_wait(&st, &auth, WaitTokenCheck::None, now)?;
+        if let Some((key, fp)) = idem {
             match st.idem.lookup(&key, &fp, now) {
                 IdemOutcome::Hit(body) => {
                     st.metrics.idempotent_replay();
@@ -835,16 +945,15 @@ async fn start_run(
                     )
                     .into())
                 }
-                IdemOutcome::Miss => Some(guard),
+                IdemOutcome::Miss => {}
             }
         }
-        None => None,
-    };
+    }
     // Dummy-run harvesting detection.
     signal(&st, &seat, Signal::RunStarted, now)?;
     let resp = st
         .backend
-        .start(&ctx, &req, now)
+        .start(ctx, &req, now)
         .await
         .inspect_err(|e| cell_failure(&st, e))?;
     st.backend.note_heads(&resp.run_token, &[])?;
@@ -1016,10 +1125,12 @@ fn note_heads(
 
 async fn next_step(
     State(st): State<AppState>,
-    Authed(ctx): Authed,
+    auth: WaitAuthed,
+    deadline: Option<Extension<WaitDeadline>>,
     headers: HeaderMap,
     WireJson(req): WireJson<NextStepRequest>,
 ) -> Result<Response, ApiError> {
+    let ctx = &auth.ctx;
     let mut now = st.now();
     let declared = declared_capabilities(&headers)?;
     let seat = seat_key(&ctx.tenant_id, &ctx.seat_id);
@@ -1029,7 +1140,7 @@ async fn next_step(
     // no request id): the same receipt for the same step, sent again within
     // the replay window, is the same operation, and its answer is served
     // even when the token has since expired (the answer was lost).
-    let claims = match st.engine.open_bound_unchecked_expiry(&ctx, &req.run_token) {
+    let claims = match st.engine.open_bound_unchecked_expiry(ctx, &req.run_token) {
         Ok(c) => c,
         Err(e) => {
             if matches!(
@@ -1086,40 +1197,54 @@ async fn next_step(
         signal(&st, &seat, Signal::OutOfOrder, now)?;
         return Err(CoreError::StaleStep.into());
     }
-    if let Err(e) = st.wait_for_pool(claims.pool, PoolNeed::Reachable).await {
-        cell_failure(&st, &e);
-        return Err(e.into());
-    }
-    let _inflight = st.inflight.lock(key).await;
-    now = st.now();
-    st.backend.require_not_replaced(&claims)?;
-    match st.idem.lookup(&key, &fp, now) {
-        IdemOutcome::Hit(body) => {
-            st.metrics.idempotent_replay();
-            return deliver(body, true, &workflow_id, &declared);
+    let need = claims
+        .cell_id
+        .as_deref()
+        .map_or(PoolNeed::Reachable, PoolNeed::Pinned);
+    let waited = wait_pool(
+        &st,
+        claims.pool,
+        need,
+        &seat,
+        deadline.as_ref().map(|Extension(d)| d),
+    )
+    .await?;
+    let (_inflight, contended) = st.inflight.lock(key).await;
+    if waited || contended {
+        now = st.now();
+        st.backend.require_not_replaced(&claims)?;
+        match st.idem.lookup(&key, &fp, now) {
+            IdemOutcome::Hit(body) => {
+                check_after_wait(&st, &auth, WaitTokenCheck::None, now)?;
+                st.metrics.idempotent_replay();
+                return deliver(body, true, &workflow_id, &declared);
+            }
+            IdemOutcome::Unavailable => return Err(store_unavailable().into()),
+            IdemOutcome::Conflict => {
+                signal(&st, &seat, Signal::OutOfOrder, now)?;
+                return Err(CoreError::Conflict(tamma_brain_core::error::DIFFERENT_RECEIPT).into());
+            }
+            IdemOutcome::Miss => {}
         }
-        IdemOutcome::Unavailable => return Err(store_unavailable().into()),
-        IdemOutcome::Conflict => {
-            signal(&st, &seat, Signal::OutOfOrder, now)?;
-            return Err(CoreError::Conflict(tamma_brain_core::error::DIFFERENT_RECEIPT).into());
-        }
-        IdemOutcome::Miss => {}
-    }
-    if st
-        .idem
-        .high_water(&key.scope, now)
-        .map_err(|_| ApiError::from(store_unavailable()))?
-        .is_some_and(|h| h >= req.step_seq)
-    {
-        if let Some(ended) = recorded_ending(&st, &claims)? {
+        if let Some(ended) = check_after_wait(&st, &auth, WaitTokenCheck::Step(&claims), now)? {
             return Ok(ended);
         }
-        signal(&st, &seat, Signal::OutOfOrder, now)?;
-        return Err(CoreError::StaleStep.into());
+        if st
+            .idem
+            .high_water(&key.scope, now)
+            .map_err(|_| ApiError::from(store_unavailable()))?
+            .is_some_and(|h| h >= req.step_seq)
+        {
+            if let Some(ended) = recorded_ending(&st, &claims)? {
+                return Ok(ended);
+            }
+            signal(&st, &seat, Signal::OutOfOrder, now)?;
+            return Err(CoreError::StaleStep.into());
+        }
     }
     let run_id = claims.run_id.to_string();
     let is_cell = claims.cell.is_some();
-    let advanced = match st.backend.advance(&ctx, claims, &req, &declared, now).await {
+    let advanced = match st.backend.advance(ctx, claims, &req, &declared, now).await {
         Ok(a) => a,
         Err(e) => {
             cell_failure(&st, &e);
@@ -1176,10 +1301,12 @@ async fn next_step(
 
 async fn respond(
     State(st): State<AppState>,
-    Authed(ctx): Authed,
+    auth: WaitAuthed,
+    deadline: Option<Extension<WaitDeadline>>,
     headers: HeaderMap,
     WireJson(req): WireJson<RespondRequest>,
 ) -> Result<Response, ApiError> {
+    let ctx = &auth.ctx;
     let mut now = st.now();
     let declared = declared_capabilities(&headers)?;
     let seat = seat_key(&ctx.tenant_id, &ctx.seat_id);
@@ -1189,7 +1316,7 @@ async fn respond(
             return Err(CoreError::BadRequest("invalid client_request_id".into()).into());
         }
     }
-    let claims_res = st.engine.open_bound_unchecked_expiry(&ctx, &req.run_token);
+    let claims_res = st.engine.open_bound_unchecked_expiry(ctx, &req.run_token);
     let claims = match claims_res {
         Ok(c) => c,
         Err(e) => {
@@ -1310,78 +1437,93 @@ async fn respond(
         signal(&st, &seat, Signal::OutOfOrder, now)?;
         return Err(CoreError::StaleStep.into());
     }
-    if let Err(e) = st.wait_for_pool(claims.pool, PoolNeed::Reachable).await {
-        cell_failure(&st, &e);
-        return Err(e.into());
-    }
-    // Serialize concurrent answers (not read-only resumes) for this wait so a
-    // retry sent while the first waited for a closed pool replays from the
-    // idempotency store instead of calling the cell twice.
-    let _inflight = if req.resume_state.is_none() {
-        Some(st.inflight.lock(key).await)
+    let need = claims
+        .cell_id
+        .as_deref()
+        .map_or(PoolNeed::Reachable, PoolNeed::Pinned);
+    let waited = wait_pool(
+        &st,
+        claims.pool,
+        need,
+        &seat,
+        deadline.as_ref().map(|Extension(d)| d),
+    )
+    .await?;
+    // Serialize concurrent answers (not read-only resumes) for this wait
+    // within one gateway so a retry sent while the first waited for a closed
+    // pool replays from the idempotency store instead of calling the cell
+    // twice.
+    let (_inflight, contended) = if req.resume_state.is_none() {
+        let (g, c) = st.inflight.lock(key).await;
+        (Some(g), c)
     } else {
-        None
+        (None, false)
     };
-    now = st.now();
-    st.backend.require_not_replaced(&claims)?;
-    if let Some(cid_key) = cid_idem {
-        match st.idem.lookup(&cid_key, &fp, now) {
+    if waited || contended {
+        now = st.now();
+        st.backend.require_not_replaced(&claims)?;
+        if let Some(cid_key) = cid_idem {
+            match st.idem.lookup(&cid_key, &fp, now) {
+                IdemOutcome::Hit(body) => {
+                    check_after_wait(&st, &auth, WaitTokenCheck::None, now)?;
+                    st.metrics.idempotent_replay();
+                    return deliver(body, true, &workflow_id, &declared);
+                }
+                IdemOutcome::Unavailable => return Err(store_unavailable().into()),
+                IdemOutcome::Conflict => {
+                    cid_conflict = true;
+                }
+                IdemOutcome::Miss => {}
+            }
+        }
+        match st.idem.lookup(&key, &fp, now) {
             IdemOutcome::Hit(body) => {
+                check_after_wait(&st, &auth, WaitTokenCheck::None, now)?;
                 st.metrics.idempotent_replay();
                 return deliver(body, true, &workflow_id, &declared);
             }
             IdemOutcome::Unavailable => return Err(store_unavailable().into()),
             IdemOutcome::Conflict => {
-                cid_conflict = true;
+                wait_conflict = true;
             }
             IdemOutcome::Miss => {}
         }
-    }
-    match st.idem.lookup(&key, &fp, now) {
-        IdemOutcome::Hit(body) => {
-            st.metrics.idempotent_replay();
-            return deliver(body, true, &workflow_id, &declared);
+        check_after_wait(&st, &auth, WaitTokenCheck::Resume(&claims), now)?;
+        if cid_conflict {
+            return Err(
+                CoreError::Conflict("client_request_id reused with a different request").into(),
+            );
         }
-        IdemOutcome::Unavailable => return Err(store_unavailable().into()),
-        IdemOutcome::Conflict => {
-            wait_conflict = true;
-        }
-        IdemOutcome::Miss => {}
-    }
-    if cid_conflict {
-        return Err(
-            CoreError::Conflict("client_request_id reused with a different request").into(),
-        );
-    }
-    if wait_conflict {
-        if req.resume_state.is_some() {
-            if let Some(ended) = recorded_ending(&st, &claims)? {
-                return Ok(ended);
+        if wait_conflict {
+            if req.resume_state.is_some() {
+                if let Some(ended) = recorded_ending(&st, &claims)? {
+                    return Ok(ended);
+                }
             }
+            signal(&st, &seat, Signal::OutOfOrder, now)?;
+            return Err(CoreError::Conflict(
+                "a different response was already submitted for this wait",
+            )
+            .into());
         }
-        signal(&st, &seat, Signal::OutOfOrder, now)?;
-        return Err(CoreError::Conflict(
-            "a different response was already submitted for this wait",
-        )
-        .into());
-    }
-    if st
-        .idem
-        .high_water(&key.scope, now)
-        .map_err(|_| ApiError::from(store_unavailable()))?
-        .is_some_and(|h| h >= step_seq)
-    {
-        if req.resume_state.is_some() {
-            if let Some(ended) = recorded_ending(&st, &claims)? {
-                return Ok(ended);
+        if st
+            .idem
+            .high_water(&key.scope, now)
+            .map_err(|_| ApiError::from(store_unavailable()))?
+            .is_some_and(|h| h >= step_seq)
+        {
+            if req.resume_state.is_some() {
+                if let Some(ended) = recorded_ending(&st, &claims)? {
+                    return Ok(ended);
+                }
             }
+            signal(&st, &seat, Signal::OutOfOrder, now)?;
+            return Err(CoreError::StaleStep.into());
         }
-        signal(&st, &seat, Signal::OutOfOrder, now)?;
-        return Err(CoreError::StaleStep.into());
     }
     let run_id = claims.run_id.to_string();
     let is_cell = claims.cell.is_some();
-    let advanced = match st.backend.respond(&ctx, claims, &req, &declared, now).await {
+    let advanced = match st.backend.respond(ctx, claims, &req, &declared, now).await {
         Ok(a) => a,
         Err(e) => {
             cell_failure(&st, &e);
@@ -1531,19 +1673,29 @@ async fn evaluate(
 
 async fn active_runs(
     State(st): State<AppState>,
-    Authed(ctx): Authed,
+    auth: WaitAuthed,
+    deadline: Option<Extension<WaitDeadline>>,
     headers: HeaderMap,
     WireJson(req): WireJson<ActiveRunsRequest>,
 ) -> Result<Response, ApiError> {
+    let ctx = &auth.ctx;
     let declared = declared_capabilities(&headers)?;
-    if let Err(e) = st.wait_for_pool(ctx.pool, PoolNeed::Reachable).await {
-        cell_failure(&st, &e);
-        return Err(e.into());
-    }
+    let seat = ctx.seat_key();
+    let waited = wait_pool(
+        &st,
+        ctx.pool,
+        PoolNeed::Reachable,
+        &seat,
+        deadline.as_ref().map(|Extension(d)| d),
+    )
+    .await?;
     let now = st.now();
+    if waited {
+        check_after_wait(&st, &auth, WaitTokenCheck::None, now)?;
+    }
     let resp = st
         .backend
-        .active(&ctx, &req, &declared, now, &st.metrics)
+        .active(ctx, &req, &declared, now, &st.metrics)
         .await
         .inspect_err(|e| cell_failure(&st, e))?;
     Ok(Json(resp).into_response())
@@ -1551,9 +1703,11 @@ async fn active_runs(
 
 async fn open_runs(
     State(st): State<AppState>,
-    Authed(ctx): Authed,
+    auth: WaitAuthed,
+    deadline: Option<Extension<WaitDeadline>>,
     WireJson(req): WireJson<OpenRunsRequest>,
 ) -> Result<Response, ApiError> {
+    let ctx = &auth.ctx;
     if let Some(after) = &req.after {
         if uuid::Uuid::parse_str(&after.run_id).is_err()
             || i64::try_from(after.waiting_since_ms).is_err()
@@ -1561,13 +1715,22 @@ async fn open_runs(
             return Err(CoreError::BadRequest("invalid after".into()).into());
         }
     }
-    if let Err(e) = st.wait_for_pool(ctx.pool, PoolNeed::Reachable).await {
-        cell_failure(&st, &e);
-        return Err(e.into());
+    let seat = ctx.seat_key();
+    let waited = wait_pool(
+        &st,
+        ctx.pool,
+        PoolNeed::Reachable,
+        &seat,
+        deadline.as_ref().map(|Extension(d)| d),
+    )
+    .await?;
+    let now = st.now();
+    if waited {
+        check_after_wait(&st, &auth, WaitTokenCheck::None, now)?;
     }
     let resp = st
         .backend
-        .open_runs(&ctx, req.after, st.now(), &st.metrics)
+        .open_runs(ctx, req.after, now, &st.metrics)
         .await
         .inspect_err(|e| cell_failure(&st, e))?;
     Ok(Json(resp).into_response())
@@ -1577,19 +1740,29 @@ async fn open_runs(
 /// that has it may be gone.
 async fn cancel_open_run(
     State(st): State<AppState>,
-    Authed(ctx): Authed,
+    auth: WaitAuthed,
+    deadline: Option<Extension<WaitDeadline>>,
     WireJson(req): WireJson<CancelOpenRunRequest>,
 ) -> Result<Response, ApiError> {
+    let ctx = &auth.ctx;
     let run_id = uuid::Uuid::parse_str(&req.run_id)
         .map_err(|_| CoreError::BadRequest("invalid run_id".into()))?;
-    if let Err(e) = st.wait_for_pool(ctx.pool, PoolNeed::Reachable).await {
-        cell_failure(&st, &e);
-        return Err(e.into());
-    }
+    let seat = ctx.seat_key();
+    let waited = wait_pool(
+        &st,
+        ctx.pool,
+        PoolNeed::Reachable,
+        &seat,
+        deadline.as_ref().map(|Extension(d)| d),
+    )
+    .await?;
     let now = st.now();
+    if waited {
+        check_after_wait(&st, &auth, WaitTokenCheck::None, now)?;
+    }
     let resp = st
         .backend
-        .cancel_open_run(&ctx, run_id, now)
+        .cancel_open_run(ctx, run_id, now)
         .await
         .inspect_err(|e| cell_failure(&st, e))?;
     if resp.outcome == CancelOpenRunOutcome::Cancelled {
@@ -1611,25 +1784,39 @@ async fn cancel_open_run(
 /// The seat goes on with a run after its computer lost the last answer.
 async fn continue_run(
     State(st): State<AppState>,
-    Authed(ctx): Authed,
+    auth: WaitAuthed,
+    deadline: Option<Extension<WaitDeadline>>,
     headers: HeaderMap,
     WireJson(req): WireJson<ContinueRunRequest>,
 ) -> Result<Response, ApiError> {
+    let ctx = &auth.ctx;
     let declared = declared_capabilities(&headers)?;
     let run_id = uuid::Uuid::parse_str(&req.run_id)
         .map_err(|_| CoreError::BadRequest("invalid run_id".into()))?;
-    if let Err(e) = st.wait_for_pool(ctx.pool, PoolNeed::Reachable).await {
-        cell_failure(&st, &e);
-        return Err(e.into());
-    }
+    let seat = ctx.seat_key();
+    let pinned = st.backend.continue_pinned_cell(ctx, run_id);
+    let need = pinned
+        .as_deref()
+        .map_or(PoolNeed::Reachable, PoolNeed::Pinned);
+    let waited = wait_pool(
+        &st,
+        ctx.pool,
+        need,
+        &seat,
+        deadline.as_ref().map(|Extension(d)| d),
+    )
+    .await?;
     let now = st.now();
-    if let Err(ms) = st.continue_limiter.check(&ctx.seat_key(), now) {
+    if waited {
+        check_after_wait(&st, &auth, WaitTokenCheck::None, now)?;
+    }
+    if let Err(ms) = st.continue_limiter.check(&seat, now) {
         st.metrics.rate_limited();
         return Err(ApiError::rate_limited(ms));
     }
     let resp = st
         .backend
-        .continue_run(&ctx, run_id, &declared, now)
+        .continue_run(ctx, run_id, &declared, now)
         .await
         .inspect_err(|e| cell_failure(&st, e))?;
     if resp.outcome == ContinueRunOutcome::Continued {
@@ -1650,9 +1837,11 @@ async fn continue_run(
 
 async fn cancel_run(
     State(st): State<AppState>,
-    Authed(ctx): Authed,
+    auth: WaitAuthed,
+    deadline: Option<Extension<WaitDeadline>>,
     WireJson(req): WireJson<CancelRunRequest>,
 ) -> Result<Response, ApiError> {
+    let ctx = &auth.ctx;
     let mut now = st.now();
     let seat = ctx.seat_key();
     // A suspended run's token may be past its step expiry; it stays
@@ -1660,7 +1849,7 @@ async fn cancel_run(
     let claims =
         match st
             .engine
-            .open_bound_for_resume(&ctx, &req.run_token, now, st.backend.run_ttl_ms())
+            .open_bound_for_resume(ctx, &req.run_token, now, st.backend.run_ttl_ms())
         {
             Ok(c) => c,
             Err(e) => {
@@ -1674,17 +1863,28 @@ async fn cancel_run(
             }
         };
     st.backend.require_not_replaced(&claims)?;
-    if let Err(e) = st.wait_for_pool(claims.pool, PoolNeed::Reachable).await {
-        cell_failure(&st, &e);
-        return Err(e.into());
+    let need = claims
+        .cell_id
+        .as_deref()
+        .map_or(PoolNeed::Reachable, PoolNeed::Pinned);
+    let waited = wait_pool(
+        &st,
+        claims.pool,
+        need,
+        &seat,
+        deadline.as_ref().map(|Extension(d)| d),
+    )
+    .await?;
+    if waited {
+        now = st.now();
+        st.backend.require_not_replaced(&claims)?;
+        check_after_wait(&st, &auth, WaitTokenCheck::Resume(&claims), now)?;
     }
-    now = st.now();
-    st.backend.require_not_replaced(&claims)?;
     let run_id = claims.run_id.to_string();
     let step_seq = claims.step_seq;
     let advanced = st
         .backend
-        .cancel(&ctx, claims, now)
+        .cancel(ctx, claims, now)
         .await
         .inspect_err(|e| cell_failure(&st, e))?;
     // The run's position went with its terminal record (or stays until a

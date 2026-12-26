@@ -295,13 +295,17 @@ impl PoolSnapshot {
 
 /// What kind of cell a request needs from a pool.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum PoolNeed {
+pub enum PoolNeed<'a> {
     /// A new run (`start`): needs at least one `Active` cell.
     Active,
-    /// An in-flight run or pool listing (`next-step`, `respond`, `continue`,
-    /// `cancel`, `active`, `open`): any non-`Offline` (`Active` or `Draining`)
-    /// cell can serve it.
+    /// A pool-wide listing or open cancel (`/active`, `/open`, `/open/cancel`):
+    /// any non-`Offline` (`Active` or `Draining`) cell can serve it.
     Reachable,
+    /// An in-flight run pinned to a specific cell (`next-step`, `respond`,
+    /// `continue`, `cancel`): enters a wait only while the whole pool is
+    /// closed, and once waiting stays parked until its own pinned cell is
+    /// usable (`Active` or `Draining`) or the wait budget expires.
+    Pinned(&'a str),
 }
 
 /// Thread-safe cell directory with two disjoint pools.
@@ -516,15 +520,31 @@ impl CellDirectory {
     /// (`Offline`, or `Draining`/`Offline` for [`PoolNeed::Active`]).
     ///
     /// Returns `false` for an empty (unconfigured) pool and whenever at least
-    /// one usable cell is present (even if that cell is unhealthy or crashed).
-    pub fn is_pool_closed(&self, pool: CellPool, need: PoolNeed) -> bool {
+    /// one usable cell is present (even if that cell is unhealthy, crashed, or
+    /// not the caller's pinned cell).
+    pub fn is_pool_closed(&self, pool: CellPool, need: PoolNeed<'_>) -> bool {
         let snap = self.pool(pool).load();
         if snap.cells.is_empty() {
             return false;
         }
         match need {
             PoolNeed::Active => !snap.cells.iter().any(|c| c.status == CellStatus::Active),
-            PoolNeed::Reachable => !snap.cells.iter().any(|c| c.status != CellStatus::Offline),
+            PoolNeed::Reachable | PoolNeed::Pinned(_) => {
+                !snap.cells.iter().any(|c| c.status != CellStatus::Offline)
+            }
+        }
+    }
+
+    /// `true` when `pool` currently has a cell that can serve `need`.
+    /// For [`PoolNeed::Pinned`], only the run's own pinned cell counts.
+    pub fn has_usable_cell(&self, pool: CellPool, need: PoolNeed<'_>) -> bool {
+        let snap = self.pool(pool).load();
+        match need {
+            PoolNeed::Active => snap.cells.iter().any(|c| c.status == CellStatus::Active),
+            PoolNeed::Reachable => snap.cells.iter().any(|c| c.status != CellStatus::Offline),
+            PoolNeed::Pinned(cell_id) => snap
+                .get(cell_id)
+                .is_some_and(|c| c.status != CellStatus::Offline),
         }
     }
 

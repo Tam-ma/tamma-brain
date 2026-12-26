@@ -21,7 +21,7 @@ use tamma_brain_core::{
     CoreError,
 };
 use tamma_brain_protocol::CellPool;
-use tokio::sync::{watch, OwnedMutexGuard, Semaphore};
+use tokio::sync::{watch, OwnedMutexGuard, Semaphore, SemaphorePermit};
 
 use crate::{
     backend::{ElsaCellBackend, ElsaCellSettings},
@@ -55,17 +55,79 @@ pub const DEFAULT_CLOSED_POOL_WAIT_SECS: u64 = 45;
 /// Maximum allowed `TAMMA_BRAIN_CLOSED_POOL_WAIT_SECS` (below Desktop's 60 s
 /// request timeout).
 pub const MAX_CLOSED_POOL_WAIT_SECS: u64 = 50;
-/// Default cap on requests held concurrently waiting for a closed pool.
+/// Default cap on requests held concurrently per pool waiting for a closed pool.
 pub const DEFAULT_CLOSED_POOL_MAX_WAITERS: usize = 256;
+/// Default cap on requests one seat may hold concurrently waiting for a closed
+/// pool, so a single seat cannot exhaust its pool's waiting places.
+pub const DEFAULT_CLOSED_POOL_MAX_WAITERS_PER_SEAT: usize = 8;
+/// Normal execution timeout for seat routes (kept unchanged when no wait occurs).
+pub const ROUTE_EXEC_TIMEOUT: Duration = Duration::from_secs(10);
+/// Hard upper bound for routes that wait on a closed pool, strictly below
+/// Desktop's 60 s HTTP request timeout.
+pub const MAX_WAIT_ROUTE_TIMEOUT: Duration = Duration::from_secs(59);
+
+/// Request-scoped timeout handle installed by the route timeout middleware.
+/// Normal traffic keeps the 10 s [`ROUTE_EXEC_TIMEOUT`]; while a request
+/// actually waits on a closed pool, the deadline is extended and then tightened
+/// back to `started + 10 s + time_actually_waited` (capped at 59 s).
+#[derive(Clone)]
+pub struct WaitDeadline {
+    started: tokio::time::Instant,
+    hard_cap: tokio::time::Instant,
+    tx: Arc<watch::Sender<tokio::time::Instant>>,
+}
+
+impl WaitDeadline {
+    pub fn new(
+        started: tokio::time::Instant,
+        max_wait: Duration,
+    ) -> (Self, watch::Receiver<tokio::time::Instant>) {
+        let max_total = (ROUTE_EXEC_TIMEOUT + max_wait).min(MAX_WAIT_ROUTE_TIMEOUT);
+        let hard_cap = started + max_total;
+        let initial = (started + ROUTE_EXEC_TIMEOUT).min(hard_cap);
+        let (tx, rx) = watch::channel(initial);
+        (
+            Self {
+                started,
+                hard_cap,
+                tx: Arc::new(tx),
+            },
+            rx,
+        )
+    }
+
+    fn begin_wait(&self, max_wait: Duration) {
+        let extended = (self.started + ROUTE_EXEC_TIMEOUT + max_wait).min(self.hard_cap);
+        let _ = self.tx.send_replace(extended);
+    }
+
+    fn finish_wait(&self, waited: Duration) {
+        let tightened = (self.started + ROUTE_EXEC_TIMEOUT + waited).min(self.hard_cap);
+        let _ = self.tx.send_replace(tightened);
+    }
+}
+
+struct ExtendGuard<'a> {
+    deadline: &'a WaitDeadline,
+    wait_started: tokio::time::Instant,
+}
+
+impl Drop for ExtendGuard<'_> {
+    fn drop(&mut self) {
+        self.deadline.finish_wait(self.wait_started.elapsed());
+    }
+}
 
 /// Settings for holding requests while a cell pool is intentionally closed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ClosedPoolWaitConfig {
     /// Maximum time to hold a request (`Duration::ZERO` disables waiting).
     pub max_wait: Duration,
-    /// Maximum concurrent held requests; requests above this limit get `503`
-    /// immediately.
+    /// Maximum concurrent held requests per pool; requests above this limit get
+    /// `503` immediately without affecting the other pool.
     pub max_waiters: usize,
+    /// Maximum concurrent held requests for a single seat.
+    pub max_waiters_per_seat: usize,
 }
 
 impl Default for ClosedPoolWaitConfig {
@@ -73,15 +135,39 @@ impl Default for ClosedPoolWaitConfig {
         Self {
             max_wait: Duration::from_secs(DEFAULT_CLOSED_POOL_WAIT_SECS),
             max_waiters: DEFAULT_CLOSED_POOL_MAX_WAITERS,
+            max_waiters_per_seat: DEFAULT_CLOSED_POOL_MAX_WAITERS_PER_SEAT,
         }
     }
 }
 
 /// Bounded, event-driven waiter for intentionally closed cell pools.
+/// Each pool has its own waiting budget and each seat is bounded individually.
 pub struct ClosedPoolWait {
     max_wait: Duration,
-    max_waiters: usize,
-    waiters: Semaphore,
+    max_waiters_per_pool: usize,
+    max_waiters_per_seat: usize,
+    desktop_waiters: Semaphore,
+    saas_waiters: Semaphore,
+    per_seat: Mutex<HashMap<String, usize>>,
+}
+
+struct WaiterGuard<'a> {
+    _pool_permit: SemaphorePermit<'a>,
+    seat_key: String,
+    per_seat: &'a Mutex<HashMap<String, usize>>,
+}
+
+impl Drop for WaiterGuard<'_> {
+    fn drop(&mut self) {
+        let mut map = self.per_seat.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(count) = map.get_mut(&self.seat_key) {
+            if *count <= 1 {
+                map.remove(&self.seat_key);
+            } else {
+                *count -= 1;
+            }
+        }
+    }
 }
 
 impl ClosedPoolWait {
@@ -90,8 +176,11 @@ impl ClosedPoolWait {
             max_wait: cfg
                 .max_wait
                 .min(Duration::from_secs(MAX_CLOSED_POOL_WAIT_SECS)),
-            max_waiters: cfg.max_waiters,
-            waiters: Semaphore::new(cfg.max_waiters),
+            max_waiters_per_pool: cfg.max_waiters,
+            max_waiters_per_seat: cfg.max_waiters_per_seat,
+            desktop_waiters: Semaphore::new(cfg.max_waiters),
+            saas_waiters: Semaphore::new(cfg.max_waiters),
+            per_seat: Mutex::new(HashMap::new()),
         }
     }
 
@@ -99,17 +188,62 @@ impl ClosedPoolWait {
         self.max_wait
     }
 
-    /// Number of requests currently parked waiting for a closed pool.
+    fn pool_semaphore(&self, pool: CellPool) -> &Semaphore {
+        match pool {
+            CellPool::Desktop => &self.desktop_waiters,
+            CellPool::Saas => &self.saas_waiters,
+        }
+    }
+
+    fn try_acquire_waiter(&self, pool: CellPool, seat_key: &str) -> Option<WaiterGuard<'_>> {
+        if self.max_waiters_per_seat == 0 {
+            return None;
+        }
+        {
+            let mut map = self.per_seat.lock().unwrap_or_else(|p| p.into_inner());
+            let count = map.get(seat_key).copied().unwrap_or(0);
+            if count >= self.max_waiters_per_seat {
+                return None;
+            }
+            map.insert(seat_key.to_owned(), count + 1);
+        }
+        match self.pool_semaphore(pool).try_acquire() {
+            Ok(permit) => Some(WaiterGuard {
+                _pool_permit: permit,
+                seat_key: seat_key.to_owned(),
+                per_seat: &self.per_seat,
+            }),
+            Err(_) => {
+                let mut map = self.per_seat.lock().unwrap_or_else(|p| p.into_inner());
+                if let Some(count) = map.get_mut(seat_key) {
+                    if *count <= 1 {
+                        map.remove(seat_key);
+                    } else {
+                        *count -= 1;
+                    }
+                }
+                None
+            }
+        }
+    }
+
+    /// Number of requests currently parked waiting for `pool`.
+    pub fn active_waiters_in(&self, pool: CellPool) -> usize {
+        self.max_waiters_per_pool
+            .saturating_sub(self.pool_semaphore(pool).available_permits())
+    }
+
+    /// Total number of requests currently parked waiting across both pools.
     pub fn active_waiters(&self) -> usize {
-        self.max_waiters
-            .saturating_sub(self.waiters.available_permits())
+        self.active_waiters_in(CellPool::Desktop) + self.active_waiters_in(CellPool::Saas)
     }
 }
 
-/// Per-idempotency-key serialization so two identical requests (e.g. a retry
-/// that arrived while the first was waiting for a closed pool) do not execute
-/// concurrently against the cell: the first stores its answer in the
-/// idempotency cache and the second replays it from there.
+/// Per-idempotency-key serialization within one gateway process so two
+/// identical requests (e.g. a retry that arrived while the first was waiting
+/// for a closed pool) do not execute concurrently against the cell: the first
+/// stores its answer in the idempotency cache and the second replays it from
+/// there.
 ///
 /// Entries hold only [`Weak`] pointers and drop automatically on cancellation,
 /// so nothing is ever left "in progress" when a client disconnects or fails.
@@ -119,7 +253,9 @@ pub struct InFlightLocks {
 }
 
 impl InFlightLocks {
-    pub async fn lock(&self, key: IdemKey) -> InFlightGuard {
+    /// Acquire the per-key lock. Returns `(guard, contended)` where `contended`
+    /// is `true` if another request held the lock before us.
+    pub async fn lock(&self, key: IdemKey) -> (InFlightGuard, bool) {
         let mutex = {
             let mut map = self.map.lock().unwrap_or_else(|p| p.into_inner());
             if let Some(existing) = map.get(&key).and_then(Weak::upgrade) {
@@ -133,9 +269,15 @@ impl InFlightLocks {
                 fresh
             }
         };
-        InFlightGuard {
-            _guard: mutex.lock_owned().await,
+        if let Ok(guard) = Arc::clone(&mutex).try_lock_owned() {
+            return (InFlightGuard { _guard: guard }, false);
         }
+        (
+            InFlightGuard {
+                _guard: mutex.lock_owned().await,
+            },
+            true,
+        )
     }
 
     pub fn prune(&self) {
@@ -271,20 +413,29 @@ impl AppState {
     }
 
     /// Signal graceful shutdown: immediately ends every closed-pool wait with
-    /// `503 CELL.UNAVAILABLE`.
+    /// `503 CELL.UNAVAILABLE` and prevents requests arriving afterwards from
+    /// waiting.
     pub fn begin_shutdown(&self) {
-        let _ = self.shutdown.send(true);
+        let _ = self.shutdown.send_replace(true);
     }
 
     /// If `pool` is intentionally closed for `need` (all registered cells are
     /// offline, or draining/offline for [`PoolNeed::Active`]), hold until a
-    /// usable cell returns, the wait budget expires, or shutdown begins.
+    /// usable cell for `need` returns, the wait budget expires, or shutdown
+    /// begins. A pinned request waits for its own pinned cell within the same
+    /// maximum wait.
     ///
-    /// Returns `Ok(true)` if the request waited and the pool reopened,
-    /// `Ok(false)` if no wait was needed (including when disabled, open, or
-    /// unconfigured), and `Err(CellUnavailable)` on timeout, waiter cap
-    /// exceeded, or shutdown.
-    pub async fn wait_for_pool(&self, pool: CellPool, need: PoolNeed) -> Result<bool, CoreError> {
+    /// Returns `Ok(true)` if the request actually waited and a usable cell
+    /// returned, `Ok(false)` if no wait was needed (disabled, pool open, or
+    /// unconfigured), and `Err(CellUnavailable)` on timeout, per-seat or
+    /// per-pool waiter cap exceeded, or shutdown.
+    pub async fn wait_for_pool(
+        &self,
+        pool: CellPool,
+        need: PoolNeed<'_>,
+        seat_key: &str,
+        deadline: Option<&WaitDeadline>,
+    ) -> Result<bool, CoreError> {
         let max_wait = self.closed_pool_wait.max_wait();
         if max_wait.is_zero() || !self.cells.is_pool_closed(pool, need) {
             return Ok(false);
@@ -293,16 +444,23 @@ impl AppState {
         if *shutdown.borrow_and_update() {
             return Err(self.cells.unavailable());
         }
-        let Ok(_permit) = self.closed_pool_wait.waiters.try_acquire() else {
+        let Some(_permit) = self.closed_pool_wait.try_acquire_waiter(pool, seat_key) else {
             return Err(self.cells.unavailable());
         };
         let mut changed = self.cells.subscribe_pool(pool);
         // Re-check after subscribing so an update between the fast-path check
         // and `subscribe_pool` is never missed.
         let _ = *changed.borrow_and_update();
-        if !self.cells.is_pool_closed(pool, need) {
+        if self.cells.has_usable_cell(pool, need) {
             return Ok(false);
         }
+        let _extend = deadline.map(|d| {
+            d.begin_wait(max_wait);
+            ExtendGuard {
+                deadline: d,
+                wait_started: tokio::time::Instant::now(),
+            }
+        });
         let sleep = tokio::time::sleep(max_wait);
         tokio::pin!(sleep);
         loop {
@@ -318,12 +476,12 @@ impl AppState {
                         return Err(self.cells.unavailable());
                     }
                     let _ = *changed.borrow_and_update();
-                    if !self.cells.is_pool_closed(pool, need) {
+                    if self.cells.has_usable_cell(pool, need) {
                         return Ok(true);
                     }
                 }
                 () = &mut sleep => {
-                    if !self.cells.is_pool_closed(pool, need) {
+                    if self.cells.has_usable_cell(pool, need) {
                         return Ok(true);
                     }
                     return Err(self.cells.unavailable());
@@ -432,4 +590,33 @@ impl AppState {
 /// Wall-clock [`Clock`].
 pub fn system_clock() -> Clock {
     Arc::new(tamma_brain_core::now_ms)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn wait_deadline_adds_only_actual_wait_and_stays_under_60s() {
+        tokio::time::pause();
+        let started = tokio::time::Instant::now();
+        let (d, mut rx) = WaitDeadline::new(started, Duration::from_secs(45));
+        assert_eq!(*rx.borrow_and_update(), started + Duration::from_secs(10));
+
+        // During a wait, deadline extends to cover the budget.
+        d.begin_wait(Duration::from_secs(45));
+        assert_eq!(*rx.borrow_and_update(), started + Duration::from_secs(55));
+
+        // After actually waiting 20 s, deadline tightens to started + 10 s + 20 s = 30 s.
+        d.finish_wait(Duration::from_secs(20));
+        assert_eq!(*rx.borrow_and_update(), started + Duration::from_secs(30));
+
+        // At the maximum 50 s wait setting, total stays strictly below Desktop's 60 s timeout.
+        let (d_max, mut rx_max) = WaitDeadline::new(started, Duration::from_secs(50));
+        d_max.begin_wait(Duration::from_secs(50));
+        let cap = *rx_max.borrow_and_update();
+        assert_eq!(cap, started + MAX_WAIT_ROUTE_TIMEOUT);
+        assert!(cap - started < Duration::from_secs(60));
+        tokio::time::resume();
+    }
 }
