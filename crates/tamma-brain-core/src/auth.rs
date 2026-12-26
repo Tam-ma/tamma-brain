@@ -197,6 +197,12 @@ impl SeatVerifier {
         Ok(claims)
     }
 
+    /// Evicts any cached seat claims for `(tenant, seat)` on this replica.
+    pub fn forget_seat(&self, tenant: &str, seat: &str) {
+        self.cache
+            .retain(|_, c| !(c.tid == tenant && c.sub == seat));
+    }
+
     fn verify_uncached(&self, jwt: &str, now_ms: u64) -> CoreResult<SeatClaims> {
         const BAD: CoreError = CoreError::Unauthorized("invalid bearer");
         let mut parts = jwt.split('.');

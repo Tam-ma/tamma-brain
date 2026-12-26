@@ -49,11 +49,16 @@ use crate::{log_err, RedisShared};
 /// Append one event, trim by age and cap, keep the gap marker.
 ///
 /// * `KEYS[1]` list, `KEYS[2]` seq, `KEYS[3]` gap, `KEYS[4]` this payload's
-///   push marker (a retry of a push that landed returns its `seq`)
-/// * `ARGV[1]` payload, `ARGV[2]` now ms, `ARGV[3]` cap, `ARGV[4]` ttl ms
+///   push marker (a retry of a push that landed returns its `seq`),
+///   `KEYS[5]` optional seat revoked/erased set
+/// * `ARGV[1]` payload, `ARGV[2]` now ms, `ARGV[3]` cap, `ARGV[4]` ttl ms,
+///   `ARGV[5]` optional erased-seat marker
 ///
-/// Returns the new `seq` (decimal string).
+/// Returns the new `seq` (decimal string), or `"0"` if the seat is erased.
 pub const QUEUE_PUSH: &str = r#"
+if KEYS[5] and ARGV[5] and ARGV[5] ~= '' and redis.call('SISMEMBER', KEYS[5], ARGV[5]) == 1 then
+  return '0'
+end
 local done = redis.call('GET', KEYS[4])
 if done then return done end
 local now = tonumber(ARGV[2])
@@ -805,17 +810,25 @@ impl GitHubStore for RedisGitHubStore {
             seat.key(),
             hex::encode(sha256(&[payload.as_bytes()]))
         );
+        let revoked = self
+            .shared
+            .keys
+            .devices(&seat.tenant_id, &seat.seat_id)
+            .map(|(_, rev)| rev);
         let seq = self.run("github.push", |c| {
-            self.push
-                .key(&k.q)
-                .key(&k.seq)
-                .key(&k.gap)
-                .key(&marker)
-                .arg(payload)
+            let mut inv = self.push.prepare_invoke();
+            inv.key(&k.q).key(&k.seq).key(&k.gap).key(&marker);
+            if let Some(ref rev) = revoked {
+                inv.key(rev);
+            }
+            inv.arg(payload)
                 .arg(now_ms)
                 .arg(self.limits.cap)
-                .arg(self.limits.ttl_ms)
-                .invoke::<String>(c)
+                .arg(self.limits.ttl_ms);
+            if revoked.is_some() {
+                inv.arg(tamma_brain_core::auth::ERASED_SEAT_MARKER);
+            }
+            inv.invoke::<String>(c)
         })?;
         seq.parse()
             .map_err(|_| CoreError::Internal("github store returned a bad seq".into()))

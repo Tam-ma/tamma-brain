@@ -3273,6 +3273,17 @@ impl ElsaCellBackend {
         if let Some(record) = self.positions.terminal(&scope).map_err(|_| store_retry())? {
             return stored_answer(record);
         }
+        // Only fill in a missing terminal record while the run still has an
+        // open head; once both head and terminal are gone (for example after
+        // the 7-day retention), the run is already over for the gateway.
+        if self
+            .positions
+            .head(&scope)
+            .map_err(|_| store_retry())?
+            .is_none()
+        {
+            return Err(CoreError::InstanceFinished);
+        }
         let mark = self
             .positions
             .run_mark(&scope, now_ms)
@@ -3307,14 +3318,29 @@ impl ElsaCellBackend {
             .ok_or(CoreError::Conflict("step sequence limit reached"))?;
         next.issued_at_ms = now_ms;
         next.flags &= !FLAG_AWAITING_HUMAN;
+        let (tenant, seat, root_scope, is_root) = (
+            next.tenant_id.clone(),
+            next.seat_id.clone(),
+            *next.root_run_id().as_bytes(),
+            next.parent_run_id.is_none(),
+        );
         let adv = self.apply_inner(next, resp, now_ms, allow_budget_halt, false)?;
         let body: Arc<[u8]> = serde_json::to_vec(&adv.response)
             .map_err(|e| CoreError::Internal(e.to_string()))?
             .into();
-        let won = self
+        let owner = tamma_brain_core::store::RunOwner {
+            tenant: &tenant,
+            seat: &seat,
+            root_scope,
+            is_root,
+        };
+        let Some(won) = self
             .positions
-            .claim_terminal(&scope, body.clone())
-            .map_err(|_| store_retry())?;
+            .claim_terminal_for_seat(&scope, body.clone(), owner, now_ms)
+            .map_err(|_| store_retry())?
+        else {
+            return Err(CoreError::Unauthorized("device has been revoked"));
+        };
         // Only a run that is not over can go on; the record says that anyway.
         let _ = self.positions.head_drop(&scope);
         if won == body {
@@ -3864,6 +3890,7 @@ impl ElsaCellBackend {
                     },
                 prev_receipt_hash: genesis_hash(&child_id),
                 parent_run_id: Some(parent.run_id),
+                root_run_id: (depth >= 2).then(|| parent.root_run_id()),
                 depth,
                 pending_children: Vec::new(),
                 pending_child_instances: Vec::new(),
@@ -4165,6 +4192,7 @@ impl ElsaCellBackend {
             },
             prev_receipt_hash: genesis_hash(&run_id),
             parent_run_id: None,
+            root_run_id: None,
             depth: 0,
             pending_children: Vec::new(),
             pending_child_instances: Vec::new(),
@@ -5452,9 +5480,21 @@ impl ElsaCellBackend {
             let claims = self.engine.tokens().open_unchecked_expiry(sealed)?;
             if !claims.is_terminal() {
                 let (scope, since_ms) = (*claims.run_id.as_bytes(), claims.continued_at_ms);
+                let (tenant, seat, root_scope, is_root) = (
+                    claims.tenant_id.clone(),
+                    claims.seat_id.clone(),
+                    *claims.root_run_id().as_bytes(),
+                    claims.parent_run_id.is_none(),
+                );
+                let owner = tamma_brain_core::store::RunOwner {
+                    tenant: &tenant,
+                    seat: &seat,
+                    root_scope,
+                    is_root,
+                };
                 let noted = self
                     .positions
-                    .head_note(&scope, &self.kept(claims)?, since_ms)
+                    .head_note_for_seat(&scope, &self.kept(claims)?, since_ms, owner)
                     .map_err(|_| store_retry())?;
                 own &= noted || i > 0;
             }
@@ -5478,8 +5518,14 @@ impl ElsaCellBackend {
                 continue;
             };
             let since_ms = since_ms.max(head.since_ms.saturating_add(1));
+            let owner = tamma_brain_core::store::RunOwner {
+                tenant: &claims.tenant_id,
+                seat: &claims.seat_id,
+                root_scope: *claims.root_run_id().as_bytes(),
+                is_root: false,
+            };
             self.positions
-                .head_raise(scope, since_ms)
+                .head_raise_for_seat(scope, since_ms, owner)
                 .map_err(|_| store_retry())?;
             if depth < L::MAX_WORKFLOW_DEPTH {
                 let child = self.engine.tokens().open_unchecked_expiry(&head.token)?;
@@ -5664,19 +5710,47 @@ impl ElsaCellBackend {
             // No client sends this fingerprint, so no answer is replayed.
             let fingerprint = sha256(&[b"continued\0", &here]);
             let write = PositionWrite::Set(&position);
-            match self
-                .positions
-                .store_at(key, fingerprint, Arc::from(&b"{}"[..]), write, now_ms)
-            {
+            let owner = tamma_brain_core::store::RunOwner {
+                tenant: &ctx.tenant_id,
+                seat: &ctx.seat_id,
+                root_scope: *now_at.root_run_id().as_bytes(),
+                is_root: now_at.parent_run_id.is_none(),
+            };
+            match self.positions.store_at_for_seat(
+                key,
+                fingerprint,
+                Arc::from(&b"{}"[..]),
+                write,
+                owner,
+                now_ms,
+            ) {
                 IdemOutcome::Miss => {}
+                IdemOutcome::SeatErased => {
+                    return Err(CoreError::Unauthorized("device has been revoked"))
+                }
                 // The answer landed after all, or another call was first.
                 _ => return Err(store_retry()),
             }
         }
         let renew = |claims: RunClaims| {
             let scope = *claims.run_id.as_bytes();
+            let (tenant, seat, root_scope, is_root) = (
+                claims.tenant_id.clone(),
+                claims.seat_id.clone(),
+                *claims.root_run_id().as_bytes(),
+                claims.parent_run_id.is_none(),
+            );
+            let owner = tamma_brain_core::store::RunOwner {
+                tenant: &tenant,
+                seat: &seat,
+                root_scope,
+                is_root,
+            };
             let token = self.kept(claims)?;
-            match self.positions.head_renew(&scope, &token, since_ms) {
+            match self
+                .positions
+                .head_renew_for_seat(&scope, &token, since_ms, owner)
+            {
                 Ok(true) => Ok(()),
                 // Another computer asked at the same moment and has the run.
                 Ok(false) => Err(CoreError::TokenReplaced),

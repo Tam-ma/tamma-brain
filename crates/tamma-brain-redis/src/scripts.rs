@@ -5,32 +5,33 @@
 //! keys) are **not** done in Lua: the scripts return the stored value and the
 //! client compares it in constant time.
 
-/// Idempotency insert-if-absent + atomic high-water claim.
+/// Idempotency insert-if-absent + atomic high-water claim + ownership index.
 ///
 /// * `KEYS[1]` entry key, `KEYS[2]` high-water key, `KEYS[3]` position key,
-///   `KEYS[4]` terminal-record key (all of one run share a hash slot)
+///   `KEYS[4]` terminal-record key
+/// * Optional owner keys: `KEYS[5]` seat revoked/erased set, `KEYS[6]`
+///   per-seat root index (`seat_runs`), `KEYS[7]` per-root key index (`root_keys`)
 /// * `ARGV[1]` fingerprint (32 bytes), `ARGV[2]` body, `ARGV[3]` entry TTL ms,
 ///   `ARGV[4]` step_seq, `ARGV[5]` `1` iff step-advancing op (`next`/`respond`/`cancel`
 ///   with `step_seq > 0`), `ARGV[6]` hwm TTL ms, `ARGV[7]` target hwm (`u32::MAX`
 ///   for cancel, else `step_seq`), `ARGV[8]` what to do to the run's position:
 ///   empty to leave it, `-` to delete it (the run ended), anything else is
-///   the new position, `ARGV[9]` `1` iff this answer ends the run: its body
-///   is then claimed as the run's terminal record (no TTL) with the step
-///
-/// A run that already has a terminal record answers an ending write, or a
-/// step write that sets a position (one that lands late), with
-/// `{3, record}` and writes nothing: the run ends once, and stays ended.
-/// The step a kept position follows (bytes 2..5, little-endian) bounds the
-/// claim like the mark, even after the mark has expired.
-///
-/// The position changes only when this call wins the step, in the same
-/// transaction as the mark. It has no TTL: a cell run can wait on a person
-/// for as long as it takes, and its position goes when the run ends.
+///   the new position, `ARGV[9]` `1` iff this answer ends the run, `ARGV[10]`
+///   terminal TTL ms (applied when a root ends; a finished child keeps its
+///   terminal record without TTL until its root ends)
+/// * Optional owner args: `ARGV[11]` erased-seat marker, `ARGV[12]` root scope
+///   hex, `ARGV[13]` `1` iff this run is a root (`0` for children), `ARGV[14]`
+///   `root_keys` prefix
 ///
 /// Returns `{0}` when claimed and inserted, `{1, stored}` when this exact entry
-/// already exists (`stored` = `fingerprint ‖ body`), or `{2}` when another
-/// operation already claimed `(run_id, step_seq)` (or a higher step).
+/// already exists (`stored` = `fingerprint ‖ body`), `{2}` when another
+/// operation already claimed `(run_id, step_seq)` (or a higher step),
+/// `{3, record}` when the run already has a terminal record, or `{4}` when the
+/// seat is under erasure.
 pub const IDEM_STORE: &str = r#"
+if KEYS[5] and ARGV[11] and ARGV[11] ~= '' and redis.call('SISMEMBER', KEYS[5], ARGV[11]) == 1 then
+  return {4}
+end
 local cur = redis.call('GET', KEYS[1])
 if cur then
   return {1, cur}
@@ -40,6 +41,35 @@ if ARGV[9] == '1' or (ARGV[5] == '1' and ARGV[8] ~= '' and ARGV[8] ~= '-') then
   local ended = redis.call('GET', KEYS[4])
   if ended then
     return {3, ended}
+  end
+end
+local function finish_root_ttl(seat_runs, root_keys, ttl, rk_prefix)
+  local members = redis.call('SMEMBERS', root_keys)
+  for _, mk in ipairs(members) do
+    if redis.call('PTTL', mk) == -1 then
+      redis.call('PEXPIRE', mk, ttl)
+    end
+  end
+  redis.call('PEXPIRE', root_keys, ttl)
+  local roots = redis.call('SMEMBERS', seat_runs)
+  local has_open = false
+  local max_pttl = 0
+  for _, r in ipairs(roots) do
+    local p = redis.call('PTTL', rk_prefix .. r)
+    if p == -2 then
+      redis.call('SREM', seat_runs, r)
+    elseif p == -1 then
+      has_open = true
+    elseif p > max_pttl then
+      max_pttl = p
+    end
+  end
+  if has_open then
+    redis.call('PERSIST', seat_runs)
+  elseif max_pttl > 0 then
+    redis.call('PEXPIRE', seat_runs, max_pttl)
+  else
+    redis.call('DEL', seat_runs)
   end
 end
 if ARGV[5] == '1' then
@@ -64,40 +94,121 @@ if ARGV[5] == '1' then
   elseif ARGV[8] ~= '' then
     redis.call('SET', KEYS[3], ARGV[8])
   end
+  local is_root = not ARGV[13] or ARGV[13] == '' or ARGV[13] == '1'
   if ARGV[9] == '1' then
-    redis.call('SET', KEYS[4], ARGV[2])
+    if is_root then
+      redis.call('SET', KEYS[4], ARGV[2], 'PX', ARGV[10])
+    else
+      redis.call('SET', KEYS[4], ARGV[2])
+    end
+  end
+  if KEYS[6] and KEYS[7] and ARGV[12] and ARGV[12] ~= '' then
+    redis.call('SADD', KEYS[6], ARGV[12])
+    redis.call('SADD', KEYS[7], KEYS[1], KEYS[2])
+    if ARGV[8] ~= '' and ARGV[8] ~= '-' then
+      redis.call('SADD', KEYS[7], KEYS[3])
+    end
+    if ARGV[9] == '1' then
+      redis.call('SADD', KEYS[7], KEYS[4])
+    end
+    if ARGV[9] == '1' and is_root then
+      finish_root_ttl(KEYS[6], KEYS[7], tonumber(ARGV[10]), ARGV[14])
+    else
+      redis.call('PERSIST', KEYS[6])
+      redis.call('PERSIST', KEYS[7])
+    end
   end
   return {0}
 end
 redis.call('SET', KEYS[1], ARGV[1] .. ARGV[2], 'PX', ARGV[3])
+if KEYS[6] and KEYS[7] and ARGV[12] and ARGV[12] ~= '' then
+  redis.call('SADD', KEYS[6], ARGV[12])
+  redis.call('SADD', KEYS[7], KEYS[1])
+  redis.call('PERSIST', KEYS[6])
+  redis.call('PERSIST', KEYS[7])
+end
 return {0}
 "#;
 
 /// A run's terminal record, claimed once (the cell's own endings).
 ///
-/// * `KEYS[1]` terminal-record key, `KEYS[2]` position key (one hash slot)
-/// * `ARGV[1]` the record
+/// * `KEYS[1]` terminal-record key, `KEYS[2]` position key
+/// * Optional owner keys: `KEYS[3]` revoked set, `KEYS[4]` `seat_runs`, `KEYS[5]` `root_keys`
+/// * `ARGV[1]` the record, `ARGV[2]` terminal TTL ms
+/// * Optional owner args: `ARGV[3]` erased marker, `ARGV[4]` root scope hex,
+///   `ARGV[5]` `1` iff root (`0` for children), `ARGV[6]` `root_keys` prefix
 ///
-/// Returns the run's record: the one it had, or `ARGV[1]`, written with no
-/// TTL while the position (the run has ended) is deleted.
+/// Returns the run's record (or `false` if the seat is under erasure).
+/// A child's terminal record stays without TTL while its root is open;
+/// when the root ends, the root and all its children's persistent entries
+/// receive the terminal TTL.
 pub const TERMINAL_CLAIM: &str = r#"
+if KEYS[3] and ARGV[3] and ARGV[3] ~= '' and redis.call('SISMEMBER', KEYS[3], ARGV[3]) == 1 then
+  return false
+end
 local cur = redis.call('GET', KEYS[1])
 if cur then
   return cur
 end
-redis.call('SET', KEYS[1], ARGV[1])
+local is_root = not ARGV[5] or ARGV[5] == '' or ARGV[5] == '1'
+if is_root then
+  redis.call('SET', KEYS[1], ARGV[1], 'PX', ARGV[2])
+else
+  redis.call('SET', KEYS[1], ARGV[1])
+end
 redis.call('DEL', KEYS[2])
+if KEYS[4] and KEYS[5] and ARGV[4] and ARGV[4] ~= '' then
+  redis.call('SADD', KEYS[4], ARGV[4])
+  redis.call('SADD', KEYS[5], KEYS[1])
+  if is_root then
+    local ttl = tonumber(ARGV[2])
+    local members = redis.call('SMEMBERS', KEYS[5])
+    for _, mk in ipairs(members) do
+      if redis.call('PTTL', mk) == -1 then
+        redis.call('PEXPIRE', mk, ttl)
+      end
+    end
+    redis.call('PEXPIRE', KEYS[5], ttl)
+    local roots = redis.call('SMEMBERS', KEYS[4])
+    local has_open = false
+    local max_pttl = 0
+    for _, r in ipairs(roots) do
+      local p = redis.call('PTTL', ARGV[6] .. r)
+      if p == -2 then
+        redis.call('SREM', KEYS[4], r)
+      elseif p == -1 then
+        has_open = true
+      elseif p > max_pttl then
+        max_pttl = p
+      end
+    end
+    if has_open then
+      redis.call('PERSIST', KEYS[4])
+    elseif max_pttl > 0 then
+      redis.call('PEXPIRE', KEYS[4], max_pttl)
+    else
+      redis.call('DEL', KEYS[4])
+    end
+  else
+    redis.call('PERSIST', KEYS[4])
+    redis.call('PERSIST', KEYS[5])
+  end
+end
 return ARGV[1]
 "#;
 
 /// Atomically commits one or more run heads (`<since_ms>|<token>`) under a
-/// single check of the seat's active erasure marker.
+/// single check of the seat's active erasure marker and indexes them under
+/// `seat_runs` and `root_keys`.
 ///
 /// * `KEYS[1]` seat revoked/erased set key
-/// * `KEYS[2..=1+N]` head keys
+/// * `KEYS[2]` per-seat root index (`seat_runs`)
+/// * `KEYS[3]` per-root key index (`root_keys`)
+/// * `KEYS[4..=3+N]` head keys
 /// * `ARGV[1]` erased-seat marker
-/// * `ARGV[2]` `since_ms` (unsigned integer)
-/// * `ARGV[3..=2+N]` `<since_ms>|<token>` for each head key
+/// * `ARGV[2]` root scope hex
+/// * `ARGV[3]` `since_ms` (unsigned integer)
+/// * `ARGV[4..=3+N]` `<since_ms>|<token>` for each head key
 ///
 /// Returns `{0}` committed (each head absent or older was written; equal left
 /// unchanged), `{1, existing_head}` at least one head has a strictly larger
@@ -106,10 +217,10 @@ pub const HEAD_COMMIT_BATCH: &str = r#"
 if redis.call('SISMEMBER', KEYS[1], ARGV[1]) == 1 then
   return {2}
 end
-local new_since = tonumber(ARGV[2])
-local n = #KEYS - 1
+local new_since = tonumber(ARGV[3])
+local n = #KEYS - 3
 for i = 1, n do
-  local cur = redis.call('GET', KEYS[1 + i])
+  local cur = redis.call('GET', KEYS[3 + i])
   if cur then
     local cur_since = tonumber(string.match(cur, '^(%d+)|') or '0')
     if cur_since > new_since then
@@ -118,11 +229,17 @@ for i = 1, n do
   end
 end
 for i = 1, n do
-  local cur = redis.call('GET', KEYS[1 + i])
+  local cur = redis.call('GET', KEYS[3 + i])
   local cur_since = cur and tonumber(string.match(cur, '^(%d+)|') or '0') or nil
   if not cur or cur_since < new_since then
-    redis.call('SET', KEYS[1 + i], ARGV[2 + i])
+    redis.call('SET', KEYS[3 + i], ARGV[3 + i])
   end
+  redis.call('SADD', KEYS[3], KEYS[3 + i])
+end
+if n > 0 then
+  redis.call('SADD', KEYS[2], ARGV[2])
+  redis.call('PERSIST', KEYS[2])
+  redis.call('PERSIST', KEYS[3])
 end
 return {0}
 "#;
@@ -130,14 +247,19 @@ return {0}
 /// Writes a run's head, `<since ms>|<token>`.
 ///
 /// * `KEYS[1]` head key
+/// * Optional owner keys: `KEYS[2]` revoked set, `KEYS[3]` `seat_runs`, `KEYS[4]` `root_keys`
 /// * `ARGV[1]` `note` (a token the run got; the time stays), `renew` (the
 ///   run goes on with this token from this time), or `raise` (from this time,
 ///   with the token it has; nothing without a head)
 /// * `ARGV[2]` the token (empty for `raise`), `ARGV[3]` the time it has
+/// * Optional owner args: `ARGV[4]` erased marker, `ARGV[5]` root scope hex
 ///
-/// Returns `1` when written, `0` when not: the run went on later than that
-/// (`note`), or at that time or later.
+/// Returns `1` when written, `0` when not: the seat is erased, or the run
+/// went on later than that (`note`), or at that time or later.
 pub const HEAD_WRITE: &str = r#"
+if KEYS[2] and ARGV[4] and ARGV[4] ~= '' and redis.call('SISMEMBER', KEYS[2], ARGV[4]) == 1 then
+  return 0
+end
 local cur = redis.call('GET', KEYS[1])
 local since = cur and string.match(cur, '^(%d+)|') or '0'
 local token = ARGV[2]
@@ -155,6 +277,12 @@ else
   end
 end
 redis.call('SET', KEYS[1], since .. '|' .. token)
+if KEYS[3] and KEYS[4] and ARGV[5] and ARGV[5] ~= '' then
+  redis.call('SADD', KEYS[3], ARGV[5])
+  redis.call('PERSIST', KEYS[3])
+  redis.call('SADD', KEYS[4], KEYS[1])
+  redis.call('PERSIST', KEYS[4])
+end
 return 1
 "#;
 
