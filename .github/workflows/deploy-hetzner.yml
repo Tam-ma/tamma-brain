@@ -247,6 +247,26 @@ jobs:
               echo "::error::${vname} must be x.y.z (1-9 digits per part, or empty)."; exit 1
             fi
           done
+          if [ -n "$STABLE_STARTS" ]; then
+            if [[ "$STABLE_STARTS" == *$'\n'* || "$STABLE_STARTS" == *$'\r'* ]]; then
+              echo "::error::TAMMA_BRAIN_STABLE_STARTS must not contain newlines."; exit 1
+            fi
+            seen_pools=""
+            IFS=',' read -r -a ss_parts <<< "$STABLE_STARTS"
+            for raw_part in "${ss_parts[@]}"; do
+              part="${raw_part#"${raw_part%%[![:space:]]*}"}"
+              part="${part%"${part##*[![:space:]]}"}"
+              [ -z "$part" ] && continue
+              if [[ ! "$part" =~ ^(desktop|saas)=(off|ids|on)$ ]]; then
+                echo "::error::TAMMA_BRAIN_STABLE_STARTS entries must be desktop|saas=off|ids|on (got '$part')."; exit 1
+              fi
+              pool="${part%%=*}"
+              if [[ ",$seen_pools," == *",$pool,"* ]]; then
+                echo "::error::TAMMA_BRAIN_STABLE_STARTS names pool '$pool' more than once."; exit 1
+              fi
+              seen_pools="${seen_pools:+$seen_pools,}$pool"
+            done
+          fi
           b64_or_empty() { if [ -n "$1" ]; then printf 'base64:%s' "$(printf '%s' "$1" | base64 -w0)"; fi; }
 
           # Whole-pool move / restore / reset_empty (workflow_dispatch only,

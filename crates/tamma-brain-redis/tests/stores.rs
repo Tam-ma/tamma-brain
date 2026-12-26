@@ -1389,6 +1389,7 @@ fn head_conformance(a: &RedisStores, b: &RedisStores) {
         Ok(Some(tamma_brain_core::store::RunHead {
             token: token.to_string(),
             since_ms,
+            owner_tag: None,
         }))
     };
     assert_eq!(a.head(&scope), Ok(None));
@@ -1411,20 +1412,36 @@ fn head_conformance(a: &RedisStores, b: &RedisStores) {
     a.head_drop(&scope).expect("drop");
     assert_eq!(b.head(&scope), Ok(None));
 
-    // `forget_start` atomically removes both the head and the Op::Start cached answer.
-    let start_key = IdemKey {
-        scope,
-        step_seq: 0,
-        op: Op::Start,
-    };
-    let fp = [0x42u8; 32];
-    let body: Arc<[u8]> = Arc::from(&b"{\"run_id\":\"r\"}"[..]);
-    assert_eq!(a.head_note(&scope, "four", at), Ok(true));
-    assert_eq!(a.store(start_key, fp, body.clone(), at), IdemOutcome::Miss);
-    assert_eq!(b.lookup(&start_key, &fp, at), IdemOutcome::Hit(body));
-    a.forget_start(&scope).expect("forget_start");
-    assert_eq!(b.head(&scope), Ok(None));
-    assert_eq!(b.lookup(&start_key, &fp, at), IdemOutcome::Miss);
+    // Atomic start_head_commit with owner_tag, mark_ended rejection, and
+    // clearing stale terminal/ended state when unchanged during the cell call.
+    let s2: [u8; 16] = rand::random();
+    let term_rec: Arc<[u8]> = Arc::from(&b"{\"ended\":true}"[..]);
+    let _ = a.claim_terminal(&s2, term_rec).expect("claim_terminal");
+    a.mark_ended(&s2).expect("mark_ended");
+    let snap = a.start_snapshot(&s2).expect("snapshot");
+    assert!(snap.has_terminal);
+    assert_eq!(snap.ended_gen, 1);
+    assert_eq!(
+        b.start_head_commit(&s2, &snap, "tok-owner", 0, Some("dev-tag-1")),
+        Ok(true)
+    );
+    assert_eq!(
+        a.head(&s2),
+        Ok(Some(tamma_brain_core::store::RunHead {
+            token: "tok-owner".into(),
+            since_ms: 0,
+            owner_tag: Some("dev-tag-1".into()),
+        }))
+    );
+    assert_eq!(a.terminal(&s2), Ok(None));
+    let snap2 = a.start_snapshot(&s2).expect("snapshot 2");
+    assert_eq!(snap2.ended_gen, 0);
+    b.mark_ended(&s2).expect("concurrent mark_ended");
+    assert_eq!(
+        a.start_head_commit(&s2, &snap2, "tok-late", 0, None),
+        Ok(false)
+    );
+    assert_eq!(b.head(&s2), Ok(None));
 }
 
 #[test]

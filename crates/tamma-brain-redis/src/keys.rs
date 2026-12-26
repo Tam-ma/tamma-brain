@@ -88,6 +88,12 @@ impl KeySpace {
         format!("{}:term:{{{}}}", self.prefix, hex::encode(scope))
     }
 
+    /// Monotonic ending marker for a run scope (incremented when a run ends or
+    /// is cancelled so an in-flight `start` head write cannot resurrect it).
+    pub fn ended(&self, scope: &[u8; 16]) -> String {
+        format!("{}:ended:{{{}}}", self.prefix, hex::encode(scope))
+    }
+
     pub fn hwm(&self, scope: &[u8; 16]) -> String {
         format!("{}:hwm:{{{}}}", self.prefix, hex::encode(scope))
     }

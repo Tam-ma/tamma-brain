@@ -353,11 +353,26 @@ pub struct BrainSettings {
     pub min_desktop_version_start: Option<PlainVersion>,
     /// First Tamma Desktop version that can pause a run for an update (`None` = off).
     pub desktop_pause_version: Option<PlainVersion>,
-    /// Cell pools where stable start-id deduplication is enabled (`TAMMA_BRAIN_STABLE_STARTS`).
-    /// Empty by default (every pool uses the legacy start path until switched on).
-    pub stable_starts: std::collections::BTreeSet<tamma_brain_protocol::CellPool>,
+    /// Cell pools' stable start mode (`TAMMA_BRAIN_STABLE_STARTS`).
+    /// Empty by default (every pool is `Off`).
+    pub stable_starts: std::collections::BTreeMap<tamma_brain_protocol::CellPool, StableStartMode>,
     /// Hold requests when their pool is intentionally closed (cell move).
     pub closed_pool_wait: ClosedPoolWaitConfig,
+}
+
+/// Per-pool rollout mode for stable `POST /v1/workflows/start` run ids
+/// (`TAMMA_BRAIN_STABLE_STARTS`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum StableStartMode {
+    /// Legacy behaviour: random run id, stored start answers, no new fields.
+    #[default]
+    Off,
+    /// Rollout bridge: derived run id sent to the cell, legacy stored answers,
+    /// no new wire fields.
+    Ids,
+    /// Full mode: derived run id, every start with `client_request_id` asks the
+    /// cell, no stored start answers read or written.
+    On,
 }
 
 pub struct Inner {
@@ -380,7 +395,7 @@ pub struct Inner {
     pub min_desktop_version: Option<PlainVersion>,
     pub min_desktop_version_start: Option<PlainVersion>,
     pub desktop_pause_version: Option<PlainVersion>,
-    pub stable_starts: std::collections::BTreeSet<tamma_brain_protocol::CellPool>,
+    pub stable_starts: std::collections::BTreeMap<tamma_brain_protocol::CellPool, StableStartMode>,
     pub closed_pool_wait: ClosedPoolWait,
     pub inflight: InFlightLocks,
     shutdown: watch::Sender<bool>,
@@ -394,6 +409,16 @@ impl Deref for AppState {
     type Target = Inner;
     fn deref(&self) -> &Inner {
         &self.0
+    }
+}
+
+impl AppState {
+    pub fn stable_start_mode(&self, pool: tamma_brain_protocol::CellPool) -> StableStartMode {
+        self.0
+            .stable_starts
+            .get(&pool)
+            .copied()
+            .unwrap_or(StableStartMode::Off)
     }
 }
 

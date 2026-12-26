@@ -90,12 +90,49 @@ redis.call('DEL', KEYS[2])
 return ARGV[1]
 "#;
 
-/// Atomically removes a run's head and short-lived `Op::Start` cached answer
-/// (both share the `{scope}` hash slot).
+/// Reads a consistent snapshot of a run's per-scope keys before a cell `start`.
 ///
-/// * `KEYS[1]` head key, `KEYS[2]` `Op::Start` idempotency entry key
-pub const FORGET_START: &str = r#"
-return redis.call('DEL', KEYS[1], KEYS[2])
+/// * `KEYS[1]` head, `KEYS[2]` pos, `KEYS[3]` hwm, `KEYS[4]` ended, `KEYS[5]` term
+///
+/// Returns `{head_or_empty, pos_or_empty, hwm_or_empty, ended_or_0, term_0_or_1}`.
+pub const START_SNAPSHOT: &str = r#"
+return {
+  redis.call('GET', KEYS[1]) or '',
+  redis.call('GET', KEYS[2]) or '',
+  redis.call('GET', KEYS[3]) or '',
+  redis.call('GET', KEYS[4]) or '0',
+  redis.call('EXISTS', KEYS[5]) == 1 and '1' or '0'
+}
+"#;
+
+/// Atomically writes a run's head from `start` iff all five per-scope keys
+/// still match the pre-call snapshot, and clears any stale pos/hwm/ended/term
+/// keys in the same write.
+///
+/// * `KEYS[1]` head, `KEYS[2]` pos, `KEYS[3]` hwm, `KEYS[4]` ended, `KEYS[5]` term
+/// * `ARGV[1..5]` expected `{head, pos, hwm, ended, term_0_or_1}`, `ARGV[6]` new head
+///
+/// Returns `1` when written, `0` when any key changed in the meantime.
+pub const START_HEAD_COMMIT: &str = r#"
+local ch = redis.call('GET', KEYS[1]) or ''
+local cp = redis.call('GET', KEYS[2]) or ''
+local cw = redis.call('GET', KEYS[3]) or ''
+local ce = redis.call('GET', KEYS[4]) or '0'
+local ct = redis.call('EXISTS', KEYS[5]) == 1 and '1' or '0'
+if ch ~= ARGV[1] or cp ~= ARGV[2] or cw ~= ARGV[3] or ce ~= ARGV[4] or ct ~= ARGV[5] then
+  return 0
+end
+redis.call('SET', KEYS[1], ARGV[6])
+redis.call('DEL', KEYS[2], KEYS[3], KEYS[4], KEYS[5])
+return 1
+"#;
+
+/// Atomically drops a run's head and increments its ending marker.
+///
+/// * `KEYS[1]` head key, `KEYS[2]` ended marker key
+pub const MARK_ENDED: &str = r#"
+redis.call('DEL', KEYS[1])
+return redis.call('INCR', KEYS[2])
 "#;
 
 /// Writes a run's head, `<since ms>|<token>`.

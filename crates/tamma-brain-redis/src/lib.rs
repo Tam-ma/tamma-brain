@@ -77,7 +77,9 @@ pub struct RedisShared {
     keys: KeySpace,
     idem_store: Script,
     terminal_claim: Script,
-    forget_start: Script,
+    start_snapshot: Script,
+    start_head_commit: Script,
+    mark_ended: Script,
     dev_register: Script,
     dev_revoke: Script,
     head_write: Script,
@@ -105,7 +107,9 @@ impl RedisShared {
             keys: KeySpace::new(&cfg.prefix)?,
             idem_store: Script::new(scripts::IDEM_STORE),
             terminal_claim: Script::new(scripts::TERMINAL_CLAIM),
-            forget_start: Script::new(scripts::FORGET_START),
+            start_snapshot: Script::new(scripts::START_SNAPSHOT),
+            start_head_commit: Script::new(scripts::START_HEAD_COMMIT),
+            mark_ended: Script::new(scripts::MARK_ENDED),
             head_write: Script::new(scripts::HEAD_WRITE),
             dev_register: Script::new(scripts::DEVICE_REGISTER),
             dev_revoke: Script::new(scripts::DEVICE_REVOKE),
@@ -437,15 +441,7 @@ impl IdempotencyStore for RedisIdempotencyStore {
                 StoreUnavailable
             })?;
         // An unreadable value is never guessed at.
-        stored
-            .map(|v| {
-                let (since, token) = v.split_once('|').ok_or(StoreUnavailable)?;
-                Ok(RunHead {
-                    token: token.to_string(),
-                    since_ms: since.parse().map_err(|_| StoreUnavailable)?,
-                })
-            })
-            .transpose()
+        stored.map(|v| parse_head_value(&v)).transpose()
     }
 
     fn head_note(
@@ -521,18 +517,124 @@ impl IdempotencyStore for RedisIdempotencyStore {
             })
     }
 
-    fn forget_start(&self, scope: &[u8; 16]) -> Result<(), StoreUnavailable> {
+    fn start_snapshot(
+        &self,
+        scope: &[u8; 16],
+    ) -> Result<tamma_brain_core::store::StartSnapshot, StoreUnavailable> {
         let sh = &self.shared;
-        let head = sh.keys.head(scope);
-        let entry = sh.keys.idem(scope, Op::Start, 0);
+        let (head, pos, hwm, ended, term) = (
+            sh.keys.head(scope),
+            sh.keys.pos(scope),
+            sh.keys.hwm(scope),
+            sh.keys.ended(scope),
+            sh.keys.term(scope),
+        );
+        let parts: Vec<Vec<u8>> = sh
+            .pool
+            .with_conn(|c| {
+                sh.start_snapshot
+                    .key(&head)
+                    .key(&pos)
+                    .key(&hwm)
+                    .key(&ended)
+                    .key(&term)
+                    .invoke(c)
+            })
+            .map_err(|e| {
+                log_err("idempotency.start_snapshot", &e);
+                StoreUnavailable
+            })?;
+        if parts.len() != 5 {
+            return Err(StoreUnavailable);
+        }
+        let head_raw = String::from_utf8(parts[0].clone()).map_err(|_| StoreUnavailable)?;
+        let parsed_head = if head_raw.is_empty() {
+            None
+        } else {
+            Some(parse_head_value(&head_raw)?)
+        };
+        let hwm_raw = String::from_utf8(parts[2].clone()).map_err(|_| StoreUnavailable)?;
+        let ended_str = String::from_utf8(parts[3].clone()).map_err(|_| StoreUnavailable)?;
+        let ended_gen = ended_str.parse::<u64>().map_err(|_| StoreUnavailable)?;
+        Ok(tamma_brain_core::store::StartSnapshot {
+            head: parsed_head,
+            head_raw,
+            pos_raw: parts[1].clone(),
+            hwm_raw,
+            ended_gen,
+            has_terminal: parts[4].as_slice() == b"1",
+        })
+    }
+
+    fn start_head_commit(
+        &self,
+        scope: &[u8; 16],
+        expected: &tamma_brain_core::store::StartSnapshot,
+        token: &str,
+        since_ms: u64,
+        owner_tag: Option<&str>,
+    ) -> Result<bool, StoreUnavailable> {
+        let sh = &self.shared;
+        let (head, pos, hwm, ended, term) = (
+            sh.keys.head(scope),
+            sh.keys.pos(scope),
+            sh.keys.hwm(scope),
+            sh.keys.ended(scope),
+            sh.keys.term(scope),
+        );
+        let new_head = match owner_tag {
+            Some(tag) => format!("{since_ms}|{token}|{tag}"),
+            None => format!("{since_ms}|{token}"),
+        };
+        let exp_term = if expected.has_terminal { "1" } else { "0" };
+        let written: i64 = sh
+            .pool
+            .with_conn(|c| {
+                sh.start_head_commit
+                    .key(&head)
+                    .key(&pos)
+                    .key(&hwm)
+                    .key(&ended)
+                    .key(&term)
+                    .arg(&expected.head_raw)
+                    .arg(&expected.pos_raw)
+                    .arg(&expected.hwm_raw)
+                    .arg(expected.ended_gen.to_string())
+                    .arg(exp_term)
+                    .arg(&new_head)
+                    .invoke(c)
+            })
+            .map_err(|e| {
+                log_err("idempotency.start_head_commit", &e);
+                StoreUnavailable
+            })?;
+        Ok(written == 1)
+    }
+
+    fn mark_ended(&self, scope: &[u8; 16]) -> Result<(), StoreUnavailable> {
+        let sh = &self.shared;
+        let (head, ended) = (sh.keys.head(scope), sh.keys.ended(scope));
         sh.pool
-            .with_conn(|c| sh.forget_start.key(&head).key(&entry).invoke::<i64>(c))
+            .with_conn(|c| sh.mark_ended.key(&head).key(&ended).invoke::<i64>(c))
             .map(|_| ())
             .map_err(|e| {
-                log_err("idempotency.forget_start", &e);
+                log_err("idempotency.mark_ended", &e);
                 StoreUnavailable
             })
     }
+}
+
+fn parse_head_value(v: &str) -> Result<RunHead, StoreUnavailable> {
+    let (since, rest) = v.split_once('|').ok_or(StoreUnavailable)?;
+    let (token, owner_tag) = match rest.split_once('|') {
+        Some((t, tag)) => (t, Some(tag.to_string())),
+        None => (rest, None),
+    };
+    Ok(RunHead {
+        token: token.to_string(),
+        since_ms: since.parse().map_err(|_| StoreUnavailable)?,
+        owner_tag,
+    })
 }
 
 // ---------------------------------------------------------------------------

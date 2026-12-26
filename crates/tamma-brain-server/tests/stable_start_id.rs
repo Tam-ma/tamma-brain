@@ -3,15 +3,12 @@
 
 mod common;
 
-use std::{collections::BTreeSet, sync::Arc, time::Duration};
+use std::{collections::BTreeMap, sync::Arc, time::Duration};
 
 use axum::http::{Method, StatusCode};
 use common::*;
 use serde_json::{json, Value};
-use tamma_brain_core::{
-    store::{IdemKey, IdempotencyStore, InMemoryIdempotencyStore, Op},
-    util::sha256,
-};
+use tamma_brain_core::store::{IdempotencyStore, InMemoryIdempotencyStore};
 use tamma_brain_protocol::{
     internal::{
         InternalAwaitHuman, InternalCellDecision, InternalChildSpawn, InternalStep, PATH_START,
@@ -21,14 +18,18 @@ use tamma_brain_protocol::{
     IDEMPOTENT_REPLAY_HEADER, PROTOCOL_VERSION_HEADER,
 };
 use tamma_brain_redis::{mock::MockRedis, RedisConfig, RedisStores, StoreSettings};
-use tamma_brain_server::client_version::PlainVersion;
+use tamma_brain_server::{client_version::PlainVersion, state::StableStartMode};
 
-fn stable_desktop() -> BTreeSet<CellPool> {
-    [CellPool::Desktop].into_iter().collect()
+fn stable_desktop() -> BTreeMap<CellPool, StableStartMode> {
+    [(CellPool::Desktop, StableStartMode::On)]
+        .into_iter()
+        .collect()
 }
 
-fn stable_both() -> BTreeSet<CellPool> {
-    [CellPool::Desktop, CellPool::Saas].into_iter().collect()
+fn stable_ids() -> BTreeMap<CellPool, StableStartMode> {
+    [(CellPool::Desktop, StableStartMode::Ids)]
+        .into_iter()
+        .collect()
 }
 
 fn redis_stores(url: &str) -> RedisStores {
@@ -650,7 +651,7 @@ async fn repeat_after_step_advanced_wait_children_ended_cancelled_open_cancel_an
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn forget_start_failure_on_ended_run_answers_retryable_503() {
+async fn open_cancel_store_error_still_completes_cancel_and_off_mode_leaves_head_unchanged() {
     let m = MockRedis::start().expect("mock redis");
     let pools = cell::Pools::start();
     let h = Arc::new(Harness::with(Options {
@@ -660,13 +661,13 @@ async fn forget_start_failure_on_ended_run_answers_retryable_503() {
         ..Options::default()
     }));
     let c = h.client("tenant-503", "seat-1").await;
-    let b = start_body("sample-main", Some("req-forget-503"), "Forget");
+    let b = start_body("sample-main", Some("req-cancel-best-effort"), "Cancel");
     let s = c.post("/v1/workflows/start", b).await;
     assert_eq!(s.status, StatusCode::OK);
     let rid = s.body["run_id"].as_str().expect("run_id").to_string();
 
-    // Hold the cell reply to `open/cancel`, fail Redis before releasing the
-    // cell reply, and verify the HTTP endpoint itself answers retryable 503.
+    // Hold the cell reply to `open/cancel`, fail Redis before releasing it:
+    // the cell confirmed the cancel, so open/cancel still returns 200 OK.
     let gate = pools.desktop.hold_next_request();
     let cancel_task = {
         let h = h.clone();
@@ -690,22 +691,29 @@ async fn forget_start_failure_on_ended_run_answers_retryable_503() {
     gate.open();
 
     let res = cancel_task.await.expect("cancel task");
-    assert_eq!(
-        res.status,
-        StatusCode::SERVICE_UNAVAILABLE,
-        "expected retryable 503 when forget_start fails on open/cancel: {}",
-        res.body
-    );
-
-    // Recover Redis and retry open/cancel: cell says unknown/ended, gateway
-    // clears head cleanly and answers 200.
+    assert_eq!(res.status, StatusCode::OK, "{}", res.body);
+    assert_eq!(res.body["outcome"], "cancelled");
     m.set_failing(false);
-    let retry = c
-        .post("/v1/workflows/open/cancel", json!({"run_id": rid}))
+
+    // Unknown run_id never clears another run's head.
+    let other_run = uuid::Uuid::new_v4();
+    h.state
+        .idem
+        .head_note(other_run.as_bytes(), "other-head", 0)
+        .expect("note");
+    let unk = c
+        .post(
+            "/v1/workflows/open/cancel",
+            json!({"run_id": other_run.to_string()}),
+        )
         .await;
-    assert_eq!(retry.status, StatusCode::OK, "{}", retry.body);
-    let scope = *uuid::Uuid::parse_str(&rid).expect("uuid").as_bytes();
-    assert!(h.state.idem.head(&scope).expect("head").is_none());
+    assert_eq!(unk.status, StatusCode::NOT_FOUND, "{}", unk.body);
+    assert!(h
+        .state
+        .idem
+        .head(other_run.as_bytes())
+        .expect("head")
+        .is_some());
 }
 
 #[tokio::test]
@@ -754,17 +762,17 @@ async fn other_device_sign_out_re_signin_and_continue_plus_pool_and_seat_isolati
     assert_eq!(pools.desktop.instances_of("tenant-dev", "seat-1"), 1);
 
     // (2) Gateway stopped before storing head, then another device of the same
-    //     seat sends the same START -> never writes an unknown real owner into
-    //     the head, returns 409 run_owned_by_other_device with run_id; the
-    //     owning device (dev1) can still recover via START (which saves the
-    //     head under dev1), and then dev2 can take over via `continue`.
+    //     seat sends the same START -> saves a head with `owner_tag` (no
+    //     guessed device id), returns 409 run_owned_by_other_device with
+    //     run_id, and `continue` from dev2 works immediately as an explicit
+    //     takeover.
     pools.desktop.fail_after_creating_start_once(500);
     let body2 = start_body("sample-main", Some("req-no-head-other-dev"), "No head");
     let f2 = dev1.post("/v1/workflows/start", body2.clone()).await;
     assert!(f2.status.is_server_error());
     assert_eq!(pools.desktop.instances_of("tenant-dev", "seat-1"), 2);
 
-    let d2_no_head = dev2.post("/v1/workflows/start", body2.clone()).await;
+    let d2_no_head = dev2.post("/v1/workflows/start", body2).await;
     assert_eq!(
         d2_no_head.status,
         StatusCode::CONFLICT,
@@ -778,16 +786,12 @@ async fn other_device_sign_out_re_signin_and_continue_plus_pool_and_seat_isolati
         .to_string();
     assert!(d2_no_head.body.get("run_token").is_none());
     let scope2 = *uuid::Uuid::parse_str(&rid2).expect("uuid").as_bytes();
+    let saved_head = idem.head(&scope2).expect("head").expect("head saved");
     assert!(
-        idem.head(&scope2).expect("head").is_none(),
-        "must never write an unknown real owner into the head"
+        saved_head.owner_tag.is_some(),
+        "head must record owner_tag rather than guessing a device id"
     );
 
-    // Original owner recovers with START -> writes head under dev1 -> dev2 can
-    // then take over via `continue`.
-    let d1_rec = dev1.post("/v1/workflows/start", body2).await;
-    assert_eq!(d1_rec.status, StatusCode::OK, "{}", d1_rec.body);
-    assert_eq!(d1_rec.body["run_id"], rid2);
     let cont2 = dev2
         .post("/v1/workflows/continue", json!({"run_id": rid2}))
         .await;
@@ -1084,49 +1088,26 @@ async fn refused_start_leaves_no_record_then_same_id_accepted() {
 }
 
 #[tokio::test]
-async fn pre_deploy_stored_answer_still_replays_and_blocks_other_device() {
+async fn missing_start_device_with_no_head_returns_503() {
     let pools = cell::Pools::start();
-    let idem = Arc::new(InMemoryIdempotencyStore::new(15 * 60_000));
     let h = Harness::with(Options {
         pools: Some(pools.clone()),
-        idempotency: Some(idem.clone()),
         stable_starts: stable_desktop(),
         ..Options::default()
     });
-    let dev1 = h.client("tenant-pre", "seat-1").await;
-    let dev2 = second_device(&dev1, "dev-pre-2").await;
+    let c = h.client("tenant-no-dev", "seat-1").await;
+    pools.desktop.omit_start_device_next_start();
 
-    let mut body = start_body("sample-main", None, "Legacy");
-    let fresh = dev1.post("/v1/workflows/start", body.clone()).await;
-    assert_eq!(fresh.status, StatusCode::OK);
-    let legacy_rid = fresh.body["run_id"].as_str().expect("run_id").to_string();
-
-    body["client_request_id"] = json!("req-pre-deploy");
-    let mut negotiated_req: tamma_brain_protocol::StartRunRequest =
-        serde_json::from_value(body.clone()).expect("req");
-    negotiated_req.capabilities = Some(vec![CAPABILITY_OPTIONAL_MAX_TURNS.to_string()]);
-    let legacy_fp = sha256(&[&serde_json::to_vec(&negotiated_req).expect("enc")]);
-
-    let scope_full = sha256(&[b"tenant-pre", b"\0", b"seat-1", b"\0", b"req-pre-deploy"]);
-    let mut scope = [0u8; 16];
-    scope.copy_from_slice(&scope_full[..16]);
-    let key = IdemKey {
-        scope,
-        step_seq: 0,
-        op: Op::Start,
-    };
-    idem.store(key, legacy_fp, Arc::from(fresh.raw.as_slice()), h.now());
-
-    let rep = dev1.post("/v1/workflows/start", body.clone()).await;
-    assert_eq!(rep.status, StatusCode::OK, "{}", rep.body);
-    assert_eq!(rep.headers[IDEMPOTENT_REPLAY_HEADER], "true");
-    assert_eq!(rep.body["run_id"], legacy_rid);
-
-    let other = dev2.post("/v1/workflows/start", body).await;
-    assert_eq!(other.status, StatusCode::CONFLICT, "{}", other.body);
-    assert_eq!(other.body["code"], "run_owned_by_other_device");
-    assert_eq!(other.body["run_id"], legacy_rid);
-    assert!(other.body.get("run_token").is_none());
+    let res = c
+        .post(
+            "/v1/workflows/start",
+            start_body("sample-main", Some("req-no-dev"), "NoDev"),
+        )
+        .await;
+    assert_eq!(res.status, StatusCode::SERVICE_UNAVAILABLE, "{}", res.body);
+    assert_eq!(res.body["code"], "CELL.UNAVAILABLE");
+    assert!(res.body["retry_after_ms"].as_u64().is_some());
+    assert!(res.body.get("run_token").is_none());
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1645,79 +1626,398 @@ async fn takeover_during_in_flight_start_cell_call_returns_other_device() {
     assert!(rep_a.body.get("run_token").is_none());
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn old_and_new_gateways_side_by_side_both_orders_never_create_second_run() {
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn ids_and_on_side_by_side_concurrently_and_on_to_ids_rollback() {
     let m = MockRedis::start().expect("mock redis");
     let id = ReplicaIdentity::generate();
     let pools = cell::Pools::start();
 
-    // Old gateway: stable_starts empty (legacy behavior).
-    let gw_old = Harness::with(Options {
+    let gw_ids = Arc::new(Harness::with(Options {
         replica: Some(id.clone()),
         redis: Some(redis_stores(&m.url())),
         pools: Some(pools.clone()),
-        stable_starts: BTreeSet::new(),
+        stable_starts: stable_ids(),
         ..Options::default()
-    });
-    // New gateway: stable_starts enabled for Desktop + Saas.
-    let gw_new = Harness::with(Options {
+    }));
+    let gw_on = Arc::new(Harness::with(Options {
         replica: Some(id),
         redis: Some(redis_stores(&m.url())),
         pools: Some(pools.clone()),
-        stable_starts: stable_both(),
+        stable_starts: stable_desktop(),
+        ..Options::default()
+    }));
+
+    let c_ids = gw_ids.client("tenant-roll", "seat-1").await;
+
+    // 1. `ids` and `on` receive the same START at the exact same time (rendezvous
+    //    barrier at the cell): both derive the same run_id and produce one run.
+    pools.desktop.rendezvous(2);
+    let b_conc = start_body("sample-main", Some("req-ids-on-conc"), "Conc");
+    let (r_ids, r_on) = tokio::join!(
+        async {
+            let cl = Client {
+                h: &gw_ids,
+                bearer: c_ids.bearer.clone(),
+                device: c_ids.device.clone(),
+                device_id: c_ids.device_id.clone(),
+            };
+            cl.post("/v1/workflows/start", b_conc.clone()).await
+        },
+        async {
+            let cl = Client {
+                h: &gw_on,
+                bearer: c_ids.bearer.clone(),
+                device: c_ids.device.clone(),
+                device_id: c_ids.device_id.clone(),
+            };
+            cl.post("/v1/workflows/start", b_conc.clone()).await
+        }
+    );
+    assert_eq!(r_ids.status, StatusCode::OK, "{}", r_ids.body);
+    let r_on_final = if r_on.status == StatusCode::SERVICE_UNAVAILABLE {
+        // When `ids` reaches the cell lock first, the cell record has no
+        // `start_device`; `on` with no head yet refuses with retryable 503
+        // rather than guessing ownership, and succeeds once `ids` writes the head.
+        let cl = Client {
+            h: &gw_on,
+            bearer: c_ids.bearer.clone(),
+            device: c_ids.device.clone(),
+            device_id: c_ids.device_id.clone(),
+        };
+        cl.post("/v1/workflows/start", b_conc).await
+    } else {
+        r_on
+    };
+    assert_eq!(r_on_final.status, StatusCode::OK, "{}", r_on_final.body);
+    assert_eq!(r_ids.body["run_id"], r_on_final.body["run_id"]);
+    assert_eq!(pools.desktop.instances_of("tenant-roll", "seat-1"), 1);
+
+    // 2. Order: `ids` starts first, then `on` repeats -> same single run.
+    let c_on = Client {
+        h: &gw_on,
+        bearer: c_ids.bearer.clone(),
+        device: c_ids.device.clone(),
+        device_id: c_ids.device_id.clone(),
+    };
+    let b_ids_first = start_body("sample-main", Some("req-ids-first"), "IdsFirst");
+    let a1 = c_ids.post("/v1/workflows/start", b_ids_first.clone()).await;
+    assert_eq!(a1.status, StatusCode::OK, "{}", a1.body);
+    let a2 = c_on.post("/v1/workflows/start", b_ids_first).await;
+    assert_eq!(a2.status, StatusCode::OK, "{}", a2.body);
+    assert_eq!(a1.body["run_id"], a2.body["run_id"]);
+    assert_eq!(pools.desktop.instances_of("tenant-roll", "seat-1"), 2);
+
+    // 3. Rollback `on` -> `ids`: `on` starts first, then `ids` repeats ->
+    //    same single run, zero extra instances.
+    let b_on_first = start_body("sample-main", Some("req-on-to-ids"), "OnToIds");
+    let o1 = c_on.post("/v1/workflows/start", b_on_first.clone()).await;
+    assert_eq!(o1.status, StatusCode::OK, "{}", o1.body);
+    let o2 = c_ids.post("/v1/workflows/start", b_on_first).await;
+    assert_eq!(o2.status, StatusCode::OK, "{}", o2.body);
+    assert_eq!(o1.body["run_id"], o2.body["run_id"]);
+    assert_eq!(pools.desktop.instances_of("tenant-roll", "seat-1"), 3);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn open_cancel_while_start_answer_is_held_returns_finished() {
+    let m = MockRedis::start().expect("mock redis");
+    let pools = cell::Pools::start();
+    let h = Arc::new(Harness::with(Options {
+        redis: Some(redis_stores(&m.url())),
+        pools: Some(pools.clone()),
+        stable_starts: stable_desktop(),
+        ..Options::default()
+    }));
+    let c = h.client("tenant-hc", "seat-1").await;
+    let body = start_body("sample-main", Some("req-held-cancel"), "HeldCancel");
+    let s1 = c.post("/v1/workflows/start", body.clone()).await;
+    assert_eq!(s1.status, StatusCode::OK);
+    let rid = s1.body["run_id"].as_str().expect("run_id").to_string();
+
+    let gate = pools.desktop.hold_next_request();
+    let rep_task = {
+        let h = h.clone();
+        let bearer = c.bearer.clone();
+        let device = c.device.clone();
+        let device_id = c.device_id.clone();
+        let body = body.clone();
+        tokio::spawn(async move {
+            let cl = Client {
+                h: &h,
+                bearer,
+                device,
+                device_id,
+            };
+            cl.post("/v1/workflows/start", body).await
+        })
+    };
+    gate.held().await;
+
+    let can = c
+        .post("/v1/workflows/open/cancel", json!({"run_id": rid}))
+        .await;
+    assert_eq!(can.status, StatusCode::OK, "{}", can.body);
+    gate.open();
+
+    let rep = rep_task.await.expect("rep");
+    assert_eq!(rep.status, StatusCode::CONFLICT, "{}", rep.body);
+    assert_eq!(rep.body["code"], "instance_finished");
+    let scope = *uuid::Uuid::parse_str(&rid).expect("uuid").as_bytes();
+    assert!(h.state.idem.head(&scope).expect("head").is_none());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn advance_while_start_answer_is_held_returns_already_advanced() {
+    let m = MockRedis::start().expect("mock redis");
+    let pools = cell::Pools::start();
+    let h = Arc::new(Harness::with(Options {
+        redis: Some(redis_stores(&m.url())),
+        pools: Some(pools.clone()),
+        stable_starts: stable_desktop(),
+        ..Options::default()
+    }));
+    let c = h.client("tenant-ha", "seat-1").await;
+    let body = start_body("sample-main", Some("req-held-adv"), "HeldAdv");
+    let s1 = c.post("/v1/workflows/start", body.clone()).await;
+    assert_eq!(s1.status, StatusCode::OK);
+    let rid = s1.body["run_id"].as_str().expect("run_id").to_string();
+    let mut cur = Cursor::from_start(&s1);
+
+    let gate = pools.desktop.hold_next_request();
+    let rep_task = {
+        let h = h.clone();
+        let bearer = c.bearer.clone();
+        let device = c.device.clone();
+        let device_id = c.device_id.clone();
+        let body = body.clone();
+        tokio::spawn(async move {
+            let cl = Client {
+                h: &h,
+                bearer,
+                device,
+                device_id,
+            };
+            cl.post("/v1/workflows/start", body).await
+        })
+    };
+    gate.held().await;
+
+    let (kind, adv) = cur.step(&c, receipt(&["plan"])).await;
+    assert_eq!(adv.status, StatusCode::OK, "{}", adv.body);
+    assert_eq!(kind, "execute");
+    gate.open();
+
+    let rep = rep_task.await.expect("rep");
+    assert_eq!(rep.status, StatusCode::CONFLICT, "{}", rep.body);
+    assert_eq!(rep.body["code"], "run_already_advanced");
+    assert_eq!(rep.body["run_id"], rid);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn stale_redis_terminal_after_pool_reset_is_cleared_when_cell_answers_200() {
+    let m = MockRedis::start().expect("mock redis");
+    let pools = cell::Pools::start();
+    let h = Harness::with(Options {
+        redis: Some(redis_stores(&m.url())),
+        pools: Some(pools.clone()),
+        stable_starts: stable_desktop(),
         ..Options::default()
     });
+    let c = h.client("tenant-reset", "seat-1").await;
+    let body = start_body("sample-main", Some("req-pool-reset"), "Reset");
+    let run_id = tamma_brain_server::backend::derive_start_run_id(
+        CellPool::Desktop,
+        "tenant-reset",
+        "seat-1",
+        "req-pool-reset",
+    );
+    let scope = *run_id.as_bytes();
+    // Pre-seed stale terminal record + ended marker in Redis (as left behind
+    // after a pool was reset_empty while Redis kept old keys).
+    let _ = h
+        .state
+        .idem
+        .claim_terminal(&scope, Arc::from(&b"{\"stale\":true}"[..]))
+        .expect("claim");
+    h.state.idem.mark_ended(&scope).expect("mark_ended");
 
-    let c_old = gw_old.client("tenant-mix", "seat-1").await;
-    let c_new = Client {
-        h: &gw_new,
-        bearer: c_old.bearer.clone(),
-        device: c_old.device.clone(),
-        device_id: c_old.device_id.clone(),
-    };
-    let dev2_new = second_device(&c_new, "dev-mix-2").await;
+    // Cell has no record and answers 200 -> cell is the authority; gateway
+    // clears the stale terminal/ended keys atomically and returns 200 OK.
+    let res = c.post("/v1/workflows/start", body).await;
+    assert_eq!(res.status, StatusCode::OK, "{}", res.body);
+    assert_eq!(res.body["run_id"], run_id.to_string());
+    assert_eq!(h.state.idem.terminal(&scope).expect("term"), None);
+}
 
-    // Order 1: Old gateway starts first -> new gateway repeats same START ->
-    // hits legacy key (run_id != derived_run_id), replays old step-1 answer
-    // without creating a second run.
-    let b_old_first = start_body("sample-main", Some("req-old-first"), "OldFirst");
-    let r_old1 = c_old.post("/v1/workflows/start", b_old_first.clone()).await;
-    assert_eq!(r_old1.status, StatusCode::OK, "{}", r_old1.body);
-    let rid_old1 = r_old1.body["run_id"].as_str().expect("run_id").to_string();
+#[tokio::test]
+async fn uncertain_503_flow_reasons_and_invalid_404_body_return_503_with_retry_after() {
+    let pools = cell::Pools::start();
+    let h = Harness::with(Options {
+        pools: Some(pools.clone()),
+        stable_starts: stable_desktop(),
+        ..Options::default()
+    });
+    let c = h.client("tenant-503r", "seat-1").await;
+    let body = start_body("sample-main", Some("req-503r"), "Reasons");
 
-    let r_new1 = c_new.post("/v1/workflows/start", b_old_first.clone()).await;
-    assert_eq!(r_new1.status, StatusCode::OK, "{}", r_new1.body);
-    assert_eq!(r_new1.body["run_id"], rid_old1);
-    assert_eq!(r_new1.headers[IDEMPOTENT_REPLAY_HEADER], "true");
-    assert_eq!(pools.desktop.instances_of("tenant-mix", "seat-1"), 1);
+    for reason in ["not_in_store", "no_valid_version"] {
+        pools
+            .desktop
+            .fail_next_with_body(503, json!({"error": "flow_unavailable", "reason": reason}));
+        let r = c.post("/v1/workflows/start", body.clone()).await;
+        assert_eq!(
+            r.status,
+            StatusCode::SERVICE_UNAVAILABLE,
+            "{reason}: {}",
+            r.body
+        );
+        assert_eq!(r.body["code"], "CELL.UNAVAILABLE");
+        assert!(r.body["retry_after_ms"].as_u64().is_some());
+    }
 
-    // Other device on new gateway gets 409 run_owned_by_other_device with old run_id.
-    let r_other = dev2_new
-        .post("/v1/workflows/start", b_old_first.clone())
+    // Truncated / non-JSON 404 body -> retryable 503 with retry_after_ms.
+    pools
+        .desktop
+        .fail_next_with_text(404, "{\"error\":\"unknown_st".into());
+    let r404 = c.post("/v1/workflows/start", body.clone()).await;
+    assert_eq!(
+        r404.status,
+        StatusCode::SERVICE_UNAVAILABLE,
+        "{}",
+        r404.body
+    );
+    assert_eq!(r404.body["code"], "CELL.UNAVAILABLE");
+    assert!(r404.body["retry_after_ms"].as_u64().is_some());
+
+    // Truncated / non-JSON 409 body -> retryable 503 with retry_after_ms.
+    pools
+        .desktop
+        .fail_next_with_text(409, "{\"error\":\"run_already_".into());
+    let r409 = c.post("/v1/workflows/start", body).await;
+    assert_eq!(
+        r409.status,
+        StatusCode::SERVICE_UNAVAILABLE,
+        "{}",
+        r409.body
+    );
+    assert_eq!(r409.body["code"], "CELL.UNAVAILABLE");
+    assert!(r409.body["retry_after_ms"].as_u64().is_some());
+}
+
+#[tokio::test]
+async fn start_version_gate_counts_refusal_only_when_426_is_returned() {
+    let pools = cell::Pools::start();
+    let h = Harness::with(Options {
+        pools: Some(pools.clone()),
+        min_desktop_version_start: Some(PlainVersion::new(0, 1, 85)),
+        stable_starts: stable_desktop(),
+        ..Options::default()
+    });
+    let c = h.client("tenant-metric", "seat-1").await;
+    let body = start_body("sample-main", Some("req-metric-known"), "Known");
+
+    let s1 = c
+        .post_with_headers(
+            "/v1/workflows/start",
+            body.clone(),
+            &[
+                ("user-agent", "tamma-desktop/0.1.85"),
+                (CLIENT_CAPABILITIES_HEADER, CAPABILITY_OPTIONAL_MAX_TURNS),
+            ],
+        )
         .await;
-    assert_eq!(r_other.status, StatusCode::CONFLICT, "{}", r_other.body);
-    assert_eq!(r_other.body["code"], "run_owned_by_other_device");
-    assert_eq!(r_other.body["run_id"], rid_old1);
+    assert_eq!(s1.status, StatusCode::OK);
 
-    // Once advanced, new gateway returns 409 run_already_advanced with old run_id.
-    let mut cur = Cursor::from_start(&r_old1);
-    let _ = cur.step(&c_old, receipt(&["plan"])).await;
-    let r_adv = c_new.post("/v1/workflows/start", b_old_first).await;
-    assert_eq!(r_adv.status, StatusCode::CONFLICT, "{}", r_adv.body);
-    assert_eq!(r_adv.body["code"], "run_already_advanced");
-    assert_eq!(r_adv.body["run_id"], rid_old1);
-    assert_eq!(pools.desktop.instances_of("tenant-mix", "seat-1"), 1);
+    // Repeat of known start from 0.1.80 -> succeeds (200) and MUST NOT count as refused.
+    let rep = c
+        .post_with_headers(
+            "/v1/workflows/start",
+            body,
+            &[
+                ("user-agent", "tamma-desktop/0.1.80"),
+                (CLIENT_CAPABILITIES_HEADER, CAPABILITY_OPTIONAL_MAX_TURNS),
+            ],
+        )
+        .await;
+    assert_eq!(rep.status, StatusCode::OK, "{}", rep.body);
+    let prom_before = h.state.metrics.render(0, 0);
+    assert!(
+        !prom_before.contains("tamma_brain_client_version_total{outcome=\"refused\"} 1"),
+        "known start must not increment refused metric:\n{prom_before}"
+    );
 
-    // Order 2: New gateway starts first (writes legacy key) -> old gateway
-    // repeats same START -> hits legacy key, returns same run_id, zero extra runs.
-    let b_new_first = start_body("sample-main", Some("req-new-first"), "NewFirst");
-    let r_new2 = c_new.post("/v1/workflows/start", b_new_first.clone()).await;
-    assert_eq!(r_new2.status, StatusCode::OK, "{}", r_new2.body);
-    let rid_new2 = r_new2.body["run_id"].as_str().expect("run_id").to_string();
+    // Unknown start from 0.1.80 -> 426 -> DOES count as refused.
+    let unk = c
+        .post_with_headers(
+            "/v1/workflows/start",
+            start_body("sample-main", Some("req-metric-unk"), "Unk"),
+            &[
+                ("user-agent", "tamma-desktop/0.1.80"),
+                (CLIENT_CAPABILITIES_HEADER, CAPABILITY_OPTIONAL_MAX_TURNS),
+            ],
+        )
+        .await;
+    assert_eq!(unk.status, StatusCode::UPGRADE_REQUIRED, "{}", unk.body);
+    let prom_after = h.state.metrics.render(0, 0);
+    assert!(
+        prom_after.contains("tamma_brain_client_version_total{outcome=\"refused\"} 1"),
+        "426 refusal must increment refused metric:\n{prom_after}"
+    );
+}
 
-    let r_old2 = c_old.post("/v1/workflows/start", b_new_first).await;
-    assert_eq!(r_old2.status, StatusCode::OK, "{}", r_old2.body);
-    assert_eq!(r_old2.body["run_id"], rid_new2);
-    assert_eq!(r_old2.headers[IDEMPOTENT_REPLAY_HEADER], "true");
-    assert_eq!(pools.desktop.instances_of("tenant-mix", "seat-1"), 2);
+#[tokio::test]
+async fn repeated_first_spawn_preserves_children_and_returns_already_advanced() {
+    let pools = cell::Pools::start();
+    let h = Harness::with(Options {
+        pools: Some(pools.clone()),
+        stable_starts: stable_desktop(),
+        ..Options::default()
+    });
+    let c = h.client("tenant-rspawn", "seat-1").await;
+    pools
+        .desktop
+        .start_next_with(InternalCellDecision::SpawnSubWorkflows {
+            stage_id: "fan".into(),
+            await_all: true,
+            children: vec![InternalChildSpawn {
+                elsa_instance_id: "child-rspawn-1".into(),
+                bookmark_token: "bm-rspawn-1".into(),
+                workflow_id: "desktop-coding".into(),
+                role: Role::Developer,
+                step: InternalStep {
+                    stage_id: "plan".into(),
+                    role: Role::Developer,
+                    recommended_tier: ModelTier::Balanced,
+                    brief: "Child brief".into(),
+                    acceptance_checks: vec!["done".into()],
+                    exact_calls: vec![],
+                    max_retries: 2,
+                    output_schema: None,
+                    review_vote: None,
+                    labels: None,
+                    reads_stages: None,
+                    extras: Default::default(),
+                },
+                target: None,
+                inputs: None,
+                reads_stages: None,
+            }],
+            child_states: None,
+            for_each: None,
+            output: None,
+            count_targets: None,
+        });
+    let body = start_body("sample-main", Some("req-rspawn"), "RSpawn");
+    let first = c.post("/v1/workflows/start", body.clone()).await;
+    assert_eq!(first.status, StatusCode::CONFLICT, "{}", first.body);
+    assert_eq!(first.body["code"], "run_already_advanced");
+    let rid = first.body["run_id"].as_str().expect("run_id").to_string();
+
+    // Repeat the same start: mock cell returns repeated=true + start_device on
+    // the spawn too, gateway preserves children and answers 409 run_already_advanced.
+    let second = c.post("/v1/workflows/start", body).await;
+    assert_eq!(second.status, StatusCode::CONFLICT, "{}", second.body);
+    assert_eq!(second.body["code"], "run_already_advanced");
+    assert_eq!(second.body["run_id"], rid);
+    assert_eq!(h.state.metrics.runs_started_total(), 1);
 }

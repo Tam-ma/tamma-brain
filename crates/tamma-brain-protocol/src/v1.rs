@@ -4953,14 +4953,6 @@ pub mod internal {
         /// the run and of those below it reported as done.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         pub done_actions: Vec<String>,
-        /// On a start: `true` when the cell matched an existing start record
-        /// rather than creating a new run. Missing or `false` means new.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        pub repeated: Option<bool>,
-        /// On a repeated start: the opaque `start_device` tag from the cell's
-        /// start record.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        pub start_device: Option<String>,
     }
 
     /// Body of a `complete` decision (`desktop-requirements`).

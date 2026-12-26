@@ -64,13 +64,6 @@
       "description": "Deployment/package version of the cell's workflow set.",
       "type": "string"
     },
-    "repeated": {
-      "description": "On a start: `true` when the cell matched an existing start record rather than creating a new run. Missing or `false` means new.",
-      "type": [
-        "boolean",
-        "null"
-      ]
-    },
     "run_context": {
       "anyOf": [
         {
@@ -79,13 +72,6 @@
         {
           "type": "null"
         }
-      ]
-    },
-    "start_device": {
-      "description": "On a repeated start: the opaque `start_device` tag from the cell's start record.",
-      "type": [
-        "string",
-        "null"
       ]
     },
     "workflow_version": {

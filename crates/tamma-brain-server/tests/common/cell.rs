@@ -148,6 +148,8 @@ struct Inner {
     start_first_directive: Mutex<Option<InternalCellDecision>>,
     /// If true, the next `start` omits `repeated` from its JSON response.
     omit_repeated_start: std::sync::atomic::AtomicBool,
+    /// If true, the next `start` omits `start_device` from its JSON response.
+    omit_start_device_start: std::sync::atomic::AtomicBool,
     /// Per instance: since when its step waits for a person, as reported.
     step_waits: Mutex<HashMap<String, u64>>,
     /// More runs for every `/workflows/open`.
@@ -269,6 +271,7 @@ struct MockStartLedger {
     state: MockStartState,
     first_bookmark: Option<String>,
     delivers_changes: Option<bool>,
+    first_spawn: Option<InternalCellDecision>,
 }
 
 /// One stand-in cell in each pool, for tests of the gateway itself.
@@ -363,6 +366,7 @@ impl MockCell {
             start_ledger: Mutex::new(HashMap::new()),
             start_first_directive: Mutex::new(None),
             omit_repeated_start: std::sync::atomic::AtomicBool::new(false),
+            omit_start_device_start: std::sync::atomic::AtomicBool::new(false),
         });
         let app = Router::new()
             .route(PATH_START, post(start))
@@ -448,6 +452,13 @@ impl MockCell {
             .store(true, Ordering::Relaxed);
     }
 
+    /// Omit `start_device` on the next `start` response.
+    pub fn omit_start_device_next_start(&self) {
+        self.inner
+            .omit_start_device_start
+            .store(true, Ordering::Relaxed);
+    }
+
     /// Seed an interrupted (`Creating`) start-ledger entry with no usable run
     /// (simulates a cell killed mid-start before finishing creation).
     pub fn seed_creating_start(
@@ -469,6 +480,7 @@ impl MockCell {
                 state: MockStartState::Creating,
                 first_bookmark: None,
                 delivers_changes: None,
+                first_spawn: None,
             },
         );
     }
@@ -1052,9 +1064,24 @@ fn directive(
         ended_by_cell: None,
         accepted_open_findings: None,
         done_actions: Vec::new(),
-        repeated: None,
-        start_device: None,
     }
+}
+
+fn start_directive_json(
+    dir: InternalCellDirectiveResponse,
+    repeated: Option<bool>,
+    start_device: Option<String>,
+) -> Response {
+    let mut v = serde_json::to_value(dir).expect("directive json");
+    if let Some(obj) = v.as_object_mut() {
+        if let Some(rep) = repeated {
+            obj.insert("repeated".into(), Value::Bool(rep));
+        }
+        if let Some(dev) = start_device {
+            obj.insert("start_device".into(), Value::String(dev));
+        }
+    }
+    Json(v).into_response()
 }
 
 /// An ending as an engine 21 cell answers it: `ended_by_cell: true` when
@@ -1094,6 +1121,7 @@ async fn start(
     }
 
     let omit_repeated = inner.omit_repeated_start.swap(false, Ordering::Relaxed);
+    let omit_start_device = inner.omit_start_device_start.swap(false, Ordering::Relaxed);
     let ledger_key = (req.caller.tenant_id.clone(), req.run_id.clone());
     let mut ledger = db.start_ledger.lock().expect("lock");
     if let Some(entry) = ledger.get(&ledger_key).cloned() {
@@ -1163,10 +1191,25 @@ async fn start(
                     .into_response();
             }
             // 5. Still at its first directive -> 200 with repeated: true.
+            let repeated = (!omit_repeated).then_some(true);
+            let start_device = (!omit_start_device)
+                .then(|| entry.start_device.clone())
+                .flatten();
             let decision = if inst.pending_wait.is_some() {
                 InternalCellDecision::AwaitHuman(inst.last_wait.expect("open wait"))
             } else if inst.stage == "fan" {
+                let first_spawn = entry.first_spawn.clone();
                 drop(ledger);
+                if let Some(spawn_dec) = first_spawn {
+                    return start_directive_json(
+                        InternalCellDirectiveResponse {
+                            delivers_changes: entry.delivers_changes,
+                            ..directive(iid, inst.bookmark, spawn_dec, ctx.clone())
+                        },
+                        repeated,
+                        start_device,
+                    );
+                }
                 return if inst.each.is_some() {
                     each_answer(&db, iid, inst.bookmark)
                 } else {
@@ -1193,13 +1236,14 @@ async fn start(
                 };
                 InternalCellDecision::Execute(replay_step)
             };
-            return Json(InternalCellDirectiveResponse {
-                delivers_changes: entry.delivers_changes,
-                repeated: (!omit_repeated).then_some(true),
-                start_device: entry.start_device.clone(),
-                ..directive(iid, inst.bookmark, decision, ctx.clone())
-            })
-            .into_response();
+            return start_directive_json(
+                InternalCellDirectiveResponse {
+                    delivers_changes: entry.delivers_changes,
+                    ..directive(iid, inst.bookmark, decision, ctx.clone())
+                },
+                repeated,
+                start_device,
+            );
         }
         // 4. state == Creating without a usable run: fall through under the
         //    same lock to finish/replace and answer repeated: false.
@@ -1221,6 +1265,7 @@ async fn start(
                 state: MockStartState::Creating,
                 first_bookmark: None,
                 delivers_changes: None,
+                first_spawn: None,
             },
         );
     }
@@ -1290,6 +1335,8 @@ async fn start(
         e.state = MockStartState::Created;
         e.first_bookmark = Some(bookmark.clone());
         e.delivers_changes = delivers_changes;
+        e.first_spawn = matches!(decision, InternalCellDecision::SpawnSubWorkflows { .. })
+            .then(|| decision.clone());
         e.start_device.clone()
     };
     drop(ledger);
@@ -1314,16 +1361,17 @@ async fn start(
             tamma_brain_protocol::CAPABILITY_APPROVAL_CHANGES,
         ))
     .then_some(true);
-    Json(InternalCellDirectiveResponse {
-        delivers_changes,
-        approval_changes,
-        repeated: (!omit_repeated)
+    start_directive_json(
+        InternalCellDirectiveResponse {
+            delivers_changes,
+            approval_changes,
+            ..directive(id, bookmark, decision, req.run_context)
+        },
+        (!omit_repeated)
             .then_some(false)
             .filter(|_| req.start_hash.is_some()),
-        start_device: record_device,
-        ..directive(id, bookmark, decision, req.run_context)
-    })
-    .into_response()
+        (!omit_start_device).then_some(record_device).flatten(),
+    )
 }
 
 async fn workflow_catalog(
@@ -2829,8 +2877,6 @@ async fn cancel(
                     ended_by_cell: None,
                     accepted_open_findings: None,
                     done_actions: Vec::new(),
-                    repeated: None,
-                    start_device: None,
                 })
                 .expect("json");
                 v["decision"]["body"] = body;

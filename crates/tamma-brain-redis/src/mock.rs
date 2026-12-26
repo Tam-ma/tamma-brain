@@ -34,7 +34,9 @@ const MAX_BULK: usize = 1 << 20;
 enum ScriptKind {
     IdemStore,
     TerminalClaim,
-    ForgetStart,
+    StartSnapshot,
+    StartHeadCommit,
+    MarkEnded,
     HeadWrite,
     DeviceRegister,
     DeviceRevoke,
@@ -144,7 +146,9 @@ impl MockRedis {
         let scripts = [
             (scripts::IDEM_STORE, ScriptKind::IdemStore),
             (scripts::TERMINAL_CLAIM, ScriptKind::TerminalClaim),
-            (scripts::FORGET_START, ScriptKind::ForgetStart),
+            (scripts::START_SNAPSHOT, ScriptKind::StartSnapshot),
+            (scripts::START_HEAD_COMMIT, ScriptKind::StartHeadCommit),
+            (scripts::MARK_ENDED, ScriptKind::MarkEnded),
             (scripts::HEAD_WRITE, ScriptKind::HeadWrite),
             (scripts::DEVICE_REGISTER, ScriptKind::DeviceRegister),
             (scripts::DEVICE_REVOKE, ScriptKind::DeviceRevoke),
@@ -653,14 +657,52 @@ fn run_script(db: &mut Db, kind: ScriptKind, keys: &[Vec<u8>], argv: &[Vec<u8>])
                 db.map.remove(k(1)?);
                 Ok(Reply::Bulk(a(0)?.clone()))
             }
-            ScriptKind::ForgetStart => {
-                let mut n = 0i64;
-                if db.map.remove(k(0)?).is_some() {
-                    n += 1;
+            ScriptKind::StartSnapshot => {
+                let ch = db.get_str(k(0)?)?.unwrap_or_default();
+                let cp = db.get_str(k(1)?)?.unwrap_or_default();
+                let cw = db.get_str(k(2)?)?.unwrap_or_default();
+                let ce = db.get_str(k(3)?)?.unwrap_or_else(|| b"0".to_vec());
+                let ct = if db.get_str(k(4)?)?.is_some() {
+                    b"1".to_vec()
+                } else {
+                    b"0".to_vec()
+                };
+                Ok(Reply::Array(vec![
+                    Reply::Bulk(ch),
+                    Reply::Bulk(cp),
+                    Reply::Bulk(cw),
+                    Reply::Bulk(ce),
+                    Reply::Bulk(ct),
+                ]))
+            }
+            ScriptKind::StartHeadCommit => {
+                let ch = db.get_str(k(0)?)?.unwrap_or_default();
+                let cp = db.get_str(k(1)?)?.unwrap_or_default();
+                let cw = db.get_str(k(2)?)?.unwrap_or_default();
+                let ce = db.get_str(k(3)?)?.unwrap_or_else(|| b"0".to_vec());
+                let ct = if db.get_str(k(4)?)?.is_some() {
+                    b"1".as_slice()
+                } else {
+                    b"0".as_slice()
+                };
+                if ch != *a(0)?
+                    || cp != *a(1)?
+                    || cw != *a(2)?
+                    || ce != *a(3)?
+                    || ct != a(4)?.as_slice()
+                {
+                    return Ok(Reply::Int(0));
                 }
-                if db.map.remove(k(1)?).is_some() {
-                    n += 1;
-                }
+                db.set_str(k(0)?, a(5)?.clone(), None);
+                db.map.remove(k(1)?);
+                db.map.remove(k(2)?);
+                db.map.remove(k(3)?);
+                db.map.remove(k(4)?);
+                Ok(Reply::Int(1))
+            }
+            ScriptKind::MarkEnded => {
+                db.map.remove(k(0)?);
+                let n = db.incr(k(1)?)?;
                 Ok(Reply::Int(n))
             }
             ScriptKind::HeadWrite => {

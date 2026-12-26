@@ -320,7 +320,7 @@ All are `POST` with a JSON body.
    replays the original answer and sets `x-tamma-idempotent-replay: true` (except a
    resume on the cells and a resume at a wait on Lite, see 3). Repeating `start` with the
    same `client_request_id` replays the original answer with `x-tamma-idempotent-replay: true`
-   on pools without stable starts enabled; on pools with `TAMMA_BRAIN_STABLE_STARTS` enabled,
+   when the pool's `TAMMA_BRAIN_STABLE_STARTS` mode is `off` or `ids`; when mode is `on`,
    a repeated `start` always asks the cell and either returns `200` (step 1, no replay header)
    or `409` (`start_request_mismatch`, `run_owned_by_other_device`, `run_already_advanced`,
    or `instance_finished`; see "Repeating `POST /v1/workflows/start`" below). A replayed answer to a wait is the answer as it was, child tokens

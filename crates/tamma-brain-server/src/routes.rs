@@ -966,96 +966,6 @@ fn start_request_hash(req: &StartRunRequest) -> Result<[u8; 32], ApiError> {
     Ok(sha256(&[&encode(&canonical)?]))
 }
 
-/// Checks the legacy short-lived `Op::Start` key ONLY for an entry whose
-/// `run_id` differs from `derived_run_id` (written by an older gateway or
-/// before `TAMMA_BRAIN_STABLE_STARTS` was enabled for this pool).
-#[allow(clippy::too_many_arguments)]
-fn check_legacy_pre_switch_start(
-    st: &AppState,
-    ctx: &tamma_brain_core::auth::AuthContext,
-    legacy_key: &IdemKey,
-    derived_run_id: uuid::Uuid,
-    start_fp: &[u8; 32],
-    legacy_fp: &[u8; 32],
-    merged_caps: &[String],
-    now: u64,
-) -> Result<Option<Response>, ApiError> {
-    let outcome = match st.idem.lookup(legacy_key, legacy_fp, now) {
-        IdemOutcome::Conflict if start_fp != legacy_fp => st.idem.lookup(legacy_key, start_fp, now),
-        other => other,
-    };
-    let body = match outcome {
-        IdemOutcome::Hit(body) => body,
-        IdemOutcome::Unavailable => return Err(store_unavailable().into()),
-        IdemOutcome::Conflict | IdemOutcome::Miss => return Ok(None),
-    };
-    let stored: tamma_brain_protocol::StartRunResponse =
-        serde_json::from_slice(&body).map_err(|_| store_unavailable())?;
-    let claims = st
-        .engine
-        .tokens()
-        .open_unchecked_expiry(&stored.run_token)?;
-    // Written by a new gateway for old gateways to read: ignore and ask the cell.
-    if claims.run_id == derived_run_id {
-        return Ok(None);
-    }
-    // Check pool, tenant, and seat first.
-    if claims.pool != ctx.pool || claims.tenant_id != ctx.tenant_id || claims.seat_id != ctx.seat_id
-    {
-        return Ok(None);
-    }
-    let old_scope = *claims.run_id.as_bytes();
-    if st
-        .idem
-        .terminal(&old_scope)
-        .map_err(|_| store_unavailable())?
-        .is_some()
-    {
-        return Err(CoreError::InstanceFinished.into());
-    }
-    let head = st.idem.head(&old_scope).map_err(|_| store_unavailable())?;
-    let head_claims = head
-        .as_ref()
-        .map(|h| st.engine.open_for_seat(ctx, &h.token))
-        .transpose()?;
-    let owner = head_claims
-        .as_ref()
-        .map_or(claims.device_id.as_str(), |hc| hc.device_id.as_str());
-    if owner != ctx.device_id {
-        return Err(CoreError::RunOwnedByOtherDevice {
-            run_id: stored.run_id,
-        }
-        .into());
-    }
-    let mark = st
-        .idem
-        .run_mark(&old_scope, now)
-        .map_err(|_| store_unavailable())?;
-    if mark.position.is_some() || mark.high_water.is_some() {
-        return Err(CoreError::RunAlreadyAdvanced {
-            run_id: stored.run_id,
-        }
-        .into());
-    }
-    if let (Some(h), Some(hc)) = (&head, &head_claims) {
-        if hc.step_seq != 1
-            || hc.is_awaiting_human()
-            || !hc.pending_children.is_empty()
-            || hc.cell.as_ref().map(|c| &c.bookmark_token)
-                != claims.cell.as_ref().map(|c| &c.bookmark_token)
-            || h.since_ms > claims.continued_at_ms
-        {
-            return Err(CoreError::RunAlreadyAdvanced {
-                run_id: stored.run_id,
-            }
-            .into());
-        }
-    }
-    tamma_brain_core::engine::require_sealed_capabilities(&claims, merged_caps)?;
-    st.metrics.idempotent_replay();
-    Ok(Some(json_bytes(body, true)))
-}
-
 fn record_run_started(
     st: &AppState,
     ctx: &tamma_brain_core::auth::AuthContext,
@@ -1091,15 +1001,17 @@ fn check_start_limit(st: &AppState, seat: &str, now: u64) -> Result<(), ApiError
         })
 }
 
-/// Legacy `start_run` path used when `TAMMA_BRAIN_STABLE_STARTS` does not
-/// include `ctx.pool`: exact pre-change behaviour (random run_id, legacy
-/// short-lived store, no new fields sent to the cell).
+/// Legacy `start_run` path used when `TAMMA_BRAIN_STABLE_STARTS` is `Off` or
+/// `Ids` for `ctx.pool`. In `Off`, behaviour is identical to `main` (random
+/// run_id, legacy short-lived store, no new fields). In `Ids`, the single
+/// difference is that `run_id` is derived when `client_request_id` is present.
 async fn start_run_legacy(
     st: AppState,
     auth: WaitAuthed,
     deadline: Option<Extension<WaitDeadline>>,
     headers: HeaderMap,
     req: StartRunRequest,
+    use_derived_id: bool,
 ) -> Result<Response, ApiError> {
     let ctx = &auth.ctx;
     let mut now = st.now();
@@ -1183,9 +1095,16 @@ async fn start_run_legacy(
         }
     }
     signal(&st, &seat, Signal::RunStarted, now)?;
+    let run_id_override = if use_derived_id {
+        req.client_request_id
+            .as_deref()
+            .map(|cid| derive_start_run_id(ctx.pool, &ctx.tenant_id, &ctx.seat_id, cid))
+    } else {
+        None
+    };
     let resp = st
         .backend
-        .start(ctx, &req, now)
+        .start(ctx, &req, now, run_id_override)
         .await
         .inspect_err(|e| cell_failure(&st, e))?;
     st.backend.note_heads(&resp.run_token, &[])?;
@@ -1230,10 +1149,15 @@ async fn start_run(
     // Before any replay, limit or count.
     tamma_brain_core::engine::require_current_client(&req)?;
 
-    // Point 1: when `TAMMA_BRAIN_STABLE_STARTS` does not include `ctx.pool`,
-    // behave identically to before this change.
-    if !st.stable_starts.contains(&ctx.pool) {
-        return start_run_legacy(st, auth, deadline, headers, req).await;
+    let mode = st.stable_start_mode(ctx.pool);
+    match mode {
+        crate::state::StableStartMode::Off => {
+            return start_run_legacy(st, auth, deadline, headers, req, false).await;
+        }
+        crate::state::StableStartMode::Ids => {
+            return start_run_legacy(st, auth, deadline, headers, req, true).await;
+        }
+        crate::state::StableStartMode::On => {}
     }
 
     let merged_caps: Vec<String> = req.capabilities.clone().unwrap_or_default();
@@ -1256,7 +1180,7 @@ async fn start_run(
         signal(&st, &seat, Signal::RunStarted, now)?;
         let resp = st
             .backend
-            .start(ctx, &req, now)
+            .start(ctx, &req, now, None)
             .await
             .inspect_err(|e| cell_failure(&st, e))?;
         st.backend.note_heads(&resp.run_token, &[])?;
@@ -1278,41 +1202,11 @@ async fn start_run(
     }
     let run_id = derive_start_run_id(ctx.pool, &ctx.tenant_id, &ctx.seat_id, &cid);
     let scope = *run_id.as_bytes();
-    let legacy_full = sha256(&[
-        ctx.tenant_id.as_bytes(),
-        b"\0",
-        ctx.seat_id.as_bytes(),
-        b"\0",
-        cid.as_bytes(),
-    ]);
-    let mut legacy_scope = [0u8; 16];
-    legacy_scope.copy_from_slice(&legacy_full[..16]);
-    let legacy_key = IdemKey {
-        scope: legacy_scope,
-        step_seq: 0,
-        op: Op::Start,
-    };
-    let legacy_fp = sha256(&[&encode(&req)?]);
 
-    // Point 3: check legacy key ONLY for pre-switch / old-gateway entries
-    // whose run_id != derived_run_id. Never start a new run while one exists.
-    if let Some(resp) = check_legacy_pre_switch_start(
-        &st,
-        ctx,
-        &legacy_key,
-        run_id,
-        &start_fp,
-        &legacy_fp,
-        &merged_caps,
-        now,
-    )? {
-        return Ok(resp);
-    }
-
-    // Point 6: below start minimum -> send `only_existing: true` to the cell;
-    // `404 unknown_start` maps to the usual `426 PROTOCOL.UPDATE_REQUIRED`.
-    let version_err = client_version::check_start(&st, &headers).err();
-    let only_existing = version_err.is_some();
+    // Below start minimum -> send `only_existing: true` to the cell without
+    // recording a refusal metric yet; count and return 426 only if the cell
+    // answers `404 unknown_start`.
+    let only_existing = client_version::start_requires_existing(&st, &headers);
 
     // Validate before pool wait and cell call.
     st.backend.validate_start_request(&req)?;
@@ -1339,10 +1233,10 @@ async fn start_run(
         check_after_wait(&st, &auth, WaitTokenCheck::None, now)?;
     }
 
-    // Point 8: check start limit before calling the cell; record only on `repeated: false`.
+    // Check start limit before calling the cell; record only on `repeated: false`.
     check_start_limit(&st, &seat, now)?;
 
-    // Point 2: always ask the cell when stable starts is enabled.
+    // Always ask the cell when mode is `On`; no stored start answers read or written.
     let outcome = st
         .backend
         .start_with_id(
@@ -1357,13 +1251,7 @@ async fn start_run(
         .await
         .inspect_err(|e| cell_failure(&st, e))?;
     match outcome {
-        StartOutcome::UnknownStart => Err(version_err.unwrap_or_else(|| {
-            ApiError::new(
-                StatusCode::UPGRADE_REQUIRED,
-                ErrorCode::ProtocolUpdateRequired,
-                "Update Tamma Desktop to keep using Tamma AI.",
-            )
-        })),
+        StartOutcome::UnknownStart => Err(client_version::record_start_refused(&st)),
         StartOutcome::Ended => Err(CoreError::InstanceFinished.into()),
         StartOutcome::OtherDevice { run_id, is_new } => {
             if is_new {
@@ -1381,9 +1269,6 @@ async fn start_run(
         }
         StartOutcome::Started { response, is_new } => {
             let body = encode(&response)?;
-            // Point 3: also write under the legacy key (best-effort) so an old
-            // gateway running side-by-side can read it during a rolling update.
-            let _ = st.idem.store(legacy_key, legacy_fp, body.clone(), now);
             if is_new {
                 let _ = st.anomaly.record(&seat, Signal::RunStarted, now);
                 record_run_started(
@@ -2236,24 +2121,19 @@ async fn cancel_open_run(
     if waited {
         check_after_wait(&st, &auth, WaitTokenCheck::None, now)?;
     }
-    let resp = match st.backend.cancel_open_run(ctx, run_id, now).await {
-        Ok(r) => {
-            st.idem
-                .forget_start(run_id.as_bytes())
-                .map_err(|_| store_unavailable())?;
-            r
+    let resp = st
+        .backend
+        .cancel_open_run(ctx, run_id, now)
+        .await
+        .inspect_err(|e| cell_failure(&st, e))?;
+    if st.stable_start_mode(ctx.pool) == crate::state::StableStartMode::On {
+        // Cell confirmed this run belongs to the caller; mark ended best-effort
+        // so a store failure never turns a finished cancel into an error or
+        // skips its audit.
+        if st.idem.mark_ended(run_id.as_bytes()).is_err() {
+            tracing::warn!(run_id = %run_id, "failed to record ended marker after open/cancel");
         }
-        Err(CoreError::UnknownInstance) => {
-            st.idem
-                .forget_start(run_id.as_bytes())
-                .map_err(|_| store_unavailable())?;
-            return Err(CoreError::UnknownInstance.into());
-        }
-        Err(e) => {
-            cell_failure(&st, &e);
-            return Err(e.into());
-        }
-    };
+    }
     if resp.outcome == CancelOpenRunOutcome::Cancelled {
         st.audit(AuditEvent {
             test_seat: ctx.test_seat,
@@ -2305,9 +2185,10 @@ async fn continue_run(
         st.metrics.rate_limited();
         return Err(ApiError::rate_limited(ms));
     }
+    let stable_on = st.stable_start_mode(ctx.pool) == crate::state::StableStartMode::On;
     let resp = st
         .backend
-        .continue_run(ctx, run_id, &declared, now)
+        .continue_run(ctx, run_id, &declared, now, stable_on)
         .await
         .inspect_err(|e| cell_failure(&st, e))?;
     if resp.outcome == ContinueRunOutcome::Continued {

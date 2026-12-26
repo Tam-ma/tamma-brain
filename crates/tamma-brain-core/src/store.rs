@@ -152,6 +152,22 @@ pub struct RunHead {
     /// The run went on with a new token at this time: every token with an
     /// earlier `continued_at_ms` is refused. `0` when it never did.
     pub since_ms: u64,
+    /// Opaque `start_device` tag when the head was recorded from a cell start
+    /// owned by another device (`claims.device_id` is empty). `None` when
+    /// owned by `claims.device_id`.
+    pub owner_tag: Option<String>,
+}
+
+/// Snapshot of a run's per-scope store keys read before a cell `start` call,
+/// used as the expected state for [`IdempotencyStore::start_head_commit`].
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct StartSnapshot {
+    pub head: Option<RunHead>,
+    pub head_raw: String,
+    pub pos_raw: Vec<u8>,
+    pub hwm_raw: String,
+    pub ended_gen: u64,
+    pub has_terminal: bool,
 }
 
 /// The store could not answer (Redis down or slow): retry later.
@@ -237,11 +253,26 @@ pub trait IdempotencyStore: Send + Sync {
     ) -> Result<Arc<[u8]>, StoreUnavailable> {
         Err(StoreUnavailable)
     }
-    /// Atomically removes the run's head and short-lived `Op::Start` cached
-    /// answer (e.g. after the cell reports the run ended or unknown, or after
-    /// `open/cancel`). Fails closed with `StoreUnavailable` so the caller can
-    /// return retryable 503.
-    fn forget_start(&self, _scope: &[u8; 16]) -> Result<(), StoreUnavailable> {
+    /// Reads a consistent snapshot of a run's head, position, high-water mark,
+    /// ending marker generation, and terminal presence before a cell `start`.
+    fn start_snapshot(&self, _scope: &[u8; 16]) -> Result<StartSnapshot, StoreUnavailable> {
+        Err(StoreUnavailable)
+    }
+    /// Atomically writes `head` (with optional `owner_tag`) and clears any
+    /// stale position, high-water mark, ending marker, and terminal record
+    /// iff all five keys still match `expected`. Returns `true` when written.
+    fn start_head_commit(
+        &self,
+        _scope: &[u8; 16],
+        _expected: &StartSnapshot,
+        _token: &str,
+        _since_ms: u64,
+        _owner_tag: Option<&str>,
+    ) -> Result<bool, StoreUnavailable> {
+        Err(StoreUnavailable)
+    }
+    /// Atomically drops the run's head and increments its ending marker.
+    fn mark_ended(&self, _scope: &[u8; 16]) -> Result<(), StoreUnavailable> {
         Err(StoreUnavailable)
     }
 }
@@ -261,6 +292,7 @@ struct RunEntry {
     /// The run's terminal record, once claimed (no TTL).
     terminal: Option<Arc<[u8]>>,
     head: Option<RunHead>,
+    ended_gen: u64,
 }
 
 pub struct InMemoryIdempotencyStore {
@@ -471,6 +503,7 @@ impl IdempotencyStore for InMemoryIdempotencyStore {
         run.head = Some(RunHead {
             token: token.to_string(),
             since_ms: kept,
+            owner_tag: None,
         });
         Ok(true)
     }
@@ -488,6 +521,7 @@ impl IdempotencyStore for InMemoryIdempotencyStore {
         run.head = Some(RunHead {
             token: token.to_string(),
             since_ms,
+            owner_tag: None,
         });
         Ok(true)
     }
@@ -524,7 +558,11 @@ impl IdempotencyStore for InMemoryIdempotencyStore {
             if r.hwm.is_some_and(|h| now_ms.saturating_sub(h.1) >= hwm_ttl) {
                 r.hwm = None;
             }
-            r.hwm.is_some() || r.position.is_some() || r.terminal.is_some() || r.head.is_some()
+            r.hwm.is_some()
+                || r.position.is_some()
+                || r.terminal.is_some()
+                || r.head.is_some()
+                || r.ended_gen > 0
         });
         before - self.entries.len()
     }
@@ -547,15 +585,79 @@ impl IdempotencyStore for InMemoryIdempotencyStore {
         Ok(record)
     }
 
-    fn forget_start(&self, scope: &[u8; 16]) -> Result<(), StoreUnavailable> {
-        if let Some(mut r) = self.runs.get_mut(scope) {
-            r.head = None;
+    fn start_snapshot(&self, scope: &[u8; 16]) -> Result<StartSnapshot, StoreUnavailable> {
+        let Some(r) = self.runs.get(scope) else {
+            return Ok(StartSnapshot::default());
+        };
+        let head_raw = match &r.head {
+            Some(h) => match &h.owner_tag {
+                Some(tag) => format!("{}|{}|{}", h.since_ms, h.token, tag),
+                None => format!("{}|{}", h.since_ms, h.token),
+            },
+            None => String::new(),
+        };
+        let pos_raw = r
+            .position
+            .as_ref()
+            .map(RunPosition::encode)
+            .unwrap_or_default();
+        let hwm_raw = r.hwm.map(|(seq, _)| seq.to_string()).unwrap_or_default();
+        Ok(StartSnapshot {
+            head: r.head.clone(),
+            head_raw,
+            pos_raw,
+            hwm_raw,
+            ended_gen: r.ended_gen,
+            has_terminal: r.terminal.is_some(),
+        })
+    }
+
+    fn start_head_commit(
+        &self,
+        scope: &[u8; 16],
+        expected: &StartSnapshot,
+        token: &str,
+        since_ms: u64,
+        owner_tag: Option<&str>,
+    ) -> Result<bool, StoreUnavailable> {
+        let mut run = self.runs.entry(*scope).or_default();
+        let cur_head = match &run.head {
+            Some(h) => match &h.owner_tag {
+                Some(tag) => format!("{}|{}|{}", h.since_ms, h.token, tag),
+                None => format!("{}|{}", h.since_ms, h.token),
+            },
+            None => String::new(),
+        };
+        let cur_pos = run
+            .position
+            .as_ref()
+            .map(RunPosition::encode)
+            .unwrap_or_default();
+        let cur_hwm = run.hwm.map(|(seq, _)| seq.to_string()).unwrap_or_default();
+        if cur_head != expected.head_raw
+            || cur_pos != expected.pos_raw
+            || cur_hwm != expected.hwm_raw
+            || run.ended_gen != expected.ended_gen
+            || run.terminal.is_some() != expected.has_terminal
+        {
+            return Ok(false);
         }
-        self.entries.remove(&IdemKey {
-            scope: *scope,
-            step_seq: 0,
-            op: Op::Start,
+        run.head = Some(RunHead {
+            token: token.to_string(),
+            since_ms,
+            owner_tag: owner_tag.map(str::to_string),
         });
+        run.position = None;
+        run.hwm = None;
+        run.ended_gen = 0;
+        run.terminal = None;
+        Ok(true)
+    }
+
+    fn mark_ended(&self, scope: &[u8; 16]) -> Result<(), StoreUnavailable> {
+        let mut run = self.runs.entry(*scope).or_default();
+        run.head = None;
+        run.ended_gen = run.ended_gen.saturating_add(1);
         Ok(())
     }
 }
