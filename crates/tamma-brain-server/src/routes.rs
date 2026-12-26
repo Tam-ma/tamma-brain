@@ -1690,9 +1690,24 @@ async fn respond(
                 }
             }
         }
+        // A handover from the Orchestrator to the person keeps the same
+        // wait_id (while advancing step_seq and the cell bookmark). Released
+        // Desktops derive `client_request_id` from `(wait_id, choice)`, so
+        // writing `cid_key` here would reject the person picking the same
+        // choice with 409. The `(run_id, step_seq, Op::Respond)` entry stored
+        // above still replays the Orchestrator's exact request (even after
+        // the person later writes `cid_key`, since `key` returns on Hit
+        // before `cid_conflict`) and conflicts on any different body for that
+        // step.
+        let same_wait_handover = matches!(
+            &advanced.response.decision,
+            Decision::AwaitHuman(w)
+                if req.wait_id.as_deref() == Some(w.wait_id.as_str())
+                    && w.options.iter().all(|o| !o.orchestrator)
+        );
         // Two requests with one request id can both miss the cache: the
         // one whose write loses answers with what was stored.
-        if let Some(cid_key) = cid_idem {
+        if let Some(cid_key) = cid_idem.filter(|_| !same_wait_handover) {
             match st.idem.store(cid_key, fp, body.clone(), now) {
                 IdemOutcome::Miss => {}
                 IdemOutcome::Hit(stored) => {
