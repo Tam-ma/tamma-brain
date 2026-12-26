@@ -222,11 +222,7 @@ const CANCEL_LOCK_WAIT_TIMEOUT: Duration = Duration::from_secs(30);
 const CANCEL_WRITE_RETRY_DELAYS: [Duration; 2] =
     [Duration::from_millis(100), Duration::from_millis(250)];
 
-/// In-process per-root async lock serialising cancels of the same root run.
-///
-/// The supported setup is one gateway process. With several processes, cancels
-/// of one root are not serialized across them. Entries are held as `Weak`
-/// pointers and removed as soon as no holder or waiter remains.
+/// One root run of one seat, so another seat's request never waits on its lock.
 #[derive(Clone, PartialEq, Eq, Hash)]
 struct CancelLockKey {
     tenant: String,
@@ -234,6 +230,11 @@ struct CancelLockKey {
     root: [u8; 16],
 }
 
+/// In-process per-root async lock serialising cancels of the same root run.
+///
+/// The supported setup is one gateway process. With several processes, cancels
+/// of one root are not serialized across them. Entries are held as `Weak`
+/// pointers and removed as soon as no holder or waiter remains.
 #[derive(Default)]
 struct RootCancelLocks {
     map: std::sync::Mutex<
