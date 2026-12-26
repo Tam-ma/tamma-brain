@@ -4897,6 +4897,11 @@ pub mod internal {
         /// [`super::StartRunResponse::delivers_changes`]; left out, unknown.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pub delivers_changes: Option<bool>,
+        /// Tamma engine 26: on a start only, `true` when the cell enabled
+        /// `approval_changes` on this run. Left out when the run did not opt
+        /// in (older cell, non-opting flow, or client without the capability).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub approval_changes: Option<bool>,
         /// Tamma engine 21 (#856): with an ending only, and only ever
         /// `true`: the cell ended the run (a cancel of it or its parent, a
         /// wait or step that ran out of time, the cell's deadline), so no

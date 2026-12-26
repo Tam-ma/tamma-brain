@@ -465,3 +465,55 @@ async fn changed_false_is_only_allowed_on_a_rework_step_of_an_opted_in_run() {
         refused_plain.body
     );
 }
+
+/// Review 2 point 4: the gateway takes the opt-in mark from what the cell
+/// really did on start, not from the client header. A non-opting flow
+/// (`desktop-requirements`) or an older engine-25 cell does not mark the run,
+/// so an older client can repeat its receipt without getting 422.
+#[tokio::test]
+async fn an_older_client_can_replay_when_the_cell_did_not_opt_in() {
+    let t = topology(&["d-1"], &["s-1"]).await;
+    let c =
+        t.h.client_on("tenant-26p4", "seat-26p4", CellPool::Desktop)
+            .await;
+
+    // 1. Non-opting flow started by a capable client (`WITH`): cell does not opt it in.
+    let req_start = json!({"workflow_id": "desktop-requirements", "issue": issue(), "protocol_version": "v2",
+        "run_context": {"device_id": "dev-1", "thread_id": "t-1", "origin": "chat"}});
+    let r = post(&c, "/v1/workflows/start", req_start, WITH).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    let cur = Cursor::from_start(&r);
+    let mut clarify = receipt(&["plan"]);
+    clarify["requirements"] = json!({"verdict": "clarify"});
+    let first = next(&c, &cur, clarify.clone(), WITH).await;
+    assert_eq!(first.status, StatusCode::OK, "{}", first.body);
+    assert_eq!(first.body["decision"]["kind"], "await_human");
+    // Repeating the receipt from an older client must replay (200), not 422.
+    let replay = next(&c, &cur, clarify, WITHOUT).await;
+    assert_eq!(
+        replay.status,
+        StatusCode::OK,
+        "non-opting flow must not require approval_changes on replay: {}",
+        replay.body
+    );
+    assert_eq!(replay.raw, first.raw);
+
+    // 2. Engine-25 cell starting an approval-asking flow for a capable client (`WITH`):
+    //    cell omits `approval_changes` on start, so older client can repeat its receipt.
+    t.desktop[0].engine_25();
+    let e25_start = json!({"workflow_id": "single-issue-cycle", "issue": issue(), "protocol_version": "v2",
+        "run_context": {"device_id": "dev-1", "thread_id": "t-1", "origin": "chat"}});
+    let r25 = post(&c, "/v1/workflows/start", e25_start, WITH).await;
+    assert_eq!(r25.status, StatusCode::OK, "{}", r25.body);
+    let cur25 = Cursor::from_start(&r25);
+    let step25 = next(&c, &cur25, receipt(&["plan"]), WITH).await;
+    assert_eq!(step25.status, StatusCode::OK, "{}", step25.body);
+    let replay25 = next(&c, &cur25, receipt(&["plan"]), WITHOUT).await;
+    assert_eq!(
+        replay25.status,
+        StatusCode::OK,
+        "engine-25 run must not require approval_changes on replay: {}",
+        replay25.body
+    );
+    assert_eq!(replay25.raw, step25.raw);
+}

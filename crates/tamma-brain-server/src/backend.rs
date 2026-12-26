@@ -3763,7 +3763,7 @@ impl ElsaCellBackend {
             total_steps: 0,
             flags: if is_v2 {
                 FLAG_PROTOCOL_V2
-                    | if client_declares(req.capabilities.as_deref(), CAPABILITY_APPROVAL_CHANGES) {
+                    | if resp.approval_changes == Some(true) {
                         FLAG_APPROVAL_CHANGES
                     } else {
                         0
