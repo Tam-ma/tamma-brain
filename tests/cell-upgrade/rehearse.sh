@@ -7,15 +7,34 @@
 # Kills the whole process group (and verifies PGID + flock are gone) at all 8
 # required moments, retrying to completion while SaaS keeps working throughout.
 # Prints one line per finished section; never dumps private logs or exact counts.
-set -euo pipefail
+set -Eeuo pipefail
 cd "$(dirname "$0")/../.."
 REPO_ROOT="$PWD"
 
-: "${ELSA_LIVE_DIR:?ELSA_LIVE_DIR is required}"
-: "${ELSA_NEXT_DIR:?ELSA_NEXT_DIR is required}"
-
-OLD_TAG="sha-c9dc5e4"
-NEW_TAG="sha-6ddd6c0"
+# Mode:
+# - Default (ELSA_LIVE_DIR & ELSA_NEXT_DIR set, ELSA_NEW_DIR unset): PR A whole-pool move
+#   between live (sha-c9dc5e4) and next (sha-6ddd6c0) with real PGID kills, closed-pool 503s,
+#   pin/lock, unclean stop, unexpected runs, restore, reset_empty, and 10s drain timings.
+# - Elsa 3.5.3 -> 3.11.3 upgrade rehearsal (ELSA_OLD_DIR & ELSA_NEW_DIR set): seeds all 7
+#   saved-run kinds on 3.5.3, upgrades desktop via real wrapper + TAMMA_MIGRATE_ONLY=true,
+#   verifies every saved-run kind + 3.11 kill recovery, restores 3.5.3 backup on Postgres 16
+#   + shared Redis and verifies every saved-run kind again, then tests reset_empty.
+ELSA_UPGRADE_MODE=0
+if [ -n "${ELSA_NEW_DIR:-}" ]; then
+  ELSA_UPGRADE_MODE=1
+  : "${ELSA_OLD_DIR:?ELSA_OLD_DIR is required when ELSA_NEW_DIR is set}"
+  OLD_TAG="sha-6ddd6c0f"
+  NEW_TAG="sha-5fd5159c"
+  BUILD_OLD_DIR="$ELSA_OLD_DIR"
+  BUILD_NEW_DIR="$ELSA_NEW_DIR"
+else
+  : "${ELSA_LIVE_DIR:?ELSA_LIVE_DIR is required}"
+  : "${ELSA_NEXT_DIR:?ELSA_NEXT_DIR is required}"
+  OLD_TAG="sha-c9dc5e4"
+  NEW_TAG="sha-6ddd6c0"
+  BUILD_OLD_DIR="$ELSA_LIVE_DIR"
+  BUILD_NEW_DIR="$ELSA_NEXT_DIR"
+fi
 IMAGE_REPO="tamma-elsa"
 OLD_IMAGE="${IMAGE_REPO}:${OLD_TAG}"
 NEW_IMAGE="${IMAGE_REPO}:${NEW_TAG}"
@@ -42,15 +61,31 @@ dc() {
 }
 
 LAST_SECTION="init"
+FAIL_LINE=""
+FAIL_CMD=""
 section_done() {
   LAST_SECTION="$1"
   echo "=== SECTION PASSED: $1 ==="
 }
 
+on_err() {
+  local rc=$?
+  FAIL_LINE="$1"
+  FAIL_CMD="$2"
+  echo "::error::rehearse.sh failed at line ${FAIL_LINE} (exit ${rc}): ${FAIL_CMD}" >&2
+}
+trap 'on_err "$LINENO" "$BASH_COMMAND"' ERR
+
 cleanup() {
   local rc=$?
   if [ "$rc" -ne 0 ]; then
-    echo "=== REHEARSAL FAILED after section '${LAST_SECTION}' (exit $rc) ===" >&2
+    if [ -f "${WORK_DIR}/last-move.log" ]; then
+      local lbl
+      lbl="$(cat "${WORK_DIR}/last-move.label" 2>/dev/null || echo "last move")"
+      echo "--- last 40 lines of move output (${lbl}) ---" >&2
+      tail -n 40 "${WORK_DIR}/last-move.log" >&2 || true
+    fi
+    echo "=== REHEARSAL FAILED after section '${LAST_SECTION}' (exit $rc${FAIL_LINE:+, line ${FAIL_LINE}}) ===" >&2
   fi
   dc down -v --remove-orphans >/dev/null 2>&1 || true
   docker image rm "$NEW_IMAGE" "$OLD_IMAGE" >/dev/null 2>&1 || true
@@ -61,7 +96,7 @@ trap cleanup EXIT
 # Local ssh/scp stand-ins only (the wrapper and remote script are the real ones).
 cat > "${BIN_DIR}/scp" <<'STUB'
 #!/usr/bin/env bash
-set -euo pipefail
+set -Eeuo pipefail
 args=("$@")
 src="${args[$((${#args[@]}-2))]}"
 dst="${args[$((${#args[@]}-1))]}"
@@ -71,7 +106,7 @@ cp "$src" "$dst_path"
 STUB
 cat > "${BIN_DIR}/ssh" <<'STUB'
 #!/usr/bin/env bash
-set -euo pipefail
+set -Eeuo pipefail
 cmd="${!#}"
 exec bash -c "$cmd"
 STUB
@@ -89,23 +124,28 @@ export CELL_CONTRACT_STORE_DIR="$STORE_DIR"
 export FLOWS_CHANNEL=production
 export CLOSED_POOL_HOLD_SECONDS="${CLOSED_POOL_HOLD_SECONDS:-45}"
 
+NEXT_FLOW_ARGS=()
+if [ "$ELSA_UPGRADE_MODE" -eq 1 ]; then
+  NEXT_FLOW_ARGS=(--next-flows tests/cell-contract/flows-next)
+fi
 store_key="$("$CELL_CONTRACT_RELAY_BIN" build \
   --flows tests/cell-contract/flows \
   --out "$STORE_DIR" \
   --channel "$FLOWS_CHANNEL" \
   --disable research \
   --prompts tests/cell-contract/prompts \
-  --max-engine 25)"
+  --max-engine 25 \
+  "${NEXT_FLOW_ARGS[@]+"${NEXT_FLOW_ARGS[@]}"}")"
 chmod -R a+rX "$STORE_DIR"
 
 docker build -q -t "$OLD_IMAGE" \
   --build-arg "BRAIN_FLOWS_TEST_STORE_KEY=${store_key}" \
-  -f "${ELSA_LIVE_DIR}/apps/tamma-elsa/src/Tamma.ElsaServer/Dockerfile" \
-  "${ELSA_LIVE_DIR}/apps/tamma-elsa"
+  -f "${BUILD_OLD_DIR}/apps/tamma-elsa/src/Tamma.ElsaServer/Dockerfile" \
+  "${BUILD_OLD_DIR}/apps/tamma-elsa"
 docker build -q -t "$NEW_IMAGE" \
   --build-arg "BRAIN_FLOWS_TEST_STORE_KEY=${store_key}" \
-  -f "${ELSA_NEXT_DIR}/apps/tamma-elsa/src/Tamma.ElsaServer/Dockerfile" \
-  "${ELSA_NEXT_DIR}/apps/tamma-elsa"
+  -f "${BUILD_NEW_DIR}/apps/tamma-elsa/src/Tamma.ElsaServer/Dockerfile" \
+  "${BUILD_NEW_DIR}/apps/tamma-elsa"
 old_img_id="$(docker image inspect --format '{{.Id}}' "$OLD_IMAGE")"
 new_img_id="$(docker image inspect --format '{{.Id}}' "$NEW_IMAGE")"
 [ "$old_img_id" != "$new_img_id" ] || { echo "::error::OLD_IMAGE and NEW_IMAGE must be distinct builds" >&2; exit 1; }
@@ -220,16 +260,14 @@ echo ">>> [proof] Elsa.KeyValuePairs columns=${kv_cols} flow_index_row=${kv_has}
 [ "$kv_has" = "yes" ] || { echo "::error::flow index row missing in Elsa.KeyValuePairs" >&2; exit 1; }
 section_done "1. booted on main compose, applied new compose: all 4 container IDs unchanged, switch unset"
 
-# 2. Seed Desktop runs + SaaS live probe.
-python3 tests/cell-upgrade/driver.py seed       "$GATEWAY_URL" "$KEY_DIR" "$RUNS_JSON"
-python3 tests/cell-upgrade/driver.py check-saas "$GATEWAY_URL" "$KEY_DIR" "$RUNS_JSON"
-section_done "2. seeded desktop runs & verified SaaS probe"
-
 # Run the REAL workflow wrapper (invoke-pool-move.sh -> ssh/scp stand-in ->
 # run-pool-move-remote.sh -> upgrade-cell-pool.sh).
 run_wrapper() {
   local op_id="$1" action="$2" tag="$3" accept="$4"; shift 4
   local pool="${MOVE_POOL:-desktop}"
+  local log_file="${WORK_DIR}/last-move.log" rc=0
+  printf '%s %s %s' "$action" "$pool" "$op_id" > "${WORK_DIR}/last-move.label"
+  : > "$log_file"
   env \
     ADMIN_TOKEN="$ADMIN_TOK" \
     RUN_ATTEMPT="${RUN_ATTEMPT:-1}" \
@@ -250,8 +288,158 @@ run_wrapper() {
     WAIT_TIMEOUT=180 \
     "$@" \
     bash deploy/hetzner/invoke-pool-move.sh \
-      "$op_id" "$action" "$pool" "$tag" "$accept" "rehearsal@local" 22 "$SSH_DIR"
+      "$op_id" "$action" "$pool" "$tag" "$accept" "rehearsal@local" 22 "$SSH_DIR" \
+      > "$log_file" 2>&1 || rc=$?
+  cat "$log_file"
+  return "$rc"
 }
+
+# 2. Seed Desktop runs + SaaS live probe.
+if [ "$ELSA_UPGRADE_MODE" -eq 1 ]; then
+  python3 tests/cell-upgrade/driver.py seed-elsa-runs "$GATEWAY_URL" "$KEY_DIR" "$RUNS_JSON" "upgrade,restore,repair916"
+  python3 tests/cell-upgrade/driver.py check-saas     "$GATEWAY_URL" "$KEY_DIR" "$RUNS_JSON"
+  section_done "2. seeded all 7 saved-run kinds on Elsa 3.5.3 & verified SaaS probe"
+
+  # Plant real kill-point states in 3.5.3 Postgres before upgrading:
+  # (a) mid-step deleted-bookmark kill for upgrade + repair916 sets (verified >= 2 deleted!)
+  bm_del="$(python3 tests/cell-upgrade/driver.py dump-kill-sql "$RUNS_JSON" "upgrade,repair916" \
+    | dc exec -T elsa-desktop-db psql -X -q -t -A -v ON_ERROR_STOP=1 -U elsa -d elsa | wc -l | tr -d ' ')"
+  [ "${bm_del:-0}" -ge 2 ] || { echo "::error::expected >= 2 bookmark rows deleted for kill targets, got ${bm_del:-0}" >&2; exit 1; }
+  # (b) marked 3.11 Interrupted initial-snapshot row (exact shape written by
+  #     TammaWorkflowStartPersistence + TryMarkInterruptedAsync; must be deleted at 3.11.3 startup
+  #     by RecoverInterruptedWorkflowsStartupTask -> BrainCellWorkflowRestarter)
+  dc exec -T elsa-desktop-db psql -X -q -v ON_ERROR_STOP=1 -U elsa -d elsa <<'SQL'
+CREATE TEMP TABLE _tpl AS SELECT * FROM "Elsa"."WorkflowInstances" WHERE "DefinitionId" = 'desktop-issue-cycle' LIMIT 1;
+UPDATE _tpl SET
+  "Id" = 'elsa311-marked-interrupted',
+  "CorrelationId" = 'elsa311-marked-interrupted',
+  "ParentWorkflowInstanceId" = NULL,
+  "Status" = 'Running',
+  "SubStatus" = 'Interrupted',
+  "IsExecuting" = FALSE,
+  "FinishedAt" = NULL,
+  "IncidentCount" = 0,
+  "UpdatedAt" = NOW() - INTERVAL '10 minutes',
+  "DataCompressionAlgorithm" = 'None',
+  "Data" = '{"id":"elsa311-marked-interrupted","executionLogSequence":0,"activityExecutionContexts":[],"bookmarks":[],"incidents":[],"completionCallbacks":[],"output":{},"properties":{"Tamma:BrainCell:TenantId":"rehearsal-tenant","Tamma:BrainCell:Pool":"desktop","Tamma:BrainCell:InitialStartSnapshot":"true"}}';
+INSERT INTO "Elsa"."WorkflowInstances" SELECT * FROM _tpl;
+SQL
+  # Publish flow-store index 2 (desktop-requirements@1.1.0 active, 1.0.0 pinned) before 3.11.3 boots.
+  mv "${STORE_DIR}/next/2/${FLOWS_CHANNEL}/index.json" "${STORE_DIR}/${FLOWS_CHANNEL}/index.json"
+  chmod a+r "${STORE_DIR}/${FLOWS_CHANNEL}/index.json"
+  section_done "3. planted kill-point states & published flow-store index 2 (1.1.0 active, 1.0.0 pinned)"
+
+  # Upgrade desktop from Elsa 3.5.3 -> Elsa 3.11.3 through the REAL wrapper + TAMMA_MIGRATE_ONLY=true!
+  # Use DRAIN_WAIT=2 here so the 30s overdue-timer runs never expire before 3.5.3 stops.
+  upg_out="$(run_wrapper "elsa311-upg-1" upgrade "$NEW_TAG" 0 RUN_MIGRATE_ONLY=1 DRAIN_WAIT=2 2>&1)"
+  grep -q "^POOL_MOVE_DONE action=upgrade pool=desktop tag=${NEW_TAG}$" <<<"$upg_out" \
+    || { echo "::error::3.5.3 -> 3.11.3 upgrade did not finish" >&2; exit 1; }
+  grep -q '^stuck runs: desktop some$' <<<"$upg_out" \
+    || { echo "::error::stuck-runs did not detect deleted-bookmark kill runs on 3.11.3" >&2; exit 1; }
+  check_resume_env desktop-cell-1 "true"
+  check_resume_env desktop-cell-2 "true"
+  check_resume_env saas-cell-1    ""
+  check_resume_env saas-cell-2    ""
+  for cell in desktop-cell-1 desktop-cell-2; do
+    ok=0
+    for _ in $(seq 1 60); do
+      if dc logs --no-color "$cell" 2>/dev/null | grep -q 'Brain flows: index 2 in use'; then ok=1; break; fi
+      sleep 1
+    done
+    [ "$ok" -eq 1 ] || { echo "::error::${cell} did not load flow index 2 on 3.11.3" >&2; exit 1; }
+  done
+  section_done "4. upgraded desktop 3.5.3 -> 3.11.3 via real wrapper + TAMMA_MIGRATE_ONLY=true (SaaS stayed on 3.5.3)"
+
+  # Verify 3.11.3 coded definitions, marked initial-snapshot cleanup (bounded wait), all 7 saved-run kinds, and #916 pre-check.
+  marked_left="1"
+  for _ in $(seq 1 15); do
+    marked_left="$(dc exec -T elsa-desktop-db psql -X -q -t -A -U elsa -d elsa \
+      -c "SELECT count(*) FROM \"Elsa\".\"WorkflowInstances\" WHERE \"Id\" = 'elsa311-marked-interrupted';")"
+    if [ "$marked_left" = "0" ]; then break; fi
+    sleep 2
+  done
+  if [ "$marked_left" != "0" ]; then
+    row_diag="$(dc exec -T elsa-desktop-db psql -X -q -t -A -U elsa -d elsa \
+      -c "SELECT \"Status\" || '/' || \"SubStatus\" || ' is_executing=' || \"IsExecuting\" FROM \"Elsa\".\"WorkflowInstances\" WHERE \"Id\" = 'elsa311-marked-interrupted';" || true)"
+    h1_amb="$(dc exec -T desktop-cell-1 curl --http2-prior-knowledge -sS --max-time 5 http://localhost:8080/internal/brain/v1/health </dev/null 2>/dev/null | python3 -c 'import json,sys; h=json.load(sys.stdin); r=h.get("ready"); a=h.get("ambiguous_runs"); print(f"ready={r} amb={a}")' 2>/dev/null || echo "unreadable")"
+    h2_amb="$(dc exec -T desktop-cell-2 curl --http2-prior-knowledge -sS --max-time 5 http://localhost:8080/internal/brain/v1/health </dev/null 2>/dev/null | python3 -c 'import json,sys; h=json.load(sys.stdin); r=h.get("ready"); a=h.get("ambiguous_runs"); print(f"ready={r} amb={a}")' 2>/dev/null || echo "unreadable")"
+    echo "::error::3.11.3 startup did not clean marked initial snapshot (count=${marked_left} state=${row_diag} cell1=[${h1_amb}] cell2=[${h2_amb}])" >&2
+    exit 1
+  fi
+  for clr in desktop-issue-cycle desktop-coding desktop-requirements; do
+    clr_ok="$(dc exec -T elsa-desktop-db psql -X -q -t -A -U elsa -d elsa \
+      -c "SELECT count(*) FROM \"Elsa\".\"WorkflowDefinitions\" WHERE \"DefinitionId\" = '${clr}';")"
+    [ "${clr_ok:-0}" -ge 1 ] || { echo "::error::missing coded definition ${clr} after 3.11.3 upgrade" >&2; exit 1; }
+  done
+  python3 tests/cell-upgrade/driver.py verify-elsa-runs  "$GATEWAY_URL" "$KEY_DIR" "$RUNS_JSON" upgrade after-upgrade
+  python3 tests/cell-upgrade/driver.py verify-916-repair "$GATEWAY_URL" "$KEY_DIR" "$RUNS_JSON" repair916 --expect-stuck
+  python3 tests/cell-upgrade/driver.py check-saas        "$GATEWAY_URL" "$KEY_DIR" "$RUNS_JSON"
+  section_done "5. verified all 7 saved-run kinds + CLR defs + marked initial-snapshot cleanup + 1.0.0/1.1.0 on Elsa 3.11.3"
+
+  # Verify ambiguous initial-snapshot row (marked Interrupted but non-zero executionLogSequence, so
+  # IsProvenUnstartedFirstSnapshot is false) is kept untouched and reported as ambiguous_runs >= 1 on /health.
+  dc exec -T elsa-desktop-db psql -X -q -v ON_ERROR_STOP=1 -U elsa -d elsa <<'SQL'
+CREATE TEMP TABLE _tpl AS SELECT * FROM "Elsa"."WorkflowInstances" WHERE "DefinitionId" = 'desktop-issue-cycle' LIMIT 1;
+UPDATE _tpl SET
+  "Id" = 'elsa311-ambiguous-interrupted',
+  "CorrelationId" = 'elsa311-ambiguous-interrupted',
+  "ParentWorkflowInstanceId" = NULL,
+  "Status" = 'Running',
+  "SubStatus" = 'Interrupted',
+  "IsExecuting" = FALSE,
+  "FinishedAt" = NULL,
+  "IncidentCount" = 0,
+  "UpdatedAt" = NOW() - INTERVAL '10 minutes',
+  "DataCompressionAlgorithm" = 'None',
+  "Data" = '{"id":"elsa311-ambiguous-interrupted","executionLogSequence":1,"activityExecutionContexts":[],"bookmarks":[],"incidents":[],"completionCallbacks":[],"output":{},"properties":{"Tamma:BrainCell:TenantId":"rehearsal-tenant","Tamma:BrainCell:Pool":"desktop","Tamma:BrainCell:InitialStartSnapshot":"true"}}';
+INSERT INTO "Elsa"."WorkflowInstances" SELECT * FROM _tpl;
+SQL
+  dc restart desktop-cell-1 >/dev/null
+  amb_ok=0 last_amb="unreadable"
+  for _ in $(seq 1 45); do
+    hb="$(dc exec -T desktop-cell-1 curl --http2-prior-knowledge -sS --max-time 5 http://localhost:8080/internal/brain/v1/health </dev/null 2>/dev/null || true)"
+    last_amb="$(printf '%s' "$hb" | python3 -c 'import json,sys; h=json.load(sys.stdin); r=h.get("ready"); a=h.get("ambiguous_runs"); print(f"ready={r} amb={a}")' 2>/dev/null || echo "unreadable")"
+    if printf '%s' "$hb" | python3 -c 'import json,sys; h=json.load(sys.stdin); assert h.get("ambiguous_runs",0) >= 1' 2>/dev/null; then
+      amb_ok=1; break
+    fi
+    sleep 2
+  done
+  unmarked_kept="$(dc exec -T elsa-desktop-db psql -X -q -t -A -U elsa -d elsa \
+    -c "SELECT count(*) FROM \"Elsa\".\"WorkflowInstances\" WHERE \"Id\" = 'elsa311-ambiguous-interrupted';")"
+  if [ "$amb_ok" -ne 1 ]; then
+    row_diag="$(dc exec -T elsa-desktop-db psql -X -q -t -A -U elsa -d elsa \
+      -c "SELECT \"Status\" || '/' || \"SubStatus\" || ' is_executing=' || \"IsExecuting\" FROM \"Elsa\".\"WorkflowInstances\" WHERE \"Id\" = 'elsa311-ambiguous-interrupted';" || true)"
+    echo "::error::3.11.3 health did not report ambiguous_runs >= 1 (count=${unmarked_kept} state=${row_diag} cell1=[${last_amb}])" >&2
+    exit 1
+  fi
+  [ "$unmarked_kept" = "1" ] || { echo "::error::3.11.3 deleted ambiguous Interrupted row instead of keeping it (count=${unmarked_kept})" >&2; exit 1; }
+  dc exec -T elsa-desktop-db psql -X -q -v ON_ERROR_STOP=1 -U elsa -d elsa \
+    -c "DELETE FROM \"Elsa\".\"WorkflowInstances\" WHERE \"Id\" = 'elsa311-ambiguous-interrupted';" >/dev/null
+  section_done "6. verified ambiguous initial-snapshot row kept untouched & reported via ambiguous_runs >= 1"
+
+  # Restore pre-upgrade 3.5.3 backup back onto 3.5.3 cells on PostgreSQL 16 + shared Redis through REAL wrapper!
+  rest_out="$(run_wrapper "elsa311-rest-1" restore "" 0 RUN_MIGRATE_ONLY=0 2>&1)"
+  grep -q "^POOL_MOVE_DONE action=restore pool=desktop tag=${OLD_TAG}$" <<<"$rest_out" \
+    || { echo "::error::3.11.3 -> 3.5.3 restore did not finish" >&2; exit 1; }
+  check_resume_env desktop-cell-1 ""
+  check_resume_env desktop-cell-2 ""
+  python3 tests/cell-upgrade/driver.py verify-elsa-runs "$GATEWAY_URL" "$KEY_DIR" "$RUNS_JSON" restore after-restore
+  python3 tests/cell-upgrade/driver.py check-saas       "$GATEWAY_URL" "$KEY_DIR" "$RUNS_JSON"
+  section_done "7. restored 3.5.3 backup through real deploy script on Postgres 16 + shared Redis; all saved runs advanced"
+
+  # Start empty on 3.11.3 -> old run 404, fresh 3.11.3 run advances, SaaS still works.
+  empty_out="$(run_wrapper "elsa311-empty-1" reset_empty "$NEW_TAG" 0 RUN_MIGRATE_ONLY=0 2>&1)"
+  grep -q "^POOL_MOVE_DONE action=reset_empty pool=desktop tag=${NEW_TAG}$" <<<"$empty_out" \
+    || { echo "::error::reset_empty on 3.11.3 did not finish" >&2; exit 1; }
+  python3 tests/cell-upgrade/driver.py verify-empty "$GATEWAY_URL" "$KEY_DIR" "$RUNS_JSON"
+  python3 tests/cell-upgrade/driver.py check-saas   "$GATEWAY_URL" "$KEY_DIR" "$RUNS_JSON"
+  section_done "8. reset_empty onto 3.11.3: old run 404, fresh 3.11.3 run advanced, SaaS ok"
+  exit 0
+fi
+
+python3 tests/cell-upgrade/driver.py seed       "$GATEWAY_URL" "$KEY_DIR" "$RUNS_JSON"
+python3 tests/cell-upgrade/driver.py check-saas "$GATEWAY_URL" "$KEY_DIR" "$RUNS_JSON"
+section_done "2. seeded desktop runs & verified SaaS probe"
 
 # Launch wrapper in its own process group (setsid), wait for exact kill point,
 # prove flock blocks a concurrent start, kill the WHOLE process group (-PGID),

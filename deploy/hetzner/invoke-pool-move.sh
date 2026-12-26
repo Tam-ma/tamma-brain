@@ -22,6 +22,8 @@ SSH_DIR="$8"
 : "${ADMIN_TOKEN:?ADMIN_TOKEN is required}"
 RUN_ATTEMPT="${RUN_ATTEMPT-${GITHUB_RUN_ATTEMPT-}}"
 ACCEPT_UNEXPECTED_RUNS="${ACCEPT_UNEXPECTED_RUNS:-0}"
+RUN_MIGRATE_ONLY="${RUN_MIGRATE_ONLY:-0}"
+[[ "$RUN_MIGRATE_ONLY" =~ ^(0|1)$ ]] || { echo "::error::Invalid RUN_MIGRATE_ONLY." >&2; exit 2; }
 SSH_BIN="${SSH_BIN:-ssh}"
 SCP_BIN="${SCP_BIN:-scp}"
 REMOTE_DEPLOY_DIR="${REMOTE_DEPLOY_DIR:-/opt/tamma-brain/deploy}"
@@ -67,7 +69,7 @@ done
 
 rc=0
 printf '%s' "$ADMIN_TOKEN" | "$SSH_BIN" -p "$SSH_PORT" "${COMMON_SSH_OPTS[@]}" -o ConnectTimeout=15 "$TARGET" \
-  "bash '${STAGE_DIR}/run-pool-move-remote.sh' '${OP_ID}' '${ACTION}' '${POOL}' '${IMAGE_TAG}' '${ACCEPT_UNCLEAN}' '${ACCEPT_UNEXPECTED_RUNS}' '${RUN_ATTEMPT}'" \
+  "RUN_MIGRATE_ONLY='${RUN_MIGRATE_ONLY}' bash '${STAGE_DIR}/run-pool-move-remote.sh' '${OP_ID}' '${ACTION}' '${POOL}' '${IMAGE_TAG}' '${ACCEPT_UNCLEAN}' '${ACCEPT_UNEXPECTED_RUNS}' '${RUN_ATTEMPT}'" \
   | tee "$out_file" || rc=$?
 
 if [ "$rc" -ne 0 ]; then

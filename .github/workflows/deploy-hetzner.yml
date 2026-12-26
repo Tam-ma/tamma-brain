@@ -74,6 +74,11 @@ on:
         required: false
         default: false
         type: boolean
+      pool_upgrade_migrate_only:
+        description: "Run one-shot TAMMA_MIGRATE_ONLY=true schema migration before starting new cells (for Elsa 3.5 -> 3.11 upgrades)"
+        required: false
+        default: false
+        type: boolean
   workflow_run:
     workflows: ["Release image"]
     types: [completed]
@@ -185,6 +190,7 @@ jobs:
           POOL_UPGRADE_IMAGE_TAG: ${{ inputs.pool_upgrade_image_tag || '' }}
           POOL_UPGRADE_ACCEPT_UNCLEAN: ${{ inputs.pool_upgrade_accept_unclean_stop && '1' || '0' }}
           POOL_UPGRADE_ACCEPT_UNEXPECTED: ${{ inputs.pool_upgrade_accept_unexpected_runs && '1' || '0' }}
+          POOL_UPGRADE_MIGRATE_ONLY: ${{ inputs.pool_upgrade_migrate_only && '1' || '0' }}
         run: |
           set -euo pipefail
 
@@ -343,7 +349,7 @@ jobs:
           # pipes ONLY the admin token on stdin, and requires POOL_MOVE_DONE last.
           if [ -n "$POOL_UPGRADE_ACTION" ]; then
             UPGRADE_STATUS=0
-            ADMIN_TOKEN="$ADMIN_TOKEN" RUN_ATTEMPT="${GITHUB_RUN_ATTEMPT:-}" ACCEPT_UNEXPECTED_RUNS="$POOL_UPGRADE_ACCEPT_UNEXPECTED" bash deploy/hetzner/invoke-pool-move.sh \
+            ADMIN_TOKEN="$ADMIN_TOKEN" RUN_ATTEMPT="${GITHUB_RUN_ATTEMPT:-}" ACCEPT_UNEXPECTED_RUNS="$POOL_UPGRADE_ACCEPT_UNEXPECTED" RUN_MIGRATE_ONLY="$POOL_UPGRADE_MIGRATE_ONLY" bash deploy/hetzner/invoke-pool-move.sh \
               "${GITHUB_RUN_ID}" "$POOL_UPGRADE_ACTION" "$POOL_UPGRADE_POOL" "$POOL_UPGRADE_IMAGE_TAG" \
               "$POOL_UPGRADE_ACCEPT_UNCLEAN" "$TARGET" "$SSH_PORT" "$SSH_DIR" || UPGRADE_STATUS=$?
             for n in 1 2; do

@@ -23,6 +23,8 @@ RUN_ATTEMPT="${7:-}"
 [[ "$POOL" =~ ^(desktop|saas)$ ]] || { echo "invalid pool" >&2; exit 2; }
 [[ "$ACCEPT_UNCLEAN" =~ ^(0|1)$ ]] || { echo "invalid accept_unclean_stop" >&2; exit 2; }
 [[ "$ACCEPT_UNEXPECTED" =~ ^(0|1)$ ]] || { echo "invalid accept_unexpected_runs" >&2; exit 2; }
+RUN_MIGRATE_ONLY="${RUN_MIGRATE_ONLY:-0}"
+[[ "$RUN_MIGRATE_ONLY" =~ ^(0|1)$ ]] || { echo "invalid RUN_MIGRATE_ONLY" >&2; exit 2; }
 
 STAGE_DIR="$(cd "$(dirname "$0")" && pwd)"
 cleanup_stage() { if [[ "$STAGE_DIR" == */.stage-* ]]; then rm -rf "$STAGE_DIR"; fi; }
@@ -77,4 +79,5 @@ exec env \
   STATE_DIR="$STATE_DIR" \
   ACCEPT_UNCLEAN_STOP="$ACCEPT_UNCLEAN" \
   ACCEPT_UNEXPECTED_RUNS="$ACCEPT_UNEXPECTED" \
+  RUN_MIGRATE_ONLY="$RUN_MIGRATE_ONLY" \
   bash "${STAGE_DIR}/upgrade-cell-pool.sh" "$ACTION" "${DEPLOY_DIR}/docker-compose.cells.yml" "${PROFILES[@]}" -- "$POOL"

@@ -41,7 +41,7 @@ grep -q 'path: ./pool-desktop.env' "$compose" || fail "compose missing optional 
 grep -q 'path: ./pool-saas.env' "$compose"    || fail "compose missing optional pool-saas.env"
 grep -q 'required: false' "$compose"          || fail "compose env_file missing required: false"
 if grep -q 'TAMMA_BRAIN_CELL_RESUME_UNCLAIMED' "$compose"; then fail "compose must not add RESUME_UNCLAIMED directly"; fi
-if grep -q 'TAMMA_MIGRATE_ONLY' "$compose" "$upgrade" "$wf"; then fail "migrate-only hook must stay out of PR A"; fi
+if grep -q 'TAMMA_MIGRATE_ONLY' "$compose"; then fail "compose must not hardcode TAMMA_MIGRATE_ONLY"; fi
 if grep -q 'docker events' "$upgrade"; then fail "upgrade-cell-pool.sh must not use docker events"; fi
 if grep -q '\.sha256' "$upgrade"; then fail "upgrade-cell-pool.sh must not create .sha256 files"; fi
 if grep -qE 'ops\.log|record_op|lookup_op|claim_op|SUPERSEDED_' "$upgrade"; then fail "upgrade-cell-pool.sh must not keep ops.log ledger helpers"; fi
@@ -75,6 +75,8 @@ grep -q 'wait_cell_ready "\$CELL1" 9>&- &' "$upgrade" || fail "upgrade-cell-pool
 if grep -qE '"\$\{TARGET\}:/opt/tamma-brain/deploy/(docker-compose\.cells\.yml|roll-cells\.sh|apply-pool-pins\.sh|paused-runs\.sh|stuck-runs\.sh)"' "$wf"; then
   fail "deploy-hetzner.yml uploaded shared files directly outside deploy.lock"
 fi
+grep -q 'TAMMA_MIGRATE_ONLY=true' "$upgrade" || fail "upgrade-cell-pool.sh missing optional TAMMA_MIGRATE_ONLY=true hook"
+grep -q 'pool_upgrade_migrate_only:' "$wf"   || fail "deploy-hetzner.yml missing pool_upgrade_migrate_only input"
 # shellcheck disable=SC2016
 grep -q '\.stage-\${OP_ID}-\${STAGE_ATTEMPT}' "$invoke" || fail "invoke-pool-move.sh missing per-run staging dir"
 
@@ -276,7 +278,7 @@ case "$cmd" in
     sub="${1:-}"; shift || true
     printf 'compose %s %s\n' "$sub" "$*" >> "$STUB_LOG"
     case "$sub" in
-      config|stop|up) exit 0 ;;
+      config|stop|up|run) exit 0 ;;
       ps)
         ps_svc="stub"
         for a in "$@"; do
@@ -306,6 +308,10 @@ case "$cmd" in
 esac
 STUB
 chmod +x "$stub/u/bin/curl" "$stub/u/bin/docker"
+if ! command -v flock >/dev/null 2>&1; then
+  printf '#!/usr/bin/env bash\nexit 0\n' > "$stub/u/bin/flock"
+  chmod +x "$stub/u/bin/flock"
+fi
 
 run_u() {
   local op_id="$1" action="$2"; shift 2
@@ -375,6 +381,12 @@ STUB
   [ "$(cat "$stub/p4/deploy/docker-compose.cells.yml")" = "SENTINEL-COMPOSE" ] || fail "Point 4: shared compose file overwritten outside lock"
   [ "$(cat "$stub/p4/deploy/upgrade-cell-pool.sh")" = "SENTINEL-SCRIPT" ] || fail "Point 4: shared script overwritten outside lock"
   [ ! -d "$stub/p4/deploy/.stage-op-p4-9" ] || fail "Point 4: per-run staging dir was not removed afterwards"
+
+  # 5a-migrate. Optional RUN_MIGRATE_ONLY=1 runs TAMMA_MIGRATE_ONLY=true once before starting cells.
+  : > "$stub/u/log"
+  out="$(run_u op-mig upgrade TARGET_IMAGE="ghcr.io/tam-ma/tamma-elsa:sha-mig1111" RUN_MIGRATE_ONLY=1 2>&1)" || fail "migrate-only move failed: $out"
+  grep -q '^compose run --rm --no-deps -T -e TAMMA_MIGRATE_ONLY=true desktop-cell-1$' "$stub/u/log" || fail "migrate-only did not run"
+  grep -q '^POOL_MOVE_DONE action=upgrade pool=desktop tag=sha-mig1111$' <<<"$out" || fail "migrate-only missing POOL_MOVE_DONE"
 
   # 5a. Happy move: stdin token, NO /drain, pool-desktop.env written, done file created, same OP_ID idempotent.
   : > "$stub/u/log"
