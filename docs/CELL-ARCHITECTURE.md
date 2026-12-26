@@ -170,7 +170,7 @@ optional fields, each left out when not set:
 * `child_states: [{child_run_id, state}]`, `state` one of `running` and
   `waiting_for_person` (a closed set), on the spawn answer and on each run of
   `/workflows/active`. Any other state refuses a spawn answer; on `/workflows/active` it
-  drops only the run or child entry that carries it (see below). The cell names a child by its `elsa_instance_id`,
+  fails the list (see below). The cell names a child by its `elsa_instance_id`,
   which no client ever sees. The gateway renames each child to the `child_run_id` it gives
   the client, on the spawn answer and on `/workflows/active` (child entries too), and leaves
   out the rest. A spawn answer with no new `children` is accepted only when it carries
@@ -181,11 +181,13 @@ optional fields, each left out when not set:
   does not decode (`reason = "decode"`) or breaks the bounds (`reason = "bounds"`: a
   `waiting_for` it does not know, a wait or `child_states` out of bounds, a bad id or
   version, a child with a bad instance id, deeper than the depth limit or past the 8-child
-  cap) is left out of the list and counted in `tamma_brain_active_runs_dropped_total` as it
-  is dropped. Each drop is logged with the cell, `entry` (`run` or `child`), the reason, a
+  cap) is counted in `tamma_brain_active_runs_dropped_total` as it is dropped, and the
+  request fails with `503` and `retry_after_ms`: the list has every open run, or there is no
+  list. So does a `more: true` with fewer than 50 runs, and any `more: true` when the client
+  asked for one thread. Each drop is logged with the cell, `entry` (`run` or `child`), the reason, a
   fixed `kind` label and the run id when it is a UUID, never a value of the body; past 4
   lines for one answer, one summary line gives the count. An answer that is not an object,
-  or whose `runs` is not a list, still fails the request.
+  or whose `runs` is missing or not a list, fails the request (`502`).
 * A cell with Tamma #888 lists a run, or a child entry, whose stored step or wait it cannot
   read: `decision` left out, `decision_unreadable: true` and `decision_unreadable_reason`
   (`not_decodable` or `not_readable`). The gateway passes both on. A reason it does not know,
