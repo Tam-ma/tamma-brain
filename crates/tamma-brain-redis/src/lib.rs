@@ -77,9 +77,11 @@ pub struct RedisShared {
     keys: KeySpace,
     idem_store: Script,
     terminal_claim: Script,
+    head_write: Script,
+    head_and_terminal: Script,
+    root_close: Script,
     dev_register: Script,
     dev_revoke: Script,
-    head_write: Script,
     dev_erase: Script,
     pin_cas: Script,
     pin_delete: Script,
@@ -102,9 +104,11 @@ impl RedisShared {
         Ok(Arc::new(Self {
             pool: RedisPool::new(cfg)?,
             keys: KeySpace::new(&cfg.prefix)?,
-            idem_store: Script::new(scripts::IDEM_STORE),
-            terminal_claim: Script::new(scripts::TERMINAL_CLAIM),
-            head_write: Script::new(scripts::HEAD_WRITE),
+            idem_store: Script::new(&scripts::idem_store_script()),
+            terminal_claim: Script::new(&scripts::terminal_claim_script()),
+            head_write: Script::new(&scripts::head_write_script()),
+            head_and_terminal: Script::new(scripts::HEAD_AND_TERMINAL),
+            root_close: Script::new(&scripts::root_close_script()),
             dev_register: Script::new(scripts::DEVICE_REGISTER),
             dev_revoke: Script::new(scripts::DEVICE_REVOKE),
             dev_erase: Script::new(scripts::DEVICE_ERASE),
@@ -250,12 +254,14 @@ impl RedisIdempotencyStore {
         high_water_ttl_ms: u64,
         terminal_ttl_ms: u64,
     ) -> Self {
-        let ttl_ms = ttl_ms.max(1);
+        let terminal_ttl_ms = terminal_ttl_ms.max(1);
+        let ttl_ms = ttl_ms.max(1).min(terminal_ttl_ms);
+        let hwm_ttl_ms = high_water_ttl_ms.max(ttl_ms).min(terminal_ttl_ms);
         Self {
             shared,
             ttl_ms,
-            hwm_ttl_ms: high_water_ttl_ms.max(ttl_ms),
-            terminal_ttl_ms: terminal_ttl_ms.max(1),
+            hwm_ttl_ms,
+            terminal_ttl_ms,
         }
     }
 
@@ -274,8 +280,9 @@ impl RedisIdempotencyStore {
                 let (_, rev) = sh.keys.devices(o.tenant, o.seat).ok_or(StoreUnavailable)?;
                 let seat_runs = sh.keys.seat_runs(o.tenant, o.seat);
                 let root_keys = sh.keys.root_keys(&o.root_scope);
+                let seat_open = sh.keys.seat_open(o.tenant, o.seat);
                 let root_hex = hex::encode(o.root_scope);
-                Some((rev, seat_runs, root_keys, root_hex))
+                Some((rev, seat_runs, root_keys, seat_open, root_hex))
             }
             None => None,
         };
@@ -283,11 +290,11 @@ impl RedisIdempotencyStore {
             .with_conn(|c| {
                 let mut inv = sh.head_write.prepare_invoke();
                 inv.key(&key);
-                if let Some((ref rev, ref sr, ref rk, _)) = owner_keys {
-                    inv.key(rev).key(sr).key(rk);
+                if let Some((ref rev, ref sr, ref rk, ref so, _)) = owner_keys {
+                    inv.key(rev).key(sr).key(rk).key(so);
                 }
                 inv.arg(how).arg(token).arg(since_ms);
-                if let Some((_, _, _, ref root_hex)) = owner_keys {
+                if let Some((_, _, _, _, ref root_hex)) = owner_keys {
                     inv.arg(ERASED_SEAT_MARKER).arg(root_hex);
                 }
                 inv.invoke::<i64>(c)
@@ -318,9 +325,9 @@ impl RedisIdempotencyStore {
                     rev,
                     sh.keys.seat_runs(o.tenant, o.seat),
                     sh.keys.root_keys(&o.root_scope),
+                    sh.keys.seat_open(o.tenant, o.seat),
                     hex::encode(o.root_scope),
                     if o.is_root { "1" } else { "0" },
-                    sh.keys.root_keys_prefix(),
                 )),
                 None => return IdemOutcome::Unavailable,
             },
@@ -350,8 +357,8 @@ impl RedisIdempotencyStore {
         let res = sh.pool.with_conn(|c| {
             let mut inv = sh.idem_store.prepare_invoke();
             inv.key(&entry).key(&hwm).key(&pos).key(&term);
-            if let Some((ref rev, ref sr, ref rk, _, _, _)) = owner_keys {
-                inv.key(rev).key(sr).key(rk);
+            if let Some((ref rev, ref sr, ref rk, ref so, _, _)) = owner_keys {
+                inv.key(rev).key(sr).key(rk).key(so);
             }
             inv.arg(&fingerprint[..])
                 .arg(&body[..])
@@ -363,11 +370,8 @@ impl RedisIdempotencyStore {
                 .arg(&position[..])
                 .arg(ends)
                 .arg(self.terminal_ttl_ms);
-            if let Some((_, _, _, ref root_hex, is_root, ref rk_prefix)) = owner_keys {
-                inv.arg(ERASED_SEAT_MARKER)
-                    .arg(root_hex)
-                    .arg(is_root)
-                    .arg(rk_prefix);
+            if let Some((_, _, _, _, ref root_hex, is_root)) = owner_keys {
+                inv.arg(ERASED_SEAT_MARKER).arg(root_hex).arg(is_root);
             }
             inv.invoke::<Value>(c)
                 .and_then(|v| status_reply(v).ok_or_else(protocol_error))
@@ -404,9 +408,9 @@ impl RedisIdempotencyStore {
                     rev,
                     sh.keys.seat_runs(o.tenant, o.seat),
                     sh.keys.root_keys(&o.root_scope),
+                    sh.keys.seat_open(o.tenant, o.seat),
                     hex::encode(o.root_scope),
                     if o.is_root { "1" } else { "0" },
-                    sh.keys.root_keys_prefix(),
                 ))
             }
             None => None,
@@ -415,15 +419,12 @@ impl RedisIdempotencyStore {
             .with_conn(|c| {
                 let mut inv = sh.terminal_claim.prepare_invoke();
                 inv.key(&term).key(&pos);
-                if let Some((ref rev, ref sr, ref rk, _, _, _)) = owner_keys {
-                    inv.key(rev).key(sr).key(rk);
+                if let Some((ref rev, ref sr, ref rk, ref so, _, _)) = owner_keys {
+                    inv.key(rev).key(sr).key(rk).key(so);
                 }
                 inv.arg(&record[..]).arg(self.terminal_ttl_ms);
-                if let Some((_, _, _, ref root_hex, is_root, ref rk_prefix)) = owner_keys {
-                    inv.arg(ERASED_SEAT_MARKER)
-                        .arg(root_hex)
-                        .arg(is_root)
-                        .arg(rk_prefix);
+                if let Some((_, _, _, _, ref root_hex, is_root)) = owner_keys {
+                    inv.arg(ERASED_SEAT_MARKER).arg(root_hex).arg(is_root);
                 }
                 inv.invoke::<Option<Vec<u8>>>(c)
             })
@@ -434,22 +435,41 @@ impl RedisIdempotencyStore {
             })
     }
 
-    /// One-time maintenance pass over all gateway run entries under this
-    /// prefix (`head`, `term`, `pos`, `hwm`, `idem`, `seat_runs`, `root_keys`).
-    /// Counts per kind without modifying anything when `delete` is `false`;
-    /// deletes matched keys in batches when `delete` is `true`. Never touches
-    /// devices, erasure markers, pins, cell registry, GitHub state, or DPoP.
+    /// Returns `Ok(true)` if no other Redis client connections are visible via
+    /// `CLIENT LIST` (or if `CLIENT LIST` is unavailable on this server), and
+    /// `Ok(false)` if another connected client is present (e.g. a running gateway).
+    pub fn no_other_connected_clients(&self) -> Result<bool, StoreUnavailable> {
+        let res: Result<String, RedisError> = self
+            .shared
+            .pool
+            .with_conn(|c| redis::cmd("CLIENT").arg("LIST").query(c));
+        match res {
+            Ok(list) => {
+                let count = list.lines().filter(|l| !l.trim().is_empty()).count();
+                Ok(count <= 1)
+            }
+            // Servers without CLIENT LIST support (e.g. restricted ACL or mock):
+            // cannot detect other clients reliably; caller documents offline use.
+            Err(_) => Ok(true),
+        }
+    }
+
+    /// One-time offline maintenance pass over all gateway run entries under this
+    /// prefix (`head`, `term`, `pos`, `hwm`, `idem`, `seat_runs`, `seat_open`,
+    /// `root_keys`). Escapes Redis glob characters in the prefix and validates
+    /// exact key shapes before counting or deleting.
     pub fn clear_run_keys(&self, delete: bool) -> Result<RunKeyClearReport, StoreUnavailable> {
         const SCAN_COUNT: u64 = 500;
         let sh = &self.shared;
         let prefix = sh.keys.prefix();
-        let pattern = format!("{prefix}:*");
+        let pattern = format!("{}:*", escape_redis_glob(prefix));
         let p_head = format!("{prefix}:head:");
         let p_term = format!("{prefix}:term:");
         let p_pos = format!("{prefix}:pos:");
         let p_hwm = format!("{prefix}:hwm:");
         let p_idem = format!("{prefix}:idem:");
         let p_seat_runs = format!("{prefix}:seat_runs:");
+        let p_seat_open = format!("{prefix}:seat_open:");
         let p_root_keys = format!("{prefix}:root_keys:");
 
         let mut report = RunKeyClearReport {
@@ -479,27 +499,62 @@ impl RedisIdempotencyStore {
                 if !seen.insert(k.clone()) {
                     continue;
                 }
-                let matched = if k.starts_with(&p_head) {
-                    report.head += 1;
-                    true
-                } else if k.starts_with(&p_term) {
-                    report.term += 1;
-                    true
-                } else if k.starts_with(&p_pos) {
-                    report.pos += 1;
-                    true
-                } else if k.starts_with(&p_hwm) {
-                    report.hwm += 1;
-                    true
-                } else if k.starts_with(&p_idem) {
-                    report.idem += 1;
-                    true
-                } else if k.starts_with(&p_seat_runs) {
-                    report.seat_runs += 1;
-                    true
-                } else if k.starts_with(&p_root_keys) {
-                    report.root_keys += 1;
-                    true
+                let matched = if let Some(rest) = k.strip_prefix(&p_head) {
+                    if is_braced_hex(rest, 32) {
+                        report.head += 1;
+                        true
+                    } else {
+                        false
+                    }
+                } else if let Some(rest) = k.strip_prefix(&p_term) {
+                    if is_braced_hex(rest, 32) {
+                        report.term += 1;
+                        true
+                    } else {
+                        false
+                    }
+                } else if let Some(rest) = k.strip_prefix(&p_pos) {
+                    if is_braced_hex(rest, 32) {
+                        report.pos += 1;
+                        true
+                    } else {
+                        false
+                    }
+                } else if let Some(rest) = k.strip_prefix(&p_hwm) {
+                    if is_braced_hex(rest, 32) {
+                        report.hwm += 1;
+                        true
+                    } else {
+                        false
+                    }
+                } else if let Some(rest) = k.strip_prefix(&p_idem) {
+                    if is_exact_idem_suffix(rest) {
+                        report.idem += 1;
+                        true
+                    } else {
+                        false
+                    }
+                } else if let Some(rest) = k.strip_prefix(&p_seat_runs) {
+                    if is_hex_len(rest, 64) {
+                        report.seat_runs += 1;
+                        true
+                    } else {
+                        false
+                    }
+                } else if let Some(rest) = k.strip_prefix(&p_seat_open) {
+                    if is_hex_len(rest, 64) {
+                        report.seat_open += 1;
+                        true
+                    } else {
+                        false
+                    }
+                } else if let Some(rest) = k.strip_prefix(&p_root_keys) {
+                    if is_hex_len(rest, 32) {
+                        report.root_keys += 1;
+                        true
+                    } else {
+                        false
+                    }
                 } else {
                     false
                 };
@@ -756,6 +811,66 @@ impl IdempotencyStore for RedisIdempotencyStore {
         self.claim_terminal_inner(scope, record, Some(owner))
     }
 
+    fn head_and_terminal(
+        &self,
+        scope: &[u8; 16],
+    ) -> Result<tamma_brain_core::store::HeadAndTerminal, StoreUnavailable> {
+        let sh = &self.shared;
+        let (head_key, term_key) = (sh.keys.head(scope), sh.keys.term(scope));
+        let (raw_head, raw_term): (Option<String>, Option<Vec<u8>>) = sh
+            .pool
+            .with_conn(|c| sh.head_and_terminal.key(&head_key).key(&term_key).invoke(c))
+            .map_err(|e| {
+                log_err("idempotency.head_and_terminal", &e);
+                StoreUnavailable
+            })?;
+        let head = raw_head
+            .map(|v| {
+                let (since, token) = v.split_once('|').ok_or(StoreUnavailable)?;
+                Ok(RunHead {
+                    token: token.to_string(),
+                    since_ms: since.parse().map_err(|_| StoreUnavailable)?,
+                })
+            })
+            .transpose()?;
+        Ok((head, raw_term.map(Arc::from)))
+    }
+
+    fn close_root(
+        &self,
+        owner: tamma_brain_core::store::RunOwner<'_>,
+        _now_ms: u64,
+    ) -> Result<(), StoreUnavailable> {
+        let sh = &self.shared;
+        let (_, rev) = sh
+            .keys
+            .devices(owner.tenant, owner.seat)
+            .ok_or(StoreUnavailable)?;
+        let head = sh.keys.head(&owner.root_scope);
+        let seat_runs = sh.keys.seat_runs(owner.tenant, owner.seat);
+        let root_keys = sh.keys.root_keys(&owner.root_scope);
+        let seat_open = sh.keys.seat_open(owner.tenant, owner.seat);
+        let root_hex = hex::encode(owner.root_scope);
+        sh.pool
+            .with_conn(|c| {
+                sh.root_close
+                    .key(&head)
+                    .key(&rev)
+                    .key(&seat_runs)
+                    .key(&root_keys)
+                    .key(&seat_open)
+                    .arg(ERASED_SEAT_MARKER)
+                    .arg(&root_hex)
+                    .arg(self.terminal_ttl_ms)
+                    .invoke::<i64>(c)
+            })
+            .map(|_| ())
+            .map_err(|e| {
+                log_err("idempotency.close_root", &e);
+                StoreUnavailable
+            })
+    }
+
     fn erase_seat_runs(
         &self,
         tenant: &str,
@@ -765,6 +880,7 @@ impl IdempotencyStore for RedisIdempotencyStore {
         const DEL_BATCH: usize = 500;
         let sh = &self.shared;
         let seat_runs_key = sh.keys.seat_runs(tenant, seat);
+        let seat_open_key = sh.keys.seat_open(tenant, seat);
         let roots: Vec<String> = sh
             .pool
             .with_conn(|c| redis::cmd("SMEMBERS").arg(&seat_runs_key).query(c))
@@ -773,6 +889,9 @@ impl IdempotencyStore for RedisIdempotencyStore {
                 StoreUnavailable
             })?;
         if roots.is_empty() {
+            let _ = sh
+                .pool
+                .with_conn(|c| redis::cmd("DEL").arg(&seat_open_key).query::<i64>(c));
             return Ok(tamma_brain_core::store::SeatRunEraseReport::default());
         }
         let rk_prefix = sh.keys.root_keys_prefix();
@@ -811,13 +930,54 @@ impl IdempotencyStore for RedisIdempotencyStore {
             report.roots_deleted += chunk.len();
         }
         sh.pool
-            .with_conn(|c| redis::cmd("DEL").arg(&seat_runs_key).query::<i64>(c))
+            .with_conn(|c| {
+                redis::cmd("DEL")
+                    .arg(&seat_runs_key)
+                    .arg(&seat_open_key)
+                    .query::<i64>(c)
+            })
             .map_err(|e| {
                 log_err("idempotency.erase_seat_runs.del_seat", &e);
                 StoreUnavailable
             })?;
         Ok(report)
     }
+}
+
+fn escape_redis_glob(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        if matches!(c, '\\' | '*' | '?' | '[' | ']') {
+            out.push('\\');
+        }
+        out.push(c);
+    }
+    out
+}
+
+fn is_hex_len(s: &str, len: usize) -> bool {
+    s.len() == len && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+fn is_braced_hex(s: &str, hex_len: usize) -> bool {
+    s.strip_prefix('{')
+        .and_then(|r| r.strip_suffix('}'))
+        .is_some_and(|inner| is_hex_len(inner, hex_len))
+}
+
+fn is_exact_idem_suffix(s: &str) -> bool {
+    let Some((scope_part, rest)) = s.split_once(':') else {
+        return false;
+    };
+    if !is_braced_hex(scope_part, 32) {
+        return false;
+    }
+    let Some((op, seq)) = rest.split_once(':') else {
+        return false;
+    };
+    matches!(op, "start" | "next" | "respond" | "cancel")
+        && !seq.is_empty()
+        && seq.bytes().all(|b| b.is_ascii_digit())
 }
 
 /// Counts returned by [`RedisIdempotencyStore::clear_run_keys`].
@@ -830,8 +990,22 @@ pub struct RunKeyClearReport {
     pub hwm: usize,
     pub idem: usize,
     pub seat_runs: usize,
+    pub seat_open: usize,
     pub root_keys: usize,
     pub deleted: usize,
+}
+
+impl RunKeyClearReport {
+    pub fn total(&self) -> usize {
+        self.head
+            + self.term
+            + self.pos
+            + self.hwm
+            + self.idem
+            + self.seat_runs
+            + self.seat_open
+            + self.root_keys
+    }
 }
 
 // ---------------------------------------------------------------------------

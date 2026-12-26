@@ -45,9 +45,9 @@ jobs:
           TEST_REDIS_URL: redis://127.0.0.1:6379/
         # cargo passes when no test has the names: first check that they are there.
         run: |
-          live=(cargo test -p tamma-brain-redis --test stores -- --ignored live_github live_pins_and_placement live_seat_erase_run_keys)
+          live=(cargo test -p tamma-brain-redis --test stores -- --ignored live_github live_pins_and_placement live_seat_erase_run_keys live_completion_latency_with_many_ended_roots)
           found="$("${live[@]}" --list | grep -c ': test$' || true)"
-          if [ "$found" -lt 5 ]; then echo "::error::$found live Redis tests, expected 5 or more"; exit 1; fi
+          if [ "$found" -lt 7 ]; then echo "::error::$found live Redis tests, expected 7 or more"; exit 1; fi
           "${live[@]}"
       - name: JSON Schemas are up to date
         run: |

@@ -35,6 +35,8 @@ enum ScriptKind {
     IdemStore,
     TerminalClaim,
     HeadWrite,
+    HeadAndTerminal,
+    RootClose,
     DeviceRegister,
     DeviceRevoke,
     DeviceErase,
@@ -142,10 +144,16 @@ impl MockRedis {
     pub fn start() -> std::io::Result<Self> {
         let listener = TcpListener::bind("127.0.0.1:0")?;
         let addr = listener.local_addr()?;
+        let idem_src = scripts::idem_store_script();
+        let term_src = scripts::terminal_claim_script();
+        let head_src = scripts::head_write_script();
+        let close_src = scripts::root_close_script();
         let scripts = [
-            (scripts::IDEM_STORE, ScriptKind::IdemStore),
-            (scripts::TERMINAL_CLAIM, ScriptKind::TerminalClaim),
-            (scripts::HEAD_WRITE, ScriptKind::HeadWrite),
+            (idem_src.as_str(), ScriptKind::IdemStore),
+            (term_src.as_str(), ScriptKind::TerminalClaim),
+            (head_src.as_str(), ScriptKind::HeadWrite),
+            (scripts::HEAD_AND_TERMINAL, ScriptKind::HeadAndTerminal),
+            (close_src.as_str(), ScriptKind::RootClose),
             (scripts::DEVICE_REGISTER, ScriptKind::DeviceRegister),
             (scripts::DEVICE_REVOKE, ScriptKind::DeviceRevoke),
             (scripts::DEVICE_ERASE, ScriptKind::DeviceErase),
@@ -714,19 +722,28 @@ impl Db {
     }
 }
 
-/// Simple Redis `SCAN MATCH` glob matcher supporting `*` and `?`.
+/// Simple Redis `SCAN MATCH` glob matcher supporting `*`, `?`, and `\` escapes.
 fn glob_match(pat: &[u8], text: &[u8]) -> bool {
     let (mut pi, mut ti) = (0usize, 0usize);
     let (mut star_p, mut star_t) = (None, 0usize);
     while ti < text.len() {
-        if pi < pat.len() && (pat[pi] == b'?' || pat[pi] == text[ti]) {
+        if pi < pat.len() && pat[pi] == b'\\' && pi + 1 < pat.len() {
+            if pat[pi + 1] == text[ti] {
+                pi += 2;
+                ti += 1;
+                continue;
+            }
+        } else if pi < pat.len() && (pat[pi] == b'?' || pat[pi] == text[ti]) {
             pi += 1;
             ti += 1;
+            continue;
         } else if pi < pat.len() && pat[pi] == b'*' {
             star_p = Some(pi);
             pi += 1;
             star_t = ti;
-        } else if let Some(sp) = star_p {
+            continue;
+        }
+        if let Some(sp) = star_p {
             pi = sp + 1;
             star_t += 1;
             ti = star_t;
@@ -764,6 +781,7 @@ fn run_script(db: &mut Db, kind: ScriptKind, keys: &[Vec<u8>], argv: &[Vec<u8>])
                 if let Some(cur) = db.get_str(k(0)?)? {
                     return Ok(Reply::Array(vec![Reply::Int(1), Reply::Bulk(cur)]));
                 }
+                let rem = keys.get(6).and_then(|rk| root_closed_rem_mock(db, rk));
                 let ends = a(8)?.as_slice() == b"1";
                 let sets =
                     a(4)?.as_slice() == b"1" && !a(7)?.is_empty() && a(7)?.as_slice() != b"-";
@@ -772,6 +790,10 @@ fn run_script(db: &mut Db, kind: ScriptKind, keys: &[Vec<u8>], argv: &[Vec<u8>])
                         return Ok(Reply::Array(vec![Reply::Int(3), Reply::Bulk(t)]));
                     }
                 }
+                if rem.is_some() && sets {
+                    return Ok(Reply::Array(vec![Reply::Int(2)]));
+                }
+                let entry_ttl = clamp_ttl_mock(Some(num(2)? as u64), rem);
                 if a(4)?.as_slice() == b"1" {
                     let seq = num(3)?;
                     let mut cur = db.get_str(k(1)?)?.and_then(|v| int_arg(&v)).unwrap_or(-1);
@@ -784,12 +806,9 @@ fn run_script(db: &mut Db, kind: ScriptKind, keys: &[Vec<u8>], argv: &[Vec<u8>])
                     let next_hwm = num(6)?.max(seq);
                     let mut v = a(0)?.clone();
                     v.extend_from_slice(a(1)?);
-                    db.set_str(k(0)?, v, Some(num(2)? as u64));
-                    db.set_str(
-                        k(1)?,
-                        next_hwm.to_string().into_bytes(),
-                        Some(num(5)? as u64),
-                    );
+                    let hwm_ttl = clamp_ttl_mock(Some(num(5)? as u64), rem);
+                    db.set_str(k(0)?, v, entry_ttl);
+                    db.set_str(k(1)?, next_hwm.to_string().into_bytes(), hwm_ttl);
                     let position = a(7)?;
                     if position.as_slice() == b"-" {
                         db.map.remove(k(2)?);
@@ -800,18 +819,14 @@ fn run_script(db: &mut Db, kind: ScriptKind, keys: &[Vec<u8>], argv: &[Vec<u8>])
                         .get(12)
                         .is_none_or(|v| v.is_empty() || v.as_slice() == b"1");
                     if ends {
-                        let term_ttl = num(9)? as u64;
-                        db.set_str(
-                            k(3)?,
-                            a(1)?.clone(),
-                            if is_root { Some(term_ttl) } else { None },
-                        );
+                        let desired = if is_root { Some(num(9)? as u64) } else { None };
+                        db.set_str(k(3)?, a(1)?.clone(), clamp_ttl_mock(desired, rem));
                     }
                     if let (Some(sr), Some(rk), Some(root_hex)) =
                         (keys.get(5), keys.get(6), argv.get(11))
                     {
                         if !root_hex.is_empty() {
-                            db.sadd(sr, root_hex)?;
+                            let so = keys.get(7).map(Vec::as_slice);
                             db.sadd(rk, k(0)?)?;
                             db.sadd(rk, k(1)?)?;
                             if !position.is_empty() && position.as_slice() != b"-" {
@@ -822,15 +837,9 @@ fn run_script(db: &mut Db, kind: ScriptKind, keys: &[Vec<u8>], argv: &[Vec<u8>])
                             }
                             if ends && is_root {
                                 let ttl = num(9)? as u64;
-                                let rk_prefix = argv.get(13).map(Vec::as_slice).unwrap_or(b"");
-                                finish_root_ttl_mock(db, sr, rk, ttl, rk_prefix)?;
+                                close_root_index_mock(db, sr, so, rk, root_hex, ttl)?;
                             } else {
-                                if let Some(e) = db.map.get_mut(sr) {
-                                    e.expires = None;
-                                }
-                                if let Some(e) = db.map.get_mut(rk) {
-                                    e.expires = None;
-                                }
+                                index_open_or_closed_mock(db, sr, so, rk, root_hex, rem)?;
                             }
                         }
                     }
@@ -838,19 +847,14 @@ fn run_script(db: &mut Db, kind: ScriptKind, keys: &[Vec<u8>], argv: &[Vec<u8>])
                 }
                 let mut v = a(0)?.clone();
                 v.extend_from_slice(a(1)?);
-                db.set_str(k(0)?, v, Some(num(2)? as u64));
+                db.set_str(k(0)?, v, entry_ttl);
                 if let (Some(sr), Some(rk), Some(root_hex)) =
                     (keys.get(5), keys.get(6), argv.get(11))
                 {
                     if !root_hex.is_empty() {
-                        db.sadd(sr, root_hex)?;
+                        let so = keys.get(7).map(Vec::as_slice);
                         db.sadd(rk, k(0)?)?;
-                        if let Some(e) = db.map.get_mut(sr) {
-                            e.expires = None;
-                        }
-                        if let Some(e) = db.map.get_mut(rk) {
-                            e.expires = None;
-                        }
+                        index_open_or_closed_mock(db, sr, so, rk, root_hex, rem)?;
                     }
                 }
                 Ok(Reply::Array(vec![Reply::Int(0)]))
@@ -864,32 +868,24 @@ fn run_script(db: &mut Db, kind: ScriptKind, keys: &[Vec<u8>], argv: &[Vec<u8>])
                 if let Some(cur) = db.get_str(k(0)?)? {
                     return Ok(Reply::Bulk(cur));
                 }
+                let rem = keys.get(4).and_then(|rk| root_closed_rem_mock(db, rk));
                 let is_root = argv
                     .get(4)
                     .is_none_or(|v| v.is_empty() || v.as_slice() == b"1");
                 let term_ttl = num(1)? as u64;
-                db.set_str(
-                    k(0)?,
-                    a(0)?.clone(),
-                    if is_root { Some(term_ttl) } else { None },
-                );
+                let desired = if is_root { Some(term_ttl) } else { None };
+                db.set_str(k(0)?, a(0)?.clone(), clamp_ttl_mock(desired, rem));
                 db.map.remove(k(1)?);
                 if let (Some(sr), Some(rk), Some(root_hex)) =
                     (keys.get(3), keys.get(4), argv.get(3))
                 {
                     if !root_hex.is_empty() {
-                        db.sadd(sr, root_hex)?;
+                        let so = keys.get(5).map(Vec::as_slice);
                         db.sadd(rk, k(0)?)?;
                         if is_root {
-                            let rk_prefix = argv.get(5).map(Vec::as_slice).unwrap_or(b"");
-                            finish_root_ttl_mock(db, sr, rk, term_ttl, rk_prefix)?;
+                            close_root_index_mock(db, sr, so, rk, root_hex, term_ttl)?;
                         } else {
-                            if let Some(e) = db.map.get_mut(sr) {
-                                e.expires = None;
-                            }
-                            if let Some(e) = db.map.get_mut(rk) {
-                                e.expires = None;
-                            }
+                            index_open_or_closed_mock(db, sr, so, rk, root_hex, rem)?;
                         }
                     }
                 }
@@ -900,6 +896,10 @@ fn run_script(db: &mut Db, kind: ScriptKind, keys: &[Vec<u8>], argv: &[Vec<u8>])
                     if !marker.is_empty() && db.set(rev)?.is_some_and(|s| s.contains(marker)) {
                         return Ok(Reply::Int(0));
                     }
+                }
+                let rem = keys.get(3).and_then(|rk| root_closed_rem_mock(db, rk));
+                if rem.is_some() {
+                    return Ok(Reply::Int(0));
                 }
                 let cur = db.get_str(k(0)?)?;
                 let mut since = cur
@@ -930,14 +930,38 @@ fn run_script(db: &mut Db, kind: ScriptKind, keys: &[Vec<u8>], argv: &[Vec<u8>])
                     (keys.get(2), keys.get(3), argv.get(4))
                 {
                     if !root_hex.is_empty() {
-                        db.sadd(sr, root_hex)?;
+                        let so = keys.get(4).map(Vec::as_slice);
                         db.sadd(rk, k(0)?)?;
-                        if let Some(e) = db.map.get_mut(sr) {
-                            e.expires = None;
-                        }
-                        if let Some(e) = db.map.get_mut(rk) {
-                            e.expires = None;
-                        }
+                        index_open_or_closed_mock(db, sr, so, rk, root_hex, rem)?;
+                    }
+                }
+                Ok(Reply::Int(1))
+            }
+            ScriptKind::HeadAndTerminal => {
+                let h = match db.get_str(k(0)?)? {
+                    Some(v) => Reply::Bulk(v),
+                    None => Reply::Nil,
+                };
+                let t = match db.get_str(k(1)?)? {
+                    Some(v) => Reply::Bulk(v),
+                    None => Reply::Nil,
+                };
+                Ok(Reply::Array(vec![h, t]))
+            }
+            ScriptKind::RootClose => {
+                if let (Some(rev), Some(marker)) = (keys.get(1), argv.first()) {
+                    if !marker.is_empty() && db.set(rev)?.is_some_and(|s| s.contains(marker)) {
+                        return Ok(Reply::Int(0));
+                    }
+                }
+                db.map.remove(k(0)?);
+                if let (Some(sr), Some(rk), Some(root_hex)) =
+                    (keys.get(2), keys.get(3), argv.get(1))
+                {
+                    if !root_hex.is_empty() {
+                        let so = keys.get(4).map(Vec::as_slice);
+                        let ttl = num(2)? as u64;
+                        close_root_index_mock(db, sr, so, rk, root_hex, ttl)?;
                     }
                 }
                 Ok(Reply::Int(1))
@@ -1080,70 +1104,121 @@ fn run_script(db: &mut Db, kind: ScriptKind, keys: &[Vec<u8>], argv: &[Vec<u8>])
     res.unwrap_or_else(|e| e)
 }
 
-fn finish_root_ttl_mock(
+fn root_closed_rem_mock(db: &Db, root_keys: &[u8]) -> Option<u64> {
+    let now = Instant::now();
+    let e = db.map.get(root_keys)?;
+    let exp = e.expires?;
+    if exp > now {
+        Some(exp.saturating_duration_since(now).as_millis().max(1) as u64)
+    } else {
+        None
+    }
+}
+
+fn clamp_ttl_mock(desired: Option<u64>, rem: Option<u64>) -> Option<u64> {
+    match (desired, rem) {
+        (_, None) => desired,
+        (None, Some(r)) => Some(r),
+        (Some(d), Some(r)) => Some(d.min(r)),
+    }
+}
+
+fn index_open_or_closed_mock(
     db: &mut Db,
     seat_runs: &[u8],
+    seat_open: Option<&[u8]>,
     root_keys: &[u8],
-    ttl_ms: u64,
-    rk_prefix: &[u8],
+    root_hex: &[u8],
+    rem: Option<u64>,
 ) -> Result<(), Reply> {
+    if rem.is_some() {
+        return Ok(());
+    }
+    db.sadd(seat_runs, root_hex)?;
+    if let Some(e) = db.map.get_mut(seat_runs) {
+        e.expires = None;
+    }
+    if let Some(e) = db.map.get_mut(root_keys) {
+        e.expires = None;
+    }
+    if let Some(so) = seat_open {
+        db.sadd(so, root_hex)?;
+        if let Some(e) = db.map.get_mut(so) {
+            e.expires = None;
+        }
+    }
+    Ok(())
+}
+
+fn close_root_index_mock(
+    db: &mut Db,
+    seat_runs: &[u8],
+    seat_open: Option<&[u8]>,
+    root_keys: &[u8],
+    root_hex: &[u8],
+    ttl_ms: u64,
+) -> Result<(), Reply> {
+    if root_closed_rem_mock(db, root_keys).is_some() {
+        return Ok(());
+    }
     let now = Instant::now();
     let deadline = now + Duration::from_millis(ttl_ms);
     let members: Vec<Vec<u8>> = db
         .set(root_keys)?
         .map(|s| s.iter().cloned().collect())
         .unwrap_or_default();
+    let mut expired_members = Vec::new();
     for mk in members {
-        if let Some(e) = db.map.get_mut(&mk) {
-            if e.expires.is_none() {
-                e.expires = Some(deadline);
+        match db.map.get_mut(&mk) {
+            None => expired_members.push(mk),
+            Some(e) if e.expires.is_some_and(|exp| exp <= now) => {
+                db.map.remove(&mk);
+                expired_members.push(mk);
+            }
+            Some(e) => {
+                if e.expires.is_none_or(|exp| exp > deadline) {
+                    e.expires = Some(deadline);
+                }
             }
         }
+    }
+    if !expired_members.is_empty() {
+        if let Some(e) = db.map.get_mut(root_keys) {
+            if let Data::Set(s) = &mut e.data {
+                for mk in expired_members {
+                    s.remove(&mk);
+                }
+            }
+        }
+    }
+    let has_members = db.set(root_keys)?.is_some_and(|s| !s.is_empty());
+    if !has_members {
+        db.sadd(root_keys, b"__closed")?;
     }
     if let Some(e) = db.map.get_mut(root_keys) {
         e.expires = Some(deadline);
     }
-    let roots: Vec<Vec<u8>> = db
-        .set(seat_runs)?
-        .map(|s| s.iter().cloned().collect())
-        .unwrap_or_default();
+    db.sadd(seat_runs, root_hex)?;
     let mut has_open = false;
-    let mut max_pttl: Option<Duration> = None;
-    let mut dead: Vec<Vec<u8>> = Vec::new();
-    for r in roots {
-        let mut rk = rk_prefix.to_vec();
-        rk.extend_from_slice(&r);
-        match db.map.get(&rk) {
-            None => dead.push(r),
-            Some(e) => match e.expires {
-                None => has_open = true,
-                Some(exp) => {
-                    if exp <= now {
-                        dead.push(r);
-                    } else {
-                        let rem = exp.saturating_duration_since(now);
-                        max_pttl = Some(max_pttl.map_or(rem, |m| m.max(rem)));
-                    }
-                }
-            },
-        }
-    }
-    if !dead.is_empty() {
-        if let Some(e) = db.map.get_mut(seat_runs) {
+    if let Some(so) = seat_open {
+        if let Some(e) = db.map.get_mut(so) {
             if let Data::Set(s) = &mut e.data {
-                for r in dead {
-                    s.remove(&r);
-                }
+                s.remove(root_hex);
             }
+        }
+        if db.set(so)?.is_some_and(|s| !s.is_empty()) {
+            has_open = true;
+        } else {
+            db.map.remove(so);
         }
     }
     if has_open {
         if let Some(e) = db.map.get_mut(seat_runs) {
             e.expires = None;
         }
-    } else if let Some(rem) = max_pttl {
+    } else if db.set(seat_runs)?.is_some_and(|s| !s.is_empty()) {
         if let Some(e) = db.map.get_mut(seat_runs) {
-            e.expires = Some(now + rem);
+            e.expires = Some(deadline);
         }
     } else {
         db.map.remove(seat_runs);

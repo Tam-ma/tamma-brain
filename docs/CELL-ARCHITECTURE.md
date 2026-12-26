@@ -253,9 +253,10 @@ never leave the gateway.
   write). A parent's cancel leaves its children's positions: a child the cell cancelled with
   it is sealed from its own position when it is next asked. The high-water mark keeps its
   48 h TTL; a position outlives it, and still binds to the bookmark. A run that ends where no
-  request ever asks for it (retention, a seat erase, a cascaded child nobody asks about)
-  leaves its position behind: about 120 bytes, no personal data. A child that advanced before
-  this was deployed has no position, so a re-ask for it answers 503 until its next step is
+  request ever asks for it (retention or a cascaded child nobody asks about) keeps its position
+  until its root closes or the seat is erased; seat erasure removes all indexed run keys (heads,
+  positions, marks, cached responses, and terminal records) for the seat. A child that advanced
+  before this was deployed has no position, so a re-ask for it answers 503 until its next step is
   answered.
 * **A head per run**, to go on after a lost answer (`/v1/workflows/continue`): `<p>:head:{scope}`,
   in the position's hash slot, with no TTL, holding `<since>|<token>`. The token is the newest one
@@ -1326,11 +1327,13 @@ On the gateway it:
   is the supported deployment; Redis Cluster is not supported). No global key
   scan or token decoding is performed; any Redis error fails closed (`503`) so
   the caller retries. Writes check the seat's erased marker atomically in the
-  same script (including GitHub queue pushes) so an in-flight response cannot
-  recreate entries after erasure. The release that enables this index removes
-  pre-existing run entries once (`tamma-brain-server clear-run-keys --delete`)
-  with a single gateway; backup-restore replay (`tamma-brain-server
-  erase-seats`) uses the same indexed cleanup;
+  same script (including GitHub queue pushes, repo bindings, and installation
+  links) so an in-flight response cannot recreate entries after erasure. The
+  one-time cutover uses the offline `tamma-brain-server clear-run-keys --delete`
+  command: stop the gateway first, run `clear-run-keys --delete` (which refuses
+  if another Redis client is connected and exits non-zero unless the remaining
+  count is zero), verify the count is zero, then start the gateway. Backup-restore
+  replay (`tamma-brain-server erase-seats`) uses the same indexed cleanup;
 * deletes the tenant's cell pins in both pools (Redis `pin` keys, with the
   per-cell counts). Pins are placement only: other seats' runs keep their
   cell, and the tenant's next new run is placed again;

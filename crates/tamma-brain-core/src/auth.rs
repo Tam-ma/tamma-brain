@@ -12,7 +12,10 @@
 //! All comparisons of attacker-influenced values against expected values use
 //! constant-time equality. No token, proof or key material is ever logged.
 
-use std::{collections::HashMap, sync::Arc};
+use std::{
+    collections::HashMap,
+    sync::{Arc, Mutex},
+};
 
 use dashmap::DashMap;
 use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
@@ -140,11 +143,19 @@ struct JwtHeader {
     kid: Option<String>,
 }
 
+#[derive(Default)]
+struct SeatCache {
+    entries: HashMap<[u8; 32], SeatClaims>,
+    /// `(tenant, seat) -> (erased_at_ms, until_ms)` matching the Redis
+    /// erased-seat marker lifetime.
+    erased: HashMap<(String, String), (u64, u64)>,
+}
+
 pub struct SeatVerifier {
     issuer: String,
     audience: String,
     keys: HashMap<String, VerifyingKey>,
-    cache: DashMap<[u8; 32], SeatClaims>,
+    cache: Mutex<SeatCache>,
 }
 
 impl std::fmt::Debug for SeatVerifier {
@@ -167,8 +178,12 @@ impl SeatVerifier {
             issuer: issuer.into(),
             audience: audience.into(),
             keys,
-            cache: DashMap::new(),
+            cache: Mutex::new(SeatCache::default()),
         }
+    }
+
+    fn lock_cache(&self) -> std::sync::MutexGuard<'_, SeatCache> {
+        self.cache.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     /// Verify a compact EdDSA JWT and return its claims.
@@ -177,30 +192,63 @@ impl SeatVerifier {
             return Err(CoreError::Unauthorized("invalid bearer"));
         }
         let digest = sha256(&[jwt.as_bytes()]);
-        if let Some(hit) = self.cache.get(&digest) {
-            if hit.exp.saturating_mul(1000) > now_ms {
-                return Ok(hit.clone());
+        {
+            let mut st = self.lock_cache();
+            if let Some(hit) = st.entries.get(&digest).cloned() {
+                if hit.exp.saturating_mul(1000) > now_ms {
+                    return Ok(hit);
+                }
+                st.entries.remove(&digest);
+                return Err(CoreError::Unauthorized("bearer expired"));
             }
-            drop(hit);
-            self.cache.remove(&digest);
-            return Err(CoreError::Unauthorized("bearer expired"));
         }
         let claims = self.verify_uncached(jwt, now_ms)?;
-        if self.cache.len() >= SEAT_CACHE_MAX {
-            self.cache
-                .retain(|_, c| c.exp.saturating_mul(1000) > now_ms);
-            if self.cache.len() >= SEAT_CACHE_MAX {
-                self.cache.clear();
+        let mut st = self.lock_cache();
+        let seat_key = (claims.tid.clone(), claims.sub.clone());
+        if let Some(&(erased_at_ms, until_ms)) = st.erased.get(&seat_key) {
+            if now_ms < until_ms && claims.iat.saturating_mul(1000) <= erased_at_ms {
+                // Do not cache pre-erasure bearers during the grace period;
+                // downstream device/seat checks return the route's refusal.
+                return Ok(claims);
+            }
+            if now_ms >= until_ms {
+                st.erased.remove(&seat_key);
             }
         }
-        self.cache.insert(digest, claims.clone());
+        if st.entries.len() >= SEAT_CACHE_MAX {
+            st.entries
+                .retain(|_, c| c.exp.saturating_mul(1000) > now_ms);
+            if st.entries.len() >= SEAT_CACHE_MAX {
+                st.entries.clear();
+            }
+        }
+        st.entries.insert(digest, claims.clone());
         Ok(claims)
     }
 
     /// Evicts any cached seat claims for `(tenant, seat)` on this replica.
     pub fn forget_seat(&self, tenant: &str, seat: &str) {
-        self.cache
+        let mut st = self.lock_cache();
+        st.entries
             .retain(|_, c| !(c.tid == tenant && c.sub == seat));
+    }
+
+    /// Evicts cached claims for `(tenant, seat)` and records the seat as
+    /// erased until `until_ms` under the same lock so pre-erasure bearers
+    /// cannot repopulate the cache during the grace period.
+    pub fn forget_seat_until(&self, tenant: &str, seat: &str, erased_at_ms: u64, until_ms: u64) {
+        let mut st = self.lock_cache();
+        st.entries
+            .retain(|_, c| !(c.tid == tenant && c.sub == seat));
+        st.erased.insert(
+            (tenant.to_string(), seat.to_string()),
+            (erased_at_ms, until_ms),
+        );
+    }
+
+    /// Number of currently cached JWT claims (for testing).
+    pub fn cached_len(&self) -> usize {
+        self.lock_cache().entries.len()
     }
 
     fn verify_uncached(&self, jwt: &str, now_ms: u64) -> CoreResult<SeatClaims> {

@@ -12153,6 +12153,26 @@ impl IdempotencyStore for ScriptedStore {
     fn head_drop(&self, scope: &[u8; 16]) -> Result<(), StoreUnavailable> {
         self.inner.head_drop(scope)
     }
+    fn head_and_terminal(
+        &self,
+        scope: &[u8; 16],
+    ) -> Result<tamma_brain_core::store::HeadAndTerminal, StoreUnavailable> {
+        if let Some((of, record)) = self.terminal_as.lock().expect("lock").clone() {
+            if of == *scope {
+                return Ok((self.inner.head(scope)?, Some(record)));
+            }
+        }
+        if self.miss_terminal_once.swap(false, Relaxed) {
+            return Ok((
+                Some(tamma_brain_core::store::RunHead {
+                    token: String::new(),
+                    since_ms: 0,
+                }),
+                None,
+            ));
+        }
+        self.inner.head_and_terminal(scope)
+    }
     fn terminal(&self, scope: &[u8; 16]) -> Result<Option<Arc<[u8]>>, StoreUnavailable> {
         if let Some((of, record)) = self.terminal_as.lock().expect("lock").clone() {
             if of == *scope {

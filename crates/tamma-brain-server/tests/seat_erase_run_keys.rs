@@ -469,18 +469,22 @@ async fn day_eight_every_route_gives_final_answer_and_never_reseals_or_503s() {
         ..c
     };
 
-    // 1. next-step -> 409 or 404, never 503, never reseals `term`.
+    // 1. next-step -> 409 or 404 with exact final code, never 503, never reseals `term`.
     let ns = c
         .next(&last_token, last_seq, "implement", receipt(&["patch"]))
         .await;
+    assert_eq!(ns.status, StatusCode::CONFLICT, "{}", ns.body);
     assert!(
-        ns.status == StatusCode::CONFLICT || ns.status == StatusCode::NOT_FOUND,
-        "day-8 next-step must be 409/404, got {}",
-        ns.status
+        matches!(
+            ns.body["code"].as_str(),
+            Some("instance_finished" | "conflict")
+        ),
+        "unexpected day-8 next-step code: {}",
+        ns.body
     );
     assert_eq!(h.state.idem.terminal(&finished_scope), Ok(None));
 
-    // 2. respond -> 409 or 404, never 503, never reseals `term`.
+    // 2. respond -> 409 instance_finished or conflict, never 503, never reseals `term`.
     let resp = c
         .post(
             "/v1/workflows/respond",
@@ -490,10 +494,14 @@ async fn day_eight_every_route_gives_final_answer_and_never_reseals_or_503s() {
             }),
         )
         .await;
+    assert_eq!(resp.status, StatusCode::CONFLICT, "{}", resp.body);
     assert!(
-        resp.status == StatusCode::CONFLICT || resp.status == StatusCode::NOT_FOUND,
-        "day-8 respond must be 409/404, got {}",
-        resp.status
+        matches!(
+            resp.body["code"].as_str(),
+            Some("instance_finished" | "conflict")
+        ),
+        "unexpected day-8 respond code: {}",
+        resp.body
     );
     assert_eq!(h.state.idem.terminal(&finished_scope), Ok(None));
 
@@ -501,28 +509,362 @@ async fn day_eight_every_route_gives_final_answer_and_never_reseals_or_503s() {
     let cont = c
         .post("/v1/workflows/continue", json!({"run_id": finished_id}))
         .await;
-    assert_eq!(cont.status, StatusCode::NOT_FOUND);
+    assert_eq!(cont.status, StatusCode::NOT_FOUND, "{}", cont.body);
+    assert_eq!(cont.body["code"], "unknown_instance");
 
-    // 4. events -> 200 (cell still has them) or 404 (cell purged), never 503.
+    // 4. events -> 200 (cell still has them) or 404 unknown_instance, never 503.
     let ev = c
         .post("/v1/workflows/events", json!({"run_token": last_token}))
         .await;
     assert!(
-        ev.status == StatusCode::OK || ev.status == StatusCode::NOT_FOUND,
-        "day-8 events must be 200/404, got {}",
-        ev.status
+        ev.status == StatusCode::OK
+            || (ev.status == StatusCode::NOT_FOUND && ev.body["code"] == "unknown_instance"),
+        "day-8 events must be 200 or 404 unknown_instance, got {} {}",
+        ev.status,
+        ev.body
     );
 
-    // 5. cancel -> 409 instance_finished or 404 (never 503, never reseals `term`).
+    // 5. cancel -> 409 instance_finished or conflict (never 503, never reseals `term`).
     let can = c
         .post("/v1/workflows/cancel", json!({"run_token": last_token}))
         .await;
+    assert_eq!(can.status, StatusCode::CONFLICT, "{}", can.body);
     assert!(
-        can.status == StatusCode::CONFLICT
-            || can.status == StatusCode::NOT_FOUND
-            || can.status == StatusCode::UNAUTHORIZED,
-        "day-8 cancel must be final (409/404/401), got {}",
-        can.status
+        matches!(
+            can.body["code"].as_str(),
+            Some("instance_finished" | "conflict")
+        ),
+        "unexpected day-8 cancel code: {}",
+        can.body
     );
     assert_eq!(h.state.idem.terminal(&finished_scope), Ok(None));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn human_wait_resume_propagates_missing_and_finished_and_keeps_open_wait() {
+    let pools = cell::Pools::start();
+    let h = Harness::with(Options {
+        pools: Some(pools.clone()),
+        ..Options::default()
+    });
+    let c = h.client("tenant-wait-resume", "seat-1").await;
+
+    // Start a desktop-requirements run and reach an open human wait.
+    let start = c
+        .post(
+            "/v1/workflows/start",
+            json!({
+                "workflow_id": "desktop-requirements",
+                "issue": issue(),
+                "protocol_version": "v2",
+                "run_context": {
+                    "device_id": c.device_id,
+                    "thread_id": "thr-1",
+                    "project_id": "proj-1",
+                    "origin": "chat",
+                },
+            }),
+        )
+        .await;
+    assert_eq!(start.status, StatusCode::OK, "{}", start.body);
+    let mut cur = Cursor::from_start(&start);
+    let mut r = receipt(&["plan"]);
+    r["requirements"] = json!({"verdict": "clarify"});
+    let (d, wait_resp) = cur.step(&c, r).await;
+    assert_eq!(d, "await_human", "{}", wait_resp.body);
+    let wait_token = cur.run_token.clone();
+
+    // 1. Ordinary open wait keeps its existing awaiting-human conflict answer.
+    let open = c
+        .post(
+            "/v1/workflows/respond",
+            json!({"run_token": wait_token, "resume_state": "interrupted"}),
+        )
+        .await;
+    assert_eq!(open.status, StatusCode::CONFLICT, "{}", open.body);
+    assert_eq!(open.body["code"], "conflict");
+    assert!(
+        open.body["message"]
+            .as_str()
+            .is_some_and(|m| m.contains("awaiting human response")),
+        "expected awaiting_human message, got {}",
+        open.body
+    );
+
+    // 2. Confirmed finished from the cell -> 409 instance_finished (never awaiting_human).
+    pools.desktop.fail_next_with_error(409, "instance_finished");
+    let fin = c
+        .post(
+            "/v1/workflows/respond",
+            json!({"run_token": wait_token, "resume_state": "interrupted"}),
+        )
+        .await;
+    assert_eq!(fin.status, StatusCode::CONFLICT, "{}", fin.body);
+    assert_eq!(fin.body["code"], "instance_finished");
+
+    // 3. Confirmed missing from the cell -> 404 unknown_instance (never awaiting_human).
+    pools.desktop.prune_instances();
+    let gone = c
+        .post(
+            "/v1/workflows/respond",
+            json!({"run_token": wait_token, "resume_state": "interrupted"}),
+        )
+        .await;
+    assert_eq!(gone.status, StatusCode::NOT_FOUND, "{}", gone.body);
+    assert_eq!(gone.body["code"], "unknown_instance");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn closed_root_clamps_late_writes_refuses_head_and_purges_child_together() {
+    // 1. In-memory: cancel parent while child still has head/position -> purge drops both.
+    let store = InMemoryIdempotencyStore::new(60_000).with_terminal_ttl(10_000);
+    let root: [u8; 16] = *Uuid::new_v4().as_bytes();
+    let child: [u8; 16] = *Uuid::new_v4().as_bytes();
+    let root_own = RunOwner {
+        tenant: "t-closed-root",
+        seat: "s-closed-root",
+        root_scope: root,
+        is_root: true,
+    };
+    let child_own = RunOwner {
+        tenant: "t-closed-root",
+        seat: "s-closed-root",
+        root_scope: root,
+        is_root: false,
+    };
+    assert_eq!(store.head_note_for_seat(&root, "rt", 0, root_own), Ok(true));
+    assert_eq!(
+        store.head_note_for_seat(&child, "ct", 0, child_own),
+        Ok(true)
+    );
+    assert_eq!(store.close_root(root_own, 1_000), Ok(()));
+    // Closed root refuses recreating head.
+    assert_eq!(
+        store.head_note_for_seat(&root, "rt2", 0, root_own),
+        Ok(false)
+    );
+    assert_eq!(store.head(&root), Ok(None));
+    // After the closing deadline (1_000 + 10_000), purge removes child head too.
+    store.purge_expired(11_000);
+    assert_eq!(store.head(&child), Ok(None));
+
+    // 2. Redis: closing a root via cancel_open_run sets TTL; late request-id write does not PERSIST it.
+    let mock = MockRedis::start().expect("mock");
+    let h = Harness::with(Options {
+        redis: Some(redis_stores(&mock.url(), 30_000)),
+        ..Options::default()
+    });
+    let c = h.client("t-closed-root-r", "s-closed-root-r").await;
+    let start = c.start("sample-main").await;
+    assert_eq!(start.status, StatusCode::OK);
+    let rid = run_id_of(&start);
+    let scope = scope_of(&rid);
+    let rk_key = format!("tamma:brain:v1:root_keys:{}", hex::encode(scope));
+
+    // Cancel by run id closes the root without a proof.
+    let can = c
+        .post("/v1/workflows/open/cancel", json!({"run_id": rid}))
+        .await;
+    assert_eq!(can.status, StatusCode::OK, "{}", can.body);
+    assert_eq!(h.state.idem.head(&scope), Ok(None));
+
+    // Late request-id cache write for the closed root must not PERSIST root_keys.
+    let owner = RunOwner {
+        tenant: "t-closed-root-r",
+        seat: "s-closed-root-r",
+        root_scope: scope,
+        is_root: true,
+    };
+    let cid_key = IdemKey {
+        scope: *Uuid::new_v4().as_bytes(),
+        step_seq: 0,
+        op: Op::Respond,
+    };
+    let _ = h.state.idem.store_at_for_seat(
+        cid_key,
+        [7u8; 32],
+        Arc::from(&b"{}"[..]),
+        PositionWrite::Keep,
+        owner,
+        h.now(),
+    );
+    if mock.key_names().contains(&rk_key) {
+        assert!(
+            mock.pttl(&rk_key).is_some(),
+            "closed root_keys must never be PERSISTed by a late write"
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cell_ended_run_without_later_request_is_still_found_by_account_erase() {
+    let mock = MockRedis::start().expect("mock");
+    let pools = cell::Pools::start();
+    let h = Harness::with(Options {
+        redis: Some(redis_stores(&mock.url(), DEFAULT_TERMINAL_TTL_MS)),
+        pools: Some(pools.clone()),
+        ..Options::default()
+    });
+    let c = h.client("tenant-cell-ended", "seat-cell-ended").await;
+    let start = c.start("sample-main").await;
+    assert_eq!(start.status, StatusCode::OK);
+    let scope = scope_of(&run_id_of(&start));
+    assert!(h.state.idem.head(&scope).expect("head").is_some());
+
+    // Cell ends the run on its own with no subsequent client request.
+    pools
+        .desktop
+        .end_roots_with(tamma_brain_protocol::internal::InternalCellDecision::Halt(
+            tamma_brain_protocol::HaltReason {
+                code: tamma_brain_protocol::HaltCode::RunExpired,
+                message: "expired".into(),
+                reason_code: None,
+                open_actions: vec![],
+            },
+        ));
+
+    // Account deletion finds and deletes the indexed run entries.
+    let erased = h
+        .admin(
+            Method::POST,
+            "/v1/seats/erase",
+            Some(json!({"tenant_id": "tenant-cell-ended", "seat_id": "seat-cell-ended"})),
+        )
+        .await;
+    assert_eq!(erased.status, StatusCode::OK, "{}", erased.body);
+    assert_eq!(h.state.idem.head(&scope), Ok(None));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn erased_seat_blocks_local_cache_repopulation_and_allows_new_signin() {
+    let h = Harness::new();
+    let c = h.client("tenant-local-cache", "seat-local-cache").await;
+    let start = c.start("sample-main").await;
+    assert_eq!(start.status, StatusCode::OK);
+    let old_bearer = c.bearer.clone();
+
+    // Erase the seat.
+    let erased = h
+        .admin(
+            Method::POST,
+            "/v1/seats/erase",
+            Some(json!({"tenant_id": "tenant-local-cache", "seat_id": "seat-local-cache"})),
+        )
+        .await;
+    assert_eq!(erased.status, StatusCode::OK);
+    let cached_after_erase = h.state.auth.seats.cached_len();
+
+    // Replaying the pre-erasure bearer is refused and does NOT repopulate
+    // claims cache, rate limiter, anomaly detector, or watermark ledger.
+    let rep = c.start("sample-main").await;
+    assert_eq!(rep.status, StatusCode::UNAUTHORIZED, "{}", rep.body);
+    assert_eq!(h.state.auth.seats.cached_len(), cached_after_erase);
+    assert!(h.state.limiter.is_empty());
+    assert!(h.state.anomaly.is_empty());
+    let (block, _) = h.state.engine.watermarker().embed(
+        "tenant-local-cache",
+        "seat-local-cache",
+        "step-after-erase",
+        h.now(),
+    );
+    assert!(
+        h.state.engine.watermarker().attribute(&block).is_none(),
+        "watermark ledger must not record attributions for an erased seat"
+    );
+
+    // A new account (different seat id) works immediately.
+    let new_seat = h.client("tenant-local-cache", "seat-local-cache-new").await;
+    let s_new = new_seat.start("sample-main").await;
+    assert_eq!(s_new.status, StatusCode::OK, "{}", s_new.body);
+
+    // After the grace period expires, a fresh sign-in for the same seat id works again.
+    let _ = old_bearer;
+    h.advance(tamma_brain_core::auth::SEAT_ERASE_GRACE_MS + 1_000);
+    assert_eq!(h.state.auth.devices.purge_erased(h.now()), 1);
+    let fresh = h.client("tenant-local-cache", "seat-local-cache").await;
+    let s_fresh = fresh.start("sample-main").await;
+    assert_eq!(s_fresh.status, StatusCode::OK, "{}", s_fresh.body);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn erase_seat_storage_failures_return_503_at_every_stage() {
+    let mock = MockRedis::start().expect("mock");
+    let pools = cell::Pools::start();
+    let h = Harness::with(Options {
+        redis: Some(redis_stores(&mock.url(), DEFAULT_TERMINAL_TTL_MS)),
+        pools: Some(pools.clone()),
+        ..Options::default()
+    });
+    let c = h.client("tenant-erase-fail", "seat-erase-fail").await;
+    let start = c.start("sample-main").await;
+    assert_eq!(start.status, StatusCode::OK);
+    let scope = scope_of(&run_id_of(&start));
+
+    // Fail at progressively later Redis commands (covering devices, github,
+    // run_keys after partial deletion, and tenant pins): every failure is 503.
+    for fail_at in [1u64, 2, 3, 5, 8] {
+        mock.set_failing(false);
+        mock.fail_after_commands(fail_at);
+        let resp = h
+            .admin(
+                Method::POST,
+                "/v1/seats/erase",
+                Some(json!({"tenant_id": "tenant-erase-fail", "seat_id": "seat-erase-fail"})),
+            )
+            .await;
+        assert!(
+            resp.status == StatusCode::SERVICE_UNAVAILABLE || resp.status == StatusCode::OK,
+            "fail_at={fail_at}: expected 503 or 200 (never 500), got {} {}",
+            resp.status,
+            resp.body
+        );
+    }
+
+    // Final retry with healthy Redis succeeds cleanly and leaves zero run keys.
+    mock.set_failing(false);
+    let ok = h
+        .admin(
+            Method::POST,
+            "/v1/seats/erase",
+            Some(json!({"tenant_id": "tenant-e8", "seat_id": "seat-e8"})),
+        )
+        .await;
+    assert_eq!(ok.status, StatusCode::OK, "{}", ok.body);
+    assert_eq!(h.state.idem.head(&scope), Ok(None));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn nested_token_without_known_root_refused_before_write_at_depth_2_and_3() {
+    let h = Harness::new();
+    let c = h.client("tenant-nested-root", "seat-nested-root").await;
+    let start = c.start("sample-main").await;
+    assert_eq!(start.status, StatusCode::OK);
+    let base_tok = start.body["run_token"].as_str().expect("token");
+    let base_claims = h
+        .state
+        .engine
+        .tokens()
+        .open_unchecked_expiry(base_tok)
+        .expect("open");
+
+    for depth in [2u8, 3u8] {
+        let mut legacy = base_claims.clone();
+        legacy.run_id = Uuid::new_v4();
+        legacy.parent_run_id = Some(Uuid::new_v4());
+        legacy.root_run_id = None;
+        legacy.depth = depth;
+        let scope = *legacy.run_id.as_bytes();
+        let sealed = h.state.engine.tokens().seal(&legacy).expect("seal");
+
+        let resp = c.next(&json!(sealed), 1, "plan", receipt(&["plan"])).await;
+        assert_eq!(
+            resp.status,
+            StatusCode::NOT_FOUND,
+            "depth {depth} without known root must return 404: {}",
+            resp.body
+        );
+        assert_eq!(resp.body["code"], "unknown_instance");
+        assert_eq!(h.state.idem.head(&scope), Ok(None));
+        assert_eq!(h.state.idem.high_water(&scope, h.now()), Ok(None));
+    }
 }

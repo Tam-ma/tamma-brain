@@ -119,6 +119,17 @@ impl KeySpace {
         format!("{}:seat_runs:{}", self.prefix, hex::encode(digest))
     }
 
+    /// Per-seat set of currently open root run scopes (O(1) completion check).
+    pub fn seat_open(&self, tenant: &str, seat: &str) -> String {
+        let digest = tamma_brain_core::util::sha256(&[
+            b"tamma-brain-seat-runs:v1\0",
+            tenant.as_bytes(),
+            b"\0",
+            seat.as_bytes(),
+        ]);
+        format!("{}:seat_open:{}", self.prefix, hex::encode(digest))
+    }
+
     /// Per-root index of exact Redis key names belonging to a root run and all
     /// of its children.
     pub fn root_keys(&self, root_scope: &[u8; 16]) -> String {

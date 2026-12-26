@@ -1968,3 +1968,239 @@ fn guarded_writes_add_zero_redis_round_trips() {
         "claim_terminal_for_seat must be 1 Redis round trip"
     );
 }
+
+#[test]
+fn clear_run_keys_escapes_glob_and_matches_exact_shapes() {
+    let m = MockRedis::start().expect("mock");
+    let prefix = "tamma:test[*?]:v1";
+    let stores = replica(&m.url(), prefix);
+
+    let sc: [u8; 16] = rand::random();
+    let owner = tamma_brain_core::store::RunOwner {
+        tenant: "t-glob",
+        seat: "s-glob",
+        root_scope: sc,
+        is_root: true,
+    };
+    stores
+        .idempotency
+        .head_note_for_seat(&sc, "tok", 0, owner)
+        .expect("note");
+    // Unrelated key with matching prefix + non-run shape must NOT be touched.
+    let bad_shape = format!("{prefix}:head:not-a-valid-hex-scope");
+    m.set_raw_no_ttl(&bad_shape, b"keep".to_vec());
+
+    let dry = stores.idempotency.clear_run_keys(false).expect("dry");
+    assert_eq!(dry.head, 1);
+    assert_eq!(dry.seat_runs, 1);
+    assert_eq!(dry.seat_open, 1);
+    assert_eq!(dry.root_keys, 1);
+    assert_eq!(dry.deleted, 0);
+
+    let del = stores.idempotency.clear_run_keys(true).expect("delete");
+    assert_eq!(del.total(), 4);
+    assert_eq!(del.deleted, 4);
+    let after = stores.idempotency.clear_run_keys(false).expect("after");
+    assert_eq!(after.total(), 0);
+    assert!(
+        m.key_names().contains(&bad_shape),
+        "non-matching key shape must not be deleted"
+    );
+}
+
+#[test]
+fn in_memory_github_bind_and_link_refused_after_seat_erase() {
+    use tamma_brain_core::{
+        auth::{DeviceRegistry, InMemoryDeviceRegistry},
+        github::{GitHubStore, InMemoryGitHubStore, InstallationLink, QueueLimits, SeatRef},
+    };
+    let devices = Arc::new(InMemoryDeviceRegistry::new(4));
+    let gh = InMemoryGitHubStore::new(QueueLimits::default()).with_devices(devices.clone());
+    let seat = SeatRef::new("tenant-gh-mem", "seat-gone").expect("seat");
+    let now = 1_800_000_000_000;
+
+    devices
+        .erase_seat("tenant-gh-mem", "seat-gone", now)
+        .expect("erase");
+    assert!(gh.bind_repo(42, 100, &seat, now).is_err());
+    assert!(gh.repo_seats(42, 100, now).expect("seats").is_empty());
+    let link = InstallationLink {
+        seat: seat.clone(),
+        github_user_id: 7,
+        linked_at_ms: now,
+        repo_ids: vec![100],
+        own_account: false,
+    };
+    assert!(gh.link_installation(42, &link).is_err());
+    assert!(!gh.is_linked(42, "tenant-gh-mem").expect("linked"));
+    assert_eq!(
+        gh.push(&seat, r#"{"delivery_id":"d1"}"#, now)
+            .expect("push"),
+        0
+    );
+}
+
+#[test]
+#[ignore = "requires TEST_REDIS_URL"]
+fn live_github_bind_and_link_refused_after_seat_erase() {
+    use tamma_brain_core::github::{GitHubStore, InstallationLink, QueueLimits, SeatRef};
+    use tamma_brain_redis::RedisGitHubStore;
+
+    let Ok(url) = std::env::var("TEST_REDIS_URL") else {
+        return;
+    };
+    let prefix = unique_prefix();
+    let stores = replica(&url, &prefix);
+    let gh = RedisGitHubStore::new(stores.shared.clone(), QueueLimits::default());
+    let now = 1_800_000_000_000;
+
+    let erased = SeatRef::new("tenant-gh-bl", "seat-gone").expect("seat");
+    let active = SeatRef::new("tenant-gh-bl", "seat-keep").expect("seat");
+
+    stores
+        .devices
+        .erase_seat("tenant-gh-bl", "seat-gone", now)
+        .expect("erase seat");
+
+    assert!(gh.bind_repo(99, 101, &erased, now).is_err());
+    assert!(gh.repo_seats(99, 101, now).expect("seats").is_empty());
+    let link_erased = InstallationLink {
+        seat: erased.clone(),
+        github_user_id: 1,
+        linked_at_ms: now,
+        repo_ids: vec![101],
+        own_account: false,
+    };
+    assert!(gh.link_installation(99, &link_erased).is_err());
+    assert!(!gh.is_linked(99, "tenant-gh-bl").expect("linked"));
+
+    let link_active = InstallationLink {
+        seat: active.clone(),
+        github_user_id: 2,
+        linked_at_ms: now,
+        repo_ids: vec![101],
+        own_account: false,
+    };
+    gh.link_installation(99, &link_active).expect("active link");
+    gh.bind_repo(99, 101, &active, now).expect("active bind");
+    assert_eq!(gh.repo_seats(99, 101, now).expect("seats").len(), 1);
+}
+
+#[test]
+#[ignore = "requires TEST_REDIS_URL"]
+fn live_completion_latency_with_many_ended_roots() {
+    use std::time::Instant;
+    use tamma_brain_core::store::RunOwner;
+
+    let Ok(url) = std::env::var("TEST_REDIS_URL") else {
+        return;
+    };
+    let prefix = unique_prefix();
+    let stores = replica(&url, &prefix);
+    let body: Arc<[u8]> = Arc::from(&br#"{"ended":true}"#[..]);
+    let tenant = "tenant-bench";
+    let seat = "seat-bench";
+
+    let mut total = 0usize;
+    for target in [10usize, 1_000, 5_000] {
+        while total < target {
+            let sc: [u8; 16] = rand::random();
+            let own = RunOwner {
+                tenant,
+                seat,
+                root_scope: sc,
+                is_root: true,
+            };
+            let _ = stores.idempotency.head_note_for_seat(&sc, "t", 0, own);
+            let _ = stores
+                .idempotency
+                .claim_terminal_for_seat(&sc, body.clone(), own, 1_000);
+            total += 1;
+        }
+        // Measure one more completion on top of `target` ended roots.
+        let sc: [u8; 16] = rand::random();
+        let own = RunOwner {
+            tenant,
+            seat,
+            root_scope: sc,
+            is_root: true,
+        };
+        stores
+            .idempotency
+            .head_note_for_seat(&sc, "t", 0, own)
+            .expect("note");
+        let t0 = Instant::now();
+        stores
+            .idempotency
+            .claim_terminal_for_seat(&sc, body.clone(), own, 1_000)
+            .expect("claim");
+        let elapsed = t0.elapsed();
+        eprintln!(
+            "completion latency with {target} ended roots: {:.3} ms",
+            elapsed.as_secs_f64() * 1000.0
+        );
+        assert!(
+            elapsed < Duration::from_millis(5),
+            "completion with {target} ended roots took {elapsed:?} (>= 5 ms)"
+        );
+        total += 1;
+    }
+    let _ = stores.idempotency.clear_run_keys(true);
+}
+
+#[test]
+fn completion_latency_with_many_ended_roots_mock() {
+    use std::time::Instant;
+    use tamma_brain_core::store::RunOwner;
+
+    let m = MockRedis::start().expect("mock");
+    let prefix = unique_prefix();
+    let stores = replica(&m.url(), &prefix);
+    let body: Arc<[u8]> = Arc::from(&br#"{"ended":true}"#[..]);
+    let tenant = "tenant-bench-m";
+    let seat = "seat-bench-m";
+
+    let mut total = 0usize;
+    for target in [10usize, 1_000, 5_000] {
+        while total < target {
+            let sc: [u8; 16] = rand::random();
+            let own = RunOwner {
+                tenant,
+                seat,
+                root_scope: sc,
+                is_root: true,
+            };
+            let _ = stores.idempotency.head_note_for_seat(&sc, "t", 0, own);
+            let _ = stores
+                .idempotency
+                .claim_terminal_for_seat(&sc, body.clone(), own, 1_000);
+            total += 1;
+        }
+        let sc: [u8; 16] = rand::random();
+        let own = RunOwner {
+            tenant,
+            seat,
+            root_scope: sc,
+            is_root: true,
+        };
+        stores
+            .idempotency
+            .head_note_for_seat(&sc, "t", 0, own)
+            .expect("note");
+        let t0 = Instant::now();
+        stores
+            .idempotency
+            .claim_terminal_for_seat(&sc, body.clone(), own, 1_000)
+            .expect("claim");
+        let elapsed = t0.elapsed();
+        eprintln!(
+            "mock completion latency with {target} ended roots: {:.3} ms",
+            elapsed.as_secs_f64() * 1000.0
+        );
+        assert!(
+            elapsed < Duration::from_millis(5),
+            "completion with {target} ended roots took {elapsed:?} (>= 5 ms)"
+        );
+        total += 1;
+    }
+}

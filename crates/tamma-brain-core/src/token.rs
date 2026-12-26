@@ -295,6 +295,15 @@ impl RunClaims {
             .unwrap_or(self.run_id)
     }
 
+    /// Returns the root run id when unambiguous, or `Err(CoreError::UnknownInstance)`
+    /// for a nested (depth >= 2) token that lacks an explicit `root_run_id`.
+    pub fn require_known_root(&self) -> CoreResult<Uuid> {
+        if self.depth >= 2 && self.root_run_id.is_none() {
+            return Err(CoreError::UnknownInstance);
+        }
+        Ok(self.root_run_id())
+    }
+
     /// True when this non-terminal run opted into `approval_changes`.
     pub fn has_approval_changes(&self) -> bool {
         !self.is_terminal() && self.flags & FLAG_APPROVAL_CHANGES != 0

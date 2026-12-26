@@ -23,11 +23,9 @@
 //! caller's nonce, and a push that already landed is recognised by its
 //! payload (which names the delivery).
 //!
-//! Queue updates are single Lua scripts over one seat's keys (one hash tag).
-//! Binding updates touch an installation's keys and a seat's keys, which
-//! live in different hash tags, so they are separate idempotent commands;
-//! a failure part-way leaves at most a stale reverse-index entry, which
-//! lapses with the binding.
+//! Queue, binding, and link updates run as single Lua scripts against the
+//! single-node Redis instance so the seat's erased marker and forward/reverse
+//! indexes are checked and written atomically.
 
 use std::{
     collections::{BTreeSet, HashMap, HashSet},
@@ -157,14 +155,24 @@ for i = 1, #items do out[#out + 1] = items[i] end
 return out
 "#;
 
-/// Bind a repo to a seat, on the installation's keys. One script, so an
-/// [`UNBIND`] beside it cannot take the repo off the list in between.
+/// Bind a repo to a seat, checking the seat's erased marker and updating both
+/// forward and reverse indexes atomically in one script.
 ///
 /// * `KEYS[1]` the repo's seats, `KEYS[2]` repos with bindings, `KEYS[3]`
-///   links, `KEYS[4]` seen
+///   links, `KEYS[4]` seen, `KEYS[5]` seat reverse binds zset,
+///   `KEYS[6]` seat revoked/erased set
 /// * `ARGV[1]` seat key, `ARGV[2]` expiry ms, `ARGV[3]` ttl ms, `ARGV[4]`
-///   repo id, `ARGV[5]` tenant, `ARGV[6]` now ms
+///   repo id, `ARGV[5]` tenant, `ARGV[6]` now ms, `ARGV[7]` `<inst>:<repo>`,
+///   `ARGV[8]` erased-seat marker
+///
+/// Returns `1` on success, `0` if the seat is erased.
 pub const BIND: &str = r#"
+if KEYS[6] and ARGV[8] and ARGV[8] ~= '' and redis.call('SISMEMBER', KEYS[6], ARGV[8]) == 1 then
+  return 0
+end
+redis.call('ZADD', KEYS[5], ARGV[2], ARGV[7])
+redis.call('PEXPIRE', KEYS[5], ARGV[3])
+redis.call('ZREMRANGEBYSCORE', KEYS[5], '-inf', ARGV[6])
 redis.call('SADD', KEYS[2], ARGV[4])
 redis.call('PEXPIRE', KEYS[2], ARGV[3])
 redis.call('ZADD', KEYS[1], ARGV[2], ARGV[1])
@@ -172,6 +180,30 @@ redis.call('PEXPIRE', KEYS[1], ARGV[3])
 if redis.call('HEXISTS', KEYS[3], ARGV[5]) == 1 then
   redis.call('HSET', KEYS[4], ARGV[5], ARGV[6])
 end
+return 1
+"#;
+
+/// Link a GitHub App installation to a tenant, checking the linking seat's
+/// erased marker and updating both forward and reverse indexes atomically.
+///
+/// * `KEYS[1]` seat revoked/erased set, `KEYS[2]` seat links set,
+///   `KEYS[3]` tenant installations set, `KEYS[4]` installation allow set,
+///   `KEYS[5]` installation links hash
+/// * `ARGV[1]` erased-seat marker, `ARGV[2]` installation id, `ARGV[3]` tenant,
+///   `ARGV[4]` link value, `ARGV[5..]` allowed repo ids
+///
+/// Returns `1` on success, `0` if the seat is erased.
+pub const LINK_INSTALLATION: &str = r#"
+if KEYS[1] and ARGV[1] and ARGV[1] ~= '' and redis.call('SISMEMBER', KEYS[1], ARGV[1]) == 1 then
+  return 0
+end
+redis.call('SADD', KEYS[2], ARGV[2])
+redis.call('SADD', KEYS[3], ARGV[2])
+redis.call('DEL', KEYS[4])
+for i = 5, #ARGV do
+  redis.call('SADD', KEYS[4], ARGV[i])
+end
+redis.call('HSET', KEYS[5], ARGV[3], ARGV[4])
 return 1
 "#;
 
@@ -223,6 +255,7 @@ pub struct RedisGitHubStore {
     read: Script,
     take_once: Script,
     bind: Script,
+    link_inst: Script,
     unbind: Script,
     remove_unused: Script,
 }
@@ -247,6 +280,7 @@ impl RedisGitHubStore {
             read: Script::new(QUEUE_READ),
             take_once: Script::new(TAKE_ONCE),
             bind: Script::new(BIND),
+            link_inst: Script::new(LINK_INSTALLATION),
             unbind: Script::new(UNBIND),
             remove_unused: Script::new(REMOVE_UNUSED),
         }
@@ -582,20 +616,30 @@ impl GitHubStore for RedisGitHubStore {
             .run("github.link_installation", |c| {
                 Ok((c.hget(&links, tenant)?, c.smembers(&repos)?))
             })?;
-        self.run("github.link_installation", |c| {
-            // Reverse indexes first.
-            let _: i64 = c.sadd(&seat_links, installation_id)?;
-            let _: i64 = c.sadd(self.tenant_insts(tenant), installation_id)?;
-            // One transaction, so a concurrent check never sees the repo
-            // list half-built.
-            let mut tx = redis::pipe();
-            tx.atomic().del(&allow).ignore();
-            for chunk in repo_ids.chunks(500) {
-                tx.sadd(&allow, chunk).ignore();
+        let (_, rev_key) = self
+            .shared
+            .keys()
+            .devices(&link.seat.tenant_id, &link.seat.seat_id)
+            .ok_or_else(|| CoreError::BadRequest("invalid seat".into()))?;
+        let written: i64 = self.run("github.link_installation", |c| {
+            let mut inv = self.link_inst.prepare_invoke();
+            inv.key(&rev_key)
+                .key(&seat_links)
+                .key(self.tenant_insts(tenant))
+                .key(&allow)
+                .key(&links)
+                .arg(tamma_brain_core::auth::ERASED_SEAT_MARKER)
+                .arg(installation_id)
+                .arg(tenant)
+                .arg(&value);
+            for r in &repo_ids {
+                inv.arg(*r);
             }
-            tx.hset(&links, tenant, &value).ignore();
-            tx.query::<()>(c)
+            inv.invoke(c)
         })?;
+        if written == 0 {
+            return Err(CoreError::Unauthorized("device has been revoked"));
+        }
         let dropped: Vec<u64> = bound
             .into_iter()
             .filter(|r| !link.own_account && repo_ids.binary_search(r).is_err())
@@ -699,26 +743,33 @@ impl GitHubStore for RedisGitHubStore {
         let repo_key = self.inst_repo(installation_id, repo_id);
         let repos = self.inst_repos(installation_id);
         let binds = self.seat(seat).binds;
-        self.run("github.bind_repo", |c| {
-            // Reverse index first, so a failure part-way never leaves a
-            // binding that erase_seat cannot find.
-            let _: i64 = c.zadd(&binds, format!("{installation_id}:{repo_id}"), exp)?;
-            let _: i64 = c.pexpire(&binds, BINDING_TTL_MS as i64)?;
-            let _: i64 = c.zrembyscore(&binds, "-inf", now_ms)?;
+        let (_, rev_key) = self
+            .shared
+            .keys()
+            .devices(&seat.tenant_id, &seat.seat_id)
+            .ok_or_else(|| CoreError::BadRequest("invalid seat".into()))?;
+        let written: i64 = self.run("github.bind_repo", |c| {
             self.bind
                 .key(&repo_key)
                 .key(&repos)
                 .key(self.inst_links(installation_id))
                 .key(self.inst_seen(installation_id))
+                .key(&binds)
+                .key(&rev_key)
                 .arg(seat.key())
                 .arg(exp)
                 .arg(BINDING_TTL_MS)
                 .arg(repo_id)
                 .arg(&seat.tenant_id)
                 .arg(now_ms)
-                .invoke::<i64>(c)
-                .map(|_| ())
-        })
+                .arg(format!("{installation_id}:{repo_id}"))
+                .arg(tamma_brain_core::auth::ERASED_SEAT_MARKER)
+                .invoke(c)
+        })?;
+        if written == 0 {
+            return Err(CoreError::Unauthorized("device has been revoked"));
+        }
+        Ok(())
     }
 
     fn unbind_repo(&self, installation_id: u64, repo_id: u64, seat: &SeatRef) -> CoreResult<bool> {

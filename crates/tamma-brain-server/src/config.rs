@@ -421,7 +421,10 @@ impl ServerConfig {
 
         let github_store: Arc<dyn tamma_brain_core::github::GitHubStore> = match &redis {
             Some(r) => r.github.clone(),
-            None => Arc::new(tamma_brain_core::github::InMemoryGitHubStore::default()),
+            None => Arc::new(
+                tamma_brain_core::github::InMemoryGitHubStore::default()
+                    .with_devices(devices.clone()),
+            ),
         };
         let github = crate::github::GitHubSettings::from_env(github_store)?;
 

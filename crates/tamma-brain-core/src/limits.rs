@@ -3,7 +3,7 @@
 //! Both structures are sharded (`DashMap`): a request touches exactly one
 //! shard lock for a few nanoseconds, so there is no global contention.
 
-use dashmap::DashMap;
+use std::{collections::HashMap, sync::Mutex};
 
 /// How far a request's time may lie behind the latest one a bucket saw and
 /// still be a request that arrived late, not a clock stepped back. Requests
@@ -12,9 +12,15 @@ use dashmap::DashMap;
 /// costs at most this much refill.
 pub const CLOCK_STEP_BACK_MS: u64 = 5_000;
 
+#[derive(Default)]
+struct RateState {
+    buckets: HashMap<String, Bucket>,
+    erased: HashMap<String, u64>,
+}
+
 /// Classic token bucket per key.
 pub struct RateLimiter {
-    buckets: DashMap<String, Bucket>,
+    state: Mutex<RateState>,
     capacity: f64,
     refill_per_ms: f64,
 }
@@ -61,26 +67,32 @@ impl RateConfig {
 impl RateLimiter {
     pub fn new(cfg: RateConfig) -> Self {
         Self {
-            buckets: DashMap::new(),
+            state: Mutex::new(RateState::default()),
             capacity: cfg.burst.max(1) as f64,
             refill_per_ms: cfg.per_second.max(0.001) / 1000.0,
         }
     }
 
+    fn lock_state(&self) -> std::sync::MutexGuard<'_, RateState> {
+        self.state.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
     /// Consume one token or return the milliseconds until one is available.
+    /// Does not insert a bucket for an erased seat during its grace window.
     pub fn check(&self, key: &str, now_ms: u64) -> Result<(), u64> {
-        let mut b = self.buckets.entry(key.to_owned()).or_insert(Bucket {
+        let mut st = self.lock_state();
+        if let Some(&until_ms) = st.erased.get(key) {
+            if now_ms < until_ms {
+                return Ok(());
+            }
+            st.erased.remove(key);
+        }
+        let b = st.buckets.entry(key.to_owned()).or_insert(Bucket {
             tokens: self.capacity,
             last_ms: now_ms,
         });
         let elapsed = now_ms.saturating_sub(b.last_ms) as f64;
         b.tokens = (b.tokens + elapsed * self.refill_per_ms).min(self.capacity);
-        // Requests of one seat can arrive a little out of order (each read
-        // the clock before it got here): the later time is kept, so no
-        // interval is credited twice. A clock stepped back further than
-        // that refills nothing, and the bucket refills from the new time on:
-        // kept at the old (later) time, it would not refill at all until the
-        // clock caught up with it, hours or days later.
         if b.last_ms.saturating_sub(now_ms) > CLOCK_STEP_BACK_MS {
             b.last_ms = now_ms;
         } else {
@@ -97,30 +109,40 @@ impl RateLimiter {
 
     /// Give back the token a request took (never above the capacity).
     pub fn refund(&self, key: &str) {
-        if let Some(mut b) = self.buckets.get_mut(key) {
+        let mut st = self.lock_state();
+        if let Some(b) = st.buckets.get_mut(key) {
             b.tokens = (b.tokens + 1.0).min(self.capacity);
         }
     }
 
     /// Forget a key's bucket (seat erasure).
     pub fn forget(&self, key: &str) {
-        self.buckets.remove(key);
+        self.lock_state().buckets.remove(key);
+    }
+
+    /// Forget a key's bucket and block repopulation until `until_ms`.
+    pub fn forget_until(&self, key: &str, until_ms: u64) {
+        let mut st = self.lock_state();
+        st.buckets.remove(key);
+        st.erased.insert(key.to_owned(), until_ms);
     }
 
     /// Drop buckets that are full again (idle keys).
     pub fn purge_idle(&self, now_ms: u64) {
         let cap = self.capacity;
         let rate = self.refill_per_ms;
-        self.buckets
+        let mut st = self.lock_state();
+        st.buckets
             .retain(|_, b| b.tokens + now_ms.saturating_sub(b.last_ms) as f64 * rate < cap);
+        st.erased.retain(|_, until| *until > now_ms);
     }
 
     pub fn len(&self) -> usize {
-        self.buckets.len()
+        self.lock_state().buckets.len()
     }
 
     pub fn is_empty(&self) -> bool {
-        self.buckets.is_empty()
+        self.lock_state().buckets.is_empty()
     }
 }
 
@@ -181,18 +203,28 @@ struct SeatWindow {
     blocked_until: u64,
 }
 
+#[derive(Default)]
+struct AnomalyState {
+    seats: HashMap<String, SeatWindow>,
+    erased: HashMap<String, u64>,
+}
+
 /// Sliding-window (two-bucket interpolation) counters per seat.
 pub struct AnomalyDetector {
     cfg: AnomalyConfig,
-    seats: DashMap<String, SeatWindow>,
+    state: Mutex<AnomalyState>,
 }
 
 impl AnomalyDetector {
     pub fn new(cfg: AnomalyConfig) -> Self {
         Self {
             cfg,
-            seats: DashMap::new(),
+            state: Mutex::new(AnomalyState::default()),
         }
+    }
+
+    fn lock_state(&self) -> std::sync::MutexGuard<'_, AnomalyState> {
+        self.state.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     fn limit(&self, s: Signal) -> u32 {
@@ -230,9 +262,16 @@ impl AnomalyDetector {
 
     /// Fails with retry-after if the seat is currently blocked.
     pub fn check(&self, seat: &str, now_ms: u64) -> Result<(), u64> {
-        match self.seats.get_mut(seat) {
-            Some(mut w) if w.blocked_until > now_ms => Err(Self::clamp_block(
-                &mut w,
+        let mut st = self.lock_state();
+        if let Some(&until_ms) = st.erased.get(seat) {
+            if now_ms < until_ms {
+                return Ok(());
+            }
+            st.erased.remove(seat);
+        }
+        match st.seats.get_mut(seat) {
+            Some(w) if w.blocked_until > now_ms => Err(Self::clamp_block(
+                w,
                 now_ms,
                 self.cfg.block_ms,
                 self.cfg.window_ms.max(1),
@@ -254,17 +293,25 @@ impl AnomalyDetector {
     }
 
     /// Record a signal; blocks the seat once its sliding-window rate exceeds
-    /// the configured maximum.
+    /// the configured maximum. Does nothing for an erased seat during its
+    /// grace window.
     pub fn record(&self, seat: &str, signal: Signal, now_ms: u64) -> Result<(), u64> {
         let window = self.cfg.window_ms.max(1);
-        let mut w = self.seats.entry(seat.to_owned()).or_insert(SeatWindow {
+        let mut st = self.lock_state();
+        if let Some(&until_ms) = st.erased.get(seat) {
+            if now_ms < until_ms {
+                return Ok(());
+            }
+            st.erased.remove(seat);
+        }
+        let w = st.seats.entry(seat.to_owned()).or_insert(SeatWindow {
             window_start: now_ms,
             ..Default::default()
         });
         if w.blocked_until > now_ms {
-            return Err(Self::clamp_block(&mut w, now_ms, self.cfg.block_ms, window));
+            return Err(Self::clamp_block(w, now_ms, self.cfg.block_ms, window));
         }
-        Self::roll(&mut w, window, now_ms);
+        Self::roll(w, window, now_ms);
         let i = signal.idx();
         w.curr[i] = w.curr[i].saturating_add(1);
         let into = now_ms.saturating_sub(w.window_start) as f64 / window as f64;
@@ -279,14 +326,31 @@ impl AnomalyDetector {
 
     /// Forget a seat's counters and block (seat erasure).
     pub fn forget(&self, seat: &str) {
-        self.seats.remove(seat);
+        self.lock_state().seats.remove(seat);
+    }
+
+    /// Forget a seat's counters and block repopulation until `until_ms`.
+    pub fn forget_until(&self, seat: &str, until_ms: u64) {
+        let mut st = self.lock_state();
+        st.seats.remove(seat);
+        st.erased.insert(seat.to_owned(), until_ms);
+    }
+
+    pub fn len(&self) -> usize {
+        self.lock_state().seats.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.lock_state().seats.is_empty()
     }
 
     pub fn purge_idle(&self, now_ms: u64) {
         let window = self.cfg.window_ms;
-        self.seats.retain(|_, w| {
+        let mut st = self.lock_state();
+        st.seats.retain(|_, w| {
             w.blocked_until > now_ms || now_ms.saturating_sub(w.window_start) < 2 * window
         });
+        st.erased.retain(|_, until| *until > now_ms);
     }
 }
 

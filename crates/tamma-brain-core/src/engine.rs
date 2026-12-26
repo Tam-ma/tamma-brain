@@ -997,8 +997,9 @@ impl Engine {
     ///
     /// For full (cell) runs (`c.cell.is_some()`), the step token's age does
     /// not refuse the request: the cell's bookmark, the gateway's kept
-    /// position (no TTL), and the terminal record (no TTL) hold the run's
-    /// state. Lite runs (`c.cell.is_none()`) keep their expiry rules unchanged.
+    /// position (until the root run ends), and the terminal record (retained
+    /// for 7 days after the root run ends) hold the run's state. Lite runs
+    /// (`c.cell.is_none()`) keep their expiry rules unchanged.
     pub fn check_step_expiry(c: &RunClaims, now_ms: u64) -> CoreResult<()> {
         if c.cell.is_some() {
             return Ok(());
@@ -1028,6 +1029,7 @@ impl Engine {
         sealed: &str,
     ) -> CoreResult<RunClaims> {
         let c = self.tokens.open_unchecked_expiry(sealed)?;
+        c.require_known_root()?;
         Self::check_binding(auth, &c)?;
         Ok(c)
     }
@@ -1077,6 +1079,7 @@ impl Engine {
             .tokens
             .open_unchecked_expiry(sealed)
             .map_err(|_| CoreError::UnknownInstance)?;
+        c.require_known_root()?;
         let owns = c.pool == auth.pool
             && (ct_eq(c.tenant_id.as_bytes(), auth.tenant_id.as_bytes())
                 & ct_eq(c.seat_id.as_bytes(), auth.seat_id.as_bytes()));

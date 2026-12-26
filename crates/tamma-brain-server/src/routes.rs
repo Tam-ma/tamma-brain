@@ -657,23 +657,44 @@ async fn erase_seat(
         return Err(CoreError::BadRequest("invalid tenant_id or seat_id".into()).into());
     }
     let (tenant, seat) = (body.tenant_id, body.seat_id);
+    let until_ms = now.saturating_add(tamma_brain_core::auth::SEAT_ERASE_GRACE_MS);
+    let key = seat_key(&tenant, &seat);
+    let erase_store_err = |stage: &'static str| {
+        st.metrics.seat_erase_failed();
+        tracing::warn!(stage, "seat erase incomplete: storage error");
+        ApiError::from(store_unavailable())
+    };
     // Devices first: from here no new run can start for the seat.
     let devices = {
-        let st = st.clone();
+        let st_bg = st.clone();
         let (t, s) = (tenant.clone(), seat.clone());
         // The Redis registry blocks on network I/O.
-        tokio::task::spawn_blocking(move || st.auth.devices.erase_seat(&t, &s, now))
+        tokio::task::spawn_blocking(move || st_bg.auth.devices.erase_seat(&t, &s, now))
             .await
-            .map_err(|_| CoreError::Internal("seat erasure aborted".into()))??
+            .map_err(|_| erase_store_err("devices"))?
+            .map_err(|_| erase_store_err("devices"))?
     };
+    // Record the erased seat in local caches immediately so in-flight requests
+    // cannot repopulate claims, limiters, or watermarks while erase finishes.
+    st.auth
+        .seats
+        .forget_seat_until(&tenant, &seat, now, until_ms);
+    st.limiter.forget_until(&key, until_ms);
+    st.test_seat_limiter.forget_until(&key, until_ms);
+    st.continue_limiter.forget_until(&key, until_ms);
+    st.anomaly.forget_until(&key, until_ms);
+    st.engine
+        .watermarker()
+        .forget_seat_until(&tenant, &seat, until_ms);
     // GitHub App state of the seat: event queue, repo bindings, and any
     // installation link it made.
     {
-        let st = st.clone();
+        let st_bg = st.clone();
         let seat_ref = tamma_brain_core::github::SeatRef::new(&tenant, &seat)?;
-        tokio::task::spawn_blocking(move || st.github.store().erase_seat(&seat_ref))
+        tokio::task::spawn_blocking(move || st_bg.github.store().erase_seat(&seat_ref))
             .await
-            .map_err(|_| CoreError::Internal("seat erasure aborted".into()))??;
+            .map_err(|_| erase_store_err("github"))?
+            .map_err(|_| erase_store_err("github"))?;
     }
     // Run data in the Elsa cells. Any cell that does not confirm fails the
     // whole erase (503): the caller keeps the job and retries.
@@ -693,30 +714,30 @@ async fn erase_seat(
         let (t, s) = (tenant.clone(), seat.clone());
         tokio::task::spawn_blocking(move || st_bg.idem.erase_seat_runs(&t, &s))
             .await
-            .map_err(|_| CoreError::Internal("seat erasure aborted".into()))?
-            .map_err(|_| {
-                st.metrics.seat_erase_failed();
-                tracing::warn!("seat erase incomplete: run-key cleanup failed");
-                store_unavailable()
-            })?
+            .map_err(|_| erase_store_err("run_keys"))?
+            .map_err(|_| erase_store_err("run_keys"))?
     };
     // The tenant's cell pins (Redis with a shared store). Pins are placement
     // only: other seats' runs keep their cell, and the next new run is
     // placed again.
     let pins = {
-        let st = st.clone();
+        let st_bg = st.clone();
         let t = tenant.clone();
-        tokio::task::spawn_blocking(move || st.cells.forget_tenant(&t))
+        tokio::task::spawn_blocking(move || st_bg.cells.forget_tenant(&t))
             .await
-            .map_err(|_| CoreError::Internal("seat erasure aborted".into()))??
+            .map_err(|_| erase_store_err("pins"))?
+            .map_err(|_| erase_store_err("pins"))?
     };
-    let key = seat_key(&tenant, &seat);
-    st.auth.seats.forget_seat(&tenant, &seat);
-    st.limiter.forget(&key);
-    st.test_seat_limiter.forget(&key);
-    st.continue_limiter.forget(&key);
-    st.anomaly.forget(&key);
-    st.engine.watermarker().forget_seat(&tenant, &seat);
+    st.auth
+        .seats
+        .forget_seat_until(&tenant, &seat, now, until_ms);
+    st.limiter.forget_until(&key, until_ms);
+    st.test_seat_limiter.forget_until(&key, until_ms);
+    st.continue_limiter.forget_until(&key, until_ms);
+    st.anomaly.forget_until(&key, until_ms);
+    st.engine
+        .watermarker()
+        .forget_seat_until(&tenant, &seat, until_ms);
     st.metrics.seat_erased();
     tracing::info!(
         devices,
