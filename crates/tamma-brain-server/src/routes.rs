@@ -649,6 +649,22 @@ fn declared_capabilities(headers: &HeaderMap) -> Result<Vec<String>, ApiError> {
 /// unchecked: `500`, as for any answer the gateway cannot read back.
 ///
 /// `workflow_id`: the run's.
+/// Idempotency fingerprint for a `next-step` or `respond` request.
+///
+/// Runs that opted into `approval_changes` include a domain tag so a rolled-back
+/// gateway (`61250298`, which computes `sha256(&[body])` without the tag and has
+/// no `approval_changes` replay check) gets `IdemOutcome::Conflict` (409) instead
+/// of replaying a cached `request_changes` / `rework` answer to an older client,
+/// without re-running the step or advancing the sequence. Non-opted-in runs keep
+/// the exact `61250298` fingerprint.
+fn request_fingerprint(encoded: &[u8], opted_in: bool) -> [u8; 32] {
+    if opted_in {
+        sha256(&[b"approval_changes\0", encoded])
+    } else {
+        sha256(&[encoded])
+    }
+}
+
 fn deliver(
     body: Arc<[u8]>,
     replay: bool,
@@ -1029,7 +1045,7 @@ async fn next_step(
         step_seq: req.step_seq,
         op: Op::NextStep,
     };
-    let fp = sha256(&[&encode(&req)?]);
+    let fp = request_fingerprint(&encode(&req)?, opted_in);
     let cached = st.idem.lookup(&key, &fp, now);
     if let IdemOutcome::Hit(body) = cached {
         st.metrics.idempotent_replay();
@@ -1133,7 +1149,6 @@ async fn respond(
     let now = st.now();
     let declared = declared_capabilities(&headers)?;
     let seat = seat_key(&ctx.tenant_id, &ctx.seat_id);
-    let fp = sha256(&[&encode(&req)?]);
     if let Some(cid) = &req.client_request_id {
         if cid.is_empty() || cid.len() > 128 {
             return Err(CoreError::BadRequest("invalid client_request_id".into()).into());
@@ -1159,6 +1174,7 @@ async fn respond(
     tamma_brain_core::engine::require_sealed_capabilities(&claims, &declared)?;
     let workflow_id = claims.workflow_id.clone();
     let opted_in = claims.has_approval_changes();
+    let fp = request_fingerprint(&encode(&req)?, opted_in);
     let mut cid_conflict = false;
     // A resume (only `resume_state`) does not move the run on, and a
     // `step_waits_for_person` with it can be repeated. So it is never cached

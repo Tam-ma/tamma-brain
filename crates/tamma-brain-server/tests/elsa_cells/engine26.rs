@@ -334,11 +334,19 @@ async fn a_replayed_ordinary_step_is_held_back_from_an_older_client_when_run_opt
     assert_eq!(legacy_replay.raw, legacy_ans.raw);
 }
 
-/// Review 2 point 1: stored answers of an opted-in run remain plain JSON so a
-/// rollback to 61250298 (which parses stored bytes directly as NextStepResponse)
-/// never returns 500 on replay.
+/// Review 2 point 1 + Review 3 point 3:
+/// - Opted-in runs store plain `NextStepResponse` JSON in `idem` under a
+///   domain-tagged fingerprint (`"approval_changes\0"` + encoded request).
+/// - A rolled-back gateway (`61250298`, which fingerprints `sha256(&[body])`
+///   without the tag) therefore gets `IdemOutcome::Conflict` (`409 Conflict`)
+///   on replay of `next-step` (including a `request_changes` approval) and
+///   `respond` (both `client_request_id` and `step_seq` keys): it never
+///   replays the opted-in answer to an older client, never returns 500, and
+///   never re-runs the step or breaks the sequence.
+/// - Non-opted-in runs keep the exact `61250298` fingerprint so rollback
+///   replays them unchanged.
 #[tokio::test]
-async fn stored_answer_of_opted_in_run_is_plain_json_for_rollback() {
+async fn opted_in_replay_entries_conflict_on_rolled_back_gateway_and_keep_plain_json() {
     let t = topology(&["d-1"], &["s-1"]).await;
     let c =
         t.h.client_on("tenant-26rb", "seat-26rb", CellPool::Desktop)
@@ -346,15 +354,18 @@ async fn stored_answer_of_opted_in_run_is_plain_json_for_rollback() {
 
     let start = json!({"workflow_id": "single-issue-cycle", "issue": issue(), "protocol_version": "v2",
         "run_context": {"device_id": "dev-1", "thread_id": "t-1", "origin": "chat"}});
-    let r = post(&c, "/v1/workflows/start", start, WITH).await;
+    let r = post(&c, "/v1/workflows/start", start.clone(), WITH).await;
     assert_eq!(r.status, StatusCode::OK, "{}", r.body);
     let mut cur = Cursor::from_start(&r);
 
-    // 1. next-step stored answer parses directly as NextStepResponse (as 61250298 does).
+    // 1. next-step returning an approval with `request_changes`:
+    //    61250298's plain fingerprint gets Conflict (409), never Hit or Miss.
+    t.desktop[0].next_step_with(wait());
     let next_req = json!({"run_token": cur.run_token, "step_seq": cur.step_seq,
         "stage_id": cur.stage, "receipt": receipt(&["plan"])});
-    let step1 = post(&c, NEXT, next_req.clone(), WITH).await;
-    assert_eq!(step1.status, StatusCode::OK, "{}", step1.body);
+    let asked = post(&c, NEXT, next_req.clone(), WITH).await;
+    assert_eq!(asked.status, StatusCode::OK, "{}", asked.body);
+    assert_eq!(asked.body["decision"]["kind"], "await_human");
     let claims1 =
         t.h.state
             .engine
@@ -363,28 +374,43 @@ async fn stored_answer_of_opted_in_run_is_plain_json_for_rollback() {
             .expect("claims");
     let parsed_next: tamma_brain_protocol::NextStepRequest =
         serde_json::from_value(next_req).expect("req");
-    let fp1 = tamma_brain_core::util::sha256(&[&serde_json::to_vec(&parsed_next).expect("enc")]);
+    let encoded1 = serde_json::to_vec(&parsed_next).expect("enc");
+    let old_fp1 = tamma_brain_core::util::sha256(&[&encoded1]);
+    let opted_fp1 = tamma_brain_core::util::sha256(&[b"approval_changes\0", &encoded1]);
     let key1 = tamma_brain_core::store::IdemKey {
         scope: *claims1.run_id.as_bytes(),
         step_seq: cur.step_seq as u32,
         op: tamma_brain_core::store::Op::NextStep,
     };
+    assert!(
+        matches!(
+            t.h.state.idem.lookup(&key1, &old_fp1, t.h.now()),
+            tamma_brain_core::store::IdemOutcome::Conflict
+        ),
+        "61250298 must see Conflict (409) on opted-in next-step replay, not Hit or Miss"
+    );
     let tamma_brain_core::store::IdemOutcome::Hit(raw1) =
-        t.h.state.idem.lookup(&key1, &fp1, t.h.now())
+        t.h.state.idem.lookup(&key1, &opted_fp1, t.h.now())
     else {
-        panic!("expected cached next-step answer");
+        panic!("expected cached next-step answer under opted-in fingerprint");
     };
-    let decoded1: tamma_brain_protocol::NextStepResponse = serde_json::from_slice(&raw1)
-        .expect("stored next-step bytes must be plain JSON for 61250298");
-    assert_eq!(decoded1.run_token, step1.body["run_token"]);
+    let decoded1: tamma_brain_protocol::NextStepResponse =
+        serde_json::from_slice(&raw1).expect("stored next-step bytes must remain plain JSON");
+    assert_eq!(decoded1.run_token, asked.body["run_token"]);
+    assert_eq!(
+        t.h.state
+            .idem
+            .high_water(&key1.scope, t.h.now())
+            .expect("hwm"),
+        Some(cur.step_seq as u32)
+    );
 
-    // 2. respond stored answer parses directly as NextStepResponse too.
-    cur.apply(&step1);
-    t.desktop[0].next_step_with(wait());
-    let asked = next(&c, &cur, receipt(&["test_report"]), WITH).await;
+    // 2. respond returning a `rework` step (both step_seq and client_request_id keys):
+    //    61250298's plain fingerprint gets Conflict (409) on both keys.
     assert_eq!(cur.apply(&asked), "await_human");
+    t.desktop[0].respond_with(step(reworked()));
     let ans = json!({"run_token": cur.run_token, "wait_id": "wait-push-7",
-        "choice": "approve", "answered_by": "user", "client_request_id": "cid-rb-1"});
+        "choice": "request_changes", "answered_by": "user", "client_request_id": "cid-rb-1"});
     let resp = post(&c, RESPOND, ans.clone(), WITH).await;
     assert_eq!(resp.status, StatusCode::OK, "{}", resp.body);
     let claims2 =
@@ -395,20 +421,82 @@ async fn stored_answer_of_opted_in_run_is_plain_json_for_rollback() {
             .expect("claims");
     let parsed_ans: tamma_brain_protocol::RespondRequest =
         serde_json::from_value(ans).expect("ans");
-    let fp2 = tamma_brain_core::util::sha256(&[&serde_json::to_vec(&parsed_ans).expect("enc")]);
+    let encoded2 = serde_json::to_vec(&parsed_ans).expect("enc");
+    let old_fp2 = tamma_brain_core::util::sha256(&[&encoded2]);
+    let opted_fp2 = tamma_brain_core::util::sha256(&[b"approval_changes\0", &encoded2]);
     let key2 = tamma_brain_core::store::IdemKey {
         scope: *claims2.run_id.as_bytes(),
         step_seq: claims2.step_seq,
         op: tamma_brain_core::store::Op::Respond,
     };
-    let tamma_brain_core::store::IdemOutcome::Hit(raw2) =
-        t.h.state.idem.lookup(&key2, &fp2, t.h.now())
-    else {
-        panic!("expected cached respond answer");
+    assert!(
+        matches!(
+            t.h.state.idem.lookup(&key2, &old_fp2, t.h.now()),
+            tamma_brain_core::store::IdemOutcome::Conflict
+        ),
+        "61250298 must see Conflict (409) on opted-in respond step_seq replay"
+    );
+    let cid_scope_full = tamma_brain_core::util::sha256(&[
+        b"tenant-26rb",
+        b"\0",
+        b"seat-26rb",
+        b"\0respond\0",
+        claims2.run_id.as_bytes(),
+        b"\0",
+        b"cid-rb-1",
+    ]);
+    let mut cid_scope = [0u8; 16];
+    cid_scope.copy_from_slice(&cid_scope_full[..16]);
+    let cid_key = tamma_brain_core::store::IdemKey {
+        scope: cid_scope,
+        step_seq: 0,
+        op: tamma_brain_core::store::Op::Respond,
     };
-    let decoded2: tamma_brain_protocol::NextStepResponse = serde_json::from_slice(&raw2)
-        .expect("stored respond bytes must be plain JSON for 61250298");
+    assert!(
+        matches!(
+            t.h.state.idem.lookup(&cid_key, &old_fp2, t.h.now()),
+            tamma_brain_core::store::IdemOutcome::Conflict
+        ),
+        "61250298 must see Conflict (409) on opted-in respond client_request_id replay"
+    );
+    let tamma_brain_core::store::IdemOutcome::Hit(raw2) =
+        t.h.state.idem.lookup(&key2, &opted_fp2, t.h.now())
+    else {
+        panic!("expected cached respond answer under opted-in fingerprint");
+    };
+    let decoded2: tamma_brain_protocol::NextStepResponse =
+        serde_json::from_slice(&raw2).expect("stored respond bytes must remain plain JSON");
     assert_eq!(decoded2.run_token, resp.body["run_token"]);
+
+    // 3. Non-opted-in run keeps the exact 61250298 fingerprint (Hit on rollback).
+    let plain_start = post(&c, "/v1/workflows/start", start, WITHOUT).await;
+    assert_eq!(plain_start.status, StatusCode::OK, "{}", plain_start.body);
+    let pcur = Cursor::from_start(&plain_start);
+    let pnext_req = json!({"run_token": pcur.run_token, "step_seq": pcur.step_seq,
+        "stage_id": pcur.stage, "receipt": receipt(&["plan"])});
+    let pstep = post(&c, NEXT, pnext_req.clone(), WITHOUT).await;
+    assert_eq!(pstep.status, StatusCode::OK, "{}", pstep.body);
+    let pclaims =
+        t.h.state
+            .engine
+            .tokens()
+            .open_unchecked_expiry(pcur.run_token.as_str().expect("token"))
+            .expect("claims");
+    let pparsed: tamma_brain_protocol::NextStepRequest =
+        serde_json::from_value(pnext_req).expect("req");
+    let pfp = tamma_brain_core::util::sha256(&[&serde_json::to_vec(&pparsed).expect("enc")]);
+    let pkey = tamma_brain_core::store::IdemKey {
+        scope: *pclaims.run_id.as_bytes(),
+        step_seq: pcur.step_seq as u32,
+        op: tamma_brain_core::store::Op::NextStep,
+    };
+    assert!(
+        matches!(
+            t.h.state.idem.lookup(&pkey, &pfp, t.h.now()),
+            tamma_brain_core::store::IdemOutcome::Hit(_)
+        ),
+        "non-opted-in run must keep 61250298 fingerprint"
+    );
 }
 
 /// Point 7: `changed: false` on a work stage is refused on ordinary steps
