@@ -609,7 +609,7 @@ case "$cmd" in
         printf '%s %s\n' "$ref" "$img_id" ;;
       "{{.Image}}")
         svc_name="${target#cid-}"
-        if [ -n "${STUB_WRONG_IMAGE_CELL:-}" ] && [ "$target" = "cid-${STUB_WRONG_IMAGE_CELL}" ]; then
+        if [ -n "${STUB_WRONG_IMAGE_CELL:-}" ] && [ "$target" = "cid-${STUB_WRONG_IMAGE_CELL}" ] && [ -f "$STUB_DIR/state/move-desktop.env" ]; then
           echo "sha256:wrong-old-image"
         elif [ -n "${STUB_SECOND_CID_WRONG_IMG:-}" ] && [ "$target" = "cid-extra-${STUB_SECOND_CID_WRONG_IMG}" ]; then
           echo "sha256:wrong-old-image"
@@ -1620,7 +1620,7 @@ LEG
   out_b4b="$(run_u op-retag upgrade TARGET_IMAGE="ghcr.io/tam-ma/tamma-elsa:sha-next615" RUN_ATTEMPT=2 2>&1)" \
     || fail "B4b: could not finish the move on same-op retry: $out_b4b"
   grep -q '^POOL_MOVE_DONE action=upgrade pool=desktop tag=sha-next615$' <<<"$out_b4b" || fail "B4b: missing POOL_MOVE_DONE"
-  rm -f "$stub/u/tag."*
+  rm -f "$stub/u/tag."* "$stub/u/running_img."*
   # B4c: the target is pulled only under the deploy lock
   ( exec 9>"$stub/u/state/deploy.lock"; flock -n 9; : > "$stub/u/log"
     run_remote_p1 op-pull upgrade sha-abcdef2 "" >/dev/null 2>&1 9>&- || true )

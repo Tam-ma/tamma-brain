@@ -343,7 +343,7 @@ report_final_state() {
     echo "State: pool=open cells=old_running db=untouched move_file=absent" >&2 || true
     return 0
   fi
-  if [ -f "$MOVE_FILE" ]; then
+  if [ -e "$MOVE_FILE" ] || [ -L "$MOVE_FILE" ]; then
     if disk_info="$(
       if load_state_file "$MOVE_FILE"; then
         printf '%s|%s|%s|%s|%s\n' "${PHASE:-}" "${CELLS_STARTED:-}" "${CLOSED_AT:-}" "${DB_STATE:-}" "${MOVE_ACTION:-}"
@@ -361,7 +361,7 @@ report_final_state() {
     mf_desc="absent"
   fi
   if [ "$GO_BACK_FAILED" = "1" ] && [ "$POOL_STATE" != "closed" ]; then POOL_STATE="unknown"; fi
-  if [ -f "$MOVE_FILE" ] && [ "$POOL_STATE" = "open" ]; then
+  if { [ -e "$MOVE_FILE" ] || [ -L "$MOVE_FILE" ]; } && [ "$POOL_STATE" = "open" ]; then
     if [ "$disk_ok" -ne 1 ] || [ -n "$disk_closed" ] || [ "$disk_cs" = "yes" ] || [ -n "$disk_phase" ]; then
       POOL_STATE="unknown"
     fi
@@ -1219,7 +1219,7 @@ if [ "$MOVE_ACTION" = "restore" ]; then
   fi
 fi
 
-if [ -f "${STATE_DIR}/move-${OTHER_POOL}.env" ]; then
+if [ -e "${STATE_DIR}/move-${OTHER_POOL}.env" ] || [ -L "${STATE_DIR}/move-${OTHER_POOL}.env" ]; then
   fail_preflight "other_pool_unfinished" "Pool ${OTHER_POOL} has an unfinished move; finish ${OTHER_POOL} before starting ${POOL}."
 fi
 # Either pool may go first. The other one serves alone meanwhile, so a new move starts

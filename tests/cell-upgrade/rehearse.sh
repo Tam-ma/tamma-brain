@@ -1030,28 +1030,44 @@ age-keygen -o "$bk_key" 2>/dev/null
 bk_recip="$(age-keygen -y "$bk_key")"
 
 verify_backup_manifest() {
-  local mf="$1" b_dir p
-  [ "$(grep -c '\.age ' "$mf")" = 3 ] || { echo "::error::backup manifest did not list 3 encrypted files" >&2; exit 1; }
+  local mf="$1" b_dir p age_cnt dir_cnt
+  age_cnt="$(grep -c '\.age ' "$mf" || true)"
+  if [ "$age_cnt" != "3" ]; then
+    echo "::error::backup manifest did not list 3 encrypted files (got ${age_cnt})" >&2
+    exit 1
+  fi
+  if ! grep -qE '^TAKEN_AT_MS [0-9]{13}$' "$mf"; then
+    echo "::error::backup manifest missing TAKEN_AT_MS line" >&2
+    exit 1
+  fi
+  dir_cnt="$(grep -c '^DIR ' "$mf" || true)"
   b_dir="$(sed -n 's/^DIR //p' "$mf")"
-  if [ -z "$b_dir" ] || [ ! -d "$b_dir" ]; then echo "::error::backup manifest missing output directory" >&2; exit 1; fi
+  if [ "$dir_cnt" != "1" ] || [ -z "$b_dir" ] || [ ! -d "$b_dir" ]; then
+    echo "::error::backup manifest missing unique output directory (count=${dir_cnt})" >&2
+    exit 1
+  fi
   for p in desktop saas; do
-    age -d -i "$bk_key" "${b_dir}/elsa-${p}.pgdump.gz.age" \
+    if ! age -d -i "$bk_key" "${b_dir}/elsa-${p}.pgdump.gz.age" \
       | gunzip -c \
-      | dc exec -T "elsa-${p}-db" pg_restore -f /dev/null >/dev/null \
-      || { rm -rf -- "$b_dir"; echo "::error::decrypted ${p} backup archive could not be read by pg_restore" >&2; exit 1; }
+      | dc exec -T "elsa-${p}-db" pg_restore -f /dev/null >/dev/null; then
+      rm -rf -- "$b_dir"
+      echo "::error::decrypted ${p} backup archive could not be read by pg_restore" >&2
+      exit 1
+    fi
   done
   # Read the entire decompressed Redis RDB stream to EOF (no head -c under pipefail).
   if ! age -d -i "$bk_key" "${b_dir}/redis.rdb.gz.age" \
     | gunzip -c \
     | python3 -c 'import sys; d = sys.stdin.buffer.read(); assert d.startswith(b"REDIS"), "bad rdb header"'; then
     rm -rf -- "$b_dir"
-    echo "::error::decrypted redis backup archive did not start with REDIS header" >&2; exit 1
+    echo "::error::decrypted redis backup archive did not start with REDIS header" >&2
+    exit 1
   fi
   rm -rf -- "$b_dir"
 }
 
 # 9a: Backup running -> move refuses with Deploy locked -> backup finishes and is readable.
-rm -f "${WORK_DIR}/bk1.started" "${WORK_DIR}/bk1.release" "${WORK_DIR}/bk1.manifest"
+rm -f "${WORK_DIR}/bk1.started" "${WORK_DIR}/bk1.release" "${WORK_DIR}/bk1.manifest" "${WORK_DIR}/bk1.err"
 env PATH="${BARRIER_BIN}:${PATH}" \
   AGE_RECIPIENT="$bk_recip" \
   BACKUP_COMPOSE_PROJECT="$PROJ" \
@@ -1060,30 +1076,38 @@ env PATH="${BARRIER_BIN}:${PATH}" \
   REHEARSAL_HOLD_KIND="backup_dump" \
   REHEARSAL_HOLD_STARTED="${WORK_DIR}/bk1.started" \
   REHEARSAL_HOLD_RELEASE="${WORK_DIR}/bk1.release" \
-  bash deploy/hetzner/backup-stores.sh > "${WORK_DIR}/bk1.manifest" 2>&1 &
+  bash deploy/hetzner/backup-stores.sh > "${WORK_DIR}/bk1.manifest" 2> "${WORK_DIR}/bk1.err" &
 bk1_pid=$!
 bk1_ok=0
-for _ in $(seq 1 300); do
+for _ in $(seq 1 600); do
   if [ -f "${WORK_DIR}/bk1.started" ]; then bk1_ok=1; break; fi
   kill -0 "$bk1_pid" 2>/dev/null || break
-  sleep 0.1
+  sleep 0.2
 done
 if [ "$bk1_ok" -ne 1 ]; then
   : > "${WORK_DIR}/bk1.release"; wait "$bk1_pid" 2>/dev/null || true
-  echo "::error::backup-stores.sh never reached pg_dump barrier in section 9a" >&2; exit 1
+  echo "::error::backup-stores.sh never reached pg_dump barrier in section 9a" >&2
+  tail -n 20 "${WORK_DIR}/bk1.err" >&2 || true
+  exit 1
 fi
 bk1_mv_rc=0; bk1_mv_out="$(run_wrapper "rehearsal-bk1-upg" upgrade "$NEW_TAG" 0 DRAIN_WAIT=0 2>&1)" || bk1_mv_rc=$?
 : > "${WORK_DIR}/bk1.release"
 if [ "$bk1_mv_rc" -eq 0 ] || ! grep -q '^::error title=Deploy locked::' <<<"$bk1_mv_out"; then
   wait "$bk1_pid" 2>/dev/null || true
-  echo "::error::move was not refused with Deploy locked while backup ran (rc=${bk1_mv_rc})" >&2; exit 1
+  echo "::error::move was not refused with Deploy locked while backup ran (rc=${bk1_mv_rc})" >&2
+  exit 1
 fi
-wait "$bk1_pid" || { echo "::error::backup-stores.sh failed after move refusal in section 9a" >&2; exit 1; }
+bk1_rc=0; wait "$bk1_pid" || bk1_rc=$?
+if [ "$bk1_rc" -ne 0 ]; then
+  echo "::error::backup-stores.sh failed after move refusal in section 9a (rc=${bk1_rc})" >&2
+  tail -n 20 "${WORK_DIR}/bk1.err" >&2 || true
+  exit 1
+fi
 verify_backup_manifest "${WORK_DIR}/bk1.manifest"
 
 # 9b: Move running -> backup waits on deploy.lock -> move finishes -> backup runs and is readable.
 rm -f "${WORK_DIR}/bk2-mv.started" "${WORK_DIR}/bk2-mv.release" "${WORK_DIR}/bk2-mv.log" \
-  "${WORK_DIR}/bk2-flock.waiting" "${WORK_DIR}/bk2.manifest"
+  "${WORK_DIR}/bk2-flock.waiting" "${WORK_DIR}/bk2.manifest" "${WORK_DIR}/bk2.err"
 run_wrapper "rehearsal-bk2-upg" upgrade "$NEW_TAG" 0 \
   DRAIN_WAIT=0 \
   PATH="${BARRIER_BIN}:${PATH}" \
@@ -1096,11 +1120,13 @@ mv2_ok=0
 for _ in $(seq 1 600); do
   if [ -f "${WORK_DIR}/bk2-mv.started" ]; then mv2_ok=1; break; fi
   kill -0 "$mv2_pid" 2>/dev/null || break
-  sleep 0.1
+  sleep 0.2
 done
 if [ "$mv2_ok" -ne 1 ]; then
   : > "${WORK_DIR}/bk2-mv.release"; wait "$mv2_pid" 2>/dev/null || true
-  echo "::error::move never reached stop barrier in section 9b" >&2; exit 1
+  echo "::error::move never reached stop barrier in section 9b" >&2
+  tail -n 25 "${WORK_DIR}/bk2-mv.log" >&2 || true
+  exit 1
 fi
 env PATH="${BARRIER_BIN}:${PATH}" \
   AGE_RECIPIENT="$bk_recip" \
@@ -1108,7 +1134,7 @@ env PATH="${BARRIER_BIN}:${PATH}" \
   TAMMA_STATE_DIR="$STATE_DIR" \
   BACKUP_LOCK_WAIT=180 \
   REHEARSAL_FLOCK_WAIT_MARKER="${WORK_DIR}/bk2-flock.waiting" \
-  bash deploy/hetzner/backup-stores.sh > "${WORK_DIR}/bk2.manifest" 2>&1 &
+  bash deploy/hetzner/backup-stores.sh > "${WORK_DIR}/bk2.manifest" 2> "${WORK_DIR}/bk2.err" &
 bk2_pid=$!
 bk2_wait_ok=0
 for _ in $(seq 1 300); do
@@ -1117,14 +1143,31 @@ for _ in $(seq 1 300); do
   sleep 0.1
 done
 if [ "$bk2_wait_ok" -ne 1 ] || ! kill -0 "$bk2_pid" 2>/dev/null || [ -s "${WORK_DIR}/bk2.manifest" ]; then
-  : > "${WORK_DIR}/bk2-mv.release"; wait "$mv2_pid" "$bk2_pid" 2>/dev/null || true
-  echo "::error::backup did not wait on deploy.lock while move was running in section 9b" >&2; exit 1
+  : > "${WORK_DIR}/bk2-mv.release"
+  wait "$mv2_pid" 2>/dev/null || true
+  wait "$bk2_pid" 2>/dev/null || true
+  echo "::error::backup did not wait on deploy.lock while move was running in section 9b" >&2
+  tail -n 20 "${WORK_DIR}/bk2.err" >&2 || true
+  exit 1
 fi
 : > "${WORK_DIR}/bk2-mv.release"
-wait "$mv2_pid" || { echo "::error::move failed after release in section 9b" >&2; tail -n 25 "${WORK_DIR}/bk2-mv.log" >&2 || true; exit 1; }
-grep -q "^POOL_MOVE_DONE action=upgrade pool=desktop tag=${NEW_TAG}$" "${WORK_DIR}/bk2-mv.log" \
-  || { echo "::error::move missing POOL_MOVE_DONE in section 9b" >&2; exit 1; }
-wait "$bk2_pid" || { echo "::error::backup-stores.sh failed after move finished in section 9b" >&2; exit 1; }
+mv2_rc=0; wait "$mv2_pid" || mv2_rc=$?
+bk2_rc=0; wait "$bk2_pid" || bk2_rc=$?
+if [ "$mv2_rc" -ne 0 ]; then
+  echo "::error::move failed after release in section 9b (rc=${mv2_rc})" >&2
+  tail -n 25 "${WORK_DIR}/bk2-mv.log" >&2 || true
+  exit 1
+fi
+if ! grep -q "^POOL_MOVE_DONE action=upgrade pool=desktop tag=${NEW_TAG}$" "${WORK_DIR}/bk2-mv.log"; then
+  echo "::error::move missing POOL_MOVE_DONE in section 9b" >&2
+  tail -n 25 "${WORK_DIR}/bk2-mv.log" >&2 || true
+  exit 1
+fi
+if [ "$bk2_rc" -ne 0 ]; then
+  echo "::error::backup-stores.sh failed after move finished in section 9b (rc=${bk2_rc})" >&2
+  tail -n 20 "${WORK_DIR}/bk2.err" >&2 || true
+  exit 1
+fi
 verify_backup_manifest "${WORK_DIR}/bk2.manifest"
 rm -f "$bk_key"
 section_done "9. backup/move lock coordination: move refused during backup, backup waited for move, both backups readable"
