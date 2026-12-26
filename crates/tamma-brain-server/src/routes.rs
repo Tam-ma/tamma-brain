@@ -1001,6 +1001,10 @@ async fn start_run(
         }
         None => None,
     };
+    // Refuse a start with no stored answer from a client below
+    // `TAMMA_BRAIN_MIN_DESKTOP_VERSION_START` (stored answers were already
+    // replayed above; a start whose stored answer is gone counts as new).
+    client_version::check_start(&st, &headers)?;
     let waited = wait_pool(
         &st,
         ctx.pool,
@@ -1279,6 +1283,7 @@ async fn next_step(
         st.metrics.idempotent_replay();
         return deliver(body, true, &workflow_id, &declared, opted_in);
     }
+    client_version::check_mid_run_pause(&st, &headers, Some(&claims))?;
     if let Err(e) = tamma_brain_core::engine::Engine::check_step_expiry(&claims, now) {
         // A receipt for a run that has ended gets its ending, whatever
         // the token's age.
@@ -1532,6 +1537,7 @@ async fn respond(
         }
         IdemOutcome::Miss => {}
     }
+    client_version::check_mid_run_pause(&st, &headers, Some(&claims))?;
     // Anything that was not a cached replay must still pass the token expiry check.
     tamma_brain_core::engine::Engine::check_resume_expiry(&claims, now, st.backend.run_ttl_ms())?;
     if cid_conflict {
@@ -1954,7 +1960,9 @@ async fn continue_run(
     let run_id = uuid::Uuid::parse_str(&req.run_id)
         .map_err(|_| CoreError::BadRequest("invalid run_id".into()))?;
     let seat = ctx.seat_key();
-    let pinned = st.backend.continue_pinned_cell(ctx, run_id);
+    let continue_claims = st.backend.continue_claims(ctx, run_id);
+    client_version::check_mid_run_pause(&st, &headers, continue_claims.as_ref())?;
+    let pinned = continue_claims.and_then(|c| c.cell_id);
     let need = pinned
         .as_deref()
         .map_or(PoolNeed::Reachable, PoolNeed::Pinned);

@@ -349,6 +349,10 @@ pub struct BrainSettings {
     pub github: GitHubSettings,
     /// Lowest supported Tamma Desktop version (`None` = off).
     pub min_desktop_version: Option<PlainVersion>,
+    /// Lowest Tamma Desktop version allowed to start new runs (`None` = off).
+    pub min_desktop_version_start: Option<PlainVersion>,
+    /// First Tamma Desktop version that can pause a run for an update (`None` = off).
+    pub desktop_pause_version: Option<PlainVersion>,
     /// Hold requests when their pool is intentionally closed (cell move).
     pub closed_pool_wait: ClosedPoolWaitConfig,
 }
@@ -371,6 +375,8 @@ pub struct Inner {
     pub readiness: Vec<ReadinessCheck>,
     pub github: GitHubApp,
     pub min_desktop_version: Option<PlainVersion>,
+    pub min_desktop_version_start: Option<PlainVersion>,
+    pub desktop_pause_version: Option<PlainVersion>,
     pub closed_pool_wait: ClosedPoolWait,
     pub inflight: InFlightLocks,
     shutdown: watch::Sender<bool>,
@@ -432,6 +438,8 @@ impl AppState {
             readiness: s.readiness,
             github: GitHubApp::new(s.github),
             min_desktop_version: s.min_desktop_version,
+            min_desktop_version_start: s.min_desktop_version_start,
+            desktop_pause_version: s.desktop_pause_version,
             closed_pool_wait: ClosedPoolWait::new(s.closed_pool_wait),
             inflight: InFlightLocks::default(),
             shutdown: watch::channel(false).0,

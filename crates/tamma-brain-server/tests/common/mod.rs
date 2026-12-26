@@ -73,6 +73,10 @@ pub struct Options {
     pub live_clock: bool,
     /// Lowest supported Tamma Desktop version (`None` = off).
     pub min_desktop_version: Option<PlainVersion>,
+    /// Lowest Tamma Desktop version allowed to start new runs (`None` = off).
+    pub min_desktop_version_start: Option<PlainVersion>,
+    /// First Tamma Desktop version that can pause a run for an update (`None` = off).
+    pub desktop_pause_version: Option<PlainVersion>,
     /// Closed-pool wait policy (off by default in the test harness so existing
     /// offline-cell tests return `503` immediately).
     pub closed_pool_wait: ClosedPoolWaitConfig,
@@ -122,6 +126,8 @@ impl Default for Options {
             github: tamma_brain_server::github::GitHubSettings::unconfigured(),
             live_clock: false,
             min_desktop_version: None,
+            min_desktop_version_start: None,
+            desktop_pause_version: None,
             closed_pool_wait: ClosedPoolWaitConfig {
                 max_wait: std::time::Duration::ZERO,
                 ..ClosedPoolWaitConfig::default()
@@ -245,6 +251,8 @@ impl Harness {
             readiness,
             github: opts.github,
             min_desktop_version: opts.min_desktop_version,
+            min_desktop_version_start: opts.min_desktop_version_start,
+            desktop_pause_version: opts.desktop_pause_version,
             closed_pool_wait: opts.closed_pool_wait,
         });
         let h = Self {

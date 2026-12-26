@@ -1850,6 +1850,7 @@ async fn next(
             let bm = advance_bookmark(inner, &id, "done");
             respond(id, bm, InternalCellDecision::Complete(None))
         }
+        "triage.mark" => finish(inner, id, InternalCellDecision::Complete(None)),
         "fan" => {
             // Tamma #806: `targets` only where the spawn asked for them
             // (`BrainCellBridgeService`: `unexpected_targets`).
