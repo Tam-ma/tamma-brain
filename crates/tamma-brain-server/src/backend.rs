@@ -1431,16 +1431,14 @@ fn complete_body(b: InternalCompleteBody) -> CoreResult<CompleteParts> {
 }
 
 /// A cell's `/workflows/active` answer with each run left as JSON, so that
-/// one run that does not decode drops only that run. The envelope is as
-/// strict as
-/// [`tamma_brain_protocol::internal::InternalActiveRunsResponse`]: not an object, or `runs` not an
-/// array, refuses the whole answer.
+/// each run that does not decode is counted. The envelope is as strict as
+/// [`tamma_brain_protocol::internal::InternalActiveRunsResponse`]: not an object, or `runs` missing
+/// or not an array, refuses the whole answer.
 #[derive(serde::Deserialize, schemars::JsonSchema)]
 struct ActiveRunsWire {
     #[serde(default)]
     #[allow(dead_code)]
     protocol_version: String,
-    #[serde(default)]
     runs: Vec<serde_json::Value>,
     #[serde(default)]
     more: Option<bool>,
@@ -1460,8 +1458,10 @@ struct ActiveDrops<'a> {
     cell: &'a CellInfo,
     metrics: &'a crate::metrics::Metrics,
     dropped: u64,
-    /// A run of the seat is not in the list that this answer gives.
-    more: bool,
+    /// An open run or child is missing, and not only for the list's size.
+    incomplete: bool,
+    /// The cell has more runs than a list holds.
+    cut: bool,
 }
 
 impl<'a> ActiveDrops<'a> {
@@ -1470,7 +1470,8 @@ impl<'a> ActiveDrops<'a> {
             cell,
             metrics,
             dropped: 0,
-            more: false,
+            incomplete: false,
+            cut: false,
         }
     }
 
@@ -1483,7 +1484,7 @@ impl<'a> ActiveDrops<'a> {
     ) {
         self.metrics.active_runs_dropped(1);
         self.dropped += 1;
-        self.more |= entry == "run";
+        self.incomplete = true;
         if self.dropped <= MAX_ACTIVE_DROP_LOGS {
             tracing::warn!(
                 cell_id = %self.cell.cell_id,
@@ -1536,8 +1537,12 @@ fn decode_active_runs(
         return Err(upstream("cell response did not match contract"));
     }
     let wire: ActiveRunsWire = decode_body(cell, PATH_ACTIVE, status, buf)?;
-    // A cell from before `more` leaves runs out and does not say so.
-    drops.more |= wire.more.unwrap_or(true) || wire.runs.len() > L::MAX_ACTIVE_RUNS;
+    // A cell from before `more` leaves runs out and does not say so. One
+    // with a full list has cut it; else it left out a run it could not show.
+    let more = wire.more.unwrap_or(true);
+    drops.cut |=
+        wire.runs.len() > L::MAX_ACTIVE_RUNS || (more && wire.runs.len() == L::MAX_ACTIVE_RUNS);
+    drops.incomplete |= more && wire.runs.len() < L::MAX_ACTIVE_RUNS;
     Ok(wire
         .runs
         .into_iter()
@@ -1636,7 +1641,9 @@ fn public_run(
     else {
         return out_of_bounds("waiting_for");
     };
-    if !is_valid_id(&r.run_id)
+    // A start gives every run a UUID, and only in this spelling is it the
+    // id that the client holds.
+    if run_id.map(|id| id.to_string()).as_deref() != Some(r.run_id.as_str())
         || !is_valid_id(&r.workflow_id)
         || !opaque_ok(&r.workflow_version, MAX_VERSION_CHARS)
         || !is_valid_id(&r.stage_id)
@@ -5362,9 +5369,10 @@ impl ElsaCellBackend {
         Ok(resp)
     }
 
-    /// The seat's unfinished runs on every reachable cell of its pool. A
-    /// run or child that does not decode or breaks the bounds is left out
-    /// and counted in `metrics` as it is dropped ([`ActiveDrops`]).
+    /// The seat's unfinished runs on every reachable cell of its pool: every
+    /// one, or a retryable error. A run or child that does not decode or
+    /// breaks the bounds is counted in `metrics` as it is dropped
+    /// ([`ActiveDrops`]), and there is no list without it.
     pub async fn active(
         &self,
         ctx: &AuthContext,
@@ -5414,21 +5422,30 @@ impl ElsaCellBackend {
                     .filter_map(|run| public_active_run(run, &self.engine, can, &mut drops))
                     .collect::<Vec<_>>()
             });
-            let more = drops.more;
+            // A cut list names 50 runs; with one twice, it lost another.
+            let distinct = |runs: &Vec<ActiveRun>| {
+                let ids: std::collections::HashSet<_> = runs.iter().map(|r| &r.run_id).collect();
+                ids.len()
+            };
+            let short = runs
+                .as_ref()
+                .is_ok_and(|r| drops.cut && distinct(r) < L::MAX_ACTIVE_RUNS);
+            let (incomplete, cut) = (drops.incomplete || short, drops.cut);
             drops.finish();
-            runs.map(|runs| (runs, more))
+            runs.map(|runs| (runs, incomplete, cut))
         }))
         .await;
         let mut runs = Vec::new();
-        let mut more = false;
+        let (mut incomplete, mut more) = (false, false);
         for answer in answers {
             match answer {
-                Ok((r, m)) => {
+                Ok((r, i, cut)) => {
                     runs.extend(r);
-                    more |= m;
+                    incomplete |= i;
+                    more |= cut;
                 }
                 // A cell without the route yet cannot say what it has.
-                Err(CoreError::NotFound(_)) => more = true,
+                Err(CoreError::NotFound(_)) => incomplete = true,
                 Err(e) => return Err(e),
             }
         }
@@ -5438,6 +5455,11 @@ impl ElsaCellBackend {
         let mut seen = std::collections::HashSet::new();
         runs.retain(|r: &ActiveRun| seen.insert(r.run_id.clone()));
         more |= runs.len() > L::MAX_ACTIVE_RUNS;
+        // An incomplete answer fails. Only a full list may say `more`, and
+        // the list of one thread never does.
+        if incomplete || (more && req.thread_id.is_some()) {
+            return Err(unavailable());
+        }
         runs.truncate(L::MAX_ACTIVE_RUNS);
         Ok(ActiveRunsResponse {
             protocol_version: PROTOCOL_VERSION_V2.into(),

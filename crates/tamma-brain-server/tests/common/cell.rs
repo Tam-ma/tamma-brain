@@ -2695,7 +2695,7 @@ async fn active(
     Json(InternalActiveRunsResponse {
         protocol_version: "v2".into(),
         runs,
-        more: None,
+        more: Some(false),
     })
     .into_response()
 }

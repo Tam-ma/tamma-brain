@@ -262,17 +262,16 @@ jobs:
       fail-fast: false
       matrix:
         cell:
-          # The next cell: Tamma 6ddd6c0f (engine 25 still: #905, a wait says what it is
-          # for and each option names its action; #907, an automatic "escalate" hands the
-          # question to the person; with everything before it, as below). The move is from
-          # the cells in production, below.
+          # The cells in production: ghcr.io/tam-ma/tamma-elsa:sha-6ddd6c0 on all four
+          # cells (engine 25: #905, a wait says what it is for and each option names its
+          # action; #907, an automatic "escalate" hands the question to the person).
           # The Tamma pin is `ref` alone: run.sh and the test read the engine and every
           # feature from that commit's source (the name and this comment are labels).
           # Built here with the test store build arg, so run.sh signs a flow store
           # (flows and prompts) of its own per run.
-          - name: engine 25, 6ddd6c0f
+          - name: live sha-6ddd6c0
             ref: 6ddd6c0feb22758234daa322f442d2be3559a416
-            # S1 upgrade check: from the cells in production.
+            # S1 upgrade check: from the cells before (sha-c9dc5e4).
             upgrade_from: c9dc5e4a3c40d6edc0e7fff998dd8f7feed92bcf
             # Rollback check: back to those cells on these databases, then forward
             # again (real_cell_rollback, real_cell_disputes).
@@ -311,55 +310,6 @@ jobs:
             by_run_id: "1"
             # The cases that need the gateway to take a capability from the header, or
             # (ended_by_cell) to seal an ending only the cell's flag marks as its own.
-            gateway_read_only_steps: "1"
-            gateway_pr_delivery: "1"
-            gateway_preview_teardown: "1"
-            gateway_local_flows: "1"
-            gateway_marked_answers: "1"
-            gateway_engine_21_calls: "1"
-            gateway_ended_by_cell: "1"
-            gateway_red_tests_edited: "1"
-            gateway_refusal_dispute: "1"
-            gateway_refusal_flows: "1"
-          # The cells in production: ghcr.io/tam-ma/tamma-elsa:sha-c9dc5e4 on all
-          # four cells. Built here from the same commit, with the test store build arg
-          # as above: production's image trusts production's flow store, this one the
-          # run's own. Tamma c9dc5e4a (engine 25: #900, a failed verification goes to the
-          # developer and a denied commit asks; #902, a seat lists and cancels its open runs;
-          # #903, a step waits for a person; #904, a run goes on after a lost answer).
-          - name: live sha-c9dc5e4
-            ref: c9dc5e4a3c40d6edc0e7fff998dd8f7feed92bcf
-            # From the cells before (sha-bf98df1), and back to them.
-            upgrade_from: bf98df12b493211a82e3fe437d4501e81a611873
-            rollback_to: bf98df12b493211a82e3fe437d4501e81a611873
-            upgrade_runs: "1"
-            stage_prompts: "1"
-            file_pools: "1"
-            data_calls: "1"
-            orchestrator_asks: "1"
-            later_reads: "1"
-            release_publish: "1"
-            fan_out_states: "1"
-            open_approval_waits: "1"
-            read_only_steps: "1"
-            pr_delivery: "1"
-            preview_teardown: "1"
-            local_flows: "1"
-            assumptions: "1"
-            marked_answers: "1"
-            history_incomplete: "1"
-            repair_turns: "1"
-            engine_21_calls: "1"
-            ended_by_cell: "1"
-            red_tests_edited: "1"
-            refusal_dispute: "1"
-            refusal_flows: "1"
-            review_call_stage: "1"
-            engine_23: "1"
-            run_unreadable: "1"
-            engine_24: "1"
-            engine_25: "1"
-            by_run_id: "1"
             gateway_read_only_steps: "1"
             gateway_pr_delivery: "1"
             gateway_preview_teardown: "1"
