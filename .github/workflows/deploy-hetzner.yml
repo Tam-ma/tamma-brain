@@ -40,6 +40,30 @@ on:
         required: false
         default: false
         type: boolean
+      pool_upgrade_action:
+        description: "Single-pool Elsa upgrade action (workflow_dispatch only; empty = normal rolling deploy)"
+        required: false
+        default: ""
+        type: choice
+        options:
+          - ""
+          - upgrade
+          - restore
+          - reset_empty
+      pool_upgrade_pool:
+        description: "Pool to upgrade, restore, or reset empty (desktop before saas)"
+        required: false
+        default: ""
+        type: choice
+        options:
+          - ""
+          - desktop
+          - saas
+      pool_upgrade_image_tag:
+        description: "Pinned tamma-elsa tag (sha-<commit> or semver) for pool_upgrade_action"
+        required: false
+        default: ""
+        type: string
   workflow_run:
     workflows: ["Release image"]
     types: [completed]
@@ -142,6 +166,10 @@ jobs:
           ROTATE_FLOW_RELAY_KEY: ${{ inputs.rotate_flow_relay_key && '1' || '' }}
           GHCR_PULL_TOKEN: ${{ secrets.GHCR_PULL_TOKEN || secrets.GITHUB_TOKEN }}
           GHCR_PULL_USER: ${{ github.actor }}
+          ADMIN_TOKEN: ${{ secrets.LITE_CONTRACT_ADMIN_TOKEN }}
+          POOL_UPGRADE_ACTION: ${{ inputs.pool_upgrade_action || '' }}
+          POOL_UPGRADE_POOL: ${{ inputs.pool_upgrade_pool || '' }}
+          POOL_UPGRADE_IMAGE_TAG: ${{ inputs.pool_upgrade_image_tag || '' }}
         run: |
           set -euo pipefail
 
@@ -192,6 +220,30 @@ jobs:
             echo "::error::GH_LINK_CLEANUP must be report or remove."; exit 1
           fi
           b64_or_empty() { if [ -n "$1" ]; then printf 'base64:%s' "$(printf '%s' "$1" | base64 -w0)"; fi; }
+
+          # Single-pool Elsa upgrade / restore / reset_empty (workflow_dispatch only,
+          # never automatic). Validates inputs and admin token before touching the host.
+          if [ -n "$POOL_UPGRADE_ACTION" ]; then
+            if [ "$EVENT_NAME" != "workflow_dispatch" ]; then
+              echo "::error::pool_upgrade_action is allowed only on manual workflow_dispatch runs."; exit 1
+            fi
+            if [[ ! "$POOL_UPGRADE_ACTION" =~ ^(upgrade|restore|reset_empty)$ ]]; then
+              echo "::error::Invalid pool_upgrade_action."; exit 1
+            fi
+            if [[ ! "$POOL_UPGRADE_POOL" =~ ^(desktop|saas)$ ]]; then
+              echo "::error::pool_upgrade_pool must be desktop or saas when pool_upgrade_action is set."; exit 1
+            fi
+            if [[ ! "$POOL_UPGRADE_IMAGE_TAG" =~ ^(sha-[0-9a-f]{7,40}|[0-9]+\.[0-9]+\.[0-9]+)$ ]]; then
+              echo "::error::pool_upgrade_image_tag must be a pinned sha-<commit> or semver tag (never main/latest)."; exit 1
+            fi
+            if [ -z "$ADMIN_TOKEN" ]; then
+              echo "::error::Missing secret LITE_CONTRACT_ADMIN_TOKEN required for gateway admin drain/offline/register."; exit 1
+            fi
+            echo "::add-mask::$ADMIN_TOKEN"
+            if [ "$(printf '%s' "$ADMIN_TOKEN" | sha256sum | cut -d' ' -f1)" != "${TAMMA_BRAIN_ADMIN_TOKEN_SHA256,,}" ]; then
+              echo "::error::LITE_CONTRACT_ADMIN_TOKEN does not match TAMMA_BRAIN_ADMIN_TOKEN_SHA256."; exit 1
+            fi
+          fi
 
           # Checked here, before the host is touched (tags only: the relay key
           # comes from the host below); written to .env below.
@@ -271,6 +323,12 @@ jobs:
             -o StrictHostKeyChecking=yes \
             -o UserKnownHostsFile="$SSH_DIR/known_hosts" \
             deploy/hetzner/roll-cells.sh "${TARGET}:/opt/tamma-brain/deploy/roll-cells.sh"
+          scp -P "$SSH_PORT" \
+            -i "$SSH_DIR/id" \
+            -o BatchMode=yes \
+            -o StrictHostKeyChecking=yes \
+            -o UserKnownHostsFile="$SSH_DIR/known_hosts" \
+            deploy/hetzner/upgrade-cell-pool.sh "${TARGET}:/opt/tamma-brain/deploy/upgrade-cell-pool.sh"
           # The paused-run count (a diagnostic) is copied on its own: if this
           # fails the deploy goes on, and the host says the count is unknown.
           PAUSED_RUNS_UPLOADED=""
@@ -365,6 +423,10 @@ jobs:
           fi
           CELL_ENV="$(bash deploy/hetzner/flow-store-env.sh)"
 
+          # Preserve per-pool TAMMA_BRAIN_CELL_RESUME_UNCLAIMED_* flags already enabled
+          # on the host by an earlier whole-pool move (defaults to false).
+          EXISTING_RESUME_ENV="$(ssh "${SSH_OPTS[@]}" "$TARGET" 'grep -E "^TAMMA_BRAIN_CELL_RESUME_UNCLAIMED_(DESKTOP|SAAS)=(true|false)$" /opt/tamma-brain/deploy/.env 2>/dev/null || true')"
+
           # Write 0600 .env atomically over SSH stdin (never printed or passed on CLI).
           {
             printf 'TAMMA_BRAIN_IMAGE=ghcr.io/tam-ma/tamma-brain:%s\n' "$BRAIN_TAG"
@@ -397,12 +459,56 @@ jobs:
             printf 'GH_APP_PRIVATE_KEY=%s\n' "$(b64_or_empty "$GH_APP_PRIVATE_KEY")"
             printf 'GH_APP_SLUG=%s\n' "$GH_APP_SLUG"
             printf 'GH_LINK_CLEANUP=%s\n' "$GH_LINK_CLEANUP"
+            if [ -n "$EXISTING_RESUME_ENV" ]; then
+              printf '%s\n' "$EXISTING_RESUME_ENV"
+            fi
             printf '%s\n' "$CELL_ENV"
           } | ssh "${SSH_OPTS[@]}" "$TARGET" 'umask 077 && cat > /opt/tamma-brain/deploy/.env.tmp && mv /opt/tamma-brain/deploy/.env.tmp /opt/tamma-brain/deploy/.env'
 
           # Optional GHCR auth for private images (e.g. tamma-elsa) over stdin.
           if [ -n "$GHCR_PULL_TOKEN" ]; then
             printf '%s' "$GHCR_PULL_TOKEN" | ssh "${SSH_OPTS[@]}" "$TARGET" "docker login ghcr.io -u '$GHCR_PULL_USER' --password-stdin >/dev/null"
+          fi
+
+          # Whole-pool move / restore / reset_empty path (workflow_dispatch only):
+          # stops BOTH cells of the chosen pool, backs up/restores/resets, enables
+          # TAMMA_BRAIN_CELL_RESUME_UNCLAIMED for that pool, verifies health +
+          # stuck-runs, and reopens. Never uses roll-cells.sh and never touches
+          # the other pool. (RUN_MIGRATE_ONLY stays 0 here; Elsa 3.11 turns it on.)
+          if [ -n "$POOL_UPGRADE_ACTION" ]; then
+            TARGET_IMAGE="ghcr.io/tam-ma/tamma-elsa:${POOL_UPGRADE_IMAGE_TAG}"
+            UPGRADE_STATUS=0
+            printf '%s' "$ADMIN_TOKEN" | ssh "${SSH_OPTS[@]}" "$TARGET" \
+              "POOL_UPGRADE_ACTION='$POOL_UPGRADE_ACTION' POOL_UPGRADE_POOL='$POOL_UPGRADE_POOL' TARGET_IMAGE='$TARGET_IMAGE' bash -s" <<'REMOTE_UPGRADE' || UPGRADE_STATUS=$?
+          set -euo pipefail
+          umask 077
+          cd /opt/tamma-brain/deploy
+          tok_file="$(mktemp /var/tmp/tamma-admin-tok.XXXXXX)"
+          chmod 600 "$tok_file"
+          trap 'shred -u "$tok_file" 2>/dev/null || rm -f "$tok_file"' EXIT
+          cat > "$tok_file"
+
+          PROFILES=(--profile shared-stores)
+          if grep -q '^CLOUDFLARE_TUNNEL_TOKEN=.' .env; then PROFILES+=(--profile tunnel); fi
+          for p in desktop saas; do
+            if grep -q "^FLOWS_${p^^}_RELAY_HOST=." .env; then PROFILES+=(--profile "flows-$p"); fi
+          done
+          docker pull "$TARGET_IMAGE"
+          RUN_MIGRATE_ONLY=0 ADMIN_TOKEN_FILE="$tok_file" TARGET_IMAGE="$TARGET_IMAGE" STATE_DIR="/opt/tamma-brain/upgrade-state" \
+            bash /opt/tamma-brain/deploy/upgrade-cell-pool.sh "$POOL_UPGRADE_ACTION" docker-compose.cells.yml "${PROFILES[@]}" -- "$POOL_UPGRADE_POOL"
+          REMOTE_UPGRADE
+
+            for n in 1 2; do
+              svc="${POOL_UPGRADE_POOL}-cell-${n}"
+              bash deploy/hetzner/cell-log-summary.sh "$svc" -- ssh "${SSH_OPTS[@]}" "$TARGET" \
+                "cd /opt/tamma-brain/deploy && timeout --kill-after=5s 30s docker compose -f docker-compose.cells.yml logs --no-color --since 30m --tail 20000 '$svc'" \
+                || echo "log summary: $svc unknown"
+            done
+            if [ "$UPGRADE_STATUS" -ne 0 ]; then
+              exit "$UPGRADE_STATUS"
+            fi
+            echo "::notice::Pool ${POOL_UPGRADE_POOL} ${POOL_UPGRADE_ACTION} succeeded on ${TARGET_IMAGE}. Update GitHub Environment variable TAMMA_ELSA_TAG_${POOL_UPGRADE_POOL^^}=${POOL_UPGRADE_IMAGE_TAG} before the next normal deploy."
+            exit 0
           fi
 
           USE_TUNNEL="false"
