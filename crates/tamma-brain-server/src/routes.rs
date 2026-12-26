@@ -43,7 +43,7 @@ use tower_http::{
 use tamma_brain_protocol::github as gh;
 
 use crate::{
-    admin,
+    admin, client_version,
     error::ApiError,
     extract::{Admin, Authed, RevokeCaller, SeatGate, WaitAuthed, WireJson},
     github, metrics,
@@ -154,6 +154,10 @@ pub fn build_router(state: AppState) -> Router {
         .merge(github_api)
         .merge(long_poll)
         .merge(erase_api)
+        .route_layer(middleware::from_fn_with_state(
+            state.clone(),
+            client_version::enforce,
+        ))
         .fallback(not_found)
         .layer(middleware::from_fn_with_state(state.clone(), metrics::track))
         .layer(
