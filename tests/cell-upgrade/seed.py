@@ -402,7 +402,7 @@ def extract_template_ids(
     seen_act: set[str] = set()
 
     def add_act(val: Any) -> None:
-        if isinstance(val, str) and len(val) >= 16 and val not in seen_act:
+        if isinstance(val, str) and val and val not in seen_act:
             seen_act.add(val)
             act_ids.append(val)
 
@@ -426,7 +426,7 @@ def extract_template_ids(
     if len(set(all_ids)) != len(all_ids):
         raise RuntimeError("template IDs are not distinct across wi/corr/bm/act")
     for idx_a, a in enumerate(all_ids):
-        if len(a) < 16:
+        if len(a) < MIN_ID_LEN:
             raise RuntimeError(f"template ID unexpectedly short: {a!r}")
         for idx_b, b in enumerate(all_ids):
             if idx_a != idx_b and a in b:
