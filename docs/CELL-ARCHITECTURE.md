@@ -1361,8 +1361,9 @@ On the gateway it:
   via `CLIENT ID` and `CLIENT LIST` on the same connection that no other Redis
   client is connected and exits non-zero unless the remaining count is zero),
   verify the count is zero, then start the gateway. Running old and new gateway
-  versions side by side is not supported. After going back to an older gateway,
-  v9 tokens are refused with 401; the app continues by run id. Closing a root whose `root_keys` index
+  versions side by side is not supported. Older gateways that cannot decode v9
+  reject those tokens. Continuing by run ID also requires a gateway that can
+  read the stored head. Closing a root whose `root_keys` index
   is absent or already expired is a no-op (it never creates an index). If a root
   index ever contains an unexpected member, a key whose scope does not belong to
   that root, or a wrong key type, root close and seat erasure fail closed (`503`);

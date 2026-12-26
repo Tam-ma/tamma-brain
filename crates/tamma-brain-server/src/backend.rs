@@ -432,6 +432,37 @@ struct StoredCancelMeta {
     open_actions: Vec<String>,
 }
 
+fn cancel_outcome_from_public_decision(
+    decision: &Decision,
+) -> (
+    CancelOpenRunOutcome,
+    Option<RunEnding>,
+    Option<String>,
+    Vec<String>,
+) {
+    match decision {
+        Decision::Halt(h) if h.code == HaltCode::Cancelled => (
+            CancelOpenRunOutcome::Cancelled,
+            None,
+            None,
+            h.open_actions.clone(),
+        ),
+        Decision::Halt(h) => {
+            let (e, ec) = tamma_brain_core::run_events::how_it_ended(decision);
+            (
+                CancelOpenRunOutcome::AlreadyEnded,
+                e,
+                ec,
+                h.open_actions.clone(),
+            )
+        }
+        other => {
+            let (e, ec) = tamma_brain_core::run_events::how_it_ended(other);
+            (CancelOpenRunOutcome::AlreadyEnded, e, ec, Vec::new())
+        }
+    }
+}
+
 /// A run's terminal record, as the answer it is.
 fn stored_answer(record: Arc<[u8]>) -> CoreResult<Advanced> {
     let response: NextStepResponse = serde_json::from_slice(&record)
@@ -2989,9 +3020,23 @@ impl ElsaCellBackend {
                 if !newest {
                     // Another request may have claimed the ending (and
                     // taken the position) since the read above: answer with
-                    // its record. Only with none is this worth a retry.
+                    // its record after persisting any cancel_meta. Only with
+                    // none is this worth a retry.
                     return match self.positions.terminal(&scope).map_err(|_| store_retry())? {
-                        Some(record) => stored_answer(record),
+                        Some(record) => {
+                            if let Some(meta) = cancel_meta {
+                                let owner = tamma_brain_core::store::RunOwner {
+                                    tenant: &next.tenant_id,
+                                    seat: &next.seat_id,
+                                    root_scope: *next.root_run_id().as_bytes(),
+                                    is_root: next.parent_run_id.is_none(),
+                                };
+                                self.positions
+                                    .close_root_with_cancel_meta(owner, meta, now_ms)
+                                    .map_err(|_| store_retry())?;
+                            }
+                            stored_answer(record)
+                        }
                         None => Err(store_retry()),
                     };
                 }
@@ -4945,7 +4990,18 @@ impl ElsaCellBackend {
                     cell_resp = Some(r);
                     out
                 }
-                Err(CoreError::InstanceFinished) => CancelOpenRunOutcome::AlreadyEnded,
+                Err(CoreError::InstanceFinished) => {
+                    if let Some(ref ended_resp) = stored_fallback {
+                        let (out, e, ec, o) =
+                            cancel_outcome_from_public_decision(&ended_resp.decision);
+                        ended = e;
+                        ended_code = ec;
+                        open = o;
+                        out
+                    } else {
+                        CancelOpenRunOutcome::AlreadyEnded
+                    }
+                }
                 Err(CoreError::UnknownInstance) => continue,
                 // A cell from before the call wants the instance.
                 Err(CoreError::BadRequest(_) | CoreError::NotFound(_)) => {
@@ -5027,28 +5083,8 @@ impl ElsaCellBackend {
         // cell could not be asked, return 503 — never guess from stored_term.
         if failed.is_none() && refused.is_none() {
             if let Some(ended_resp) = stored_fallback {
-                let (outcome, ended, ended_code, open_actions) = match &ended_resp.decision {
-                    Decision::Halt(h) if h.code == HaltCode::Cancelled => (
-                        CancelOpenRunOutcome::Cancelled,
-                        None,
-                        None,
-                        h.open_actions.clone(),
-                    ),
-                    Decision::Halt(h) => {
-                        let (e, ec) =
-                            tamma_brain_core::run_events::how_it_ended(&ended_resp.decision);
-                        (
-                            CancelOpenRunOutcome::AlreadyEnded,
-                            e,
-                            ec,
-                            h.open_actions.clone(),
-                        )
-                    }
-                    other => {
-                        let (e, ec) = tamma_brain_core::run_events::how_it_ended(other);
-                        (CancelOpenRunOutcome::AlreadyEnded, e, ec, Vec::new())
-                    }
-                };
+                let (outcome, ended, ended_code, open_actions) =
+                    cancel_outcome_from_public_decision(&ended_resp.decision);
                 return Ok(CancelOpenRunResponse {
                     protocol_version: PROTOCOL_VERSION_V2.into(),
                     run_id: run_id.to_string(),
@@ -5540,7 +5576,37 @@ impl ElsaCellBackend {
         // which claimed the record with its step: that record, or, while
         // it has not landed, `409 instance_finished`. Never a second proof.
         if cell_ended(&resp)? {
-            return self.own_ending(claims, resp, now_ms, true);
+            let cancel_meta = if claims.parent_run_id.is_none() {
+                let done_actions = action_keys(&resp.done_actions);
+                let open_actions = match &resp.decision {
+                    InternalCellDecision::Halt(h) => action_keys(&h.open_actions),
+                    _ => Vec::new(),
+                };
+                let (outcome, ended, ended_code) = match &resp.decision {
+                    InternalCellDecision::Halt(h) if h.code == HaltCode::Cancelled => {
+                        (CancelOpenRunOutcome::Cancelled, None, None)
+                    }
+                    other => {
+                        let (e, ec) = how_it_ended(other);
+                        (CancelOpenRunOutcome::AlreadyEnded, e, ec)
+                    }
+                };
+                let meta = StoredCancelMeta {
+                    outcome,
+                    ended,
+                    ended_code,
+                    done_actions,
+                    open_actions,
+                };
+                Some(
+                    serde_json::to_vec(&meta)
+                        .map_err(|e| CoreError::Internal(e.to_string()))?
+                        .into(),
+                )
+            } else {
+                None
+            };
+            return self.own_ending_with_cancel_meta(claims, resp, now_ms, true, cancel_meta);
         }
         self.recorded_ending(&claims, now_ms)
     }

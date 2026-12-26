@@ -1013,7 +1013,14 @@ fn run_script(db: &mut Db, kind: ScriptKind, keys: &[Vec<u8>], argv: &[Vec<u8>])
                 {
                     if !root_hex.is_empty() {
                         let so = keys.get(7).map(Vec::as_slice);
-                        let mut v = a(0)?.clone();
+                        let mut v = Vec::with_capacity(
+                            scripts::REQUEST_ID_OWNER_TAG.len()
+                                + a(0)?.len()
+                                + root_hex.len()
+                                + a(1)?.len(),
+                        );
+                        v.extend_from_slice(scripts::REQUEST_ID_OWNER_TAG);
+                        v.extend_from_slice(a(0)?);
                         v.extend_from_slice(root_hex);
                         v.extend_from_slice(a(1)?);
                         db.set_str(k(0)?, v, entry_ttl);
@@ -1104,17 +1111,24 @@ fn run_script(db: &mut Db, kind: ScriptKind, keys: &[Vec<u8>], argv: &[Vec<u8>])
                         }
                     }
                 }
+                let cur_meta = if let (Some(cm_key), Some(cm_val)) = (keys.get(6), argv.get(6)) {
+                    if !cm_key.is_empty() && !cm_val.is_empty() {
+                        Some((cm_key, cm_val, db.get_str(cm_key)?))
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
                 let desired = if is_root { Some(term_ttl) } else { None };
                 db.set_str(k(0)?, a(0)?.clone(), clamp_ttl_mock(desired, rem));
                 db.map.remove(k(1)?);
-                if let (Some(cm_key), Some(cm_val)) = (keys.get(6), argv.get(6)) {
-                    if !cm_key.is_empty() && !cm_val.is_empty() && db.get_str(cm_key)?.is_none() {
-                        let meta_ttl = clamp_ttl_mock(Some(term_ttl), rem);
-                        if meta_ttl.is_some_and(|t| t > 0) {
-                            db.set_str(cm_key, cm_val.clone(), meta_ttl);
-                            if let Some(rk) = keys.get(4).filter(|rk| !rk.is_empty()) {
-                                db.sadd(rk, cm_key)?;
-                            }
+                if let Some((cm_key, cm_val, None)) = cur_meta {
+                    let meta_ttl = clamp_ttl_mock(Some(term_ttl), rem);
+                    if meta_ttl.is_some_and(|t| t > 0) {
+                        db.set_str(cm_key, cm_val.clone(), meta_ttl);
+                        if let Some(rk) = keys.get(4).filter(|rk| !rk.is_empty()) {
+                            db.sadd(rk, cm_key)?;
                         }
                     }
                 }
@@ -1291,10 +1305,15 @@ fn run_script(db: &mut Db, kind: ScriptKind, keys: &[Vec<u8>], argv: &[Vec<u8>])
                     if own && db.map.remove(key).is_some() {
                         deleted += 1;
                     }
+                    let mut remove_empty_set = false;
                     if let Some(e) = db.map.get_mut(root_keys) {
                         if let Data::Set(s) = &mut e.data {
                             s.remove(key);
+                            remove_empty_set = s.is_empty();
                         }
+                    }
+                    if remove_empty_set {
+                        db.map.remove(root_keys);
                     }
                 }
                 Ok(Reply::Int(deleted))
@@ -1940,10 +1959,11 @@ fn classify_member_for_root_mock(
         let Some(val) = db.get_str(key)? else {
             return Ok(false);
         };
-        if val.len() < 64 {
+        let tag = scripts::REQUEST_ID_OWNER_TAG;
+        if val.len() < tag.len() + 32 + 32 || !val.starts_with(tag) {
             return Err(Reply::Err("ERR unreadable idem entry".into()));
         }
-        let entry_root = &val[32..64];
+        let entry_root = &val[tag.len() + 32..tag.len() + 64];
         if !entry_root
             .iter()
             .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))

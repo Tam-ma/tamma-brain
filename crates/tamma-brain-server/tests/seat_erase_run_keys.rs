@@ -1816,22 +1816,21 @@ async fn cancel_by_id_race_with_step_and_token_cancel_preserves_actions_and_eras
     assert_eq!(racing_step.body["decision"]["kind"], "halt");
     assert_eq!(racing_step.body["decision"]["body"]["code"], "cancelled");
 
-    // 2. Token cancel wins the proof first (no cancel_meta yet) on BOTH v2 and v1:
+    // 2. Run finishes via normal step (term exists, cancel_meta is absent):
     //    - If the cell cannot be reached, cancel-by-id returns 503 (never guesses
     //      from stored_term).
-    //    - When the cell answers, the real path stores cancel_meta and returns
-    //      outcome="cancelled" + done_actions + open_actions on first AND repeated
-    //      calls (even after the cell later returns 404).
+    //    - When the cell answers with action lists, the real path persists
+    //      cancel_meta and returns outcome + done_actions + open_actions on
+    //      first AND repeated calls.
     let s2 = c.start_v2("sample-main").await;
     assert_eq!(s2.status, StatusCode::OK);
     let rid2 = run_id_of(&s2);
     let scope2 = scope_of(&rid2);
-    let tok2 = s2.body["run_token"].as_str().expect("token").to_string();
-
-    let tok_can = c
-        .post("/v1/workflows/cancel", json!({"run_token": tok2}))
-        .await;
-    assert_eq!(tok_can.status, StatusCode::OK, "{}", tok_can.body);
+    let mut cur2 = Cursor::from_start(&s2);
+    let (d2a, _) = cur2.step(&c, receipt(&["plan"])).await;
+    assert_eq!(d2a, "execute");
+    let (d2b, _) = cur2.step(&c, receipt(&["patch"])).await;
+    assert_eq!(d2b, "complete");
     assert!(h.state.idem.terminal(&scope2).expect("term").is_some());
     assert_eq!(h.state.idem.cancel_meta(&scope2), Ok(None));
 
@@ -1885,27 +1884,32 @@ async fn cancel_by_id_race_with_step_and_token_cancel_preserves_actions_and_eras
     assert_eq!(rep2.body["done_actions"], json!(["push"]));
     assert_eq!(rep2.body["open_actions"], json!(["merge_pull_request"]));
 
-    // 3. Same sequence for a v1 run: token cancel first, then cancel-by-id preserves
-    // outcome="cancelled" and action lists instead of returning "already_ended".
+    // 3. Token cancel on a v1 run records cancel_meta atomically with the proof,
+    // preserving outcome="cancelled" and action lists for later cancel-by-id.
     let s3 = c.start("sample-main").await;
     assert_eq!(s3.status, StatusCode::OK);
     let rid3 = run_id_of(&s3);
     let scope3 = scope_of(&rid3);
     let tok3 = s3.body["run_token"].as_str().expect("token").to_string();
-    let tok_can_v1 = c
-        .post("/v1/workflows/cancel", json!({"run_token": tok3}))
-        .await;
-    assert_eq!(tok_can_v1.status, StatusCode::OK, "{}", tok_can_v1.body);
-    assert!(h.state.idem.terminal(&scope3).expect("term").is_some());
-    assert_eq!(h.state.idem.cancel_meta(&scope3), Ok(None));
-
+    let claims3 = h
+        .state
+        .engine
+        .tokens()
+        .open_unchecked_expiry(&tok3)
+        .expect("open v1");
+    let inst3 = claims3
+        .cell
+        .as_ref()
+        .expect("cursor")
+        .elsa_instance_id
+        .clone();
     pools.desktop.fail_next_with_body(
         200,
         json!({
-            "elsa_instance_id": format!("inst-{rid3}"),
+            "elsa_instance_id": inst3,
             "bookmark_token": format!("done-{rid3}"),
-            "workflow_version": "1",
-            "pack_version": "1",
+            "workflow_version": claims3.workflow_version,
+            "pack_version": claims3.pack_version,
             "decision": {
                 "kind": "halt",
                 "body": {
@@ -1918,6 +1922,13 @@ async fn cancel_by_id_race_with_step_and_token_cancel_preserves_actions_and_eras
             "done_actions": ["commit"]
         }),
     );
+    let tok_can_v1 = c
+        .post("/v1/workflows/cancel", json!({"run_token": tok3}))
+        .await;
+    assert_eq!(tok_can_v1.status, StatusCode::OK, "{}", tok_can_v1.body);
+    assert!(h.state.idem.terminal(&scope3).expect("term").is_some());
+    assert!(h.state.idem.cancel_meta(&scope3).expect("meta").is_some());
+
     let rep_v1 = c
         .post("/v1/workflows/open/cancel", json!({"run_id": rid3}))
         .await;
@@ -2402,4 +2413,564 @@ async fn start_request_id_reuse_after_expiry_creates_one_new_run_and_erases_clea
         "seat erase must remove both runs and the cached start answer: {:?}",
         mock.key_names()
     );
+}
+
+struct RunMarkPause {
+    scope: [u8; 16],
+    enter: Arc<Barrier>,
+    release: Arc<Barrier>,
+}
+
+/// Wrapper that pauses a single `run_mark` call for a target scope so a test
+/// can interleave a racing terminal proof claim between `head_and_terminal`
+/// and `run_mark`.
+struct PausedRunMarkStore {
+    inner: Arc<dyn IdempotencyStore>,
+    pause: std::sync::Mutex<Option<RunMarkPause>>,
+}
+
+impl PausedRunMarkStore {
+    fn new(inner: Arc<dyn IdempotencyStore>) -> Self {
+        Self {
+            inner,
+            pause: std::sync::Mutex::new(None),
+        }
+    }
+
+    fn arm(&self, scope: [u8; 16]) -> (Arc<Barrier>, Arc<Barrier>) {
+        let enter = Arc::new(Barrier::new(2));
+        let release = Arc::new(Barrier::new(2));
+        *self.pause.lock().expect("lock") = Some(RunMarkPause {
+            scope,
+            enter: enter.clone(),
+            release: release.clone(),
+        });
+        (enter, release)
+    }
+}
+
+impl IdempotencyStore for PausedRunMarkStore {
+    fn lookup(&self, key: &IdemKey, fingerprint: &[u8; 32], now_ms: u64) -> IdemOutcome {
+        self.inner.lookup(key, fingerprint, now_ms)
+    }
+
+    fn store_at(
+        &self,
+        key: IdemKey,
+        fingerprint: [u8; 32],
+        body: Arc<[u8]>,
+        position: PositionWrite<'_>,
+        now_ms: u64,
+    ) -> IdemOutcome {
+        self.inner
+            .store_at(key, fingerprint, body, position, now_ms)
+    }
+
+    fn store_at_for_seat(
+        &self,
+        key: IdemKey,
+        fingerprint: [u8; 32],
+        body: Arc<[u8]>,
+        position: PositionWrite<'_>,
+        owner: RunOwner<'_>,
+        now_ms: u64,
+    ) -> IdemOutcome {
+        self.inner
+            .store_at_for_seat(key, fingerprint, body, position, owner, now_ms)
+    }
+
+    fn high_water(
+        &self,
+        scope: &[u8; 16],
+        now_ms: u64,
+    ) -> Result<Option<u32>, tamma_brain_core::store::StoreUnavailable> {
+        self.inner.high_water(scope, now_ms)
+    }
+
+    fn run_mark(
+        &self,
+        scope: &[u8; 16],
+        now_ms: u64,
+    ) -> Result<tamma_brain_core::store::RunMark, tamma_brain_core::store::StoreUnavailable> {
+        let maybe = {
+            let mut g = self.pause.lock().expect("lock");
+            if g.as_ref().is_some_and(|p| p.scope == *scope) {
+                g.take()
+            } else {
+                None
+            }
+        };
+        if let Some(p) = maybe {
+            p.enter.wait();
+            p.release.wait();
+        }
+        self.inner.run_mark(scope, now_ms)
+    }
+
+    fn clear_positions(
+        &self,
+        scopes: &[[u8; 16]],
+    ) -> Result<(), tamma_brain_core::store::StoreUnavailable> {
+        self.inner.clear_positions(scopes)
+    }
+
+    fn head(
+        &self,
+        scope: &[u8; 16],
+    ) -> Result<Option<tamma_brain_core::store::RunHead>, tamma_brain_core::store::StoreUnavailable>
+    {
+        self.inner.head(scope)
+    }
+
+    fn head_note(
+        &self,
+        scope: &[u8; 16],
+        token: &str,
+        since_ms: u64,
+    ) -> Result<bool, tamma_brain_core::store::StoreUnavailable> {
+        self.inner.head_note(scope, token, since_ms)
+    }
+
+    fn head_start_for_seat(
+        &self,
+        scope: &[u8; 16],
+        token: &str,
+        since_ms: u64,
+        owner: RunOwner<'_>,
+    ) -> Result<bool, tamma_brain_core::store::StoreUnavailable> {
+        self.inner
+            .head_start_for_seat(scope, token, since_ms, owner)
+    }
+
+    fn head_note_for_seat(
+        &self,
+        scope: &[u8; 16],
+        token: &str,
+        since_ms: u64,
+        owner: RunOwner<'_>,
+    ) -> Result<bool, tamma_brain_core::store::StoreUnavailable> {
+        self.inner.head_note_for_seat(scope, token, since_ms, owner)
+    }
+
+    fn head_renew(
+        &self,
+        scope: &[u8; 16],
+        token: &str,
+        since_ms: u64,
+    ) -> Result<bool, tamma_brain_core::store::StoreUnavailable> {
+        self.inner.head_renew(scope, token, since_ms)
+    }
+
+    fn head_renew_for_seat(
+        &self,
+        scope: &[u8; 16],
+        token: &str,
+        since_ms: u64,
+        owner: RunOwner<'_>,
+    ) -> Result<bool, tamma_brain_core::store::StoreUnavailable> {
+        self.inner
+            .head_renew_for_seat(scope, token, since_ms, owner)
+    }
+
+    fn head_raise(
+        &self,
+        scope: &[u8; 16],
+        since_ms: u64,
+    ) -> Result<(), tamma_brain_core::store::StoreUnavailable> {
+        self.inner.head_raise(scope, since_ms)
+    }
+
+    fn head_raise_for_seat(
+        &self,
+        scope: &[u8; 16],
+        since_ms: u64,
+        owner: RunOwner<'_>,
+    ) -> Result<(), tamma_brain_core::store::StoreUnavailable> {
+        self.inner.head_raise_for_seat(scope, since_ms, owner)
+    }
+
+    fn head_drop(&self, scope: &[u8; 16]) -> Result<(), tamma_brain_core::store::StoreUnavailable> {
+        self.inner.head_drop(scope)
+    }
+
+    fn purge_expired(&self, now_ms: u64) -> usize {
+        self.inner.purge_expired(now_ms)
+    }
+
+    fn terminal(
+        &self,
+        scope: &[u8; 16],
+    ) -> Result<Option<Arc<[u8]>>, tamma_brain_core::store::StoreUnavailable> {
+        self.inner.terminal(scope)
+    }
+
+    fn claim_terminal(
+        &self,
+        scope: &[u8; 16],
+        record: Arc<[u8]>,
+    ) -> Result<Arc<[u8]>, tamma_brain_core::store::StoreUnavailable> {
+        self.inner.claim_terminal(scope, record)
+    }
+
+    fn claim_terminal_for_seat(
+        &self,
+        scope: &[u8; 16],
+        record: Arc<[u8]>,
+        owner: RunOwner<'_>,
+        now_ms: u64,
+    ) -> Result<Option<Arc<[u8]>>, tamma_brain_core::store::StoreUnavailable> {
+        self.inner
+            .claim_terminal_for_seat(scope, record, owner, now_ms)
+    }
+
+    fn claim_terminal_with_cancel_meta(
+        &self,
+        scope: &[u8; 16],
+        record: Arc<[u8]>,
+        cancel_meta: Option<Arc<[u8]>>,
+        owner: RunOwner<'_>,
+        now_ms: u64,
+    ) -> Result<Option<Arc<[u8]>>, tamma_brain_core::store::StoreUnavailable> {
+        self.inner
+            .claim_terminal_with_cancel_meta(scope, record, cancel_meta, owner, now_ms)
+    }
+
+    fn head_and_terminal(
+        &self,
+        scope: &[u8; 16],
+    ) -> Result<tamma_brain_core::store::HeadAndTerminal, tamma_brain_core::store::StoreUnavailable>
+    {
+        self.inner.head_and_terminal(scope)
+    }
+
+    fn close_root(
+        &self,
+        owner: RunOwner<'_>,
+        now_ms: u64,
+    ) -> Result<(), tamma_brain_core::store::StoreUnavailable> {
+        self.inner.close_root(owner, now_ms)
+    }
+
+    fn cancel_meta(
+        &self,
+        scope: &[u8; 16],
+    ) -> Result<Option<Arc<[u8]>>, tamma_brain_core::store::StoreUnavailable> {
+        self.inner.cancel_meta(scope)
+    }
+
+    fn close_root_with_cancel_meta(
+        &self,
+        owner: RunOwner<'_>,
+        meta: Arc<[u8]>,
+        now_ms: u64,
+    ) -> Result<(), tamma_brain_core::store::StoreUnavailable> {
+        self.inner.close_root_with_cancel_meta(owner, meta, now_ms)
+    }
+
+    fn erase_seat_runs(
+        &self,
+        tenant: &str,
+        seat: &str,
+    ) -> Result<
+        tamma_brain_core::store::SeatRunEraseReport,
+        tamma_brain_core::store::StoreUnavailable,
+    > {
+        self.inner.erase_seat_runs(tenant, seat)
+    }
+
+    fn commit_continue(
+        &self,
+        owner: RunOwner<'_>,
+        since_ms: u64,
+        position: Option<tamma_brain_core::store::ContinuePosition<'_>>,
+        renews: &[tamma_brain_core::store::ContinueHeadRenew<'_>],
+        raises: &[tamma_brain_core::store::ContinueHeadRaise],
+        now_ms: u64,
+    ) -> Result<
+        tamma_brain_core::store::ContinueCommitOutcome,
+        tamma_brain_core::store::StoreUnavailable,
+    > {
+        self.inner
+            .commit_continue(owner, since_ms, position, renews, raises, now_ms)
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn cancel_by_id_race_paused_at_run_mark_saves_cancel_meta_in_both_stores() {
+    for use_redis in [false, true] {
+        let mock = use_redis.then(|| MockRedis::start().expect("mock"));
+        let inner: Arc<dyn IdempotencyStore> = match mock.as_ref() {
+            Some(m) => redis_stores(&m.url(), DEFAULT_TERMINAL_TTL_MS).idempotency,
+            None => Arc::new(InMemoryIdempotencyStore::with_high_water_ttl(1_000, 1_000)),
+        };
+        let paused = Arc::new(PausedRunMarkStore::new(inner.clone()));
+        let pools = cell::Pools::start();
+        let h = Arc::new(Harness::with(Options {
+            idempotency: Some(paused.clone()),
+            pools: Some(pools.clone()),
+            ..Options::default()
+        }));
+        let c = h.client("tenant-race", "seat-race").await;
+
+        // Start a v2 run and advance past step 1 (so step_seq == 2, pos exists).
+        let s = c.start_v2("sample-main").await;
+        assert_eq!(s.status, StatusCode::OK, "{}", s.body);
+        let rid = run_id_of(&s);
+        let scope = scope_of(&rid);
+        let mut cur = Cursor::from_start(&s);
+        let (d, step_resp) = cur.step(&c, receipt(&["plan"])).await;
+        assert_eq!(d, "execute", "{}", step_resp.body);
+        let step_tok = cur.run_token.as_str().expect("token").to_string();
+        let claims = h
+            .state
+            .engine
+            .tokens()
+            .open_unchecked_expiry(&step_tok)
+            .expect("open");
+        let inst = claims
+            .cell
+            .as_ref()
+            .expect("cursor")
+            .elsa_instance_id
+            .clone();
+
+        // Expire the high-water mark so `run_mark` returns `high_water: None`
+        // once the racing terminal claim deletes `pos`.
+        if let Some(m) = mock.as_ref() {
+            let hwm_key = m
+                .key_names()
+                .into_iter()
+                .find(|k| k.contains(":hwm:"))
+                .expect("hwm key");
+            m.expire_now(&hwm_key);
+        } else {
+            h.advance(2_000);
+        }
+
+        // Stub the cell for cancel-by-id with action lists.
+        pools.desktop.fail_next_with_body(
+            200,
+            json!({
+                "elsa_instance_id": inst,
+                "bookmark_token": format!("done-{rid}"),
+                "workflow_version": claims.workflow_version,
+                "pack_version": claims.pack_version,
+                "decision": {
+                    "kind": "halt",
+                    "body": {
+                        "code": "cancelled",
+                        "message": "cancelled by user",
+                        "open_actions": ["merge_pull_request"]
+                    }
+                },
+                "ended_by_cell": true,
+                "done_actions": ["push"]
+            }),
+        );
+
+        let (enter, release) = paused.arm(scope);
+        let req_body = json!({"run_id": rid});
+        let cancel_task = tokio::spawn({
+            let h = h.clone();
+            let dev_id = c.device_id.clone();
+            let device = c.device.clone();
+            let bearer = c.bearer.clone();
+            async move {
+                let c2 = Client {
+                    h: &h,
+                    device_id: dev_id,
+                    device,
+                    bearer,
+                };
+                c2.post("/v1/workflows/open/cancel", req_body).await
+            }
+        });
+
+        // Wait until cancel-by-id has read `head_and_terminal` (seeing no term)
+        // and paused right inside `run_mark`.
+        tokio::task::spawn_blocking(move || enter.wait())
+            .await
+            .expect("enter");
+
+        // While paused, simulate a racing terminal proof claim that writes `term`
+        // and deletes `pos` without writing `cancel_meta`.
+        let fake_term = serde_json::to_vec(&json!({
+            "protocol_version": "v2",
+            "run_id": rid,
+            "run_token": step_tok,
+            "workflow_version": claims.workflow_version,
+            "pack_version": claims.pack_version,
+            "decision": {
+                "kind": "halt",
+                "body": {
+                    "code": "cancelled",
+                    "message": "cancelled by user",
+                    "open_actions": ["merge_pull_request"]
+                }
+            }
+        }))
+        .expect("json");
+        inner
+            .claim_terminal_for_seat(
+                &scope,
+                Arc::from(fake_term),
+                RunOwner {
+                    tenant: "tenant-race",
+                    seat: "seat-race",
+                    root_scope: scope,
+                    is_root: true,
+                },
+                h.now(),
+            )
+            .expect("racing claim_terminal");
+        assert_eq!(inner.cancel_meta(&scope), Ok(None));
+
+        // Release `run_mark` -> returns (None, None) -> !newest -> reads winning
+        // proof and MUST save `cancel_meta` before returning.
+        tokio::task::spawn_blocking(move || release.wait())
+            .await
+            .expect("release");
+
+        let first = cancel_task.await.expect("cancel_task");
+        assert_eq!(
+            first.status,
+            StatusCode::OK,
+            "use_redis={use_redis}: {}",
+            first.body
+        );
+        assert_eq!(first.body["outcome"], "cancelled");
+        assert_eq!(first.body["done_actions"], json!(["push"]));
+        assert_eq!(first.body["open_actions"], json!(["merge_pull_request"]));
+
+        // Now make the cell unavailable and repeat cancel-by-id: must still
+        // return 200 with the exact same outcome and action lists from cancel_meta.
+        pools.desktop.fail_next_with(503);
+        let repeat = c
+            .post("/v1/workflows/open/cancel", json!({"run_id": rid}))
+            .await;
+        assert_eq!(
+            repeat.status,
+            StatusCode::OK,
+            "use_redis={use_redis}: repeat must serve stored cancel_meta: {}",
+            repeat.body
+        );
+        assert_eq!(repeat.body["outcome"], "cancelled");
+        assert_eq!(repeat.body["done_actions"], json!(["push"]));
+        assert_eq!(repeat.body["open_actions"], json!(["merge_pull_request"]));
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cancel_v1_token_cancel_and_409_instance_finished_preserve_specific_proof_details() {
+    let mock = MockRedis::start().expect("mock");
+    let pools = cell::Pools::start();
+    let h = Harness::with(Options {
+        redis: Some(redis_stores(&mock.url(), DEFAULT_TERMINAL_TTL_MS)),
+        pools: Some(pools.clone()),
+        ..Options::default()
+    });
+    let c = h.client("tenant-q5", "seat-q5").await;
+
+    // 1. v1 cancellation via token `/v1/workflows/cancel` maps the public proof
+    // to `policy_violation`, but records the original `cancelled` outcome and
+    // actions in `cancel_meta` so cancel-by-id returns `cancelled` even after
+    // the cell no longer has the run (404).
+    let s1 = c.start("sample-main").await;
+    assert_eq!(s1.status, StatusCode::OK, "{}", s1.body);
+    let rid1 = run_id_of(&s1);
+    let tok1 = s1.body["run_token"].as_str().expect("tok").to_string();
+    let claims1 = h
+        .state
+        .engine
+        .tokens()
+        .open_unchecked_expiry(&tok1)
+        .expect("open v1");
+    let inst1 = claims1
+        .cell
+        .as_ref()
+        .expect("cursor")
+        .elsa_instance_id
+        .clone();
+    pools.desktop.fail_next_with_body(
+        200,
+        json!({
+            "elsa_instance_id": inst1,
+            "bookmark_token": format!("done-{rid1}"),
+            "workflow_version": claims1.workflow_version,
+            "pack_version": claims1.pack_version,
+            "decision": {
+                "kind": "halt",
+                "body": {
+                    "code": "cancelled",
+                    "message": "cancelled by user",
+                    "open_actions": ["open_pr"]
+                }
+            },
+            "ended_by_cell": true,
+            "done_actions": ["commit"]
+        }),
+    );
+    let tok_can = c
+        .post("/v1/workflows/cancel", json!({"run_token": tok1}))
+        .await;
+    assert_eq!(tok_can.status, StatusCode::OK, "{}", tok_can.body);
+    assert_eq!(
+        tok_can.body["decision"]["body"]["code"], "policy_violation",
+        "v1 public proof keeps policy_violation wire mapping"
+    );
+
+    // Even if the cell forgets the run, cancel-by-id returns `cancelled`, not
+    // `already_ended / policy_violation`.
+    let can_by_id1 = c
+        .post("/v1/workflows/open/cancel", json!({"run_id": rid1}))
+        .await;
+    assert_eq!(can_by_id1.status, StatusCode::OK, "{}", can_by_id1.body);
+    assert_eq!(can_by_id1.body["outcome"], "cancelled");
+    assert_eq!(can_by_id1.body["done_actions"], json!(["commit"]));
+    assert_eq!(can_by_id1.body["open_actions"], json!(["open_pr"]));
+
+    // 2. A run already has a specific stored proof (`completed`, no cancel_meta).
+    // When the cell answers `409 instance_finished`, cancel-by-id preserves the
+    // stored proof's `ended: "completed"` instead of saving an empty
+    // `already_ended` summary.
+    let s2 = c.start_v2("sample-main").await;
+    assert_eq!(s2.status, StatusCode::OK, "{}", s2.body);
+    let rid2 = run_id_of(&s2);
+    let scope2 = scope_of(&rid2);
+    let mut cur2 = Cursor::from_start(&s2);
+    let (d2a, _) = cur2.step(&c, receipt(&["plan"])).await;
+    assert_eq!(d2a, "execute");
+    let (d2b, _) = cur2.step(&c, receipt(&["patch"])).await;
+    assert_eq!(d2b, "complete");
+    assert!(h.state.idem.terminal(&scope2).expect("term").is_some());
+    assert_eq!(h.state.idem.cancel_meta(&scope2), Ok(None));
+
+    pools.desktop.fail_next_with_body(
+        409,
+        json!({"code": "instance_finished", "message": "already finished"}),
+    );
+    let can_by_id2 = c
+        .post("/v1/workflows/open/cancel", json!({"run_id": rid2}))
+        .await;
+    assert_eq!(can_by_id2.status, StatusCode::OK, "{}", can_by_id2.body);
+    assert_eq!(can_by_id2.body["outcome"], "already_ended");
+    assert_eq!(
+        can_by_id2.body["ended"], "complete",
+        "409 instance_finished must keep stored proof's ended detail: {}",
+        can_by_id2.body
+    );
+
+    // Repeat with cell unavailable: served from cancel_meta with `ended: "complete"`.
+    pools.desktop.fail_next_with(503);
+    let can_by_id2_rep = c
+        .post("/v1/workflows/open/cancel", json!({"run_id": rid2}))
+        .await;
+    assert_eq!(
+        can_by_id2_rep.status,
+        StatusCode::OK,
+        "{}",
+        can_by_id2_rep.body
+    );
+    assert_eq!(can_by_id2_rep.body["outcome"], "already_ended");
+    assert_eq!(can_by_id2_rep.body["ended"], "complete");
 }

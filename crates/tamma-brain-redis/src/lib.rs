@@ -159,6 +159,11 @@ impl RedisShared {
     pub fn root_close_script_hash(&self) -> &str {
         self.root_close.get_hash()
     }
+
+    /// SHA-1 hash of the `erase_root` Lua script (for targeted failure injection in tests).
+    pub fn erase_root_script_hash(&self) -> &str {
+        self.erase_root.get_hash()
+    }
 }
 
 /// Decode a `{status, optional bulk}` script reply.
@@ -406,7 +411,7 @@ impl RedisIdempotencyStore {
         });
         match res {
             Ok((0, _)) => IdemOutcome::Miss,
-            Ok((1, Some(stored))) => Self::classify(&stored, &fingerprint),
+            Ok((1, Some(stored))) => Self::classify(&stored, &fingerprint, key.step_seq == 0),
             Ok((2, _)) => IdemOutcome::Conflict,
             Ok((3, Some(record))) => IdemOutcome::Hit(Arc::from(record)),
             Ok((4, _)) => IdemOutcome::SeatErased,
@@ -723,27 +728,29 @@ impl RedisIdempotencyStore {
         Ok(report)
     }
 
-    /// Compare a stored `fingerprint ‖ body` against `fingerprint`.
-    fn classify(stored: &[u8], fingerprint: &[u8; 32]) -> IdemOutcome {
+    /// Compare a stored idempotency value against `fingerprint`.
+    ///
+    /// Seat-indexed request-id entries (`step_seq == 0`) are prefixed with
+    /// [`scripts::REQUEST_ID_OWNER_TAG`] followed by `fingerprint || root_hex || body`.
+    /// Untagged entries (step-advancing keys and older request-id entries) hold
+    /// `fingerprint || body` and are returned unchanged.
+    fn classify(stored: &[u8], fingerprint: &[u8; 32], is_request_id: bool) -> IdemOutcome {
+        let tag = scripts::REQUEST_ID_OWNER_TAG;
+        if is_request_id && stored.len() >= tag.len() + FP_LEN + 32 && stored.starts_with(tag) {
+            let after_tag = &stored[tag.len()..];
+            let (fp, rest) = after_tag.split_at(FP_LEN);
+            if !ct_eq(fp, fingerprint) {
+                return IdemOutcome::Conflict;
+            }
+            return IdemOutcome::Hit(Arc::from(&rest[32..]));
+        }
         if stored.len() < FP_LEN {
             return IdemOutcome::Conflict;
         }
-        let (fp, rest) = stored.split_at(FP_LEN);
+        let (fp, body) = stored.split_at(FP_LEN);
         if !ct_eq(fp, fingerprint) {
             return IdemOutcome::Conflict;
         }
-        // Request-id cached entries (`step_seq == 0`) embed their 32-byte
-        // lowercase hex owning root scope immediately before the JSON body.
-        let body = if rest.len() >= 33
-            && rest[..32]
-                .iter()
-                .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
-            && rest[32] == b'{'
-        {
-            &rest[32..]
-        } else {
-            rest
-        };
         IdemOutcome::Hit(Arc::from(body))
     }
 }
@@ -757,7 +764,7 @@ impl IdempotencyStore for RedisIdempotencyStore {
             .with_conn(|c| redis::cmd("GET").arg(&rk).query::<Option<Vec<u8>>>(c))
         {
             Ok(None) => IdemOutcome::Miss,
-            Ok(Some(stored)) => Self::classify(&stored, fingerprint),
+            Ok(Some(stored)) => Self::classify(&stored, fingerprint, key.step_seq == 0),
             Err(e) => {
                 log_err("idempotency.lookup", &e);
                 IdemOutcome::Unavailable
@@ -1148,39 +1155,25 @@ impl IdempotencyStore for RedisIdempotencyStore {
                         non_owner_members.push(m);
                     }
                 }
-                let final_members: Vec<String> = if non_owner_members.len() + owner_members.len()
-                    <= DEL_BATCH
-                {
-                    non_owner_members.extend(owner_members);
-                    non_owner_members
-                } else {
-                    // Phase 1: delete non-owner members in chunks, removing
-                    // each deleted member from `root_keys` in the same script
-                    // while every `scope_owner` key stays intact for retries.
-                    for part in non_owner_members.chunks(DEL_BATCH) {
-                        let n: i64 = sh
-                            .pool
-                            .with_conn(|c| {
-                                let mut inv = sh.erase_chunk.prepare_invoke();
-                                inv.key(&seat_runs_key).key(&rk);
-                                for m in part {
-                                    inv.key(m);
-                                }
-                                inv.arg(root_hex).arg(prefix).arg("members").invoke(c)
-                            })
-                            .map_err(|e| {
-                                log_err("idempotency.erase_seat_runs.erase_chunk_members", &e);
-                                StoreUnavailable
-                            })?;
-                        report.keys_deleted += usize::try_from(n).unwrap_or(0);
-                    }
-                    // Phase 2: zero non-owner members remain in `root_keys`.
-                    // Delete excess `scope_owner` keys in chunks (also
-                    // removing them from `root_keys`), keeping the final
-                    // <= DEL_BATCH chunk for `erase_root`.
-                    while owner_members.len() > DEL_BATCH {
-                        let tail = owner_members.split_off(DEL_BATCH);
-                        for part in tail.chunks(DEL_BATCH) {
+                let final_members: Vec<String> =
+                    if non_owner_members.len() + owner_members.len() <= DEL_BATCH {
+                        non_owner_members.extend(owner_members);
+                        non_owner_members
+                    } else {
+                        // When there are no scope_owner keys, keep the final <= DEL_BATCH
+                        // non-owner batch for `erase_root` so Phase 1 never empties
+                        // `root_keys` while the root is still listed in `seat_open`.
+                        let reserved_non_owners = if owner_members.is_empty() {
+                            let keep = non_owner_members.len().min(DEL_BATCH);
+                            non_owner_members.split_off(non_owner_members.len() - keep)
+                        } else {
+                            Vec::new()
+                        };
+                        // Phase 1: delete non-owner members in chunks, removing
+                        // each deleted member from `root_keys` in the same script
+                        // while every `scope_owner` key (or reserved final batch)
+                        // stays intact for retries.
+                        for part in non_owner_members.chunks(DEL_BATCH) {
                             let n: i64 = sh
                                 .pool
                                 .with_conn(|c| {
@@ -1189,17 +1182,47 @@ impl IdempotencyStore for RedisIdempotencyStore {
                                     for m in part {
                                         inv.key(m);
                                     }
-                                    inv.arg(root_hex).arg(prefix).arg("owners").invoke(c)
+                                    inv.arg(root_hex).arg(prefix).arg("members").invoke(c)
                                 })
                                 .map_err(|e| {
-                                    log_err("idempotency.erase_seat_runs.erase_chunk_owners", &e);
+                                    log_err("idempotency.erase_seat_runs.erase_chunk_members", &e);
                                     StoreUnavailable
                                 })?;
                             report.keys_deleted += usize::try_from(n).unwrap_or(0);
                         }
-                    }
-                    owner_members
-                };
+                        // Phase 2: zero non-owner members remain outside `final_members`.
+                        // Delete excess `scope_owner` keys in chunks (also removing
+                        // them from `root_keys`), keeping the final <= DEL_BATCH
+                        // chunk for `erase_root`.
+                        if !owner_members.is_empty() {
+                            while owner_members.len() > DEL_BATCH {
+                                let tail = owner_members.split_off(DEL_BATCH);
+                                for part in tail.chunks(DEL_BATCH) {
+                                    let n: i64 = sh
+                                        .pool
+                                        .with_conn(|c| {
+                                            let mut inv = sh.erase_chunk.prepare_invoke();
+                                            inv.key(&seat_runs_key).key(&rk);
+                                            for m in part {
+                                                inv.key(m);
+                                            }
+                                            inv.arg(root_hex).arg(prefix).arg("owners").invoke(c)
+                                        })
+                                        .map_err(|e| {
+                                            log_err(
+                                                "idempotency.erase_seat_runs.erase_chunk_owners",
+                                                &e,
+                                            );
+                                            StoreUnavailable
+                                        })?;
+                                    report.keys_deleted += usize::try_from(n).unwrap_or(0);
+                                }
+                            }
+                            owner_members
+                        } else {
+                            reserved_non_owners
+                        }
+                    };
                 let n: i64 = sh
                     .pool
                     .with_conn(|c| {

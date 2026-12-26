@@ -5,6 +5,10 @@
 //! keys) are **not** done in Lua: the scripts return the stored value and the
 //! client compares it in constant time.
 
+/// Format tag prepended to seat-indexed request-id (`step_seq == 0`) cached
+/// idempotency values: `tag (8) || fingerprint (32) || root_hex (32) || body`.
+pub const REQUEST_ID_OWNER_TAG: &[u8; 8] = b"tbidem1\0";
+
 /// Shared Lua root-lifecycle policy concatenated into every run-write and
 /// root-close script so open vs. closed deadline rules live in one place:
 ///
@@ -126,10 +130,10 @@ local function classify_member_for_root(seat_runs, prefix, root_hex, key)
     if not val then
       return 'skip'
     end
-    if string.len(val) < 64 then
+    if string.len(val) < 72 or string.sub(val, 1, 8) ~= 'tbidem1\0' then
       error('ERR unreadable idem entry')
     end
-    local entry_root = string.sub(val, 33, 64)
+    local entry_root = string.sub(val, 41, 72)
     if not is_hex32(entry_root) then
       error('ERR unreadable idem entry owner')
     end
@@ -285,10 +289,11 @@ return {redis.call('GET', KEYS[1]), redis.call('GET', KEYS[2])}
 ///   hex, `ARGV[13]` `1` iff this run is a root (`0` for children)
 ///
 /// Returns `{0}` when claimed and inserted, `{1, stored}` when this exact entry
-/// already exists (`stored` = `fingerprint ‖ body`), `{2}` when another
-/// operation already claimed `(run_id, step_seq)` (or a higher step),
-/// `{3, record}` when the run already has a terminal record, or `{4}` when the
-/// seat is under erasure.
+/// already exists. Stored values contain a format tag, the fingerprint, the
+/// owning root hex for seat-indexed request IDs, and the response body.
+/// Returns `{2}` when another operation already claimed `(run_id, step_seq)`
+/// (or a higher step), `{3, record}` when the run already has a terminal
+/// record, or `{4}` when the seat is under erasure.
 pub fn idem_store_script() -> String {
     format!(
         "{LUA_ROOT_POLICY}{}",
@@ -374,11 +379,11 @@ if ARGV[5] == '1' then
   end
   return {0}
 end
--- Request-id entry (step_seq == 0): embed owning root_hex inside the cached
--- value so ownership expires with the 15-minute entry rather than living in a
--- separate long-lived scope_owner key.
+-- Request-id entry (step_seq == 0): prepend an explicit format tag and embed
+-- owning root_hex inside the cached value so ownership expires with the
+-- 15-minute entry rather than living in a separate long-lived scope_owner key.
 if KEYS[6] and KEYS[7] and ARGV[12] and ARGV[12] ~= '' then
-  redis.call('SET', KEYS[1], ARGV[1] .. ARGV[12] .. ARGV[2], 'PX', entry_ttl)
+  redis.call('SET', KEYS[1], 'tbidem1\0' .. ARGV[1] .. ARGV[12] .. ARGV[2], 'PX', entry_ttl)
   redis.call('SADD', KEYS[7], KEYS[1])
   index_root_open_or_closed(KEYS[6], KEYS[8], KEYS[7], ARGV[12], rem)
 else
@@ -435,13 +440,16 @@ end
 if KEYS[5] and KEYS[5] ~= '' and rem == -2 then
   return false
 end
--- Validate scope ownership and existing root_keys members BEFORE the first write.
+-- Validate scope ownership, existing root_keys members, and cancel_meta type
+-- BEFORE the first write.
 if KEYS[4] and KEYS[5] and ARGV[4] and ARGV[4] ~= '' then
   check_scope_owner_before_write(ARGV[6], ARGV[4], KEYS[1])
 end
 if is_root and KEYS[4] and KEYS[5] and ARGV[4] and ARGV[4] ~= '' and rem == -1 then
   validate_root_members(KEYS[4], KEYS[5], ARGV[6], ARGV[4])
 end
+local has_meta = KEYS[7] and KEYS[7] ~= '' and ARGV[7] and ARGV[7] ~= ''
+local cur_meta = has_meta and redis.call('GET', KEYS[7]) or false
 local term_ttl = is_root and clamp_ttl(tonumber(ARGV[2]), rem) or clamp_ttl(0, rem)
 if term_ttl > 0 then
   redis.call('SET', KEYS[1], ARGV[1], 'PX', term_ttl)
@@ -449,14 +457,12 @@ else
   redis.call('SET', KEYS[1], ARGV[1])
 end
 redis.call('DEL', KEYS[2])
-if KEYS[7] and KEYS[7] ~= '' and ARGV[7] and ARGV[7] ~= '' then
-  if not redis.call('GET', KEYS[7]) then
-    local meta_ttl = clamp_ttl(tonumber(ARGV[2]), rem)
-    if meta_ttl > 0 then
-      redis.call('SET', KEYS[7], ARGV[7], 'PX', meta_ttl)
-      if KEYS[5] and KEYS[5] ~= '' then
-        redis.call('SADD', KEYS[5], KEYS[7])
-      end
+if has_meta and not cur_meta then
+  local meta_ttl = clamp_ttl(tonumber(ARGV[2]), rem)
+  if meta_ttl > 0 then
+    redis.call('SET', KEYS[7], ARGV[7], 'PX', meta_ttl)
+    if KEYS[5] and KEYS[5] ~= '' then
+      redis.call('SADD', KEYS[5], KEYS[7])
     end
   end
 end
