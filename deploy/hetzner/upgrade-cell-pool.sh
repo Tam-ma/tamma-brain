@@ -362,7 +362,7 @@ fi
 
 # Before starting new cells on upgrade (pool stopped, backup kept): check for non-Brain or disabled-Brain unfinished runs.
 if [ "$MOVE_ACTION" = "upgrade" ] && [ "$PHASE" != "reopening" ]; then
-  t0=$SECONDS; nb_v="unknown" db_v="unknown" unexp_reason=""
+  t0=$SECONDS; nb_v="unknown" db_v="unknown" unexp_reason="" nb_defs="" db_defs=""
   if [ -f "$UNEXPECTED_RUNS_SCRIPT" ]; then
     unexp_err="${STATE_DIR}/.unexp-err.$$"; : > "$unexp_err"
     if [ -n "${COMPOSE_PROJECT:-}" ]; then unexp_out="$(COMPOSE_PROJECT_NAME="$COMPOSE_PROJECT" bash "$UNEXPECTED_RUNS_SCRIPT" "$COMPOSE_FILE" "$POOL" 2>"$unexp_err" 9>&-)" || true
@@ -372,9 +372,13 @@ if [ "$MOVE_ACTION" = "upgrade" ] && [ "$PHASE" != "reopening" ]; then
     rm -f "$unexp_err"
     nb_v="$(sed -nE "s/^unexpected runs \(non-brain\): ${POOL} (none|some|unknown)$/\1/p" <<<"$unexp_out" | head -n1)"; [ -n "$nb_v" ] || nb_v="unknown"
     db_v="$(sed -nE "s/^unexpected runs \(disabled-brain\): ${POOL} (none|some|unknown)$/\1/p" <<<"$unexp_out" | head -n1)"; [ -n "$db_v" ] || db_v="unknown"
+    nb_defs="$(sed -nE "s/^unexpected runs \(non-brain\) definitions: ${POOL} ([a-z0-9._,<>-]+)$/\1/p" <<<"$unexp_out" | head -n1)"
+    db_defs="$(sed -nE "s/^unexpected runs \(disabled-brain\) definitions: ${POOL} ([a-z0-9._,<>-]+)$/\1/p" <<<"$unexp_out" | head -n1)"
   fi
   echo "unexpected runs (non-brain): ${POOL} ${nb_v}"
+  if [ "$nb_v" = "some" ] && [ -n "$nb_defs" ]; then echo "unexpected runs (non-brain) definitions: ${POOL} ${nb_defs}"; fi
   echo "unexpected runs (disabled-brain): ${POOL} ${db_v}"
+  if [ "$db_v" = "some" ] && [ -n "$db_defs" ]; then echo "unexpected runs (disabled-brain) definitions: ${POOL} ${db_defs}"; fi
   if [ -n "$unexp_reason" ] && { [ "$nb_v" = "unknown" ] || [ "$db_v" = "unknown" ]; }; then echo "$unexp_reason"; fi
   t_check=$((SECONDS - t0))
   if [ "$nb_v" != "none" ] || [ "$db_v" != "none" ]; then

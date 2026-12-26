@@ -558,12 +558,13 @@ INSERT INTO "Elsa"."WorkflowInstances" SELECT * FROM _tpl;
 SQL
 rc=0; unexp_a="$(run_wrapper "rehearsal-unexp-a" upgrade "$NEW_TAG" 0 2>&1)" || rc=$?
 if [ "$rc" -eq 0 ] || ! grep -q '^unexpected runs (non-brain): desktop some$' <<<"$unexp_a" \
+   || ! grep -q '^unexpected runs (non-brain) definitions: desktop create-issues$' <<<"$unexp_a" \
    || ! grep -q '^unexpected runs (disabled-brain): desktop none$' <<<"$unexp_a" \
    || ! grep -q 'pool_upgrade_accept_unexpected_runs=true' <<<"$unexp_a"; then
   echo "::error::unexpected non-brain drill did not fail closed as expected" >&2; exit 1
 fi
-if grep -qE 'create-issues|drill-nonbrain-1' <<<"$unexp_a"; then
-  echo "::error::public log leaked non-brain workflow name or run ID" >&2; exit 1
+if grep -q 'drill-nonbrain-1' <<<"$unexp_a"; then
+  echo "::error::public log leaked non-brain run ID" >&2; exit 1
 fi
 dc exec -T elsa-desktop-db psql -X -q -v ON_ERROR_STOP=1 -U elsa -d elsa <<'SQL'
 DELETE FROM "Elsa"."WorkflowInstances" WHERE "Id" = 'drill-nonbrain-1';
@@ -573,11 +574,12 @@ INSERT INTO "Elsa"."WorkflowInstances" SELECT * FROM _tpl;
 SQL
 rc=0; unexp_b="$(run_wrapper "rehearsal-unexp-b" upgrade "$NEW_TAG" 0 2>&1)" || rc=$?
 if [ "$rc" -eq 0 ] || ! grep -q '^unexpected runs (non-brain): desktop none$' <<<"$unexp_b" \
-   || ! grep -q '^unexpected runs (disabled-brain): desktop some$' <<<"$unexp_b"; then
+   || ! grep -q '^unexpected runs (disabled-brain): desktop some$' <<<"$unexp_b" \
+   || ! grep -q '^unexpected runs (disabled-brain) definitions: desktop research$' <<<"$unexp_b"; then
   echo "::error::unexpected disabled-brain child drill did not fail closed as expected" >&2; exit 1
 fi
-if grep -qE 'research|drill-disabled-child-1' <<<"$unexp_b"; then
-  echo "::error::public log leaked disabled-brain workflow name or run ID" >&2; exit 1
+if grep -q 'drill-disabled-child-1' <<<"$unexp_b"; then
+  echo "::error::public log leaked disabled-brain run ID" >&2; exit 1
 fi
 unexp_acc="$(run_wrapper "rehearsal-unexp-acc" upgrade "$NEW_TAG" 0 ACCEPT_UNEXPECTED_RUNS=1 2>&1)"
 grep -q "^POOL_MOVE_DONE action=upgrade pool=desktop tag=${NEW_TAG}$" <<<"$unexp_acc" \
@@ -586,25 +588,8 @@ dc exec -T elsa-desktop-db psql -X -q -v ON_ERROR_STOP=1 -U elsa -d elsa \
   -c "DELETE FROM \"Elsa\".\"WorkflowInstances\" WHERE \"Id\" = 'drill-disabled-child-1';" >/dev/null
 section_done "7b. desktop unexpected runs: (a) non-brain & (b) switched-off child stopped move, explicit accept continued"
 
-# 7c. SaaS pool: (a) hourly-analytics-rollup blocked, then clean SaaS upgrade (OLD->NEW) & restore (NEW->OLD) with 10s drain!
-dc exec -T elsa-saas-db psql -X -q -v ON_ERROR_STOP=1 -U elsa -d elsa <<'SQL'
-CREATE TEMP TABLE _tpl AS SELECT * FROM "Elsa"."WorkflowInstances" LIMIT 1;
-UPDATE _tpl SET "Id" = 'drill-saas-analytics-1', "DefinitionId" = 'hourly-analytics-rollup', "Status" = 'Running', "SubStatus" = 'Suspended', "ParentWorkflowInstanceId" = NULL;
-INSERT INTO "Elsa"."WorkflowInstances" SELECT * FROM _tpl;
-SQL
-rc=0; saas_unexp="$(MOVE_POOL=saas run_wrapper "rehearsal-saas-unexp" upgrade "$NEW_TAG" 0 2>&1)" || rc=$?
-if [ "$rc" -eq 0 ] || ! grep -q '^unexpected runs (non-brain): saas some$' <<<"$saas_unexp" \
-   || ! grep -q '^unexpected runs (disabled-brain): saas none$' <<<"$saas_unexp"; then
-  echo "::error::saas hourly-analytics-rollup drill did not fail closed with non-brain=some" >&2; exit 1
-fi
-if grep -qE 'hourly-analytics-rollup|drill-saas-analytics-1' <<<"$saas_unexp"; then
-  echo "::error::public log leaked saas analytics workflow name or run ID" >&2; exit 1
-fi
-dc exec -T elsa-saas-db psql -X -q -v ON_ERROR_STOP=1 -U elsa -d elsa \
-  -c "DELETE FROM \"Elsa\".\"WorkflowInstances\" WHERE \"Id\" = 'drill-saas-analytics-1';" >/dev/null
-MOVE_POOL=saas run_wrapper "rehearsal-saas-unexp" upgrade "$NEW_TAG" 0 >/dev/null
-# Restore back to OLD_TAG first so the timed SaaS upgrade runs cleanly from OLD_TAG -> NEW_TAG!
-MOVE_POOL=saas run_wrapper "rehearsal-saas-back-old" restore "" 0 >/dev/null
+# 7c. SaaS pool: clean SaaS upgrade (OLD->NEW) & restore (NEW->OLD) timings FIRST (on a clean DB),
+#     then (a) hourly-analytics-rollup drill so the drill row is never restored from an earlier backup!
 saas_upg_out="$(MOVE_POOL=saas run_wrapper "rehearsal-time-saas-upg" upgrade "$NEW_TAG" 0 2>&1)"
 saas_upg_line="$(extract_timing saas upgrade "$saas_upg_out")"
 echo "$saas_upg_line"
@@ -612,8 +597,26 @@ saas_rest_out="$(MOVE_POOL=saas run_wrapper "rehearsal-time-saas-rest" restore "
 saas_rest_line="$(extract_timing saas restore "$saas_rest_out")"
 echo "$saas_rest_line"
 echo "DOWNTIME_SUMMARY pool=saas upgrade=$(total_of "$saas_upg_line")s restore=$(total_of "$saas_rest_line")s (a Desktop is refused only when closed longer than 45s)"
+
+dc exec -T elsa-saas-db psql -X -q -v ON_ERROR_STOP=1 -U elsa -d elsa <<'SQL'
+CREATE TEMP TABLE _tpl AS SELECT * FROM "Elsa"."WorkflowInstances" LIMIT 1;
+UPDATE _tpl SET "Id" = 'drill-saas-analytics-1', "DefinitionId" = 'hourly-analytics-rollup', "Status" = 'Running', "SubStatus" = 'Suspended', "ParentWorkflowInstanceId" = NULL;
+INSERT INTO "Elsa"."WorkflowInstances" SELECT * FROM _tpl;
+SQL
+rc=0; saas_unexp="$(MOVE_POOL=saas run_wrapper "rehearsal-saas-unexp" upgrade "$NEW_TAG" 0 2>&1)" || rc=$?
+if [ "$rc" -eq 0 ] || ! grep -q '^unexpected runs (non-brain): saas some$' <<<"$saas_unexp" \
+   || ! grep -q '^unexpected runs (non-brain) definitions: saas hourly-analytics-rollup$' <<<"$saas_unexp" \
+   || ! grep -q '^unexpected runs (disabled-brain): saas none$' <<<"$saas_unexp"; then
+  echo "::error::saas hourly-analytics-rollup drill did not fail closed with non-brain=some" >&2; exit 1
+fi
+if grep -q 'drill-saas-analytics-1' <<<"$saas_unexp"; then
+  echo "::error::public log leaked saas analytics run ID" >&2; exit 1
+fi
+dc exec -T elsa-saas-db psql -X -q -v ON_ERROR_STOP=1 -U elsa -d elsa \
+  -c "DELETE FROM \"Elsa\".\"WorkflowInstances\" WHERE \"Id\" = 'drill-saas-analytics-1';" >/dev/null
+MOVE_POOL=saas run_wrapper "rehearsal-saas-unexp" upgrade "$NEW_TAG" 0 >/dev/null
 python3 tests/cell-upgrade/driver.py check-saas "$GATEWAY_URL" "$KEY_DIR" "$RUNS_JSON"
-section_done "7c. saas hourly-analytics-rollup blocked as (a), clean saas upgrade & restore timings printed"
+section_done "7c. clean saas upgrade & restore timings printed, hourly-analytics-rollup blocked as (a)"
 
 # 8. reset_empty onto NEW_TAG (backs up & verifies first, drops/recreates elsa, turns resume switch ON, reopens)
 rm -f "${WORK_DIR}/pool-desktop.env"

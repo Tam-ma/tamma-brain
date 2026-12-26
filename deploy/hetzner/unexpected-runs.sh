@@ -9,11 +9,14 @@
 #
 #   unexpected-runs.sh <compose file> <pool>
 #
-# Public stdout prints ONLY two lines — never IDs, workflow names, counts, or
-# raw database/relay error text:
+# Public stdout prints ONLY fixed verdict lines (plus sorted unique public
+# definition IDs when a verdict is "some" — never run IDs, counts, or raw
+# database/relay error text):
 #
 #   unexpected runs (non-brain): <pool> none|some|unknown
+#   unexpected runs (non-brain) definitions: <pool> <id1,id2>        (only when some)
 #   unexpected runs (disabled-brain): <pool> none|some|unknown
+#   unexpected runs (disabled-brain) definitions: <pool> <id1,id2>   (only when some)
 #
 # Exits 0 ONLY when both verdicts are "none"; exits 1 when either is "some" or
 # "unknown". Reuses paused-runs.sh / stuck-runs.sh database access: read-only
@@ -40,7 +43,13 @@ emit() {
     echo "unexpected runs reason: $3" >&2
   fi
   echo "unexpected runs (non-brain): ${pool} $1"
+  if [ "$1" = "some" ] && [ -n "${4:-}" ]; then
+    echo "unexpected runs (non-brain) definitions: ${pool} $4"
+  fi
   echo "unexpected runs (disabled-brain): ${pool} $2"
+  if [ "$2" = "some" ] && [ -n "${5:-}" ]; then
+    echo "unexpected runs (disabled-brain) definitions: ${pool} $5"
+  fi
   [ "$1" = "none" ] && [ "$2" = "none" ] && exit 0
   exit 1
 }
@@ -129,7 +138,15 @@ runs_raw="$(ask_db "$runs_sql")" || emit unknown unknown "runs query"
 # 3. Validate index + classify unfinished DefinitionIds strictly in Python.
 verdicts="$(
   INDEX_RAW="$index_raw" RUNS_RAW="$runs_raw" CHANNEL="$channel" python3 - <<'PY' 2>/dev/null
-import base64, json, os, sys
+import base64, json, os, re, sys
+SLUG_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{0,63}$")
+
+def fmt_defs(items):
+    cleaned = sorted({d if SLUG_RE.match(d) else "<other>" for d in items})
+    if len(cleaned) > 20:
+        cleaned = cleaned[:20] + ["<more>"]
+    return ",".join(cleaned)
+
 try:
     env = json.loads(os.environ["INDEX_RAW"])
     if not isinstance(env, dict) or env.get("schema") != "tamma.signed-flow-index.v1":
@@ -158,13 +175,13 @@ try:
         if not enabled:
             disabled_flows.add(fid)
 except Exception:
-    print("unknown unknown flow list unreadable")
+    print("unknown|unknown|flow list unreadable||")
     sys.exit(0)
 
 raw = os.environ["RUNS_RAW"]
 lines = [ln.rstrip("\r") for ln in raw.splitlines() if ln.strip() != ""]
 if not lines:
-    print("unknown unknown runs query")
+    print("unknown|unknown|runs query||")
     sys.exit(0)
 
 seen_end = 0
@@ -180,24 +197,24 @@ for ln in lines:
         else:
             defs.append(d)
     else:
-        print("unknown unknown runs query")
+        print("unknown|unknown|runs query||")
         sys.exit(0)
 
 if seen_end != 1:
-    print("unknown unknown runs query")
+    print("unknown|unknown|runs query||")
     sys.exit(0)
 
-has_non_brain = any(d not in brain_flows for d in defs)
-has_disabled = any(d in disabled_flows for d in defs)
-nb = "some" if has_non_brain else ("unknown" if unreadable else "none")
-db = "some" if has_disabled else ("unknown" if unreadable else "none")
+non_brain_defs = [d for d in defs if d not in brain_flows]
+disabled_defs = [d for d in defs if d in disabled_flows]
+nb = "some" if non_brain_defs else ("unknown" if unreadable else "none")
+db = "some" if disabled_defs else ("unknown" if unreadable else "none")
 reason = "runs query" if (nb == "unknown" or db == "unknown") else ""
-print(f"{nb} {db}" + (f" {reason}" if reason else ""))
+print(f"{nb}|{db}|{reason}|{fmt_defs(non_brain_defs)}|{fmt_defs(disabled_defs)}")
 PY
 )" || emit unknown unknown "runs query"
 
-read -r nb_v db_v reason_v <<<"$verdicts"
+IFS='|' read -r nb_v db_v reason_v nb_defs db_defs <<<"$verdicts"
 if [[ ! "$nb_v" =~ ^(none|some|unknown)$ ]] || [[ ! "$db_v" =~ ^(none|some|unknown)$ ]]; then
-  nb_v=unknown; db_v=unknown; reason_v="runs query"
+  nb_v=unknown; db_v=unknown; reason_v="runs query"; nb_defs=""; db_defs=""
 fi
-emit "$nb_v" "$db_v" "$reason_v"
+emit "$nb_v" "$db_v" "$reason_v" "$nb_defs" "$db_defs"
