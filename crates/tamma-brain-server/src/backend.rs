@@ -224,19 +224,26 @@ const CANCEL_WRITE_RETRY_DELAYS: [Duration; 2] =
 
 /// In-process per-root async lock serialising cancels of the same root run.
 ///
-/// Production runs a single gateway process; running multiple replicas would
-/// require a shared distributed lock in Redis. Entries are held as `Weak`
+/// The supported setup is one gateway process. With several processes, cancels
+/// of one root are not serialized across them. Entries are held as `Weak`
 /// pointers and removed as soon as no holder or waiter remains.
+#[derive(Clone, PartialEq, Eq, Hash)]
+struct CancelLockKey {
+    tenant: String,
+    seat: String,
+    root: [u8; 16],
+}
+
 #[derive(Default)]
 struct RootCancelLocks {
     map: std::sync::Mutex<
-        std::collections::HashMap<[u8; 16], std::sync::Weak<tokio::sync::Mutex<()>>>,
+        std::collections::HashMap<CancelLockKey, std::sync::Weak<tokio::sync::Mutex<()>>>,
     >,
 }
 
 struct RootLockEntry {
     locks: Arc<RootCancelLocks>,
-    root: [u8; 16],
+    key: CancelLockKey,
     mutex: Option<Arc<tokio::sync::Mutex<()>>>,
 }
 
@@ -246,8 +253,8 @@ impl Drop for RootLockEntry {
         // waiter still references this root's mutex.
         self.mutex.take();
         let mut g = self.locks.map.lock().unwrap_or_else(|p| p.into_inner());
-        if g.get(&self.root).is_some_and(|w| w.strong_count() == 0) {
-            g.remove(&self.root);
+        if g.get(&self.key).is_some_and(|w| w.strong_count() == 0) {
+            g.remove(&self.key);
         }
     }
 }
@@ -260,20 +267,20 @@ struct RootCancelGuard {
 }
 
 impl RootCancelLocks {
-    async fn lock(self: &Arc<Self>, root: [u8; 16]) -> RootCancelGuard {
+    async fn lock(self: &Arc<Self>, key: CancelLockKey) -> RootCancelGuard {
         let mutex = {
             let mut g = self.map.lock().unwrap_or_else(|p| p.into_inner());
-            if let Some(existing) = g.get(&root).and_then(std::sync::Weak::upgrade) {
+            if let Some(existing) = g.get(&key).and_then(std::sync::Weak::upgrade) {
                 existing
             } else {
                 let m = Arc::new(tokio::sync::Mutex::new(()));
-                g.insert(root, Arc::downgrade(&m));
+                g.insert(key.clone(), Arc::downgrade(&m));
                 m
             }
         };
         let entry = RootLockEntry {
             locks: self.clone(),
-            root,
+            key,
             mutex: Some(mutex.clone()),
         };
         let guard = mutex.lock_owned().await;
@@ -4992,10 +4999,14 @@ impl ElsaCellBackend {
         run_id: Uuid,
         now_ms: u64,
     ) -> CoreResult<CancelOpenRunResponse> {
-        let scope = *run_id.as_bytes();
-        let guard = tokio::time::timeout(CANCEL_LOCK_WAIT_TIMEOUT, self.cancel_locks.lock(scope))
+        let key = CancelLockKey {
+            tenant: ctx.tenant_id.clone(),
+            seat: ctx.seat_id.clone(),
+            root: *run_id.as_bytes(),
+        };
+        let guard = tokio::time::timeout(CANCEL_LOCK_WAIT_TIMEOUT, self.cancel_locks.lock(key))
             .await
-            .map_err(|_| unavailable())?;
+            .map_err(|_| store_retry())?;
         // Run the locked cancel in its own task so that once the cell request
         // is in flight, a caller disconnect still completes the save and
         // releases the lock for any waiting retry.
@@ -5006,7 +5017,13 @@ impl ElsaCellBackend {
             backend.cancel_open_run_locked(&ctx, run_id, now_ms).await
         })
         .await
-        .map_err(|_| CoreError::Internal("cancel task panicked".into()))?
+        .map_err(|e| {
+            if e.is_cancelled() {
+                unavailable()
+            } else {
+                CoreError::Internal("cancel task panicked".into())
+            }
+        })?
     }
 
     async fn cancel_open_run_locked(
@@ -5222,9 +5239,11 @@ impl ElsaCellBackend {
                 }
             }
             // Re-read the saved cancel_meta so the stored summary is always the
-            // single source of truth. If the write saved nothing because the
-            // root index was already missing/expired or the seat was erased,
-            // falling through to return this response directly is intended.
+            // single source of truth. On an erased seat the main write path
+            // (`own_ending_with_cancel_meta`) returns `Unauthorized`; only the
+            // fallback `close_root_with_cancel_meta` path (or a missing/expired
+            // root index) saves nothing and intentionally falls through to
+            // return this response directly.
             if let Some(saved_bytes) = self
                 .positions
                 .cancel_meta(&scope)
@@ -5252,11 +5271,28 @@ impl ElsaCellBackend {
                 open_actions: open,
             });
         }
-        // Only fall back to the stored public terminal record when every cell
-        // cleanly answered UnknownInstance (no cell failure or refusal). If a
-        // cell could not be asked, return 503 — never guess.
+        // Only fall back to the stored summary or public terminal record when
+        // every cell cleanly answered UnknownInstance (no cell failure or
+        // refusal). If a cell could not be asked, return 503 — never guess.
         if failed.is_none() && refused.is_none() {
             if let Some(ended_resp) = stored_fallback {
+                if let Some(saved_bytes) = self
+                    .positions
+                    .cancel_meta(&scope)
+                    .map_err(|_| store_retry())?
+                {
+                    if let Ok(saved) = serde_json::from_slice::<StoredCancelMeta>(&saved_bytes) {
+                        return Ok(CancelOpenRunResponse {
+                            protocol_version: PROTOCOL_VERSION_V2.into(),
+                            run_id: run_id.to_string(),
+                            outcome: saved.outcome,
+                            ended: saved.ended,
+                            ended_code: saved.ended_code,
+                            done_actions: saved.done_actions,
+                            open_actions: saved.open_actions,
+                        });
+                    }
+                }
                 let (outcome, ended, ended_code, open_actions) =
                     cancel_outcome_from_public_decision(&ended_resp);
                 return Ok(CancelOpenRunResponse {
@@ -5692,11 +5728,14 @@ impl ElsaCellBackend {
         claims: RunClaims,
         now_ms: u64,
     ) -> CoreResult<Advanced> {
-        let root_scope = *claims.root_run_id().as_bytes();
-        let guard =
-            tokio::time::timeout(CANCEL_LOCK_WAIT_TIMEOUT, self.cancel_locks.lock(root_scope))
-                .await
-                .map_err(|_| unavailable())?;
+        let key = CancelLockKey {
+            tenant: ctx.tenant_id.clone(),
+            seat: ctx.seat_id.clone(),
+            root: *claims.root_run_id().as_bytes(),
+        };
+        let guard = tokio::time::timeout(CANCEL_LOCK_WAIT_TIMEOUT, self.cancel_locks.lock(key))
+            .await
+            .map_err(|_| store_retry())?;
         let backend = self.clone();
         let ctx = ctx.clone();
         tokio::spawn(async move {
@@ -5704,7 +5743,13 @@ impl ElsaCellBackend {
             backend.cancel_locked(&ctx, claims, now_ms).await
         })
         .await
-        .map_err(|_| CoreError::Internal("cancel task panicked".into()))?
+        .map_err(|e| {
+            if e.is_cancelled() {
+                unavailable()
+            } else {
+                CoreError::Internal("cancel task panicked".into())
+            }
+        })?
     }
 
     async fn cancel_locked(

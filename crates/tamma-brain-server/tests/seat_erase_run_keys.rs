@@ -3434,8 +3434,9 @@ async fn concurrent_cancels_by_id_serialize_survive_disconnect_retry_write_and_c
         );
         drop(pools);
 
-        // 2. A1's caller disconnects after the cell call was sent: A1's detached
-        //    task still finishes saving, and waiting A2 answers with both lists.
+        // 2. A1's caller disconnects while the CELL holds the cancel reply:
+        //    A1's detached task still receives the reply, saves the summary,
+        //    and waiting A2 + repeat both answer `cancelled` with both lists.
         let pools2 = cell::Pools::start();
         let h2 = Arc::new(Harness::with(Options {
             idempotency: Some(paused.clone()),
@@ -3446,7 +3447,6 @@ async fn concurrent_cancels_by_id_serialize_survive_disconnect_retry_write_and_c
         let s2 = c2.start_v2("sample-main").await;
         assert_eq!(s2.status, StatusCode::OK, "{}", s2.body);
         let rid2 = run_id_of(&s2);
-        let scope2 = scope_of(&rid2);
         let tok2 = s2.body["run_token"].as_str().expect("token");
         let claims2 = h2
             .state
@@ -3470,7 +3470,7 @@ async fn concurrent_cancels_by_id_serialize_survive_disconnect_retry_write_and_c
                 &claims2.pack_version,
             ),
         );
-        let gate2 = Arc::new(paused.arm_claim_terminal(scope2));
+        let cell_gate = pools2.desktop.hold_next_request();
         let task_disc = tokio::spawn({
             let h2 = h2.clone();
             let dev_id = c2.device_id.clone();
@@ -3488,12 +3488,8 @@ async fn concurrent_cancels_by_id_serialize_survive_disconnect_retry_write_and_c
                     .await
             }
         });
-        {
-            let gate2 = gate2.clone();
-            tokio::task::spawn_blocking(move || gate2.wait_enter("disconnect_cancel_a1"))
-                .await
-                .expect("enter2");
-        }
+        // Wait until the cell has executed A1's cancel and is holding the reply.
+        cell_gate.held().await;
         let task_waiter = tokio::spawn({
             let h2 = h2.clone();
             let dev_id = c2.device_id.clone();
@@ -3512,9 +3508,10 @@ async fn concurrent_cancels_by_id_serialize_survive_disconnect_retry_write_and_c
             }
         });
         tokio::time::sleep(Duration::from_millis(25)).await;
+        // Abort A1's caller while the cell is still holding the HTTP reply.
         task_disc.abort();
         let _ = task_disc.await;
-        gate2.release();
+        cell_gate.open();
 
         let waiter_resp = task_waiter.await.expect("waiter");
         assert_eq!(waiter_resp.status, StatusCode::OK, "{}", waiter_resp.body);
@@ -3522,6 +3519,21 @@ async fn concurrent_cancels_by_id_serialize_survive_disconnect_retry_write_and_c
         assert_eq!(waiter_resp.body["done_actions"], json!(["push"]));
         assert_eq!(
             waiter_resp.body["open_actions"],
+            json!(["merge_pull_request"])
+        );
+        let repeat_after_disc = c2
+            .post("/v1/workflows/open/cancel", json!({"run_id": rid2}))
+            .await;
+        assert_eq!(
+            repeat_after_disc.status,
+            StatusCode::OK,
+            "{}",
+            repeat_after_disc.body
+        );
+        assert_eq!(repeat_after_disc.body["outcome"], "cancelled");
+        assert_eq!(repeat_after_disc.body["done_actions"], json!(["push"]));
+        assert_eq!(
+            repeat_after_disc.body["open_actions"],
             json!(["merge_pull_request"])
         );
 
@@ -3621,6 +3633,23 @@ async fn concurrent_cancels_by_id_serialize_survive_disconnect_retry_write_and_c
         .await
         .expect("different root must not wait for paused root");
         assert_eq!(resp_4b.status, StatusCode::OK, "{}", resp_4b.body);
+
+        // Another seat's cancel of rid4a must NOT wait on seat-ser2's lock and
+        // must not reach rid4a (404 unknown_instance immediately).
+        let other_seat = h2.client("tenant-ser2", "seat-other").await;
+        let resp_other = tokio::time::timeout(
+            Duration::from_secs(2),
+            other_seat.post("/v1/workflows/open/cancel", json!({"run_id": rid4a})),
+        )
+        .await
+        .expect("another seat must not wait on owner's cancel lock");
+        assert_eq!(
+            resp_other.status,
+            StatusCode::NOT_FOUND,
+            "another seat must not reach rid4a: {}",
+            resp_other.body
+        );
+
         gate4.release();
         let resp_4a = task_4a.await.expect("4a");
         assert_eq!(resp_4a.status, StatusCode::OK, "{}", resp_4a.body);
@@ -3730,12 +3759,24 @@ async fn v1_policy_violation_stored_proof_without_cancel_meta_omits_ended_fields
         ),
         (
             3,
-            "v3",
+            "v2",
             409u16,
             json!({"code": "instance_finished", "message": "already finished"}),
         ),
         (
             4,
+            "v2",
+            404u16,
+            json!({"code": "unknown_instance", "message": "not found"}),
+        ),
+        (
+            5,
+            "v3",
+            409u16,
+            json!({"code": "instance_finished", "message": "already finished"}),
+        ),
+        (
+            6,
             "v3",
             404u16,
             json!({"code": "unknown_instance", "message": "not found"}),
