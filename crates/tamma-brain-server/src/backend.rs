@@ -2060,6 +2060,8 @@ fn extras_in_bounds(x: &tamma_brain_protocol::StepExtras) -> bool {
         // cell's and the client's to know, so an unknown one passes.
         && x.accepts_action_outcomes.len() <= MAX_ACCEPTED_OUTCOMES
         && x.accepts_action_outcomes.iter().all(|n| is_valid_id(n))
+        // Absent-check names (`build`, `lint`, `typecheck`), bounded.
+        && x.accepts_checks_absent.len() <= tamma_brain_protocol::MAX_CHECKS_ABSENT
 }
 
 /// A `for_each` as the cell's checker takes it
@@ -3653,6 +3655,7 @@ impl ElsaCellBackend {
                 tracks_ran: false,
                 sealed_capabilities: parent.sealed_capabilities,
                 continued_at_ms: parent.continued_at_ms,
+                step_accepts_checks_absent: Vec::new(),
             };
             // A child the parent already waits for may have gone on since
             // its first token: its token is minted where it is, or not at
@@ -3944,6 +3947,7 @@ impl ElsaCellBackend {
             sealed_capabilities: tamma_brain_core::token::seal_capabilities(
                 req.capabilities.as_deref(),
             ),
+            step_accepts_checks_absent: Vec::new(),
         };
         claims.expires_at_ms = self.expiry(&claims, now_ms);
         let directive = self.directive(&claims, step, now_ms)?;

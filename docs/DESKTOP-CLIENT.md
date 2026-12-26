@@ -76,6 +76,20 @@ send the receipt once more, with the same `run_token` and `step_seq`, without `a
 These are the only reasons to change a receipt you have sent. Any other `400` is not about
 this.
 
+**Absent project checks (`checks_absent`, `accepts_checks_absent`).** A step whose checks ask
+for `build` or `lint` lists those names in `accepts_checks_absent` (left out when empty;
+`typecheck` stays a legal value of the closed set though no engine step asks for it today).
+A Lite gate can name `lint` without requiring it; then `lint` is not listed. Report only names
+that the step lists. When a project does not define one of those checks, report it in the receipt's
+`checks_absent` list (only `build`, `lint`, `typecheck`; duplicates ignored, at most 16 entries,
+`null` treated as empty) and leave its pass flag out — never report it as passed.
+`checks_absent` is only for a check the project does not define. A check that is defined but
+whose command is missing or cannot run is failed, or a missing tool; it is not absent. Any
+other value or shape, `tests` included, returns `400` with `invalid_checks_absent`.
+`/evaluate` validates `checks_absent` the same way without changing scores or verdicts.
+Combining `lint_passed: true` with `lint` in `checks_absent` counts as failed, and
+`lint_passed: false` still fails verification. Missing or failing tests stay strict.
+
 **If that second receipt gets the `409` above**, an earlier try with the field or value had been taken
 before the gateway was rolled back, and its answer was lost. The body is contract, exactly:
 
@@ -708,6 +722,12 @@ the gateway answers anything but `answered_by: user` (a missing `answered_by` to
 approval_requires_user`, whichever cell the run is on, and the run stays at the wait. The question after `coding.red_change_repeat` (a
 `red_review` receipt, only with `review_approved: false`) needs no capability.
 
+**`settle_choices`** is a client capability for `desktop-coding` and `desktop-debug`: at the waits
+`review_settle_person`, `stuck` and `round_cap_reached` the person can give every option the wait
+lists, whatever their number and order, sent with `answered_by: user`. Declare it only if all of
+that is true, on the starts of these flows and of the flows that start them. The gateway passes it
+to the cell; a cell that does not know it ignores it.
+
 **`approval_changes`** (Tamma engine 26), "Change something first", is a client capability: at the
 approval of a commit, a push, a pull request or a merge the person can ask for a change before
 they decide. It holds for the built-in flows `desktop-issue-cycle`, `desktop-subtask`,
@@ -828,7 +848,7 @@ so a client that sends none of them works as before.
   `crates/tamma-brain-protocol/src/v1.rs`: the header ones below, engine 20's
   `marked_answers` and engine 21's `git_branch_delete_local`, `forge_pr_comment`,
   `forge_pr_review_comment` and `red_tests_edited`, and engine 22's `refusal_dispute` and
-  `refusal_flows`, engine 25's `requirements_settled_by` and engine 26's `approval_changes` (header or body), `acceptance`,
+  `refusal_flows`, engine 25's `requirements_settled_by`, engine 26's `approval_changes` and `settle_choices` (header or body), `acceptance`,
   `file_issue` and `full_v3`), spelled exactly so, in the client's order, once each. Any other, from the
   body or the header, is left out, and the client is treated as if it had not declared it.
   A capability says the client keeps to fields the gateway must pass on; a gateway that does

@@ -162,6 +162,7 @@ pub fn least_step_bytes(stage: &CompiledStage) -> usize {
     let ctx = crate::compiler::BriefContext {
         issue: &issue,
         prior: None,
+        prior_checks_absent: &[],
         attempt: 1,
         max_attempts: 0,
         user_decisions: &[],

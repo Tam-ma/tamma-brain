@@ -19984,3 +19984,7 @@ mod direction_by_hash;
 // Waiting for an intentionally closed cell pool during a cell move.
 #[path = "elsa_cells/closed_pool_wait.rs"]
 mod closed_pool_wait;
+
+// Absent project checks (`checks_absent` / `accepts_checks_absent`).
+#[path = "elsa_cells/checks_absent.rs"]
+mod checks_absent;

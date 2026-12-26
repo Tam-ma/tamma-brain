@@ -56,9 +56,11 @@ const PLAINTEXT_VERSION_V6: u8 = 6;
 /// v7 refuse it; no Full flow runs children until every replica reads v7,
 /// so a rolling deploy never meets one on an old pod.
 const PLAINTEXT_VERSION_V7: u8 = 7;
-/// v7 plus an optional 16-byte `root_run_id` trailer when `depth >= 2`
-/// (so grandchildren and deeper runs always know their root run id).
+/// v7 plus `step_accepts_checks_absent` (`u8` bitmask) when non-zero.
 const PLAINTEXT_VERSION_V8: u8 = 8;
+/// v8 plus a 16-byte `root_run_id` trailer when `depth >= 2`
+/// (so grandchildren and deeper runs always know their root run id).
+const PLAINTEXT_VERSION_V9: u8 = 9;
 /// Trailing flags byte in v5 plaintext: bit 0 = `optional_max_turns`, bit 1 = `protocol_v3`.
 const V5_FLAG_OPTIONAL_MAX_TURNS: u8 = 0x01;
 const V5_FLAG_PROTOCOL_V3: u8 = 0x02;
@@ -75,6 +77,16 @@ const V5_SEALED_MASK: u8 = 0b0111_1000;
 /// it, so every other token is the same bytes as before. A gateway from
 /// before it refuses such a token until it is updated.
 const V5_FLAG_CONTINUED: u8 = 0x80;
+/// v5 plus, in order: `ran_stages` (u64) when [`V5_FLAG_TRACKS_RAN`] is set,
+/// `continued_at_ms` (u64) when [`V5_FLAG_CONTINUED`] is set, and a 1-byte
+/// bitmask of [`RunClaims::step_accepts_checks_absent`]. Sealed only on Lite
+/// steps that announce `accepts_checks_absent`, so every other token stays
+/// byte-for-byte identical to v2–v7 and older tokens decode with an empty list.
+const PLAINTEXT_VERSION_V8: u8 = 8;
+const ABSENT_MASK_BUILD: u8 = 0x01;
+const ABSENT_MASK_LINT: u8 = 0x02;
+const ABSENT_MASK_TYPECHECK: u8 = 0x04;
+const ABSENT_MASK_ALL: u8 = ABSENT_MASK_BUILD | ABSENT_MASK_LINT | ABSENT_MASK_TYPECHECK;
 const PLAINTEXT_VERSION_V4: u8 = 4;
 const PLAINTEXT_VERSION: u8 = 3;
 const PLAINTEXT_VERSION_V2: u8 = 2;
@@ -247,6 +259,38 @@ pub struct RunClaims {
     /// with an earlier one than the run's is of a computer that lost it. Not
     /// `issued_at_ms`: a gateway's clock may be set back.
     pub continued_at_ms: u64,
+    /// Lite: absent-check names announced on the current issued step. Empty on
+    /// non-verify steps, waits, terminal tokens, Elsa cell runs, and older
+    /// tokens sealed before this field existed.
+    pub step_accepts_checks_absent: Vec<tamma_brain_protocol::AbsentCheck>,
+}
+
+fn absent_checks_to_mask(checks: &[tamma_brain_protocol::AbsentCheck]) -> u8 {
+    use tamma_brain_protocol::AbsentCheck;
+    let mut mask = 0u8;
+    for check in checks {
+        mask |= match check {
+            AbsentCheck::Build => ABSENT_MASK_BUILD,
+            AbsentCheck::Lint => ABSENT_MASK_LINT,
+            AbsentCheck::Typecheck => ABSENT_MASK_TYPECHECK,
+        };
+    }
+    mask
+}
+
+fn absent_checks_from_mask(mask: u8) -> Vec<tamma_brain_protocol::AbsentCheck> {
+    use tamma_brain_protocol::AbsentCheck;
+    let mut out = Vec::new();
+    if mask & ABSENT_MASK_BUILD != 0 {
+        out.push(AbsentCheck::Build);
+    }
+    if mask & ABSENT_MASK_LINT != 0 {
+        out.push(AbsentCheck::Lint);
+    }
+    if mask & ABSENT_MASK_TYPECHECK != 0 {
+        out.push(AbsentCheck::Typecheck);
+    }
+    out
 }
 
 /// The [`RunClaims::sealed_capabilities`] of a start that declared these.
@@ -611,12 +655,18 @@ fn encode_claims(c: &RunClaims) -> Vec<u8> {
     let needs_v4 = c.total_steps > u16::MAX as u32;
     // Only a full, matching list: anything else would pair a child with
     // another child's instance.
-    let needs_v8 = c.root_run_id.is_some();
+    let needs_v9 = c.root_run_id.is_some();
     let needs_v7 = !c.pending_child_instances.is_empty()
         && c.pending_child_instances.len() == c.pending_children.len()
         && c.pending_child_spawns.len() == c.pending_children.len()
         && c.pending_children.len() <= MAX_PENDING_CHILDREN;
-    let needs_v6 = c.tracks_ran && !needs_v7 && !needs_v8;
+    let accepts_mask = if needs_v7 {
+        0
+    } else {
+        absent_checks_to_mask(&c.step_accepts_checks_absent)
+    };
+    let needs_v8 = accepts_mask != 0 && !needs_v9;
+    let needs_v6 = c.tracks_ran && !needs_v7 && !needs_v8 && !needs_v9;
     let sealed = (c.sealed_capabilities << V5_SEALED_SHIFT) & V5_SEALED_MASK;
     let needs_v5 = c.optional_max_turns
         || c.protocol_v3
@@ -624,6 +674,7 @@ fn encode_claims(c: &RunClaims) -> Vec<u8> {
         || needs_v6
         || needs_v7
         || needs_v8
+        || needs_v9
         || c.continued_at_ms != 0;
     if !needs_v4 && !needs_v5 && c.pending_wait.is_none() && c.user_decisions.is_empty() {
         w.0[0] = PLAINTEXT_VERSION_V2;
@@ -662,7 +713,9 @@ fn encode_claims(c: &RunClaims) -> Vec<u8> {
         w.str(d);
     }
     if needs_v4 || needs_v5 {
-        w.0[0] = if needs_v8 {
+        w.0[0] = if needs_v9 {
+            PLAINTEXT_VERSION_V9
+        } else if needs_v8 {
             PLAINTEXT_VERSION_V8
         } else if needs_v7 {
             PLAINTEXT_VERSION_V7
@@ -685,15 +738,15 @@ fn encode_claims(c: &RunClaims) -> Vec<u8> {
             if c.protocol_v3 {
                 v5 |= V5_FLAG_PROTOCOL_V3;
             }
-            if (needs_v7 || needs_v8) && c.tracks_ran {
+            if (needs_v7 || needs_v8 || needs_v9) && c.tracks_ran {
                 v5 |= V5_FLAG_TRACKS_RAN;
             }
             w.u8(v5);
         }
-        if needs_v6 || ((needs_v7 || needs_v8) && c.tracks_ran) {
+        if needs_v6 || ((needs_v7 || needs_v8 || needs_v9) && c.tracks_ran) {
             w.u64(c.ran_stages);
         }
-        if needs_v7 || needs_v8 {
+        if needs_v7 || needs_v8 || needs_v9 {
             let n = if needs_v7 {
                 c.pending_child_instances.len()
             } else {
@@ -710,6 +763,9 @@ fn encode_claims(c: &RunClaims) -> Vec<u8> {
         if c.continued_at_ms != 0 {
             w.u64(c.continued_at_ms);
         }
+        if needs_v8 || needs_v9 {
+            w.u8(accepts_mask);
+        }
         if let Some(root) = c.root_run_id {
             w.0.extend_from_slice(root.as_bytes());
         }
@@ -722,7 +778,8 @@ fn decode_claims(b: &[u8]) -> Option<RunClaims> {
     let version = r.u8()?;
     if !matches!(
         version,
-        PLAINTEXT_VERSION_V8
+        PLAINTEXT_VERSION_V9
+            | PLAINTEXT_VERSION_V8
             | PLAINTEXT_VERSION_V7
             | PLAINTEXT_VERSION_V6
             | PLAINTEXT_VERSION_V5
@@ -890,7 +947,16 @@ fn decode_claims(b: &[u8]) -> Option<RunClaims> {
     if continued {
         continued_at_ms = r.u64()?;
     }
-    let root_run_id = if version >= PLAINTEXT_VERSION_V8 {
+    let step_accepts_checks_absent = if version >= PLAINTEXT_VERSION_V8 {
+        let mask = r.u8()?;
+        if (version == PLAINTEXT_VERSION_V8 && mask == 0) || (mask & !ABSENT_MASK_ALL) != 0 {
+            return None;
+        }
+        absent_checks_from_mask(mask)
+    } else {
+        Vec::new()
+    };
+    let root_run_id = if version >= PLAINTEXT_VERSION_V9 {
         Some(Uuid::from_slice(r.take(16)?).ok()?)
     } else {
         None
@@ -939,6 +1005,7 @@ fn decode_claims(b: &[u8]) -> Option<RunClaims> {
         tracks_ran,
         sealed_capabilities,
         continued_at_ms,
+        step_accepts_checks_absent,
     })
 }
 
@@ -999,6 +1066,7 @@ mod tests {
             tracks_ran: false,
             sealed_capabilities: 0,
             continued_at_ms: 0,
+            step_accepts_checks_absent: Vec::new(),
         }
     }
 
@@ -1414,5 +1482,36 @@ mod tests {
             let forged = other.seal(&c).expect("seal");
             assert_eq!(codec.open(&forged, 2_000), Err(CoreError::InvalidRunToken));
         }
+    }
+
+    #[test]
+    fn v8_keeps_step_accepts_checks_absent_only_when_non_empty() {
+        use tamma_brain_protocol::AbsentCheck;
+        let mut c = fixed_claims();
+        c.step_accepts_checks_absent = vec![AbsentCheck::Lint];
+        let bytes = encode_claims(&c);
+        assert_eq!(bytes[0], PLAINTEXT_VERSION_V8);
+        assert_eq!(decode_claims(&bytes), Some(c.clone()));
+
+        c.tracks_ran = true;
+        c.ran_stages = 1 << 2;
+        c.continued_at_ms = 5_000;
+        c.step_accepts_checks_absent = vec![AbsentCheck::Build, AbsentCheck::Lint];
+        let bytes_all = encode_claims(&c);
+        assert_eq!(bytes_all[0], PLAINTEXT_VERSION_V8);
+        assert_eq!(decode_claims(&bytes_all), Some(c.clone()));
+
+        // Invalid bitmask bytes are rejected.
+        let mut bad_zero = bytes_all.clone();
+        *bad_zero.last_mut().expect("mask") = 0;
+        assert!(decode_claims(&bad_zero).is_none());
+        let mut bad_extra = bytes_all;
+        *bad_extra.last_mut().expect("mask") = 0x08;
+        assert!(decode_claims(&bad_extra).is_none());
+
+        // Empty list stays on v6 (not v8).
+        c.step_accepts_checks_absent.clear();
+        assert_eq!(encode_claims(&c)[0], PLAINTEXT_VERSION_V6);
+        assert_eq!(decode_claims(&encode_claims(&c)), Some(c));
     }
 }

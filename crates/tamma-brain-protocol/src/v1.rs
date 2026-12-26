@@ -739,6 +739,14 @@ pub const CAPABILITY_APPROVAL_CHANGES: &str = "approval_changes";
 /// the approval is asked again for what comes out of it.
 pub const CHOICE_REQUEST_CHANGES: &str = "request_changes";
 
+/// Client capability declaring that the person can give every option the
+/// waits `review_settle_person`, `stuck` and `round_cap_reached` of
+/// `desktop-coding` and `desktop-debug` list, sent with `answered_by: user`.
+/// The cell reads it at start only; an older cell ignores it. So the gateway
+/// forwards it on a start and on the catalog and does not keep it in the
+/// run token.
+pub const CAPABILITY_SETTLE_CHOICES: &str = "settle_choices";
+
 /// Client capability declaring that the client runs the `accept` stage
 /// itself and reports `acceptance` on its receipt. Body only.
 pub const CAPABILITY_ACCEPTANCE: &str = "acceptance";
@@ -779,6 +787,7 @@ pub const KNOWN_CAPABILITIES: &[&str] = &[
     crate::refusal::CAPABILITY_REFUSAL_FLOWS,
     CAPABILITY_REQUIREMENTS_SETTLED_BY,
     CAPABILITY_APPROVAL_CHANGES,
+    CAPABILITY_SETTLE_CHOICES,
     CAPABILITY_ACCEPTANCE,
     CAPABILITY_FILE_ISSUE,
     CAPABILITY_FULL_V3,
@@ -1083,6 +1092,7 @@ const HEADER_NEGOTIABLE_CAPABILITIES: &[&str] = &[
     crate::refusal::CAPABILITY_REFUSAL_FLOWS,
     CAPABILITY_REQUIREMENTS_SETTLED_BY,
     CAPABILITY_APPROVAL_CHANGES,
+    CAPABILITY_SETTLE_CHOICES,
 ];
 
 /// Maximum raw byte length of [`CLIENT_CAPABILITIES_HEADER`] accepted before parsing.
@@ -1574,6 +1584,12 @@ pub struct StepExtras {
     /// know; left out (never sent empty) means it sends no other value.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub accepts_action_outcomes: Vec<String>,
+    /// Checks among `build`, `lint`, `typecheck` that this step's checks ask
+    /// for and accept in [`StepReceipt::checks_absent`] for a check the
+    /// project does not define. Left out when empty.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[schemars(length(max = 16))]
+    pub accepts_checks_absent: Vec<AbsentCheck>,
 }
 
 impl StepExtras {
@@ -1598,6 +1614,7 @@ impl StepExtras {
         refusal: None,
         rework: None,
         accepts_action_outcomes: Vec::new(),
+        accepts_checks_absent: Vec::new(),
     };
 
     pub fn is_empty(&self) -> bool {
@@ -2059,6 +2076,95 @@ pub const CELL_ERROR_UNEXPECTED_ITEMS: &str = "unexpected_items";
 /// bounds ([`report_ok`], [`hashes_ok`]).
 pub const CELL_ERROR_INVALID_REPORT: &str = "invalid_report";
 pub const CELL_ERROR_INVALID_HASHES: &str = "invalid_hashes";
+/// Cell `400` code for a receipt's `checks_absent` naming anything outside
+/// `build`, `lint`, `typecheck` (or exceeding [`MAX_CHECKS_ABSENT`]).
+pub const CELL_ERROR_INVALID_CHECKS_ABSENT: &str = "invalid_checks_absent";
+/// Most entries accepted in `checks_absent` / `accepts_checks_absent` (duplicates ignored).
+pub const MAX_CHECKS_ABSENT: usize = 16;
+
+/// A check among `build`, `lint`, `typecheck` — a check the project does not
+/// define. A check that is defined but whose command is missing or cannot run
+/// is failed, or a missing tool; it is not absent.
+///
+/// Read only from a JSON string: a derived reader would also take an
+/// object such as `{"lint": null}`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum AbsentCheck {
+    Build,
+    Lint,
+    Typecheck,
+}
+
+impl<'de> Deserialize<'de> for AbsentCheck {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        const NAMES: &[&str] = &["build", "lint", "typecheck"];
+        struct Name;
+        impl serde::de::Visitor<'_> for Name {
+            type Value = AbsentCheck;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                f.write_str("an absent check name string")
+            }
+
+            fn visit_str<E: serde::de::Error>(self, s: &str) -> Result<Self::Value, E> {
+                AbsentCheck::from_check_name(s).ok_or_else(|| E::unknown_variant(s, NAMES))
+            }
+        }
+        d.deserialize_str(Name)
+    }
+}
+
+impl AbsentCheck {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Build => "build",
+            Self::Lint => "lint",
+            Self::Typecheck => "typecheck",
+        }
+    }
+
+    pub fn from_check_name(name: &str) -> Option<Self> {
+        match name {
+            "build" => Some(Self::Build),
+            "lint" => Some(Self::Lint),
+            "typecheck" => Some(Self::Typecheck),
+            _ => None,
+        }
+    }
+}
+
+/// One plain sentence naming the absent checks for a review brief; `None` when empty.
+pub fn checks_absent_review_note(absent: &[AbsentCheck]) -> Option<String> {
+    let mut unique: Vec<&'static str> = Vec::new();
+    for check in absent {
+        let name = check.as_str();
+        if !unique.contains(&name) {
+            unique.push(name);
+        }
+    }
+    match unique.as_slice() {
+        [] => None,
+        [one] => Some(format!("This project has no {one} command.")),
+        [first, second] => Some(format!("This project has no {first} or {second} command.")),
+        [head @ .., last] => Some(format!(
+            "This project has no {}, or {last} command.",
+            head.join(", ")
+        )),
+    }
+}
+
+fn absent_checks_or_null<'de, D: serde::Deserializer<'de>>(
+    d: D,
+) -> Result<Vec<AbsentCheck>, D::Error> {
+    let list = Option::<Vec<AbsentCheck>>::deserialize(d)?.unwrap_or_default();
+    if list.len() > MAX_CHECKS_ABSENT {
+        return Err(serde::de::Error::custom(format!(
+            "checks_absent has more than {MAX_CHECKS_ABSENT} items"
+        )));
+    }
+    Ok(list)
+}
 
 /// The cell's code for a client body whose `receipt` the typed parse
 /// refused because of a value the cell would take as JSON and refuse as
@@ -2172,6 +2278,21 @@ pub fn malformed_receipt_code(body: &[u8]) -> Option<&'static str> {
         })
     {
         return Some(CELL_ERROR_INVALID_REPORT);
+    }
+    if let Some(absent) = receipt.get("checks_absent") {
+        let invalid = match absent {
+            Value::Null => false,
+            Value::Array(items) => {
+                items.len() > MAX_CHECKS_ABSENT
+                    || items
+                        .iter()
+                        .any(|v| v.as_str().and_then(AbsentCheck::from_check_name).is_none())
+            }
+            _ => true,
+        };
+        if invalid {
+            return Some(CELL_ERROR_INVALID_CHECKS_ABSENT);
+        }
     }
     // Tamma #875: a verification's `verdict`, and its facts' `kind` and
     // `tool_state`. Readable when it parses with a value of the closed sets
@@ -2791,6 +2912,17 @@ pub struct StepReceipt {
     pub tests_passed: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub lint_passed: Option<bool>,
+    /// Checks among `build`, `lint`, `typecheck` — each a check the project
+    /// does not define (duplicates ignored). A check that is defined but
+    /// whose command is missing or cannot run is failed, or a missing tool;
+    /// it is not absent.
+    #[serde(
+        default,
+        deserialize_with = "absent_checks_or_null",
+        skip_serializing_if = "Vec::is_empty"
+    )]
+    #[schemars(with = "Option<Vec<AbsentCheck>>", length(max = 16))]
+    pub checks_absent: Vec<AbsentCheck>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub review_approved: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -4690,7 +4822,7 @@ pub mod internal {
         /// Every key the gateway reads on a step. The gateway logs any other
         /// key a cell sends; the contract fixture test keeps this list equal
         /// to the fields above.
-        pub const KEYS: [&'static str; 30] = [
+        pub const KEYS: [&'static str; 31] = [
             "stage_id",
             "role",
             "recommended_tier",
@@ -4721,6 +4853,7 @@ pub mod internal {
             "refusal",
             "rework",
             "accepts_action_outcomes",
+            "accepts_checks_absent",
         ];
     }
 
