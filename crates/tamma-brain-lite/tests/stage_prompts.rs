@@ -157,7 +157,7 @@ fn texts(role: &str, action: &str) -> (String, String) {
     (role.to_string(), action.to_string())
 }
 
-fn ids(body: &Value) -> Vec<&str> {
+fn ids(body: &Body) -> Vec<&str> {
     body["workflows"]
         .as_array()
         .expect("workflows")
@@ -166,7 +166,7 @@ fn ids(body: &Value) -> Vec<&str> {
         .collect()
 }
 
-fn listed<'a>(body: &'a Value, id: &str) -> &'a Value {
+fn listed<'a>(body: &'a Body, id: &str) -> &'a Body {
     body["workflows"]
         .as_array()
         .expect("workflows")
@@ -552,7 +552,7 @@ fn a_spawned_child_keeps_its_parents_prompts() {
     let children = r.body["decision"]["body"]["children"]
         .as_array()
         .expect("children")
-        .clone();
+        .to_vec();
     assert_eq!(children.len(), 2);
     let v1 = texts("You are {{role}}, v1.", "Patch it, v1.");
     let parent_pins = pins_of(&t, &run_id(&start)).expect("parent pinned");
@@ -561,8 +561,8 @@ fn a_spawned_child_keeps_its_parents_prompts() {
         assert_eq!(pins_of(&t, id).as_ref(), Some(&parent_pins), "{id}");
         let first = Resp {
             status: 200,
-            body: json!({"run_token": c["child_run_token"],
-                         "decision": {"kind": "execute", "body": c["directive"]}}),
+            body: Body::from(json!({"run_token": c["child_run_token"],
+                              "decision": {"kind": "execute", "body": c["directive"]}})),
             replay: false,
         };
         assert_eq!(texts_of(&first), v1);
@@ -580,7 +580,7 @@ fn a_spawned_child_keeps_its_parents_prompts() {
     t.restart();
     let c = &children[0];
     let mut child = Cursor {
-        run_token: c["child_run_token"].clone(),
+        run_token: c["child_run_token"].to_value(),
         step_seq: c["directive"]["step_seq"].as_u64().expect("seq"),
         stage: c["directive"]["stage_id"].as_str().expect("stage").into(),
         action: None,

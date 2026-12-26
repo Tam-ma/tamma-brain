@@ -35,7 +35,7 @@
 
 use std::{
     collections::BTreeMap,
-    path::{Path, PathBuf},
+    path::{Component, Path, PathBuf},
 };
 
 use ed25519_dalek::{Signer, SigningKey};
@@ -47,7 +47,7 @@ use tamma_brain_core::{
 };
 use tamma_brain_lite::{
     flow_relay::{relay_flow_store, RelayRequest},
-    packs::now_or_never,
+    packs::{now_or_never, StoreReader, TOO_LARGE},
     LiteResponse,
 };
 
@@ -382,29 +382,37 @@ fn read_dir(dir: &Path) -> Result<Vec<String>, String> {
 }
 
 /// Every file under `dir`, by its path relative to `dir` (`/`-separated).
-fn load_store(dir: &Path) -> BTreeMap<String, Vec<u8>> {
-    fn walk(root: &Path, dir: &Path, out: &mut BTreeMap<String, Vec<u8>>) {
-        for entry in std::fs::read_dir(dir).expect("store folder").flatten() {
-            let path = entry.path();
-            if path.is_dir() {
-                walk(root, &path, out);
-            } else {
-                let rel = path.strip_prefix(root).expect("under the store");
-                let key = rel
-                    .components()
-                    .map(|c| c.as_os_str().to_string_lossy())
-                    .collect::<Vec<_>>()
-                    .join("/");
-                // A publish may move an index while the folder is read.
-                if let Ok(bytes) = std::fs::read(&path) {
-                    out.insert(key, bytes);
-                }
-            }
+/// Reads one object at a time from a store directory, so large stores
+/// (hundreds of flows and prompts) do not walk the whole tree on each request.
+struct DirStore<'a>(&'a Path);
+
+impl StoreReader for DirStore<'_> {
+    async fn get(&self, key: &str, max: usize) -> Result<Option<Vec<u8>>, String> {
+        let rel = Path::new(key);
+        if rel.as_os_str().is_empty()
+            || !rel.components().all(|c| matches!(c, Component::Normal(_)))
+        {
+            return Ok(None);
+        }
+        let path = self.0.join(rel);
+        let meta = match std::fs::metadata(&path) {
+            Ok(m) => m,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(format!("read {key}: {e}")),
+        };
+        if !meta.is_file() {
+            return Ok(None);
+        }
+        if meta.len() > max as u64 {
+            return Err(format!("{TOO_LARGE}: {key}"));
+        }
+        match std::fs::read(&path) {
+            Ok(bytes) if bytes.len() > max => Err(format!("{TOO_LARGE}: {key}")),
+            Ok(bytes) => Ok(Some(bytes)),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(format!("read {key}: {e}")),
         }
     }
-    let mut out = BTreeMap::new();
-    walk(dir, dir, &mut out);
-    out
 }
 
 struct Relay {
@@ -415,9 +423,9 @@ struct Relay {
 impl Relay {
     /// One request, answered by the Lite Worker's relay. A folder never
     /// waits, so the answer is ready at once.
-    fn answer(
+    fn answer<R: StoreReader>(
         &self,
-        store: &BTreeMap<String, Vec<u8>>,
+        store: &R,
         method: &str,
         path: &str,
         has_query: bool,
@@ -472,7 +480,7 @@ fn serve(store: &Path, listen: &str) {
                     .collect();
                 let path = req.uri().path().to_string();
                 let r = relay.answer(
-                    &load_store(&dir),
+                    &DirStore(&dir),
                     req.method().as_str(),
                     &path,
                     req.uri().query().is_some(),
@@ -770,5 +778,24 @@ mod tests {
             ),
         );
         assert_eq!(missing.status, 404);
+
+        let dir = tempfile::tempdir().expect("tmp");
+        std::fs::create_dir_all(dir.path().join("production")).expect("dir");
+        std::fs::write(dir.path().join("production/index.json"), b"idx").expect("write");
+        let from_dir = relay.answer(&DirStore(dir.path()), "GET", &path, false, &signed(&sig));
+        assert_eq!(from_dir.status, 200);
+        assert_eq!(from_dir.body, b"idx");
+        let missing_dir = relay.answer(
+            &DirStore(dir.path()),
+            "GET",
+            &format!("{FLOW_RELAY_PREFIX}production/nope.json"),
+            false,
+            &signed(
+                &RelayKey::new("contract-desktop", material)
+                    .expect("key")
+                    .sign(&format!("{FLOW_RELAY_PREFIX}production/nope.json"), ts),
+            ),
+        );
+        assert_eq!(missing_dir.status, 404);
     }
 }

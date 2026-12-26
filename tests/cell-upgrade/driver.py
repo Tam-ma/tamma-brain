@@ -275,7 +275,7 @@ def assert_pool_closed(
         raise RuntimeError(f"[closed-pool] {label}: expected positive retry_after_ms, got code={err_code(body)}")
     ra_hdr = headers.get("retry-after", "")
     if not ra_hdr.isdigit() or int(ra_hdr) < 1:
-        raise RuntimeError(f"[closed-pool] {label}: expected numeric Retry-After >= 1 header, got {ra_hdr!r}")
+        raise RuntimeError(f"[closed-pool] {label}: expected numeric Retry-After >= 1 header")
     if CLOSED_POOL_HOLD_SECONDS > 0 and elapsed_s + 1.0 < CLOSED_POOL_HOLD_SECONDS:
         raise RuntimeError(
             f"[closed-pool] {label}: answered in {elapsed_s:.1f}s, expected >= {CLOSED_POOL_HOLD_SECONDS}s hold"
@@ -325,6 +325,19 @@ def cmd_gen_keys(key_dir: Path) -> None:
     gen_ed25519(key_dir / "dev-desktop.pem")
     gen_ed25519(key_dir / "dev-saas.pem")
     print(f"rehearsal:{b64u(issuer_pub)}")
+
+
+def verify_seed_finished_events(pre_ev: dict[str, Any]) -> None:
+    fin_evs = [e for e in pre_ev.get("events", []) if isinstance(e, dict) and e.get("kind") == "run.finished"]
+    if len(fin_evs) != 1 or fin_evs[0].get("outcome") != "completed":
+        raise RuntimeError(
+            f"seed finished_run expected 1 completed run.finished event, got {len(fin_evs)}"
+        )
+
+
+def assert_continue_outcome(label: str, body: dict[str, Any]) -> None:
+    if body.get("outcome") != "continued":
+        raise RuntimeError(f"{label} did not return outcome=continued")
 
 
 def cmd_seed(gateway_url: str, key_dir: Path, state_path: Path) -> None:
@@ -585,12 +598,7 @@ def cmd_seed(gateway_url: str, key_dir: Path, state_path: Path) -> None:
         caps=CAP_BY_RUN_ID,
     )
     assert_ok("seed finished_run /events", st_ev, pre_ev)
-    fin_evs = [e for e in pre_ev.get("events", []) if isinstance(e, dict) and e.get("kind") == "run.finished"]
-    if len(fin_evs) != 1 or fin_evs[0].get("outcome") != "completed":
-        got_outcomes = [e.get("outcome") for e in fin_evs]
-        raise RuntimeError(
-            f"seed finished_run expected 1 completed run.finished event, got {len(fin_evs)} (outcomes={got_outcomes!r})"
-        )
+    verify_seed_finished_events(pre_ev)
     state["finished_run"] = {
         "run_id": fr["run_id"],
         "last_run_token": s1["run_token"],
@@ -639,7 +647,7 @@ def cmd_seed_timer(gateway_url: str, key_dir: Path, state_path: Path, timeout_s:
         raise RuntimeError(f"expected await_human for timer_run, got {err_code(body)}")
     exp_ms = body["decision"]["body"].get("expires_at_ms")
     if not isinstance(exp_ms, int) or exp_ms <= int(time.time() * 1000) + 15000:
-        raise RuntimeError(f"timer_run missing future expires_at_ms: {exp_ms!r}")
+        raise RuntimeError("timer_run missing future expires_at_ms")
     state["timer_run"] = {
         "run_id": tr["run_id"],
         "run_token": body["run_token"],
@@ -693,19 +701,18 @@ def cmd_verify_timer(gateway_url: str, key_dir: Path, state_path: Path, stop_con
     exp_ev = exp_events[0]
     fin_ev = fin_events[0]
     if exp_ev.get("wait_id") != tr["wait_id"]:
-        raise RuntimeError(f"[after-move] timer_run expiry wait_id mismatch: got {exp_ev.get('wait_id')!r}")
+        raise RuntimeError("[after-move] timer_run expiry wait_id mismatch")
     if not isinstance(exp_ev.get("at_ms"), int) or exp_ev["at_ms"] < stop_confirmed_ms:
         raise RuntimeError(
-            f"[after-move] timer_run expiry at_ms={exp_ev.get('at_ms')!r} < stop_confirmed_ms={stop_confirmed_ms}"
+            "[after-move] timer_run expiry timestamp missing or earlier than stop confirmation"
         )
     if fin_ev.get("outcome") != "halted" or fin_ev.get("reason_code") != "wait_expired":
         raise RuntimeError(
-            f"[after-move] timer_run finish unexpected outcome={fin_ev.get('outcome')!r} "
-            f"reason_code={fin_ev.get('reason_code')!r}"
+            "[after-move] timer_run finish did not have expected outcome halted/wait_expired"
         )
     if not isinstance(fin_ev.get("at_ms"), int) or fin_ev["at_ms"] < stop_confirmed_ms:
         raise RuntimeError(
-            f"[after-move] timer_run finish at_ms={fin_ev.get('at_ms')!r} < stop_confirmed_ms={stop_confirmed_ms}"
+            "[after-move] timer_run finish timestamp missing or earlier than stop confirmation"
         )
 
     # Re-read /events 3s later to confirm no second firing occurred across the two cells.
@@ -746,7 +753,7 @@ def cmd_verify_finished_cell(gateway_url: str, key_dir: Path, state_path: Path) 
     )
     assert_ok("[after-move] finished_run /events (upgraded cell)", st, body)
     if body.get("run_id") != fin["run_id"]:
-        raise RuntimeError(f"[after-move] finished_run /events run_id mismatch: got {body.get('run_id')!r}")
+        raise RuntimeError("[after-move] finished_run /events run_id mismatch")
     if body.get("events") != fin["pre_move_events"]:
         raise RuntimeError("[after-move] finished_run /events on upgraded cell differed from pre-move events")
     print(">>> [after-move] finished_run /events on upgraded cell: exact same instance & complete ending ledger")
@@ -887,6 +894,15 @@ def cmd_check_pool_offline(gateway_url: str, key_dir: Path) -> None:
     run_closed_pool_checks(d, checks)
 
 
+def cmd_check_pool_open(gateway_url: str, key_dir: Path) -> None:
+    """Verify the desktop pool answers right away after a move went back by itself."""
+    d = build_clients(gateway_url, key_dir)["desktop"]
+    for path in ("/v1/workflows/active", "/v1/workflows/open"):
+        st, _, body = d.request("POST", path, {}, caps=CAP_BY_RUN_ID, retries=5)
+        assert_ok(f"[went-back] POST {path}", st, body)
+    print(">>> [went-back] desktop pool answers again")
+
+
 def cmd_check_hold_succeeds(gateway_url: str, key_dir: Path) -> None:
     """Verify requests sent just before reopening are held while closed and return HTTP 200 on reopen."""
     d = build_clients(gateway_url, key_dir)["desktop"]
@@ -919,8 +935,71 @@ def cmd_check_hold_succeeds(gateway_url: str, key_dir: Path) -> None:
             fut.result()
 
 
-def cmd_verify_reopened(gateway_url: str, key_dir: Path, state_path: Path, phase: str) -> None:
+ACTIVE_RUNS_LIMIT = 50
+
+
+def verify_active_runs(
+    body: Any,
+    expected_orig: set[str],
+    allowed_ids: set[str],
+    label: str,
+    limit: int = ACTIVE_RUNS_LIMIT,
+) -> set[str]:
+    """
+    Validate a POST /v1/workflows/active response:
+    - refuse incomplete responses
+    - enforce the endpoint's 50-run limit (and exact count when total <= limit,
+      or full limit when total > limit)
+    - refuse duplicate run IDs
+    - refuse any run ID outside originals + clones (allowed_ids)
+    - require all expected original open run IDs to be present
+    """
+    if not isinstance(body, dict):
+        raise RuntimeError(f"{label}: non-object response")
+    if body.get("incomplete", False) is not False:
+        raise RuntimeError(f"{label}: refused incomplete response")
+    runs = body.get("runs")
+    if not isinstance(runs, list):
+        raise RuntimeError(f"{label}: missing runs list")
+    if len(runs) > limit:
+        raise RuntimeError(f"{label}: returned {len(runs)} runs, exceeding limit {limit}")
+    seen: set[str] = set()
+    for entry in runs:
+        if not isinstance(entry, dict) or not isinstance(entry.get("run_id"), str) or not entry["run_id"]:
+            raise RuntimeError(f"{label}: malformed run entry")
+        rid = entry["run_id"]
+        if rid in seen:
+            raise RuntimeError(f"{label}: duplicate run_id in response")
+        seen.add(rid)
+    unexpected = seen - allowed_ids
+    if unexpected:
+        raise RuntimeError(
+            f"{label}: {len(unexpected)} unexpected run id(s) outside expected originals + clones"
+        )
+    want_count = min(len(allowed_ids), limit)
+    if len(seen) != want_count:
+        raise RuntimeError(
+            f"{label}: returned {len(seen)} runs, expected {want_count} (total allowed={len(allowed_ids)}, limit={limit})"
+        )
+    missing_orig = expected_orig - seen
+    if missing_orig:
+        raise RuntimeError(
+            f"{label}: missing {len(missing_orig)} expected original run(s)"
+        )
+    return seen
+
+
+def cmd_verify_reopened(
+    gateway_url: str,
+    key_dir: Path,
+    state_path: Path,
+    phase: str,
+    seed_state_path: Path | None = None,
+) -> None:
     """Verify Desktop requests succeed after reopening (or restoring) the pool."""
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+    import seed  # type: ignore
+
     state = json.loads(state_path.read_text(encoding="utf-8"))
     d = build_clients(gateway_url, key_dir)["desktop"]
     if phase == "after-restore":
@@ -931,27 +1010,57 @@ def cmd_verify_reopened(gateway_url: str, key_dir: Path, state_path: Path, phase
         hr = state["human_run"]
     cr = state["continue_run"]
 
-    # 1. /v1/workflows/active
+    expected_orig = seed.expected_desktop_open_originals(state, phase)
+    expected_open = set(expected_orig)
+    if seed_state_path is not None and seed_state_path.is_file():
+        seed_state = json.loads(seed_state_path.read_text(encoding="utf-8"))
+        open_count = int(seed_state["desktop"]["open_count"])
+        expected_open.update(
+            seed.clone_corr_id("desktop", "open", i) for i in range(1, open_count + 1)
+        )
+
+    # 1. /v1/workflows/active: no duplicates, no id outside originals + clones,
+    #    respecting the 50-run limit, and every expected original open run present by id.
     st, _, body = d.request("POST", "/v1/workflows/active", {}, caps=CAP_BY_RUN_ID, retries=5)
     assert_ok(f"[{phase}] /v1/workflows/active", st, body)
-    if len(body.get("runs", [])) < 2:
-        raise RuntimeError(f"[{phase}] /v1/workflows/active returned fewer runs than expected")
-    print(f">>> [{phase}] POST /v1/workflows/active: HTTP 200")
+    active_ids = verify_active_runs(
+        body,
+        expected_orig,
+        expected_open,
+        f"[{phase}] /v1/workflows/active",
+        limit=ACTIVE_RUNS_LIMIT,
+    )
+    print(
+        f">>> [{phase}] POST /v1/workflows/active: HTTP 200 "
+        f"({len(active_ids)} unique runs within limit {ACTIVE_RUNS_LIMIT}, "
+        f"{len(expected_orig)} original runs verified by id)"
+    )
 
-    # 2. /v1/workflows/open
-    st, _, body = d.request("POST", "/v1/workflows/open", {}, caps=CAP_BY_RUN_ID, retries=5)
-    assert_ok(f"[{phase}] /v1/workflows/open", st, body)
-    if len(body.get("runs", [])) < 2:
-        raise RuntimeError(f"[{phase}] /v1/workflows/open returned fewer runs than expected")
-    print(f">>> [{phase}] POST /v1/workflows/open: HTTP 200")
+    # 2. /v1/workflows/open: page through to the end, refuse incomplete, exact set check.
+    def fetch_open_page(after_cursor: dict[str, Any] | None) -> dict[str, Any]:
+        req_body: dict[str, Any] = {}
+        if after_cursor is not None:
+            req_body["after"] = after_cursor
+        st_o, _, body_o = d.request(
+            "POST", "/v1/workflows/open", req_body, caps=CAP_BY_RUN_ID, retries=5
+        )
+        assert_ok(f"[{phase}] /v1/workflows/open", st_o, body_o)
+        return body_o
+
+    seen_open, open_pages = seed.collect_and_verify_open_runs(
+        fetch_open_page, expected_open, f"[{phase}] /v1/workflows/open"
+    )
+    print(
+        f">>> [{phase}] POST /v1/workflows/open: HTTP 200 "
+        f"({open_pages} page(s), exact {len(seen_open)} open runs verified)"
+    )
 
     # 3. /v1/workflows/continue (fresh on after-move; also works on restore_step_run)
     cont_id = cr["run_id"] if phase != "after-restore" else sr["run_id"]
     if phase != "after-restore":
         st, _, body = d.request("POST", "/v1/workflows/continue", {"run_id": cont_id}, caps=CAP_BY_RUN_ID, retries=5)
         assert_ok(f"[{phase}] /v1/workflows/continue", st, body)
-        if body.get("outcome") != "continued":
-            raise RuntimeError(f"[{phase}] /continue unexpected outcome={body.get('outcome')!r} code={err_code(body)}")
+        assert_continue_outcome(f"[{phase}] /continue", body)
         print(f">>> [{phase}] POST /v1/workflows/continue: HTTP 200 outcome=continued")
 
     # 4. /v1/workflows/next-step
@@ -999,6 +1108,9 @@ def cmd_verify_reopened(gateway_url: str, key_dir: Path, state_path: Path, phase
         retries=5,
     )
     assert_ok(f"[{phase}] /v1/workflows/start", st, body)
+    state.setdefault("post_reopen_runs", []).append(body["run_id"])
+    state_path.write_text(json.dumps(state), encoding="utf-8")
+    os.chmod(state_path, 0o600)
     print(f">>> [{phase}] POST /v1/workflows/start: HTTP 200 -> {body['directive']['stage_id']}")
 
     def finish_nested_split_work(label: str, nested: dict[str, Any]) -> None:
@@ -1081,8 +1193,7 @@ def cmd_verify_reopened(gateway_url: str, key_dir: Path, state_path: Path, phase
                 retries=5,
             )
             assert_ok(f"[after-move] fanout_cycle /continue ({left} left)", st, body)
-            if body.get("outcome") != "continued":
-                raise RuntimeError(f"[after-move] fanout_cycle /continue outcome={body.get('outcome')!r}")
+            assert_continue_outcome("[after-move] fanout_cycle /continue", body)
             dec = body["next"]["decision"]
             children = dec["body"].get("children", [])
             if len(children) != left:
@@ -1262,7 +1373,7 @@ def cmd_verify_post_empty_survived(gateway_url: str, key_dir: Path, state_path: 
 
 def main() -> None:
     if len(sys.argv) < 3:
-        raise SystemExit("usage: driver.py <gen-keys|seed|seed-timer|verify-before-move|verify-timer|verify-finished-cell|check-saas|check-closed-pool|check-pool-offline|check-hold-succeeds|verify-reopened|verify-empty|verify-post-empty-survived> ...")
+        raise SystemExit("usage: driver.py <gen-keys|seed|seed-timer|verify-before-move|verify-timer|verify-finished-cell|check-saas|check-closed-pool|check-pool-offline|check-pool-open|check-hold-succeeds|verify-reopened|verify-empty|verify-post-empty-survived> ...")
     cmd = sys.argv[1]
     if cmd == "gen-keys":
         cmd_gen_keys(Path(sys.argv[2]))
@@ -1282,10 +1393,18 @@ def main() -> None:
         cmd_check_closed_pool(sys.argv[2], Path(sys.argv[3]), Path(sys.argv[4]))
     elif cmd == "check-pool-offline":
         cmd_check_pool_offline(sys.argv[2], Path(sys.argv[3]))
+    elif cmd == "check-pool-open":
+        cmd_check_pool_open(sys.argv[2], Path(sys.argv[3]))
     elif cmd == "check-hold-succeeds":
         cmd_check_hold_succeeds(sys.argv[2], Path(sys.argv[3]))
     elif cmd == "verify-reopened":
-        cmd_verify_reopened(sys.argv[2], Path(sys.argv[3]), Path(sys.argv[4]), sys.argv[5])
+        cmd_verify_reopened(
+            sys.argv[2],
+            Path(sys.argv[3]),
+            Path(sys.argv[4]),
+            sys.argv[5],
+            Path(sys.argv[6]) if len(sys.argv) > 6 else None,
+        )
     elif cmd == "verify-empty":
         cmd_verify_empty(sys.argv[2], Path(sys.argv[3]), Path(sys.argv[4]))
     elif cmd == "verify-post-empty-survived":

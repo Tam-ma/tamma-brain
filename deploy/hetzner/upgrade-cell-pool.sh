@@ -15,10 +15,10 @@ COMPOSE_DIR="$(cd -P "$(dirname "$COMPOSE_FILE")" && pwd -P)"; ENV_FILE="${COMPO
 
 PROFILES=()
 while [ "$#" -gt 0 ] && [ "$1" != "--" ]; do PROFILES+=("$1"); shift; done
-[ "$#" -eq 2 ] && [ "$1" = "--" ] || usage
+if [ "$#" -ne 2 ] || [ "$1" != "--" ]; then usage; fi
 POOL="$2"; [[ "$POOL" =~ ^(desktop|saas)$ ]] || { echo "invalid pool: $POOL" >&2; exit 2; }
 POOL_UPPER="$(tr '[:lower:]' '[:upper:]' <<<"$POOL")"
-OTHER_POOL="$( [ "$POOL" = desktop ] && echo saas || echo desktop )"
+if [ "$POOL" = desktop ]; then OTHER_POOL="saas"; else OTHER_POOL="desktop"; fi
 
 : "${OP_ID:?OP_ID is required}"; [[ "$OP_ID" =~ ^[A-Za-z0-9._-]+$ ]] || { echo "invalid OP_ID" >&2; exit 2; }
 IN_OP_ID="$OP_ID"
@@ -27,7 +27,26 @@ IS_FRESH_ATTEMPT=0; if [ "${RUN_ATTEMPT:-}" = "1" ]; then IS_FRESH_ATTEMPT=1; fi
 # Clean up per-run staging dir (if invoked from one) on exit without touching shared files.
 STAGE_DIR="${STAGE_DIR:-}"
 cleanup_stage() { if [ -n "$STAGE_DIR" ] && [[ "$STAGE_DIR" == */.stage-* ]]; then rm -rf "$STAGE_DIR"; fi; }
-trap cleanup_stage EXIT
+CAN_GO_BACK=0 IN_GO_BACK=0 IN_FINAL_REPORT=0 trial_dump="" LOCK_TAKEN=0 STATE_REPORTED=0 LAST_NEXT_ACTION="" WENT_BACK_OK=0 GO_BACK_UNCONFIRMED=0 STOP_STARTED=0 CELL_START_TRIED=0 stop_pid=""
+# However the script ends (an unforeseen error, a signal, a lost connection): a pool this
+# move closed and has not changed yet is opened again on its old cells.
+# Signals and the normal end run the same function: a second signal that comes before the first
+# line has taken effect runs it as well, and ends the script itself.
+finish() {
+  local rc="$1"
+  trap '' PIPE HUP TERM INT; trap - EXIT
+  if [ "$CAN_GO_BACK" = "1" ]; then try_go_back || true; fi
+  if [ "$rc" -ne 0 ] && [ "${LOCK_TAKEN:-0}" = "1" ] && [ "${STATE_REPORTED:-0}" = "0" ]; then
+    if [ "${WENT_BACK_OK:-0}" != "1" ] && [ "${POOL_STATE:-unknown}" != "reopened" ] && [ "${GO_BACK_FAILED:-0}" != "1" ]; then
+      detect_pool_state || true
+    fi
+    report_final_state "${LAST_NEXT_ACTION:-Inspect pool state and start a new dispatch if needed.}"
+  fi
+  if [ -n "$trial_dump" ]; then rm -f "$trial_dump"; fi
+  cleanup_stage
+  exit "$rc"
+}
+trap 'finish $?' EXIT
 
 # Read admin token from stdin (or ADMIN_TOKEN_FD) into memory; never write to disk.
 ADMIN_TOKEN_FD="${ADMIN_TOKEN_FD:-0}"
@@ -41,14 +60,126 @@ if [ "$ADMIN_TOKEN_FD" = "0" ]; then exec </dev/null; else exec {ADMIN_TOKEN_FD}
 GATEWAY_URL="${GATEWAY_URL:-http://127.0.0.1:8080}"; STATE_DIR="${STATE_DIR:-${COMPOSE_DIR}/.upgrade-state}"
 ACCEPT_UNCLEAN_STOP="${ACCEPT_UNCLEAN_STOP:-0}"; ACCEPT_UNEXPECTED_RUNS="${ACCEPT_UNEXPECTED_RUNS:-0}"
 MIN_FREE_MIB="${MIN_FREE_MIB:-512}"; CLOSED_WARN_SECONDS="${CLOSED_WARN_SECONDS:-90}"
-STOP_TIMEOUT="${STOP_TIMEOUT:-60}"; WAIT_TIMEOUT="${WAIT_TIMEOUT:-240}"; DRAIN_WAIT="${DRAIN_WAIT:-10}"
+STOP_TIMEOUT="${STOP_TIMEOUT:-60}"; WAIT_TIMEOUT="${WAIT_TIMEOUT:-240}"; DRAIN_WAIT="${DRAIN_WAIT:-10}"; DUMP_TIMEOUT="${DUMP_TIMEOUT:-300}"
+CLOSE_RETRY_WAIT="${CLOSE_RETRY_WAIT:-1}"
 STUCK_RUNS_SCRIPT="${STUCK_RUNS_SCRIPT:-${COMPOSE_DIR}/stuck-runs.sh}"
 UNEXPECTED_RUNS_SCRIPT="${UNEXPECTED_RUNS_SCRIPT:-${COMPOSE_DIR}/unexpected-runs.sh}"
+
+# Validate numeric limits before any arithmetic or timeout invocation (`timeout 0` means no limit).
+require_pos_int() {
+  local name="$1" val="$2"
+  if ! [[ "$val" =~ ^[1-9][0-9]*$ ]]; then
+    echo "::error::Invalid ${name}='${val}'; must be a positive integer (>= 1)." >&2
+    exit 2
+  fi
+}
+require_nonneg_int() {
+  local name="$1" val="$2"
+  if ! [[ "$val" =~ ^[0-9]+$ ]]; then
+    echo "::error::Invalid ${name}='${val}'; must be a non-negative integer (>= 0)." >&2
+    exit 2
+  fi
+}
+CMD_TIMEOUT="${CMD_TIMEOUT:-30}"
+PULL_TIMEOUT="${PULL_TIMEOUT:-900}"
+require_pos_int MIN_FREE_MIB "$MIN_FREE_MIB"
+require_pos_int STOP_TIMEOUT "$STOP_TIMEOUT"
+require_pos_int WAIT_TIMEOUT "$WAIT_TIMEOUT"
+require_pos_int DUMP_TIMEOUT "$DUMP_TIMEOUT"
+require_pos_int CMD_TIMEOUT "$CMD_TIMEOUT"
+require_pos_int PULL_TIMEOUT "$PULL_TIMEOUT"
+require_nonneg_int DRAIN_WAIT "$DRAIN_WAIT"
+require_nonneg_int CLOSE_RETRY_WAIT "$CLOSE_RETRY_WAIT"
+require_nonneg_int CLOSED_WARN_SECONDS "$CLOSED_WARN_SECONDS"
+
+# Bounded call helper: ends with SIGTERM after <secs> and SIGKILL 10s later.
+# Commands that change cells, images, dumps, gateway registrations, state files or the
+# database pass --keep-lock to keep FD 9; read-only queries close FD 9.
+STOP_LIMIT="${STOP_LIMIT:-$((STOP_TIMEOUT + 60))}"
+UP_LIMIT="${UP_LIMIT:-$((WAIT_TIMEOUT + 60))}"
+DUMP_LIMIT="${DUMP_LIMIT:-$((DUMP_TIMEOUT + 30))}"
+PULL_LIMIT="${PULL_LIMIT:-$PULL_TIMEOUT}"
+require_pos_int STOP_LIMIT "$STOP_LIMIT"
+require_pos_int UP_LIMIT "$UP_LIMIT"
+require_pos_int DUMP_LIMIT "$DUMP_LIMIT"
+require_pos_int PULL_LIMIT "$PULL_LIMIT"
+
+RUN_START_SECONDS=$SECONDS
+KILL_GRACE=10
+RUN_DEADLINE_SECONDS="${RUN_DEADLINE_SECONDS:-10200}"
+
+# Complete worst-case budget (counting +10s timeout -k grace on every bounded call,
+# two sha256sum passes per dump, repeated space checks, history reads, foreign backup/network
+# checks, second stopped check, repeated session checks, inspections, state writes, and final report):
+# Defaults: B_CMD=40s, B_STOP=130s, B_UP=310s, B_DUMP=340s, B_PULL=910s,
+#   B_SESSIONS=404s (5 tries x 2 psql + 4s), B_DUMP_OP=1360s (dump + sha + verify sha + restore -f /dev/null),
+#   B_UNEXP=70s, FINAL_REPORT_BUDGET=360s (2 pool + 6 cells + 1 move-file disk read = 9*B_CMD),
+#   GO_BACK_BUDGET=2604s (43.4m), CLOSE_TO_END_BUDGET=6112s (101.9m),
+#   TOTAL_WORST_CASE_BUDGET=10012s (166.9m) <= RUN_DEADLINE_SECONDS=10200s (170m) < 180m job timeout.
+B_CMD=$((CMD_TIMEOUT + KILL_GRACE))
+B_STOP=$((STOP_LIMIT + KILL_GRACE))
+B_UP=$((UP_LIMIT + KILL_GRACE))
+B_DUMP=$((DUMP_LIMIT + KILL_GRACE))
+B_PULL=$((PULL_LIMIT + KILL_GRACE))
+B_SESSIONS=$((10 * B_CMD + 4))
+B_DUMP_OP=$((4 * B_DUMP))
+B_UNEXP=$((2 * CMD_TIMEOUT + KILL_GRACE))
+# Final report: detect_pool_state (2*B_CMD) + detect_cells_state (6*B_CMD) + MOVE_FILE disk read (B_CMD).
+FINAL_REPORT_BUDGET=$((9 * B_CMD))
+# Go-back worst case: re-stop (B_STOP) + confirm stopped (4*B_CMD) + container checks (4*B_CMD) +
+#   image/tag checks (4*B_CMD) + settings write (B_CMD) + up (B_UP) + parallel wait_cell_ready
+#   (WAIT_TIMEOUT + 4*B_CMD) + open_pool (5*B_CMD) + check_cell_live x2 (8*B_CMD) +
+#   fallback close_pool (8*B_CMD + 4) + FINAL_REPORT_BUDGET (9*B_CMD) + 1*B_CMD margin.
+GO_BACK_BUDGET=$(( B_STOP + B_UP + WAIT_TIMEOUT + 39 * B_CMD + FINAL_REPORT_BUDGET + 4 ))
+# Close-to-end (upgrade): write_move + close_pool (8*B_CMD+4) + write_move + drain (B_CMD+DRAIN_WAIT) +
+#   stop + studio_stop (2*B_STOP+B_CMD) + first assert_stopped/unclean (8*B_CMD) + check_space (3*B_CMD) +
+#   network check + clear_sessions (B_CMD + B_SESSIONS) + real dump (B_DUMP_OP) + write_move (B_CMD) +
+#   second assert_stopped (4*B_CMD) + post-stop checks (4*B_CMD + B_UNEXP) + settings/move writes (2*B_CMD) + GO_BACK_BUDGET.
+CLOSE_TO_END_BUDGET=$(( 35 * B_CMD + DRAIN_WAIT + 4 + 2 * B_STOP + B_SESSIONS + B_DUMP_OP + B_UNEXP + GO_BACK_BUDGET ))
+# Pre-close: history/state reads (3*B_CMD) + foreign backup & DB-network checks x2 (5*B_CMD) + stage (3*B_CMD) +
+#   pull (B_PULL) + preflight inspections/queries & repeated check_space x2 (27*B_CMD) +
+#   trial dump (B_DUMP_OP) + stuck/unexpected (B_CMD + B_UNEXP).
+# shellcheck disable=SC2034
+TOTAL_WORST_CASE_BUDGET=$(( 39 * B_CMD + B_PULL + B_DUMP_OP + B_UNEXP + CLOSE_TO_END_BUDGET ))
+
+# Cap a step's timeout by the remaining run budget, keeping GO_BACK_BUDGET reserved while armed.
+cap_secs() {
+  local want="$1" reserve=0 rem
+  if [ "${CAN_GO_BACK:-0}" = "1" ] && [ "${IN_GO_BACK:-0}" = "0" ]; then
+    reserve="$GO_BACK_BUDGET"
+  fi
+  rem=$(( RUN_DEADLINE_SECONDS - (SECONDS - RUN_START_SECONDS) - reserve - KILL_GRACE ))
+  if [ "$rem" -lt 1 ]; then return 1; fi
+  if [ "$want" -gt "$rem" ]; then echo "$rem"; else echo "$want"; fi
+}
+
+run_bounded() {
+  local keep_lock=0 do_exec=0 secs eff
+  while [ "$#" -gt 0 ]; do
+    case "$1" in
+      --keep-lock) keep_lock=1; shift ;;
+      --exec) do_exec=1; shift ;;
+      *) break ;;
+    esac
+  done
+  secs="$1"; shift
+  eff="$secs"
+  if [ "${LOCK_TAKEN:-0}" = "1" ] && [ "${IN_FINAL_REPORT:-0}" = "0" ]; then
+    eff="$(cap_secs "$secs")" || return 124
+  fi
+  if ! [[ "$eff" =~ ^[1-9][0-9]*$ ]]; then return 124; fi
+  if [ "$keep_lock" -eq 1 ]; then
+    if [ "$do_exec" -eq 1 ]; then exec timeout -k 10 "$eff" "$@"; else timeout -k 10 "$eff" "$@"; fi
+  else
+    if [ "$do_exec" -eq 1 ]; then exec timeout -k 10 "$eff" "$@" 9>&-; else timeout -k 10 "$eff" "$@" 9>&-; fi
+  fi
+}
+require_pos_int RUN_DEADLINE_SECONDS "$RUN_DEADLINE_SECONDS"
 
 # Test kill hooks are forbidden in the production deployment or state directories.
 # Resolve both raw and physical paths (symlinks, relative paths, ..) before checking.
 resolve_physical_path() {
-  python3 -c 'import os,sys; print(os.path.realpath(sys.argv[1]))' "$1" 2>/dev/null || printf '%s' "$1"
+  run_bounded "$CMD_TIMEOUT" python3 -c 'import os,sys; print(os.path.realpath(sys.argv[1]))' "$1" 2>/dev/null || printf '%s' "$1"
 }
 is_prod_path() {
   local raw="$1" phys
@@ -68,7 +199,6 @@ mkdir -p "$STATE_DIR" && chmod 700 "$STATE_DIR"
 LOCK_FILE="${STATE_DIR}/deploy.lock"; MOVE_FILE="${STATE_DIR}/move-${POOL}.env"
 DONE_FILE="${STATE_DIR}/done-${POOL}.env"; PIN_FILE="${STATE_DIR}/pin-${POOL}.env"
 CELLS_FILE="${STATE_DIR}/cells-${POOL}.json"; POOL_ENV_FILE="${COMPOSE_DIR}/pool-${POOL}.env"
-CLOSE_RETRY_WAIT="${CLOSE_RETRY_WAIT:-1}"
 DETAIL_LOG="${STATE_DIR}/detail-${POOL}.log"; : >> "$DETAIL_LOG" && chmod 600 "$DETAIL_LOG"
 
 DC=(docker compose)
@@ -79,21 +209,343 @@ if [ -n "${EXTRA_COMPOSE_FILES:-}" ]; then
   for _ef in "${_extra[@]}"; do if [ -n "$_ef" ]; then DC+=(-f "$_ef"); fi; done
 fi
 DC+=("${PROFILES[@]+"${PROFILES[@]}"}")
-CELL1="${POOL}-cell-1"; CELL2="${POOL}-cell-2"; DB_SVC="elsa-${POOL}-db"; POOL_STATE="unknown"
+
+CELL1="${POOL}-cell-1"; CELL2="${POOL}-cell-2"; DB_SVC="elsa-${POOL}-db"; DB_APP_NAME="tamma-pool-move-${POOL}"; POOL_STATE="unknown"; GO_BACK_FAILED=0
 t_drain=0 t_stop=0 t_backup=0 t_check=0 t_db=0 t_start=0 t_stuck=0 t_reopen=0
 
-fail_stop() {
-  echo "::error title=Pool ${POOL} ${ACTION} failed ($1)::$2" >&2
+# Strict container-ID query helpers: inspect EVERY container ID returned by Docker Compose,
+# never using `head -n1` to hide a second container.
+service_cids() {
+  local mode="$1" svc="$2" flag="-q" out=""
+  if [ "$mode" = "all" ]; then flag="-aq"; fi
+  out="$(run_bounded "$CMD_TIMEOUT" "${DC[@]}" ps "$flag" "$svc" 2>>"$DETAIL_LOG")" || return 1
+  if [ -n "$out" ]; then
+    awk 'NF { print }' <<<"$out"
+  fi
+}
+
+single_running_cid() {
+  local svc="$1" out="" cid="" n=0 line=""
+  out="$(service_cids running "$svc")" || return 1
+  while IFS= read -r line; do
+    if [ -z "$line" ]; then continue; fi
+    cid="$line"
+    n=$((n + 1))
+  done <<<"$out"
+  if [ "$n" -ne 1 ] || [ -z "$cid" ]; then return 1; fi
+  printf '%s\n' "$cid"
+}
+
+# Check EVERY container ID of both pool cells is explicitly stopped (Running=false and
+# Status in exited/created/dead). Sets STOP_CHECK_SVC / STOP_CHECK_REASON on failure.
+inspect_pool_stopped() {
+  local svc cid_out cid info st running
+  STOP_CHECK_SVC="" STOP_CHECK_REASON=""
+  for svc in "$CELL1" "$CELL2"; do
+    cid_out="$(service_cids all "$svc")" || { STOP_CHECK_SVC="$svc"; STOP_CHECK_REASON="query"; return 1; }
+    while IFS= read -r cid; do
+      if [ -z "$cid" ]; then continue; fi
+      info="$(run_bounded "$CMD_TIMEOUT" docker inspect --format '{{.State.Status}} {{.State.Running}}' "$cid" 2>>"$DETAIL_LOG")" \
+        || { STOP_CHECK_SVC="$svc"; STOP_CHECK_REASON="inspect"; return 1; }
+      st="" running=""
+      read -r st running <<<"$info"
+      if [ "$running" != "false" ] || ! [[ "$st" =~ ^(exited|created|dead)$ ]]; then
+        STOP_CHECK_SVC="$svc"
+        if [ -z "$st" ] || [ -z "$running" ]; then STOP_CHECK_REASON="inspect"; else STOP_CHECK_REASON="running"; fi
+        return 1
+      fi
+    done <<<"$cid_out"
+  done
+  return 0
+}
+
+# Check EVERY container ID of a service (or both pool cells) has image ID == $want_id.
+# When require_present=1, at least one container must exist for each checked service.
+check_service_containers_image() {
+  local svc="$1" want_id="$2" require_present="${3:-0}" cid_out cid got_id n=0
+  [ -n "$want_id" ] || return 1
+  cid_out="$(service_cids all "$svc")" || return 1
+  while IFS= read -r cid; do
+    if [ -z "$cid" ]; then continue; fi
+    n=$((n + 1))
+    got_id="$(run_bounded "$CMD_TIMEOUT" docker inspect --format '{{.Image}}' "$cid" 2>>"$DETAIL_LOG")" || return 1
+    if [ "$got_id" != "$want_id" ]; then return 1; fi
+  done <<<"$cid_out"
+  if [ "$require_present" = "1" ] && [ "$n" -eq 0 ]; then return 1; fi
+  return 0
+}
+
+check_pool_containers_image() {
+  local want_id="$1" require_present="${2:-0}" svc
+  IMG_CHECK_SVC=""
+  for svc in "$CELL1" "$CELL2"; do
+    if ! check_service_containers_image "$svc" "$want_id" "$require_present"; then
+      IMG_CHECK_SVC="$svc"
+      return 1
+    fi
+  done
+  return 0
+}
+
+# Read actual container states across EVERY container ID of both cells; never assume from flags.
+detect_cells_state() {
+  local svc cid_out cid info st running img svc_n=0
+  local total_ctrs=0 running_old=0 running_new=0 paused=0 restarting=0 stopped=0 absent_svcs=0
+  if [ "${GO_BACK_UNCONFIRMED:-0}" = "1" ]; then echo "unknown"; return 0; fi
+  for svc in "$CELL1" "$CELL2"; do
+    cid_out="$(service_cids all "$svc")" || { echo "unknown"; return 0; }
+    svc_n=0
+    while IFS= read -r cid; do
+      if [ -z "$cid" ]; then continue; fi
+      svc_n=$((svc_n + 1))
+      total_ctrs=$((total_ctrs + 1))
+      info="$(run_bounded "$CMD_TIMEOUT" docker inspect --format '{{.State.Status}} {{.State.Running}}' "$cid" 2>>"$DETAIL_LOG")" || { echo "unknown"; return 0; }
+      st="" running=""
+      read -r st running <<<"$info"
+      if [ -z "$st" ] || [ -z "$running" ]; then echo "unknown"; return 0; fi
+      if [ "$st" = "running" ] && [ "$running" = "true" ]; then
+        img="$(run_bounded "$CMD_TIMEOUT" docker inspect --format '{{.Image}}' "$cid" 2>>"$DETAIL_LOG")" || { echo "unknown"; return 0; }
+        if [ -n "${OLD_IMAGE_ID:-}" ] && [ "$img" = "$OLD_IMAGE_ID" ]; then running_old=$((running_old + 1))
+        elif [ -n "${NEW_IMAGE_ID:-}" ] && [ "$img" = "$NEW_IMAGE_ID" ]; then running_new=$((running_new + 1))
+        else echo "unknown"; return 0; fi
+      elif [ "$st" = "paused" ]; then
+        paused=$((paused + 1))
+      elif [ "$st" = "restarting" ]; then
+        restarting=$((restarting + 1))
+      elif [ "$running" = "false" ] && [[ "$st" =~ ^(exited|created|dead)$ ]]; then
+        stopped=$((stopped + 1))
+      else
+        echo "unknown"; return 0
+      fi
+    done <<<"$cid_out"
+    if [ "$svc_n" -eq 0 ]; then absent_svcs=$((absent_svcs + 1)); fi
+  done
+  if [ "$absent_svcs" -eq 2 ]; then echo "absent"
+  elif [ "$absent_svcs" -eq 0 ] && [ "$total_ctrs" -gt 0 ] && [ "$running_old" -eq "$total_ctrs" ]; then echo "old_running"
+  elif [ "$absent_svcs" -eq 0 ] && [ "$total_ctrs" -gt 0 ] && [ "$running_new" -eq "$total_ctrs" ]; then echo "new_running"
+  elif [ "$absent_svcs" -eq 0 ] && [ "$total_ctrs" -gt 0 ] && [ "$paused" -eq "$total_ctrs" ]; then echo "paused"
+  elif [ "$absent_svcs" -eq 0 ] && [ "$total_ctrs" -gt 0 ] && [ "$restarting" -eq "$total_ctrs" ]; then echo "restarting"
+  elif [ "$absent_svcs" -eq 0 ] && [ "$total_ctrs" -gt 0 ] && [ "$stopped" -eq "$total_ctrs" ]; then echo "stopped"
+  elif [ "$absent_svcs" -eq 1 ] && [ "$total_ctrs" -gt 0 ] && [ "$stopped" -eq "$total_ctrs" ]; then echo "stopped_or_absent"
+  else echo "mixed"; fi
+}
+
+# Single source of truth for final failure/exit state reporting. Re-reads MOVE_FILE from disk
+# and inspects container state directly rather than claiming unseen states.
+report_final_state() {
+  local next_action="${1:-${LAST_NEXT_ACTION:-}}" cells_desc db_desc mf_desc
+  local disk_info="" disk_ok=0 disk_phase="" disk_cs="" disk_closed="" disk_db="" disk_action=""
+  if [ "$STATE_REPORTED" = "1" ]; then return 0; fi
+  STATE_REPORTED=1
+  IN_FINAL_REPORT=1
+  if [ "$WENT_BACK_OK" = "1" ]; then
+    echo "Pool '${POOL}' is OPEN again on its old image; nothing was changed. This move has ended: start a new dispatch for another one." >&2 || true
+    echo "State: pool=open cells=old_running db=untouched move_file=absent" >&2 || true
+    return 0
+  fi
+  if [ -e "$MOVE_FILE" ] || [ -L "$MOVE_FILE" ]; then
+    if disk_info="$(
+      if load_state_file "$MOVE_FILE"; then
+        printf '%s|%s|%s|%s|%s\n' "${PHASE:-}" "${CELLS_STARTED:-}" "${CLOSED_AT:-}" "${DB_STATE:-}" "${MOVE_ACTION:-}"
+      else
+        exit 1
+      fi
+    )"; then
+      disk_ok=1
+      IFS='|' read -r disk_phase disk_cs disk_closed disk_db disk_action <<<"$disk_info"
+      mf_desc="present(phase=${disk_phase:-none},cells_started=${disk_cs:-unset})"
+    else
+      mf_desc="present(unreadable)"
+    fi
+  else
+    mf_desc="absent"
+  fi
+  if [ "$GO_BACK_FAILED" = "1" ] && [ "$POOL_STATE" != "closed" ]; then POOL_STATE="unknown"; fi
+  if { [ -e "$MOVE_FILE" ] || [ -L "$MOVE_FILE" ]; } && [ "$POOL_STATE" = "open" ]; then
+    if [ "$disk_ok" -ne 1 ] || [ -n "$disk_closed" ] || [ "$disk_cs" = "yes" ] || [ -n "$disk_phase" ]; then
+      POOL_STATE="unknown"
+    fi
+  fi
+  cells_desc="$(detect_cells_state)"
+  local eff_db="${DB_STATE:-}" eff_phase="${PHASE:-}" eff_cs="${CELLS_STARTED:-}" eff_act="${MOVE_ACTION:-}"
+  if [ "$disk_ok" -eq 1 ]; then
+    eff_db="$disk_db"; eff_phase="$disk_phase"; eff_cs="$disk_cs"; eff_act="$disk_action"
+  fi
+  if [ -n "$eff_db" ]; then
+    db_desc="in_progress(${eff_db})"
+  elif [ "$eff_phase" = "db_done" ] || [ "$eff_phase" = "reopening" ] || [ "$eff_phase" = "fix_forward" ]; then
+    if [ "$eff_act" = "upgrade" ]; then db_desc="possibly touched by the new engine"
+    else db_desc="modified(${eff_act:-unknown})"; fi
+  elif [ "${CELL_START_TRIED:-0}" = "1" ] || [ "$eff_cs" = "yes" ]; then
+    db_desc="possibly touched by the new engine"
+  else
+    db_desc="untouched"
+  fi
   case "$POOL_STATE" in
-    open)     echo "Pool '${POOL}' was not closed. Details are in the root-only server log." >&2 ;;
-    closed)   echo "Pool '${POOL}' remains CLOSED. Details are in the root-only server log." >&2 ;;
-    reopened) echo "Pool '${POOL}' was reopened, but finishing failed. Details are in the root-only server log." >&2 ;;
-    *)        echo "Pool '${POOL}' state is UNKNOWN (operation or read-back did not finish). Details are in the root-only server log." >&2 ;;
+    open)     echo "Pool '${POOL}' was not closed. Details are in the root-only server log." >&2 || true ;;
+    closed)   echo "Pool '${POOL}' remains CLOSED. Details are in the root-only server log." >&2 || true ;;
+    reopened) echo "Pool '${POOL}' was reopened, but finishing failed. Details are in the root-only server log." >&2 || true ;;
+    *)        echo "Pool '${POOL}' state is UNKNOWN, check before continuing (operation or read-back did not finish). Details are in the root-only server log." >&2 || true ;;
   esac
-  echo "Next action: $2" >&2; exit 1
+  echo "State: pool=${POOL_STATE} cells=${cells_desc} db=\"${db_desc}\" move_file=${mf_desc}" >&2 || true
+  if [ -n "$next_action" ]; then echo "Next action: ${next_action}" >&2 || true; fi
+}
+
+fail_stop() {
+  LAST_NEXT_ACTION="$2"
+  echo "::error title=Pool ${POOL} ${ACTION} failed ($1)::$2" >&2
+  if [ "$CAN_GO_BACK" = "1" ] && try_go_back; then
+    report_final_state ""
+    exit 1
+  fi
+  report_final_state "$2"
+  exit 1
 }
 
 fail_preflight() { detect_pool_state; fail_stop "$1" "$2"; }
+
+# An upgrade changes nothing that lasts until the first new cell starts: until then the old
+# cells, their image and their database are as they were. CELLS_STARTED in the move file says
+# so for an interrupted move: "yes" is written right before starting new cells, and stays.
+# Anything but "no" (an older move file has no such line) means: do not go back.
+arm_go_back() {
+  if [ "$CELLS_STARTED" != "no" ] || [ "$MOVE_ACTION" != "upgrade" ] || [ -n "$PHASE" ] || [ -n "$DB_STATE" ] || [ ! -f "$CELLS_FILE" ]; then return 0; fi
+  CAN_GO_BACK=1
+  trap 'finish 129' HUP; trap 'finish 130' INT; trap 'finish 141' PIPE; trap 'finish 143' TERM
+}
+
+write_pool_settings() {
+  set_env_kv "TAMMA_ELSA_${POOL_UPPER}_IMAGE" "$1" || return 1
+  if [ "${3:-0}" = "1" ]; then test_hook "during_write_settings"; fi
+  if [ "$2" = "true" ] || [ "$2" = "false" ]; then
+    atomic_write "$POOL_ENV_FILE" "$(printf 'TAMMA_BRAIN_CELL_RESUME_UNCLAIMED=%s\n' "$2")"
+  else rm -f "$POOL_ENV_FILE"; fi
+}
+
+# Called once at most: a failure in here leaves the pool closed (or unknown, check), never "was not closed".
+# Signals are ignored first, so that none can end the script between here and the open pool.
+try_go_back() {
+  trap '' HUP INT PIPE TERM
+  CAN_GO_BACK=0
+  IN_GO_BACK=1
+  if go_back; then
+    WENT_BACK_OK=1
+    POOL_STATE="open"
+    return 0
+  fi
+  GO_BACK_FAILED=1
+  detect_pool_state
+  if [ "$POOL_STATE" != "closed" ]; then POOL_STATE="unknown"; fi
+  echo "Could not open pool '${POOL}' again on its old image." >&2 || true
+  return 1
+}
+
+confirm_pool_stopped() { inspect_pool_stopped; }
+
+go_back() {
+  local old_bak w_end gb_rc1=0 gb_rc2=0 gb_p1 gb_p2
+  echo ">>> [${POOL}] No new cell was started yet: starting the old cells and opening the pool again" || true
+  # A signal can arrive while the cells are still being stopped: let that end first (bounded).
+  if [ -n "${stop_pid:-}" ]; then
+    w_end=$(( SECONDS + STOP_LIMIT + 15 ))
+    while kill -0 "$stop_pid" 2>/dev/null; do
+      if [ "$SECONDS" -ge "$w_end" ]; then
+        kill -9 "$stop_pid" 2>/dev/null || true
+        GO_BACK_UNCONFIRMED=1
+        return 1
+      fi
+      sleep 0.2
+    done
+    wait "$stop_pid" 2>/dev/null || true
+    stop_pid=""
+  fi
+  # After an interrupted or failed stop, stop BOTH cells again under the lock and confirm
+  # they are stopped before starting them (Docker may still be finishing an accepted stop).
+  if [ "${STOP_STARTED:-0}" = "1" ]; then
+    if ! run_bounded --keep-lock "$STOP_LIMIT" "${DC[@]}" stop -t "$STOP_TIMEOUT" "$CELL1" "$CELL2" </dev/null >>"$DETAIL_LOG" 2>&1 \
+      || ! confirm_pool_stopped; then
+      echo "Could not confirm ${CELL1} and ${CELL2} are stopped before starting old cells." >&2 || true
+      GO_BACK_UNCONFIRMED=1
+      return 1
+    fi
+    STOP_STARTED=0
+  fi
+  # Before starting anything: EVERY surviving container of both cells must match OLD_IMAGE_ID,
+  # OLD_IMAGE_ID must still exist on the host, and OLD_IMAGE must point to it.
+  if ! check_pool_containers_image "$OLD_IMAGE_ID" 0; then
+    echo "Surviving container ${IMG_CHECK_SVC:-${POOL}} does not match the saved old image ID; not starting old cells." >&2 || true
+    return 1
+  fi
+  if [ "$(image_id "$OLD_IMAGE_ID")" != "$OLD_IMAGE_ID" ]; then
+    echo "Saved old image is gone from the host; not starting old cells." >&2 || true
+    return 1
+  fi
+  if [ "$(image_id "$OLD_IMAGE")" != "$OLD_IMAGE_ID" ]; then
+    if ! run_bounded --keep-lock "$CMD_TIMEOUT" docker tag "$OLD_IMAGE_ID" "$OLD_IMAGE" >>"$DETAIL_LOG" 2>&1 \
+      || [ "$(image_id "$OLD_IMAGE")" != "$OLD_IMAGE_ID" ]; then
+      echo "Could not point ${OLD_IMAGE} to the saved old image ID; not starting old cells." >&2 || true
+      return 1
+    fi
+  fi
+  write_pool_settings "$OLD_IMAGE" "$OLD_RESUME" || return 1
+  # The old cells go on writing from here, so this move's backup is out of date: a later
+  # attempt must make its own, and never restore this one.
+  old_bak="$BACKUP_FILE"; BACKUP_FILE="" BACKUP_SHA256="" CLOSED_AT="" CELLS_STARTED="no"
+  write_move_file_raw || return 1
+  if [ -n "$old_bak" ]; then rm -f "$old_bak"; fi
+  run_bounded --keep-lock "$UP_LIMIT" "${DC[@]}" up --pull never -d --no-recreate --wait --wait-timeout "$WAIT_TIMEOUT" "$CELL1" "$CELL2" </dev/null >>"$DETAIL_LOG" 2>&1 || return 1
+  WANT_IMG_ID="$OLD_IMAGE_ID"
+  wait_cell_ready "$CELL1" 9>&- & gb_p1=$!
+  wait_cell_ready "$CELL2" 9>&- & gb_p2=$!
+  wait "$gb_p1" || gb_rc1=$?
+  wait "$gb_p2" || gb_rc2=$?
+  if [ "$gb_rc1" -ne 0 ] || [ "$gb_rc2" -ne 0 ]; then return 1; fi
+  if ! open_pool || ! check_cell_live "$CELL1" || ! check_cell_live "$CELL2"; then
+    close_pool "${failed_cell:-$CELL1}" || true
+    return 1
+  fi
+  rm -f "$MOVE_FILE"
+}
+
+report_stuck_runs() {
+  if [ -f "$STUCK_RUNS_SCRIPT" ]; then
+    if [ -n "${COMPOSE_PROJECT:-}" ]; then stuck_out="$(run_bounded "$CMD_TIMEOUT" env COMPOSE_PROJECT_NAME="$COMPOSE_PROJECT" bash "$STUCK_RUNS_SCRIPT" "$COMPOSE_FILE" "$POOL" 2>>"$DETAIL_LOG")" || true
+    else stuck_out="$(run_bounded "$CMD_TIMEOUT" bash "$STUCK_RUNS_SCRIPT" "$COMPOSE_FILE" "$POOL" 2>>"$DETAIL_LOG")" || true; fi
+    printf '%s\n' "$(grep -m1 -E "^stuck runs: ${POOL} (none|some|unknown)$" <<<"$stuck_out" || echo "stuck runs: ${POOL} unknown")"
+  else echo "stuck runs: ${POOL} unknown"; fi
+}
+
+# Prints the fixed verdict lines for unfinished runs that are not of the expected kind and
+# sets nb_v and db_v (none, some or unknown). Read-only: works on a running and a stopped pool.
+check_unexpected_runs() {
+  nb_v="unknown" db_v="unknown" unexp_out="" unexp_reason="" nb_defs="" db_defs="" unexp_rc=0
+  if [ -f "$UNEXPECTED_RUNS_SCRIPT" ]; then
+    unexp_err="${STATE_DIR}/.unexp-err.$$"; : > "$unexp_err"
+    if [ -n "${COMPOSE_PROJECT:-}" ]; then unexp_out="$(run_bounded "$((CMD_TIMEOUT * 2))" env COMPOSE_PROJECT_NAME="$COMPOSE_PROJECT" bash "$UNEXPECTED_RUNS_SCRIPT" "$COMPOSE_FILE" "$POOL" 2>"$unexp_err")" || unexp_rc=$?
+    else unexp_out="$(run_bounded "$((CMD_TIMEOUT * 2))" bash "$UNEXPECTED_RUNS_SCRIPT" "$COMPOSE_FILE" "$POOL" 2>"$unexp_err")" || unexp_rc=$?; fi
+    cat "$unexp_err" >> "$DETAIL_LOG" 2>/dev/null || true
+    unexp_reason="$(grep -m1 -E '^unexpected runs reason: (relay|database|flow list missing|flow list unreadable|runs query)$' "$unexp_err" || true)"
+    rm -f "$unexp_err"
+    nb_v="$(sed -nE "s/^unexpected runs \(non-brain\): ${POOL} (none|some|unknown)$/\1/p" <<<"$unexp_out" | head -n1)"; [ -n "$nb_v" ] || nb_v="unknown"
+    db_v="$(sed -nE "s/^unexpected runs \(disabled-brain\): ${POOL} (none|some|unknown)$/\1/p" <<<"$unexp_out" | head -n1)"; [ -n "$db_v" ] || db_v="unknown"
+    nb_defs="$(sed -nE "s/^unexpected runs \(non-brain\) definitions: ${POOL} ([a-z0-9._,<>-]+)$/\1/p" <<<"$unexp_out" | head -n1)"
+    db_defs="$(sed -nE "s/^unexpected runs \(disabled-brain\) definitions: ${POOL} ([a-z0-9._,<>-]+)$/\1/p" <<<"$unexp_out" | head -n1)"
+  fi
+  # One verdict of each kind, and names only next to "some": anything else is not an answer.
+  if [ "$(grep -cE '^unexpected runs \(non-brain\): ' <<<"$unexp_out")" != "1" ] || [ "$(grep -cE '^unexpected runs \(disabled-brain\): ' <<<"$unexp_out")" != "1" ] \
+    || { [ "$nb_v" != "some" ] && grep -q '^unexpected runs (non-brain) definitions: ' <<<"$unexp_out"; } \
+    || { [ "$db_v" != "some" ] && grep -q '^unexpected runs (disabled-brain) definitions: ' <<<"$unexp_out"; }; then nb_v="unknown" db_v="unknown"; fi
+  # The script ends with 0 for none/none and 1 for anything else; other endings mean it broke off.
+  case "${unexp_rc}:${nb_v}/${db_v}" in
+    0:none/none) ;;
+    1:none/none | 0:* | [!01]*:* | 1?*:*) nb_v="unknown" db_v="unknown" ;;
+  esac
+  echo "unexpected runs (non-brain): ${POOL} ${nb_v}"
+  if [ "$nb_v" = "some" ] && [ -n "$nb_defs" ]; then echo "unexpected runs (non-brain) definitions: ${POOL} ${nb_defs}"; fi
+  echo "unexpected runs (disabled-brain): ${POOL} ${db_v}"
+  if [ "$db_v" = "some" ] && [ -n "$db_defs" ]; then echo "unexpected runs (disabled-brain) definitions: ${POOL} ${db_defs}"; fi
+  if [ -n "$unexp_reason" ] && { [ "$nb_v" = "unknown" ] || [ "$db_v" = "unknown" ]; }; then echo "$unexp_reason"; fi
+}
 
 test_hook() {
   if [ "${TEST_KILL_AT:-}" != "$1" ]; then return 0; fi
@@ -103,7 +555,7 @@ test_hook() {
 }
 
 atomic_write() {
-  python3 -c '
+  run_bounded --keep-lock "$CMD_TIMEOUT" python3 -c '
 import os, sys
 path, data = sys.argv[1], sys.argv[2].encode("utf-8")
 tmp = f"{path}.tmp.{os.getpid()}"
@@ -131,8 +583,8 @@ finally: os.close(dfd)
 
 is_legacy_move_file() {
   local f="$1"
-  [ -r "$f" ] && bash -n "$f" 2>/dev/null || return 1
-  python3 -c '
+  if [ ! -r "$f" ] || ! bash -n "$f" 2>/dev/null; then return 1; fi
+  run_bounded "$CMD_TIMEOUT" python3 -c '
 import re, sys
 sq = chr(39) * 2
 flag, word = sq + "|true|false", sq + r"|(?:[\w./:@=+,%~-]|\\.)+"
@@ -149,23 +601,47 @@ sys.exit(0 if ok else 1)
 }
 
 load_state_file() {
-  local f="$1"
-  OP_ID="" MOVE_ID="" MOVE_ACTION="" OLD_IMAGE="" OLD_IMAGE_ID="" OLD_IMAGE_DIGEST="" NEW_IMAGE="" OLD_RESUME="" NEW_RESUME="" BACKUP_FILE="" BACKUP_SHA256="" PHASE="" DB_STATE="" CLOSED_AT=""
-  [ -r "$f" ] && bash -n "$f" 2>/dev/null || return 1
-  python3 -c '
-import re, sys
+  local f="$1" strict_ids=0
+  OP_ID="" MOVE_ID="" MOVE_ACTION="" OLD_IMAGE="" OLD_IMAGE_ID="" OLD_IMAGE_DIGEST="" NEW_IMAGE="" NEW_IMAGE_ID="" PRIOR_IMAGE_IDS="" STARTED_IMAGE_IDS="" LAST_UPGRADE_IMAGE_ID="" CELL_DB_ADDRS="" OLD_RESUME="" NEW_RESUME="" BACKUP_FILE="" BACKUP_SHA256="" PHASE="" DB_STATE="" CLOSED_AT="" CELLS_STARTED=""
+  if [ ! -f "$f" ] || [ -d "$f" ] || [ ! -r "$f" ] || ! bash -n "$f" 2>/dev/null; then return 1; fi
+  if is_prod_path "${COMPOSE_DIR:-}" || is_prod_path "${STATE_DIR:-}"; then strict_ids=1; fi
+  STRICT_IDS="$strict_ids" run_bounded "$CMD_TIMEOUT" python3 -c '
+import ipaddress, os, re, sys
 # Exactly what write_move_file writes: nothing else may reach the shell below.
 sq = chr(39) * 2
 flag, word = sq + "|true|false", sq + r"|(?:[\w./:@=+,%~-]|\\.)+"
+if os.environ.get("STRICT_IDS") == "1":
+    img_id = r"sha256:[0-9a-f]{64}"
+else:
+    img_id = r"sha256:(?:[0-9a-f]{64}|stub-[A-Za-z0-9._-]+|published-again)"
+opt_img_id = sq + r"|" + img_id
+img_list = sq + r"|" + img_id + r"(?:\\?," + img_id + r")*"
 want = {
     "OP_ID": r"[A-Za-z0-9._-]+", "MOVE_ID": r"[A-Za-z0-9._-]+", "MOVE_ACTION": "upgrade|restore|reset_empty",
-    "OLD_IMAGE": word, "OLD_IMAGE_ID": word, "OLD_IMAGE_DIGEST": word, "NEW_IMAGE": word,
+    "OLD_IMAGE": word, "OLD_IMAGE_ID": img_id, "OLD_IMAGE_DIGEST": word, "NEW_IMAGE": word, "NEW_IMAGE_ID": opt_img_id,
+    "PRIOR_IMAGE_IDS": img_list, "STARTED_IMAGE_IDS": img_list, "LAST_UPGRADE_IMAGE_ID": opt_img_id,
+    "CELL_DB_ADDRS": sq + r"|[0-9a-fA-F:.,\\]+",
     "OLD_RESUME": flag, "NEW_RESUME": flag, "BACKUP_FILE": word, "BACKUP_SHA256": word,
     "PHASE": sq + "|db_done|reopening|fix_forward", "DB_STATE": sq + "|restore|reset_empty", "CLOSED_AT": sq + "|[0-9]+",
+    "CELLS_STARTED": sq + "|yes|no",
 }
 with open(sys.argv[1], encoding="utf-8") as fh:
     lines = [ln.partition("=") for ln in fh.read().split("\n") if ln]
-ok = sorted(k for k, _, _ in lines) == sorted(want) and all(re.fullmatch(want[k], v, re.ASCII) for k, _, v in lines)
+keys = [k for k, _, _ in lines]
+req = set(want) - {"CELLS_STARTED", "NEW_IMAGE_ID", "PRIOR_IMAGE_IDS", "STARTED_IMAGE_IDS", "LAST_UPGRADE_IMAGE_ID", "CELL_DB_ADDRS"}
+ok = len(keys) == len(set(keys)) and req <= set(keys) <= set(want) and all(re.fullmatch(want[k], v, re.ASCII) for k, _, v in lines)
+if ok:
+    for k, _, v in lines:
+        if k == "CELL_DB_ADDRS" and v != sq:
+            if not re.fullmatch(r"[0-9a-fA-F:.]+(?:\\?,[0-9a-fA-F:.]+)*", v, re.ASCII):
+                ok = False
+                break
+            for tok in re.split(r"\\?,", v):
+                try:
+                    ipaddress.ip_address(tok)
+                except ValueError:
+                    ok = False
+                    break
 sys.exit(0 if ok else 1)
 ' "$f" 2>>"$DETAIL_LOG" || return 1
   # shellcheck disable=SC1090
@@ -173,11 +649,65 @@ sys.exit(0 if ok else 1)
   [ -n "$MOVE_ID" ] && [ -n "$OLD_IMAGE" ] && [ -n "$OLD_IMAGE_ID" ] && [ -n "$NEW_IMAGE" ]
 }
 
-write_move_file() {
+add_prior_id() {
+  local csv="$1" id="$2"
+  if [ -z "$id" ]; then printf '%s' "$csv"; return 0; fi
+  case ",${csv}," in
+    *",${id},"*) printf '%s' "$csv" ;;
+    ",,")        printf '%s' "$id" ;;
+    *)           printf '%s,%s' "$csv" "$id" ;;
+  esac
+}
+
+merge_prior_ids_except() {
+  local dst="$1" src="$2" skip="$3" item=""
+  local old_ifs="$IFS"
+  IFS=','
+  for item in $src; do
+    if [ -n "$item" ] && [ "$item" != "$skip" ]; then
+      dst="$(add_prior_id "$dst" "$item")"
+    fi
+  done
+  IFS="$old_ifs"
+  printf '%s' "$dst"
+}
+
+has_prior_id() {
+  local csv="$1" id="$2"
+  if [ -z "$id" ] || [ -z "$csv" ]; then return 1; fi
+  case ",${csv}," in
+    *",${id},"*) return 0 ;;
+    *)           return 1 ;;
+  esac
+}
+
+load_prior_ids_from_done() {
+  local f="$1" res=""
+  # Only "does not exist" (no entry and no dangling symlink) counts as no record.
+  if [ ! -e "$f" ] && [ ! -L "$f" ]; then printf ''; return 0; fi
+  if [ ! -f "$f" ] || [ -d "$f" ] || [ ! -r "$f" ]; then return 1; fi
+  res="$(
+    load_state_file "$f" || exit 1
+    out="$PRIOR_IMAGE_IDS"
+    if [ "$MOVE_ACTION" = "upgrade" ] && [ -n "$OLD_IMAGE_ID" ]; then
+      if { [ -n "$NEW_IMAGE_ID" ] && [ "$OLD_IMAGE_ID" != "$NEW_IMAGE_ID" ]; } || { [ -z "$NEW_IMAGE_ID" ] && [ "$OLD_IMAGE" != "$NEW_IMAGE" ]; }; then
+        out="$(add_prior_id "$out" "$OLD_IMAGE_ID")"
+      fi
+    fi
+    printf '%s' "$out"
+  )" || return 1
+  printf '%s' "$res"
+}
+
+write_move_file_raw() {
   local c
-  c="$(printf 'OP_ID=%q\nMOVE_ID=%q\nMOVE_ACTION=%q\nOLD_IMAGE=%q\nOLD_IMAGE_ID=%q\nOLD_IMAGE_DIGEST=%q\nNEW_IMAGE=%q\nOLD_RESUME=%q\nNEW_RESUME=%q\nBACKUP_FILE=%q\nBACKUP_SHA256=%q\nPHASE=%q\nDB_STATE=%q\nCLOSED_AT=%q\n' \
-    "$OP_ID" "$MOVE_ID" "$MOVE_ACTION" "$OLD_IMAGE" "$OLD_IMAGE_ID" "$OLD_IMAGE_DIGEST" "$NEW_IMAGE" "$OLD_RESUME" "$NEW_RESUME" "$BACKUP_FILE" "$BACKUP_SHA256" "$PHASE" "$DB_STATE" "$CLOSED_AT")"
-  atomic_write "$MOVE_FILE" "$c" || fail_stop "write_move_file" "Could not write the pool move file on disk."
+  c="$(printf 'OP_ID=%q\nMOVE_ID=%q\nMOVE_ACTION=%q\nOLD_IMAGE=%q\nOLD_IMAGE_ID=%q\nOLD_IMAGE_DIGEST=%q\nNEW_IMAGE=%q\nNEW_IMAGE_ID=%q\nPRIOR_IMAGE_IDS=%q\nSTARTED_IMAGE_IDS=%q\nLAST_UPGRADE_IMAGE_ID=%q\nCELL_DB_ADDRS=%q\nOLD_RESUME=%q\nNEW_RESUME=%q\nBACKUP_FILE=%q\nBACKUP_SHA256=%q\nPHASE=%q\nDB_STATE=%q\nCLOSED_AT=%q\nCELLS_STARTED=%q\n' \
+    "$OP_ID" "$MOVE_ID" "$MOVE_ACTION" "$OLD_IMAGE" "$OLD_IMAGE_ID" "$OLD_IMAGE_DIGEST" "$NEW_IMAGE" "$NEW_IMAGE_ID" "$PRIOR_IMAGE_IDS" "$STARTED_IMAGE_IDS" "$LAST_UPGRADE_IMAGE_ID" "$CELL_DB_ADDRS" "$OLD_RESUME" "$NEW_RESUME" "$BACKUP_FILE" "$BACKUP_SHA256" "$PHASE" "$DB_STATE" "$CLOSED_AT" "$CELLS_STARTED")"
+  atomic_write "$MOVE_FILE" "$c"
+}
+
+write_move_file() {
+  write_move_file_raw || fail_stop "write_move_file" "Could not write the pool move file on disk."
 }
 
 get_kv() { if [ -f "$1" ]; then grep -m1 "^${2}=" "$1" 2>/dev/null | cut -d= -f2- || true; fi; }
@@ -194,21 +724,325 @@ set_env_kv() {
 }
 
 admin_req() {
-  local args=(-fsS --max-time 15 -K - -X "$1" "${GATEWAY_URL}${2}")
-  if [ -n "${3:-}" ]; then args+=(-H 'content-type: application/json' --data-binary "$3"); fi
-  printf 'header = "Authorization: Bearer %s"\n' "$ADMIN_TOKEN" | curl "${args[@]}" 2>>"$DETAIL_LOG"
+  local method="$1" path="$2" body="${3:-}"
+  local args=(-fsS --max-time 15 -K - -X "$method" "${GATEWAY_URL}${path}")
+  if [ -n "$body" ]; then args+=(-H 'content-type: application/json' --data-binary "$body"); fi
+  if [ "$method" = "GET" ]; then
+    printf 'header = "Authorization: Bearer %s"\n' "$ADMIN_TOKEN" | run_bounded "$CMD_TIMEOUT" curl "${args[@]}" 2>>"$DETAIL_LOG"
+  else
+    printf 'header = "Authorization: Bearer %s"\n' "$ADMIN_TOKEN" | run_bounded --keep-lock "$CMD_TIMEOUT" curl "${args[@]}" 2>>"$DETAIL_LOG"
+  fi
 }
 
 run_psql() {
   local cid="$1" db="$2"; shift 2
   # shellcheck disable=SC2016
-  docker exec -i "$cid" sh -c 'db="$1"; shift; exec psql -X -q -v ON_ERROR_STOP=1 -U "$POSTGRES_USER" -d "$db" "$@"' _ "$db" "$@" 2>>"$DETAIL_LOG"
+  run_bounded --keep-lock "$CMD_TIMEOUT" docker exec -i "$cid" sh -c 't="$1"; db="$2"; export PGAPPNAME="$3"; shift 3; exec timeout -k 10 "$t" psql -X -q -v ON_ERROR_STOP=1 -U "$POSTGRES_USER" -d "$db" "$@"' _ "$CMD_TIMEOUT" "$db" "$DB_APP_NAME" "$@" 2>>"$DETAIL_LOG"
+}
+
+DB_NET_NAMES=""
+
+# Read each running cell container's IP(s) on the database container's Docker network(s)
+# (ignoring other networks on multi-network cells) and merge them into CELL_DB_ADDRS.
+# Fails closed if the DB container's networks cannot be inspected.
+refresh_cell_db_addrs() {
+  local db_cid="$1" svc cid_out cid raw parsed nets_line addrs_line addr
+  local -a targets=("$db_cid")
+  for svc in "$CELL1" "$CELL2"; do
+    cid_out="$(service_cids running "$svc")" || return 1
+    while IFS= read -r cid; do
+      if [ -n "$cid" ]; then targets+=("$cid"); fi
+    done <<<"$cid_out"
+  done
+  raw="$(run_bounded "$CMD_TIMEOUT" docker inspect --format '{{json .NetworkSettings.Networks}}' "${targets[@]}" 2>>"$DETAIL_LOG")" || return 1
+  parsed="$(printf '%s\n' "$raw" | run_bounded "$CMD_TIMEOUT" python3 -c '
+import ipaddress, json, sys
+lines = [ln.strip() for ln in sys.stdin if ln.strip()]
+if not lines:
+    sys.exit(1)
+db_nets = json.loads(lines[0]) or {}
+if not isinstance(db_nets, dict) or not db_nets:
+    sys.exit(1)
+net_names = sorted(db_nets.keys())
+addrs = []
+for ln in lines[1:]:
+    cnets = json.loads(ln) or {}
+    if not isinstance(cnets, dict):
+        continue
+    for net in net_names:
+        meta = cnets.get(net)
+        if not isinstance(meta, dict):
+            continue
+        for key in ("IPAddress", "GlobalIPv6Address"):
+            val = (meta.get(key) or "").strip()
+            if not val:
+                continue
+            ip = ipaddress.ip_address(val).compressed
+            if ip not in addrs:
+                addrs.append(ip)
+print(",".join(net_names))
+print(",".join(addrs))
+' 2>>"$DETAIL_LOG")" || return 1
+  nets_line="$(sed -n '1p' <<<"$parsed")"
+  addrs_line="$(sed -n '2p' <<<"$parsed")"
+  [ -n "$nets_line" ] || return 1
+  DB_NET_NAMES="$nets_line"
+  local old_ifs="$IFS"
+  IFS=','
+  for addr in $addrs_line; do
+    if [ -n "$addr" ]; then
+      CELL_DB_ADDRS="$(add_prior_id "$CELL_DB_ADDRS" "$addr")"
+    fi
+  done
+  IFS="$old_ifs"
+  return 0
+}
+
+# Remove any saved address in CELL_DB_ADDRS that is currently assigned to a non-cell
+# container on the database network (guards against IP reuse after a cell stops).
+# Fails closed if the DB network cannot be inspected.
+filter_reused_cell_db_addrs() {
+  local db_cid="$1" svc cid_out cid net raw
+  if [ -z "${CELL_DB_ADDRS:-}" ]; then printf ''; return 0; fi
+  if [ -z "${DB_NET_NAMES:-}" ]; then
+    refresh_cell_db_addrs "$db_cid" || return 1
+  fi
+  local -a db_nets=() own_cids=("$db_cid")
+  local old_ifs="$IFS"
+  IFS=','
+  for net in $DB_NET_NAMES; do
+    if [ -n "$net" ]; then db_nets+=("$net"); fi
+  done
+  IFS="$old_ifs"
+  [ "${#db_nets[@]}" -gt 0 ] || return 1
+  for svc in "$CELL1" "$CELL2"; do
+    cid_out="$(service_cids all "$svc")" || return 1
+    while IFS= read -r cid; do
+      if [ -n "$cid" ]; then own_cids+=("$cid"); fi
+    done <<<"$cid_out"
+  done
+  raw="$(run_bounded "$CMD_TIMEOUT" docker network inspect --format '{{json .Containers}}' "${db_nets[@]}" 2>>"$DETAIL_LOG")" || return 1
+  printf '%s\n' "$raw" | CELL_DB_ADDRS="$CELL_DB_ADDRS" OWN_CIDS="$(printf '%s\n' "${own_cids[@]}")" run_bounded "$CMD_TIMEOUT" python3 -c '
+import ipaddress, json, os, sys
+saved = [a for a in os.environ.get("CELL_DB_ADDRS", "").split(",") if a]
+own = [c for c in os.environ.get("OWN_CIDS", "").splitlines() if c]
+def is_own(cid: str) -> bool:
+    return any(cid == o or cid.startswith(o) or o.startswith(cid) for o in own)
+reused = set()
+for ln in sys.stdin:
+    ln = ln.strip()
+    if not ln:
+        continue
+    ctrs = json.loads(ln) or {}
+    if not isinstance(ctrs, dict):
+        sys.exit(1)
+    for cid, meta in ctrs.items():
+        if is_own(cid) or not isinstance(meta, dict):
+            continue
+        for key in ("IPv4Address", "IPv6Address"):
+            val = (meta.get(key) or "").strip()
+            if not val:
+                continue
+            reused.add(ipaddress.ip_interface(val).ip.compressed)
+kept = [a for a in saved if ipaddress.ip_address(a).compressed not in reused]
+print(",".join(kept), end="")
+' 2>>"$DETAIL_LOG"
+}
+
+FOREIGN_SESSION_COUNT="0"
+
+# Append foreign session diagnostics (count, application_name, whether address is a cell's)
+# ONLY to the root-only detail log (0600), never to public CI output.
+log_foreign_db_sessions() {
+  local cid="$1" eff_addrs="${2:-}" cnt="${3:-0}" rows=""
+  {
+    printf '>>> [foreign_db_sessions] pool=%s count=%s known_cell_addrs=%s\n' "$POOL" "$cnt" "${eff_addrs:-none}"
+    rows="$(run_psql "$cid" postgres -t -A -F '|' -v app="$DB_APP_NAME" -v cell_addrs="$eff_addrs" <<'SQL'
+SELECT
+  COALESCE(application_name, ''),
+  CASE
+    WHEN client_addr IS NOT NULL
+      AND NULLIF(:'cell_addrs', '') IS NOT NULL
+      AND client_addr = ANY(string_to_array(:'cell_addrs', ',')::inet[])
+      AND NOT (client_addr <<= inet '127.0.0.0/8' OR client_addr <<= inet '::1/128')
+    THEN 'yes'
+    ELSE 'no'
+  END,
+  CASE
+    WHEN client_addr IS NULL THEN 'local'
+    WHEN client_addr <<= inet '127.0.0.0/8' OR client_addr <<= inet '::1/128' THEN 'loopback'
+    ELSE 'tcp'
+  END
+FROM pg_stat_activity
+WHERE backend_type = 'client backend'
+  AND datname = 'elsa'
+  AND pid <> pg_backend_pid()
+  AND NOT (client_addr IS NULL AND application_name = :'app')
+  AND NOT (
+    client_addr IS NOT NULL
+    AND NULLIF(:'cell_addrs', '') IS NOT NULL
+    AND client_addr = ANY(string_to_array(:'cell_addrs', ',')::inet[])
+    AND NOT (client_addr <<= inet '127.0.0.0/8' OR client_addr <<= inet '::1/128')
+  )
+ORDER BY pid;
+SQL
+)" || true
+    if [ -n "$rows" ]; then
+      local app_n is_cell tr_kind
+      while IFS='|' read -r app_n is_cell tr_kind; do
+        printf '  app=%s cell_addr=%s transport=%s\n' "$app_n" "$is_cell" "$tr_kind"
+      done <<<"$rows"
+    fi
+  } >>"$DETAIL_LOG" 2>/dev/null || true
+}
+
+# Check whether any foreign client backend (not positively known as this move's own
+# local Unix-socket client or a pool cell's non-loopback TCP IP on the DB network)
+# is connected to 'elsa'. PostgreSQL internal workers (backend_type <> 'client backend')
+# are ignored. Sets FOREIGN_SESSION_COUNT.
+has_foreign_db_session() {
+  local cid="$1" eff_addrs="${2:-}" cnt=""
+  FOREIGN_SESSION_COUNT="0"
+  cnt="$(run_psql "$cid" postgres -t -A -v app="$DB_APP_NAME" -v cell_addrs="$eff_addrs" <<'SQL'
+SELECT COUNT(*)
+FROM pg_stat_activity
+WHERE backend_type = 'client backend'
+  AND datname = 'elsa'
+  AND pid <> pg_backend_pid()
+  AND NOT (client_addr IS NULL AND application_name = :'app')
+  AND NOT (
+    client_addr IS NOT NULL
+    AND NULLIF(:'cell_addrs', '') IS NOT NULL
+    AND client_addr = ANY(string_to_array(:'cell_addrs', ',')::inet[])
+    AND NOT (client_addr <<= inet '127.0.0.0/8' OR client_addr <<= inet '::1/128')
+  );
+SQL
+)" || return 2
+  cnt="$(tr -d '[:space:]' <<<"$cnt")"
+  [[ "$cnt" =~ ^[0-9]+$ ]] || return 2
+  FOREIGN_SESSION_COUNT="$cnt"
+  if [ "$cnt" != "0" ]; then return 0; fi
+  return 1
+}
+
+# Fail closed if a foreign session/backup is active OR if the database/network lookup fails.
+# Never triggers go_back (which would restart cells and reopen the pool during a backup).
+refuse_if_foreign_session() {
+  local db_cid="${1:-}" eff_addrs="" rc=0
+  if [ -z "$db_cid" ]; then
+    db_cid="$(single_running_cid "$DB_SVC")" || {
+      CAN_GO_BACK=0
+      fail_preflight "backup_check_failed" "Could not check for active database sessions on ${POOL}; refusing without changing the pool."
+    }
+  fi
+  if ! refresh_cell_db_addrs "$db_cid"; then
+    CAN_GO_BACK=0
+    fail_preflight "backup_check_failed" "Could not inspect database network addresses for ${POOL}; refusing without changing the pool."
+  fi
+  if ! eff_addrs="$(filter_reused_cell_db_addrs "$db_cid")"; then
+    CAN_GO_BACK=0
+    fail_preflight "backup_check_failed" "Could not inspect database network containers for ${POOL}; refusing without changing the pool."
+  fi
+  has_foreign_db_session "$db_cid" "$eff_addrs" || rc=$?
+  if [ "$rc" -eq 0 ]; then
+    CAN_GO_BACK=0
+    log_foreign_db_sessions "$db_cid" "$eff_addrs" "$FOREIGN_SESSION_COUNT"
+    if [ -z "$eff_addrs" ]; then
+      fail_preflight "backup_in_progress" "Active database session(s) on ${POOL} (count=${FOREIGN_SESSION_COUNT}) cannot be matched to known cell addresses (no cell addresses recorded); refusing without ending any session or changing the pool."
+    fi
+    fail_preflight "backup_in_progress" "Another database session or backup is active on ${POOL} (count=${FOREIGN_SESSION_COUNT}); refusing without ending any session or changing the pool. Retry after it finishes."
+  elif [ "$rc" -eq 2 ]; then
+    CAN_GO_BACK=0
+    fail_preflight "backup_check_failed" "Could not check for active database sessions on ${POOL}; refusing without changing the pool."
+  fi
+}
+
+# Conditionally terminate ONLY client sessions positively known as this move's own (local Unix
+# socket with PGAPPNAME) or lingering pool-cell non-loopback TCP connections matching recorded
+# non-reused DB-network addresses, ONLY when zero foreign sessions exist — checked and executed
+# atomically in the SAME SQL statement. If any foreign or unidentified session exists, NOTHING
+# is terminated (not even cell sessions) and the call returns immediately.
+clear_elsa_sessions() {
+  local cid="$1" eff_addrs="" res="" f_cnt="" t_cnt="" cnt="" try
+  FOREIGN_SESSION_COUNT="0"
+  eff_addrs="$(filter_reused_cell_db_addrs "$cid")" || return 1
+  for try in 1 2 3 4 5; do
+    res="$(run_psql "$cid" postgres -t -A -F '|' -v app="$DB_APP_NAME" -v cell_addrs="$eff_addrs" <<'SQL'
+WITH foreign_sessions AS (
+  SELECT pid
+  FROM pg_stat_activity
+  WHERE backend_type = 'client backend'
+    AND datname = 'elsa'
+    AND pid <> pg_backend_pid()
+    AND NOT (client_addr IS NULL AND application_name = :'app')
+    AND NOT (
+      client_addr IS NOT NULL
+      AND NULLIF(:'cell_addrs', '') IS NOT NULL
+      AND client_addr = ANY(string_to_array(:'cell_addrs', ',')::inet[])
+      AND NOT (client_addr <<= inet '127.0.0.0/8' OR client_addr <<= inet '::1/128')
+    )
+)
+SELECT
+  (SELECT COUNT(*) FROM foreign_sessions) AS foreign_count,
+  (
+    SELECT COUNT(pg_terminate_backend(pid))
+    FROM pg_stat_activity
+    WHERE NOT EXISTS (SELECT 1 FROM foreign_sessions)
+      AND backend_type = 'client backend'
+      AND pid <> pg_backend_pid()
+      AND (
+        (datname IN ('elsa', 'postgres') AND client_addr IS NULL AND application_name = :'app')
+        OR (
+          datname = 'elsa'
+          AND client_addr IS NOT NULL
+          AND NULLIF(:'cell_addrs', '') IS NOT NULL
+          AND client_addr = ANY(string_to_array(:'cell_addrs', ',')::inet[])
+          AND NOT (client_addr <<= inet '127.0.0.0/8' OR client_addr <<= inet '::1/128')
+        )
+      )
+  ) AS terminated_count;
+SQL
+)" || return 1
+    res="$(tr -d '[:space:]' <<<"$res")"
+    IFS='|' read -r f_cnt t_cnt <<<"$res"
+    if [[ ! "$f_cnt" =~ ^[0-9]+$ ]] || [[ ! "$t_cnt" =~ ^[0-9]+$ ]]; then return 1; fi
+    if [ "$f_cnt" != "0" ]; then
+      FOREIGN_SESSION_COUNT="$f_cnt"
+      log_foreign_db_sessions "$cid" "$eff_addrs" "$f_cnt"
+      return 2
+    fi
+    cnt="$(run_psql "$cid" postgres -t -A -v app="$DB_APP_NAME" <<'SQL'
+SELECT COUNT(*)
+FROM pg_stat_activity
+WHERE backend_type = 'client backend'
+  AND pid <> pg_backend_pid()
+  AND (
+    datname = 'elsa'
+    OR (datname = 'postgres' AND client_addr IS NULL AND application_name = :'app')
+  );
+SQL
+)" || return 1
+    cnt="$(tr -d '[:space:]' <<<"$cnt")"
+    if [ "$cnt" = "0" ]; then return 0; fi
+    if [ "$try" -lt 5 ]; then sleep 1; fi
+  done
+  return 1
+}
+
+require_clear_elsa_sessions() {
+  local cid="$1" what="$2" rc=0
+  clear_elsa_sessions "$cid" || rc=$?
+  if [ "$rc" -eq 2 ]; then
+    fail_stop "db_sessions_active" "Foreign or unidentified database session(s) on 'elsa' active (count=${FOREIGN_SESSION_COUNT}); terminated nothing and refusing to ${what}."
+  elif [ "$rc" -ne 0 ]; then
+    fail_stop "db_sessions_active" "Previous database sessions on 'elsa' are still active; refusing to ${what}."
+  fi
 }
 
 gateway_cells() {
   local mode="$1" save_flag="${2:-0}" raw
   raw="$(admin_req GET /v1/admin/cells)" || return 1
-  printf '%s' "$raw" | MODE="$mode" POOL="$POOL" OTHER="$OTHER_POOL" C1="$CELL1" C2="$CELL2" CELLS_FILE="$CELLS_FILE" python3 -c '
+  printf '%s' "$raw" | MODE="$mode" POOL="$POOL" OTHER="$OTHER_POOL" C1="$CELL1" C2="$CELL2" CELLS_FILE="$CELLS_FILE" run_bounded "$CMD_TIMEOUT" python3 -c '
 import json, os, sys
 mode, pool, other, c1, c2 = (os.environ[k] for k in ("MODE", "POOL", "OTHER", "C1", "C2"))
 all_cells = json.load(sys.stdin).get("cells", [])
@@ -236,7 +1070,7 @@ else:
 detect_pool_state() {
   local raw st
   raw="$(admin_req GET /v1/admin/cells)" || { POOL_STATE="unknown"; return 0; }
-  st="$(printf '%s' "$raw" | POOL="$POOL" C1="$CELL1" C2="$CELL2" python3 -c '
+  st="$(printf '%s' "$raw" | POOL="$POOL" C1="$CELL1" C2="$CELL2" run_bounded "$CMD_TIMEOUT" python3 -c '
 import json, os, sys
 pool, c1, c2 = os.environ["POOL"], os.environ["C1"], os.environ["C2"]
 cs = {c["cell_id"]: c.get("status") for c in json.load(sys.stdin).get("cells", []) if c.get("pool") == pool}
@@ -249,7 +1083,7 @@ else: print("unknown")
 
 close_pool() {
   local first="${1:-$CELL1}" second c try
-  second="$( [ "$first" = "$CELL1" ] && echo "$CELL2" || echo "$CELL1" )"
+  if [ "$first" = "$CELL1" ]; then second="$CELL2"; else second="$CELL1"; fi
   POOL_STATE="unknown"
   for c in "$first" "$second"; do
     for try in 1 2 3; do
@@ -263,8 +1097,18 @@ close_pool() {
 }
 
 verify_backup() {
-  [ -n "$2" ] && [ -f "$2" ] && [ -n "$3" ] && [ "$(sha256sum "$2" | cut -d' ' -f1)" = "$3" ] \
-    && gunzip -c "$2" 2>>"$DETAIL_LOG" 9>&- | docker exec -i "$1" pg_restore -f /dev/null >/dev/null 2>>"$DETAIL_LOG" 9>&-
+  [ -n "$2" ] && [ -f "$2" ] && [ -n "$3" ] && [ "$(run_bounded "$DUMP_LIMIT" sha256sum "$2" 2>>"$DETAIL_LOG" | cut -d' ' -f1)" = "$3" ] \
+    && run_bounded "$DUMP_LIMIT" gunzip -c "$2" 2>>"$DETAIL_LOG" | run_bounded "$DUMP_LIMIT" docker exec -i "$1" timeout -k 10 "$DUMP_TIMEOUT" pg_restore -f /dev/null >/dev/null 2>>"$DETAIL_LOG"
+}
+
+# Writes a checked dump of the pool's database to $1 and its checksum to DUMP_SHA. Both sides
+# of the dump pipeline keep FD 9 so a dump never writes after the deploy lock is free.
+dump_database() {
+  DUMP_SHA=""
+  if run_bounded --keep-lock "$DUMP_LIMIT" docker exec "$DB_CID" env PGAPPNAME="$DB_APP_NAME" timeout -k 10 "$DUMP_TIMEOUT" pg_dump --lock-wait-timeout=10000 -U elsa -d elsa -Fc -Z0 2>>"$DETAIL_LOG" \
+      | run_bounded --keep-lock "$DUMP_LIMIT" gzip -6 > "$1" 2>>"$DETAIL_LOG" \
+    && chmod 600 "$1" && DUMP_SHA="$(run_bounded "$DUMP_LIMIT" sha256sum "$1" 2>>"$DETAIL_LOG" | cut -d' ' -f1)" && verify_backup "$DB_CID" "$1" "$DUMP_SHA"; then return 0; fi
+  rm -f "$1"; return 1
 }
 
 check_space() {
@@ -275,36 +1119,68 @@ check_space() {
   if [ "$bak_bytes" -gt "$db_bytes" ]; then db_bytes="$bak_bytes"; fi
   need_kib=$(( (db_bytes * 3 + 1023) / 1024 )); min_kib=$(( MIN_FREE_MIB * 1024 ))
   if [ "$need_kib" -lt "$min_kib" ]; then need_kib="$min_kib"; fi
-  avail_bak="$(df -Pk "$STATE_DIR" | awk 'NR==2 {print $4}')"
-  avail_db="$(docker exec "$1" df -Pk /var/lib/postgresql/data 2>>"$DETAIL_LOG" | awk 'NR==2 {print $4}')"
+  avail_bak="$(run_bounded "$CMD_TIMEOUT" df -Pk "$STATE_DIR" 2>>"$DETAIL_LOG" | awk 'NR==2 {print $4}')"
+  avail_db="$(run_bounded "$CMD_TIMEOUT" docker exec "$1" df -Pk /var/lib/postgresql/data 2>>"$DETAIL_LOG" | awk 'NR==2 {print $4}')"
   [[ "$avail_bak" =~ ^[0-9]+$ && "$avail_db" =~ ^[0-9]+$ ]] && [ "$avail_bak" -ge "$need_kib" ] && [ "$avail_db" -ge "$need_kib" ]
 }
 
 assert_pool_stopped() {
-  local svc cid info st running
-  for svc in "$CELL1" "$CELL2"; do
-    cid="$("${DC[@]}" ps -aq "$svc" 2>>"$DETAIL_LOG" | head -n1)"
-    if [ -z "$cid" ]; then continue; fi
-    info="$(docker inspect --format '{{.State.Status}} {{.State.Running}}' "$cid" 2>>"$DETAIL_LOG")" || fail_stop "verify_stopped" "Could not inspect ${svc}."
-    read -r st running <<<"$info"
-    if [ "$running" = "true" ] || [[ "$st" =~ ^(running|restarting|paused)$ ]]; then
-      fail_stop "still_running" "${svc} is still running; refusing to run old and new cells together."
+  if ! inspect_pool_stopped; then
+    if [ "$STOP_CHECK_REASON" = "query" ]; then
+      fail_stop "verify_stopped" "Could not query ${STOP_CHECK_SVC}."
+    elif [ "$STOP_CHECK_REASON" = "inspect" ]; then
+      fail_stop "verify_stopped" "Could not inspect ${STOP_CHECK_SVC}."
+    else
+      fail_stop "still_running" "${STOP_CHECK_SVC} is still running; refusing to run old and new cells together."
     fi
-  done
+  fi
 }
 
 check_cell_healthy() {
   local svc="$1" body=""
-  body="$("${DC[@]}" exec -T "$svc" curl --http2-prior-knowledge -sS --max-time 5 http://localhost:8080/internal/brain/v1/health </dev/null 2>>"$DETAIL_LOG" 9>&-)" || return 1
-  printf '%s' "$body" | python3 -c 'import json,sys; h=json.load(sys.stdin); assert h.get("ready") is True and h.get("ambiguous_runs",0)==0' 2>/dev/null
+  body="$(run_bounded "$CMD_TIMEOUT" "${DC[@]}" exec -T "$svc" curl --http2-prior-knowledge -sS --max-time 5 http://localhost:8080/internal/brain/v1/health </dev/null 2>>"$DETAIL_LOG")" || return 1
+  printf '%s' "$body" | run_bounded "$CMD_TIMEOUT" python3 -c 'import json,sys; h=json.load(sys.stdin); assert h.get("ready") is True' 2>/dev/null
 }
 
+image_id() { run_bounded "$CMD_TIMEOUT" docker image inspect --format '{{.Id}}' "$1" 2>>"$DETAIL_LOG" || true; }
+
+# Whether both cells of the pool have containers and EVERY container has image ID == $1.
+cells_run_image() { check_pool_containers_image "$1" 1; }
+
+# The compose file with the image this move is about to start.
+target_config_ok() { run_bounded "$CMD_TIMEOUT" env "TAMMA_ELSA_${POOL_UPPER}_IMAGE=$START_IMAGE" "${DC[@]}" config -q >/dev/null 2>>"$DETAIL_LOG"; }
+
 check_cell_live() {
-  local svc="$1" cid got_id
-  cid="$("${DC[@]}" ps -q "$svc" 2>>"$DETAIL_LOG" | head -n1)"
-  [ -n "$cid" ] || return 1
-  got_id="$(docker inspect --format '{{.Image}}' "$cid" 2>>"$DETAIL_LOG" || true)"
-  [ "$got_id" = "$WANT_IMG_ID" ] && check_cell_healthy "$svc"
+  local svc="$1"
+  single_running_cid "$svc" >/dev/null || return 1
+  check_service_containers_image "$svc" "$WANT_IMG_ID" 1 && check_cell_healthy "$svc"
+}
+
+wait_cell_ready() {
+  local svc="$1" deadline=$(( SECONDS + WAIT_TIMEOUT ))
+  while [ "$SECONDS" -lt "$deadline" ]; do
+    if single_running_cid "$svc" >/dev/null \
+      && check_service_containers_image "$svc" "$WANT_IMG_ID" 1 \
+      && check_cell_healthy "$svc"; then
+      echo "${svc}: healthy"; return 0
+    fi
+    sleep 2
+  done
+  return 1
+}
+
+# Registers both cells again as saved before closing and reads it back. Sets failed_cell.
+open_pool() {
+  local payload reg_idx=0 cur_cell
+  failed_cell="$CELL1"
+  while IFS= read -r payload; do
+    if [ -z "$payload" ]; then continue; fi
+    reg_idx=$((reg_idx + 1))
+    if [ "$reg_idx" -eq 1 ]; then cur_cell="$CELL1"; else cur_cell="$CELL2"; fi
+    if ! admin_req POST /v1/admin/cells/register "$payload" >/dev/null; then failed_cell="$cur_cell"; return 1; fi
+    if [ "$reg_idx" -eq 1 ]; then test_hook "after_one_registered"; fi
+  done < <(run_bounded "$CMD_TIMEOUT" python3 -c 'import json,sys; [print(json.dumps(c)) for c in json.load(open(sys.argv[1]))]' "$CELLS_FILE")
+  gateway_cells "active"
 }
 
 # Step 1: take single server-wide deploy lock, validate args & retry rule, install staged files.
@@ -315,6 +1191,7 @@ if [ "$ACTION" != "restore" ] && [ -n "$RESTORE_MOVE_ID" ]; then echo "::error::
 if [ "$ACTION" != "restore" ] && [ -z "${TARGET_IMAGE:-}" ]; then echo "::error::TARGET_IMAGE is required for ${ACTION}." >&2; exit 2; fi
 exec 9>"$LOCK_FILE"
 flock -n 9 || { echo "::error title=Deploy locked::Another deploy or cell move is already running; try again afterwards." >&2; exit 1; }
+LOCK_TAKEN=1
 
 refuse_retry() {
   detect_pool_state
@@ -327,7 +1204,7 @@ refuse_legacy_move() {
 }
 
 # Refuse legacy move files BEFORE touching staged files, gateway, containers, or DB.
-if [ -f "$MOVE_FILE" ] && ! load_state_file "$MOVE_FILE" && is_legacy_move_file "$MOVE_FILE"; then
+if { [ -e "$MOVE_FILE" ] || [ -L "$MOVE_FILE" ]; } && ! load_state_file "$MOVE_FILE" && is_legacy_move_file "$MOVE_FILE"; then
   refuse_legacy_move
 fi
 
@@ -338,17 +1215,17 @@ tag_of_image() {
 }
 
 if [ "$IS_FRESH_ATTEMPT" -eq 0 ]; then
-  if [ -f "$MOVE_FILE" ]; then
-    load_state_file "$MOVE_FILE" && [ "$OP_ID" = "$IN_OP_ID" ] || refuse_retry
-  elif [ -f "$DONE_FILE" ]; then
-    load_state_file "$DONE_FILE" && [ "$OP_ID" = "$IN_OP_ID" ] || refuse_retry
+  if [ -e "$MOVE_FILE" ] || [ -L "$MOVE_FILE" ]; then
+    if ! load_state_file "$MOVE_FILE" || [ "$OP_ID" != "$IN_OP_ID" ]; then refuse_retry; fi
+  elif [ -e "$DONE_FILE" ] || [ -L "$DONE_FILE" ]; then
+    if ! load_state_file "$DONE_FILE" || [ "$OP_ID" != "$IN_OP_ID" ]; then refuse_retry; fi
     [ "$MOVE_ACTION" = "$ACTION" ] || fail_stop "op_id_conflict" "Operation id already finished for ${MOVE_ACTION}."
     if [ "$ACTION" = "restore" ] && [ "$MOVE_ID" != "$RESTORE_MOVE_ID" ]; then refuse_retry; fi
     printf 'POOL_MOVE_DONE action=%s pool=%s tag=%s\n' "$MOVE_ACTION" "$POOL" "$(tag_of_image "$NEW_IMAGE")"; exit 0
   else
     refuse_retry
   fi
-elif [ ! -f "$MOVE_FILE" ] && [ -f "$DONE_FILE" ] && load_state_file "$DONE_FILE" && [ "$OP_ID" = "$IN_OP_ID" ]; then
+elif [ ! -e "$MOVE_FILE" ] && [ ! -L "$MOVE_FILE" ] && [ -f "$DONE_FILE" ] && load_state_file "$DONE_FILE" && [ "$OP_ID" = "$IN_OP_ID" ]; then
   [ "$MOVE_ACTION" = "$ACTION" ] || fail_stop "op_id_conflict" "Operation id already finished for ${MOVE_ACTION}."
   if [ "$ACTION" = "restore" ] && [ "$MOVE_ID" != "$RESTORE_MOVE_ID" ]; then
     fail_preflight "restore_move_id_mismatch" "Restore move id '${RESTORE_MOVE_ID}' does not match finished restore '${MOVE_ID}'."
@@ -356,16 +1233,21 @@ elif [ ! -f "$MOVE_FILE" ] && [ -f "$DONE_FILE" ] && load_state_file "$DONE_FILE
   printf 'POOL_MOVE_DONE action=%s pool=%s tag=%s\n' "$MOVE_ACTION" "$POOL" "$(tag_of_image "$NEW_IMAGE")"; exit 0
 fi
 
-if [ -n "$STAGE_DIR" ] && [ -d "$STAGE_DIR" ]; then
-  for sf in docker-compose.cells.yml stuck-runs.sh unexpected-runs.sh; do
-    if [ -f "${STAGE_DIR}/${sf}" ]; then
-      cp "${STAGE_DIR}/${sf}" "${COMPOSE_DIR}/${sf}.tmp.$$" && mv "${COMPOSE_DIR}/${sf}.tmp.$$" "${COMPOSE_DIR}/${sf}"
-    fi
-  done
+# Validate DONE_FILE whenever any entry exists at its path (directory, dangling symlink,
+# unreadable file, or malformed image ID / ID list), also on reset_empty, BEFORE staging/pull.
+DONE_PRIOR_IDS=""
+if [ -e "$DONE_FILE" ] || [ -L "$DONE_FILE" ]; then
+  if ! DONE_PRIOR_IDS="$(load_prior_ids_from_done "$DONE_FILE")"; then
+    fail_preflight "done_file_unreadable" "Done file for ${POOL} could not be read or validated; nothing was changed."
+  fi
 fi
+
+# Load and check an existing move file, check for foreign DB sessions/backups BEFORE arming
+# go_back (so a backup refusal never restarts cells or reopens the pool), then arm go_back
+# BEFORE staging files or pulling the target image.
 FRESH_MOVE=0
-OP_ID="$IN_OP_ID" MOVE_ID="" MOVE_ACTION="" OLD_IMAGE="" OLD_IMAGE_ID="" OLD_IMAGE_DIGEST="" NEW_IMAGE="" OLD_RESUME="" NEW_RESUME="" BACKUP_FILE="" BACKUP_SHA256="" PHASE="" DB_STATE="" CLOSED_AT=""
-if [ -f "$MOVE_FILE" ]; then
+OP_ID="$IN_OP_ID" MOVE_ID="" MOVE_ACTION="" OLD_IMAGE="" OLD_IMAGE_ID="" OLD_IMAGE_DIGEST="" NEW_IMAGE="" NEW_IMAGE_ID="" PRIOR_IMAGE_IDS="" STARTED_IMAGE_IDS="" LAST_UPGRADE_IMAGE_ID="" CELL_DB_ADDRS="" OLD_RESUME="" NEW_RESUME="" BACKUP_FILE="" BACKUP_SHA256="" PHASE="" DB_STATE="" CLOSED_AT="" CELLS_STARTED=""
+if [ -e "$MOVE_FILE" ] || [ -L "$MOVE_FILE" ]; then
   POOL_STATE="unknown"
   if ! load_state_file "$MOVE_FILE"; then
     if is_legacy_move_file "$MOVE_FILE"; then refuse_legacy_move; fi
@@ -373,6 +1255,16 @@ if [ -f "$MOVE_FILE" ]; then
     fail_stop "move_file_unreadable" "Move file for ${POOL} is unreadable; inspect host state before dispatching again. Pool '${POOL}' is ${POOL_STATE}."
   fi
   OP_ID="$IN_OP_ID"
+  if [ "$CELLS_STARTED" = "yes" ]; then
+    CELL_START_TRIED=1
+    # Fallback only for older move files written before LAST_UPGRADE_IMAGE_ID existed;
+    # the only place that marks a new target as started is Step 6 right before compose up.
+    if [ -z "$LAST_UPGRADE_IMAGE_ID" ] && [ "$MOVE_ACTION" = "upgrade" ] && [ -n "$NEW_IMAGE_ID" ]; then
+      STARTED_IMAGE_IDS="$(add_prior_id "$STARTED_IMAGE_IDS" "$NEW_IMAGE_ID")"
+      LAST_UPGRADE_IMAGE_ID="$NEW_IMAGE_ID"
+    fi
+  fi
+  if [ -n "$CLOSED_AT" ] && [ "$CELLS_STARTED" = "no" ]; then STOP_STARTED=1; fi
   if [ "$ACTION" = "restore" ]; then
     if [ "$MOVE_ID" != "$RESTORE_MOVE_ID" ]; then
       fail_preflight "restore_move_id_mismatch" "Restore move id '${RESTORE_MOVE_ID}' does not match current unfinished ${POOL} move '${MOVE_ID}'; refusing without touching the database."
@@ -382,75 +1274,167 @@ if [ -f "$MOVE_FILE" ]; then
       fail_preflight "restore_no_backup" "Unfinished ${POOL} move '${MOVE_ID}' has no verified backup or image identity matching this move; refusing without touching the database."
     fi
   fi
-  if [ "$PHASE" = "reopening" ] || [ "$PHASE" = "fix_forward" ]; then
-    if [ "$PHASE" = "reopening" ] && [ "$ACTION" = "$MOVE_ACTION" ] && { [ "$ACTION" = "restore" ] || [ "$TARGET_IMAGE" = "$NEW_IMAGE" ]; }; then
-      echo ">>> [${POOL}] Finishing ${MOVE_ACTION} from phase=reopening (move_id=${MOVE_ID})"
-    elif [ "$ACTION" = "upgrade" ]; then
-      echo ">>> [${POOL}] Fixing forward to ${TARGET_IMAGE##*:} after reopening (re-closing & stopping; DB untouched; move_id=${MOVE_ID})"
-      MOVE_ACTION="upgrade"; NEW_IMAGE="$TARGET_IMAGE"; NEW_RESUME="true"; PHASE="fix_forward"
-    else
-      fail_preflight "reopening_locked" "Pool ${POOL} already started reopening (database is locked; restore and reset_empty are refused). Re-run upgrade with the current or a fixed image tag."
-    fi
-  elif [ "$PHASE" = "db_done" ]; then
-    if [ "$ACTION" = "$MOVE_ACTION" ] && { [ "$ACTION" = "restore" ] || [ "$TARGET_IMAGE" = "$NEW_IMAGE" ]; }; then
-      echo ">>> [${POOL}] Resuming ${MOVE_ACTION} from phase=db_done (DB untouched; move_id=${MOVE_ID})"
-    elif [ "$ACTION" = "upgrade" ]; then
-      echo ">>> [${POOL}] Fixing forward to ${TARGET_IMAGE##*:} after database step (DB untouched; move_id=${MOVE_ID})"
-      MOVE_ACTION="upgrade"; NEW_IMAGE="$TARGET_IMAGE"; NEW_RESUME="true"; PHASE="fix_forward"
-    else
-      fail_preflight "db_done_locked" "Database ${MOVE_ACTION} for ${POOL} already finished and cells may have started. Re-run ${MOVE_ACTION} (DB untouched) or run upgrade with a fixed image tag."
-    fi
-  elif [ -n "$DB_STATE" ] && [ "$ACTION" = "upgrade" ]; then
-    fail_preflight "db_unfinished" "Database ${DB_STATE} for ${POOL} did not finish; finish '${DB_STATE}' or run 'reset_empty' before running 'upgrade'."
-  elif [ "$ACTION" = "restore" ]; then
-    echo ">>> [${POOL}] Restore taking over unfinished ${MOVE_ACTION} (move_id=${MOVE_ID})"
-    MOVE_ACTION="restore"; NEW_IMAGE="$OLD_IMAGE"; NEW_RESUME="$OLD_RESUME"
-  else
-    echo ">>> [${POOL}] Taking over unfinished ${MOVE_ACTION} as ${ACTION} (${TARGET_IMAGE##*:}; move_id=${MOVE_ID})"
-    MOVE_ACTION="$ACTION"; NEW_IMAGE="$TARGET_IMAGE"; NEW_RESUME="true"
+  if { [ "$PHASE" = "reopening" ] || [ "$PHASE" = "fix_forward" ]; } && [ "$ACTION" != "upgrade" ] && ! { [ "$PHASE" = "reopening" ] && [ "$ACTION" = "restore" ] && [ "$MOVE_ACTION" = "restore" ]; }; then
+    fail_preflight "reopening_locked" "Pool ${POOL} already started reopening (database is locked; restore and reset_empty are refused). Re-run upgrade with the current or a fixed image tag."
+  fi
+  if [ "$PHASE" = "db_done" ] && [ "$ACTION" != "upgrade" ] && [ "$ACTION" != "$MOVE_ACTION" ]; then
+    fail_preflight "db_done_locked" "Database ${MOVE_ACTION} for ${POOL} already finished and cells may have started. Re-run ${MOVE_ACTION} (DB untouched) or run upgrade with a fixed image tag."
+  fi
+  if [ -n "$DB_STATE" ] && [ "$ACTION" = "upgrade" ]; then
+    fail_preflight "db_unfinished" "Database ${DB_STATE} for ${POOL} did not finish; finish '${DB_STATE}' before running 'upgrade'."
+  fi
+  # Check for foreign DB sessions / backups BEFORE arming go_back so refusing does not
+  # restart old cells or reopen the pool while a backup is running.
+  refuse_if_foreign_session
+  if [ "$ACTION" = "upgrade" ] && [ -z "$PHASE" ] && [ -z "$DB_STATE" ]; then
+    arm_go_back
   fi
 else
   FRESH_MOVE=1
   if [ "$ACTION" = "restore" ]; then
     fail_preflight "restore_no_unfinished_move" "No unfinished move file found for ${POOL}; restore is only allowed for an unfinished move before reopening (a finished move cannot be restored by workflow dispatch; fix forward with upgrade instead)."
-  else
-    MOVE_ID="$IN_OP_ID"
-    MOVE_ACTION="$ACTION"; NEW_IMAGE="$TARGET_IMAGE"; NEW_RESUME="true"
-    OLD_IMAGE="$(get_kv "$ENV_FILE" "TAMMA_ELSA_${POOL_UPPER}_IMAGE")"
-    if [ -z "$OLD_IMAGE" ]; then OLD_IMAGE="$(get_kv "$ENV_FILE" "TAMMA_ELSA_SERVER_IMAGE")"; fi
-    [ -n "$OLD_IMAGE" ] || fail_preflight "preflight_env" "Could not read current image for ${POOL} from ${ENV_FILE}."
-    OLD_RESUME="$(get_kv "$POOL_ENV_FILE" "TAMMA_BRAIN_CELL_RESUME_UNCLAIMED" | tr -d "\"'")"
-    [[ "$OLD_RESUME" =~ ^(true|false)?$ ]] || fail_preflight "preflight_env" "TAMMA_BRAIN_CELL_RESUME_UNCLAIMED in ${POOL_ENV_FILE} must be true or false."
-
-    # Before closing the pool: inspect BOTH running cell containers (ref and immutable image ID)
-    # and require that both are running, match each other, AND equal the saved image in .env.
-    env_img_id="$(docker image inspect --format '{{.Id}}' "$OLD_IMAGE" 2>>"$DETAIL_LOG" || true)"
-    [ -n "$env_img_id" ] || fail_preflight "preflight_old_image" "Saved image ${OLD_IMAGE} in ${ENV_FILE} is not present on the host."
-    cid1="$("${DC[@]}" ps -q "$CELL1" 2>>"$DETAIL_LOG" | head -n1)"
-    cid2="$("${DC[@]}" ps -q "$CELL2" 2>>"$DETAIL_LOG" | head -n1)"
-    [ -n "$cid1" ] && [ -n "$cid2" ] || fail_preflight "preflight_old_image" "Both ${CELL1} and ${CELL2} must be running before starting a fresh ${POOL} move."
-    info1="$(docker inspect --format '{{.Config.Image}} {{.Image}}' "$cid1" 2>>"$DETAIL_LOG" || true)"
-    info2="$(docker inspect --format '{{.Config.Image}} {{.Image}}' "$cid2" 2>>"$DETAIL_LOG" || true)"
-    read -r ref1 id1 <<<"$info1"; read -r ref2 id2 <<<"$info2"
-    if [ -z "$ref1" ] || [ -z "$id1" ] || [ -z "$ref2" ] || [ -z "$id2" ]; then
-      fail_preflight "preflight_old_image" "Could not inspect running image identity of ${CELL1} and ${CELL2}."
-    fi
-    if [ "$ref1" != "$ref2" ] || [ "$id1" != "$id2" ]; then
-      fail_preflight "preflight_old_image_mismatch" "Running ${CELL1} and ${CELL2} do not share the same image ref and immutable ID; refusing with nothing changed."
-    fi
-    if [ "$ref1" != "$OLD_IMAGE" ] || [ "$id1" != "$env_img_id" ]; then
-      fail_preflight "preflight_old_image_mismatch" "Saved image in ${ENV_FILE} differs from the running ${POOL} cell containers; refusing with nothing changed."
-    fi
-    OLD_IMAGE_ID="$id1"
-    old_repo="${OLD_IMAGE%@*}"
-    if [[ "${old_repo##*/}" == *:* ]]; then old_repo="${old_repo%:*}"; fi
-    OLD_IMAGE_DIGEST=""
-    while IFS= read -r rd; do
-      if [[ "$rd" == "${old_repo}@sha256:"* ]] && [[ "$rd" =~ ^[^[:space:]@]+@sha256:[0-9a-f]{64}$ ]]; then
-        OLD_IMAGE_DIGEST="$rd"; break
-      fi
-    done < <(docker image inspect --format '{{range .RepoDigests}}{{println .}}{{end}}' "$OLD_IMAGE_ID" 2>>"$DETAIL_LOG" || true)
   fi
+  if [ "$ACTION" != "reset_empty" ]; then
+    PRIOR_IMAGE_IDS="$DONE_PRIOR_IDS"
+  fi
+  refuse_if_foreign_session
+fi
+
+if [ -n "$STAGE_DIR" ] && [ -d "$STAGE_DIR" ]; then
+  for sf in docker-compose.cells.yml stuck-runs.sh unexpected-runs.sh; do
+    if [ -f "${STAGE_DIR}/${sf}" ]; then
+      if ! run_bounded "$CMD_TIMEOUT" cp "${STAGE_DIR}/${sf}" "${COMPOSE_DIR}/${sf}.tmp.$$" 2>>"$DETAIL_LOG" \
+        || ! mv "${COMPOSE_DIR}/${sf}.tmp.$$" "${COMPOSE_DIR}/${sf}" 2>>"$DETAIL_LOG"; then
+        rm -f "${COMPOSE_DIR}/${sf}.tmp.$$"
+        fail_preflight "stage_file" "Could not install staged file ${sf}; the pool was not changed."
+      fi
+    fi
+  done
+fi
+# Pull under the lock, so that no other deploy inspects what this tag names concurrently.
+if [ "$ACTION" != "restore" ] && [ "${PULL_TARGET:-0}" = "1" ]; then
+  run_bounded --keep-lock "$PULL_LIMIT" docker pull "$TARGET_IMAGE" >/dev/null 2>>"$DETAIL_LOG" \
+    || fail_preflight "pull_image" "Could not pull ${TARGET_IMAGE}; nothing was changed by this attempt."
+elif [ "$ACTION" = "restore" ] && [ "${PULL_TARGET:-0}" = "1" ]; then
+  if [ "$(image_id "$OLD_IMAGE_ID")" != "$OLD_IMAGE_ID" ] && [ -n "$OLD_IMAGE_DIGEST" ]; then
+    run_bounded --keep-lock "$PULL_LIMIT" docker pull "$OLD_IMAGE_DIGEST" >/dev/null 2>>"$DETAIL_LOG" \
+      || fail_preflight "pull_image" "Could not pull saved restore digest ${OLD_IMAGE_DIGEST}; nothing was changed by this attempt."
+  fi
+fi
+
+RESOLVED_TARGET_ID=""
+if [ "$ACTION" != "restore" ]; then
+  RESOLVED_TARGET_ID="$(image_id "$TARGET_IMAGE")"
+  [ -n "$RESOLVED_TARGET_ID" ] || fail_preflight "preflight_image" "Target image ${TARGET_IMAGE} is not present on the host."
+else
+  RESOLVED_TARGET_ID="$OLD_IMAGE_ID"
+fi
+
+# Refuse upgrading back to any earlier superseded engine image of this pool (recorded in done/move state).
+if [ "$ACTION" = "upgrade" ] && has_prior_id "$PRIOR_IMAGE_IDS" "$RESOLVED_TARGET_ID"; then
+  fail_preflight "upgrade_to_prior_image" "Target image for ${POOL} matches an earlier engine image already superseded on this pool; nothing was changed. Run upgrade with a current or newer image tag."
+fi
+
+if [ "$FRESH_MOVE" = "0" ]; then
+  # Once CELLS_STARTED=yes, refuse upgrading to the move's OLD image (by immutable ID) before
+  # closing or stopping anything, across every phase including reopening and fix_forward.
+  # A same-image upgrade (OLD_IMAGE_ID == NEW_IMAGE_ID) may still resume its own target.
+  if [ "$ACTION" = "upgrade" ] && [ "$CELLS_STARTED" = "yes" ] && [ -n "$OLD_IMAGE_ID" ] && [ "$RESOLVED_TARGET_ID" = "$OLD_IMAGE_ID" ] \
+    && { [ "$MOVE_ACTION" = "restore" ] || [ "$OLD_IMAGE_ID" != "$NEW_IMAGE_ID" ]; }; then
+    if [ -z "$PHASE" ] && [ -z "$DB_STATE" ] && [ -n "$BACKUP_FILE" ] && [ -n "$BACKUP_SHA256" ]; then
+      fail_preflight "upgrade_to_old_image" "New cells already started for ${POOL}; upgrading to the move's old image is refused. Use restore (pool_upgrade_restore_move_id=${MOVE_ID}) to roll back to the checked backup, or upgrade with a fixed newer image tag."
+    else
+      fail_preflight "upgrade_to_old_image" "New cells already started for ${POOL}; upgrading to the move's old image is refused. Run upgrade with a fixed newer image tag."
+    fi
+  fi
+
+  # During an unfinished move with CELLS_STARTED=yes, refuse reverting to any upgrade image
+  # started earlier than the last started upgrade image (LAST_UPGRADE_IMAGE_ID), even after an
+  # aborted restore overwrote MOVE_ACTION=restore, until a restore has really completed.
+  eff_last_upg="$LAST_UPGRADE_IMAGE_ID"
+  if [ -z "$eff_last_upg" ] && [ "$MOVE_ACTION" = "upgrade" ]; then eff_last_upg="$NEW_IMAGE_ID"; fi
+  if [ "$ACTION" = "upgrade" ] && [ "$CELLS_STARTED" = "yes" ] && [ -n "$STARTED_IMAGE_IDS" ] \
+    && has_prior_id "$STARTED_IMAGE_IDS" "$RESOLVED_TARGET_ID" \
+    && [ "$RESOLVED_TARGET_ID" != "$eff_last_upg" ]; then
+    fail_preflight "upgrade_to_prior_image" "Target image for ${POOL} matches an earlier interrupted engine image superseded during this move; nothing was changed. Run upgrade with a current or newer image tag."
+  fi
+
+  # Keep interrupted target image IDs in STARTED_IMAGE_IDS and LAST_UPGRADE_IMAGE_ID across
+  # fix-forward and aborted restores; Step 6 right before compose up is the only place that
+  # marks a newly started target as started.
+
+  if [ "$PHASE" = "reopening" ] || [ "$PHASE" = "fix_forward" ]; then
+    if [ "$PHASE" = "reopening" ] && [ "$ACTION" = "$MOVE_ACTION" ] \
+      && { [ "$ACTION" = "restore" ] || { [ "$TARGET_IMAGE" = "$NEW_IMAGE" ] && [ -n "$NEW_IMAGE_ID" ] && [ "$RESOLVED_TARGET_ID" = "$NEW_IMAGE_ID" ] && cells_run_image "$RESOLVED_TARGET_ID"; }; }; then
+      echo ">>> [${POOL}] Finishing ${MOVE_ACTION} from phase=reopening (move_id=${MOVE_ID})"
+    elif [ "$ACTION" = "upgrade" ]; then
+      echo ">>> [${POOL}] Fixing forward to ${TARGET_IMAGE##*:} after reopening (re-closing & stopping; DB untouched; move_id=${MOVE_ID})"
+      MOVE_ACTION="upgrade"; NEW_IMAGE="$TARGET_IMAGE"; NEW_IMAGE_ID="$RESOLVED_TARGET_ID"; NEW_RESUME="true"; PHASE="fix_forward"
+    else
+      fail_preflight "reopening_locked" "Pool ${POOL} already started reopening (database is locked; restore and reset_empty are refused). Re-run upgrade with the current or a fixed image tag."
+    fi
+  elif [ "$PHASE" = "db_done" ]; then
+    if [ "$ACTION" = "$MOVE_ACTION" ] && { [ "$ACTION" = "restore" ] || { [ "$TARGET_IMAGE" = "$NEW_IMAGE" ] && { [ -z "$NEW_IMAGE_ID" ] || [ "$RESOLVED_TARGET_ID" = "$NEW_IMAGE_ID" ]; }; }; }; then
+      echo ">>> [${POOL}] Resuming ${MOVE_ACTION} from phase=db_done (DB untouched; move_id=${MOVE_ID})"
+      NEW_IMAGE_ID="$RESOLVED_TARGET_ID"
+    elif [ "$ACTION" = "upgrade" ]; then
+      echo ">>> [${POOL}] Fixing forward to ${TARGET_IMAGE##*:} after database step (DB untouched; move_id=${MOVE_ID})"
+      MOVE_ACTION="upgrade"; NEW_IMAGE="$TARGET_IMAGE"; NEW_IMAGE_ID="$RESOLVED_TARGET_ID"; NEW_RESUME="true"; PHASE="fix_forward"
+    else
+      fail_preflight "db_done_locked" "Database ${MOVE_ACTION} for ${POOL} already finished and cells may have started. Re-run ${MOVE_ACTION} (DB untouched) or run upgrade with a fixed image tag."
+    fi
+  elif [ "$ACTION" = "restore" ]; then
+    echo ">>> [${POOL}] Restore taking over unfinished ${MOVE_ACTION} (move_id=${MOVE_ID})"
+    MOVE_ACTION="restore"; NEW_IMAGE="$OLD_IMAGE"; NEW_IMAGE_ID="$OLD_IMAGE_ID"; NEW_RESUME="$OLD_RESUME"
+  else
+    echo ">>> [${POOL}] Taking over unfinished ${MOVE_ACTION} as ${ACTION} (${TARGET_IMAGE##*:}; move_id=${MOVE_ID})"
+    MOVE_ACTION="$ACTION"; NEW_IMAGE="$TARGET_IMAGE"; NEW_IMAGE_ID="$RESOLVED_TARGET_ID"; NEW_RESUME="true"
+  fi
+fi
+
+if [ "$FRESH_MOVE" = "1" ]; then
+  MOVE_ID="$IN_OP_ID"; CELLS_STARTED="no"
+  MOVE_ACTION="$ACTION"; NEW_IMAGE="$TARGET_IMAGE"; NEW_IMAGE_ID="$RESOLVED_TARGET_ID"; NEW_RESUME="true"
+  OLD_IMAGE="$(get_kv "$ENV_FILE" "TAMMA_ELSA_${POOL_UPPER}_IMAGE")"
+  if [ -z "$OLD_IMAGE" ]; then OLD_IMAGE="$(get_kv "$ENV_FILE" "TAMMA_ELSA_SERVER_IMAGE")"; fi
+  [ -n "$OLD_IMAGE" ] || fail_preflight "preflight_env" "Could not read current image for ${POOL} from ${ENV_FILE}."
+  OLD_RESUME="$(get_kv "$POOL_ENV_FILE" "TAMMA_BRAIN_CELL_RESUME_UNCLAIMED" | tr -d "\"'")"
+  [[ "$OLD_RESUME" =~ ^(true|false)?$ ]] || fail_preflight "preflight_env" "TAMMA_BRAIN_CELL_RESUME_UNCLAIMED in ${POOL_ENV_FILE} must be true or false."
+
+  # Before closing the pool: inspect BOTH running cell containers (ref and immutable image ID)
+  # and require exact 1 running container per cell, no extra containers with another image,
+  # matching each other AND equal to the saved image in .env.
+  env_img_id="$(image_id "$OLD_IMAGE")"
+  [ -n "$env_img_id" ] || fail_preflight "preflight_old_image" "Saved image ${OLD_IMAGE} in ${ENV_FILE} is not present on the host."
+  cid1="$(single_running_cid "$CELL1")" || cid1=""
+  cid2="$(single_running_cid "$CELL2")" || cid2=""
+  if [ -z "$cid1" ] || [ -z "$cid2" ]; then
+    fail_preflight "preflight_old_image" "Both ${CELL1} and ${CELL2} must have one running container before starting a fresh ${POOL} move."
+  fi
+  info1="$(run_bounded "$CMD_TIMEOUT" docker inspect --format '{{.Config.Image}} {{.Image}}' "$cid1" 2>>"$DETAIL_LOG" || true)"
+  info2="$(run_bounded "$CMD_TIMEOUT" docker inspect --format '{{.Config.Image}} {{.Image}}' "$cid2" 2>>"$DETAIL_LOG" || true)"
+  read -r ref1 id1 <<<"$info1"; read -r ref2 id2 <<<"$info2"
+  if [ -z "$ref1" ] || [ -z "$id1" ] || [ -z "$ref2" ] || [ -z "$id2" ]; then
+    fail_preflight "preflight_old_image" "Could not inspect running image identity of ${CELL1} and ${CELL2}."
+  fi
+  if [ "$ref1" != "$ref2" ] || [ "$id1" != "$id2" ]; then
+    fail_preflight "preflight_old_image_mismatch" "Running ${CELL1} and ${CELL2} do not share the same image ref and immutable ID; refusing with nothing changed."
+  fi
+  if [ "$ref1" != "$OLD_IMAGE" ] || [ "$id1" != "$env_img_id" ]; then
+    fail_preflight "preflight_old_image_mismatch" "Saved image in ${ENV_FILE} differs from the running ${POOL} cell containers; refusing with nothing changed."
+  fi
+  if ! check_pool_containers_image "$id1" 1; then
+    fail_preflight "preflight_old_image_mismatch" "An existing ${IMG_CHECK_SVC:-${POOL}} container does not match the running image ID; refusing with nothing changed."
+  fi
+  OLD_IMAGE_ID="$id1"
+  old_repo="${OLD_IMAGE%@*}"
+  if [[ "${old_repo##*/}" == *:* ]]; then old_repo="${old_repo%:*}"; fi
+  OLD_IMAGE_DIGEST=""
+  while IFS= read -r rd; do
+    if [[ "$rd" == "${old_repo}@sha256:"* ]] && [[ "$rd" =~ ^[^[:space:]@]+@sha256:[0-9a-f]{64}$ ]]; then
+      OLD_IMAGE_DIGEST="$rd"; break
+    fi
+  done < <(run_bounded "$CMD_TIMEOUT" docker image inspect --format '{{range .RepoDigests}}{{println .}}{{end}}' "$OLD_IMAGE_ID" 2>>"$DETAIL_LOG" || true)
 fi
 
 # Always keep the release tag (repo:sha-<tag>) in .env and pins as everywhere else;
@@ -459,31 +1443,51 @@ fi
 # Step 6 binds the local release tag to OLD_IMAGE_ID before starting cells.
 START_IMAGE="$NEW_IMAGE"
 if [ "$MOVE_ACTION" = "restore" ]; then
-  have_old_id="$(docker image inspect --format '{{.Id}}' "$OLD_IMAGE_ID" 2>>"$DETAIL_LOG" || true)"
+  have_old_id="$(image_id "$OLD_IMAGE_ID")"
   if [ -z "$have_old_id" ] || [ "$have_old_id" != "$OLD_IMAGE_ID" ]; then
     fail_preflight "preflight_restore_image_mismatch" "Recorded immutable image ID for restore is not present on the host; refusing without touching the database."
   fi
 fi
 
-if [ -f "${STATE_DIR}/move-${OTHER_POOL}.env" ]; then
+if [ -e "${STATE_DIR}/move-${OTHER_POOL}.env" ] || [ -L "${STATE_DIR}/move-${OTHER_POOL}.env" ]; then
   fail_preflight "other_pool_unfinished" "Pool ${OTHER_POOL} has an unfinished move; finish ${OTHER_POOL} before starting ${POOL}."
 fi
-if [ "$POOL" = "saas" ]; then
-  [ -f "${STATE_DIR}/done-desktop.env" ] || fail_preflight "desktop_not_done" "Desktop pool move is not completed yet; finish desktop before starting saas."
-  if ! check_cell_healthy desktop-cell-1 || ! check_cell_healthy desktop-cell-2; then
-    fail_preflight "desktop_unhealthy" "Both desktop cells must pass live health checks before starting saas."
+# Either pool may go first. The other one serves alone meanwhile, so a new move starts
+# only while both of its cells are healthy. One that has begun may always be finished.
+if [ "$FRESH_MOVE" = "1" ]; then
+  if ! check_cell_healthy "${OTHER_POOL}-cell-1" || ! check_cell_healthy "${OTHER_POOL}-cell-2"; then
+    fail_preflight "other_pool_unhealthy" "Both ${OTHER_POOL} cells must pass live health checks before starting ${POOL}."
   fi
 fi
 
-DB_CID="$("${DC[@]}" ps -q "$DB_SVC" 2>>"$DETAIL_LOG" | head -n1)"
-[ -n "$DB_CID" ] || fail_preflight "preflight_db" "Database container ${DB_SVC} is not running."
+DB_CID="$(single_running_cid "$DB_SVC")" || fail_preflight "preflight_db" "Database container ${DB_SVC} is not running."
 if [ "$MOVE_ACTION" != "restore" ]; then
-  docker image inspect "$START_IMAGE" >/dev/null 2>>"$DETAIL_LOG" || fail_preflight "preflight_image" "Target image ${START_IMAGE} is not present on the host."
-fi
-"${DC[@]}" config -q >/dev/null 2>>"$DETAIL_LOG" || fail_preflight "preflight_config" "Docker Compose config check failed."
+  WANT_IMG_ID="$(image_id "$START_IMAGE")"
+  [ -n "$WANT_IMG_ID" ] || fail_preflight "preflight_image" "Target image ${START_IMAGE} is not present on the host."
+else WANT_IMG_ID="$OLD_IMAGE_ID"; fi
+target_config_ok || fail_preflight "preflight_config" "Docker Compose config check failed."
 run_psql "$DB_CID" postgres -c 'SELECT 1' >/dev/null || fail_preflight "preflight_db" "Database ${DB_SVC} did not answer SELECT 1."
 if [ "$MOVE_ACTION" = "upgrade" ]; then
   run_psql "$DB_CID" elsa -c 'SELECT 1' >/dev/null || fail_preflight "preflight_db" "Database 'elsa' on ${DB_SVC} did not answer SELECT 1."
+fi
+
+# Everything read-only that can fail later runs once now, while the pool is open and serving:
+# a failure here changes nothing. The checks run again below once the pool is stopped.
+if [ "$MOVE_ACTION" = "upgrade" ] && [ "$FRESH_MOVE" = "1" ]; then
+  [ "$(image_id "$OLD_IMAGE_ID")" = "$OLD_IMAGE_ID" ] \
+    || fail_preflight "preflight_old_image" "The image the ${POOL} cells run on is not present on the host, so there would be no way back."
+  # What a killed run left behind (this script holds the lock) must not take up the space.
+  trial_dump="${STATE_DIR}/.trial-${POOL}.pgdump.gz"
+  rm -f "$trial_dump" "${STATE_DIR}/elsa-${POOL}-"*.pgdump.gz.tmp.*
+  check_space "$DB_CID" || fail_preflight "preflight_disk" "Not enough free space (need >= 3x DB size and >= ${MIN_FREE_MIB} MiB at backup dir and DB volume)."
+  dump_database "$trial_dump" || fail_preflight "preflight_backup" "A trial backup of ${DB_SVC} failed or could not be verified."
+  rm -f "$trial_dump"
+  echo ">>> [${POOL}] Trial backup verified; before closing:"
+  report_stuck_runs
+  check_unexpected_runs
+  if { [ "$nb_v" != "none" ] || [ "$db_v" != "none" ]; } && [ "$ACCEPT_UNEXPECTED_RUNS" != "1" ]; then
+    fail_preflight "unexpected_runs" "Unexpected unfinished runs in ${POOL}, or they could not be read (non-brain=${nb_v}, disabled-brain=${db_v}). Nothing was changed. Clear them up, or run upgrade with pool_upgrade_accept_unexpected_runs=true."
+  fi
 fi
 
 if [ "$PHASE" != "reopening" ]; then
@@ -492,43 +1496,66 @@ if [ "$PHASE" != "reopening" ]; then
     check_space "$DB_CID" || fail_preflight "preflight_disk" "Not enough free space (need >= 3x DB size and >= ${MIN_FREE_MIB} MiB at backup dir and DB volume)."
     if [ -n "$BACKUP_FILE" ]; then verify_backup "$DB_CID" "$BACKUP_FILE" "$BACKUP_SHA256" || fail_preflight "preflight_backup" "Saved backup failed verification."; fi
   fi
+  if [ "$FRESH_MOVE" = "1" ] && [ -z "$PHASE" ]; then
+    rem_budget=$(( RUN_DEADLINE_SECONDS - (SECONDS - RUN_START_SECONDS) ))
+    if [ "$rem_budget" -lt "$CLOSE_TO_END_BUDGET" ]; then
+      fail_preflight "insufficient_time" "Only ${rem_budget}s left in the ${RUN_DEADLINE_SECONDS}s run budget (need ${CLOSE_TO_END_BUDGET}s to finish or go back safely); nothing was changed."
+    fi
+  fi
+  # Re-check for a foreign DB session / backup right before closing the pool.
+  refuse_if_foreign_session "$DB_CID"
+
   write_move_file
   echo ">>> [${POOL}] Move ID: ${MOVE_ID}"
 
   # Step 2: set both cells offline directly (retrying up to 3x each) and read back.
+  arm_go_back
   echo ">>> [${POOL}] Closing pool in gateway"
   close_pool "$CELL1" || fail_stop "close_pool" "Could not confirm both ${POOL} cells are offline."
   if [ -z "$CLOSED_AT" ] || [ "$PHASE" = "fix_forward" ]; then CLOSED_AT="$(date +%s)"; write_move_file; fi
   t0=$SECONDS
-  if [ "$DRAIN_WAIT" -gt 0 ] && [ -n "$("${DC[@]}" ps -q --status running "$CELL1" "$CELL2" 2>/dev/null)" ]; then sleep "$DRAIN_WAIT"; fi
+  if [ "$DRAIN_WAIT" -gt 0 ] && [ -n "$(run_bounded "$CMD_TIMEOUT" "${DC[@]}" ps -q --status running "$CELL1" "$CELL2" 2>/dev/null)" ]; then sleep "$DRAIN_WAIT"; fi
   t_drain=$((SECONDS - t0))
 
-  # Step 3: stop both cells cleanly (half-started or already stopped is fine; close FD 9 on child).
+  # Step 3: stop both cells cleanly (half-started or already stopped is fine). The command keeps
+  # the lock (FD 9): if only this script is killed, nobody else starts cells while it still runs.
   t0=$SECONDS
   echo ">>> [${POOL}] Stopping ${CELL1} and ${CELL2} cleanly (-t ${STOP_TIMEOUT})"
-  "${DC[@]}" stop -t "$STOP_TIMEOUT" "$CELL1" "$CELL2" >>"$DETAIL_LOG" 2>&1 9>&- &
+  STOP_STARTED=1
+  ( run_bounded --keep-lock --exec "$STOP_LIMIT" "${DC[@]}" stop -t "$STOP_TIMEOUT" "$CELL1" "$CELL2" ) >>"$DETAIL_LOG" 2>&1 &
   stop_pid=$!; test_hook "during_stop"
-  wait "$stop_pid" || fail_stop "stop_cells" "Failed stopping ${POOL} cells."
-  if [ -n "$(docker ps -q --filter "name=studio-${POOL}" 2>>"$DETAIL_LOG" || true)" ]; then
-    "${DC[@]}" stop -t 30 "studio-${POOL}" "cloudflared-studio-${POOL}" >>"$DETAIL_LOG" 2>&1 || true
+  wait "$stop_pid" || { stop_pid=""; fail_stop "stop_cells" "Failed stopping ${POOL} cells."; }
+  stop_pid=""
+  if [ -n "$(run_bounded "$CMD_TIMEOUT" docker ps -q --filter "name=studio-${POOL}" 2>>"$DETAIL_LOG" || true)" ]; then
+    run_bounded --keep-lock "$STOP_LIMIT" "${DC[@]}" stop -t 30 "studio-${POOL}" "cloudflared-studio-${POOL}" >>"$DETAIL_LOG" 2>&1 || true
   fi
   assert_pool_stopped
+  STOP_STARTED=0
   test_hook "after_stop"
   for svc in "$CELL1" "$CELL2"; do
-    cid="$("${DC[@]}" ps -aq "$svc" 2>>"$DETAIL_LOG" | head -n1)"
-    if [ -z "$cid" ]; then echo "${svc}: not present"; continue; fi
-    info="$(docker inspect --format '{{.State.Status}} {{.State.ExitCode}} {{.State.OOMKilled}}' "$cid" 2>>"$DETAIL_LOG")" || fail_stop "stop_inspect" "Could not inspect ${svc}."
-    read -r st ec oom <<<"$info"
-    if [ "$st" = "created" ] || { [ "$st" = "exited" ] && [ "$ec" = "0" ] && [ "$oom" = "false" ]; }; then echo "${svc}: stopped cleanly"
-    elif [ "$ACCEPT_UNCLEAN_STOP" = "1" ]; then echo "::warning title=Unclean cell stop accepted::${svc} exited with status=${st} exit=${ec} oom=${oom}."
-    elif [ "$PHASE" = "fix_forward" ]; then fail_stop "unclean_stop" "${svc} did not stop cleanly (status=${st}, exit=${ec}, oom=${oom}). Re-run upgrade with pool_upgrade_accept_unclean_stop=true (restore and reset_empty are refused after reopening)."
-    elif [ "$PHASE" = "db_done" ]; then fail_stop "unclean_stop" "${svc} did not stop cleanly (status=${st}, exit=${ec}, oom=${oom}). Re-run ${MOVE_ACTION} with pool_upgrade_accept_unclean_stop=true (database will not be touched again)."
-    elif [ -n "$BACKUP_FILE" ] && [ -n "$BACKUP_SHA256" ]; then fail_stop "unclean_stop" "${svc} did not stop cleanly (status=${st}, exit=${ec}, oom=${oom}). After investigating the unclean stop, start a new dispatch with pool_upgrade_accept_unclean_stop=true. You may also choose restore with an empty tag, pool_upgrade_restore_move_id=${MOVE_ID}, and the same acceptance flag if you intend to roll back to the checked backup."
-    else fail_stop "unclean_stop" "${svc} did not stop cleanly (status=${st}, exit=${ec}, oom=${oom}). Start a new dispatch with pool_upgrade_accept_unclean_stop=true (no checked backup exists yet, so restore is not available)."; fi
+    cid_out="$(service_cids all "$svc")" || fail_stop "stop_inspect" "Could not query ${svc}."
+    svc_seen=0
+    while IFS= read -r cid; do
+      if [ -z "$cid" ]; then continue; fi
+      svc_seen=$((svc_seen + 1))
+      info="$(run_bounded "$CMD_TIMEOUT" docker inspect --format '{{.State.Status}} {{.State.ExitCode}} {{.State.OOMKilled}}' "$cid" 2>>"$DETAIL_LOG")" || fail_stop "stop_inspect" "Could not inspect ${svc}."
+      st="" ec="" oom=""
+      read -r st ec oom <<<"$info"
+      if [ "$st" = "created" ] || { [ "$st" = "exited" ] && [ "$ec" = "0" ] && [ "$oom" = "false" ]; }; then echo "${svc}: stopped cleanly"
+      elif [ "$ACCEPT_UNCLEAN_STOP" = "1" ]; then echo "::warning title=Unclean cell stop accepted::${svc} exited with status=${st} exit=${ec} oom=${oom}."
+      elif [ "$PHASE" = "fix_forward" ]; then fail_stop "unclean_stop" "${svc} did not stop cleanly (status=${st}, exit=${ec}, oom=${oom}). Re-run upgrade with pool_upgrade_accept_unclean_stop=true (restore and reset_empty are refused after reopening)."
+      elif [ "$PHASE" = "db_done" ]; then fail_stop "unclean_stop" "${svc} did not stop cleanly (status=${st}, exit=${ec}, oom=${oom}). Re-run ${MOVE_ACTION} with pool_upgrade_accept_unclean_stop=true (database will not be touched again)."
+      elif [ -n "$BACKUP_FILE" ] && [ -n "$BACKUP_SHA256" ]; then fail_stop "unclean_stop" "${svc} did not stop cleanly (status=${st}, exit=${ec}, oom=${oom}). After investigating the unclean stop, start a new dispatch with pool_upgrade_accept_unclean_stop=true. You may also choose restore with an empty tag, pool_upgrade_restore_move_id=${MOVE_ID}, and the same acceptance flag if you intend to roll back to the checked backup."
+      else fail_stop "unclean_stop" "${svc} did not stop cleanly (status=${st}, exit=${ec}, oom=${oom}). Start a new dispatch with pool_upgrade_accept_unclean_stop=true (no checked backup exists yet, so restore is not available)."; fi
+    done <<<"$cid_out"
+    if [ "$svc_seen" -eq 0 ]; then echo "${svc}: not present"; fi
   done
   t_stop=$((SECONDS - t0))
 else
   [ -f "$CELLS_FILE" ] || fail_stop "preflight_gateway" "Saved registrations missing during reopening."
+  # Re-check for a foreign DB session / backup right before closing the pool.
+  refuse_if_foreign_session "$DB_CID"
+
   write_move_file
   echo ">>> [${POOL}] Move ID: ${MOVE_ID}"
   echo ">>> [${POOL}] Ensuring pool is closed before retrying reopening"
@@ -541,11 +1568,10 @@ if [ -z "$PHASE" ]; then
   if [ -z "$BACKUP_FILE" ] || [ -z "$BACKUP_SHA256" ]; then
     echo ">>> [${POOL}] Backing up ${DB_SVC} and verifying full archive (move_id=${MOVE_ID})"
     dump="${STATE_DIR}/elsa-${POOL}-${MOVE_ID}.pgdump.gz"; tmp_dump="${dump}.tmp.$$"
-    docker exec "$DB_CID" pg_dump -U elsa -d elsa -Fc -Z0 2>>"$DETAIL_LOG" 9>&- | gzip -6 > "$tmp_dump" 2>>"$DETAIL_LOG" 9>&- \
-      || { rm -f "$tmp_dump"; fail_stop "backup" "Database backup failed; database was not modified."; }
-    chmod 600 "$tmp_dump"
-    sha="$(sha256sum "$tmp_dump" | cut -d' ' -f1)" || { rm -f "$tmp_dump"; fail_stop "backup" "Checksum failed."; }
-    verify_backup "$DB_CID" "$tmp_dump" "$sha" || { rm -f "$tmp_dump"; fail_stop "backup_verify" "Backup verification failed; database was not modified."; }
+    check_space "$DB_CID" || fail_stop "backup_space" "Not enough free space for the backup; database was not modified."
+    require_clear_elsa_sessions "$DB_CID" "start backup"
+    dump_database "$tmp_dump" || fail_stop "backup" "Database backup failed or could not be verified; database was not modified."
+    sha="$DUMP_SHA"
     mv "$tmp_dump" "$dump" || { rm -f "$tmp_dump"; fail_stop "backup" "Could not finalize backup file."; }
     BACKUP_FILE="$dump"; BACKUP_SHA256="$sha"; write_move_file
     echo ">>> [${POOL}] Backup verified"
@@ -559,18 +1585,19 @@ if [ -z "$PHASE" ]; then
     t0=$SECONDS
     DB_STATE="$MOVE_ACTION"; write_move_file
     echo ">>> [${POOL}] Recreating database 'elsa' (${MOVE_ACTION})"
-    run_psql "$DB_CID" postgres <<'SQL' || fail_stop "db_drop" "Failed dropping database 'elsa'."
-SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname = 'elsa' AND pid <> pg_backend_pid();
-DROP DATABASE IF EXISTS elsa;
-SQL
+    require_clear_elsa_sessions "$DB_CID" "drop database 'elsa'"
+    run_psql "$DB_CID" postgres <<<"DROP DATABASE IF EXISTS elsa;" || fail_stop "db_drop" "Failed dropping database 'elsa'."
     test_hook "between_drop_and_create"
+    require_clear_elsa_sessions "$DB_CID" "create database 'elsa'"
     run_psql "$DB_CID" postgres <<<"CREATE DATABASE elsa OWNER elsa;" || fail_stop "db_create" "Failed creating database 'elsa'."
     if [ "$MOVE_ACTION" = "restore" ]; then
       echo ">>> [${POOL}] Loading verified backup into 'elsa'"
+      require_clear_elsa_sessions "$DB_CID" "load backup into 'elsa'"
+      # pg_restore keeps FD 9 so a load never keeps writing after the deploy lock is free.
       # shellcheck disable=SC2016
-      gunzip -c "$BACKUP_FILE" 2>>"$DETAIL_LOG" 9>&- \
+      run_bounded "$DUMP_LIMIT" gunzip -c "$BACKUP_FILE" 2>>"$DETAIL_LOG" \
         | ( if [ "${TEST_KILL_AT:-}" = "during_load" ] && ! is_prod_path "$COMPOSE_DIR" && ! is_prod_path "$STATE_DIR"; then dd bs=4096 count=1 2>/dev/null; if [ -n "${TEST_KILL_MARKER:-}" ]; then : > "$TEST_KILL_MARKER"; fi; sleep 60; else cat; fi ) 9>&- \
-        | docker exec -i "$DB_CID" sh -c 'exec pg_restore -U "$POSTGRES_USER" -d elsa --no-owner --exit-on-error' >/dev/null 2>>"$DETAIL_LOG" 9>&- \
+        | run_bounded --keep-lock "$DUMP_LIMIT" docker exec -i "$DB_CID" sh -c 't="$1"; export PGAPPNAME="$2"; exec timeout -k 10 "$t" pg_restore -U "$POSTGRES_USER" -d elsa --no-owner --exit-on-error' _ "$DUMP_TIMEOUT" "$DB_APP_NAME" >/dev/null 2>>"$DETAIL_LOG" \
         || fail_stop "restore_load" "Failed loading backup into 'elsa'."
     fi
     run_psql "$DB_CID" elsa -c 'SELECT 1' >/dev/null || fail_stop "db_verify" "Database 'elsa' did not answer SELECT 1 after ${MOVE_ACTION}."
@@ -580,26 +1607,19 @@ SQL
   assert_pool_stopped
 fi
 
-# Before starting new cells on upgrade (pool stopped, backup kept): check for non-Brain or disabled-Brain unfinished runs.
+# Before starting new cells on upgrade (pool stopped, backup kept): the way back is still there,
+# and nothing has turned up since the checks on the open pool.
 if [ "$MOVE_ACTION" = "upgrade" ] && [ "$PHASE" != "reopening" ]; then
-  t0=$SECONDS; nb_v="unknown" db_v="unknown" unexp_reason="" nb_defs="" db_defs=""
-  if [ -f "$UNEXPECTED_RUNS_SCRIPT" ]; then
-    unexp_err="${STATE_DIR}/.unexp-err.$$"; : > "$unexp_err"
-    if [ -n "${COMPOSE_PROJECT:-}" ]; then unexp_out="$(COMPOSE_PROJECT_NAME="$COMPOSE_PROJECT" bash "$UNEXPECTED_RUNS_SCRIPT" "$COMPOSE_FILE" "$POOL" 2>"$unexp_err" 9>&-)" || true
-    else unexp_out="$(bash "$UNEXPECTED_RUNS_SCRIPT" "$COMPOSE_FILE" "$POOL" 2>"$unexp_err" 9>&-)" || true; fi
-    cat "$unexp_err" >> "$DETAIL_LOG" 2>/dev/null || true
-    unexp_reason="$(grep -m1 -E '^unexpected runs reason: (relay|database|flow list missing|flow list unreadable|runs query)$' "$unexp_err" || true)"
-    rm -f "$unexp_err"
-    nb_v="$(sed -nE "s/^unexpected runs \(non-brain\): ${POOL} (none|some|unknown)$/\1/p" <<<"$unexp_out" | head -n1)"; [ -n "$nb_v" ] || nb_v="unknown"
-    db_v="$(sed -nE "s/^unexpected runs \(disabled-brain\): ${POOL} (none|some|unknown)$/\1/p" <<<"$unexp_out" | head -n1)"; [ -n "$db_v" ] || db_v="unknown"
-    nb_defs="$(sed -nE "s/^unexpected runs \(non-brain\) definitions: ${POOL} ([a-z0-9._,<>-]+)$/\1/p" <<<"$unexp_out" | head -n1)"
-    db_defs="$(sed -nE "s/^unexpected runs \(disabled-brain\) definitions: ${POOL} ([a-z0-9._,<>-]+)$/\1/p" <<<"$unexp_out" | head -n1)"
+  t0=$SECONDS
+  if [ -z "$PHASE" ] && [ "$(image_id "$OLD_IMAGE_ID")" != "$OLD_IMAGE_ID" ]; then
+    fail_stop "old_image_gone" "The image the ${POOL} cells ran on is no longer present on the host; no new cell was started by this attempt."
   fi
-  echo "unexpected runs (non-brain): ${POOL} ${nb_v}"
-  if [ "$nb_v" = "some" ] && [ -n "$nb_defs" ]; then echo "unexpected runs (non-brain) definitions: ${POOL} ${nb_defs}"; fi
-  echo "unexpected runs (disabled-brain): ${POOL} ${db_v}"
-  if [ "$db_v" = "some" ] && [ -n "$db_defs" ]; then echo "unexpected runs (disabled-brain) definitions: ${POOL} ${db_defs}"; fi
-  if [ -n "$unexp_reason" ] && { [ "$nb_v" = "unknown" ] || [ "$db_v" = "unknown" ]; }; then echo "$unexp_reason"; fi
+  if [ "$(image_id "$START_IMAGE")" != "$WANT_IMG_ID" ]; then
+    fail_stop "target_image_changed" "Target image ${START_IMAGE} is gone or names another image than when this attempt began; no new cell was started by this attempt."
+  fi
+  target_config_ok || fail_stop "target_config" "Docker Compose config check failed on the stopped pool; no new cell was started by this attempt."
+  report_stuck_runs
+  check_unexpected_runs
   t_check=$((SECONDS - t0))
   if [ "$nb_v" != "none" ] || [ "$db_v" != "none" ]; then
     if [ "$ACCEPT_UNEXPECTED_RUNS" = "1" ]; then
@@ -607,7 +1627,7 @@ if [ "$MOVE_ACTION" = "upgrade" ] && [ "$PHASE" != "reopening" ]; then
     elif [ "$PHASE" = "fix_forward" ]; then
       fail_stop "unexpected_runs" "Unexpected unfinished runs found while ${POOL} is stopped (non-brain=${nb_v}, disabled-brain=${db_v}). Re-run upgrade with pool_upgrade_accept_unexpected_runs=true (restore and reset_empty are refused after reopening)."
     else
-      fail_stop "unexpected_runs" "Unexpected unfinished runs found while ${POOL} is stopped (non-brain=${nb_v}, disabled-brain=${db_v}). Decide whether to continue (re-run upgrade with pool_upgrade_accept_unexpected_runs=true), roll back (run restore with pool_upgrade_restore_move_id=${MOVE_ID}), or clear the database (run reset_empty)."
+      fail_stop "unexpected_runs" "Unexpected unfinished runs found while ${POOL} is stopped (non-brain=${nb_v}, disabled-brain=${db_v}). Decide whether to continue (re-run upgrade with pool_upgrade_accept_unexpected_runs=true) or roll back (run restore with pool_upgrade_restore_move_id=${MOVE_ID})."
     fi
   fi
 fi
@@ -615,55 +1635,66 @@ fi
 # Step 6: set image & switch, start both cells, check health & stuck runs (always, also during reopening).
 t0=$SECONDS
 if [ "$MOVE_ACTION" = "restore" ]; then
-  cur_tag_id="$(docker image inspect --format '{{.Id}}' "$START_IMAGE" 2>>"$DETAIL_LOG" || true)"
+  cur_tag_id="$(image_id "$START_IMAGE")"
   if [ "$cur_tag_id" != "$OLD_IMAGE_ID" ]; then
-    docker tag "$OLD_IMAGE_ID" "$START_IMAGE" >>"$DETAIL_LOG" 2>&1 \
-      && [ "$(docker image inspect --format '{{.Id}}' "$START_IMAGE" 2>>"$DETAIL_LOG" || true)" = "$OLD_IMAGE_ID" ] \
-      || fail_stop "start_cells" "Local tag ${START_IMAGE} does not point to recorded immutable image ID."
+    if ! run_bounded --keep-lock "$CMD_TIMEOUT" docker tag "$OLD_IMAGE_ID" "$START_IMAGE" >>"$DETAIL_LOG" 2>&1 \
+      || [ "$(image_id "$START_IMAGE")" != "$OLD_IMAGE_ID" ]; then
+      fail_stop "start_cells" "Local tag ${START_IMAGE} does not point to recorded immutable image ID."
+    fi
   fi
 fi
-set_env_kv "TAMMA_ELSA_${POOL_UPPER}_IMAGE" "$START_IMAGE" || fail_stop "update_env" "Could not update pool image in .env."
-if [ "$NEW_RESUME" = "true" ] || [ "$NEW_RESUME" = "false" ]; then
-  atomic_write "$POOL_ENV_FILE" "$(printf 'TAMMA_BRAIN_CELL_RESUME_UNCLAIMED=%s\n' "$NEW_RESUME")" || fail_stop "update_switch" "Could not write ${POOL_ENV_FILE}."
-else rm -f "$POOL_ENV_FILE" || fail_stop "update_switch" "Could not remove ${POOL_ENV_FILE}."; fi
+write_pool_settings "$START_IMAGE" "$NEW_RESUME" 1 || fail_stop "update_env" "Could not write the pool's image and resume switch."
 echo ">>> [${POOL}] Starting ${CELL1} and ${CELL2} together"
+# Go-back stays armed until CELLS_STARTED=yes is durably saved on disk; a failed write goes back.
+# Also record NEW_IMAGE_ID in STARTED_IMAGE_IDS and LAST_UPGRADE_IMAGE_ID before starting
+# upgrade cells so an interrupted target is remembered across fix-forward and aborted restores.
+need_start_write=0
+prev_cs="$CELLS_STARTED"
+prev_started="$STARTED_IMAGE_IDS"
+prev_last_upg="$LAST_UPGRADE_IMAGE_ID"
+if [ "$CELLS_STARTED" != "yes" ]; then
+  CELLS_STARTED="yes"
+  need_start_write=1
+fi
+if [ "$MOVE_ACTION" = "upgrade" ] && [ -n "$NEW_IMAGE_ID" ]; then
+  if ! has_prior_id "$STARTED_IMAGE_IDS" "$NEW_IMAGE_ID"; then
+    STARTED_IMAGE_IDS="$(add_prior_id "$STARTED_IMAGE_IDS" "$NEW_IMAGE_ID")"
+    need_start_write=1
+  fi
+  if [ "$LAST_UPGRADE_IMAGE_ID" != "$NEW_IMAGE_ID" ]; then
+    LAST_UPGRADE_IMAGE_ID="$NEW_IMAGE_ID"
+    need_start_write=1
+  fi
+fi
+if [ "$need_start_write" -eq 1 ]; then
+  if ! write_move_file_raw; then
+    CELLS_STARTED="$prev_cs"
+    STARTED_IMAGE_IDS="$prev_started"
+    LAST_UPGRADE_IMAGE_ID="$prev_last_upg"
+    fail_stop "write_move_file" "Could not record CELLS_STARTED=yes before starting new cells."
+  fi
+fi
+# From here on the new cells may start and write to the database: the way back is restore.
+CAN_GO_BACK=0
+CELL_START_TRIED=1
 if [ "$PHASE" != "reopening" ] && [ "${TEST_KILL_AT:-}" = "after_one_started" ] && ! is_prod_path "$COMPOSE_DIR" && ! is_prod_path "$STATE_DIR"; then
-  "${DC[@]}" up -d --wait --wait-timeout "$WAIT_TIMEOUT" "$CELL1" </dev/null >>"$DETAIL_LOG" 2>&1 || fail_stop "start_cells" "Failed starting ${CELL1}."
+  run_bounded --keep-lock "$UP_LIMIT" "${DC[@]}" up --pull never -d --wait --wait-timeout "$WAIT_TIMEOUT" "$CELL1" </dev/null >>"$DETAIL_LOG" 2>&1 || fail_stop "start_cells" "Failed starting ${CELL1}."
   test_hook "after_one_started"
 fi
-"${DC[@]}" up -d --wait --wait-timeout "$WAIT_TIMEOUT" "$CELL1" "$CELL2" </dev/null >>"$DETAIL_LOG" 2>&1 \
+run_bounded --keep-lock "$UP_LIMIT" "${DC[@]}" up --pull never -d --wait --wait-timeout "$WAIT_TIMEOUT" "$CELL1" "$CELL2" </dev/null >>"$DETAIL_LOG" 2>&1 \
   || { if [ "$PHASE" = "fix_forward" ] || [ "$PHASE" = "reopening" ]; then fail_stop "start_cells" "New cells did not start healthy. Re-run upgrade with the current or a fixed image tag (restore and reset_empty are refused after reopening)."
        elif [ "$PHASE" = "db_done" ]; then fail_stop "start_cells" "Cells did not start healthy after database step. Re-run ${MOVE_ACTION} (database will not be touched again) or run upgrade with a fixed tag."
-       else fail_stop "start_cells" "New cells did not start healthy. Run restore (pool_upgrade_restore_move_id=${MOVE_ID}), upgrade with a fixed tag, or reset_empty."; fi; }
+       else fail_stop "start_cells" "New cells did not start healthy. Run restore (pool_upgrade_restore_move_id=${MOVE_ID}) or upgrade with a fixed tag."; fi; }
 
-if [ "$MOVE_ACTION" = "restore" ]; then
-  WANT_IMG_ID="$OLD_IMAGE_ID"
-else
-  WANT_IMG_ID="$(docker image inspect --format '{{.Id}}' "$START_IMAGE" 2>>"$DETAIL_LOG")" || fail_stop "health_check" "Could not inspect target image ID."
-fi
-wait_cell_ready() {
-  local svc="$1" deadline=$(( SECONDS + WAIT_TIMEOUT )) cid got_id
-  while [ "$SECONDS" -lt "$deadline" ]; do
-    cid="$("${DC[@]}" ps -q "$svc" 2>>"$DETAIL_LOG" | head -n1)"
-    got_id="$( if [ -n "$cid" ]; then docker inspect --format '{{.Image}}' "$cid" 2>>"$DETAIL_LOG" || true; fi )"
-    if [ "$got_id" = "$WANT_IMG_ID" ] && check_cell_healthy "$svc"; then
-      echo "${svc}: healthy"; return 0
-    fi
-    sleep 2
-  done
-  return 1
-}
 rc1=0 rc2=0; wait_cell_ready "$CELL1" 9>&- & p1=$!; wait_cell_ready "$CELL2" 9>&- & p2=$!
 wait "$p1" || rc1=$?; wait "$p2" || rc2=$?
-[ "$rc1" -eq 0 ] && [ "$rc2" -eq 0 ] || fail_stop "health_check" "One or both ${POOL} cells failed health checks or image verification."
+if [ "$rc1" -ne 0 ] || [ "$rc2" -ne 0 ]; then
+  fail_stop "health_check" "One or both ${POOL} cells failed health checks or image verification."
+fi
 t_start=$((SECONDS - t0))
 
 t0=$SECONDS
-if [ -f "$STUCK_RUNS_SCRIPT" ]; then
-  if [ -n "${COMPOSE_PROJECT:-}" ]; then stuck_out="$(COMPOSE_PROJECT_NAME="$COMPOSE_PROJECT" bash "$STUCK_RUNS_SCRIPT" "$COMPOSE_FILE" "$POOL" 2>>"$DETAIL_LOG" 9>&-)" || true
-  else stuck_out="$(bash "$STUCK_RUNS_SCRIPT" "$COMPOSE_FILE" "$POOL" 2>>"$DETAIL_LOG" 9>&-)" || true; fi
-  printf '%s\n' "$(grep -m1 -E "^stuck runs: ${POOL} (none|some|unknown)$" <<<"$stuck_out" || echo "stuck runs: ${POOL} unknown")"
-else echo "stuck runs: ${POOL} unknown"; fi
+report_stuck_runs
 t_stuck=$((SECONDS - t0))
 
 # Step 7: write pin, re-check live health right before registering, reopen & read back, re-check live health right after reopening.
@@ -676,16 +1707,8 @@ fi
 if [ "$PHASE" != "reopening" ]; then PHASE="reopening"; write_move_file; fi
 
 t0=$SECONDS
-echo ">>> [${POOL}] Reopening pool in gateway"; POOL_STATE="unknown"; reopen_failed=0; failed_cell="$CELL1"; reg_idx=0
-while IFS= read -r payload; do
-  if [ -z "$payload" ]; then continue; fi
-  reg_idx=$((reg_idx + 1)); cur_cell="$( [ "$reg_idx" -eq 1 ] && echo "$CELL1" || echo "$CELL2" )"
-  if ! admin_req POST /v1/admin/cells/register "$payload" >/dev/null; then reopen_failed=1; failed_cell="$cur_cell"; break; fi
-  if [ "$reg_idx" -eq 1 ]; then test_hook "after_one_registered"; fi
-done < <(python3 -c 'import json,sys; [print(json.dumps(c)) for c in json.load(open(sys.argv[1]))]' "$CELLS_FILE")
-[ "$reopen_failed" -eq 0 ] && gateway_cells "active" || reopen_failed=1
-
-if [ "$reopen_failed" -ne 0 ]; then
+echo ">>> [${POOL}] Reopening pool in gateway"; POOL_STATE="unknown"
+if ! open_pool; then
   if close_pool "$failed_cell"; then fail_stop "reopen" "Reopening ${POOL} failed; closed both cells again. Re-run ${ACTION}."; fi
   fail_stop "reopen" "Reopening ${POOL} failed and closing back could not be confirmed. Inspect gateway and re-run ${ACTION}."
 fi
@@ -700,7 +1723,37 @@ POOL_STATE="reopened"; closed_s=$(( $(date +%s) - ${CLOSED_AT:-$(date +%s)} )); 
 echo ">>> [${POOL}] pool closed duration (${MOVE_ACTION}): ${closed_s}s (drain=${t_drain}s stop=${t_stop}s backup=${t_backup}s check=${t_check}s db=${t_db}s start_health=${t_start}s stuck=${t_stuck}s reopen=${t_reopen}s); the gateway holds requests up to 45s while closed unless waiter limits are reached"
 if [ "$closed_s" -gt "$CLOSED_WARN_SECONDS" ]; then echo "::warning title=Pool ${POOL} closed duration::Pool ${POOL} was closed for ${closed_s}s (threshold ${CLOSED_WARN_SECONDS}s)."; fi
 
-# Step 8: rename move file to done file in one step, prune old backups (keep 2), print final line.
+# Step 8: record superseded prior image IDs (including any interrupted targets recorded in
+# STARTED_IMAGE_IDS across fix-forward or aborted restores), clear transient move fields once
+# the move or restore has really finished, rename move file to done file in one step,
+# prune old backups (keep 2), print final line.
+if [ "$MOVE_ACTION" = "upgrade" ]; then
+  next_prior="$PRIOR_IMAGE_IDS"
+  if [ -n "$OLD_IMAGE_ID" ] && [ -n "$NEW_IMAGE_ID" ] && [ "$OLD_IMAGE_ID" != "$NEW_IMAGE_ID" ]; then
+    next_prior="$(add_prior_id "$next_prior" "$OLD_IMAGE_ID")"
+  fi
+  if [ -n "$STARTED_IMAGE_IDS" ]; then
+    next_prior="$(merge_prior_ids_except "$next_prior" "$STARTED_IMAGE_IDS" "$NEW_IMAGE_ID")"
+  fi
+  if [ "$next_prior" != "$PRIOR_IMAGE_IDS" ] || [ -n "$STARTED_IMAGE_IDS" ] || [ -n "$LAST_UPGRADE_IMAGE_ID" ] || [ -n "$CELL_DB_ADDRS" ]; then
+    PRIOR_IMAGE_IDS="$next_prior"
+    STARTED_IMAGE_IDS=""
+    LAST_UPGRADE_IMAGE_ID=""
+    CELL_DB_ADDRS=""
+    write_move_file
+  fi
+elif [ "$MOVE_ACTION" = "restore" ] && { [ -n "$STARTED_IMAGE_IDS" ] || [ -n "$LAST_UPGRADE_IMAGE_ID" ] || [ -n "$CELL_DB_ADDRS" ]; }; then
+  STARTED_IMAGE_IDS=""
+  LAST_UPGRADE_IMAGE_ID=""
+  CELL_DB_ADDRS=""
+  write_move_file
+elif [ "$MOVE_ACTION" = "reset_empty" ] && { [ -n "$PRIOR_IMAGE_IDS" ] || [ -n "$STARTED_IMAGE_IDS" ] || [ -n "$LAST_UPGRADE_IMAGE_ID" ] || [ -n "$CELL_DB_ADDRS" ]; }; then
+  PRIOR_IMAGE_IDS=""
+  STARTED_IMAGE_IDS=""
+  LAST_UPGRADE_IMAGE_ID=""
+  CELL_DB_ADDRS=""
+  write_move_file
+fi
 mv "$MOVE_FILE" "$DONE_FILE" || fail_stop "finish_move" "Could not rename move file to done file."
 kept=0
 while IFS= read -r f; do

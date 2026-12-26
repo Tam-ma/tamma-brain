@@ -26,7 +26,7 @@ on:
         default: "latest"
         type: string
       elsa_image_tag:
-        description: "tamma-elsa tag for both cell pools, for this deploy only (empty: each pool's variable)"
+        description: "tamma-elsa tag for both cell pools (empty: each pool's variable). A pool that already has another one refuses it: use pool_upgrade_action"
         required: false
         default: ""
         type: string
@@ -51,7 +51,7 @@ on:
           - restore
           - reset_empty
       pool_upgrade_pool:
-        description: "Pool to move, restore, or reset empty (desktop before saas)"
+        description: "Pool to move, restore, or reset empty (either may go first; the other must be healthy)"
         required: false
         default: ""
         type: choice
@@ -75,7 +75,7 @@ on:
         default: false
         type: boolean
       pool_upgrade_accept_unexpected_runs:
-        description: "Only for pool upgrade: continue even if non-Brain or disabled-Brain unfinished runs (or unknown) are found while the pool is stopped"
+        description: "Only for pool upgrade: continue even if non-Brain or disabled-Brain unfinished runs (or unknown) are found, before closing or while the pool is stopped"
         required: false
         default: false
         type: boolean
@@ -99,9 +99,23 @@ jobs:
       contents: read
       packages: read
     runs-on: ubuntu-latest
-    # 15m overall cell-rollout budget (CELL_ROLL_BUDGET=900) plus setup, pull,
-    # and post-rollout health/log/stuck-run checks.
-    timeout-minutes: 30
+    # Normal deploy: 120m, above the bounded lock wait (15m = 900s) plus all bounded deploy & check steps:
+    #   lock wait (900s) + cloudflared pull+up (310s+130s=440s) + shared/DB/gw/flow-store pull (610s)
+    #   + cells pull (610s) + flow-store up x2 (380s) + build-info inspect x2 (80s) + shared/DB/gw up (610s)
+    #   + roll-cells (900s) + gateway remove-orphans up (610s) + flow-store rm x2 (140s) + /readyz (120s)
+    #   + collect_cell health/manifest polling for 4 cells (4 x [15 x (5s+5s) + 14 x 2s] = 712s)
+    #   + post-deploy log summaries x4 (180s) + cell-health-wait (95s) + stuck-runs (95s) + unexpected-runs (50s)
+    #   = 6532s (~108.9m) + ~11m checkout/SSH/upload/relay margin -> 120m.
+    # Whole-pool move/restore/reset_empty: 180m, above the complete worst-case sum of all
+    # bounded steps (including +10s timeout -k grace, two checksum passes per dump, repeated
+    # space checks, history reads, foreign backup/network checks, second stopped check, repeated
+    # session checks, inspections, state writes, and final state report) + go-back (upgrade-cell-pool.sh):
+    #   pre-close 3900s (history/backup/network-checks/stage 440s + pull 910s + preflight/space 1080s + trial dump 1360s + checks 110s)
+    #   + close-to-new 3508s (close/drain 454s + stop/studio/inspect 620s + backup/network/sessions 1964s
+    #     + second stopped/post-stop checks 390s + settings/move writes 80s)
+    #   + go-back 2604s (re-stop 130s + checks 600s + up 310s + wait_ready 400s + open/live/fallback/report 1164s)
+    #   = 10012s (~166.9m) <= RUN_DEADLINE_SECONDS=10200s (170m) + 10m checkout/SSH/upload margin -> 180m.
+    timeout-minutes: ${{ inputs.pool_upgrade_action != '' && 180 || 120 }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
@@ -126,6 +140,29 @@ jobs:
           else
             echo "ready=true" >> "$GITHUB_OUTPUT"
           fi
+
+      # The deploy sets the Lite Worker's relay key; Cloudflare refuses that while
+      # Lite's newest version is not the active one. Not for a pool move, which
+      # sets no key, nor for pools that need no relay.
+      - name: Check that Lite's newest version is active
+        if: >-
+          steps.creds.outputs.ready == 'true' &&
+          (inputs.environment || 'production') == 'production' &&
+          !inputs.pool_upgrade_action
+        env:
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          ELSA_TAG_DESKTOP: ${{ inputs.elsa_image_tag || vars.TAMMA_ELSA_TAG_DESKTOP || 'sha-65fa001' }}
+          ELSA_TAG_SAAS: ${{ inputs.elsa_image_tag || vars.TAMMA_ELSA_TAG_SAAS || 'sha-65fa001' }}
+        run: |
+          set -euo pipefail
+          if [ "$ELSA_TAG_DESKTOP $ELSA_TAG_SAAS" = "sha-65fa001 sha-65fa001" ]; then
+            echo "No pool needs the relay."; exit 0
+          fi
+          status=0
+          bash deploy/lite/newest-is-active.sh tamma-brain-lite -- npx --yes wrangler@4.169.1 || status=$?
+          # 3: Cloudflare could not be read; the step that sets the key decides.
+          [ "$status" = 3 ] || exit "$status"
 
       - name: Validate inputs and deploy via SSH
         if: steps.creds.outputs.ready == 'true'
@@ -410,9 +447,19 @@ jobs:
             exit "$UPGRADE_STATUS"
           fi
 
-          # Check the single server-wide deploy lock early before staging or relay work.
-          ssh "${SSH_OPTS[@]}" "$TARGET" 'mkdir -p /opt/tamma-brain/upgrade-state && chmod 700 /opt/tamma-brain/upgrade-state && exec 9>/opt/tamma-brain/upgrade-state/deploy.lock && flock -n 9' \
-            || { echo "::error title=Cell move in progress::a cell move is running, start this deploy again afterwards"; exit 1; }
+          # Wait up to 15 minutes (shared budget across early check and REMOTE_DEPLOY) for
+          # deploy.lock so a normal deploy rides out a nightly backup instead of failing immediately.
+          # Exit 75 specifically signals a held lock; any other non-zero exit is an SSH or host error.
+          DEPLOY_LOCK_DEADLINE=$(( $(date +%s) + 900 ))
+          LOCK_RC=0
+          ssh "${SSH_OPTS[@]}" "$TARGET" 'set -e; mkdir -p /opt/tamma-brain/upgrade-state; chmod 700 /opt/tamma-brain/upgrade-state; exec 9>/opt/tamma-brain/upgrade-state/deploy.lock; flock -w 900 9 || exit 75' || LOCK_RC=$?
+          if [ "$LOCK_RC" -eq 75 ]; then
+            echo "::error title=Deploy locked::Another deploy, backup, or cell move is still running after waiting up to 15 minutes; start this deploy again afterwards." >&2
+            exit 75
+          elif [ "$LOCK_RC" -ne 0 ]; then
+            echo "::error title=Deploy lock SSH failed::Could not acquire deploy.lock over SSH (exit ${LOCK_RC}); check host connectivity and permissions." >&2
+            exit "$LOCK_RC"
+          fi
 
           # Upload ALL deploy files to a per-run staging folder; copied into
           # /opt/tamma-brain/deploy only AFTER deploy.lock is held inside REMOTE_DEPLOY.
@@ -579,13 +626,13 @@ jobs:
           fi
 
           # Pull, roll out, and verify /readyz locally over loopback.
-          # Takes the single server-wide deploy lock (non-blocking) BEFORE reading or
-          # writing shared deploy state; if a whole-pool move holds it, stops at once
-          # and changes nothing. An unfinished move whose process is gone still leaves
-          # that pool (settings, DB, forwarder, cells) untouched and skips relay-key
-          # retirement.
+          # Takes the single server-wide deploy lock (bounded by the remaining 15-minute
+          # wait budget) BEFORE reading or writing shared deploy state; if a backup or
+          # whole-pool move still holds it past the wait, stops and changes nothing.
+          DEPLOY_LOCK_REM=$(( DEPLOY_LOCK_DEADLINE - $(date +%s) ))
+          if [ "$DEPLOY_LOCK_REM" -lt 0 ]; then DEPLOY_LOCK_REM=0; fi
           DEPLOY_STATUS=0
-          ssh "${SSH_OPTS[@]}" "$TARGET" "STAGE_DIR='$STAGE_DIR' USE_TUNNEL='$USE_TUNNEL' CELLS='$CELLS' SAVED_ELSA_TAG_DESKTOP='$SAVED_ELSA_TAG_DESKTOP' SAVED_ELSA_TAG_SAAS='$SAVED_ELSA_TAG_SAAS' PAUSED_RUNS_UPLOADED='$PAUSED_RUNS_UPLOADED' bash -s" <<'REMOTE_DEPLOY' || DEPLOY_STATUS=$?
+          ssh "${SSH_OPTS[@]}" "$TARGET" "STAGE_DIR='$STAGE_DIR' USE_TUNNEL='$USE_TUNNEL' CELLS='$CELLS' SAVED_ELSA_TAG_DESKTOP='$SAVED_ELSA_TAG_DESKTOP' SAVED_ELSA_TAG_SAAS='$SAVED_ELSA_TAG_SAAS' DEPLOY_LOCK_REM='$DEPLOY_LOCK_REM' PAUSED_RUNS_UPLOADED='$PAUSED_RUNS_UPLOADED' bash -s" <<'REMOTE_DEPLOY' || DEPLOY_STATUS=$?
           set -euo pipefail
           trap 'if [ -n "${STAGE_DIR:-}" ] && [[ "$STAGE_DIR" == /opt/tamma-brain/deploy/.stage-* ]]; then rm -rf "$STAGE_DIR"; fi' EXIT
           cd /opt/tamma-brain/deploy
@@ -593,9 +640,14 @@ jobs:
           STATE_DIR=/opt/tamma-brain/upgrade-state
           mkdir -p "$STATE_DIR" && chmod 700 "$STATE_DIR"
           exec 9>"${STATE_DIR}/deploy.lock"
-          if ! flock -n 9; then
-            echo "::error title=Cell move in progress::a cell move is running, start this deploy again afterwards" >&2
-            exit 1
+          if [ "${DEPLOY_LOCK_REM:-0}" -gt 0 ]; then
+            if ! flock -w "$DEPLOY_LOCK_REM" 9; then
+              echo "::error title=Deploy locked::Another deploy, backup, or cell move is still running after waiting up to 15 minutes; start this deploy again afterwards." >&2
+              exit 75
+            fi
+          elif ! flock -n 9; then
+            echo "::error title=Deploy locked::Another deploy, backup, or cell move is still running after waiting up to 15 minutes; start this deploy again afterwards." >&2
+            exit 75
           fi
 
           # Install staged files into shared /opt/tamma-brain/deploy only while holding deploy.lock.
@@ -639,8 +691,8 @@ jobs:
 
           # Start Cloudflare Tunnel early (public image) so edge connectivity is live immediately.
           if [ "$USE_TUNNEL" = "true" ]; then
-            docker compose -f docker-compose.cells.yml --profile tunnel pull cloudflared
-            docker compose -f docker-compose.cells.yml --profile tunnel up -d --no-deps cloudflared
+            timeout -k 10 300 docker compose -f docker-compose.cells.yml --profile tunnel pull cloudflared
+            timeout -k 10 120 docker compose -f docker-compose.cells.yml --profile tunnel up --pull never -d --no-deps cloudflared
           fi
 
           # Only touch pools not left out by an unfinished move (DB, forwarder, cells).
@@ -660,13 +712,19 @@ jobs:
 
           PULL_SVCS=(redis redis-aof-compactor "${DB_SVCS[@]}" gateway)
           for pool in "${FLOWS_ON[@]}"; do PULL_SVCS+=("flow-store-$pool"); done
-          for entry in $CELLS; do PULL_SVCS+=("${entry%%=*}"); done
-          docker compose -f docker-compose.cells.yml "${PROFILES[@]}" pull "${PULL_SVCS[@]}"
+          timeout -k 10 600 docker compose -f docker-compose.cells.yml "${PROFILES[@]}" pull "${PULL_SVCS[@]}"
+          # A cell image that is here is not pulled again: apply-pool-pins.sh has checked that it is
+          # the one the pool runs, and a tag that was published again must not replace it.
+          CELL_SVCS=()
+          for entry in $CELLS; do CELL_SVCS+=("${entry%%=*}"); done
+          if [ "${#CELL_SVCS[@]}" -gt 0 ]; then
+            timeout -k 10 600 docker compose -f docker-compose.cells.yml "${PROFILES[@]}" pull --policy missing "${CELL_SVCS[@]}"
+          fi
 
           # Before the cells, which read the store as they start. Stops here if
           # a forwarder does not find the store's address.
           for pool in "${FLOWS_ON[@]}"; do
-            docker compose -f docker-compose.cells.yml "${PROFILES[@]}" up -d --no-deps --wait --wait-timeout 60 "flow-store-$pool"
+            timeout -k 10 180 docker compose -f docker-compose.cells.yml "${PROFILES[@]}" up --pull never -d --no-deps --wait --wait-timeout 60 "flow-store-$pool"
           done
 
           # Record the pulled images' digests for GET /version (the gateway
@@ -680,7 +738,7 @@ jobs:
             ref="$(grep -m1 "^${var}=" .env | cut -d= -f2- || true)"
             digest=""
             if [ -n "$ref" ]; then
-              digest="$(docker image inspect --format '{{index .RepoDigests 0}}' "$ref" 2>/dev/null || true)"
+              digest="$(timeout -k 10 30 docker image inspect --format '{{index .RepoDigests 0}}' "$ref" 2>/dev/null || true)"
             fi
             printf '%s\n' "$digest" > "build-info/${name}.tmp"
             chmod 0644 "build-info/${name}.tmp"
@@ -749,8 +807,11 @@ jobs:
 
           # Bring up shared stores, non-skipped databases, and the gateway first,
           # without touching the cells or removing orphans yet.
-          docker compose -f docker-compose.cells.yml "${PROFILES[@]}" up -d --wait --wait-timeout 60 \
-            redis redis-aof-compactor "${DB_SVCS[@]}" gateway
+          if ! timeout -k 10 600 docker compose -f docker-compose.cells.yml "${PROFILES[@]}" up --pull never -d --wait --wait-timeout 60 \
+            redis redis-aof-compactor "${DB_SVCS[@]}" gateway; then
+            timeout -k 10 30 docker compose -f docker-compose.cells.yml "${PROFILES[@]}" ps || true
+            exit 1
+          fi
 
           # Roll cells one by one within each pool using `up -d -t 60 --wait`
           # (no `--no-deps`, so Compose < 2.29.3 keeps the same config hash):
@@ -781,10 +842,13 @@ jobs:
           # Remove any orphaned containers without recreating or starting any cell
           # (gateway has no depends_on, so omitting --no-deps never pulls cells in
           # and keeps gateway's config hash identical across Compose versions).
-          docker compose -f docker-compose.cells.yml "${PROFILES[@]}" up -d --remove-orphans --wait --wait-timeout 60 gateway
+          if ! timeout -k 10 600 docker compose -f docker-compose.cells.yml "${PROFILES[@]}" up --pull never -d --remove-orphans --wait --wait-timeout 60 gateway; then
+            timeout -k 10 30 docker compose -f docker-compose.cells.yml "${PROFILES[@]}" ps || true
+            exit 1
+          fi
 
           for pool in "${FLOWS_OFF[@]}"; do
-            docker compose -f docker-compose.cells.yml --profile "flows-$pool" rm -sf "flow-store-$pool"
+            timeout -k 10 60 docker compose -f docker-compose.cells.yml --profile "flows-$pool" rm -sf "flow-store-$pool"
           done
 
           # Wait up to 60s for /readyz to report status=ready and redis_ok=true.
@@ -868,6 +932,9 @@ jobs:
           done
 
           if [ "$DEPLOY_STATUS" -ne 0 ]; then
+            if [ "$DEPLOY_STATUS" -eq 255 ]; then
+              echo "::error title=Deploy SSH failed::SSH connection to host failed during deploy (exit 255)." >&2
+            fi
             if [ -n "$ROWS" ]; then
               printf '%s\n' "$ROWS" | bash deploy/hetzner/cell-health-check.sh "${CELL_LIST[@]}" || true
             fi
@@ -928,6 +995,7 @@ jobs:
           UNEXPECTED_RUNS_PER_POOL="${UNEXPECTED_RUNS_PER_POOL%s}"
           [[ "$UNEXPECTED_RUNS_PER_POOL" =~ ^[1-9][0-9]{0,2}$ ]] || UNEXPECTED_RUNS_PER_POOL=20
           report_deadline=$(( SECONDS + UNEXPECTED_RUNS_BUDGET ))
+          unexp_err="$(mktemp)"
           for pool in desktop saas; do
             if [[ " ${CELLS} " != *"=${pool}"* ]]; then
               echo "unexpected runs (non-brain): $pool unknown"
@@ -960,7 +1028,7 @@ jobs:
             out=""
             out="$(timeout --kill-after=5s "${pool_to}s" ssh -o ConnectTimeout="${ssh_ct}" "${SSH_OPTS[@]}" "$TARGET" \
               "left=\$(( ${expires_at} - \$(date +%s) - 2 )); if [ \$left -gt ${remote_to} ]; then left=${remote_to}; fi; [ \$left -ge 1 ] || exit 75; inner=1; if [ \$left -gt 3 ]; then inner=\$(( left - 2 )); fi; exec timeout --kill-after=2s \${left}s bash -c 'cd /opt/tamma-brain/deploy && mkdir -p /opt/tamma-brain/upgrade-state && chmod 700 /opt/tamma-brain/upgrade-state && exec 9>/opt/tamma-brain/upgrade-state/deploy.lock && flock -n 9 || exit 75; [ ! -e \"/opt/tamma-brain/upgrade-state/move-\$1.env\" ] || exit 75; UNEXPECTED_RUNS_TIMEOUT=\"\$2\" bash -s -- docker-compose.cells.yml \"\$1\" 9>&-' _ '$pool' \${inner}s" \
-              < deploy/hetzner/unexpected-runs.sh 2>/dev/null)" || rc=$?
+              < deploy/hetzner/unexpected-runs.sh 2>"$unexp_err")" || rc=$?
             POOL="$pool" SSH_RC="$rc" UNEXP_OUT="$out" UNEXP_SRC="deploy/hetzner/unexpected-runs.sh" python3 - <<'PY' || {
           import os, re, sys
 
@@ -1061,7 +1129,10 @@ jobs:
               echo "unexpected runs (non-brain): $pool unknown"
               echo "unexpected runs (disabled-brain): $pool unknown"
             }
+            # Why it is unknown: only one of the script's fixed lines, nothing else from stderr.
+            grep -m1 -xE 'unexpected runs reason: (relay|database|flow list missing|flow list unreadable|runs query)' "$unexp_err" || true
           done
+          rm -f "$unexp_err"
           } || true
 
           # Which `timeout` the host has, and that it ends a command as the reports above

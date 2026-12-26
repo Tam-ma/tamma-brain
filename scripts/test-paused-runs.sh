@@ -205,7 +205,7 @@ expect "a pool that is not a name" '1|2\n' $'paused runs: <invalid> unknown\nrun
 # stops on it.
 wf=".github/workflows/deploy-hetzner.yml"
 count_line="$(grep -nF 'bash paused-runs.sh docker-compose.cells.yml desktop saas </dev/null || true' "$wf" | cut -d: -f1 || true)"
-up_line="$(grep -n 'up -d --remove-orphans --wait' "$wf" | head -n1 | cut -d: -f1 || true)"
+up_line="$(grep -nE 'up( --pull never)? -d --remove-orphans --wait' "$wf" | head -n1 | cut -d: -f1 || true)"
 if [ -z "$count_line" ]; then
   fail "the deploy does not run paused-runs.sh"
 elif [ -z "$up_line" ] || [ "$count_line" -ge "$up_line" ]; then

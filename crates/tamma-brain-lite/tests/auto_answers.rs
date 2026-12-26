@@ -8,7 +8,7 @@ mod common;
 use common::*;
 use serde_json::{json, Value};
 
-fn wait_at_push(s: &Seat<'_>, k: &ClientKeys) -> (Cursor, Value) {
+fn wait_at_push(s: &Seat<'_>, k: &ClientKeys) -> (Cursor, Body) {
     let mut run = at_push(s, k);
     let (kind, r) = run.step(s, action_receipt("push", "needs_approval"));
     assert_eq!(kind, "await_human", "{}", r.body);
@@ -17,13 +17,13 @@ fn wait_at_push(s: &Seat<'_>, k: &ClientKeys) -> (Cursor, Value) {
     for o in wait["options"].as_array().expect("options") {
         assert!(o.get("orchestrator").is_none(), "Lite flags no option: {o}");
         // The yes says so; every other option has no `approves` at all.
-        let yes = (o["id"] == "approve").then_some(&Value::Bool(true));
-        assert_eq!(o.get("approves"), yes, "{o}");
+        let yes = (o["id"] == "approve").then_some(true);
+        assert_eq!(o.get("approves").and_then(Body::as_bool), yes, "{o}");
     }
     (run, wait)
 }
 
-fn answer(run: &Cursor, wait: &Value, choice: &str, by: &str) -> Value {
+fn answer(run: &Cursor, wait: &Body, choice: &str, by: &str) -> Value {
     json!({"run_token": run.run_token, "wait_id": wait["wait_id"], "choice": choice, "answered_by": by})
 }
 
@@ -207,7 +207,7 @@ fn one_loop() -> InProcess {
 }
 
 /// Steps on to the review and gets its escalation for a missing verdict.
-fn review_wait(s: &Seat<'_>, run: &mut Cursor) -> Value {
+fn review_wait(s: &Seat<'_>, run: &mut Cursor) -> Body {
     let all = receipt(&["plan", "patch", "test_report", "review"]);
     while run.stage != "look" {
         assert_eq!(run.step(s, all.clone()).0, "execute");

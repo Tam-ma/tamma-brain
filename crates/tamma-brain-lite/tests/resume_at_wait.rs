@@ -14,14 +14,14 @@ fn resume(run: &Cursor) -> Value {
 }
 
 /// The run's wait, as the step that opened it showed it.
-fn wait_of(r: &Resp) -> Value {
+fn wait_of(r: &Resp) -> Body {
     assert_eq!(r.status, 200, "{}", r.body);
     assert_eq!(r.body["decision"]["kind"], "await_human", "{}", r.body);
     r.body["decision"]["body"].clone()
 }
 
 /// A resume at the wait gives back the same wait under the same token.
-fn assert_same_wait(r: &Resp, run: &Cursor, wait: &Value) {
+fn assert_same_wait(r: &Resp, run: &Cursor, wait: &Body) {
     assert!(!r.replay, "a resume is never a replay: {}", r.body);
     assert_eq!(&wait_of(r), wait);
     assert_eq!(r.body["run_token"], run.run_token);
@@ -157,7 +157,7 @@ fn a_resume_of_a_run_not_at_a_wait_gives_back_its_step() {
 }
 
 /// A run of `seat` stopped at a question wait.
-fn at_question(s: &Seat<'_>) -> (Cursor, Value) {
+fn at_question(s: &Seat<'_>) -> (Cursor, Body) {
     let mut run = Cursor::from_start(&s.start_v2("sample-main"));
     let (kind, r) = run.step(s, json!({"status": "blocked", "documents": []}));
     assert_eq!(kind, "await_human", "{}", r.body);

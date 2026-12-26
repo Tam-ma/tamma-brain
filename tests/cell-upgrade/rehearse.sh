@@ -16,9 +16,22 @@ REPO_ROOT="$PWD"
 
 OLD_TAG="${OLD_TAG:-sha-$(git -C "$ELSA_LIVE_DIR" rev-parse --short=7 HEAD 2>/dev/null || echo 6ddd6c0)}"
 NEW_TAG="${NEW_TAG:-sha-$(git -C "$ELSA_NEXT_DIR" rev-parse --short=7 HEAD 2>/dev/null || echo 7b9904a)}"
+NEW2_TAG="${NEW2_TAG:-sha-abcdef2}"
+# Validate image tags against invoke-pool-move.sh before building any images.
+for _t in "$OLD_TAG" "$NEW_TAG" "$NEW2_TAG"; do
+  if ! [[ "$_t" =~ ^(sha-[0-9a-f]{7,40}|[0-9]+\.[0-9]+\.[0-9]+)$ ]]; then
+    echo "::error::Invalid rehearsal image tag '${_t}' (expected sha-<hex> or X.Y.Z)" >&2
+    exit 1
+  fi
+done
+if [ "$NEW2_TAG" = "$OLD_TAG" ] || [ "$NEW2_TAG" = "$NEW_TAG" ]; then
+  echo "::error::NEW2_TAG (${NEW2_TAG}) must be distinct from OLD_TAG and NEW_TAG" >&2
+  exit 1
+fi
 IMAGE_REPO="tamma-elsa"
 OLD_IMAGE="${IMAGE_REPO}:${OLD_TAG}"
 NEW_IMAGE="${IMAGE_REPO}:${NEW_TAG}"
+NEW2_IMAGE="${IMAGE_REPO}:${NEW2_TAG}"
 PROJ="cell-pool-move-$$"
 
 WORK_DIR="$(mktemp -d)"
@@ -28,6 +41,7 @@ STATE_DIR="${WORK_DIR}/upgrade-state"
 SSH_DIR="${WORK_DIR}/ssh"
 BIN_DIR="${WORK_DIR}/bin"
 RUNS_JSON="${WORK_DIR}/runs.json"
+SEED_STATE_JSON="${WORK_DIR}/seed-state.json"
 mkdir -p "${WORK_DIR}/build-info" "$STATE_DIR" "$SSH_DIR" "$BIN_DIR"
 chmod 700 "$WORK_DIR" "$STATE_DIR" "$SSH_DIR"
 touch "${SSH_DIR}/id" "${SSH_DIR}/known_hosts"
@@ -53,7 +67,7 @@ cleanup() {
     echo "=== REHEARSAL FAILED after section '${LAST_SECTION}' (exit $rc) ===" >&2
   fi
   dc down -v --remove-orphans >/dev/null 2>&1 || true
-  docker image rm "$NEW_IMAGE" "$OLD_IMAGE" >/dev/null 2>&1 || true
+  docker image rm "$NEW2_IMAGE" "$NEW_IMAGE" "$OLD_IMAGE" >/dev/null 2>&1 || true
   rm -rf "$WORK_DIR" "$STORE_DIR"
 }
 trap cleanup EXIT
@@ -77,6 +91,64 @@ exec bash -c "$cmd"
 STUB
 chmod +x "${BIN_DIR}/scp" "${BIN_DIR}/ssh"
 
+# Paused docker shim used only at during_stop / during_load kill points so the surviving
+# bounded command is deterministically held under deploy.lock until both exact Deploy locked
+# refusals have been observed, then released.
+REAL_DOCKER="$(command -v docker)"
+REAL_FLOCK="$(command -v flock)"
+BARRIER_BIN="${WORK_DIR}/barrier-bin"
+mkdir -p "$BARRIER_BIN"
+cat > "${BARRIER_BIN}/docker" <<WRAP
+#!/usr/bin/env bash
+REAL_DOCKER="${REAL_DOCKER}"
+if [ -n "\${REHEARSAL_HOLD_KIND:-}" ] && [ -n "\${REHEARSAL_HOLD_RELEASE:-}" ]; then
+  hold=0
+  case "\${REHEARSAL_HOLD_KIND}" in
+    stop)
+      if [[ " \$* " == *" compose "*" stop "* ]] && [ ! -f "\${REHEARSAL_HOLD_RELEASE}" ]; then hold=1; fi ;;
+    load)
+      if [[ " \$* " == *" exec "*" pg_restore "*" -d elsa "* ]] && [ ! -f "\${REHEARSAL_HOLD_RELEASE}" ]; then hold=1; fi ;;
+    backup_dump)
+      if [[ " \$* " == *" exec "*" pg_dump "* ]] && [ ! -f "\${REHEARSAL_HOLD_RELEASE}" ]; then hold=1; fi ;;
+  esac
+  if [ "\$hold" -eq 1 ]; then
+    if [ -n "\${REHEARSAL_HOLD_STARTED:-}" ]; then : > "\${REHEARSAL_HOLD_STARTED}"; fi
+    w_end=\$((SECONDS + 60))
+    while [ ! -f "\${REHEARSAL_HOLD_RELEASE}" ] && [ "\$SECONDS" -lt "\$w_end" ]; do
+      sleep 0.1 </dev/null 9>&-
+    done
+  fi
+fi
+exec "\$REAL_DOCKER" "\$@"
+WRAP
+cat > "${BARRIER_BIN}/flock" <<WRAP
+#!/usr/bin/env bash
+REAL_FLOCK="${REAL_FLOCK}"
+if [ -n "\${REHEARSAL_FLOCK_WAIT_MARKER:-}" ]; then
+  # Prove the real flock actually hits contention before recording the waiting marker.
+  lock_fd="\${*: -1}"
+  if "\$REAL_FLOCK" -n "\$lock_fd"; then
+    "\$REAL_FLOCK" -u "\$lock_fd" || true
+    echo "::error::REHEARSAL_FLOCK_WAIT_MARKER: deploy.lock was NOT held when backup tried to lock" >&2
+    exit 99
+  fi
+  : > "\${REHEARSAL_FLOCK_WAIT_MARKER}"
+fi
+exec "\$REAL_FLOCK" "\$@"
+WRAP
+chmod +x "${BARRIER_BIN}/docker" "${BARRIER_BIN}/flock"
+
+# Direct psql helper: captures stderr so database error text never leaks to public CI output.
+run_rehearsal_psql() {
+  local db_svc="$1"; shift
+  local rc=0
+  dc exec -T "$db_svc" psql -X -q -v ON_ERROR_STOP=1 -U elsa -d elsa "$@" 2>/dev/null || rc=$?
+  if [ "$rc" -ne 0 ]; then
+    echo "::error::direct psql query on ${db_svc} failed (exit ${rc})" >&2
+    return "$rc"
+  fi
+}
+
 # 1. Build gateway + relay binaries and released cell image.
 if [ -z "${TAMMA_BRAIN_SERVER_BIN:-}" ] || [ -z "${CELL_CONTRACT_RELAY_BIN:-}" ]; then
   cargo build --release -p tamma-brain-server
@@ -89,13 +161,13 @@ export CELL_CONTRACT_STORE_DIR="$STORE_DIR"
 export FLOWS_CHANNEL=production
 export CLOSED_POOL_HOLD_SECONDS="${CLOSED_POOL_HOLD_SECONDS:-45}"
 
-store_key="$("$CELL_CONTRACT_RELAY_BIN" build \
-  --flows tests/cell-contract/flows \
-  --out "$STORE_DIR" \
-  --channel "$FLOWS_CHANNEL" \
-  --disable research \
-  --prompts tests/cell-contract/prompts \
-  --max-engine 25)"
+store_key="$(python3 tests/cell-upgrade/seed.py build-store \
+  "$CELL_CONTRACT_RELAY_BIN" \
+  tests/cell-contract/flows \
+  tests/cell-contract/prompts \
+  "$STORE_DIR" \
+  "$FLOWS_CHANNEL" \
+  25)"
 chmod -R a+rX "$STORE_DIR"
 
 docker build -q -t "$OLD_IMAGE" \
@@ -109,6 +181,12 @@ docker build -q -t "$NEW_IMAGE" \
 old_img_id="$(docker image inspect --format '{{.Id}}' "$OLD_IMAGE")"
 new_img_id="$(docker image inspect --format '{{.Id}}' "$NEW_IMAGE")"
 [ "$old_img_id" != "$new_img_id" ] || { echo "::error::OLD_IMAGE and NEW_IMAGE must be distinct builds" >&2; exit 1; }
+printf 'FROM %s\nLABEL rehearsal.step=next2\n' "$NEW_IMAGE" | docker build -q -t "$NEW2_IMAGE" - >/dev/null
+new2_img_id="$(docker image inspect --format '{{.Id}}' "$NEW2_IMAGE")"
+if [ "$new2_img_id" = "$old_img_id" ] || [ "$new2_img_id" = "$new_img_id" ]; then
+  echo "::error::NEW2_IMAGE must be distinct from OLD_IMAGE and NEW_IMAGE" >&2
+  exit 1
+fi
 
 git fetch -q --depth=1 origin main 2>/dev/null || true
 if git cat-file -e origin/main:deploy/docker-compose.cells.yml 2>/dev/null; then
@@ -212,9 +290,9 @@ check_resume_env() {
 }
 for c in desktop-cell-1 desktop-cell-2 saas-cell-1 saas-cell-2; do check_resume_env "$c" ""; done
 # Proof on real Elsa DB: print KeyValuePairs column names and whether flow-index row exists (no values).
-kv_cols="$(dc exec -T elsa-desktop-db psql -X -q -t -A -U elsa -d elsa \
+kv_cols="$(run_rehearsal_psql elsa-desktop-db -t -A \
   -c "SELECT string_agg(column_name, ',' ORDER BY ordinal_position) FROM information_schema.columns WHERE table_schema='Elsa' AND table_name='KeyValuePairs';")"
-kv_has="$(dc exec -T elsa-desktop-db psql -X -q -t -A -U elsa -d elsa \
+kv_has="$(run_rehearsal_psql elsa-desktop-db -t -A \
   -c "SELECT CASE WHEN EXISTS (SELECT 1 FROM \"Elsa\".\"KeyValuePairs\" WHERE \"Id\" IN ('tamma:brain-flows:${FLOWS_CHANNEL}:index', 'tamma:brain-flows:test-store:${FLOWS_CHANNEL}:index')) THEN 'yes' ELSE 'no' END;")"
 echo ">>> [proof] Elsa.KeyValuePairs columns=${kv_cols} flow_index_row=${kv_has}"
 [ "$kv_has" = "yes" ] || { echo "::error::flow index row missing in Elsa.KeyValuePairs" >&2; exit 1; }
@@ -223,9 +301,11 @@ section_done "1. booted on main compose, applied new compose: all 4 container ID
 # 2. Seed Desktop runs (step, question, an interrupted resume, fan-out issue cycle,
 #    nested sub-flow, plus restore set) & SaaS live probe.
 python3 tests/cell-upgrade/driver.py seed       "$GATEWAY_URL" "$KEY_DIR" "$RUNS_JSON"
+python3 tests/cell-upgrade/driver.py check-saas "$GATEWAY_URL" "$KEY_DIR" "$RUNS_JSON"
+python3 tests/cell-upgrade/seed.py   seed-runs  "$PROJ" "$WORK_DIR" "$REPO_ROOT" "$RUNS_JSON" "$SEED_STATE_JSON"
 # An interrupted resume: delete its bookmark row from Elsa.Bookmarks while WorkflowInstances stays Suspended.
 resume_run_id="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["interrupted_resume_run"]["run_id"])' "$RUNS_JSON")"
-deleted_bm="$(dc exec -T elsa-desktop-db psql -X -q -t -A -U elsa -d elsa -v run_id="$resume_run_id" <<'SQL' | wc -l | tr -d ' '
+deleted_bm="$(run_rehearsal_psql elsa-desktop-db -t -A -v run_id="$resume_run_id" <<'SQL' | wc -l | tr -d ' '
 DELETE FROM "Elsa"."Bookmarks" b
 USING "Elsa"."WorkflowInstances" w
 WHERE b."WorkflowInstanceId" = w."Id"
@@ -235,13 +315,13 @@ SQL
 )"
 [ "$deleted_bm" -ge 1 ] || { echo "::error::failed to delete bookmark row for interrupted_resume_run" >&2; exit 1; }
 finished_run_id="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["finished_run"]["run_id"])' "$RUNS_JSON")"
-pre_fin_row="$(dc exec -T elsa-desktop-db psql -X -q -t -A -U elsa -d elsa -v run_id="$finished_run_id" <<'SQL'
+pre_fin_row="$(run_rehearsal_psql elsa-desktop-db -t -A -v run_id="$finished_run_id" <<'SQL'
 SELECT COUNT(*) || '|' || COALESCE(MIN("Id"), '') || '|' || COALESCE(MIN("Status"), '') || '|' || COALESCE(MIN("FinishedAt"::text), '')
 FROM "Elsa"."WorkflowInstances" WHERE "CorrelationId" = :'run_id';
 SQL
 )"
 [[ "$pre_fin_row" == 1\|*\|Finished\|* ]] \
-  || { echo "::error::unexpected pre-move finished_run DB row: ${pre_fin_row}" >&2; exit 1; }
+  || { echo "::error::pre-move finished_run DB check failed (unexpected count or status)" >&2; exit 1; }
 python3 tests/cell-upgrade/driver.py verify-before-move "$GATEWAY_URL" "$KEY_DIR" "$RUNS_JSON"
 python3 tests/cell-upgrade/driver.py check-saas         "$GATEWAY_URL" "$KEY_DIR" "$RUNS_JSON"
 section_done "2. seeded desktop runs (incl. interrupted resume, fanout cycle, nested sub-flow), verified baseline responses & SaaS probe"
@@ -282,8 +362,21 @@ kill_pg_at() {
   local point="$1" op_id="$2" action="$3" tag="$4"; shift 4
   local pool="${MOVE_POOL:-desktop}"
   local marker="${WORK_DIR}/kill-marker-${point}"
-  rm -f "$marker"
+  local allowed_kind="" lock_deadline_s=0
+  case "$point" in
+    during_stop) allowed_kind="stop"; lock_deadline_s=$(( ${STOP_TIMEOUT:-60} + 60 + 10 )) ;;
+    during_load) allowed_kind="load"; lock_deadline_s=$(( ${DUMP_TIMEOUT:-300} + 30 + 10 )) ;;
+  esac
+  local hold_started="${WORK_DIR}/hold-started-${point}"
+  local hold_release="${WORK_DIR}/hold-release-${point}"
+  local run_path="$PATH"
+  rm -f "$marker" "$hold_started" "$hold_release"
+  if [ -n "$allowed_kind" ]; then run_path="${BARRIER_BIN}:${PATH}"; fi
   setsid env \
+    PATH="$run_path" \
+    REHEARSAL_HOLD_KIND="$allowed_kind" \
+    REHEARSAL_HOLD_STARTED="$hold_started" \
+    REHEARSAL_HOLD_RELEASE="$hold_release" \
     ADMIN_TOKEN="$ADMIN_TOK" \
     RUN_ATTEMPT="${RUN_ATTEMPT:-1}" \
     RESTORE_MOVE_ID="${RESTORE_MOVE_ID:-}" \
@@ -312,11 +405,13 @@ kill_pg_at() {
 
   local reached=0
   for _ in $(seq 1 600); do
-    if [ -f "$marker" ]; then reached=1; break; fi
+    if [ -f "$marker" ] && { [ -z "$allowed_kind" ] || [ -f "$hold_started" ]; }; then reached=1; break; fi
     kill -0 "$pgid" 2>/dev/null || break
     sleep 0.2
   done
   if [ "$reached" -ne 1 ]; then
+    : > "$hold_release"
+    kill -9 -- "-${pgid}" 2>/dev/null || true
     wait "$pgid" 2>/dev/null || true
     echo "::error::wrapper never reached kill point '${point}'" >&2
     if [ -f "${WORK_DIR}/bg-${point}.log" ]; then
@@ -328,18 +423,22 @@ kill_pg_at() {
 
   # Single server-wide deploy.lock MUST be held while process group is alive.
   if flock -n "${STATE_DIR}/deploy.lock" true 2>/dev/null; then
+    : > "$hold_release"
     kill -9 -- "-${pgid}" 2>/dev/null || true
     echo "::error::deploy.lock was NOT held at kill point '${point}'" >&2
     exit 1
   fi
-  if [ "$point" = "during_stop" ]; then
+  if [ "$point" = "after_stop" ]; then
     local lock_rc=0 dc_before dc_after
     dc_before="$(sha256sum "${WORK_DIR}/docker-compose.cells.yml" | cut -d' ' -f1)"
     RUN_ATTEMPT=2 run_wrapper "$op_id" "$action" "$tag" 0 >/dev/null 2>&1 || lock_rc=$?
     [ "$lock_rc" -ne 0 ] || { kill -9 -- "-${pgid}" 2>/dev/null || true; echo "::error::deploy.lock allowed 2nd move" >&2; exit 1; }
     dc_after="$(sha256sum "${WORK_DIR}/docker-compose.cells.yml" | cut -d' ' -f1)"
-    [ "$dc_before" = "$dc_after" ] && [ ! -d "${WORK_DIR}/.stage-${op_id}-2" ] \
-      || { kill -9 -- "-${pgid}" 2>/dev/null || true; echo "::error::rejected 2nd move modified shared files or left staging dir" >&2; exit 1; }
+    if [ "$dc_before" != "$dc_after" ] || [ -d "${WORK_DIR}/.stage-${op_id}-2" ]; then
+      kill -9 -- "-${pgid}" 2>/dev/null || true
+      echo "::error::rejected 2nd move modified shared files or left staging dir" >&2
+      exit 1
+    fi
 
     # Point 8: normal deploy's lock step while a move holds deploy.lock must stop cleanly
     # with the exact message and leave .env untouched!
@@ -350,13 +449,13 @@ kill_pg_at() {
     nd_out="$(bash -euo pipefail -c '
       exec 9>"$1/deploy.lock"
       if ! flock -n 9; then
-        echo "::error title=Cell move in progress::a cell move is running, start this deploy again afterwards" >&2
+        echo "::error title=Deploy locked::Another deploy, backup, or cell move is still running after waiting up to 15 minutes; start this deploy again afterwards." >&2
         exit 1
       fi
       mv "$2/incoming-lock-test.env" "$2/.env"
     ' _ "$STATE_DIR" "$WORK_DIR" 2>&1)" || nd_rc=$?
     env_after="$(sha256sum "${WORK_DIR}/.env" | cut -d' ' -f1)"
-    if [ "$nd_rc" -eq 0 ] || ! grep -q "a cell move is running, start this deploy again afterwards" <<<"$nd_out" || [ "$env_before" != "$env_after" ]; then
+    if [ "$nd_rc" -eq 0 ] || ! grep -q "Another deploy, backup, or cell move is still running" <<<"$nd_out" || [ "$env_before" != "$env_after" ]; then
       kill -9 -- "-${pgid}" 2>/dev/null || true
       echo "::error::normal deploy lock check failed while move held deploy.lock" >&2; exit 1
     fi
@@ -375,11 +474,164 @@ kill_pg_at() {
     sleep 0.2
   done
   [ "$alive" -eq 0 ] || { echo "::error::process group ${pgid} still has live processes after kill at '${point}'" >&2; exit 1; }
-  flock -n "${STATE_DIR}/deploy.lock" true \
-    || { echo "::error::deploy.lock still held after killing process group at '${point}'" >&2; exit 1; }
+
+  # Verify deploy.lock release. At kill points where a bounded command runs under GNU timeout
+  # with FD 9 kept on purpose (during_stop: compose stop; during_load: pg_restore), the barrier
+  # shim holds that surviving command until BOTH exact Deploy locked refusals are observed;
+  # if deploy.lock is NOT held at first look, FAIL immediately instead of skipping probes.
+  if [ -n "$allowed_kind" ]; then
+    if flock -n "${STATE_DIR}/deploy.lock" true 2>/dev/null; then
+      : > "$hold_release"
+      echo "::error::deploy.lock was NOT held by surviving ${allowed_kind} at first look after killing process group at '${point}'" >&2
+      exit 1
+    fi
+    local holders_out="" holders_rc=0
+    holders_out="$(python3 - "${STATE_DIR}/deploy.lock" "$allowed_kind" <<'PY'
+import os, sys
+lock_path = os.path.realpath(sys.argv[1])
+allowed = sys.argv[2]
+lock_st = os.stat(lock_path)
+my_pid = os.getpid()
+holders = []
+if os.path.isdir("/proc"):
+    for name in os.listdir("/proc"):
+        if not name.isdigit():
+            continue
+        pid = int(name)
+        if pid == my_pid:
+            continue
+        fd_dir = f"/proc/{pid}/fd"
+        try:
+            fds = os.listdir(fd_dir)
+        except OSError:
+            continue
+        holds = False
+        for fd in fds:
+            try:
+                st = os.stat(f"{fd_dir}/{fd}")
+                if st.st_ino == lock_st.st_ino and st.st_dev == lock_st.st_dev:
+                    holds = True
+                    break
+            except OSError:
+                continue
+        if holds:
+            try:
+                cmd = open(f"/proc/{pid}/cmdline", "rb").read().replace(b"\x00", b" ").decode("utf-8", "replace").strip()
+            except OSError:
+                cmd = "<exited>"
+            holders.append((pid, cmd))
+if not holders:
+    print("holders=none")
+    sys.exit(2)
+bad = []
+for pid, cmd in holders:
+    ok = False
+    if allowed == "stop":
+        ok = ("timeout" in cmd and "stop" in cmd) or ("docker" in cmd and "stop" in cmd)
+    elif allowed == "load":
+        ok = ("timeout" in cmd and "pg_restore" in cmd and "-d elsa" in cmd) or ("docker" in cmd and "pg_restore" in cmd and "-d elsa" in cmd)
+    if not ok:
+        bad.append(f"{pid}:{cmd}")
+    print(f"holder pid={pid} cmd={cmd}")
+if bad:
+    print("unexpected=" + "; ".join(bad))
+    sys.exit(2)
+PY
+)" || holders_rc=$?
+    if [ "$holders_rc" -ne 0 ]; then
+      : > "$hold_release"
+      echo "::error::deploy.lock held by unexpected or missing holder after killing process group at '${point}': ${holders_out}" >&2
+      exit 1
+    fi
+    # While the barrier holds the surviving bounded command under deploy.lock, invoke
+    # upgrade-cell-pool.sh directly with valid tag and valid move_id and require Deploy locked.
+    local probe_move_id probe_tag c_upg_log c_rest_log c_upg_pid c_rest_pid c_upg_rc=0 c_rest_rc=0
+    probe_move_id="$(grep -m1 '^MOVE_ID=' "${STATE_DIR}/move-${pool}.env" 2>/dev/null | cut -d= -f2- | tr -d "'" || true)"
+    [ -n "$probe_move_id" ] || probe_move_id="$op_id"
+    probe_tag="${tag:-$NEW_TAG}"
+    c_upg_log="${WORK_DIR}/probe-upg-${point}.log"
+    c_rest_log="${WORK_DIR}/probe-rest-${point}.log"
+    ( printf '%s' "$ADMIN_TOK" | env \
+        OP_ID="$op_id" RUN_ATTEMPT=2 TARGET_IMAGE="${IMAGE_REPO}:${probe_tag}" \
+        GATEWAY_URL="$GATEWAY_URL" STATE_DIR="$STATE_DIR" COMPOSE_PROJECT="$PROJ" \
+        EXTRA_COMPOSE_FILES="$EXTRA_FILES" STUCK_RUNS_SCRIPT="${WORK_DIR}/stuck-runs.sh" \
+        bash "${REPO_ROOT}/deploy/hetzner/upgrade-cell-pool.sh" upgrade \
+          "${WORK_DIR}/docker-compose.cells.yml" --profile shared-stores -- "$pool" \
+        >"$c_upg_log" 2>&1 ) &
+    c_upg_pid=$!
+    ( printf '%s' "$ADMIN_TOK" | env \
+        OP_ID="${op_id}-lock-rest" RUN_ATTEMPT=1 RESTORE_MOVE_ID="$probe_move_id" \
+        GATEWAY_URL="$GATEWAY_URL" STATE_DIR="$STATE_DIR" COMPOSE_PROJECT="$PROJ" \
+        EXTRA_COMPOSE_FILES="$EXTRA_FILES" STUCK_RUNS_SCRIPT="${WORK_DIR}/stuck-runs.sh" \
+        bash "${REPO_ROOT}/deploy/hetzner/upgrade-cell-pool.sh" restore \
+          "${WORK_DIR}/docker-compose.cells.yml" --profile shared-stores -- "$pool" \
+        >"$c_rest_log" 2>&1 ) &
+    c_rest_pid=$!
+    wait "$c_upg_pid" || c_upg_rc=$?
+    wait "$c_rest_pid" || c_rest_rc=$?
+    : > "$hold_release"
+    if [ "$c_upg_rc" -eq 0 ] || ! grep -q '^::error title=Deploy locked::' "$c_upg_log"; then
+      echo "::error::concurrent upgrade probe did not fail with Deploy locked while surviving ${allowed_kind} held deploy.lock at '${point}' (rc=${c_upg_rc})" >&2
+      tail -n 15 "$c_upg_log" >&2 || true
+      exit 1
+    fi
+    if [ "$c_rest_rc" -eq 0 ] || ! grep -q '^::error title=Deploy locked::' "$c_rest_log"; then
+      echo "::error::concurrent restore probe did not fail with Deploy locked while surviving ${allowed_kind} held deploy.lock at '${point}' (rc=${c_rest_rc})" >&2
+      tail -n 15 "$c_rest_log" >&2 || true
+      exit 1
+    fi
+    rm -f "$c_upg_log" "$c_rest_log"
+    local lock_t0=$SECONDS lock_freed=0
+    while [ $((SECONDS - lock_t0)) -le "$lock_deadline_s" ]; do
+      if flock -n "${STATE_DIR}/deploy.lock" true 2>/dev/null; then
+        lock_freed=1; break
+      fi
+      sleep 0.2
+    done
+    if [ "$lock_freed" -ne 1 ]; then
+      echo "::error::deploy.lock remained held past ${lock_deadline_s}s limit at '${point}' (${holders_out})" >&2
+      exit 1
+    fi
+    echo ">>> [kill_pg_at:${point}] surviving bounded ${allowed_kind} held deploy.lock behind barrier, refused concurrent upgrade/restore, released in $((SECONDS - lock_t0))s (limit ${lock_deadline_s}s)"
+  elif ! flock -n "${STATE_DIR}/deploy.lock" true 2>/dev/null; then
+    echo "::error::deploy.lock remained held after killing process group at '${point}'" >&2
+    exit 1
+  fi
   if [ "$pool" = "desktop" ]; then
     python3 tests/cell-upgrade/driver.py check-saas "$GATEWAY_URL" "$KEY_DIR" "$RUNS_JSON"
   fi
+}
+
+# A failure while the pool is closed and no new cell has started: the script opens it again itself
+# on its previous image, proven by container image ID.
+assert_went_back() {
+  local what="$1" out="$2" want_img_id="$3" c cid got_img
+  if ! grep -q "Pool 'desktop' is OPEN again on its old image; nothing was changed" <<<"$out" || [ -f "${STATE_DIR}/move-desktop.env" ]; then
+    echo "::error::${what}: the pool was not opened again" >&2; exit 1
+  fi
+  for c in desktop-cell-1 desktop-cell-2; do
+    cid="$(dc ps -q "$c" | head -n1)"
+    if [ -z "$cid" ] || [ "$(docker inspect --format '{{.State.Health.Status}}' "$cid")" != "healthy" ]; then
+      echo "::error::${what}: ${c} is not healthy" >&2
+      exit 1
+    fi
+    got_img="$(docker inspect --format '{{.Image}}' "$cid")"
+    [ "$got_img" = "$want_img_id" ] \
+      || { echo "::error::${what}: ${c} runs image ${got_img}, want ${want_img_id}" >&2; exit 1; }
+  done
+  python3 tests/cell-upgrade/driver.py check-pool-open "$GATEWAY_URL" "$KEY_DIR"
+}
+
+# Terminate a cell container with SIGKILL directly (never SIGTERM) and assert exit code 137.
+kill_cell_unclean() {
+  local svc="$1" cid st
+  cid="$(dc ps -q "$svc" | head -n1)"
+  [ -n "$cid" ] || { echo "::error::kill_cell_unclean: ${svc} is not running" >&2; exit 1; }
+  docker kill -s KILL "$cid" >/dev/null
+  docker wait "$cid" >/dev/null
+  st="$(docker inspect --format '{{.State.Status}} {{.State.ExitCode}}' "$cid")"
+  [ "$st" = "exited 137" ] \
+    || { echo "::error::kill_cell_unclean: ${svc} ended as '${st}', want 'exited 137'" >&2; exit 1; }
 }
 
 # 3. Point 6: Named unfinished-move restore drills (OLD -> NEW interrupted BEFORE reopening,
@@ -408,10 +660,10 @@ fi
 section_done "3b. restore kill #2 during_load: PGID & lock gone, upgrade refused, SaaS OK"
 
 kill_pg_at "after_one_started" "$OP_REST" restore "" RESTORE_MOVE_ID="$OP_PRE_REST"
-dc exec -T elsa-desktop-db psql -X -q -v ON_ERROR_STOP=1 -U elsa -d elsa \
+run_rehearsal_psql elsa-desktop-db \
   -c 'CREATE TABLE _restore_marker (v int); INSERT INTO _restore_marker VALUES (42);' >/dev/null
 kill_pg_at "after_pin" "$OP_REST" restore "" RESTORE_MOVE_ID="$OP_PRE_REST"
-m1="$(dc exec -T elsa-desktop-db psql -X -q -t -A -U elsa -d elsa -c 'SELECT v FROM _restore_marker;')"
+m1="$(run_rehearsal_psql elsa-desktop-db -t -A -c 'SELECT v FROM _restore_marker;')"
 [ "$m1" = "42" ] || { echo "::error::repeated restore after after_one_started dropped DB and lost marker!" >&2; exit 1; }
 section_done "3c. restore kills (after_one_started + after_pin): PHASE=db_done preserved marker row"
 
@@ -422,12 +674,12 @@ dc stop -t 10 desktop-cell-2 >/dev/null
 rest_out="$(RUN_ATTEMPT=2 RESTORE_MOVE_ID="$OP_PRE_REST" run_wrapper "$OP_REST" restore "" 0 2>&1)"
 grep -q "^POOL_MOVE_DONE action=restore pool=desktop tag=${OLD_TAG}$" <<<"$rest_out" \
   || { echo "::error::restore did not finish after after_one_registered kill" >&2; exit 1; }
-m2="$(dc exec -T elsa-desktop-db psql -X -q -t -A -U elsa -d elsa -c 'SELECT v FROM _restore_marker;')"
+m2="$(run_rehearsal_psql elsa-desktop-db -t -A -c 'SELECT v FROM _restore_marker;')"
 [ "$m2" = "42" ] || { echo "::error::repeated restore after after_pin/after_one_registered wiped DB!" >&2; exit 1; }
-dc exec -T elsa-desktop-db psql -X -q -v ON_ERROR_STOP=1 -U elsa -d elsa -c 'DROP TABLE _restore_marker;' >/dev/null
+run_rehearsal_psql elsa-desktop-db -c 'DROP TABLE _restore_marker;' >/dev/null
 check_resume_env desktop-cell-1 ""
 check_resume_env desktop-cell-2 ""
-python3 tests/cell-upgrade/driver.py verify-reopened "$GATEWAY_URL" "$KEY_DIR" "$RUNS_JSON" after-restore
+python3 tests/cell-upgrade/driver.py verify-reopened "$GATEWAY_URL" "$KEY_DIR" "$RUNS_JSON" after-restore "$SEED_STATE_JSON"
 python3 tests/cell-upgrade/driver.py check-saas      "$GATEWAY_URL" "$KEY_DIR" "$RUNS_JSON"
 
 # Point 6: finished move (done-desktop.env only) AND preflight failure followed by restore MUST be refused!
@@ -442,6 +694,58 @@ if [ "$rc" -eq 0 ] || ! grep -q "restore_no_unfinished_move" <<<"$pf_rest"; then
   echo "::error::restore after preflight failure was not refused!" >&2; exit 1
 fi
 section_done "3d. restore finished on real backup (${OLD_TAG}), saved runs advanced, finished & preflight-fail restores refused"
+
+# 3e. Go-back drill (OLD -> NEW): Desktop runs OLD_IMAGE, starts moving to NEW_TAG,
+#     fails with unclean_stop before any new cell starts, and proves by image ID that
+#     both cells run OLD_IMAGE again (distinct from NEW_IMAGE).
+kill_pg_at "after_one_offline" "rehearsal-unclean-old-to-new" upgrade "$NEW_TAG"
+kill_cell_unclean desktop-cell-1
+rc=0; unc_out="$(run_wrapper "rehearsal-unclean-old-to-new" upgrade "$NEW_TAG" 0 2>&1)" || rc=$?
+if [ "$rc" -eq 0 ] || ! grep -q "unclean_stop" <<<"$unc_out"; then
+  if [ "$rc" -eq 0 ]; then
+    echo "::error::unclean stop (OLD->NEW) unexpectedly succeeded (rc=0)" >&2
+  else
+    echo "::error::unclean stop (OLD->NEW) failed without unclean_stop (rc=${rc})" >&2
+  fi
+  echo "--- last 25 lines of move output ---" >&2
+  tail -n 25 <<<"$unc_out" >&2
+  exit 1
+fi
+extract_timing() {
+  local pool="$1" action="$2" out="$3" line
+  line="$(grep -m1 -E "^>>> \[${pool}\] pool closed duration \(${action}\): [0-9]+s \(drain=[0-9]+s stop=[0-9]+s backup=[0-9]+s check=[0-9]+s db=[0-9]+s start_health=[0-9]+s stuck=[0-9]+s reopen=[0-9]+s\); the gateway holds requests up to 45s while closed unless waiter limits are reached$" <<<"$out" || true)"
+  [ -n "$line" ] || { echo "::error::missing per-phase closed duration line for ${pool} ${action}" >&2; exit 1; }
+  echo "$line"
+}
+total_of() { sed -nE 's/^>>> \[[^]]+\] pool closed duration \([^)]+\): ([0-9]+)s .*/\1/p' <<<"$1"; }
+
+assert_went_back "unclean stop (OLD->NEW)" "$unc_out" "$old_img_id"
+section_done "3e. OLD->NEW failure before new cells start went back to OLD image (verified by image ID)"
+
+# 3f. Production move order (SaaS first, then Desktop):
+#     clean SaaS OLD->NEW move -> read back (gateway + full-table clone verification) ->
+#     one normal deploy with the SaaS pin protecting SaaS while Desktop stays on OLD_IMAGE.
+saas_first_out="$(MOVE_POOL=saas run_wrapper "rehearsal-saas-first-upg" upgrade "$NEW_TAG" 0 2>&1)"
+grep -q "^POOL_MOVE_DONE action=upgrade pool=saas tag=${NEW_TAG}$" <<<"$saas_first_out" \
+  || { echo "::error::SaaS-first upgrade did not finish with POOL_MOVE_DONE" >&2; exit 1; }
+saas_first_line="$(extract_timing saas upgrade "$saas_first_out")"
+echo "$saas_first_line"
+check_resume_env saas-cell-1 "true"
+check_resume_env saas-cell-2 "true"
+python3 tests/cell-upgrade/driver.py check-saas "$GATEWAY_URL" "$KEY_DIR" "$RUNS_JSON"
+python3 tests/cell-upgrade/seed.py verify-after-move saas "$PROJ" "$WORK_DIR" "$REPO_ROOT" "$GATEWAY_URL" "$KEY_DIR" "$RUNS_JSON" "$SEED_STATE_JSON"
+
+[ -f "${STATE_DIR}/pin-saas.env" ] || { echo "::error::pin-saas.env missing after SaaS-first move" >&2; exit 1; }
+cp "${WORK_DIR}/.env" "${WORK_DIR}/saas-pin-old-gh.env"
+sed -i "s|^TAMMA_ELSA_SAAS_IMAGE=.*|TAMMA_ELSA_SAAS_IMAGE=${OLD_IMAGE}|" "${WORK_DIR}/saas-pin-old-gh.env"
+COMPOSE_PROJECT="$PROJ" SAVED_ELSA_TAG_DESKTOP="$OLD_TAG" SAVED_ELSA_TAG_SAAS="$OLD_TAG" \
+  bash deploy/hetzner/apply-pool-pins.sh "${WORK_DIR}/.env" "${WORK_DIR}/saas-pin-old-gh.env" "$STATE_DIR" "desktop-cell-1=desktop desktop-cell-2=desktop saas-cell-1=saas saas-cell-2=saas" >/dev/null
+grep -q "^TAMMA_ELSA_SAAS_IMAGE=${NEW_IMAGE}$" "${WORK_DIR}/saas-pin-old-gh.env" \
+  || { echo "::error::SaaS pin did not protect against old tag during normal deploy" >&2; exit 1; }
+grep -q "^TAMMA_ELSA_DESKTOP_IMAGE=${OLD_IMAGE}$" "${WORK_DIR}/saas-pin-old-gh.env" \
+  || { echo "::error::normal deploy changed Desktop image while only SaaS had moved" >&2; exit 1; }
+[ -f "${STATE_DIR}/pin-saas.env" ] || { echo "::error::SaaS pin cleared prematurely while saved var was old" >&2; exit 1; }
+section_done "3f. SaaS-first move (OLD->NEW), read back, and normal deploy with SaaS pin"
 
 # 4. Full upgrade kill drills (OLD -> NEW) + Point 7 overdue timer + Point 8 finished-run cell read:
 #    Use a generous rehearsal-only deadline (default 135s) covering 3 kill drills, 2x 10s drain,
@@ -472,7 +776,7 @@ timer_exp_ms="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))[
   || { echo "::error::timer deadline (${timer_exp_ms}) already passed before old containers stopped (${stop_confirmed_ms})!" >&2; exit 1; }
 check_timer_stopped_db() {
   local phase_lbl="$1" row
-  row="$(dc exec -T elsa-desktop-db psql -X -q -t -A -U elsa -d elsa -v run_id="$timer_run_id" <<'SQL'
+  row="$(run_rehearsal_psql elsa-desktop-db -t -A -v run_id="$timer_run_id" <<'SQL'
 SELECT COUNT(DISTINCT w."Id") || '|' || COALESCE(MIN(w."Status"), '') || '|' ||
        COALESCE(MIN(w."FinishedAt"::text), 'NULL') || '|' ||
        COUNT(b."Id") FILTER (WHERE b."Name" = 'Elsa.Delay')
@@ -482,7 +786,7 @@ WHERE w."CorrelationId" = :'run_id';
 SQL
 )"
   [ "$row" = "1|Running|NULL|1" ] \
-    || { echo "::error::[timer ${phase_lbl}] expected '1|Running|NULL|1' (1 unfinished run + 1 Elsa.Delay bookmark), got '${row}'" >&2; exit 1; }
+    || { echo "::error::[timer ${phase_lbl}] timer_run stopped-DB check did not match expected running/bookmark state" >&2; exit 1; }
 }
 check_timer_stopped_db "before-deadline"
 after_before_query_ms="$(python3 -c 'import time; print(int(time.time()*1000))')"
@@ -494,7 +798,7 @@ python3 -c 'import sys,time; rem=(int(sys.argv[1])+2000-int(time.time()*1000))/1
 check_timer_stopped_db "after-deadline-still-stopped"
 cp "${WORK_DIR}/.env" "${WORK_DIR}/incoming.env"
 sed -i "s|^TAMMA_ELSA_DESKTOP_IMAGE=.*|TAMMA_ELSA_DESKTOP_IMAGE=${NEW_IMAGE}|" "${WORK_DIR}/incoming.env"
-filt_err="$(bash deploy/hetzner/apply-pool-pins.sh "${WORK_DIR}/.env" "${WORK_DIR}/incoming.env" "$STATE_DIR" \
+filt_err="$(COMPOSE_PROJECT="$PROJ" bash deploy/hetzner/apply-pool-pins.sh "${WORK_DIR}/.env" "${WORK_DIR}/incoming.env" "$STATE_DIR" \
   "desktop-cell-1=desktop desktop-cell-2=desktop saas-cell-1=saas saas-cell-2=saas" 2>&1 >/dev/null || true)"
 grep -q "unfinished whole-pool move" <<<"$filt_err" || { echo "::error::normal deploy did not skip unfinished move" >&2; exit 1; }
 section_done "4b. upgrade kill #2 during_stop: both old cells stopped, timer verified before & after deadline while stopped, 6-endpoint 503"
@@ -522,8 +826,10 @@ fi
 section_done "4d2. kill after_one_registered on desktop: restore refused (reopening_locked) & saas refused"
 
 kill_pg_at "before_final_line" "$OP_UPG" upgrade "$NEW_TAG"
-[ ! -f "${STATE_DIR}/move-desktop.env" ] && [ -f "${STATE_DIR}/done-desktop.env" ] \
-  || { echo "::error::expected done-desktop.env after before_final_line kill" >&2; exit 1; }
+if [ -f "${STATE_DIR}/move-desktop.env" ] || [ ! -f "${STATE_DIR}/done-desktop.env" ]; then
+  echo "::error::expected done-desktop.env after before_final_line kill" >&2
+  exit 1
+fi
 
 # Re-run with the SAME OP_ID as attempt 2: done file prints final line and does nothing!
 idem_out="$(RUN_ATTEMPT=2 run_wrapper "$OP_UPG" upgrade "$NEW_TAG" 0 2>&1)"
@@ -537,12 +843,12 @@ fi
 
 check_resume_env desktop-cell-1 "true"
 check_resume_env desktop-cell-2 "true"
-check_resume_env saas-cell-1    ""
-check_resume_env saas-cell-2    ""
+check_resume_env saas-cell-1    "true"
+check_resume_env saas-cell-2    "true"
 
 # Point 7 (part 2): read /v1/workflows/events FIRST (WITHOUT /continue!) and verify DB state.
 python3 tests/cell-upgrade/driver.py verify-timer "$GATEWAY_URL" "$KEY_DIR" "$RUNS_JSON" "$stop_confirmed_ms"
-timer_db="$(dc exec -T elsa-desktop-db psql -X -q -t -A -U elsa -d elsa -v run_id="$timer_run_id" <<'SQL'
+timer_db="$(run_rehearsal_psql elsa-desktop-db -t -A -v run_id="$timer_run_id" <<'SQL'
 SELECT COUNT(DISTINCT w."Id") || '|' || COALESCE(MIN(w."Status"), '') || '|' ||
        COALESCE(CAST(FLOOR(EXTRACT(EPOCH FROM MIN(w."FinishedAt")) * 1000) AS bigint)::text, '0') || '|' ||
        COUNT(b."Id")
@@ -553,10 +859,10 @@ SQL
 )"
 IFS='|' read -r t_cnt t_st t_fin_ms t_bms <<<"$timer_db"
 if [ "$t_cnt" != "1" ] || [ "$t_st" != "Finished" ] || [ "$t_bms" != "0" ] || [ "$t_fin_ms" -lt "$stop_confirmed_ms" ]; then
-  echo "::error::timer_run post-move DB check failed: got '${timer_db}' (stop_confirmed_ms=${stop_confirmed_ms})" >&2; exit 1
+  echo "::error::timer_run post-move DB check did not match expected Finished state with 0 bookmarks" >&2; exit 1
 fi
 
-python3 tests/cell-upgrade/driver.py verify-reopened "$GATEWAY_URL" "$KEY_DIR" "$RUNS_JSON" after-move
+python3 tests/cell-upgrade/driver.py verify-reopened "$GATEWAY_URL" "$KEY_DIR" "$RUNS_JSON" after-move "$SEED_STATE_JSON"
 
 # Point 8: prove finished_run read actually hits the upgraded 7b9904a cell (not Redis alone!),
 # returns the exact same instance & complete ending, and nothing new started in Postgres.
@@ -565,14 +871,15 @@ python3 tests/cell-upgrade/driver.py verify-finished-cell "$GATEWAY_URL" "$KEY_D
 ev_hits_after="$(dc logs --no-color desktop-cell-1 desktop-cell-2 2>/dev/null | grep -c 'HTTP POST /internal/brain/v1/workflows/events responded 200' || true)"
 [ "$ev_hits_after" -eq $((ev_hits_before + 1)) ] \
   || { echo "::error::finished_run /events did not hit upgraded desktop cell (before=${ev_hits_before} after=${ev_hits_after})" >&2; exit 1; }
-post_fin_row="$(dc exec -T elsa-desktop-db psql -X -q -t -A -U elsa -d elsa -v run_id="$finished_run_id" <<'SQL'
+post_fin_row="$(run_rehearsal_psql elsa-desktop-db -t -A -v run_id="$finished_run_id" <<'SQL'
 SELECT COUNT(*) || '|' || COALESCE(MIN("Id"), '') || '|' || COALESCE(MIN("Status"), '') || '|' || COALESCE(MIN("FinishedAt"::text), '')
 FROM "Elsa"."WorkflowInstances" WHERE "CorrelationId" = :'run_id';
 SQL
 )"
 [ "$post_fin_row" = "$pre_fin_row" ] \
-  || { echo "::error::finished_run DB row changed after replay/read: before='${pre_fin_row}' after='${post_fin_row}'" >&2; exit 1; }
+  || { echo "::error::post-move finished_run DB check failed (row changed after replay/read)" >&2; exit 1; }
 python3 tests/cell-upgrade/driver.py check-saas      "$GATEWAY_URL" "$KEY_DIR" "$RUNS_JSON"
+python3 tests/cell-upgrade/seed.py verify-after-move desktop "$PROJ" "$WORK_DIR" "$REPO_ROOT" "$GATEWAY_URL" "$KEY_DIR" "$RUNS_JSON" "$SEED_STATE_JSON"
 section_done "4e. upgrade done + idempotency, Point 7 overdue timer (/events first, no /continue), Point 8 finished replay + upgraded-cell hit proof"
 
 # 4f. Explicit check (#167): requests sent while the pool is closed just before reopening
@@ -597,33 +904,27 @@ section_done "4f. closed-pool hold: requests sent before reopen were held and re
 #    - old GitHub var gets overridden by pin
 #    - saved var matching PIN_TAG clears pin; pool-desktop.env persists
 cp "${WORK_DIR}/.env" "${WORK_DIR}/oneoff-gh.env"
-SAVED_ELSA_TAG_DESKTOP="$OLD_TAG" SAVED_ELSA_TAG_SAAS="$OLD_TAG" \
+COMPOSE_PROJECT="$PROJ" SAVED_ELSA_TAG_DESKTOP="$OLD_TAG" SAVED_ELSA_TAG_SAAS="$OLD_TAG" \
   bash deploy/hetzner/apply-pool-pins.sh "${WORK_DIR}/.env" "${WORK_DIR}/oneoff-gh.env" "$STATE_DIR" "desktop-cell-1=desktop saas-cell-1=saas" >/dev/null
 [ -f "${STATE_DIR}/pin-desktop.env" ] || { echo "::error::one-off tag cleared pin while saved var was old" >&2; exit 1; }
 
 cp "${WORK_DIR}/.env" "${WORK_DIR}/old-gh.env"
 sed -i "s|^TAMMA_ELSA_DESKTOP_IMAGE=.*|TAMMA_ELSA_DESKTOP_IMAGE=${OLD_IMAGE}|" "${WORK_DIR}/old-gh.env"
-SAVED_ELSA_TAG_DESKTOP="$OLD_TAG" SAVED_ELSA_TAG_SAAS="$OLD_TAG" \
+COMPOSE_PROJECT="$PROJ" SAVED_ELSA_TAG_DESKTOP="$OLD_TAG" SAVED_ELSA_TAG_SAAS="$OLD_TAG" \
   bash deploy/hetzner/apply-pool-pins.sh "${WORK_DIR}/.env" "${WORK_DIR}/old-gh.env" "$STATE_DIR" "desktop-cell-1=desktop saas-cell-1=saas" >/dev/null
 grep -q "^TAMMA_ELSA_DESKTOP_IMAGE=${NEW_IMAGE}$" "${WORK_DIR}/old-gh.env" || { echo "::error::pin did not protect against old tag" >&2; exit 1; }
 [ -f "${STATE_DIR}/pin-desktop.env" ] || { echo "::error::pin cleared prematurely" >&2; exit 1; }
 
 cp "${WORK_DIR}/.env" "${WORK_DIR}/new-gh.env"
-SAVED_ELSA_TAG_DESKTOP="$NEW_TAG" SAVED_ELSA_TAG_SAAS="$OLD_TAG" \
+COMPOSE_PROJECT="$PROJ" SAVED_ELSA_TAG_DESKTOP="$NEW_TAG" SAVED_ELSA_TAG_SAAS="$NEW_TAG" \
   bash deploy/hetzner/apply-pool-pins.sh "${WORK_DIR}/.env" "${WORK_DIR}/new-gh.env" "$STATE_DIR" "desktop-cell-1=desktop saas-cell-1=saas" >/dev/null
-[ ! -f "${STATE_DIR}/pin-desktop.env" ] || { echo "::error::pin not cleared when saved var matched" >&2; exit 1; }
+[ ! -f "${STATE_DIR}/pin-desktop.env" ] || { echo "::error::pin-desktop not cleared when saved var matched" >&2; exit 1; }
+[ ! -f "${STATE_DIR}/pin-saas.env" ] || { echo "::error::pin-saas not cleared when saved var matched" >&2; exit 1; }
 [ -f "${WORK_DIR}/pool-desktop.env" ] || { echo "::error::pool-desktop.env disappeared" >&2; exit 1; }
-section_done "5. pin kept on one-off tag, protected old tag & cleared when saved var matched"
+[ -f "${WORK_DIR}/pool-saas.env" ] || { echo "::error::pool-saas.env disappeared" >&2; exit 1; }
+section_done "5. pin kept on one-off tag, protected old tag & cleared when saved var matched (desktop & saas)"
 
 # 6. Clean uninterrupted Desktop upgrade timing & unfinished-move restore timing (10s drain).
-extract_timing() {
-  local pool="$1" action="$2" out="$3" line
-  line="$(grep -m1 -E "^>>> \[${pool}\] pool closed duration \(${action}\): [0-9]+s \(drain=[0-9]+s stop=[0-9]+s backup=[0-9]+s check=[0-9]+s db=[0-9]+s start_health=[0-9]+s stuck=[0-9]+s reopen=[0-9]+s\); the gateway holds requests up to 45s while closed unless waiter limits are reached$" <<<"$out" || true)"
-  [ -n "$line" ] || { echo "::error::missing per-phase closed duration line for ${pool} ${action}" >&2; exit 1; }
-  echo "$line"
-}
-total_of() { sed -nE 's/^>>> \[[^]]+\] pool closed duration \([^)]+\): ([0-9]+)s .*/\1/p' <<<"$1"; }
-
 desk_upg_out="$(run_wrapper "rehearsal-time-desk-upg" upgrade "$NEW_TAG" 0 2>&1)"
 desk_upg_line="$(extract_timing desktop upgrade "$desk_upg_out")"
 echo "$desk_upg_line"
@@ -656,17 +957,13 @@ if [ "$rc" -eq 0 ] || ! grep -q "preflight_old_image" <<<"$fresh_stop_out" || [ 
   echo "::error::fresh move with stopped cell was not refused at preflight" >&2; exit 1
 fi
 dc up -d --wait --wait-timeout 120 desktop-cell-1 >/dev/null
-# Resumed move with an uncleanly stopped cell MUST fail closed with unclean_stop until ALLOW_UNCLEAN_STOP=1.
-kill_pg_at "after_one_offline" "rehearsal-unclean" upgrade "$NEW_TAG"
-dc stop -t 0 desktop-cell-1 >/dev/null
-rc=0; unc_out="$(run_wrapper "rehearsal-unclean" upgrade "$NEW_TAG" 0 2>&1)" || rc=$?
-if [ "$rc" -eq 0 ] || ! grep -q "unclean_stop" <<<"$unc_out"; then
-  echo "::error::unclean stop did not fail closed" >&2; exit 1
-fi
-python3 tests/cell-upgrade/driver.py check-pool-offline "$GATEWAY_URL" "$KEY_DIR"
-run_wrapper "rehearsal-unclean" upgrade "$NEW_TAG" 1 >/dev/null
+# Resumed move with an uncleanly stopped cell proceeds when ACCEPT_UNCLEAN_STOP=1.
+# (The go-back path on unclean_stop runs in 3e for OLD -> NEW.)
+kill_pg_at "after_one_offline" "rehearsal-unclean-acc" upgrade "$NEW_TAG"
+kill_cell_unclean desktop-cell-1
+run_wrapper "rehearsal-unclean-acc" upgrade "$NEW_TAG" 1 >/dev/null
 
-dc exec -T elsa-desktop-db psql -X -q -v ON_ERROR_STOP=1 -U elsa -d elsa <<'SQL'
+run_rehearsal_psql elsa-desktop-db <<'SQL'
 CREATE TEMP TABLE _tpl AS SELECT * FROM "Elsa"."WorkflowInstances" LIMIT 1;
 UPDATE _tpl SET
   "Id" = 'drill-stuck-run', "Status" = 'Running', "SubStatus" = 'Suspended',
@@ -686,7 +983,7 @@ grep -q '^stuck runs: desktop unknown$' <<<"$miss_out" || { echo "::error::missi
 section_done "7a. other-pool-closed refusal, unclean-stop, stuck-runs some/unknown, backup retention <=2"
 
 # 7b. Unexpected unfinished runs on Desktop: (a) create-issues, (b) switched-off research child.
-dc exec -T elsa-desktop-db psql -X -q -v ON_ERROR_STOP=1 -U elsa -d elsa <<'SQL'
+run_rehearsal_psql elsa-desktop-db <<'SQL'
 CREATE TEMP TABLE _tpl AS SELECT * FROM "Elsa"."WorkflowInstances" WHERE "Status" = 'Running' LIMIT 1;
 UPDATE _tpl SET "Id" = 'drill-nonbrain-1', "DefinitionId" = 'create-issues', "Status" = 'Running', "SubStatus" = 'Suspended', "ParentWorkflowInstanceId" = NULL;
 INSERT INTO "Elsa"."WorkflowInstances" SELECT * FROM _tpl;
@@ -698,32 +995,45 @@ if [ "$rc" -eq 0 ] || ! grep -q '^unexpected runs (non-brain): desktop some$' <<
    || ! grep -q 'pool_upgrade_accept_unexpected_runs=true' <<<"$unexp_a"; then
   echo "::error::unexpected non-brain drill did not fail closed as expected" >&2; exit 1
 fi
+if ! grep -q "was not closed" <<<"$unexp_a" || [ -f "${STATE_DIR}/move-desktop.env" ]; then
+  echo "::error::unexpected runs found before closing did not refuse the move" >&2; exit 1
+fi
 if grep -q 'drill-nonbrain-1' <<<"$unexp_a"; then
   echo "::error::public log leaked non-brain run ID" >&2; exit 1
 fi
-dc exec -T elsa-desktop-db psql -X -q -v ON_ERROR_STOP=1 -U elsa -d elsa <<'SQL'
-DELETE FROM "Elsa"."WorkflowInstances" WHERE "Id" = 'drill-nonbrain-1';
+run_rehearsal_psql elsa-desktop-db \
+  -c "DELETE FROM \"Elsa\".\"WorkflowInstances\" WHERE \"Id\" = 'drill-nonbrain-1';" >/dev/null
+# (b) appears only once the pool is closed and its cells are stopped.
+# Desktop runs NEW_IMAGE here and moves toward NEW2_TAG (a distinct newer image; OLD_TAG is
+# refused by Q4) so go-back proves NEW -> NEW2 returns to NEW_IMAGE.
+rc=0; prior_ref="$(run_wrapper "rehearsal-prior-old" upgrade "$OLD_TAG" 0 2>&1)" || rc=$?
+if [ "$rc" -eq 0 ] || ! grep -q "upgrade_to_prior_image" <<<"$prior_ref" || ! grep -q "was not closed" <<<"$prior_ref"; then
+  echo "::error::upgrading back to superseded OLD_TAG was not refused at preflight" >&2; exit 1
+fi
+kill_pg_at "after_stop" "rehearsal-unexp-b" upgrade "$NEW2_TAG"
+run_rehearsal_psql elsa-desktop-db <<'SQL'
 CREATE TEMP TABLE _tpl AS SELECT * FROM "Elsa"."WorkflowInstances" WHERE "Status" = 'Running' AND "ParentWorkflowInstanceId" IS NULL LIMIT 1;
 UPDATE _tpl SET "ParentWorkflowInstanceId" = "Id", "Id" = 'drill-disabled-child-1', "DefinitionId" = 'research', "Status" = 'Running', "SubStatus" = 'Suspended';
 INSERT INTO "Elsa"."WorkflowInstances" SELECT * FROM _tpl;
 SQL
-rc=0; unexp_b="$(run_wrapper "rehearsal-unexp-b" upgrade "$NEW_TAG" 0 2>&1)" || rc=$?
+rc=0; unexp_b="$(run_wrapper "rehearsal-unexp-b" upgrade "$NEW2_TAG" 0 2>&1)" || rc=$?
 if [ "$rc" -eq 0 ] || ! grep -q '^unexpected runs (non-brain): desktop none$' <<<"$unexp_b" \
    || ! grep -q '^unexpected runs (disabled-brain): desktop some$' <<<"$unexp_b" \
    || ! grep -q '^unexpected runs (disabled-brain) definitions: desktop research$' <<<"$unexp_b"; then
   echo "::error::unexpected disabled-brain child drill did not fail closed as expected" >&2; exit 1
 fi
+assert_went_back "unexpected runs after closing (NEW->NEW2)" "$unexp_b" "$new_img_id"
 if grep -q 'drill-disabled-child-1' <<<"$unexp_b"; then
   echo "::error::public log leaked disabled-brain run ID" >&2; exit 1
 fi
 unexp_acc="$(run_wrapper "rehearsal-unexp-acc" upgrade "$NEW_TAG" 0 ACCEPT_UNEXPECTED_RUNS=1 2>&1)"
 grep -q "^POOL_MOVE_DONE action=upgrade pool=desktop tag=${NEW_TAG}$" <<<"$unexp_acc" \
   || { echo "::error::explicit ACCEPT_UNEXPECTED_RUNS=1 did not complete upgrade" >&2; exit 1; }
-dc exec -T elsa-desktop-db psql -X -q -v ON_ERROR_STOP=1 -U elsa -d elsa \
+run_rehearsal_psql elsa-desktop-db \
   -c "DELETE FROM \"Elsa\".\"WorkflowInstances\" WHERE \"Id\" = 'drill-disabled-child-1';" >/dev/null
-section_done "7b. desktop unexpected runs: (a) non-brain & (b) switched-off child stopped move, explicit accept continued"
+section_done "7b. desktop unexpected runs: (a) non-brain & (b) switched-off child: refused before closing, went back after closing, explicit accept continued"
 
-# 7c. SaaS pool: clean SaaS upgrade (OLD->NEW) & unfinished-move restore timings FIRST (on a clean DB),
+# 7c. SaaS pool: clean SaaS upgrade & unfinished-move restore timings FIRST (on a clean DB),
 #     then (a) hourly-analytics-rollup drill so the drill row is never restored from an earlier backup!
 saas_upg_out="$(MOVE_POOL=saas run_wrapper "rehearsal-time-saas-upg" upgrade "$NEW_TAG" 0 2>&1)"
 saas_upg_line="$(extract_timing saas upgrade "$saas_upg_out")"
@@ -734,7 +1044,7 @@ saas_rest_line="$(extract_timing saas restore "$saas_rest_out")"
 echo "$saas_rest_line"
 echo "DOWNTIME_SUMMARY pool=saas upgrade=$(total_of "$saas_upg_line")s restore=$(total_of "$saas_rest_line")s (the gateway holds requests up to 45s while closed unless waiter limits are reached)"
 
-dc exec -T elsa-saas-db psql -X -q -v ON_ERROR_STOP=1 -U elsa -d elsa <<'SQL'
+run_rehearsal_psql elsa-saas-db <<'SQL'
 CREATE TEMP TABLE _tpl AS SELECT * FROM "Elsa"."WorkflowInstances" LIMIT 1;
 UPDATE _tpl SET "Id" = 'drill-saas-analytics-1', "DefinitionId" = 'hourly-analytics-rollup', "Status" = 'Running', "SubStatus" = 'Suspended', "ParentWorkflowInstanceId" = NULL;
 INSERT INTO "Elsa"."WorkflowInstances" SELECT * FROM _tpl;
@@ -748,7 +1058,7 @@ fi
 if grep -q 'drill-saas-analytics-1' <<<"$saas_unexp"; then
   echo "::error::public log leaked saas analytics run ID" >&2; exit 1
 fi
-dc exec -T elsa-saas-db psql -X -q -v ON_ERROR_STOP=1 -U elsa -d elsa \
+run_rehearsal_psql elsa-saas-db \
   -c "DELETE FROM \"Elsa\".\"WorkflowInstances\" WHERE \"Id\" = 'drill-saas-analytics-1';" >/dev/null
 MOVE_POOL=saas run_wrapper "rehearsal-saas-unexp" upgrade "$NEW_TAG" 0 >/dev/null
 python3 tests/cell-upgrade/driver.py check-saas "$GATEWAY_URL" "$KEY_DIR" "$RUNS_JSON"
@@ -775,3 +1085,158 @@ fi
 python3 tests/cell-upgrade/driver.py verify-post-empty-survived "$GATEWAY_URL" "$KEY_DIR" "$RUNS_JSON"
 python3 tests/cell-upgrade/driver.py check-saas                 "$GATEWAY_URL" "$KEY_DIR" "$RUNS_JSON"
 section_done "8. reset_empty A killed -> B finished -> fresh run started -> stale retry A refused -> fresh run survived"
+
+# 9. Backup / move lock coordination with real containers, real deploy.lock, and real backup-stores.sh:
+#    (1) backup running (paused at pg_dump barrier) -> move refuses (Deploy locked), backup finishes & is readable;
+#    (2) move running (paused at stop barrier) -> backup waits on flock -w (barrier), then runs & is readable.
+if ! command -v age >/dev/null 2>&1 || ! command -v age-keygen >/dev/null 2>&1; then
+  sudo apt-get update -qq </dev/null >/dev/null
+  sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq age </dev/null >/dev/null
+fi
+bk_key="${WORK_DIR}/backup-rehearsal.key"
+rm -f "$bk_key"
+age-keygen -o "$bk_key" 2>/dev/null
+bk_recip="$(age-keygen -y "$bk_key")"
+
+verify_backup_manifest() {
+  local mf="$1" b_dir p age_cnt dir_cnt
+  age_cnt="$(grep -c '\.age ' "$mf" || true)"
+  if [ "$age_cnt" != "3" ]; then
+    echo "::error::backup manifest did not list 3 encrypted files (got ${age_cnt})" >&2
+    exit 1
+  fi
+  if ! grep -qE '^TAKEN_AT_MS [0-9]{13}$' "$mf"; then
+    echo "::error::backup manifest missing TAKEN_AT_MS line" >&2
+    exit 1
+  fi
+  dir_cnt="$(grep -c '^DIR ' "$mf" || true)"
+  b_dir="$(sed -n 's/^DIR //p' "$mf")"
+  if [ "$dir_cnt" != "1" ] || [ -z "$b_dir" ] || [ ! -d "$b_dir" ]; then
+    echo "::error::backup manifest missing unique output directory (count=${dir_cnt})" >&2
+    exit 1
+  fi
+  for p in desktop saas; do
+    if ! age -d -i "$bk_key" "${b_dir}/elsa-${p}.pgdump.gz.age" \
+      | gunzip -c \
+      | dc exec -T "elsa-${p}-db" pg_restore -f /dev/null >/dev/null; then
+      rm -rf -- "$b_dir"
+      echo "::error::decrypted ${p} backup archive could not be read by pg_restore" >&2
+      exit 1
+    fi
+  done
+  # Read the entire decompressed Redis RDB stream to EOF (no head -c under pipefail).
+  if ! age -d -i "$bk_key" "${b_dir}/redis.rdb.gz.age" \
+    | gunzip -c \
+    | python3 -c 'import sys; d = sys.stdin.buffer.read(); assert d.startswith(b"REDIS"), "bad rdb header"'; then
+    rm -rf -- "$b_dir"
+    echo "::error::decrypted redis backup archive did not start with REDIS header" >&2
+    exit 1
+  fi
+  rm -rf -- "$b_dir"
+}
+
+# 9a: Backup running -> move refuses with Deploy locked -> backup finishes and is readable.
+rm -f "${WORK_DIR}/bk1.started" "${WORK_DIR}/bk1.release" "${WORK_DIR}/bk1.manifest" "${WORK_DIR}/bk1.err"
+env PATH="${BARRIER_BIN}:${PATH}" \
+  AGE_RECIPIENT="$bk_recip" \
+  BACKUP_COMPOSE_PROJECT="$PROJ" \
+  TAMMA_STATE_DIR="$STATE_DIR" \
+  BACKUP_LOCK_WAIT=60 \
+  REHEARSAL_HOLD_KIND="backup_dump" \
+  REHEARSAL_HOLD_STARTED="${WORK_DIR}/bk1.started" \
+  REHEARSAL_HOLD_RELEASE="${WORK_DIR}/bk1.release" \
+  bash deploy/hetzner/backup-stores.sh > "${WORK_DIR}/bk1.manifest" 2> "${WORK_DIR}/bk1.err" &
+bk1_pid=$!
+bk1_ok=0
+for _ in $(seq 1 600); do
+  if [ -f "${WORK_DIR}/bk1.started" ]; then bk1_ok=1; break; fi
+  kill -0 "$bk1_pid" 2>/dev/null || break
+  sleep 0.2
+done
+if [ "$bk1_ok" -ne 1 ]; then
+  : > "${WORK_DIR}/bk1.release"; wait "$bk1_pid" 2>/dev/null || true
+  echo "::error::backup-stores.sh never reached pg_dump barrier in section 9a" >&2
+  tail -n 20 "${WORK_DIR}/bk1.err" >&2 || true
+  exit 1
+fi
+bk1_mv_rc=0; bk1_mv_out="$(run_wrapper "rehearsal-bk1-upg" upgrade "$NEW_TAG" 0 DRAIN_WAIT=0 2>&1)" || bk1_mv_rc=$?
+: > "${WORK_DIR}/bk1.release"
+if [ "$bk1_mv_rc" -eq 0 ] || ! grep -q '^::error title=Deploy locked::' <<<"$bk1_mv_out"; then
+  wait "$bk1_pid" 2>/dev/null || true
+  echo "::error::move was not refused with Deploy locked while backup ran (rc=${bk1_mv_rc})" >&2
+  exit 1
+fi
+bk1_rc=0; wait "$bk1_pid" || bk1_rc=$?
+if [ "$bk1_rc" -ne 0 ]; then
+  echo "::error::backup-stores.sh failed after move refusal in section 9a (rc=${bk1_rc})" >&2
+  tail -n 20 "${WORK_DIR}/bk1.err" >&2 || true
+  exit 1
+fi
+verify_backup_manifest "${WORK_DIR}/bk1.manifest"
+
+# 9b: Move running -> backup waits on deploy.lock -> move finishes -> backup runs and is readable.
+rm -f "${WORK_DIR}/bk2-mv.started" "${WORK_DIR}/bk2-mv.release" "${WORK_DIR}/bk2-mv.log" \
+  "${WORK_DIR}/bk2-flock.waiting" "${WORK_DIR}/bk2.manifest" "${WORK_DIR}/bk2.err"
+run_wrapper "rehearsal-bk2-upg" upgrade "$NEW_TAG" 0 \
+  DRAIN_WAIT=0 \
+  PATH="${BARRIER_BIN}:${PATH}" \
+  REHEARSAL_HOLD_KIND="stop" \
+  REHEARSAL_HOLD_STARTED="${WORK_DIR}/bk2-mv.started" \
+  REHEARSAL_HOLD_RELEASE="${WORK_DIR}/bk2-mv.release" \
+  > "${WORK_DIR}/bk2-mv.log" 2>&1 &
+mv2_pid=$!
+mv2_ok=0
+for _ in $(seq 1 600); do
+  if [ -f "${WORK_DIR}/bk2-mv.started" ]; then mv2_ok=1; break; fi
+  kill -0 "$mv2_pid" 2>/dev/null || break
+  sleep 0.2
+done
+if [ "$mv2_ok" -ne 1 ]; then
+  : > "${WORK_DIR}/bk2-mv.release"; wait "$mv2_pid" 2>/dev/null || true
+  echo "::error::move never reached stop barrier in section 9b" >&2
+  tail -n 25 "${WORK_DIR}/bk2-mv.log" >&2 || true
+  exit 1
+fi
+env PATH="${BARRIER_BIN}:${PATH}" \
+  AGE_RECIPIENT="$bk_recip" \
+  BACKUP_COMPOSE_PROJECT="$PROJ" \
+  TAMMA_STATE_DIR="$STATE_DIR" \
+  BACKUP_LOCK_WAIT=180 \
+  REHEARSAL_FLOCK_WAIT_MARKER="${WORK_DIR}/bk2-flock.waiting" \
+  bash deploy/hetzner/backup-stores.sh > "${WORK_DIR}/bk2.manifest" 2> "${WORK_DIR}/bk2.err" &
+bk2_pid=$!
+bk2_wait_ok=0
+for _ in $(seq 1 300); do
+  if [ -f "${WORK_DIR}/bk2-flock.waiting" ]; then bk2_wait_ok=1; break; fi
+  kill -0 "$bk2_pid" 2>/dev/null || break
+  sleep 0.1
+done
+if [ "$bk2_wait_ok" -ne 1 ] || ! kill -0 "$bk2_pid" 2>/dev/null || [ -s "${WORK_DIR}/bk2.manifest" ]; then
+  : > "${WORK_DIR}/bk2-mv.release"
+  wait "$mv2_pid" 2>/dev/null || true
+  wait "$bk2_pid" 2>/dev/null || true
+  echo "::error::backup did not wait on deploy.lock while move was running in section 9b" >&2
+  tail -n 20 "${WORK_DIR}/bk2.err" >&2 || true
+  exit 1
+fi
+: > "${WORK_DIR}/bk2-mv.release"
+mv2_rc=0; wait "$mv2_pid" || mv2_rc=$?
+bk2_rc=0; wait "$bk2_pid" || bk2_rc=$?
+if [ "$mv2_rc" -ne 0 ]; then
+  echo "::error::move failed after release in section 9b (rc=${mv2_rc})" >&2
+  tail -n 25 "${WORK_DIR}/bk2-mv.log" >&2 || true
+  exit 1
+fi
+if ! grep -q "^POOL_MOVE_DONE action=upgrade pool=desktop tag=${NEW_TAG}$" "${WORK_DIR}/bk2-mv.log"; then
+  echo "::error::move missing POOL_MOVE_DONE in section 9b" >&2
+  tail -n 25 "${WORK_DIR}/bk2-mv.log" >&2 || true
+  exit 1
+fi
+if [ "$bk2_rc" -ne 0 ]; then
+  echo "::error::backup-stores.sh failed after move finished in section 9b (rc=${bk2_rc})" >&2
+  tail -n 20 "${WORK_DIR}/bk2.err" >&2 || true
+  exit 1
+fi
+verify_backup_manifest "${WORK_DIR}/bk2.manifest"
+rm -f "$bk_key"
+section_done "9. backup/move lock coordination: move refused during backup, backup waited for move, both backups readable"
