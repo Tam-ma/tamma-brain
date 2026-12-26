@@ -93,6 +93,13 @@ where
                 None => ApiError::from(r),
             }
         })?;
+        let unread = tamma_brain_protocol::unread_receipt_fields(&bytes);
+        if !unread.is_empty() {
+            tracing::warn!(
+                fields = unread.join(","),
+                "receipt contains unrecognized fields"
+            );
+        }
         Ok(WireJson(v))
     }
 }

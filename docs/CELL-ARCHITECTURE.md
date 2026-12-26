@@ -837,6 +837,9 @@ the gateway (an engine 19 cell sends no `assumptions` and ignores a key it does 
   and `verification` on a receipt, `coding.measured_seq` and a start's `measured_failure` go to
   the cell from any client, and the cell judges them. Their text is never logged
   (`tests/refusal_logs.rs`).
+* A `filed_issue` receipt forwards `number`, `reused` and `doc_location` to the cell. An unusable
+  value counts as absent, and the field is not part of what makes a repeated receipt the same. The
+  gateway logs up to 16 sanitized names of unrecognized receipt fields.
 * When a request ends a dispute, the cell answers a resume with the run's next step
   (`moved_by_resume`), not with the wait or step it was at.
 * A child at `refusal_flow` is one of the two flows, with codes the gateway knows as inputs

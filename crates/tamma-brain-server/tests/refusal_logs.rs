@@ -55,6 +55,8 @@ fn with_fields(code: &str) -> Value {
         "verdict": "upheld", "facts": [{"code": code}, {"code": "command_not_found", "tool_state": "absent",
                                          "tool_sha256": TOOL_CANARY}], "measured_seq": 11, "evidence_sha256": E,
         "allowed_outcomes": [code]});
+    r["future_field"] = json!({"words": CANARY});
+    r[BAD_CANARY] = json!(CANARY);
     r
 }
 
@@ -224,6 +226,10 @@ fn refusal_fields_never_reach_the_log() {
     assert!(
         raw.contains("accepted_open_findings"),
         "a list left out is logged"
+    );
+    assert!(
+        raw.contains("(other),future_field"),
+        "fields left out are logged by name"
     );
     assert!(
         !raw.contains(BAD_CANARY),
