@@ -254,6 +254,9 @@ pub fn validate_receipt(r: &StepReceipt) -> CoreResult<()> {
     if !r.refusals().is_valid() {
         return Err(bad(tamma_brain_protocol::ERROR_INVALID_RECEIPT));
     }
+    if r.checks_absent.len() > tamma_brain_protocol::MAX_CHECKS_ABSENT {
+        return Err(bad(tamma_brain_protocol::CELL_ERROR_INVALID_CHECKS_ABSENT));
+    }
     Ok(())
 }
 
@@ -740,6 +743,63 @@ fn set_flags(c: &mut RunClaims, flags: u8) {
     c.flags = (c.flags & FLAG_PROTOCOL_V2) | flags;
 }
 
+/// Checks among `build`, `lint`, `typecheck` that `stage` asks for and accepts
+/// in `checks_absent` when a project does not define them. `lint` only where the
+/// stage requires `lint_pass`: elsewhere its result decides nothing.
+pub fn stage_accepts_checks_absent(
+    stage: &CompiledStage,
+) -> Vec<tamma_brain_protocol::AbsentCheck> {
+    use tamma_brain_protocol::{AbsentCheck, ExactCall};
+    let mut out = Vec::new();
+    for call in &stage.exact_calls {
+        if let ExactCall::VerifyGate {
+            required_checks, ..
+        } = call
+        {
+            for name in required_checks {
+                if let Some(check) = AbsentCheck::from_check_name(name) {
+                    let decides = check != AbsentCheck::Lint || stage.requires.lint_pass;
+                    if decides && !out.contains(&check) {
+                        out.push(check);
+                    }
+                }
+            }
+        }
+    }
+    if stage.requires.lint_pass && !out.contains(&AbsentCheck::Lint) {
+        out.push(AbsentCheck::Lint);
+    }
+    out
+}
+
+/// Absent-check names both announced on the issued step and accepted on `r`.
+/// A contradictory lint report (`lint_passed: Some(true)` with announced `lint`
+/// absent) returns `lint` alone, so the next brief can name the contradiction;
+/// `lint` is left out when `lint_passed: Some(false)`.
+pub fn accepted_checks_absent(
+    issued_accepts: &[tamma_brain_protocol::AbsentCheck],
+    r: &StepReceipt,
+) -> Vec<tamma_brain_protocol::AbsentCheck> {
+    use tamma_brain_protocol::AbsentCheck;
+    if issued_accepts.is_empty() || r.checks_absent.is_empty() {
+        return Vec::new();
+    }
+    let mut accepted = Vec::new();
+    for check in &r.checks_absent {
+        if issued_accepts.contains(check) && !accepted.contains(check) {
+            accepted.push(*check);
+        }
+    }
+    if accepted.contains(&AbsentCheck::Lint) {
+        match r.lint_passed {
+            Some(true) => return vec![AbsentCheck::Lint],
+            Some(false) => accepted.retain(|c| *c != AbsentCheck::Lint),
+            None => {}
+        }
+    }
+    accepted
+}
+
 /// Classify a receipt against a (non fan-out) stage's requirements.
 ///
 /// `v2` selects the v2 review rule: a missing `review_approved` pauses for an
@@ -747,6 +807,17 @@ fn set_flags(c: &mut RunClaims, flags: u8) {
 /// attempt, retried within the stage budget), since Desktop v0.1.x sends `None`
 /// when no reviewer reported a verdict.
 pub fn classify(stage: &CompiledStage, r: &StepReceipt, v2: bool) -> Outcome {
+    classify_with_accepts(stage, r, v2, &stage_accepts_checks_absent(stage))
+}
+
+/// Classify a receipt using the absent-check names actually announced when the
+/// step was issued.
+pub fn classify_with_accepts(
+    stage: &CompiledStage,
+    r: &StepReceipt,
+    v2: bool,
+    issued_accepts: &[tamma_brain_protocol::AbsentCheck],
+) -> Outcome {
     if stage.kind == StageKind::Deliver {
         return classify_delivery(stage, r);
     }
@@ -761,10 +832,22 @@ pub fn classify(stage: &CompiledStage, r: &StepReceipt, v2: bool) -> Outcome {
         ReceiptStatus::NeedsRevision => revise_or_fail,
         ReceiptStatus::Succeeded => {
             let req = &stage.requires;
-            if (req.tests_pass && r.tests_passed != Some(true))
-                || (req.lint_pass && r.lint_passed != Some(true))
-            {
+            if req.tests_pass && r.tests_passed != Some(true) {
                 return Outcome::Fail;
+            }
+            if req.lint_pass {
+                let lint_absent = issued_accepts.contains(&tamma_brain_protocol::AbsentCheck::Lint)
+                    && r.checks_absent
+                        .contains(&tamma_brain_protocol::AbsentCheck::Lint);
+                // Exactly one of the two: passed, or absent as the step allows.
+                let lint_ok = match r.lint_passed {
+                    Some(true) => !lint_absent,
+                    Some(false) => false,
+                    None => lint_absent,
+                };
+                if !lint_ok {
+                    return Outcome::Fail;
+                }
             }
             if !req.documents.iter().all(|k| {
                 let aliases = req
@@ -956,8 +1039,10 @@ impl Engine {
             tracks_ran: wf.has_forward_reads(),
             sealed_capabilities: 0,
             continued_at_ms: 0,
+            step_accepts_checks_absent: Vec::new(),
         };
-        let directive = self.compile_directive(&pack, &wf, &claims, None, None, now_ms)?;
+        let directive = self.compile_directive(&pack, &wf, &claims, None, &[], None, now_ms)?;
+        claims.step_accepts_checks_absent = directive.extras.accepts_checks_absent.clone();
         mark_ran(&wf, &mut claims);
         Ok(StartRunResponse {
             run_context: None,
@@ -1151,8 +1236,10 @@ impl Engine {
             .checked_add(1)
             .ok_or(CoreError::Conflict("step sequence limit reached"))?;
         next.pending_children.clear();
+        next.step_accepts_checks_absent.clear();
         next.issued_at_ms = now_ms;
 
+        let prior_absent = accepted_checks_absent(&claims.step_accepts_checks_absent, &req.receipt);
         let outcome = if stage.kind == StageKind::Fanout {
             self.fan_in(&claims, stage, &req.receipt, now_ms)?
         } else {
@@ -1166,7 +1253,12 @@ impl Engine {
                     "action_outcome is only valid at a deliver stage".into(),
                 ));
             }
-            classify(stage, &req.receipt, claims.is_v2())
+            classify_with_accepts(
+                stage,
+                &req.receipt,
+                claims.is_v2(),
+                &claims.step_accepts_checks_absent,
+            )
         };
         let (target, reason) = match outcome {
             Outcome::Pass
@@ -1213,7 +1305,16 @@ impl Engine {
                 None => (stage.on_fail, "stage_failed"),
             },
         };
-        self.route(&pack, &wf, next, target, reason, Some(&req.receipt), now_ms)
+        self.route(
+            &pack,
+            &wf,
+            next,
+            target,
+            reason,
+            Some(&req.receipt),
+            &prior_absent,
+            now_ms,
+        )
     }
 
     // -----------------------------------------------------------------------
@@ -1374,7 +1475,7 @@ impl Engine {
 
             return match answer {
                 WaitAnswer::Route(target, why) => {
-                    self.route(&pack, &wf, next, target, why, None, now_ms)
+                    self.route(&pack, &wf, next, target, why, None, &[], now_ms)
                 }
                 WaitAnswer::Abort => {
                     self.terminal(next, &wf, FLAG_ESCALATED, "aborted_by_human", now_ms)
@@ -1383,7 +1484,7 @@ impl Engine {
                 // the brief's human guidance; the Desktop now performs the action.
                 WaitAnswer::RunAction => {
                     next.retry_count = 0;
-                    self.execute(&pack, &wf, next, None, None, now_ms)
+                    self.execute(&pack, &wf, next, None, &[], None, now_ms)
                 }
                 // The budget is spent: the person decides. The run waits; it
                 // does not end.
@@ -1504,7 +1605,7 @@ impl Engine {
             return self.reshow_wait(&claims, &wf, &pw);
         }
         if claims.pending_children.is_empty() {
-            return self.execute(&pack, &wf, claims, None, None, now_ms);
+            return self.execute(&pack, &wf, claims, None, &[], None, now_ms);
         }
         let stage = wf
             .stages
@@ -1524,7 +1625,9 @@ impl Engine {
                 .get(&child.workflow_id)
                 .ok_or(CoreError::InvalidRunToken)?;
             child.expires_at_ms = step_expiry(child_wf, now_ms);
-            let directive = self.compile_directive(&pack, child_wf, &child, None, None, now_ms)?;
+            let directive =
+                self.compile_directive(&pack, child_wf, &child, None, &[], None, now_ms)?;
+            child.step_accepts_checks_absent = directive.extras.accepts_checks_absent.clone();
             spawned.push(SubWorkflowSpawn {
                 child_run_id: child.run_id.to_string(),
                 child_run_token: self.tokens.seal(&child)?,
@@ -1572,7 +1675,7 @@ impl Engine {
         if stage.kind == StageKind::Fanout {
             self.spawn(pack, wf, next, now_ms)
         } else {
-            self.execute(pack, wf, next, None, None, now_ms)
+            self.execute(pack, wf, next, None, &[], None, now_ms)
         }
     }
 
@@ -1586,6 +1689,7 @@ impl Engine {
         target: Target,
         reason: &'static str,
         prior: Option<&StepReceipt>,
+        prior_checks_absent: &[tamma_brain_protocol::AbsentCheck],
         now_ms: u64,
     ) -> CoreResult<Advanced> {
         let r = resolve_route(wf, WaitPlace::of(&next), target, reason)
@@ -1594,7 +1698,15 @@ impl Engine {
         next.stage_idx = r.stage_idx;
         next.retry_count = r.retry_count;
         match r.end {
-            RouteEnd::Execute => self.execute(pack, wf, next, prior, Some(r.reason), now_ms),
+            RouteEnd::Execute => self.execute(
+                pack,
+                wf,
+                next,
+                prior,
+                prior_checks_absent,
+                Some(r.reason),
+                now_ms,
+            ),
             RouteEnd::Spawn => self.spawn(pack, wf, next, now_ms),
             RouteEnd::Complete => self.terminal(next, wf, FLAG_COMPLETED, r.reason, now_ms),
             RouteEnd::Escalate if next.is_v2() => self.await_human(next, wf, r.reason, now_ms),
@@ -1613,18 +1725,28 @@ impl Engine {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn execute(
         &self,
         pack: &CompiledPack,
         wf: &CompiledWorkflow,
         mut next: RunClaims,
         prior: Option<&StepReceipt>,
+        prior_checks_absent: &[tamma_brain_protocol::AbsentCheck],
         transition_reason: Option<&str>,
         now_ms: u64,
     ) -> CoreResult<Advanced> {
         next.expires_at_ms = step_expiry(wf, now_ms);
-        let directive =
-            self.compile_directive(pack, wf, &next, prior, transition_reason, now_ms)?;
+        let directive = self.compile_directive(
+            pack,
+            wf,
+            &next,
+            prior,
+            prior_checks_absent,
+            transition_reason,
+            now_ms,
+        )?;
+        next.step_accepts_checks_absent = directive.extras.accepts_checks_absent.clone();
         mark_ran(wf, &mut next);
         let wm = directive.watermark_id.clone();
         let stage_id = directive.stage_id.clone();
@@ -1672,6 +1794,7 @@ impl Engine {
         };
         let (kind, question, options) = wait_prompt(stage, reason, action_key.as_deref());
         set_flags(&mut next, FLAG_AWAITING_HUMAN);
+        next.step_accepts_checks_absent.clear();
         next.expires_at_ms = wait_expires_at_ms;
         next.pending_wait = Some(PendingWait {
             wait_id: wait_id.clone(),
@@ -1781,6 +1904,7 @@ impl Engine {
         let not_delivered = outcome_flag == FLAG_COMPLETED && reason == "delivery_denied";
         let extra = if not_delivered { FLAG_NOT_DELIVERED } else { 0 };
         set_flags(&mut next, FLAG_TERMINAL | outcome_flag | extra);
+        next.step_accepts_checks_absent.clear();
         next.pending_wait = None;
         // Terminal tokens double as child completion proofs and event cursors:
         // never expire them on wall-clock time.
@@ -1909,8 +2033,11 @@ impl Engine {
                 tracks_ran: child_wf.has_forward_reads(),
                 sealed_capabilities: parent.sealed_capabilities,
                 continued_at_ms: parent.continued_at_ms,
+                step_accepts_checks_absent: Vec::new(),
             };
-            let directive = self.compile_directive(pack, child_wf, &child, None, None, now_ms)?;
+            let directive =
+                self.compile_directive(pack, child_wf, &child, None, &[], None, now_ms)?;
+            child.step_accepts_checks_absent = directive.extras.accepts_checks_absent.clone();
             mark_ran(child_wf, &mut child);
             watermark_ids.push(directive.watermark_id.clone());
             children.push(SubWorkflowSpawn {
@@ -1927,6 +2054,7 @@ impl Engine {
             ids.push(child_id);
         }
         parent.pending_children = ids;
+        parent.step_accepts_checks_absent.clear();
         mark_ran(wf, &mut parent);
         // Parents waiting on long-running children have no expiry deadline.
         parent.expires_at_ms = 0;
@@ -1983,12 +2111,14 @@ impl Engine {
     // Directive compilation
     // -----------------------------------------------------------------------
 
+    #[allow(clippy::too_many_arguments)]
     fn compile_directive(
         &self,
         pack: &CompiledPack,
         wf: &CompiledWorkflow,
         claims: &RunClaims,
         prior: Option<&StepReceipt>,
+        prior_checks_absent: &[tamma_brain_protocol::AbsentCheck],
         transition_reason: Option<&str>,
         now_ms: u64,
     ) -> CoreResult<StepDirective> {
@@ -2006,6 +2136,7 @@ impl Engine {
         let ctx = BriefContext {
             issue: &claims.issue,
             prior,
+            prior_checks_absent,
             attempt: claims.retry_count.saturating_add(1),
             max_attempts,
             user_decisions: &claims.user_decisions,
@@ -2032,6 +2163,15 @@ impl Engine {
         } else {
             None
         };
+        let accepts_checks_absent = stage_accepts_checks_absent(stage);
+        let stage_extras = if accepts_checks_absent.is_empty() {
+            None
+        } else {
+            Some(tamma_brain_protocol::StepExtras {
+                accepts_checks_absent,
+                ..tamma_brain_protocol::StepExtras::NONE
+            })
+        };
         finalize_directive(
             &self.watermark,
             claims,
@@ -2050,7 +2190,7 @@ impl Engine {
                 review_vote: None,
                 labels: labels.as_deref(),
                 reads_stages: &reads_to_send(wf, claims),
-                extras: &NO_EXTRAS,
+                extras: stage_extras.as_ref().unwrap_or(&NO_EXTRAS),
                 prompt_head,
             },
             now_ms,

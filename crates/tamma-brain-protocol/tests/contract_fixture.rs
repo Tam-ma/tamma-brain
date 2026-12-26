@@ -124,6 +124,7 @@ fn step_keys_match_the_type_and_the_fixture() {
         "read_only",
         "refusal",
         "accepts_action_outcomes",
+        "accepts_checks_absent",
     ] {
         fullest.insert(later.into());
     }
@@ -254,6 +255,9 @@ impl Seen {
         if let Some(p) = &x.pass {
             self.add("seats_pass", p);
         }
+        for c in &x.accepts_checks_absent {
+            self.add("absent_check", c);
+        }
     }
 
     fn receipt(&mut self, r: &tamma_brain_protocol::StepReceipt) {
@@ -268,6 +272,9 @@ impl Seen {
             if let Some(c) = &i.reason_code {
                 self.add("target_reason", c);
             }
+        }
+        for c in &r.checks_absent {
+            self.add("absent_check", c);
         }
     }
 
@@ -342,7 +349,9 @@ fn every_enum_value_a_cell_sends_has_an_example() {
         HumanWaitKind, HygieneOp, ImportanceLevel, ModelTier, ProjectProbeKind, Role, RunContext,
         RunOrigin, StepApprovalMode, StepKind, TargetReasonCode, TargetStatus,
     };
-    use tamma_brain_protocol::{CallStatus, FillReasonCode, NotDeliveredReason, SeatsPass};
+    use tamma_brain_protocol::{
+        AbsentCheck, CallStatus, FillReasonCode, NotDeliveredReason, SeatsPass,
+    };
     let f = fixture();
     let mut seen = Seen::default();
     for c in items(&f, "exact_calls") {
@@ -370,7 +379,7 @@ fn every_enum_value_a_cell_sends_has_an_example() {
             seen.add("child_state", &c.state);
         }
     }
-    let want: [(&str, BTreeSet<String>); 23] = [
+    let want: [(&str, BTreeSet<String>); 24] = [
         ("role", enum_values::<Role>()),
         ("tier", enum_values::<ModelTier>()),
         ("step_kind", enum_values::<StepKind>()),
@@ -393,6 +402,7 @@ fn every_enum_value_a_cell_sends_has_an_example() {
         ("fill_reason", enum_values::<FillReasonCode>()),
         ("not_delivered_reason", enum_values::<NotDeliveredReason>()),
         ("seats_pass", enum_values::<SeatsPass>()),
+        ("absent_check", enum_values::<AbsentCheck>()),
         (
             "call_type",
             ExactCall::TYPES.iter().map(|s| s.to_string()).collect(),
@@ -1804,6 +1814,153 @@ fn accepted_outcomes_round_trip_and_are_never_written_empty() {
         s["accepts_action_outcomes"] = bad.clone();
         assert!(serde_json::from_value::<InternalStep>(s).is_err(), "{bad}");
     }
+}
+
+/// Engine 28: `accepts_checks_absent` on steps and `checks_absent` on receipts
+/// round-trip with closed values `build`, `lint`, `typecheck`, omit when empty,
+/// and map invalid receipt values to `invalid_checks_absent`.
+#[test]
+fn checks_absent_and_accepts_checks_absent_round_trip_and_validate() {
+    use tamma_brain_protocol::{
+        malformed_receipt_code, StepReceipt, CELL_ERROR_INVALID_CHECKS_ABSENT,
+    };
+    let f = fixture();
+    let step = items(&f, "steps")
+        .iter()
+        .find(|s| s.get("accepts_checks_absent").is_some())
+        .expect("a step with accepts_checks_absent");
+    round_trips::<InternalStep>("accepts_checks_absent", step);
+
+    let mut without = step.clone();
+    without
+        .as_object_mut()
+        .expect("step")
+        .remove("accepts_checks_absent");
+    let plain: InternalStep = parse(&without);
+    assert!(plain.extras.is_empty());
+    let mut empty = step.clone();
+    empty["accepts_checks_absent"] = serde_json::json!([]);
+    let empty: InternalStep = parse(&empty);
+    assert_eq!(empty, plain);
+    assert!(!serde_json::to_string(&empty)
+        .expect("ser")
+        .contains("accepts_checks_absent"));
+
+    for bad in [
+        serde_json::json!(["tests"]),
+        serde_json::json!(["unknown"]),
+        serde_json::json!([{"lint": null}]),
+        Value::Null,
+        Value::from("lint"),
+    ] {
+        let mut s = step.clone();
+        s["accepts_checks_absent"] = bad.clone();
+        assert!(serde_json::from_value::<InternalStep>(s).is_err(), "{bad}");
+    }
+
+    // Every announced name in the fixture step belongs to its verify_gate checks.
+    let gate_checks: BTreeSet<&str> = step["exact_calls"]
+        .as_array()
+        .expect("exact_calls")
+        .iter()
+        .filter(|c| c["type"] == "verify_gate")
+        .flat_map(|c| c["required_checks"].as_array().into_iter().flatten())
+        .filter_map(Value::as_str)
+        .collect();
+    for name in step["accepts_checks_absent"]
+        .as_array()
+        .expect("accepts_checks_absent")
+    {
+        let name = name.as_str().expect("string");
+        assert!(
+            gate_checks.contains(name),
+            "announced {name} not in step checks {gate_checks:?}"
+        );
+    }
+
+    // Schemas match the reader's bounds and nullability.
+    let next_req: Value =
+        serde_json::to_value(schemars::schema_for!(tamma_brain_protocol::NextStepRequest))
+            .expect("schema");
+    let ca_schema = &next_req["definitions"]["StepReceipt"]["properties"]["checks_absent"];
+    assert_eq!(ca_schema["maxItems"], 16, "{ca_schema}");
+    assert_eq!(
+        ca_schema["type"],
+        serde_json::json!(["array", "null"]),
+        "{ca_schema}"
+    );
+    let next_resp: Value = serde_json::to_value(schemars::schema_for!(
+        tamma_brain_protocol::NextStepResponse
+    ))
+    .expect("schema");
+    let aca_schema =
+        &next_resp["definitions"]["StepDirective"]["properties"]["accepts_checks_absent"];
+    assert_eq!(aca_schema["maxItems"], 16, "{aca_schema}");
+    assert_eq!(aca_schema["type"], "array", "{aca_schema}");
+
+    let receipt = items(&f, "receipts")
+        .iter()
+        .find(|r| r.get("checks_absent").is_some())
+        .expect("a receipt with checks_absent");
+    round_trips::<StepReceipt>("checks_absent", receipt);
+
+    // checks_absent is in the StepReceipt schema and is never reported as unread.
+    assert!(tamma_brain_protocol::unread_receipt_fields(
+        br#"{"receipt":{"status":"succeeded","checks_absent":["lint"]}}"#
+    )
+    .is_empty());
+
+    let empty_r: StepReceipt =
+        serde_json::from_value(serde_json::json!({"status": "succeeded", "checks_absent": []}))
+            .expect("empty");
+    assert!(empty_r.checks_absent.is_empty());
+    assert!(!serde_json::to_string(&empty_r)
+        .expect("ser")
+        .contains("checks_absent"));
+
+    let null_r: StepReceipt =
+        serde_json::from_value(serde_json::json!({"status": "succeeded", "checks_absent": null}))
+            .expect("null");
+    assert!(null_r.checks_absent.is_empty());
+
+    let sixteen = Value::Array(vec![Value::from("lint"); 16]);
+    let seventeen = Value::Array(vec![Value::from("lint"); 17]);
+    let ok_16: StepReceipt = serde_json::from_value(
+        serde_json::json!({"status": "succeeded", "checks_absent": sixteen}),
+    )
+    .expect("16 entries");
+    assert_eq!(ok_16.checks_absent.len(), 16);
+
+    for bad in [
+        serde_json::json!(["tests"]),
+        serde_json::json!(["lint", "tests"]),
+        serde_json::json!(["unknown"]),
+        serde_json::json!([""]),
+        serde_json::json!([null]),
+        serde_json::json!("lint"),
+        serde_json::json!({}),
+        serde_json::json!([1]),
+        serde_json::json!([{"lint": null}]),
+    ] {
+        let body = serde_json::json!({"receipt": {"status": "succeeded", "checks_absent": bad}});
+        assert!(
+            serde_json::from_value::<StepReceipt>(body["receipt"].clone()).is_err(),
+            "{bad}"
+        );
+        let bytes = serde_json::to_vec(&body).expect("bytes");
+        assert_eq!(
+            malformed_receipt_code(&bytes),
+            Some(CELL_ERROR_INVALID_CHECKS_ABSENT),
+            "{bad}"
+        );
+    }
+    let body_17 =
+        serde_json::json!({"receipt": {"status": "succeeded", "checks_absent": seventeen}});
+    assert!(serde_json::from_value::<StepReceipt>(body_17["receipt"].clone()).is_err());
+    assert_eq!(
+        malformed_receipt_code(&serde_json::to_vec(&body_17).expect("bytes")),
+        Some(CELL_ERROR_INVALID_CHECKS_ABSENT)
+    );
 }
 
 /// Tamma #892: a wait option's `approves` round-trips as the cell sent it;

@@ -131,6 +131,8 @@ impl Template {
 pub struct BriefContext<'a> {
     pub issue: &'a CompactIssue,
     pub prior: Option<&'a StepReceipt>,
+    /// Absent-check names both announced by the prior step and accepted on its receipt.
+    pub prior_checks_absent: &'a [tamma_brain_protocol::AbsentCheck],
     /// 1-based attempt number for this stage.
     pub attempt: u8,
     pub max_attempts: u8,
@@ -177,7 +179,7 @@ impl BriefContext<'_> {
                 Some(ReceiptStatus::NeedsRevision) => "needs revision",
                 Some(ReceiptStatus::Blocked) => "blocked",
             }),
-            Var::PriorSummary => write_prior_summary(out, self.prior),
+            Var::PriorSummary => write_prior_summary(out, self.prior, self.prior_checks_absent),
             Var::Attempt => {
                 let _ = write!(out, "{}", self.attempt);
             }
@@ -215,17 +217,27 @@ fn flag(v: Option<bool>) -> &'static str {
     }
 }
 
-fn write_prior_summary(out: &mut String, prior: Option<&StepReceipt>) {
+fn write_prior_summary(
+    out: &mut String,
+    prior: Option<&StepReceipt>,
+    prior_checks_absent: &[tamma_brain_protocol::AbsentCheck],
+) {
     let Some(p) = prior else {
         out.push_str("No prior step output.");
         return;
     };
-    let _ = write!(
-        out,
-        "Tests {}, lint {}.",
-        flag(p.tests_passed),
-        flag(p.lint_passed)
-    );
+    let named_absent = prior_checks_absent.contains(&tamma_brain_protocol::AbsentCheck::Lint);
+    let contradictory = named_absent && p.lint_passed == Some(true);
+    let lint_label = match p.lint_passed {
+        _ if contradictory => "contradictory (reported both passed and absent)",
+        None if named_absent => "absent",
+        passed => flag(passed),
+    };
+    let _ = write!(out, "Tests {}, lint {}.", flag(p.tests_passed), lint_label);
+    let note = tamma_brain_protocol::checks_absent_review_note(prior_checks_absent);
+    if let Some(note) = note.filter(|_| !contradictory) {
+        let _ = write!(out, " {note}");
+    }
     if let Some(approved) = p.review_approved {
         out.push_str(if approved {
             " Review approved."
@@ -368,6 +380,7 @@ mod tests {
         let ctx = BriefContext {
             issue: &i,
             prior: None,
+            prior_checks_absent: &[],
             attempt: 1,
             max_attempts: 3,
             user_decisions: &[],
