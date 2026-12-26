@@ -2075,8 +2075,8 @@ PY
   rm -f "$stub/u/state/move-desktop.env" "$stub/u/state/elsa-desktop-op-back-image.pgdump.gz" "$stub/u/running_img."*
   echo "active" > "$stub/u/status.desktop-cell-1"; echo "active" > "$stub/u/status.desktop-cell-2"
 
-  # P0: Pin exactly the two CI jobs (flow-store-env and cell-pool-move-rehearsal) to ubuntu-24.04.
-  for job_id in flow-store-env cell-pool-move-rehearsal; do
+  # P0: Pin exactly the three CI jobs that need GNU timeout to ubuntu-24.04.
+  for job_id in flow-store-env pool-move-script cell-pool-move-rehearsal; do
     job_runs_on="$(awk -v j="$job_id" '
       $0 ~ "^  " j ":" { on=1; next }
       on && /^  [a-zA-Z0-9_-]+:/ { exit }
