@@ -20,6 +20,8 @@ use super::real_by_run_id::*;
 use super::real_engine23::*;
 use super::real_engine24::*;
 use super::real_engine25::*;
+use super::real_engine26::*;
+use super::real_engine27::*;
 use super::real_way_back::a_version_is_taken_back;
 use super::*;
 use std::{
@@ -1375,6 +1377,25 @@ async fn real_cell_disputes() {
             }),
         )
         .await,
+        when(
+            engine_26_found(),
+            "engine 26 approval_changes",
+            failed("engine 26 approval_changes", async {
+                approval_changes_on_real_cells(&seat("e26-rework").await).await;
+            }),
+        )
+        .await,
+        when(
+            engine_27_found(),
+            "engine 27 old-client behaviour on today's gateway",
+            failed("engine 27 old-client behaviour", async {
+                old_clients_and_today_gateway_keep_behaviour_on_engine_27(
+                    &seat("e27-old-client").await,
+                )
+                .await;
+            }),
+        )
+        .await,
     ];
     let failures: Vec<&str> = cases.into_iter().flatten().collect();
     // The rollback part starts only when every case passed.
@@ -1404,8 +1425,9 @@ async fn real_cell_disputes() {
         .expect("the cells' engine")
         .parse()
         .expect("a number");
-    // The second index has a `desktop-coding` for each engine from 22 on, so
-    // the runs left below need the engine of these cells.
+    // The second index has desktop-coding / accept-findings / tool-availability
+    // versions up to engine 25, so those runs need `flows_need = cells.min(25)`.
+    let flows_need = cells.min(25);
     can_be_checked(engine, cells, store).unwrap_or_else(|why| panic!("{RB}: {why}"));
     let mut left = Vec::new();
     for at in [LeftAt::Verify, LeftAt::Wait, LeftAt::Flow] {
@@ -1413,7 +1435,7 @@ async fn real_cell_disputes() {
             left.push(RunLeft::leave(&h, at, cancel).await);
         }
     }
-    let left_23 = if engine_23_found() && engine < cells {
+    let left_23 = if engine_23_found() && engine < flows_need {
         Some(Engine23Left::leave(&h).await)
     } else {
         None
@@ -1429,15 +1451,20 @@ async fn real_cell_disputes() {
     } else {
         None
     };
+    let left_26 = if engine_26_found() && engine < 26 {
+        Some(Engine26Left::leave(&h).await)
+    } else {
+        None
+    };
     let rollback_files = var("CELL_CONTRACT_ROLLBACK_COMPOSE_FILES").expect("compose files");
     let label = "the rollback cells";
     swap_cells(RB, label, &rollback_image, &rollback_files, true);
     all_cells_ready(RB, &http, label).await;
     index_in_use(RB, &rollback_files, Some(2)).await;
     let other = seat("rollback-other").await;
-    let left = if engine == cells {
-        // Cells of the same engine take the runs as they are: one of each kind
-        // goes on there, and the other when the new cells are back.
+    let left = if engine >= flows_need {
+        // Cells that reach the store flows' engine take the runs as they are:
+        // one of each kind goes on there, and the other when the new cells are back.
         let (there, later): (Vec<_>, Vec<_>) = left.into_iter().partition(|run| !run.cancel);
         for run in there {
             run.goes_on(label).await;
@@ -1456,6 +1483,9 @@ async fn real_cell_disputes() {
         left.on_rollback_cells().await;
     }
     if let Some(left) = &mut left_25 {
+        left.on_rollback_cells().await;
+    }
+    if let Some(left) = &left_26 {
         left.on_rollback_cells().await;
     }
     // A new run there is of the version those cells can run; the new cells
@@ -1485,6 +1515,9 @@ async fn real_cell_disputes() {
         left.on_new_cells_again().await;
     }
     if let Some(left) = left_25 {
+        left.on_new_cells_again().await;
+    }
+    if let Some(left) = left_26 {
         left.on_new_cells_again().await;
     }
     if engine < ENGINE_22 {

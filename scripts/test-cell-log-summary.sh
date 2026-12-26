@@ -49,8 +49,8 @@ run() {
   for s in "${FORBIDDEN[@]}"; do
     if grep -qF -- "$s" <<<"$OUT"; then fail "$name: printed \"$s\""; fi
   done
-  # Only our own workflow command.
-  if grep -n -- '::' <<<"$OUT" | grep -vqE '^[0-9]+:::warning title=Elsa flow skipped::[A-Za-z0-9._-]+: Brain flow [a-z0-9-]+@[0-9A-Za-z.-]+ \([0-9a-f]+…\) skipped: [a-z_]+$'; then
+  # Only our own workflow command (allowed definition id or <other> and count; no version/hash/reason).
+  if grep -n -- '::' <<<"$OUT" | grep -vqE '^[0-9]+:::warning title=Elsa flow skipped::[A-Za-z0-9._-]+: [0-9]+ x ([a-z0-9-]+|<other>)$'; then
     fail "$name: a \"::\" other than the skip warning"
   fi
 }
@@ -58,9 +58,12 @@ run() {
 want() { [ "$OUT" = "$2" ] || fail "$1: unexpected output"; }
 
 run "skip line (coloured)" desktop-cell-1 "$fixtures/skip.txt"
-want "skip line (coloured)" "skipped: desktop-cell-1 Brain flow desktop-coding@1.0.0 (38251d2f…) skipped: loosened_floor
-::warning title=Elsa flow skipped::desktop-cell-1: Brain flow desktop-coding@1.0.0 (38251d2f…) skipped: loosened_floor
+want "skip line (coloured)" "skipped: desktop-cell-1 1 x desktop-coding
+::warning title=Elsa flow skipped::desktop-cell-1: 1 x desktop-coding
 log summary: desktop-cell-1 skipped=1 errors=0 errors_since_start=0 last start not in window"
+if grep -qE '@|38251d2f|loosened_floor' <<<"$OUT"; then
+  fail "skip line printed version, hash, or reason text: [$OUT]"
+fi
 
 run "known platform_events errors" saas-cell-1 "$fixtures/platform-events.txt"
 want "known platform_events errors" "errors (since last start): saas-cell-1 3 x platform_events (known)
@@ -152,8 +155,8 @@ log summary: c skipped=0 errors=6 errors_since_start=2"
 # reason, "##[error]" and "::warning::" in the text: counts only. Only the
 # exact ERR-level skip line is printed.
 run "injection and near misses" desktop-cell-1 "$fixtures/inject.txt"
-want "injection and near misses" "skipped: desktop-cell-1 Brain flow desktop-coding@1.0.0 (38251d2f…) skipped: required_tool_missing
-::warning title=Elsa flow skipped::desktop-cell-1: Brain flow desktop-coding@1.0.0 (38251d2f…) skipped: required_tool_missing
+want "injection and near misses" "skipped: desktop-cell-1 1 x desktop-coding
+::warning title=Elsa flow skipped::desktop-cell-1: 1 x desktop-coding
 skipped: desktop-cell-1 7 x skipped (unparsed)
 errors (since last start): desktop-cell-1 2 x other (no type)
 log summary: desktop-cell-1 skipped=8 errors=2 errors_since_start=2 last start not in window"
@@ -167,24 +170,75 @@ want "no log at all" "log summary: desktop-cell-1 skipped=0 errors=0 errors_sinc
 tmp="$(mktemp -d)"
 trap 'rm -rf "$tmp"' EXIT
 
-# At most 20 skip lines shown; the rest counted.
-for i in $(seq 1 25); do
-  echo "c  | [10:00:00 WRN] Brain flow flow-$i@1.0.0 (0123abcd…) skipped: loosened_floor"
+# No PUBLIC_DEFINITION_IDS_FILE environment override in cell-log-summary.sh.
+if grep -q 'PUBLIC_DEFINITION_IDS_FILE' "$script"; then
+  fail "cell-log-summary.sh must not allow PUBLIC_DEFINITION_IDS_FILE override"
+fi
+
+# Private-looking lowercase skipped flow name: not in the shared public allowlist -> <other>,
+# and no version suffix, hash, or skip reason text!
+cat > "$tmp/priv-skip.txt" <<'LOG'
+desktop-cell-1  | [10:00:00 WRN] Brain flow acme-private-flow@1.0.0-beta.1 (38251d2f…) skipped: loosened_floor
+desktop-cell-1  | [10:00:01 WRN] Brain flow acme-private-flow@2.0.0 (9999aaaa…) skipped: custom_reason
+LOG
+run "skip line (private lowercase id -> <other>, counts only)" desktop-cell-1 "$tmp/priv-skip.txt"
+want "skip line (private lowercase id -> <other>, counts only)" "skipped: desktop-cell-1 2 x <other>
+::warning title=Elsa flow skipped::desktop-cell-1: 2 x <other>
+log summary: desktop-cell-1 skipped=2 errors=0 errors_since_start=0 last start not in window"
+if grep -qE 'acme-private-flow|1\.0\.0|beta|38251d2f|loosened_floor|custom_reason' <<<"$OUT"; then
+  fail "skip line leaked private name, version, hash, or reason!"
+fi
+
+# Missing allowlist file tested with an ISOLATED COPY of cell-log-summary.sh (no unexpected-runs.sh beside it).
+mkdir -p "$tmp/isolated"
+cp "$script" "$tmp/isolated/cell-log-summary.sh"
+iso_out="$(bash "$tmp/isolated/cell-log-summary.sh" desktop-cell-1 < "$fixtures/skip.txt" 2>&1)"
+printf -- '--- skip line (isolated copy without allowlist)\n%s\n' "$iso_out"
+want_iso="skipped: desktop-cell-1 1 x <other>
+::warning title=Elsa flow skipped::desktop-cell-1: 1 x <other>
+log summary: desktop-cell-1 skipped=1 errors=0 errors_since_start=0 last start not in window"
+[ "$iso_out" = "$want_iso" ] || fail "isolated copy without allowlist did not fail closed to <other>"
+
+# At most 20 distinct skip labels shown; the rest counted in one summary line.
+for id in acceptance-criteria-authoring add-logging adl-orchestrator adr-authoring ambiguity-scoring \
+          assessment backlog-prioritization blocker-diagnosis branch-cleanup branch-creation \
+          branch-sync ci-health ci-with-debug-retry clarifying-questions clean-up-failed-tenant \
+          code-review code-review-panel context-gathering create-issues create-tenant \
+          db debug-by-environment debug-diagnosis debug-without-data debugging; do
+  echo "c  | [10:00:00 WRN] Brain flow ${id}@1.0.0 (0123abcd…) skipped: loosened_floor"
 done > "$tmp/many-skips.txt"
-run "25 skips" c "$tmp/many-skips.txt"
-[ "$(grep -c '^skipped: c Brain flow ' <<<"$OUT")" -eq 20 ] || fail "25 skips: not 20 shown"
+run "25 distinct public skips" c "$tmp/many-skips.txt"
+[ "$(grep -c '^skipped: c 1 x ' <<<"$OUT")" -eq 20 ] || fail "25 skips: not 20 shown"
 [ "$(grep -c '^::warning ' <<<"$OUT")" -eq 20 ] || fail "25 skips: not 20 warnings"
-grep -q '^skipped: c 5 x skipped (not shown)$' <<<"$OUT" || fail "25 skips: rest not counted"
+grep -q '^skipped: c 5 x (5 more flows)$' <<<"$OUT" || fail "25 skips: rest not counted"
 grep -q '^log summary: c skipped=25 errors=0 errors_since_start=0 last start not in window$' <<<"$OUT" || fail "25 skips: total"
 
-# Exception types: only complete, listed .NET names, at the start of a
-# continuation line or right after a leading "---> ".
+# Exception types: only complete, exact names in the fixed allowlist, at the
+# start of a continuation line or right after a leading "---> ". Any unlisted
+# name (even under System. or Elsa.) becomes "<other exception>".
 run "adversarial exception types" c "$fixtures/exception-adversarial.txt"
-want "adversarial exception types" "errors (since last start): c 4 x other (unlisted type)
+want "adversarial exception types" "errors (since last start): c 4 x other (<other exception>)
 errors (since last start): c 2 x other (no type)
 errors (since last start): c 1 x other (Npgsql.PostgresException)
 errors (since last start): c 1 x other (TaskCanceledException)
 log summary: c skipped=0 errors=8 errors_since_start=8 last start not in window"
+
+# Private exception types inside Elsa.* or System.* namespaces must NOT pass
+# through; only exact allowlisted names are printed.
+cat > "$tmp/priv-exc.txt" <<'LOG'
+c  | [10:00:00 ERR] Failed executing step
+c  | Elsa.PrivateExampleException: secret details
+c  | [10:00:01 ERR] Another failure
+c  | System.PrivateExampleException: secret details
+c  | [10:00:02 ERR] Inner private exception
+c  |  ---> Elsa.Custom.InternalLeakException: secret details
+LOG
+run "private exception names under Elsa/System -> <other exception>" c "$tmp/priv-exc.txt"
+want "private exception names under Elsa/System -> <other exception>" "errors (since last start): c 3 x other (<other exception>)
+log summary: c skipped=0 errors=3 errors_since_start=3 last start not in window"
+if grep -qE 'PrivateExampleException|InternalLeakException' <<<"$OUT"; then
+  fail "private exception name leaked into cell-log-summary output: [$OUT]"
+fi
 
 # Only a full INF header starts the app: not a continuation line, not the
 # text inside a message, not another level.
@@ -218,18 +272,19 @@ grep -q '^errors (since last start): c 1 x HTTP 5xx other-route 513$' <<<"$OUT" 
 grep -q '^errors (since last start): c 4 x (4 more labels)$' <<<"$OUT" || fail "18 labels: rest not counted"
 grep -q '^errors (since last start): c 1 x HTTP 5xx other-route 514$' <<<"$OUT" && fail "18 labels: 15th label shown"
 
-# 10,000 distinct labels over 20,000 lines: bounded work, well under 2s.
+# 10,000 unlisted System.Type<N>Exception entries over 20,000 lines: bounded work,
+# well under 2.5s, and every unlisted name collapses into "<other exception>".
 for i in $(seq 1 10000); do
   printf 'c  | [10:00:00 ERR] Distinct %s\nc  | System.Type%sException: x\n' "$i" "$i"
 done > "$tmp/distinct.txt"
 t0="$(now_ms)"
 OUT="$(bash "$script" c < "$tmp/distinct.txt")"
 ms=$(( $(now_ms) - t0 ))
-printf -- '--- 10,000 labels (%sms)\n%s\n' "$ms" "$(tail -n 2 <<<"$OUT")"
-[ "$ms" -lt 2500 ] || fail "10,000 labels: ${ms}ms"
-[ "$(grep -c '^errors (since last start): ' <<<"$OUT")" -eq 15 ] || fail "10,000 labels: section not 15 lines"
-grep -q '^errors (since last start): c 9986 x (9986 more labels)$' <<<"$OUT" || fail "10,000 labels: rest"
-grep -q '^log summary: c skipped=0 errors=10000 errors_since_start=10000 last start not in window$' <<<"$OUT" || fail "10,000 labels: summary"
+printf -- '--- 10,000 unlisted exception entries (%sms)\n%s\n' "$ms" "$(tail -n 2 <<<"$OUT")"
+[ "$ms" -lt 2500 ] || fail "10,000 unlisted exceptions: ${ms}ms"
+[ "$(grep -c '^errors (since last start): ' <<<"$OUT")" -eq 1 ] || fail "10,000 unlisted exceptions: expected 1 collapsed line"
+grep -q '^errors (since last start): c 10000 x other (<other exception>)$' <<<"$OUT" || fail "10,000 unlisted exceptions: missing <other exception>"
+grep -q '^log summary: c skipped=0 errors=10000 errors_since_start=10000 last start not in window$' <<<"$OUT" || fail "10,000 unlisted exceptions: summary"
 
 # 20k lines through a pipe under pipefail: the writer must not get SIGPIPE.
 {
@@ -316,7 +371,7 @@ case "$cmd" in
 esac
 STUB
 mkdir -p "$tmp/wf/deploy/hetzner"
-cp "$script" "$tmp/wf/deploy/hetzner/"
+cp "$script" deploy/hetzner/unexpected-runs.sh "$tmp/wf/deploy/hetzner/"
 cat > "$tmp/wf/deploy/hetzner/cell-health-check.sh" <<'STUB'
 #!/usr/bin/env bash
 cat >/dev/null
