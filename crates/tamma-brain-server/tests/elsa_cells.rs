@@ -19355,28 +19355,38 @@ async fn a_second_client_with_a_different_receipt_gets_a_conflict() {
 }
 
 /// A receipt sent again is the same with or without its filed issue; the
-/// cell gets the issue of the first one, without its address.
+/// cell gets the issue of the first one.
 #[tokio::test]
 async fn a_repeated_receipt_is_the_same_whatever_issue_it_names() {
     let t = topology(&["desktop-cell-1"], &["saas-cell-1"]).await;
     let c =
         t.h.client_on("tenant-fi", "seat-fi", CellPool::Desktop)
             .await;
-    let filed = |reused: bool| {
+    let filed = |number: u32, reused: bool| {
         let mut r = receipt(&["plan"]);
-        r["filed_issue"] = json!({"number": 41, "reused": reused, "doc_location": "wiki",
+        r["filed_issue"] = json!({"number": number, "reused": reused, "doc_location": "wiki",
                                   "url": "https://example.com/o/r/issues/41"});
         r
     };
     for (sent, again) in [
-        (receipt(&["plan"]), filed(false)),
-        (filed(false), filed(true)),
-        (filed(false), receipt(&["plan"])),
+        (receipt(&["plan"]), filed(41, false)),
+        (filed(41, false), filed(41, true)),
+        (filed(41, false), filed(42, false)),
+        (filed(41, false), receipt(&["plan"])),
     ] {
         let start = c.start_v2("single-issue-cycle").await;
         let cur = Cursor::from_start(&start);
+        let mut issue = sent["filed_issue"].clone();
+        if let Some(issue) = issue.as_object_mut() {
+            issue.remove("url");
+        }
         let first = c.next(&cur.run_token, cur.step_seq, &cur.stage, sent).await;
         assert_eq!(first.status, StatusCode::OK, "{}", first.body);
+        let got = t.desktop[0].hits_on(PATH_NEXT_STEP);
+        assert_eq!(
+            got.last().expect("asked").body["receipt"]["filed_issue"],
+            issue
+        );
         let hits = t.desktop[0].hit_count();
         let r = c
             .next(&cur.run_token, cur.step_seq, &cur.stage, again)

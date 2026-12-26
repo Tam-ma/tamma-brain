@@ -1,5 +1,4 @@
-//! `filed_issue` of a `file_issue` step: it reaches the cell, and a value the
-//! cell could not use is as if it was not there, never an error.
+//! Receipt serialization preserves usable filed issues and omits unusable ones.
 
 use serde_json::{json, Value};
 use tamma_brain_protocol::{unread_fields::MAX_NAMES, unread_receipt_fields, StepReceipt};
@@ -12,7 +11,7 @@ fn sent(filed_issue: Value) -> Value {
 }
 
 #[test]
-fn a_filed_issue_goes_to_the_cell() {
+fn a_filed_issue_round_trips_in_a_receipt() {
     for place in [
         "dev_bugs",
         "wiki",
