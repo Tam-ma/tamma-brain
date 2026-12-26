@@ -295,11 +295,10 @@ wait "$relay_pid" 2>/dev/null || true
 # 9b. Normal deploy workflow wiring (.github/workflows/deploy-hetzner.yml):
 #     - does NOT scp-upload or cp/mv-install unexpected-runs.sh in normal deploy
 #       (pool move still stages its own copy in invoke-pool-move.sh)
-#     - streams deploy/hetzner/unexpected-runs.sh over SSH via `bash -s -- docker-compose.cells.yml '$pool'`
-#       once per pool with its own hard timeout and strict runner-side filtering,
-#       AFTER paused-runs.sh and stuck-runs.sh
-#     - extracted workflow block tested directly with stub ssh for: none, some + private lowercase name,
-#       crash (empty/partial), hang (timeout), and rubbish output (exit 0 or non-zero)
+#     - runs AFTER everything the deploy must do (paused-runs, stuck-runs, AND flow-relay-keys.sh finish)
+#     - skips excluded pools (not in CELLS), tries host deploy.lock non-blocking, checks SSH exit code
+#       (0 = clean none/none, 1 = valid some/unknown, anything else = unknown), and filters definitions
+#       against the single fixed allowlist read from deploy/hetzner/unexpected-runs.sh
 wf=".github/workflows/deploy-hetzner.yml"
 if grep -q 'UNEXPECTED_RUNS_UPLOADED\|STAGE_DIR}/unexpected-runs\.sh' "$wf"; then
   fail "deploy-hetzner.yml must NOT upload unexpected-runs.sh in normal deploy"
@@ -311,15 +310,16 @@ grep -qF 'deploy/hetzner/unexpected-runs.sh' deploy/hetzner/invoke-pool-move.sh 
   || fail "invoke-pool-move.sh must keep staging its own copy of unexpected-runs.sh"
 paused_ln="$(grep -nF 'bash paused-runs.sh ' "$wf" | head -n1 | cut -d: -f1 || true)"
 stuck_ln="$(grep -nF 'bash stuck-runs.sh ' "$wf" | head -n1 | cut -d: -f1 || true)"
+relay_fin_ln="$(grep -nF 'bash deploy/hetzner/flow-relay-keys.sh finish' "$wf" | head -n1 | cut -d: -f1 || true)"
 unexp_ln="$(grep -nF '< deploy/hetzner/unexpected-runs.sh' "$wf" | head -n1 | cut -d: -f1 || true)"
-if [ -z "$paused_ln" ] || [ -z "$stuck_ln" ] || [ -z "$unexp_ln" ] \
-   || [ "$unexp_ln" -le "$paused_ln" ] || [ "$unexp_ln" -le "$stuck_ln" ]; then
-  fail "deploy-hetzner.yml must stream unexpected-runs.sh after paused-runs.sh and stuck-runs.sh (paused=$paused_ln stuck=$stuck_ln unexp=$unexp_ln)"
+if [ -z "$paused_ln" ] || [ -z "$stuck_ln" ] || [ -z "$relay_fin_ln" ] || [ -z "$unexp_ln" ] \
+   || [ "$unexp_ln" -le "$paused_ln" ] || [ "$unexp_ln" -le "$stuck_ln" ] || [ "$unexp_ln" -le "$relay_fin_ln" ]; then
+  fail "deploy-hetzner.yml must run unexpected-runs.sh after paused-runs, stuck-runs, AND relay-key finish (paused=$paused_ln stuck=$stuck_ln relay=$relay_fin_ln unexp=$unexp_ln)"
 fi
 
 wf_block="$(awk '
   /^          # Read-only report per pool for unexpected unfinished runs / { seen = 1 }
-  seen && /^          for pool in desktop saas; do$/ { on = 1 }
+  seen && /^          UNEXPECTED_RUNS_BUDGET=/ { on = 1 }
   on { print substr($0, 11) }
   on && /^          done$/ { exit }
 ' "$wf")"
@@ -327,6 +327,8 @@ grep -qF '< deploy/hetzner/unexpected-runs.sh' <<<"$wf_block" \
   || fail "extracted workflow block missing stdin stream of deploy/hetzner/unexpected-runs.sh"
 grep -qF 'timeout --kill-after=5s' <<<"$wf_block" \
   || fail "extracted workflow block missing per-pool hard timeout"
+grep -qF 'flock -n 9' <<<"$wf_block" \
+  || fail "extracted workflow block missing non-blocking deploy.lock check"
 
 mkdir -p "$stub/wf-bin"
 # Use real timeout (or gtimeout, or a tiny Python fallback on macOS without coreutils)
@@ -361,6 +363,7 @@ case "$cmd" in
   *"'saas'"*)    pool="saas" ;;
   *) echo "unexpected ssh cmd: $cmd" >&2; exit 2 ;;
 esac
+printf '%s\n' "$pool" >> "$STUB_DIR/wf-ssh-pools"
 case "${WF_SSH_MODE}" in
   real-script)
     # Run the streamed script from stdin against our stub docker & .env!
@@ -368,6 +371,36 @@ case "${WF_SSH_MODE}" in
       cd "$STUB_DIR"
       PATH="$STUB_DIR/bin:$PATH" bash -s -- docker-compose.cells.yml "$pool"
     )
+    ;;
+  raw-private-line)
+    # Well-formed definitions line holding a private-looking lowercase name directly from host.
+    cat >/dev/null
+    echo "unexpected runs (non-brain): ${pool} some"
+    echo "unexpected runs (non-brain) definitions: ${pool} acme-private-workflow,create-issues"
+    echo "unexpected runs (disabled-brain): ${pool} none"
+    exit 1
+    ;;
+  none-then-124)
+    cat >/dev/null
+    echo "unexpected runs (non-brain): ${pool} none"
+    echo "unexpected runs (disabled-brain): ${pool} none"
+    exit 124
+    ;;
+  none-then-255)
+    cat >/dev/null
+    echo "unexpected runs (non-brain): ${pool} none"
+    echo "unexpected runs (disabled-brain): ${pool} none"
+    exit 255
+    ;;
+  none-with-rc1)
+    cat >/dev/null
+    echo "unexpected runs (non-brain): ${pool} none"
+    echo "unexpected runs (disabled-brain): ${pool} none"
+    exit 1
+    ;;
+  lock-held)
+    cat >/dev/null
+    exit 75
     ;;
   crash-empty)
     cat >/dev/null
@@ -402,9 +435,12 @@ chmod +x "$stub/wf-bin/ssh"
 run_wf_case() {
   local label="$1" mode="$2" want="$3"
   shift 3
+  rm -f "$stub/wf-ssh-pools"
   local out="" rc=0 t0=$SECONDS
   out="$(env PATH="$stub/wf-bin:$PATH" STUB_DIR="$stub" WF_SSH_MODE="$mode" \
-    UNEXPECTED_RUNS_SSH_TIMEOUT=2s "$@" \
+    UNEXPECTED_RUNS_SSH_TIMEOUT=2s UNEXPECTED_RUNS_BUDGET=20 \
+    CELLS="desktop-cell-1=desktop desktop-cell-2=desktop saas-cell-1=saas saas-cell-2=saas" \
+    "$@" \
     bash -euo pipefail -c 'SSH_OPTS=(-o BatchMode=yes); TARGET="u@h"; '"$wf_block" 2>&1)" || rc=$?
   local elapsed=$((SECONDS - t0))
   printf -- '--- [wf] %s (%ss, rc=%s)\n%s\n' "$label" "$elapsed" "$rc" "$out"
@@ -422,6 +458,7 @@ run_wf_case() {
 UNKNOWN_BOTH="$(printf 'unexpected runs (non-brain): desktop unknown\nunexpected runs (disabled-brain): desktop unknown\nunexpected runs (non-brain): saas unknown\nunexpected runs (disabled-brain): saas unknown')"
 NONE_BOTH="$(printf 'unexpected runs (non-brain): desktop none\nunexpected runs (disabled-brain): desktop none\nunexpected runs (non-brain): saas none\nunexpected runs (disabled-brain): saas none')"
 PRIV_BOTH="$(printf 'unexpected runs (non-brain): desktop some\nunexpected runs (non-brain) definitions: desktop <other>,create-issues\nunexpected runs (disabled-brain): desktop none\nunexpected runs (non-brain): saas some\nunexpected runs (non-brain) definitions: saas <other>,create-issues\nunexpected runs (disabled-brain): saas none')"
+DESK_NONE_SAAS_UNK="$(printf 'unexpected runs (non-brain): desktop none\nunexpected runs (disabled-brain): desktop none\nunexpected runs (non-brain): saas unknown\nunexpected runs (disabled-brain): saas unknown')"
 
 # Reset stub .env back to DB-backed index for real-script workflow tests.
 printf 'FLOWS_CHANNEL=production\n' > "$stub/.env"
@@ -429,6 +466,22 @@ run_wf_case "normal none via bash -s" real-script "$NONE_BOTH" \
   STUB_KV="$GOOD_INDEX" STUB_RUNS="D|desktop-issue-cycle\nEND|OK\n"
 run_wf_case "private lowercase name via bash -s -> <other>, never leaked" real-script "$PRIV_BOTH" \
   STUB_KV="$GOOD_INDEX" STUB_RUNS="D|acme-private-workflow\nD|create-issues\nEND|OK\n"
+run_wf_case "runner filter blocks well-formed line with private lowercase name" raw-private-line "$PRIV_BOTH"
+run_wf_case "valid none output followed by timeout exit 124 -> unknown" none-then-124 "$UNKNOWN_BOTH"
+run_wf_case "valid none output followed by lost-connection exit 255 -> unknown" none-then-255 "$UNKNOWN_BOTH"
+run_wf_case "none/none with exit 1 mismatch -> unknown" none-with-rc1 "$UNKNOWN_BOTH"
+run_wf_case "host deploy.lock held (exit 75) -> unknown without waiting" lock-held "$UNKNOWN_BOTH"
+run_wf_case "excluded pool (saas not in CELLS) -> not queried, prints unknown" real-script "$DESK_NONE_SAAS_UNK" \
+  CELLS="desktop-cell-1=desktop desktop-cell-2=desktop" \
+  STUB_KV="$GOOD_INDEX" STUB_RUNS="D|desktop-issue-cycle\nEND|OK\n"
+if grep -qx 'saas' "$stub/wf-ssh-pools" 2>/dev/null; then
+  fail "[wf] excluded pool saas was queried over ssh!"
+fi
+run_wf_case "budget exhausted skips remaining pool -> unknown" real-script "$UNKNOWN_BOTH" \
+  UNEXPECTED_RUNS_BUDGET=1 STUB_KV="$GOOD_INDEX" STUB_RUNS="D|desktop-issue-cycle\nEND|OK\n"
+if [ -s "$stub/wf-ssh-pools" ]; then
+  fail "[wf] exhausted budget still called ssh!"
+fi
 run_wf_case "script/ssh crashes (empty output) -> unknown" crash-empty "$UNKNOWN_BOTH"
 run_wf_case "script crashes halfway (missing 2nd verdict) -> unknown" crash-partial "$UNKNOWN_BOTH"
 run_wf_case "script/ssh hangs -> killed by timeout, prints unknown" hang "$UNKNOWN_BOTH"

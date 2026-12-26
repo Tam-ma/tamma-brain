@@ -198,12 +198,21 @@ SAVED_ELSA_TAG_DESKTOP="sha-ccccccc" SAVED_ELSA_TAG_SAAS="sha-aaaaaaa" \
   bash "$pins" "$stub/pins/old.env" "$stub/pins/new.env" "$stub/pins/state" "desktop-cell-1=desktop saas-cell-1=saas" >/dev/null 2>&1
 [ ! -f "$stub/pins/state/pin-desktop.env" ] || fail "pin not cleared when saved variable matched"
 
-# 4. Input guards in invoke-pool-move.sh (restore rejects typed tag)
+# 4. Input guards in invoke-pool-move.sh (restore rejects typed tag, requires RESTORE_MOVE_ID; upgrade rejects RESTORE_MOVE_ID)
 mkdir -p "$stub/ssh"
 touch "$stub/ssh/id" "$stub/ssh/known_hosts"
 rc=0
-ADMIN_TOKEN="tok" bash "$invoke" op1 restore desktop sha-abc1234 0 root@example 22 "$stub/ssh" >/dev/null 2>&1 || rc=$?
+ADMIN_TOKEN="tok" RESTORE_MOVE_ID="op0" bash "$invoke" op1 restore desktop sha-abc1234 0 root@example 22 "$stub/ssh" >/dev/null 2>&1 || rc=$?
 [ "$rc" -ne 0 ] || fail "invoke-pool-move.sh allowed typed image tag for restore"
+rc=0
+ADMIN_TOKEN="tok" bash "$invoke" op1 restore desktop "" 0 root@example 22 "$stub/ssh" >/dev/null 2>&1 || rc=$?
+[ "$rc" -ne 0 ] || fail "invoke-pool-move.sh allowed restore without RESTORE_MOVE_ID"
+rc=0
+ADMIN_TOKEN="tok" RESTORE_MOVE_ID="op0'bad" bash "$invoke" op1 restore desktop "" 0 root@example 22 "$stub/ssh" >/dev/null 2>&1 || rc=$?
+[ "$rc" -ne 0 ] || fail "invoke-pool-move.sh allowed quoted RESTORE_MOVE_ID for restore"
+rc=0
+ADMIN_TOKEN="tok" RESTORE_MOVE_ID="op0" bash "$invoke" op1 upgrade desktop sha-abc1234 0 root@example 22 "$stub/ssh" >/dev/null 2>&1 || rc=$?
+[ "$rc" -ne 0 ] || fail "invoke-pool-move.sh allowed RESTORE_MOVE_ID for upgrade"
 
 # 5. Fast stub tests for upgrade-cell-pool.sh + live Point 1/2/3/4 tests
 mkdir -p "$stub/u/bin" "$stub/u/state"
@@ -461,12 +470,14 @@ STUB
     cp "$stub/u/state/done-desktop.env" "$stub/u/state/move-desktop.env"
     sed -i.bak -e 's/^PHASE=.*/PHASE='\'''\''/' -e "s/^DB_STATE=.*/DB_STATE=${dirty}/" -e "s/^MOVE_ACTION=.*/MOVE_ACTION=${dirty}/" "$stub/u/state/move-desktop.env"
     rm -f "$stub/u/state/move-desktop.env.bak"
+    # shellcheck disable=SC1091
+    dirty_mid="$(. "$stub/u/state/move-desktop.env" && printf '%s' "$MOVE_ID")"
     rc=0; out="$(run_u "op-dirty-upg-${dirty}" upgrade TARGET_IMAGE="ghcr.io/tam-ma/tamma-elsa:sha-bad9999" 2>&1)" || rc=$?
     if [ "$rc" -eq 0 ] || ! grep -q "db_unfinished" <<<"$out"; then
       fail "Point 2: upgrade was allowed while DB_STATE=${dirty} was unfinished! out=$out"
     fi
     if [ "$dirty" = "restore" ]; then
-      out="$(run_u "op-dirty-fin-${dirty}" restore 2>&1)" || fail "Point 2: finishing restore failed: $out"
+      out="$(run_u "op-dirty-fin-${dirty}" restore RESTORE_MOVE_ID="$dirty_mid" 2>&1)" || fail "Point 2: finishing restore failed: $out"
     else
       out="$(run_u "op-dirty-fin-${dirty}" reset_empty TARGET_IMAGE="ghcr.io/tam-ma/tamma-elsa:sha-emp0004" 2>&1)" || fail "Point 2: finishing reset_empty failed: $out"
     fi
@@ -491,14 +502,16 @@ STUB
   grep -q '^stuck runs: desktop unknown$' <<<"$out" || fail "missing stuck script did not report unknown"
 
   # Point 1 live test: half-failed reopen leaves PHASE=reopening; simulate desktop-cell-1 active (killed right after 1st register):
-  # - restore & reset_empty are REFUSED once PHASE=reopening
+  # - restore & reset_empty are REFUSED once PHASE=reopening (even with the matching RESTORE_MOVE_ID!)
   # - fix-forward with a DIFFERENT upgrade image MUST close offline AND run compose stop -t BEFORE compose up -d,
   #   while skipping backup and DB!
   rc=0; run_u op-half upgrade TARGET_IMAGE="ghcr.io/tam-ma/tamma-elsa:sha-next444" STUB_HALF_REOPEN=1 >/dev/null 2>&1 || rc=$?
   [ "$rc" -ne 0 ] || fail "half reopen should fail"
   echo "active" > "$stub/u/status.desktop-cell-1"
-  rc=0; run_u op-r-refuse restore >/dev/null 2>&1 || rc=$?
+  : > "$stub/u/log"
+  rc=0; run_u op-r-refuse restore RESTORE_MOVE_ID="op-half" >/dev/null 2>&1 || rc=$?
   [ "$rc" -ne 0 ] || fail "restore should be refused once phase=reopening is set"
+  if grep -q '^db_' "$stub/u/log"; then fail "refused restore in reopening touched DB"; fi
   rc=0; run_u op-e-refuse reset_empty TARGET_IMAGE="ghcr.io/tam-ma/tamma-elsa:sha-next445" >/dev/null 2>&1 || rc=$?
   [ "$rc" -ne 0 ] || fail "reset_empty should be refused once phase=reopening is set"
   # shellcheck disable=SC1091
@@ -511,7 +524,7 @@ STUB
   if grep -q 'or run restore' <<<"$out_ff_unc"; then
     fail "Round 6 Point 6: fix_forward unclean_stop falsely advised running restore: $out_ff_unc"
   fi
-  rc=0; out_ff_ref="$(run_u op-r-refuse2 restore 2>&1)" || rc=$?
+  rc=0; out_ff_ref="$(run_u op-r-refuse2 restore RESTORE_MOVE_ID="op-half" 2>&1)" || rc=$?
   [ "$rc" -ne 0 ] || fail "Point 1: restore must remain refused in PHASE=fix_forward"
   grep -q 'restore and reset_empty are refused' <<<"$out_ff_ref" || fail "Round 6 Point 6: fix_forward refusal missing clear advice: $out_ff_ref"
   : > "$stub/u/log"
@@ -574,22 +587,51 @@ STUB
   grep -q '^TAMMA_BRAIN_CELL_RESUME_UNCLAIMED=true$' "$stub/u/pool-desktop.env" \
     || fail "Round 6 Point 3: reset_empty did not turn on TAMMA_BRAIN_CELL_RESUME_UNCLAIMED=true"
 
-  # Round 6 Point 3 (second half): restore after reset_empty from unset OLD_RESUME MUST keep OLD_RESUME (unset)!
+  # Round 6 Point 3 (second half) + Point 6 (named unfinished restore):
+  # Unfinished upgrade from unset OLD_RESUME fails unhealthy before reopening -> restore with matching
+  # RESTORE_MOVE_ID restores earlier unset resume switch; missing/wrong/earlier IDs are ALL refused!
+  # First record an earlier finished move ID from done-desktop.env.
+  # shellcheck disable=SC1091
+  earlier_mid="$(. "$stub/u/state/done-desktop.env" && printf '%s' "$MOVE_ID")"
   rm -f "$stub/u/pool-desktop.env"
-  out="$(run_u op-r6-p3-reset reset_empty TARGET_IMAGE="ghcr.io/tam-ma/tamma-elsa:sha-next343" 2>&1)" || fail "r6-p3 reset failed: $out"
-  grep -q '^TAMMA_BRAIN_CELL_RESUME_UNCLAIMED=true$' "$stub/u/pool-desktop.env" || fail "r6-p3 reset did not write resume=true"
-  out="$(run_u op-r6-p3-rest restore 2>&1)" || fail "r6-p3 restore failed: $out"
+  # Failure in preflight (before writing move-desktop.env) followed by restore -> REFUSED, DB untouched!
+  : > "$stub/u/log"
+  rc=0; run_u op-preflight-fail upgrade TARGET_IMAGE="ghcr.io/tam-ma/tamma-elsa:sha-next343" STUB_MISSING_IMAGE=1 >/dev/null 2>&1 || rc=$?
+  [ "$rc" -ne 0 ] || fail "Point 6: preflight missing image should fail"
+  [ ! -f "$stub/u/state/move-desktop.env" ] || fail "Point 6: preflight failure unexpectedly wrote move-desktop.env"
+  for bad_mid in "" "wrong-id" "$earlier_mid" "op-preflight-fail"; do
+    : > "$stub/u/log"
+    rc=0; out="$(run_u op-preflight-rest restore RESTORE_MOVE_ID="$bad_mid" 2>&1)" || rc=$?
+    [ "$rc" -ne 0 ] || fail "Point 6: restore after preflight failure was allowed (id='${bad_mid}')! out=$out"
+    if grep -q '^db_' "$stub/u/log"; then fail "Point 6: refused restore after preflight failure touched DB (id='${bad_mid}')!"; fi
+  done
+  # Now create a real unfinished upgrade (fails unhealthy before reopening, writes move-desktop.env + backup).
+  rc=0; out_u343="$(run_u op-r6-p3-upg upgrade TARGET_IMAGE="ghcr.io/tam-ma/tamma-elsa:sha-next343" STUB_UNHEALTHY=1 2>&1)" || rc=$?
+  [ "$rc" -ne 0 ] || fail "r6-p3 unfinished upgrade should fail unhealthy"
+  grep -q '^>>> \[desktop\] Move ID: op-r6-p3-upg$' <<<"$out_u343" || fail "Point 6: upgrade did not print Move ID"
+  grep -q '^TAMMA_BRAIN_CELL_RESUME_UNCLAIMED=true$' "$stub/u/pool-desktop.env" || fail "r6-p3 upgrade did not write resume=true"
+  # No id, wrong id, and earlier move's id MUST all be refused without touching DB!
+  for bad_mid in "" "wrong-move-id" "$earlier_mid"; do
+    : > "$stub/u/log"
+    rc=0; out="$(run_u op-r6-p3-badrest restore RESTORE_MOVE_ID="$bad_mid" 2>&1)" || rc=$?
+    [ "$rc" -ne 0 ] || fail "Point 6: restore with bad move id '${bad_mid}' succeeded! out=$out"
+    if grep -q '^db_' "$stub/u/log"; then fail "Point 6: refused restore (id='${bad_mid}') touched DB!"; fi
+  done
+  # Matching RESTORE_MOVE_ID succeeds and restores earlier unset resume switch!
+  out="$(run_u op-r6-p3-rest restore RESTORE_MOVE_ID="op-r6-p3-upg" 2>&1)" || fail "r6-p3 restore failed: $out"
   [ ! -f "$stub/u/pool-desktop.env" ] || fail "Round 6 Point 3: restore did not restore earlier unset resume switch"
 
   # Round 6 Point 1: repeating a restore after DB step completed (PHASE=db_done, e.g. killed after one cell
   # started or after pin) MUST NOT drop or reload the database again!
+  rc=0; run_u op-r6-p1-upg upgrade TARGET_IMAGE="ghcr.io/tam-ma/tamma-elsa:sha-next344" STUB_UNHEALTHY=1 >/dev/null 2>&1 || rc=$?
+  [ "$rc" -ne 0 ] || fail "r6-p1 unfinished upgrade should fail unhealthy"
   : > "$stub/u/log"
-  rc=0; run_u op-r6-p1-1 restore STUB_UNHEALTHY=1 >/dev/null 2>&1 || rc=$?
+  rc=0; run_u op-r6-p1-1 restore RESTORE_MOVE_ID="op-r6-p1-upg" STUB_UNHEALTHY=1 >/dev/null 2>&1 || rc=$?
   [ "$rc" -ne 0 ] || fail "r6-p1 restore with unhealthy cell should fail"
   grep -q '^PHASE=db_done$' "$stub/u/state/move-desktop.env" || fail "Round 6 Point 1: PHASE=db_done not saved before cells started!"
   grep -q '^db_drop$' "$stub/u/log" || fail "r6-p1 first restore did not drop DB"
   : > "$stub/u/log"
-  out="$(run_u op-r6-p1-2 restore 2>&1)" || fail "Round 6 Point 1: repeated restore from db_done failed: $out"
+  out="$(run_u op-r6-p1-2 restore RESTORE_MOVE_ID="op-r6-p1-upg" 2>&1)" || fail "Round 6 Point 1: repeated restore from db_done failed: $out"
   if grep -qE '^db_drop$|^db_restore$' "$stub/u/log"; then
     fail "Round 6 Point 1: repeated restore after db_done dropped/reloaded the database again!"
   fi
@@ -623,9 +665,15 @@ STUB
     || fail "Round 6 Point 2: saas failed even though desktop is finished and healthy: $out"
   grep -q '^POOL_MOVE_DONE action=upgrade pool=saas tag=sha-next555$' <<<"$out" || fail "r6-p2 saas missing POOL_MOVE_DONE"
 
-  # 5h. Restore from done file succeeds; backup retention keeps <= 2 and no .sha256 files exist.
-  out="$(run_u op-rest restore 2>&1)" || fail "restore from done file failed: $out"
-  grep -q '^POOL_MOVE_DONE action=restore pool=desktop ' <<<"$out" || fail "restore missing POOL_MOVE_DONE"
+  # 5h. Finished move CANNOT be restored by workflow dispatch (database untouched); backup retention <= 2, no .sha256.
+  # shellcheck disable=SC1091
+  fin_mid="$(. "$stub/u/state/done-desktop.env" && printf '%s' "$MOVE_ID")"
+  : > "$stub/u/log"
+  rc=0; out="$(run_u op-rest-fin restore RESTORE_MOVE_ID="$fin_mid" 2>&1)" || rc=$?
+  if [ "$rc" -eq 0 ] || ! grep -q "restore_no_unfinished_move" <<<"$out"; then
+    fail "Point 6: restore on finished move (done-desktop.env) was not refused! rc=$rc out=$out"
+  fi
+  if grep -q '^db_' "$stub/u/log"; then fail "Point 6: refused restore on finished move touched DB!"; fi
   cnt="$(find "$stub/u/state" -maxdepth 1 -name 'elsa-desktop-*.pgdump.gz' | wc -l | tr -d ' ')"
   [ "$cnt" -le 2 ] || fail "backup retention left $cnt backups (want <= 2)"
   [ "$(find "$stub/u/state" -maxdepth 1 -name '*.sha256' | wc -l | tr -d ' ')" -eq 0 ] || fail "unexpected .sha256 file created"
@@ -634,7 +682,14 @@ STUB
   # (A) Re-run of A after B finished — intact, missing, and cut files — for all 3 actions:
   #     MUST refuse ("This job can't continue: start a new dispatch."), report pool state, and make ZERO DB calls!
   for act in reset_empty restore upgrade; do
-    img_arg=(); if [ "$act" != "restore" ]; then img_arg=(TARGET_IMAGE="ghcr.io/tam-ma/tamma-elsa:sha-next601"); fi
+    img_arg=()
+    if [ "$act" = "restore" ]; then
+      rc=0; run_u "op-retry-seed-upg" upgrade TARGET_IMAGE="ghcr.io/tam-ma/tamma-elsa:sha-next600" STUB_UNHEALTHY=1 >/dev/null 2>&1 || rc=$?
+      [ "$rc" -ne 0 ] || fail "Retry-A (restore seed): should fail unhealthy"
+      img_arg=(RESTORE_MOVE_ID="op-retry-seed-upg")
+    else
+      img_arg=(TARGET_IMAGE="ghcr.io/tam-ma/tamma-elsa:sha-next601")
+    fi
     rc=0; run_u "op-retry-${act}-A" "$act" "${img_arg[@]+"${img_arg[@]}"}" STUB_UNHEALTHY=1 >/dev/null 2>&1 || rc=$?
     [ "$rc" -ne 0 ] || fail "Retry-A (${act}): A should fail unhealthy"
     out="$(run_u "op-retry-${act}-B" "$act" "${img_arg[@]+"${img_arg[@]}"}" 2>&1)" || fail "Retry-A (${act}): B takeover failed: $out"
@@ -709,7 +764,9 @@ STUB
   cp "$stub/u/state/done-desktop.env" "$stub/u/state/move-desktop.env"
   sed -i.bak -e 's/^OP_ID=.*/OP_ID=op-same-dbstate/' -e 's/^MOVE_ACTION=.*/MOVE_ACTION=restore/' -e 's/^PHASE=.*/PHASE='\'''\''/' -e 's/^DB_STATE=.*/DB_STATE=restore/' "$stub/u/state/move-desktop.env"
   rm -f "$stub/u/state/move-desktop.env.bak"
-  out="$(run_u op-same-dbstate restore RUN_ATTEMPT=2 2>&1)" || fail "B2: attempt 2 from DB_STATE failed: $out"
+  # shellcheck disable=SC1091
+  b2_mid="$(. "$stub/u/state/move-desktop.env" && printf '%s' "$MOVE_ID")"
+  out="$(run_u op-same-dbstate restore RESTORE_MOVE_ID="$b2_mid" RUN_ATTEMPT=2 2>&1)" || fail "B2: attempt 2 from DB_STATE failed: $out"
   grep -q '^POOL_MOVE_DONE action=restore pool=desktop ' <<<"$out" || fail "B2: missing POOL_MOVE_DONE"
   # B3: PHASE=db_done -> attempt 2 finishes without touching DB again
   rc=0; run_u op-same-dbdone reset_empty TARGET_IMAGE="ghcr.io/tam-ma/tamma-elsa:sha-next611" STUB_UNHEALTHY=1 >/dev/null 2>&1 || rc=$?

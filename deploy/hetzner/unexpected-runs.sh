@@ -150,6 +150,7 @@ import base64, json, os, sys
 # - Public Brain catalog / contract-test flow IDs in Tam-ma/tamma-brain (tests/cell-contract/flows*)
 # Every definition ID not in this set is printed as "<other>" so private flow
 # names can never leak into public deploy or pool-move logs.
+# BEGIN PUBLIC_DEFINITION_IDS
 PUBLIC_DEFINITION_IDS = frozenset({
     # Built-in Elsa workflows (Tam-ma/tamma)
     "acceptance-criteria-authoring",
@@ -275,6 +276,7 @@ PUBLIC_DEFINITION_IDS = frozenset({
     "tidy-branches",
     "tool-availability",
 })
+# END PUBLIC_DEFINITION_IDS
 
 def fmt_defs(items):
     cleaned = sorted({d if d in PUBLIC_DEFINITION_IDS else "<other>" for d in items})

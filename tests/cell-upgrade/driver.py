@@ -537,8 +537,9 @@ def cmd_seed(gateway_url: str, key_dir: Path, state_path: Path) -> None:
         "wait_id": body["decision"]["body"]["wait_id"],
     }
 
-    # Desktop run 7 (finished-before-move replay proof): drive hold-notes to complete on old cells
-    # and save its last next-step request + terminal response to replay after the move.
+    # Desktop run 7 (finished-before-move replay + upgraded-cell read proof): drive hold-notes
+    # to complete on old cells (without client_request_id, which is not a next-step field) and
+    # save the full ending response + pre-move events snapshot.
     st, _, body = d.request(
         "POST",
         "/v1/workflows/start",
@@ -562,7 +563,6 @@ def cmd_seed(gateway_url: str, key_dir: Path, state_path: Path) -> None:
     if s1["decision"]["kind"] != "execute":
         raise RuntimeError(f"expected execute for finished_run step 1, got {err_code(s1)}")
     last_rcpt = make_receipt([], executed_role="developer")
-    last_cid = "rehearsal-finished-last-receipt"
     last_step_seq = s1["decision"]["body"]["step_seq"]
     last_stage_id = s1["decision"]["body"]["stage_id"]
     st, _, s2 = d.request(
@@ -573,33 +573,48 @@ def cmd_seed(gateway_url: str, key_dir: Path, state_path: Path) -> None:
             "step_seq": last_step_seq,
             "stage_id": last_stage_id,
             "receipt": last_rcpt,
-            "client_request_id": last_cid,
         },
         caps=CAP_BY_RUN_ID,
     )
     assert_ok("seed finished_run finish", st, s2)
     if s2["decision"]["kind"] != "complete":
         raise RuntimeError(f"expected complete for finished_run, got {err_code(s2)}")
+    st_ev, _, pre_ev = d.request(
+        "POST",
+        "/v1/workflows/events",
+        {"run_token": s2["run_token"]},
+        caps=CAP_BY_RUN_ID,
+    )
+    assert_ok("seed finished_run /events", st_ev, pre_ev)
+    fin_evs = [e for e in pre_ev.get("events", []) if isinstance(e, dict) and e.get("kind") == "run.finished"]
+    if len(fin_evs) != 1 or fin_evs[0].get("outcome") != "complete":
+        raise RuntimeError(f"seed finished_run expected 1 complete run.finished event, got {len(fin_evs)}")
     state["finished_run"] = {
         "run_id": fr["run_id"],
         "last_run_token": s1["run_token"],
         "last_step_seq": last_step_seq,
         "last_stage_id": last_stage_id,
         "last_receipt": last_rcpt,
-        "last_client_request_id": last_cid,
-        "ending_kind": s2["decision"]["kind"],
+        "ending_response": s2,
         "ending_run_token": s2["run_token"],
+        "pre_move_events": pre_ev.get("events", []),
     }
 
-    # Desktop run 8 (timer due while pool is closed): seeded last so its 35s durable DelayFor
-    # timer is still live when during_stop halts the cells (~15s later), expires during the
-    # 45s closed-pool check, and must fire exactly once after reopening on the new cells.
+    state_path.write_text(json.dumps(state), encoding="utf-8")
+    os.chmod(state_path, 0o600)
+    print(">>> Seeded desktop runs (move + stuck + fanout + nested + finished + restore sets) and SaaS control run")
+
+
+def cmd_seed_timer(gateway_url: str, key_dir: Path, state_path: Path, timeout_s: int) -> None:
+    """Seed a human-wait run with durable DelayFor timeout right before closing the pool."""
+    state = json.loads(state_path.read_text(encoding="utf-8"))
+    d = build_clients(gateway_url, key_dir)["desktop"]
     st, _, body = d.request(
         "POST",
         "/v1/workflows/start",
         {
             "workflow_id": "desktop-issue-cycle",
-            "issue": make_issue("Overdue timer run", ["docs", "plan-approval", "wait-timeout:35"]),
+            "issue": make_issue("Overdue timer run", ["docs", "plan-approval", f"wait-timeout:{timeout_s}"]),
             "protocol_version": "v2",
         },
         caps=CAP_BY_RUN_ID,
@@ -621,7 +636,7 @@ def cmd_seed(gateway_url: str, key_dir: Path, state_path: Path) -> None:
     if body["decision"]["kind"] != "await_human":
         raise RuntimeError(f"expected await_human for timer_run, got {err_code(body)}")
     exp_ms = body["decision"]["body"].get("expires_at_ms")
-    if not isinstance(exp_ms, int) or exp_ms <= int(time.time() * 1000) + 5000:
+    if not isinstance(exp_ms, int) or exp_ms <= int(time.time() * 1000) + 15000:
         raise RuntimeError(f"timer_run missing future expires_at_ms: {exp_ms!r}")
     state["timer_run"] = {
         "run_id": tr["run_id"],
@@ -629,10 +644,110 @@ def cmd_seed(gateway_url: str, key_dir: Path, state_path: Path) -> None:
         "wait_id": body["decision"]["body"]["wait_id"],
         "expires_at_ms": exp_ms,
     }
-
     state_path.write_text(json.dumps(state), encoding="utf-8")
     os.chmod(state_path, 0o600)
-    print(">>> Seeded desktop runs (move + stuck + fanout + nested + finished + timer + restore sets) and SaaS control run")
+    print(f">>> Seeded timer_run (wait-timeout:{timeout_s}s)")
+
+
+def cmd_verify_timer(gateway_url: str, key_dir: Path, state_path: Path, stop_confirmed_ms: int) -> None:
+    """
+    Verify overdue timer fired exactly once AFTER both old containers stopped.
+    Reads /v1/workflows/events FIRST without calling /continue (which can repair
+    a timer itself). Note: the timer may fire when the first new cell starts,
+    before the gateway opens; the guarantee is one expiry and one finish after stop.
+    """
+    state = json.loads(state_path.read_text(encoding="utf-8"))
+    tr = state["timer_run"]
+    d = build_clients(gateway_url, key_dir)["desktop"]
+
+    def check_events(ev_body: dict[str, Any]) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+        evs = [e for e in ev_body.get("events", []) if isinstance(e, dict)]
+        exp = [e for e in evs if e.get("kind") == "run.human_wait_expired"]
+        fin = [e for e in evs if e.get("kind") == "run.finished"]
+        return exp, fin
+
+    exp_events: list[dict[str, Any]] = []
+    fin_events: list[dict[str, Any]] = []
+    deadline_s = time.monotonic() + 60.0
+    while time.monotonic() < deadline_s:
+        st_e, _, ev_body = d.request(
+            "POST",
+            "/v1/workflows/events",
+            {"run_token": tr["run_token"]},
+            caps=CAP_BY_RUN_ID,
+            retries=3,
+        )
+        assert_ok("[after-move] timer_run /events poll", st_e, ev_body)
+        exp_events, fin_events = check_events(ev_body)
+        if exp_events and fin_events:
+            break
+        time.sleep(1.5)
+
+    if len(exp_events) != 1 or len(fin_events) != 1:
+        raise RuntimeError(
+            f"[after-move] timer_run expected 1 expiry & 1 finish in /events, "
+            f"got expiry={len(exp_events)} finish={len(fin_events)}"
+        )
+    exp_ev = exp_events[0]
+    fin_ev = fin_events[0]
+    if exp_ev.get("wait_id") != tr["wait_id"]:
+        raise RuntimeError(f"[after-move] timer_run expiry wait_id mismatch: got {exp_ev.get('wait_id')!r}")
+    if not isinstance(exp_ev.get("at_ms"), int) or exp_ev["at_ms"] < stop_confirmed_ms:
+        raise RuntimeError(
+            f"[after-move] timer_run expiry at_ms={exp_ev.get('at_ms')!r} < stop_confirmed_ms={stop_confirmed_ms}"
+        )
+    if fin_ev.get("outcome") != "halt" or fin_ev.get("reason_code") != "wait_expired":
+        raise RuntimeError(
+            f"[after-move] timer_run finish unexpected outcome={fin_ev.get('outcome')!r} "
+            f"reason_code={fin_ev.get('reason_code')!r}"
+        )
+    if not isinstance(fin_ev.get("at_ms"), int) or fin_ev["at_ms"] < stop_confirmed_ms:
+        raise RuntimeError(
+            f"[after-move] timer_run finish at_ms={fin_ev.get('at_ms')!r} < stop_confirmed_ms={stop_confirmed_ms}"
+        )
+
+    # Re-read /events 3s later to confirm no second firing occurred across the two cells.
+    time.sleep(3.0)
+    st_e2, _, ev_body2 = d.request(
+        "POST",
+        "/v1/workflows/events",
+        {"run_token": tr["run_token"]},
+        caps=CAP_BY_RUN_ID,
+        retries=3,
+    )
+    assert_ok("[after-move] timer_run /events re-check", st_e2, ev_body2)
+    exp2, fin2 = check_events(ev_body2)
+    if len(exp2) != 1 or len(fin2) != 1 or exp2[0].get("wait_id") != tr["wait_id"]:
+        raise RuntimeError(
+            f"[after-move] timer_run duplicate firing detected: expiry={len(exp2)} finish={len(fin2)}"
+        )
+    print(
+        ">>> [after-move] overdue timer_run /events (no /continue): "
+        "1 run.human_wait_expired (matching wait_id) + 1 run.finished (halt/wait_expired), both after stop"
+    )
+
+
+def cmd_verify_finished_cell(gateway_url: str, key_dir: Path, state_path: Path) -> None:
+    """
+    Direct read of finished_run through /v1/workflows/events (which gateway always forwards
+    to /internal/brain/v1/workflows/events on the upgraded cell, never served from Redis).
+    """
+    state = json.loads(state_path.read_text(encoding="utf-8"))
+    fin = state["finished_run"]
+    d = build_clients(gateway_url, key_dir)["desktop"]
+    st, _, body = d.request(
+        "POST",
+        "/v1/workflows/events",
+        {"run_token": fin["ending_run_token"]},
+        caps=CAP_BY_RUN_ID,
+        retries=3,
+    )
+    assert_ok("[after-move] finished_run /events (upgraded cell)", st, body)
+    if body.get("run_id") != fin["run_id"]:
+        raise RuntimeError(f"[after-move] finished_run /events run_id mismatch: got {body.get('run_id')!r}")
+    if body.get("events") != fin["pre_move_events"]:
+        raise RuntimeError("[after-move] finished_run /events on upgraded cell differed from pre-move events")
+    print(">>> [after-move] finished_run /events on upgraded cell: exact same instance & complete ending ledger")
 
 
 def cmd_verify_before_move(gateway_url: str, key_dir: Path, state_path: Path) -> None:
@@ -1043,77 +1158,28 @@ def cmd_verify_reopened(gateway_url: str, key_dir: Path, state_path: Path, phase
         # 9. Nested sub-flow (split-work -> contract-part) started on old cells completes on new cells.
         finish_nested_split_work("nested_subflow_run", state["nested_subflow_run"])
 
-        # 10. Finished-before-move replay proof: repeating its last receipt (both with the original
-        #     client_request_id and without it) returns the exact same ending and starts nothing new.
+        # 10. Finished-before-move replay proof: repeating its last receipt (next-step has no
+        #     client_request_id) returns the EXACT same full ending response JSON.
         fin = state["finished_run"]
-        for mode, include_cid in (("same client_request_id", True), ("no client_request_id", False)):
-            req_body: dict[str, Any] = {
+        st_f, _, b_f = d.request(
+            "POST",
+            "/v1/workflows/next-step",
+            {
                 "run_token": fin["last_run_token"],
                 "step_seq": fin["last_step_seq"],
                 "stage_id": fin["last_stage_id"],
                 "receipt": fin["last_receipt"],
-            }
-            if include_cid:
-                req_body["client_request_id"] = fin["last_client_request_id"]
-            st_f, _, b_f = d.request(
-                "POST",
-                "/v1/workflows/next-step",
-                req_body,
-                caps=CAP_BY_RUN_ID,
-                retries=5,
-            )
-            assert_ok(f"[after-move] finished_run replay ({mode})", st_f, b_f)
-            if b_f["decision"]["kind"] != fin["ending_kind"] or b_f.get("run_token") != fin["ending_run_token"]:
-                raise RuntimeError(
-                    f"[after-move] finished_run replay ({mode}) returned different ending: "
-                    f"kind={b_f['decision'].get('kind')!r} want={fin['ending_kind']!r}"
-                )
-        print(">>> [after-move] finished_run replay (with & without client_request_id): same complete ending")
-
-        # 11. Overdue-timer proof: timer that came due while the pool was closed fires exactly once
-        #     after reopening on the new cells (no loss, no double-fire across both cells).
-        tr = state["timer_run"]
-        ended_body: dict[str, Any] | None = None
-        deadline_s = time.monotonic() + 60.0
-        while time.monotonic() < deadline_s:
-            st_t, _, b_t = d.request(
-                "POST",
-                "/v1/workflows/continue",
-                {"run_id": tr["run_id"]},
-                caps=CAP_BY_RUN_ID,
-                retries=3,
-            )
-            assert_ok("[after-move] timer_run /continue poll", st_t, b_t)
-            if b_t.get("outcome") == "already_ended":
-                ended_body = b_t
-                break
-            time.sleep(1.5)
-        if ended_body is None:
-            raise RuntimeError("[after-move] overdue timer_run did not fire within 60s after reopen")
-        if ended_body.get("ended") != "halt" or ended_body.get("ended_code") != "wait_expired":
+            },
+            caps=CAP_BY_RUN_ID,
+            retries=5,
+        )
+        assert_ok("[after-move] finished_run replay", st_f, b_f)
+        if b_f != fin["ending_response"]:
             raise RuntimeError(
-                f"[after-move] timer_run unexpected ending: ended={ended_body.get('ended')!r} "
-                f"ended_code={ended_body.get('ended_code')!r}"
+                f"[after-move] finished_run replay differed from saved ending: "
+                f"got code={err_code(b_f)} want code={err_code(fin['ending_response'])}"
             )
-        for pass_no in (1, 2):
-            if pass_no == 2:
-                time.sleep(3.0)
-            st_e, _, ev_body = d.request(
-                "POST",
-                "/v1/workflows/events",
-                {"run_token": tr["run_token"]},
-                caps=CAP_BY_RUN_ID,
-                retries=3,
-            )
-            assert_ok(f"[after-move] timer_run /events (check {pass_no})", st_e, ev_body)
-            exp_events = [
-                e for e in ev_body.get("events", []) if isinstance(e, dict) and e.get("kind") == "run.human_wait_expired"
-            ]
-            if len(exp_events) != 1:
-                raise RuntimeError(
-                    f"[after-move] timer_run expected exactly 1 run.human_wait_expired event (check {pass_no}), got {len(exp_events)}"
-                )
-        print(">>> [after-move] overdue timer_run fired exactly once (ended=halt, wait_expired, 1 human_wait_expired event)")
+        print(">>> [after-move] finished_run replay: exact full ending match")
     else:
         # After restore back to old 6ddd6c0: untouched nested sub-flow also still reads & completes!
         finish_nested_split_work("restore_nested_run", state["restore_nested_run"])
@@ -1194,14 +1260,20 @@ def cmd_verify_post_empty_survived(gateway_url: str, key_dir: Path, state_path: 
 
 def main() -> None:
     if len(sys.argv) < 3:
-        raise SystemExit("usage: driver.py <gen-keys|seed|verify-before-move|check-saas|check-closed-pool|check-pool-offline|check-hold-succeeds|verify-reopened|verify-empty|verify-post-empty-survived> ...")
+        raise SystemExit("usage: driver.py <gen-keys|seed|seed-timer|verify-before-move|verify-timer|verify-finished-cell|check-saas|check-closed-pool|check-pool-offline|check-hold-succeeds|verify-reopened|verify-empty|verify-post-empty-survived> ...")
     cmd = sys.argv[1]
     if cmd == "gen-keys":
         cmd_gen_keys(Path(sys.argv[2]))
     elif cmd == "seed":
         cmd_seed(sys.argv[2], Path(sys.argv[3]), Path(sys.argv[4]))
+    elif cmd == "seed-timer":
+        cmd_seed_timer(sys.argv[2], Path(sys.argv[3]), Path(sys.argv[4]), int(sys.argv[5]))
     elif cmd == "verify-before-move":
         cmd_verify_before_move(sys.argv[2], Path(sys.argv[3]), Path(sys.argv[4]))
+    elif cmd == "verify-timer":
+        cmd_verify_timer(sys.argv[2], Path(sys.argv[3]), Path(sys.argv[4]), int(sys.argv[5]))
+    elif cmd == "verify-finished-cell":
+        cmd_verify_finished_cell(sys.argv[2], Path(sys.argv[3]), Path(sys.argv[4]))
     elif cmd == "check-saas":
         cmd_check_saas(sys.argv[2], Path(sys.argv[3]), Path(sys.argv[4]))
     elif cmd == "check-closed-pool":

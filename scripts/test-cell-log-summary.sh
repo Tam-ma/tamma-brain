@@ -50,7 +50,7 @@ run() {
     if grep -qF -- "$s" <<<"$OUT"; then fail "$name: printed \"$s\""; fi
   done
   # Only our own workflow command.
-  if grep -n -- '::' <<<"$OUT" | grep -vqE '^[0-9]+:::warning title=Elsa flow skipped::[A-Za-z0-9._-]+: Brain flow [a-z0-9-]+@[0-9A-Za-z.-]+ \([0-9a-f]+…\) skipped: [a-z_]+$'; then
+  if grep -n -- '::' <<<"$OUT" | grep -vqE '^[0-9]+:::warning title=Elsa flow skipped::[A-Za-z0-9._-]+: Brain flow ([a-z0-9-]+|<other>)@[0-9A-Za-z.-]+ \([0-9a-f]+…\) skipped: [a-z_]+$'; then
     fail "$name: a \"::\" other than the skip warning"
   fi
 }
@@ -166,6 +166,24 @@ want "no log at all" "log summary: desktop-cell-1 skipped=0 errors=0 errors_sinc
 
 tmp="$(mktemp -d)"
 trap 'rm -rf "$tmp"' EXIT
+
+# Private-looking lowercase skipped flow name: not in the shared public allowlist -> <other>, never leaked!
+cat > "$tmp/priv-skip.txt" <<'LOG'
+desktop-cell-1  | [10:00:00 WRN] Brain flow acme-private-flow@1.0.0 (38251d2f…) skipped: loosened_floor
+LOG
+run "skip line (private lowercase id -> <other>)" desktop-cell-1 "$tmp/priv-skip.txt"
+want "skip line (private lowercase id -> <other>)" "skipped: desktop-cell-1 Brain flow <other>@1.0.0 (38251d2f…) skipped: loosened_floor
+::warning title=Elsa flow skipped::desktop-cell-1: Brain flow <other>@1.0.0 (38251d2f…) skipped: loosened_floor
+log summary: desktop-cell-1 skipped=1 errors=0 errors_since_start=0 last start not in window"
+if grep -q 'acme-private-flow' <<<"$OUT"; then
+  fail "skip line leaked private lowercase flow name!"
+fi
+
+# Missing allowlist file fails closed (even public names map to <other>).
+run "skip line (missing allowlist fails closed)" desktop-cell-1 "$fixtures/skip.txt" PUBLIC_DEFINITION_IDS_FILE="$tmp/nonexistent"
+want "skip line (missing allowlist fails closed)" "skipped: desktop-cell-1 Brain flow <other>@1.0.0 (38251d2f…) skipped: loosened_floor
+::warning title=Elsa flow skipped::desktop-cell-1: Brain flow <other>@1.0.0 (38251d2f…) skipped: loosened_floor
+log summary: desktop-cell-1 skipped=1 errors=0 errors_since_start=0 last start not in window"
 
 # At most 20 skip lines shown; the rest counted.
 for i in $(seq 1 25); do
@@ -316,7 +334,7 @@ case "$cmd" in
 esac
 STUB
 mkdir -p "$tmp/wf/deploy/hetzner"
-cp "$script" "$tmp/wf/deploy/hetzner/"
+cp "$script" deploy/hetzner/unexpected-runs.sh "$tmp/wf/deploy/hetzner/"
 cat > "$tmp/wf/deploy/hetzner/cell-health-check.sh" <<'STUB'
 #!/usr/bin/env bash
 cat >/dev/null

@@ -13,8 +13,10 @@
 #   skipped: <cell> Brain flow <id>@<version> (<hex>…) skipped: <reason>
 #   ::warning title=Elsa flow skipped::<cell>: Brain flow <id>@<version> (<hex>…) skipped: <reason>
 #       for a line in the cell's exact format ([HH:MM:SS INF|WRN|ERR] Brain
-#       flow ...), rebuilt from its checked fields: id [a-z0-9-]{1,64},
-#       version semver, hash prefix [0-9a-f]{6,16}, reason [a-z_]{1,40}.
+#       flow ...), rebuilt from its checked fields: id from the single fixed
+#       public definition ID allowlist in deploy/hetzner/unexpected-runs.sh
+#       (every other valid slug is printed as "<other>"), version semver,
+#       hash prefix [0-9a-f]{6,16}, reason [a-z_]{1,40}.
 #       At most 20 per cell; the rest are counted only.
 #   skipped: <cell> <n> x skipped (unparsed)
 #       other lines that mention "Brain flow" and "skipped": a count only.
@@ -99,12 +101,30 @@ if [ "${#log}" -gt "$max_bytes" ]; then
   exit 0
 fi
 
-out="$(awk -v cell="$cell" '
+# Load the single shared public definition ID allowlist from unexpected-runs.sh
+# next to this script (fail-closed to empty -> every unlisted id becomes <other>).
+script_dir="$(cd "$(dirname "$0")" && pwd)"
+pub_ids_src="${PUBLIC_DEFINITION_IDS_FILE:-${script_dir}/unexpected-runs.sh}"
+pub_ids=""
+if [ -r "$pub_ids_src" ]; then
+  pub_ids="$(awk '
+    /^# BEGIN PUBLIC_DEFINITION_IDS$/ { on = 1; next }
+    /^# END PUBLIC_DEFINITION_IDS$/   { on = 0; exit }
+    on && /^[[:space:]]*"[a-z0-9][a-z0-9._-]*",[[:space:]]*$/ {
+      s = $0; sub(/^[[:space:]]*"/, "", s); sub(/",[[:space:]]*$/, "", s)
+      printf "%s%s", (n++ ? " " : ""), s
+    }
+  ' "$pub_ids_src" 2>/dev/null || true)"
+fi
+
+out="$(awk -v cell="$cell" -v pub_list="$pub_ids" '
 BEGIN {
   ell = sprintf("%c%c%c", 226, 128, 166)   # U+2026, as the cell writes it
   tail = ell ") skipped: "
   ansi = sprintf("%c", 27) "\\[[0-9;]*m"
   shown = 0; strict = 0; unparsed = 0; errors = 0
+  split(pub_list, p_arr, " ")
+  for (i in p_arr) if (p_arr[i] != "") pub[p_arr[i]] = 1
   # Fixed categories: the first that matches names the error.
   ncat = 6
   pat[1] = "platform_events";               label[1] = "platform_events (known)"
@@ -136,6 +156,7 @@ function skip_line(line,    rest, at, sp, el, id, ver, hex, reason) {
   el = index(rest, tail); if (el < 2) return ""
   hex = substr(rest, 1, el - 1); reason = substr(rest, el + length(tail))
   if (id !~ /^[a-z0-9-]+$/ || length(id) > 64) return ""
+  if (!(id in pub)) id = "<other>"
   if (ver !~ /^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.]+)?$/ || length(ver) > 40) return ""
   if (hex !~ /^[0-9a-f]+$/ || length(hex) < 6 || length(hex) > 16) return ""
   if (reason !~ /^[a-z_]+$/ || length(reason) > 40) return ""
