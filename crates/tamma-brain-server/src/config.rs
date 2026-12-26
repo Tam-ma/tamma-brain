@@ -22,7 +22,9 @@
 //! | `TAMMA_BRAIN_REDIS_POOL_SIZE` | Max Redis connections per replica (default 16) |
 //! | `TAMMA_BRAIN_REDIS_TIMEOUT_MS` | Redis connect / command timeout (default 500) |
 //! | `TAMMA_BRAIN_CELL_SYNC_MS` | Cell registry poll interval with Redis (default 1000; one `GET` when unchanged) |
-//! | `TAMMA_BRAIN_MIN_DESKTOP_VERSION` | Lowest supported Tamma Desktop version `x.y.z` (empty or unset = off) |
+//! | `TAMMA_BRAIN_MIN_DESKTOP_VERSION` | Hard minimum Tamma Desktop version `x.y.z` (empty or unset = off; raising it cuts off running runs and needs an explicit decision) |
+//! | `TAMMA_BRAIN_MIN_DESKTOP_VERSION_START` | Lowest Tamma Desktop version `x.y.z` allowed to start new runs (empty or unset = off; existing runs finish) |
+//! | `TAMMA_BRAIN_DESKTOP_PAUSE_VERSION` | First Tamma Desktop version `x.y.z` that can pause a run for an update (empty or unset = nobody refused mid-run) |
 //! | `TAMMA_BRAIN_CLOSED_POOL_WAIT_SECS` | Hold requests while a pool or pinned cell is intentionally offline/closed (default 45, 0 = off, clamped to at most 45) |
 //! | `TAMMA_BRAIN_CLOSED_POOL_MAX_WAITERS` | Max concurrent requests waiting for a closed pool (default 256; above it, 503 at once) |
 //! | `GH_APP_*` | The Tamma Desktop GitHub App; see [`crate::github`] (each endpoint answers 503 until its secrets are set) |
@@ -421,12 +423,20 @@ impl ServerConfig {
         };
         let github = crate::github::GitHubSettings::from_env(github_store)?;
 
-        let min_desktop_version = match var("TAMMA_BRAIN_MIN_DESKTOP_VERSION") {
-            Some(raw) => Some(PlainVersion::parse(&raw).ok_or_else(|| {
-                "TAMMA_BRAIN_MIN_DESKTOP_VERSION must be x.y.z (for example 0.1.69)".to_string()
-            })?),
-            None => None,
+        let parse_plain_version = |name: &str| -> Result<Option<PlainVersion>, String> {
+            match var(name) {
+                Some(raw) => {
+                    Ok(Some(PlainVersion::parse(&raw).ok_or_else(|| {
+                        format!("{name} must be x.y.z (for example 0.1.69)")
+                    })?))
+                }
+                None => Ok(None),
+            }
         };
+        let min_desktop_version = parse_plain_version("TAMMA_BRAIN_MIN_DESKTOP_VERSION")?;
+        let min_desktop_version_start =
+            parse_plain_version("TAMMA_BRAIN_MIN_DESKTOP_VERSION_START")?;
+        let desktop_pause_version = parse_plain_version("TAMMA_BRAIN_DESKTOP_PAUSE_VERSION")?;
 
         Ok(Self {
             addr,
@@ -450,6 +460,8 @@ impl ServerConfig {
                 readiness,
                 github,
                 min_desktop_version,
+                min_desktop_version_start,
+                desktop_pause_version,
                 closed_pool_wait,
             },
             shared_stores,
