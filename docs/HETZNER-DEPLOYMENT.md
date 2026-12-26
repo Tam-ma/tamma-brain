@@ -63,7 +63,7 @@ Provision a single **Ubuntu 24.04 (x86_64)** server in Hetzner Dedicated (`robot
    | `GH_APP_WEBHOOK_SECRET_PREVIOUS` | optional | The old webhook secret during a rotation |
    | `CLOUDFLARE_API_TOKEN` / `CLOUDFLARE_ACCOUNT_ID` | production | Organization secrets. The deploy uses them only to set the Lite Worker's `FLOW_RELAY_KEYS` ([below](#the-flow-store-relay-key)) |
 
-   The `GH_APP_*` values are optional: each GitHub endpoint answers `503` until the secrets it needs are set. The workflow writes the secret values into `.env` as `base64:…`, so a PEM's newlines survive. Optional environment variable (or secret) `GH_APP_SLUG` skips the `GET /app` slug lookup.
+   The `GH_APP_*` values are optional: each GitHub endpoint answers `503` until the secrets it needs are set. The workflow writes the secret values into `.env` as `base64:…`, so a PEM's newlines survive. Optional environment variable (or secret) `GH_APP_SLUG` skips the `GET /app` slug lookup. Optional variable `TAMMA_BRAIN_MIN_DESKTOP_VERSION` (plain `x.y.z`, empty by default) sets the lowest supported Tamma Desktop version; when unset or empty the check is off.
 
 2. Run **Actions → Deploy Hetzner Docker Compose → Run workflow** with `environment: production` and **`bootstrap_host: true`** on the first run.
 3. Subsequent merges to `main` automatically trigger a rollout after `Release image` publishes the new `:sha-<short>` image.
@@ -289,6 +289,21 @@ Rolling cell deploys (`deploy/hetzner/roll-cells.sh`) and the post-deploy stuck-
 - A cell stopped on purpose is started again by the next deploy.
 - The rollout budget (`CELL_ROLL_BUDGET`, 15 minutes) limits waiting for health, not the whole operation.
 - A run locked at both samples can be missed by the stuck-run check.
+
+#### Whole-pool cell moves and recovery
+
+When a cell move must never run old and new images side by side on the same pool database, dispatch `Deploy to Hetzner` with `pool_upgrade_action` (`upgrade`, `restore`, or `reset_empty`) and `pool_upgrade_pool` (`desktop` or `saas`, one pool per run; `desktop` must finish healthy before `saas` can start). While a pool is closed, the gateway holds requests up to 45s unless waiter limits are reached, and normal deploys skip any pool with an unfinished move (`move-<pool>.env`) or stop immediately if `deploy.lock` is held.
+
+| State (`move-<pool>.env`) | What is running | Next command | Must not do |
+|---|---|---|---|
+| **Interrupted database work** (`DB_STATE=restore` or `reset_empty`) | Pool is closed and both cells are stopped; `elsa` database drop/load did not finish. | Re-run the same `restore` or `reset_empty` (or start a fresh `reset_empty`). | Do not run `upgrade` before database recreation finishes (`db_unfinished`). |
+| **`PHASE=db_done`** | Pool is closed; `restore` or `reset_empty` finished writing `elsa`, and one or both cells may have started. | Re-run the same action to finish starting and reopening without touching the database again, or run `upgrade` with a fixed image tag (`fix_forward`). | Do not manually drop or reload `elsa`, and do not switch from `restore` to `reset_empty` (or vice versa) while `db_done` is set. |
+| **`PHASE=reopening`** | Pool has pinned the new image and started registering cells in the gateway; live client work may already have landed. | Re-run the same action to finish health checks and reopening, or run `upgrade` with a fixed image tag (`fix_forward`, which re-closes and stops cleanly without touching `elsa`). | Do not run `restore` or `reset_empty` (`reopening_locked`). |
+| **`PHASE=fix_forward`** | A new `upgrade` image took over after `db_done` or `reopening` to re-close, stop, and start on the fixed image without touching `elsa`. | Re-run `upgrade` with the current or another fixed image tag (with `pool_upgrade_accept_unclean_stop=true` or `pool_upgrade_accept_unexpected_runs=true` only if explicitly decided). | Do not run `restore` or `reset_empty` (`reopening_locked`). |
+
+**"Re-run failed jobs" vs a fresh workflow dispatch:** every started operation ID (`github.run_id`) is durably recorded in `ops.log` on the host before any destructive act.
+- **Re-run failed jobs** reuses the same operation ID: it continues the move if that ID still owns `move-<pool>.env`, returns `POOL_MOVE_DONE` if it is the last finished move, and is **refused** (`superseded by a later operation; nothing done`) once any newer operation has taken over or finished — so a stale retry can never drop a database or repeat an old move.
+- **Fresh workflow dispatch** creates a new operation ID: it takes over an unfinished move (marking the previous ID superseded) or starts a new move, which can repeat a destructive action (`restore` or `reset_empty`) on purpose.
 
 The cells' networks have no internet access, and that stays so. A pool that reads the store gets a forwarder (`flow-store-desktop` or `flow-store-saas`) that passes TLS connections to the relay's host (`brain.tamma.dev`) and refuses any other. It shares a network with that pool's cells alone, and cannot read the traffic. It needs outbound TCP 443, and UDP 53 to `1.1.1.1` and `9.9.9.9`.
 

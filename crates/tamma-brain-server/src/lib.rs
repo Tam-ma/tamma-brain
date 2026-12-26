@@ -8,6 +8,7 @@
 
 pub mod admin;
 pub mod backend;
+pub mod client_version;
 pub mod config;
 pub mod error;
 pub mod extract;

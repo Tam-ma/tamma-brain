@@ -265,7 +265,14 @@ case "$cmd" in
         for a in "$@"; do
           if [[ "$a" =~ ^(desktop|saas)-cell-[12]$ ]]; then svc="$a"; break; fi
         done
-        if [ "${STUB_UNHEALTHY:-0}" = "1" ] || { [ -n "${STUB_UNHEALTHY_CELL:-}" ] && [ "$svc" = "$STUB_UNHEALTHY_CELL" ]; }; then
+        hc_fail=0
+        if [ -n "${STUB_FAIL_HEALTH_AFTER:-}" ]; then
+          hc_file="${STUB_DIR}/hc.count"
+          printf x >> "$hc_file"
+          hc_n="$(wc -c < "$hc_file" | tr -d ' ')"
+          if [ "$hc_n" -gt "$STUB_FAIL_HEALTH_AFTER" ]; then hc_fail=1; fi
+        fi
+        if [ "$hc_fail" -eq 1 ] || [ "${STUB_UNHEALTHY:-0}" = "1" ] || { [ -n "${STUB_UNHEALTHY_CELL:-}" ] && [ "$svc" = "$STUB_UNHEALTHY_CELL" ]; }; then
           printf '{"ready":false}\n'
         else
           printf '{"ready":true}\n'
@@ -361,8 +368,8 @@ STUB
   if grep -q '/v1/admin/cells/drain' "$stub/u/log"; then fail "must NEVER call /drain"; fi
   grep -q '^compose up -d --wait --wait-timeout 2 desktop-cell-1 desktop-cell-2$' "$stub/u/log" || fail "did not start both cells together"
   grep -q '^POOL_MOVE_DONE action=upgrade pool=desktop tag=sha-next111$' <<<"$out" || fail "missing POOL_MOVE_DONE"
-  grep -qE '^>>> \[desktop\] pool closed duration \(upgrade\): [0-9]+s \(drain=[0-9]+s stop=[0-9]+s backup=[0-9]+s check=[0-9]+s db=[0-9]+s start_health=[0-9]+s stuck=[0-9]+s reopen=[0-9]+s\); a Desktop is refused only when closed longer than 45s$' <<<"$out" \
-    || fail "missing per-phase closed duration line (with stuck & 45s note): $out"
+  grep -qE '^>>> \[desktop\] pool closed duration \(upgrade\): [0-9]+s \(drain=[0-9]+s stop=[0-9]+s backup=[0-9]+s check=[0-9]+s db=[0-9]+s start_health=[0-9]+s stuck=[0-9]+s reopen=[0-9]+s\); the gateway holds requests up to 45s while closed unless waiter limits are reached$' <<<"$out" \
+    || fail "missing per-phase closed duration line (with stuck & 45s wording): $out"
   grep -q '^TAMMA_BRAIN_CELL_RESUME_UNCLAIMED=true$' "$stub/u/pool-desktop.env" || fail "pool-desktop.env not written"
   [ ! -f "$stub/u/state/move-desktop.env" ] && [ -f "$stub/u/state/done-desktop.env" ] || fail "move not renamed to done"
   : > "$stub/u/log"
@@ -555,6 +562,85 @@ STUB
   cnt="$(find "$stub/u/state" -maxdepth 1 -name 'elsa-desktop-*.pgdump.gz' | wc -l | tr -d ' ')"
   [ "$cnt" -le 2 ] || fail "backup retention left $cnt backups (want <= 2)"
   [ "$(find "$stub/u/state" -maxdepth 1 -name '*.sha256' | wc -l | tr -d ' ')" -eq 0 ] || fail "unexpected .sha256 file created"
+
+  # Final review Point 1: stale retry MUST be refused ("superseded by a later operation; nothing done")
+  # for reset_empty, restore, upgrade, and an older finished op after a later move finished.
+  # 1a. reset_empty interrupted as A -> finished by B -> stale retry of A MUST NOT drop DB or close pool!
+  rc=0; run_u op-stale-reset-A reset_empty TARGET_IMAGE="ghcr.io/tam-ma/tamma-elsa:sha-next601" STUB_UNHEALTHY=1 >/dev/null 2>&1 || rc=$?
+  [ "$rc" -ne 0 ] || fail "Point 1a: op-stale-reset-A should fail unhealthy"
+  out="$(run_u op-stale-reset-B reset_empty TARGET_IMAGE="ghcr.io/tam-ma/tamma-elsa:sha-next601" 2>&1)" || fail "Point 1a: B takeover failed: $out"
+  grep -q '^POOL_MOVE_DONE action=reset_empty pool=desktop tag=sha-next601$' <<<"$out" || fail "Point 1a: B missing POOL_MOVE_DONE"
+  : > "$stub/u/log"
+  rc=0; out="$(run_u op-stale-reset-A reset_empty TARGET_IMAGE="ghcr.io/tam-ma/tamma-elsa:sha-next601" 2>&1)" || rc=$?
+  if [ "$rc" -eq 0 ] || ! grep -q "superseded by a later operation; nothing done" <<<"$out"; then
+    fail "Point 1a: stale reset_empty A was not refused as superseded! rc=$rc out=$out"
+  fi
+  if grep -qE 'db_drop|/v1/admin/cells/offline' "$stub/u/log"; then
+    fail "Point 1a: stale reset_empty A touched pool or DB! log=$(cat "$stub/u/log")"
+  fi
+
+  # 1b. restore interrupted as A -> finished by B -> stale retry of A MUST NOT drop/reload DB or close pool!
+  rc=0; run_u op-stale-rest-A restore STUB_UNHEALTHY=1 >/dev/null 2>&1 || rc=$?
+  [ "$rc" -ne 0 ] || fail "Point 1b: op-stale-rest-A should fail unhealthy"
+  out="$(run_u op-stale-rest-B restore 2>&1)" || fail "Point 1b: B restore takeover failed: $out"
+  grep -q '^POOL_MOVE_DONE action=restore pool=desktop ' <<<"$out" || fail "Point 1b: B restore missing POOL_MOVE_DONE"
+  : > "$stub/u/log"
+  rc=0; out="$(run_u op-stale-rest-A restore 2>&1)" || rc=$?
+  if [ "$rc" -eq 0 ] || ! grep -q "superseded by a later operation; nothing done" <<<"$out"; then
+    fail "Point 1b: stale restore A was not refused as superseded! rc=$rc out=$out"
+  fi
+  if grep -qE 'db_drop|db_restore|/v1/admin/cells/offline' "$stub/u/log"; then
+    fail "Point 1b: stale restore A touched pool or DB! log=$(cat "$stub/u/log")"
+  fi
+
+  # 1c. upgrade interrupted as A -> finished by B -> stale retry of A refused; also older finished op (op-1) refused!
+  rc=0; run_u op-stale-upg-A upgrade TARGET_IMAGE="ghcr.io/tam-ma/tamma-elsa:sha-next602" STUB_UNHEALTHY=1 >/dev/null 2>&1 || rc=$?
+  [ "$rc" -ne 0 ] || fail "Point 1c: op-stale-upg-A should fail unhealthy"
+  out="$(run_u op-stale-upg-B upgrade TARGET_IMAGE="ghcr.io/tam-ma/tamma-elsa:sha-next602" 2>&1)" || fail "Point 1c: B upgrade takeover failed: $out"
+  grep -q '^POOL_MOVE_DONE action=upgrade pool=desktop tag=sha-next602$' <<<"$out" || fail "Point 1c: B upgrade missing POOL_MOVE_DONE"
+  : > "$stub/u/log"
+  rc=0; out="$(run_u op-stale-upg-A upgrade TARGET_IMAGE="ghcr.io/tam-ma/tamma-elsa:sha-next602" 2>&1)" || rc=$?
+  if [ "$rc" -eq 0 ] || ! grep -q "superseded by a later operation; nothing done" <<<"$out"; then
+    fail "Point 1c: stale upgrade A was not refused as superseded! rc=$rc out=$out"
+  fi
+  if grep -q '/v1/admin/cells/offline' "$stub/u/log"; then
+    fail "Point 1c: stale upgrade A closed the pool!"
+  fi
+  : > "$stub/u/log"
+  rc=0; out="$(run_u op-1 upgrade TARGET_IMAGE="ghcr.io/tam-ma/tamma-elsa:sha-next111" 2>&1)" || rc=$?
+  if [ "$rc" -eq 0 ] || ! grep -q "superseded by a later operation; nothing done" <<<"$out"; then
+    fail "Point 1d: older finished op-1 was not refused as superseded after later moves! rc=$rc out=$out"
+  fi
+  [ ! -s "$stub/u/log" ] || fail "Point 1d: older finished op-1 should not have touched gateway/docker"
+
+  # Final review Point 2a: cell turns unhealthy AFTER initial wait_cell_ready (2 probes) and BEFORE register ->
+  # MUST fail pre_reopen_health, open NOTHING (no /register call), and keep pool CLOSED!
+  rm -f "$stub/u/hc.count"
+  : > "$stub/u/log"
+  rc=0; out="$(run_u op-pre-reopen upgrade TARGET_IMAGE="ghcr.io/tam-ma/tamma-elsa:sha-next603" STUB_FAIL_HEALTH_AFTER=2 2>&1)" || rc=$?
+  if [ "$rc" -eq 0 ] || ! grep -q "pre_reopen_health" <<<"$out" || ! grep -q "remains CLOSED" <<<"$out"; then
+    fail "Point 2a: pre-reopen health failure did not stop cleanly closed! rc=$rc out=$out"
+  fi
+  if grep -q '/v1/admin/cells/register' "$stub/u/log"; then
+    fail "Point 2a: pre-reopen health failure still registered a cell!"
+  fi
+  # Cleanly finish op-pre-reopen (same owner!) so pool is open again.
+  rm -f "$stub/u/hc.count"
+  out="$(run_u op-pre-reopen upgrade TARGET_IMAGE="ghcr.io/tam-ma/tamma-elsa:sha-next603" 2>&1)" || fail "Point 2a cleanup failed: $out"
+
+  # Final review Point 2b: both cells pass wait_cell_ready (2) AND pre-reopen check (2 -> total 4), then fail
+  # post-reopen live health check (5th probe) -> MUST close both cells back offline and report CLOSED!
+  rm -f "$stub/u/hc.count"
+  : > "$stub/u/log"
+  rc=0; out="$(run_u op-post-reopen upgrade TARGET_IMAGE="ghcr.io/tam-ma/tamma-elsa:sha-next604" STUB_FAIL_HEALTH_AFTER=4 2>&1)" || rc=$?
+  if [ "$rc" -eq 0 ] || ! grep -q "post_reopen_health" <<<"$out" || ! grep -q "closed both cells again" <<<"$out" || ! grep -q "remains CLOSED" <<<"$out"; then
+    fail "Point 2b: post-reopen health failure did not close pool back! rc=$rc out=$out"
+  fi
+  [ "$(cat "$stub/u/status.desktop-cell-1")" = "offline" ] && [ "$(cat "$stub/u/status.desktop-cell-2")" = "offline" ] \
+    || fail "Point 2b: cells were not closed back offline after post-reopen health failure"
+  rm -f "$stub/u/hc.count"
+  out="$(run_u op-post-reopen upgrade TARGET_IMAGE="ghcr.io/tam-ma/tamma-elsa:sha-next604" 2>&1)" || fail "Point 2b cleanup failed: $out"
+  grep -q '^POOL_MOVE_DONE action=upgrade pool=desktop tag=sha-next604$' <<<"$out" || fail "Point 2b cleanup missing POOL_MOVE_DONE"
 fi
 
 if [ "$failures" -gt 0 ]; then echo "test-upgrade-cell-pool.sh: $failures failure(s)" >&2; exit 1; fi
