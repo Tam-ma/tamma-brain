@@ -415,19 +415,6 @@ jobs:
           else
             echo "::warning::Could not upload stuck-runs.sh; the deploy goes on without the stuck-run check."
           fi
-          # The post-deploy unexpected-runs report (read-only diagnostic) is copied
-          # on its own: if this fails the deploy goes on and prints unknown.
-          UNEXPECTED_RUNS_UPLOADED=""
-          if scp -P "$SSH_PORT" \
-            -i "$SSH_DIR/id" \
-            -o BatchMode=yes \
-            -o StrictHostKeyChecking=yes \
-            -o UserKnownHostsFile="$SSH_DIR/known_hosts" \
-            deploy/hetzner/unexpected-runs.sh "${TARGET}:${STAGE_DIR}/unexpected-runs.sh"; then
-            UNEXPECTED_RUNS_UPLOADED=1
-          else
-            echo "::warning::Could not upload unexpected-runs.sh; the deploy goes on without the unexpected-runs report."
-          fi
           scp -P "$SSH_PORT" \
             -i "$SSH_DIR/id" \
             -o BatchMode=yes \
@@ -551,7 +538,7 @@ jobs:
           fi
 
           # Install staged files into shared /opt/tamma-brain/deploy only while holding deploy.lock.
-          for sf in docker-compose.cells.yml roll-cells.sh apply-pool-pins.sh paused-runs.sh stuck-runs.sh unexpected-runs.sh; do
+          for sf in docker-compose.cells.yml roll-cells.sh apply-pool-pins.sh paused-runs.sh stuck-runs.sh; do
             if [ -f "${STAGE_DIR}/${sf}" ]; then
               cp "${STAGE_DIR}/${sf}" "/opt/tamma-brain/deploy/${sf}.tmp.$$"
               mv "/opt/tamma-brain/deploy/${sf}.tmp.$$" "/opt/tamma-brain/deploy/${sf}"
@@ -850,24 +837,50 @@ jobs:
           fi
 
           # Read-only report per pool for unexpected unfinished runs (non-brain
-          # workflows or switched-off Brain flows). Prints only the script's
-          # public verdict lines (none|some|unknown and fixed flow definition
-          # IDs; never run IDs or counts). Never fails or changes the deploy.
-          if [ "$UNEXPECTED_RUNS_UPLOADED" = 1 ]; then
-            timeout --kill-after=5s 90s ssh "${SSH_OPTS[@]}" "$TARGET" \
-              'cd /opt/tamma-brain/deploy && for p in desktop saas; do UNEXPECTED_RUNS_TIMEOUT=15s bash unexpected-runs.sh docker-compose.cells.yml "$p" </dev/null || true; done' \
-              || {
-                echo "unexpected runs (non-brain): desktop unknown"
-                echo "unexpected runs (disabled-brain): desktop unknown"
-                echo "unexpected runs (non-brain): saas unknown"
-                echo "unexpected runs (disabled-brain): saas unknown"
-              }
-          else
-            echo "unexpected runs (non-brain): desktop unknown"
-            echo "unexpected runs (disabled-brain): desktop unknown"
-            echo "unexpected runs (non-brain): saas unknown"
-            echo "unexpected runs (disabled-brain): saas unknown"
-          fi
+          # workflows or switched-off Brain flows). Streams the checked-in script
+          # over SSH stdin once per pool with its own hard time limit and strictly
+          # filters stdout on the runner so a crash, timeout, missing verdict, or
+          # unexpected output always prints unknown and never changes the deploy.
+          for pool in desktop saas; do
+            out=""
+            out="$(timeout --kill-after=5s "${UNEXPECTED_RUNS_SSH_TIMEOUT:-45s}" ssh "${SSH_OPTS[@]}" "$TARGET" \
+              "cd /opt/tamma-brain/deploy && UNEXPECTED_RUNS_TIMEOUT=15s bash -s -- docker-compose.cells.yml '$pool'" \
+              < deploy/hetzner/unexpected-runs.sh 2>/dev/null)" || true
+            re_nb="^unexpected runs \(non-brain\): ${pool} (none|some|unknown)$"
+            re_nb_defs="^unexpected runs \(non-brain\) definitions: ${pool} ([a-z0-9][a-z0-9._-]{0,63}|<other>|<more>)(,([a-z0-9][a-z0-9._-]{0,63}|<other>|<more>))*$"
+            re_db="^unexpected runs \(disabled-brain\): ${pool} (none|some|unknown)$"
+            re_db_defs="^unexpected runs \(disabled-brain\) definitions: ${pool} ([a-z0-9][a-z0-9._-]{0,63}|<other>|<more>)(,([a-z0-9][a-z0-9._-]{0,63}|<other>|<more>))*$"
+            nb_line=""
+            nb_defs=""
+            db_line=""
+            db_defs=""
+            valid=1
+            while IFS= read -r line; do
+              if [ -z "$line" ]; then continue; fi
+              if [[ "$line" =~ $re_nb ]]; then
+                if [ -z "$nb_line" ]; then nb_line="$line"; else valid=0; fi
+              elif [[ "$line" =~ $re_nb_defs ]]; then
+                if [ -z "$nb_defs" ]; then nb_defs="$line"; else valid=0; fi
+              elif [[ "$line" =~ $re_db ]]; then
+                if [ -z "$db_line" ]; then db_line="$line"; else valid=0; fi
+              elif [[ "$line" =~ $re_db_defs ]]; then
+                if [ -z "$db_defs" ]; then db_defs="$line"; else valid=0; fi
+              else
+                valid=0
+              fi
+            done <<<"$out"
+            if [ "$valid" -eq 1 ] && [ -n "$nb_line" ] && [ -n "$db_line" ] \
+               && { [ -z "$nb_defs" ] || [[ "$nb_line" == *" some" ]]; } \
+               && { [ -z "$db_defs" ] || [[ "$db_line" == *" some" ]]; }; then
+              printf '%s\n' "$nb_line"
+              if [ -n "$nb_defs" ]; then printf '%s\n' "$nb_defs"; fi
+              printf '%s\n' "$db_line"
+              if [ -n "$db_defs" ]; then printf '%s\n' "$db_defs"; fi
+            else
+              echo "unexpected runs (non-brain): $pool unknown"
+              echo "unexpected runs (disabled-brain): $pool unknown"
+            fi
+          done
 
           # Every cell is healthy with the key: make it current and drop the old.
           # Never retire a relay key while any pool was left out of this deploy.

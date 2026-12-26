@@ -382,13 +382,25 @@ kill_pg_at "after_one_offline" "$OP_UPG" upgrade "$NEW_TAG"
 section_done "3a. kill #1 after_one_offline: PGID & lock gone, SaaS OK"
 
 kill_pg_at "during_stop" "$OP_UPG" upgrade "$NEW_TAG"
+# Overdue-timer proof (part 1): while both Desktop cells are stopped, verify timer_run has NOT
+# fired yet (still Running in Postgres). Then check-closed-pool holds for 45s while stopped, and
+# we verify now > expires_at_ms so the timer is guaranteed to come due while the pool is closed.
+timer_run_id="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["timer_run"]["run_id"])' "$RUNS_JSON")"
+timer_exp_ms="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["timer_run"]["expires_at_ms"])' "$RUNS_JSON")"
+timer_pre_status="$(dc exec -T elsa-desktop-db psql -X -q -t -A -U elsa -d elsa -v run_id="$timer_run_id" <<'SQL'
+SELECT "Status" FROM "Elsa"."WorkflowInstances" WHERE "CorrelationId" = :'run_id';
+SQL
+)"
+[ "$timer_pre_status" = "Running" ] \
+  || { echo "::error::timer_run status while stopped was '${timer_pre_status}' (expected Running — fired before pool closed!)" >&2; exit 1; }
 python3 tests/cell-upgrade/driver.py check-closed-pool "$GATEWAY_URL" "$KEY_DIR" "$RUNS_JSON"
+python3 -c 'import sys,time; rem=(int(sys.argv[1])+1500-int(time.time()*1000))/1000.0; rem>0 and time.sleep(rem)' "$timer_exp_ms"
 cp "${WORK_DIR}/.env" "${WORK_DIR}/incoming.env"
 sed -i "s|^TAMMA_ELSA_DESKTOP_IMAGE=.*|TAMMA_ELSA_DESKTOP_IMAGE=${NEW_IMAGE}|" "${WORK_DIR}/incoming.env"
 filt_err="$(bash deploy/hetzner/apply-pool-pins.sh "${WORK_DIR}/.env" "${WORK_DIR}/incoming.env" "$STATE_DIR" \
   "desktop-cell-1=desktop desktop-cell-2=desktop saas-cell-1=saas saas-cell-2=saas" 2>&1 >/dev/null || true)"
 grep -q "unfinished whole-pool move" <<<"$filt_err" || { echo "::error::normal deploy did not skip unfinished move" >&2; exit 1; }
-section_done "3b. kill #2 during_stop: deploy.lock blocked normal deploy, 6-endpoint 503/Retry-After, unfinished skip"
+section_done "3b. kill #2 during_stop: deploy.lock blocked normal deploy, timer due while closed, 6-endpoint 503/Retry-After, unfinished skip"
 
 kill_pg_at "after_one_started" "$OP_UPG" upgrade "$NEW_TAG" RUN_ATTEMPT=2
 section_done "3c. kill #3 after_one_started (attempt 2 continuation, half-started pool): PGID & lock gone, SaaS OK"
@@ -424,8 +436,24 @@ check_resume_env desktop-cell-2 "true"
 check_resume_env saas-cell-1    ""
 check_resume_env saas-cell-2    ""
 python3 tests/cell-upgrade/driver.py verify-reopened "$GATEWAY_URL" "$KEY_DIR" "$RUNS_JSON" after-move
+# DB-level proof for finished_run replay & overdue timer_run:
+# - finished_run still has exactly 1 WorkflowInstances row (Finished) — nothing new started on replay.
+# - timer_run has exactly 1 WorkflowInstances row (Finished) after firing once post-move.
+finished_run_id="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["finished_run"]["run_id"])' "$RUNS_JSON")"
+fin_db="$(dc exec -T elsa-desktop-db psql -X -q -t -A -U elsa -d elsa -v run_id="$finished_run_id" <<'SQL'
+SELECT COUNT(*) || '|' || COALESCE(MIN("Status"), '') FROM "Elsa"."WorkflowInstances" WHERE "CorrelationId" = :'run_id';
+SQL
+)"
+[ "$fin_db" = "1|Finished" ] \
+  || { echo "::error::finished_run DB check after replay got '${fin_db}', expected '1|Finished' (nothing new started)" >&2; exit 1; }
+timer_db="$(dc exec -T elsa-desktop-db psql -X -q -t -A -U elsa -d elsa -v run_id="$timer_run_id" <<'SQL'
+SELECT COUNT(*) || '|' || COALESCE(MIN("Status"), '') FROM "Elsa"."WorkflowInstances" WHERE "CorrelationId" = :'run_id';
+SQL
+)"
+[ "$timer_db" = "1|Finished" ] \
+  || { echo "::error::timer_run DB check after overdue expiry got '${timer_db}', expected '1|Finished'" >&2; exit 1; }
 python3 tests/cell-upgrade/driver.py check-saas      "$GATEWAY_URL" "$KEY_DIR" "$RUNS_JSON"
-section_done "3e. kill #5 before_final_line + same OP_ID idempotency, 1 backup, switch=true, 6 endpoints 200 OK"
+section_done "3e. kill #5 before_final_line + same OP_ID idempotency, 1 backup, switch=true, overdue timer & finished replay, 6 endpoints 200 OK"
 
 # 3f. Explicit check (#167): requests sent while the pool is closed just before reopening
 #     are held by the gateway and return HTTP 200 as soon as the pool opens again.

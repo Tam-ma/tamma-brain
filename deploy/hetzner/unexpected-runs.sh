@@ -10,8 +10,9 @@
 #
 #   unexpected-runs.sh <compose file> <pool>
 #
-# Public stdout prints ONLY fixed verdict lines (plus sorted unique public
-# definition IDs when a verdict is "some" — never run IDs, counts, or raw
+# Public stdout prints ONLY fixed verdict lines (plus sorted unique definition
+# IDs from the fixed public allowlist below when a verdict is "some", mapping
+# every other ID to "<other>" — never private names, run IDs, counts, or raw
 # database/relay error text):
 #
 #   unexpected runs (non-brain): <pool> none|some|unknown
@@ -141,11 +142,142 @@ runs_raw="$(ask_db "$runs_sql")" || emit unknown unknown "runs query"
 # 3. Validate index + classify unfinished DefinitionIds strictly in Python.
 verdicts="$(
   INDEX_RAW="$index_raw" RUNS_RAW="$runs_raw" CHANNEL="$channel" python3 - <<'PY' 2>/dev/null
-import base64, json, os, re, sys
-SLUG_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{0,63}$")
+import base64, json, os, sys
+
+# Fixed allowlist of definition IDs that are already public:
+# - Built-in Elsa workflow DefinitionIds in Tam-ma/tamma (apps/tamma-elsa/src/, commit 7b9904a13)
+# - Coded Brain flow IDs in Tam-ma/tamma (BrainCellBridgeService.cs RootWorkflows + ChildWorkflows)
+# - Public Brain catalog / contract-test flow IDs in Tam-ma/tamma-brain (tests/cell-contract/flows*)
+# Every definition ID not in this set is printed as "<other>" so private flow
+# names can never leak into public deploy or pool-move logs.
+PUBLIC_DEFINITION_IDS = frozenset({
+    # Built-in Elsa workflows (Tam-ma/tamma)
+    "acceptance-criteria-authoring",
+    "add-logging",
+    "adl-orchestrator",
+    "adr-authoring",
+    "ambiguity-scoring",
+    "assessment",
+    "backlog-prioritization",
+    "blocker-diagnosis",
+    "branch-cleanup",
+    "branch-creation",
+    "branch-sync",
+    "ci-health",
+    "ci-with-debug-retry",
+    "clarifying-questions",
+    "clean-up-failed-tenant",
+    "code-review",
+    "code-review-panel",
+    "context-gathering",
+    "create-issues",
+    "create-tenant",
+    "db",
+    "debug-by-environment",
+    "debug-diagnosis",
+    "debug-without-data",
+    "debugging",
+    "delete-tenant",
+    "dependency-updates",
+    "deployment-pipeline",
+    "design-proposal",
+    "design-proposal-delivery",
+    "diff-review",
+    "docs-task",
+    "document-lifecycle",
+    "document-review",
+    "emergency-rollback",
+    "exploratory-charter",
+    "final-acceptance",
+    "hosting",
+    "hourly-analytics-rollup",
+    "incident-diagnosis",
+    "incident-postmortem",
+    "incident-response",
+    "incident-response-plan",
+    "issue-decomposition",
+    "issue-triage",
+    "llm-call",
+    "mentorship",
+    "merge",
+    "merge-approval",
+    "plan-generation",
+    "plan-review",
+    "pr-review-feedback",
+    "prod-logging-setup",
+    "project-setup",
+    "pull-request",
+    "release",
+    "research",
+    "review-panel",
+    "review-single-reviewer",
+    "rotate-secret",
+    "security-scan",
+    "server-access",
+    "single-issue-cycle",
+    "split-parent-acceptance",
+    "standup-synthesis",
+    "status-answer",
+    "task-creation",
+    "task-review",
+    "tdd-cycle",
+    "tdd-with-debug-retry",
+    "tech-debt-item-triage",
+    "tech-debt-triage",
+    "test-case-creation",
+    "test-plan-authoring",
+    "testing-pipeline",
+    "threat-model",
+    "triage-ambiguity",
+    "triage-context-gathering",
+    "triage-item-cycle",
+    "triage-po-decision",
+    "triage-split",
+    "update-issue-status",
+    "user-data-access",
+    # Coded Brain flows (Tam-ma/tamma BrainCellBridgeService.cs)
+    "desktop-coding",
+    "desktop-debug",
+    "desktop-issue-cycle",
+    "desktop-requirements",
+    "desktop-subtask",
+    "desktop-triage",
+    "git-commit-push",
+    "repo-hygiene",
+    # Public catalog & contract-test Brain flows (Tam-ma/tamma-brain tests/cell-contract/flows*)
+    "accept-findings",
+    "answer-reviews",
+    "commit-notes",
+    "commit-plain",
+    "contract-part",
+    "drop-preview",
+    "file-issues",
+    "fix-and-check",
+    "hold-notes",
+    "hosted-notes",
+    "hosted-summary",
+    "local-notes",
+    "look-first",
+    "merge-when-green",
+    "plan",
+    "publish-release",
+    "release-part",
+    "requirement-question",
+    "review-changes",
+    "sample-repositories",
+    "sample-repository",
+    "ship-release",
+    "short-hold",
+    "sort-out",
+    "spec",
+    "spike",
+    "split-work",
+    "tidy-branches",
+    "tool-availability",
+})
 
 def fmt_defs(items):
-    cleaned = sorted({d if SLUG_RE.match(d) else "<other>" for d in items})
+    cleaned = sorted({d if d in PUBLIC_DEFINITION_IDS else "<other>" for d in items})
     if len(cleaned) > 20:
         cleaned = cleaned[:20] + ["<more>"]
     return ",".join(cleaned)

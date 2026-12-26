@@ -135,11 +135,53 @@ fi
 run_case "none (zero unfinished runs)" 0 none none "" "" "" \
   STUB_KV="$GOOD_INDEX" STUB_RUNS="END|OK\n"
 
-# 3. Some of (a): unfinished non-Brain Elsa workflow (create-issues, triage-item-cycle) + non-slug sanitized to <other>.
+# 3. Some of (a): unfinished non-Brain Elsa workflow (create-issues, triage-item-cycle),
+#    non-slug IDs, AND private-looking lowercase IDs (not on the fixed public allowlist)
+#    all map to <other> so private names never leak into public logs.
 run_case "some of (a): non-brain workflow" 1 some none "" "create-issues" "" \
   STUB_KV="$GOOD_INDEX" STUB_RUNS="D|desktop-issue-cycle\nD|create-issues\nEND|OK\n"
 run_case "some of (a): non-slug definition id sanitized to <other>" 1 some none "" "<other>,create-issues" "" \
   STUB_KV="$GOOD_INDEX" STUB_RUNS="D|create-issues\nD|Secret Custom Name\nEND|OK\n"
+out_priv="" ; rc_priv=0
+out_priv="$(env PATH="$stub/bin:$PATH" STUB_DIR="$stub" STUB_KV="$GOOD_INDEX" \
+  STUB_RUNS="D|acme-private-workflow\nD|create-issues\nEND|OK\n" \
+  bash "$script" "$stub/docker-compose.cells.yml" desktop 2>"$stub/priv.err")" || rc_priv=$?
+err_priv="$(cat "$stub/priv.err")"
+printf -- '--- some of (a): private lowercase definition id mapped to <other>\n%s\n' "$out_priv"
+want_priv="$(printf 'unexpected runs (non-brain): desktop some\nunexpected runs (non-brain) definitions: desktop <other>,create-issues\nunexpected runs (disabled-brain): desktop none')"
+if [ "$rc_priv" -ne 1 ] || [ "$out_priv" != "$want_priv" ] || [ -n "$err_priv" ]; then
+  fail "private lowercase non-brain id: rc=$rc_priv out=[$out_priv] err=[$err_priv]"
+fi
+if grep -q 'acme-private-workflow' <<<"$out_priv"$'\n'"$err_priv"; then
+  fail "private lowercase non-brain id leaked into output"
+fi
+
+# 3a2. Private lowercase disabled Brain flow also maps to <other> (never leaked).
+PRIV_FLOWS='{"desktop-issue-cycle":{"active":"1.0.0","versions":{}},"acme-internal-flow":{"enabled":false,"active":"1.0.0","versions":{}}}'
+PRIV_INDEX="$(make_index production "$PRIV_FLOWS")"
+out_priv_b="" ; rc_priv_b=0
+out_priv_b="$(env PATH="$stub/bin:$PATH" STUB_DIR="$stub" STUB_KV="$PRIV_INDEX" \
+  STUB_RUNS="D|acme-internal-flow\nEND|OK\n" \
+  bash "$script" "$stub/docker-compose.cells.yml" desktop 2>"$stub/priv-b.err")" || rc_priv_b=$?
+err_priv_b="$(cat "$stub/priv-b.err")"
+want_priv_b="$(printf 'unexpected runs (non-brain): desktop none\nunexpected runs (disabled-brain): desktop some\nunexpected runs (disabled-brain) definitions: desktop <other>')"
+if [ "$rc_priv_b" -ne 1 ] || [ "$out_priv_b" != "$want_priv_b" ] || [ -n "$err_priv_b" ]; then
+  fail "private lowercase disabled-brain id: rc=$rc_priv_b out=[$out_priv_b] err=[$err_priv_b]"
+fi
+if grep -q 'acme-internal-flow' <<<"$out_priv_b"$'\n'"$err_priv_b"; then
+  fail "private lowercase disabled-brain id leaked into output"
+fi
+
+# 3a3. Direct bash -s stdin execution (the exact mode deploy-hetzner.yml uses over SSH).
+out_stdin="" ; rc_stdin=0
+out_stdin="$(env PATH="$stub/bin:$PATH" STUB_DIR="$stub" STUB_KV="$GOOD_INDEX" \
+  STUB_RUNS="D|desktop-issue-cycle\nD|acme-private-workflow\nEND|OK\n" \
+  bash -s -- "$stub/docker-compose.cells.yml" desktop < "$script" 2>"$stub/stdin.err")" || rc_stdin=$?
+err_stdin="$(cat "$stub/stdin.err")"
+want_stdin="$(printf 'unexpected runs (non-brain): desktop some\nunexpected runs (non-brain) definitions: desktop <other>\nunexpected runs (disabled-brain): desktop none')"
+if [ "$rc_stdin" -ne 1 ] || [ "$out_stdin" != "$want_stdin" ] || [ -n "$err_stdin" ]; then
+  fail "bash -s stdin mode: rc=$rc_stdin out=[$out_stdin] err=[$err_stdin]"
+fi
 
   # 3b. Some of (a) in saas pool: unfinished hourly-analytics-rollup (timer-started old Elsa workflow).
   out_saas="" ; rc_saas=0
@@ -251,24 +293,147 @@ kill "$relay_pid" 2>/dev/null || true
 wait "$relay_pid" 2>/dev/null || true
 
 # 9b. Normal deploy workflow wiring (.github/workflows/deploy-hetzner.yml):
-#     - uploads unexpected-runs.sh on its own with a guard (never stops deploy)
-#     - installs it atomically into /opt/tamma-brain/deploy under deploy.lock
-#     - runs it read-only for both desktop and saas AFTER paused-runs.sh and stuck-runs.sh,
-#       never failing or changing the deploy when exit code is 1 (some/unknown) or ssh fails.
+#     - does NOT scp-upload or cp/mv-install unexpected-runs.sh in normal deploy
+#       (pool move still stages its own copy in invoke-pool-move.sh)
+#     - streams deploy/hetzner/unexpected-runs.sh over SSH via `bash -s -- docker-compose.cells.yml '$pool'`
+#       once per pool with its own hard timeout and strict runner-side filtering,
+#       AFTER paused-runs.sh and stuck-runs.sh
+#     - extracted workflow block tested directly with stub ssh for: none, some + private lowercase name,
+#       crash (empty/partial), hang (timeout), and rubbish output (exit 0 or non-zero)
 wf=".github/workflows/deploy-hetzner.yml"
-grep -qE '^ +deploy/hetzner/unexpected-runs\.sh "\$\{TARGET\}:\$\{STAGE_DIR\}/unexpected-runs\.sh"; then$' "$wf" \
-  || fail "deploy-hetzner.yml does not upload unexpected-runs.sh with a guard"
-grep -qE '^ +for sf in .*unexpected-runs\.sh; do$' "$wf" \
-  || fail "deploy-hetzner.yml does not install unexpected-runs.sh under deploy.lock"
+if grep -q 'UNEXPECTED_RUNS_UPLOADED\|STAGE_DIR}/unexpected-runs\.sh' "$wf"; then
+  fail "deploy-hetzner.yml must NOT upload unexpected-runs.sh in normal deploy"
+fi
+if grep -qE '^ +for sf in .*unexpected-runs\.sh' "$wf"; then
+  fail "deploy-hetzner.yml must NOT install unexpected-runs.sh under set -e in normal deploy"
+fi
+grep -qF 'deploy/hetzner/unexpected-runs.sh' deploy/hetzner/invoke-pool-move.sh \
+  || fail "invoke-pool-move.sh must keep staging its own copy of unexpected-runs.sh"
 paused_ln="$(grep -nF 'bash paused-runs.sh ' "$wf" | head -n1 | cut -d: -f1 || true)"
 stuck_ln="$(grep -nF 'bash stuck-runs.sh ' "$wf" | head -n1 | cut -d: -f1 || true)"
-unexp_ln="$(grep -nF 'bash unexpected-runs.sh ' "$wf" | head -n1 | cut -d: -f1 || true)"
+unexp_ln="$(grep -nF '< deploy/hetzner/unexpected-runs.sh' "$wf" | head -n1 | cut -d: -f1 || true)"
 if [ -z "$paused_ln" ] || [ -z "$stuck_ln" ] || [ -z "$unexp_ln" ] \
    || [ "$unexp_ln" -le "$paused_ln" ] || [ "$unexp_ln" -le "$stuck_ln" ]; then
-  fail "deploy-hetzner.yml must run unexpected-runs.sh after paused-runs.sh and stuck-runs.sh (paused=$paused_ln stuck=$stuck_ln unexp=$unexp_ln)"
+  fail "deploy-hetzner.yml must stream unexpected-runs.sh after paused-runs.sh and stuck-runs.sh (paused=$paused_ln stuck=$stuck_ln unexp=$unexp_ln)"
 fi
-grep -qF 'for p in desktop saas; do UNEXPECTED_RUNS_TIMEOUT=15s bash unexpected-runs.sh docker-compose.cells.yml "$p" </dev/null || true; done' "$wf" \
-  || fail "deploy-hetzner.yml does not run unexpected-runs.sh read-only for desktop and saas with || true"
+
+wf_block="$(awk '
+  /^          # Read-only report per pool for unexpected unfinished runs / { seen = 1 }
+  seen && /^          for pool in desktop saas; do$/ { on = 1 }
+  on { print substr($0, 11) }
+  on && /^          done$/ { exit }
+' "$wf")"
+grep -qF '< deploy/hetzner/unexpected-runs.sh' <<<"$wf_block" \
+  || fail "extracted workflow block missing stdin stream of deploy/hetzner/unexpected-runs.sh"
+grep -qF 'timeout --kill-after=5s' <<<"$wf_block" \
+  || fail "extracted workflow block missing per-pool hard timeout"
+
+mkdir -p "$stub/wf-bin"
+# Use real timeout (or gtimeout, or a tiny Python fallback on macOS without coreutils)
+# so the hang test truly enforces the wall-clock timeout.
+real_timeout="$(command -v timeout 2>/dev/null || command -v gtimeout 2>/dev/null || true)"
+if [ -n "$real_timeout" ]; then
+  ln -sf "$real_timeout" "$stub/wf-bin/timeout"
+else
+  cat > "$stub/wf-bin/timeout" <<'PYTO'
+#!/usr/bin/env python3
+import os, signal, subprocess, sys
+args = sys.argv[1:]
+while args and args[0].startswith("--kill-after"):
+    args.pop(0)
+dur = float(args.pop(0).rstrip("s"))
+p = subprocess.Popen(args, start_new_session=True)
+try:
+    sys.exit(p.wait(timeout=dur))
+except subprocess.TimeoutExpired:
+    os.killpg(p.pid, signal.SIGKILL)
+    p.wait()
+    sys.exit(124)
+PYTO
+  chmod +x "$stub/wf-bin/timeout"
+fi
+
+cat > "$stub/wf-bin/ssh" <<'WFSSH'
+#!/usr/bin/env bash
+cmd="${*: -1}"
+case "$cmd" in
+  *"'desktop'"*) pool="desktop" ;;
+  *"'saas'"*)    pool="saas" ;;
+  *) echo "unexpected ssh cmd: $cmd" >&2; exit 2 ;;
+esac
+case "${WF_SSH_MODE}" in
+  real-script)
+    # Run the streamed script from stdin against our stub docker & .env!
+    (
+      cd "$STUB_DIR"
+      PATH="$STUB_DIR/bin:$PATH" bash -s -- docker-compose.cells.yml "$pool"
+    )
+    ;;
+  crash-empty)
+    cat >/dev/null
+    echo "Connection closed by remote host" >&2
+    exit 255
+    ;;
+  crash-partial)
+    cat >/dev/null
+    echo "unexpected runs (non-brain): ${pool} none"
+    exit 1
+    ;;
+  hang)
+    cat >/dev/null
+    exec sleep 30
+    ;;
+  rubbish)
+    cat >/dev/null
+    echo "FATAL: unexpected rubbish output with private-name"
+    exit 0
+    ;;
+  mixed-rubbish)
+    cat >/dev/null
+    echo "unexpected runs (non-brain): ${pool} none"
+    echo "extra stray line that must invalidate output"
+    echo "unexpected runs (disabled-brain): ${pool} none"
+    exit 0
+    ;;
+esac
+WFSSH
+chmod +x "$stub/wf-bin/ssh"
+
+run_wf_case() {
+  local label="$1" mode="$2" want="$3"
+  shift 3
+  local out="" rc=0 t0=$SECONDS
+  out="$(env PATH="$stub/wf-bin:$PATH" STUB_DIR="$stub" WF_SSH_MODE="$mode" \
+    UNEXPECTED_RUNS_SSH_TIMEOUT=2s "$@" \
+    bash -euo pipefail -c 'SSH_OPTS=(-o BatchMode=yes); TARGET="u@h"; '"$wf_block" 2>&1)" || rc=$?
+  local elapsed=$((SECONDS - t0))
+  printf -- '--- [wf] %s (%ss, rc=%s)\n%s\n' "$label" "$elapsed" "$rc" "$out"
+  if [ "$rc" -ne 0 ]; then
+    fail "[wf] $label: workflow block exited $rc (must never fail deploy!)"
+  fi
+  if [ "$out" != "$want" ]; then
+    fail "[wf] $label: got [$out] != want [$want]"
+  fi
+  if [ "$mode" = "hang" ] && [ "$elapsed" -ge 10 ]; then
+    fail "[wf] $label: hang was not killed by per-pool timeout (${elapsed}s)"
+  fi
+}
+
+UNKNOWN_BOTH="$(printf 'unexpected runs (non-brain): desktop unknown\nunexpected runs (disabled-brain): desktop unknown\nunexpected runs (non-brain): saas unknown\nunexpected runs (disabled-brain): saas unknown')"
+NONE_BOTH="$(printf 'unexpected runs (non-brain): desktop none\nunexpected runs (disabled-brain): desktop none\nunexpected runs (non-brain): saas none\nunexpected runs (disabled-brain): saas none')"
+PRIV_BOTH="$(printf 'unexpected runs (non-brain): desktop some\nunexpected runs (non-brain) definitions: desktop <other>,create-issues\nunexpected runs (disabled-brain): desktop none\nunexpected runs (non-brain): saas some\nunexpected runs (non-brain) definitions: saas <other>,create-issues\nunexpected runs (disabled-brain): saas none')"
+
+# Reset stub .env back to DB-backed index for real-script workflow tests.
+printf 'FLOWS_CHANNEL=production\n' > "$stub/.env"
+run_wf_case "normal none via bash -s" real-script "$NONE_BOTH" \
+  STUB_KV="$GOOD_INDEX" STUB_RUNS="D|desktop-issue-cycle\nEND|OK\n"
+run_wf_case "private lowercase name via bash -s -> <other>, never leaked" real-script "$PRIV_BOTH" \
+  STUB_KV="$GOOD_INDEX" STUB_RUNS="D|acme-private-workflow\nD|create-issues\nEND|OK\n"
+run_wf_case "script/ssh crashes (empty output) -> unknown" crash-empty "$UNKNOWN_BOTH"
+run_wf_case "script crashes halfway (missing 2nd verdict) -> unknown" crash-partial "$UNKNOWN_BOTH"
+run_wf_case "script/ssh hangs -> killed by timeout, prints unknown" hang "$UNKNOWN_BOTH"
+run_wf_case "script prints rubbish (exit 0) -> filtered out, prints unknown" rubbish "$UNKNOWN_BOTH"
+run_wf_case "script prints valid + stray rubbish -> filtered out, prints unknown" mixed-rubbish "$UNKNOWN_BOTH"
 
 # 10. Real PostgreSQL 16 test (CI: --postgres).
 if [ "${1:-}" = "--postgres" ]; then

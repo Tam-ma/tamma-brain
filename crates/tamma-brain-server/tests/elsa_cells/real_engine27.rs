@@ -73,7 +73,9 @@ pub(super) async fn old_clients_and_today_gateway_keep_behaviour_on_engine_27(c:
         shown(&refused.body)
     );
 
-    // An ordinary failed receipt takes today's normal path (never wait_retry).
+    // An ordinary failed receipt takes today's normal retry path (`execute` on
+    // `inspect`, step_seq + 1, role `devops`, never `wait_retry`) because
+    // `look-first` uses `DefaultMaxRetries = 2` on `inspect`.
     let plain_fail = json!({
         "status": "failed",
         "documents": [],
@@ -86,17 +88,33 @@ pub(super) async fn old_clients_and_today_gateway_keep_behaviour_on_engine_27(c:
         "plain fail on look-first: {}",
         shown(&r.body)
     );
-    let kind = r.body["decision"]["kind"].as_str().unwrap_or("");
-    assert_ne!(
-        kind, "wait_retry",
-        "{CHECK}: engine 27 cell must not return wait_retry without negotiated temporary_error_retry: {}",
+    assert_eq!(
+        r.body["decision"]["kind"].as_str(),
+        Some("execute"),
+        "{CHECK}: engine 27 cell must retry inspect with decision=execute (not wait_retry or missing): {}",
         shown(&r.body)
     );
-    if kind == "execute" || kind == "await_human" {
-        let _ = cur.apply(&r);
-        cancelled(c, CHECK, &cur).await;
-    }
+    assert_eq!(
+        r.body["decision"]["body"]["stage_id"].as_str(),
+        Some("inspect"),
+        "{CHECK}: plain fail retry must stay on inspect: {}",
+        shown(&r.body)
+    );
+    assert_eq!(
+        r.body["decision"]["body"]["role"].as_str(),
+        Some("devops"),
+        "{CHECK}: plain fail retry must keep role devops: {}",
+        shown(&r.body)
+    );
+    assert_eq!(
+        r.body["decision"]["body"]["step_seq"].as_u64(),
+        Some(cur.step_seq + 1),
+        "{CHECK}: plain fail retry must advance step_seq by 1: {}",
+        shown(&r.body)
+    );
+    assert_eq!(cur.apply(&r), "execute");
+    cancelled(c, CHECK, &cur).await;
     eprintln!(
-        ">>> {CHECK}: engine 27: today's gateway keeps old-client behaviour (decision={kind}, no wait_retry)"
+        ">>> {CHECK}: engine 27: today's gateway keeps old-client behaviour (decision=execute stage=inspect, no wait_retry)"
     );
 }

@@ -287,7 +287,21 @@ Both pools run `sha-6ddd6c0`. CI's cell contract job "engine 27, 7b9904a1" check
 
 Use a **whole-pool move** (Desktop first, then SaaS) so `TAMMA_BRAIN_CELL_RESUME_UNCLAIMED=true` is enabled cleanly with no old cell running beside a new one:
 
-1. **Desktop first, then SaaS**, via `Deploy to Hetzner` with `pool_upgrade_action=upgrade`, `pool_upgrade_tag=sha-7b9904a`.
+1. **Desktop first, then SaaS**, via `Deploy to Hetzner` with `pool_upgrade_action=upgrade`, `pool_upgrade_pool=desktop` (then `saas`), and `pool_upgrade_image_tag=sha-7b9904a`.
+
+**Move checklist:**
+
+- **Before the move:**
+  - Read both normal-deploy reports (`paused runs` / `running runs` / `runs needing a newer engine`, `stuck runs`, and `unexpected runs` for `desktop` and `saas`) and confirm no `unknown` and no unexpected `some`.
+  - Verify the target image digest (`ghcr.io/tam-ma/tamma-elsa:sha-7b9904a`).
+  - Check free disk space on the Hetzner host (enough for the compressed `pg_dump` backup and the new image).
+  - Confirm there are no open timers or unfinished claims that surprise us.
+- **After Desktop and before SaaS:**
+  - Confirm both Desktop cells run the new image digest and are registered active in `/v1/admin/cells`.
+  - Confirm the flow store index loaded cleanly on both Desktop cells.
+  - Confirm `stuck runs: desktop none` and no new errors in cell log summaries.
+  - Check the measured closed time (`pool closed duration (upgrade)`).
+  - Verify one saved step, one pending approval, and one waiting parent (`continue`) go on cleanly on Desktop before starting SaaS.
 
 **What changes for runs:**
 
@@ -297,7 +311,11 @@ Use a **whole-pool move** (Desktop first, then SaaS) so `TAMMA_BRAIN_CELL_RESUME
 - `#916`: durable per-instance claim fence and mid-resume kill recovery; runs left stuck on `sha-6ddd6c0` by a mid-resume kill are freed once `TAMMA_BRAIN_CELL_RESUME_UNCLAIMED=true` is on.
 - `#912` (engine 27): `temporary_error_retry` is present in the cells, but today's gateway does not declare or forward it yet, so released Desktops keep today's behaviour.
 
-**Rollback** to `sha-6ddd6c0` via `pool_upgrade_action=restore` (or rolling back after confirming zero engine-26 runs). Runs that opted into `approval_changes` (pinned to engine 26) are refused with `409 needs_newer_cell` and left untouched on `sha-6ddd6c0` until engine 26+ cells return; ordinary engine-25 runs continue on `sha-6ddd6c0`.
+**Rollback:**
+
+- **Before the pool has reopened:** dispatch `Deploy to Hetzner` with `pool_upgrade_action=restore`, `pool_upgrade_pool=<pool>`, and an empty `pool_upgrade_image_tag`. This puts back the verified pre-move backup and `sha-6ddd6c0` (restoring the earlier `TAMMA_BRAIN_CELL_RESUME_UNCLAIMED` setting); nothing is lost.
+- **After the pool has reopened:** `pool_upgrade_action=restore` **deletes every run started since reopening** and sets other runs back to an older step, while the gateway's Redis still holds the newer positions. Therefore, after reopening, the rule is **fix forward** with a corrected newer image (`pool_upgrade_action=upgrade` with the fixed pinned `pool_upgrade_image_tag`). Running `restore` after reopening requires an explicit decision by a person accepting the loss of work done since reopening.
+- **Do not downgrade only the image on the current database:** going back to `sha-6ddd6c0` on the current database is not a way out, because `sha-6ddd6c0` cannot finish a step the new engine (`sha-7b9904a`) accepted and did not complete. Do not run a rolling downgrade with `TAMMA_BRAIN_CELL_RESUME_UNCLAIMED=true`.
 
 **Rolling the gateway back.** Don't roll it back past the merge of #142 while a `desktop-requirements` with `untilAnswered` is in the store: a gateway from before it answers a receipt with `settled_by` with `400`, and the runs that need it cannot say what settled a question. Don't roll it back past the merge of #138 while the cells announce `nothing_to_do` (Tamma #893): roll the cells back to an image that does not announce it first. An older gateway answers such a receipt with `400`. It records nothing and the step stays open, so a Desktop with the fallback ([`DESKTOP-CLIENT.md`](DESKTOP-CLIENT.md), "What this gateway takes") sends the step again as `failed`, but one without it is stuck at the commit. `sha-4f6b6f9` and older cells do not announce it.
 
@@ -307,27 +325,7 @@ Rolling cell deploys (`deploy/hetzner/roll-cells.sh`), the post-deploy stuck-run
 - A cell stopped on purpose is started again by the next deploy.
 - The rollout budget (`CELL_ROLL_BUDGET`, 15 minutes) limits waiting for health, not the whole operation.
 - A run locked at both samples can be missed by the stuck-run check.
-- After `stuck runs: <pool> ...`, normal deploys also run `deploy/hetzner/unexpected-runs.sh` read-only for both `desktop` and `saas` (MVCC `SELECT` in a read-only transaction with `statement_timeout=15000`, `lock_timeout=5000`, and hard wall-clock timeouts; no locks; never fails or changes a deploy). It prints only `none`/`some`/`unknown` and fixed public flow definition IDs (no run IDs, no counts).
-
-#### Whole-pool cell moves and recovery
-
-**One rule on top: when in doubt, start a new dispatch — never click "Re-run failed jobs".**
-
-Dispatch `Deploy to Hetzner` with `pool_upgrade_action` (`upgrade`, `restore`, or `reset_empty`) and `pool_upgrade_pool` (`desktop` or `saas`, one pool per run; `desktop` must finish healthy before `saas` can start). While a pool is closed, the gateway holds requests up to 45s unless waiter limits are reached, and normal deploys skip any pool with an unfinished move (`move-<pool>.env`) or stop immediately if `deploy.lock` is held. A retry (`github.run_attempt >= 2`, or a missing/invalid attempt) is allowed ONLY when `move-<pool>.env` still names the same operation ID (or `done-<pool>.env` names it with no move file); in every other case it is refused before touching the database. A kill exactly between the two cell registrations during reopening leaves one healthy cell with the right image open until the retry (same as one cell down in normal operation; no two versions ever share a database).
-
-| State on the host (`move-<pool>.env` / `done-<pool>.env`) | What to dispatch (`Deploy to Hetzner`) | What not to do |
-|---|---|---|
-| **Readable move file, `PHASE` and `DB_STATE` both empty** | Inspect gateway status, running containers and the move file. The pool may already be offline, and upgraded cells may already have started and changed the database. Start a fresh `upgrade` with the same or a fixed compatible pinned tag to continue. To intentionally roll back, dispatch `restore` with an empty tag only after confirming the move file names the intended checked backup. Use `reset_empty` with a pinned tag only if discarding the current database is intended. | Do not assume the database is unchanged. Do not dispatch `restore` without both `BACKUP_FILE` and `BACKUP_SHA256`. |
-| **Database work unfinished** (`DB_STATE=restore` or `reset_empty`) | Fresh dispatch: `pool_upgrade_action=restore` (empty tag) **or** `reset_empty` (pinned tag). | Do not dispatch `upgrade` until database recreation finishes (`db_unfinished`). |
-| **`PHASE=db_done`** | Fresh dispatch: same action (`restore` with empty tag, or `reset_empty` with same tag) to start/reopen without touching `elsa` again, **or** `upgrade` with a fixed tag (`fix_forward`). | Do not drop/reload `elsa` manually or switch between `restore` and `reset_empty`. |
-| **`PHASE=reopening`** | Fresh dispatch: same action and tag (allowed; closes both cells offline first, checks health, then registers), **or** `upgrade` with a fixed tag (`fix_forward`). | Any other `restore` or `reset_empty` is refused (`reopening_locked`). |
-| **`PHASE=fix_forward`** | Fresh dispatch: `upgrade` with the current or another fixed tag (add `pool_upgrade_accept_unclean_stop=true` or `pool_upgrade_accept_unexpected_runs=true` only after checking). | Do not dispatch `restore` or `reset_empty` (`reopening_locked`). |
-| **State unknown** (e.g., gateway close/read-back failed) | Inspect gateway `/v1/admin/cells` and server `detail-<pool>.log`, fix gateway connectivity, then start a fresh dispatch matching the move file (same `upgrade` tag, `restore`, or `reset_empty`). | Do not assume the pool is closed or open without checking `/v1/admin/cells`. |
-| **Move file missing** | Inspect `/v1/admin/cells`, `docker compose ps -a`, `detail-<pool>.log`, `done-<pool>.env`, the pin and the available backups. If the newest operation finished and both cells are healthy and open on the intended image, dispatch nothing. If the move never started and the old pool is healthy and open, start a fresh `upgrade` with the intended pinned tag. If a destructive step may have started or the database is incomplete, pause normal deploys and follow the manual recovery procedure below. A fresh `restore` uses the backup and old image recorded by the last finished move. Use it only when that is the intended recovery point. | Never retry an old job. Do not infer the intended backup from the existence of a readable done file. |
-| **Move file unreadable** | Pause normal deploys. Preserve the damaged file in place and copy it aside for inspection. Check `/v1/admin/cells`, `docker compose ps -a`, `detail-<pool>.log`, the pin, the previous done file and the backups. Follow the manual recovery procedure below before removing or replacing the unfinished-move marker. | Do not remove the marker just to allow a dispatch. Do not assume the previous done file names this move's backup. |
-| **Done file already names the newest operation** | Check `/v1/admin/cells` and cell health — **dispatch nothing.** | Do not dispatch a fresh `reset_empty` or `restore` here: it would delete live data accumulated since the move finished. |
-
-**Manual recovery when move state is lost.** Keep normal deploys paused and hold `deploy.lock` during manual changes. Preserve the state files, logs, backups and any recoverable current database. Before database repairs, take both affected cells offline, confirm both are offline through `/v1/admin/cells`, stop both and verify neither is running. Identify the interrupted operation, its intended backup and compatible image from independent records. Verify the archive and its recorded checksum where available. If a trustworthy copy of the current move file exists, restore it atomically and follow its recovery row. Otherwise, have an operator recover and verify `elsa` manually from the intended backup if necessary. If the recovery point cannot be established, stop and investigate. Once the database is known good, preserve the damaged marker under a different name, release the lock and start a fresh `upgrade` with a compatible pinned tag. Keep normal deploys paused until both cells are healthy, gateway registration is verified and the pin is correct.
+- After `stuck runs: <pool> ...`, normal deploys stream `deploy/hetzner/unexpected-runs.sh` read-only over SSH (`bash -s`) once per pool (`desktop` and `saas`) with per-pool wall-clock timeouts and strict runner-side verdict filtering (MVCC `SELECT` in a read-only transaction with `statement_timeout=15000`, `lock_timeout=5000`; no file upload/install; no locks; never fails or changes a deploy). It prints only `none`/`some`/`unknown` and allowlisted public flow definition IDs (everything else is `<other>`; never private names, run IDs, or counts).
 
 #### Whole-pool cell moves and recovery
 
