@@ -211,8 +211,20 @@ jobs:
         run: scripts/test-run-one-test.sh
       - name: Paused-run count before the cells are recreated
         run: scripts/test-paused-runs.sh --postgres
-      - name: Clean rolling cell stop (stub and real Docker Compose)
+      - name: Clean rolling cell stop (stub and runner Docker Compose)
         run: scripts/test-roll-cells.sh --docker
+      - name: Clean rolling cell stop (pinned Docker Compose v2.29.2, pre-2.29.3 hash)
+        run: |
+          set -euo pipefail
+          dir="$RUNNER_TEMP/compose-2.29.2"
+          mkdir -p "$dir/cli-plugins"
+          curl -fsSL -o "$dir/cli-plugins/docker-compose" \
+            https://github.com/docker/compose/releases/download/v2.29.2/docker-compose-linux-x86_64
+          echo "d037bd4937bf18fba67cff4366e084ee125a3e15c25657ee1aeceff8db3672b4  $dir/cli-plugins/docker-compose" | sha256sum -c -
+          chmod +x "$dir/cli-plugins/docker-compose"
+          ver="$(DOCKER_CONFIG="$dir" docker compose version --short)"
+          test "$ver" = "2.29.2" || { echo "::error::Expected Compose 2.29.2, got $ver"; exit 1; }
+          DOCKER_CONFIG="$dir" scripts/test-roll-cells.sh --docker
       - name: Stuck-run check after new cells are healthy
         run: scripts/test-stuck-runs.sh --postgres
 

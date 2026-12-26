@@ -1,21 +1,26 @@
 #!/usr/bin/env bash
 # Rolls the Elsa cells one by one within each pool using
-# `docker compose ... up -d --no-deps -t 60 --wait --wait-timeout <N> <cell>`:
+# `docker compose ... up -d -t 60 --wait --wait-timeout <N> <cell>` (without
+# `--no-deps`, so Compose < 2.29.3 keeps `depends_on` in the config hash and
+# matches containers created by a full-project `up`):
 # - Unchanged running cells are left untouched (same container id and start
 #   time; gateway-only deploys and single-pool moves never restart them).
 # - Changed cells are replaced with `-t 60` (SIGTERM + 60s grace, longer than
 #   .NET's 30s default ShutdownTimeout) and waited on until healthy before the
 #   next cell in that pool is touched.
 # - After a replacement, docker events for the old container are checked to
-#   log only "<cell>: stopped cleanly" or a warning "<cell>: was killed"
-#   (killed never stops the deploy).
+#   log "<cell>: stopped cleanly", warning "<cell>: was killed", or warning
+#   "<cell>: unknown whether it stopped cleanly" if event history is missing
+#   or unreadable (warnings never stop the deploy).
+# - Distinguishes "no such container" from Docker query errors (`ps`/`inspect`
+#   failing): on a Docker error, stops with an error before touching any cell
+#   of that pool.
 # - Within a pool, any down/unhealthy cell is repaired FIRST before touching a
 #   healthy neighbour; before changing a healthy cell, at least one neighbour
 #   must be healthy. If a cell cannot be made healthy, remaining cells stay
 #   running and this exits non-zero with a clear error.
-# - Enforces one overall deadline (CELL_ROLL_BUDGET, default 900s) so four
-#   stops and waits never exhaust the deploy job's timeout and always leave
-#   time for post-rollout checks.
+# - Enforces one overall deadline (CELL_ROLL_BUDGET, default 900s) limiting
+#   waiting for health so post-rollout checks always fit inside the job limit.
 #
 #   roll-cells.sh <compose file> [--profile <p>]... -- <service>=<pool>...
 #
@@ -114,15 +119,38 @@ pool_reads_store() {
   return 1
 }
 
+# Sets CELL_CID to the container id (empty if no container exists).
+# Returns 1 if `docker compose ps` itself failed (Docker unreachable/error).
 cell_cid() {
-  docker compose -f "$compose_file" "${profiles[@]+"${profiles[@]}"}" ps -a -q "$1" </dev/null 2>/dev/null | head -n1 || true
+  local out rc=0
+  CELL_CID=""
+  out="$(docker compose -f "$compose_file" "${profiles[@]+"${profiles[@]}"}" ps -a -q "$1" </dev/null 2>/dev/null)" || rc=$?
+  if [ "$rc" -ne 0 ]; then
+    return 1
+  fi
+  CELL_CID="$(head -n1 <<<"$out")"
+  return 0
 }
 
-# Prints "<status> <health> <started_at>" or empty on failure/missing.
+# Sets CELL_STATE to "<status> <health> <started_at>" (empty if container no longer exists).
+# Returns 1 if `docker inspect` failed for any reason other than "No such object/container".
 cell_state() {
-  local cid="$1"
+  local cid="$1" out err_file err_msg rc=0
+  CELL_STATE=""
   [ -n "$cid" ] || return 0
-  docker inspect --format '{{.State.Status}} {{if .State.Health}}{{.State.Health.Status}}{{else}}none{{end}} {{.State.StartedAt}}' "$cid" </dev/null 2>/dev/null || true
+  err_file="$(mktemp)"
+  out="$(docker inspect --format '{{.State.Status}} {{if .State.Health}}{{.State.Health.Status}}{{else}}none{{end}} {{.State.StartedAt}}' "$cid" </dev/null 2>"$err_file")" || rc=$?
+  err_msg="$(cat "$err_file" 2>/dev/null || true)"
+  rm -f "$err_file"
+  if [ "$rc" -ne 0 ]; then
+    case "$err_msg" in
+      *"No such object"*|*"No such container"*) return 0 ;;
+    esac
+    return 1
+  fi
+  [ -n "$out" ] || return 1
+  CELL_STATE="$out"
+  return 0
 }
 
 is_healthy_state() {
@@ -130,13 +158,14 @@ is_healthy_state() {
   [ "$status" = "running" ] && { [ "$health" = "healthy" ] || [ "$health" = "none" ]; }
 }
 
-is_cell_healthy() {
-  local cid info st hl _rest
-  cid="$(cell_cid "$1")"
-  [ -n "$cid" ] || return 1
-  info="$(cell_state "$cid")"
-  [ -n "$info" ] || return 1
-  read -r st hl _rest <<<"$info"
+# Returns 0 if healthy, 1 if not healthy, 2 if Docker could not be queried.
+check_cell_healthy() {
+  local st hl _rest
+  if ! cell_cid "$1"; then return 2; fi
+  [ -n "$CELL_CID" ] || return 1
+  if ! cell_state "$CELL_CID"; then return 2; fi
+  [ -n "$CELL_STATE" ] || return 1
+  read -r st hl _rest <<<"$CELL_STATE"
   is_healthy_state "$st" "$hl"
 }
 
@@ -147,9 +176,9 @@ check_stopped_cleanly() {
     --filter "type=container" --filter "container=$old_cid" \
     --format '{{.Action}} {{index .Actor.Attributes "exitCode"}} {{index .Actor.Attributes "signal"}}' \
     </dev/null 2>/dev/null)" || ev_rc=$?
-  if [ "$ev_rc" -eq 0 ] \
-     && grep -qE '^die 0( |$)' <<<"$ev_out" \
-     && ! grep -qE '^oom( |$)|^kill [^ ]* 9$' <<<"$ev_out"; then
+  if [ "$ev_rc" -ne 0 ] || ! grep -qE '^(die|oom)( |$)' <<<"$ev_out"; then
+    echo "::warning title=Elsa cell stop::$cell: unknown whether it stopped cleanly"
+  elif grep -qE '^die 0( |$)' <<<"$ev_out" && ! grep -qE '^oom( |$)|^kill [^ ]* 9$' <<<"$ev_out"; then
     echo "$cell: stopped cleanly"
   else
     echo "::warning title=Elsa cell stop::$cell: was killed"
@@ -158,15 +187,22 @@ check_stopped_cleanly() {
 
 roll_one_cell() {
   local cell="$1" pool="$2"
-  local old_cid old_info old_st="" old_sa="" was_running=0
+  local old_cid="" old_st="" old_sa="" was_running=0
   local since_ts reads_store=0 cell_start cell_deadline rem wt healthy=0
-  local new_cid new_info new_sa=""
+  local new_cid="" new_sa=""
 
-  old_cid="$(cell_cid "$cell")"
+  if ! cell_cid "$cell"; then
+    echo "::error title=Elsa cell rollout::Could not query Docker for $cell in pool $pool; stopping before touching $cell."
+    exit 1
+  fi
+  old_cid="$CELL_CID"
   if [ -n "$old_cid" ]; then
-    old_info="$(cell_state "$old_cid")"
-    if [ -n "$old_info" ]; then
-      read -r old_st _ old_sa <<<"$old_info"
+    if ! cell_state "$old_cid"; then
+      echo "::error title=Elsa cell rollout::Could not inspect $cell in pool $pool; stopping before touching $cell."
+      exit 1
+    fi
+    if [ -n "$CELL_STATE" ]; then
+      read -r old_st _ old_sa <<<"$CELL_STATE"
       case "$old_st" in
         running|restarting|paused) was_running=1 ;;
       esac
@@ -187,14 +223,16 @@ roll_one_cell() {
     cell_deadline=$roll_deadline
   fi
 
-  # Always pass -t "$stop_timeout" even if ps/inspect failed above.
+  # Omit `--no-deps` so Compose < 2.29.3 keeps `depends_on` in the config hash
+  # (matching containers created by a full-project `up`). The DBs are already
+  # running and healthy from the step before `roll-cells.sh`.
   while :; do
     rem=$((cell_deadline - SECONDS))
     [ "$rem" -gt 0 ] || break
     wt="$rem"
     [ "$wt" -le "$wait_timeout" ] || wt="$wait_timeout"
     if docker compose -f "$compose_file" "${profiles[@]+"${profiles[@]}"}" \
-         up -d --no-deps -t "$stop_timeout" --wait --wait-timeout "$wt" "$cell" </dev/null; then
+         up -d -t "$stop_timeout" --wait --wait-timeout "$wt" "$cell" </dev/null; then
       healthy=1
       break
     fi
@@ -205,11 +243,10 @@ roll_one_cell() {
     break
   done
 
-  new_cid="$(cell_cid "$cell")"
-  if [ -n "$new_cid" ]; then
-    new_info="$(cell_state "$new_cid")"
-    if [ -n "$new_info" ]; then
-      read -r _ _ new_sa <<<"$new_info"
+  if cell_cid "$cell"; then
+    new_cid="$CELL_CID"
+    if [ -n "$new_cid" ] && cell_state "$new_cid" && [ -n "$CELL_STATE" ]; then
+      read -r _ _ new_sa <<<"$CELL_STATE"
     fi
   fi
 
@@ -235,21 +272,32 @@ for pool in "${pools[@]}"; do
     fi
   done
 
-  # Partition into down/unhealthy vs currently healthy cells.
-  # Fresh install (all missing) brings them up in compose order.
+  # Inspect EVERY cell in the pool before touching any of them. A Docker error
+  # stops immediately instead of misclassifying a cell as down.
   down_cells=()
   healthy_cells=()
   existing_count=0
   for cell in "${pool_cells[@]}"; do
-    cid="$(cell_cid "$cell")"
-    if [ -n "$cid" ]; then
-      existing_count=$((existing_count + 1))
-      info="$(cell_state "$cid")"
-      st="" hl="" _rest=""
-      if [ -n "$info" ]; then read -r st hl _rest <<<"$info"; fi
-      if is_healthy_state "$st" "$hl"; then
-        healthy_cells+=("$cell")
+    if ! cell_cid "$cell"; then
+      echo "::error title=Elsa cell rollout::Could not query Docker for $cell in pool $pool; stopping before touching any cell in this pool."
+      exit 1
+    fi
+    if [ -n "$CELL_CID" ]; then
+      if ! cell_state "$CELL_CID"; then
+        echo "::error title=Elsa cell rollout::Could not inspect $cell in pool $pool; stopping before touching any cell in this pool."
+        exit 1
+      fi
+      if [ -n "$CELL_STATE" ]; then
+        existing_count=$((existing_count + 1))
+        st="" hl="" _rest=""
+        read -r st hl _rest <<<"$CELL_STATE"
+        if is_healthy_state "$st" "$hl"; then
+          healthy_cells+=("$cell")
+        else
+          down_cells+=("$cell")
+        fi
       else
+        # Container vanished ("No such object"): treat as missing.
         down_cells+=("$cell")
       fi
     else
@@ -275,9 +323,14 @@ for pool in "${pools[@]}"; do
       neighbour_ok=0
       for other in "${pool_cells[@]}"; do
         [ "$other" = "$cell" ] && continue
-        if is_cell_healthy "$other"; then
+        nb_rc=0
+        check_cell_healthy "$other" || nb_rc=$?
+        if [ "$nb_rc" -eq 0 ]; then
           neighbour_ok=1
           break
+        elif [ "$nb_rc" -eq 2 ]; then
+          echo "::error title=Elsa cell rollout::Could not query Docker for neighbour $other in pool $pool; stopping before touching $cell."
+          exit 1
         fi
       done
       if [ "$neighbour_ok" -ne 1 ]; then

@@ -2,17 +2,18 @@
 # Tests deploy/hetzner/roll-cells.sh with a stub docker (and with real Docker
 # Compose when --docker is passed in CI):
 # - checks Docker Compose version (>= 2.20.0) and fails clearly otherwise
-# - uses `up -d --no-deps -t 60 --wait --wait-timeout <N> <cell>` so unchanged
-#   containers are left untouched (same id and start time)
+# - uses `up -d -t 60 --wait --wait-timeout <N> <cell>` (NO `--no-deps`, so
+#   Compose < 2.29.3 keeps the exact same config hash as full-project `up`)
 # - detects replaced containers via id/start-time change and checks docker
-#   events to log only "stopped cleanly" or warning "was killed" (killed never
-#   stops the deploy)
+#   events to log "stopped cleanly", warning "was killed", or warning
+#   "unknown whether it stopped cleanly" when event history is missing/unreadable
+# - distinguishes "no such container" from Docker ps/inspect failures and stops
+#   before touching any cell in that pool on a Docker query error
 # - repairs down/unhealthy cells in a pool before touching healthy neighbours,
 #   and refuses to roll a cell if no neighbour is healthy
-# - never skips `-t 60` when `ps` or `inspect` fails
 # - enforces one overall roll deadline (CELL_ROLL_BUDGET)
-# - verifies stop_grace_period is omitted from deploy/docker-compose.cells.yml
-#   with a comment explaining why, and checks deploy-hetzner.yml wiring
+# - checks deploy/docker-compose.cells.yml, .github/workflows/deploy-hetzner.yml
+#   (including preflight Compose check before modifying the host), and docs
 #
 #   test-roll-cells.sh [--docker]
 set -euo pipefail
@@ -21,6 +22,7 @@ cd "$(dirname "$0")/.."
 script="deploy/hetzner/roll-cells.sh"
 compose_repo="deploy/docker-compose.cells.yml"
 wf=".github/workflows/deploy-hetzner.yml"
+doc="docs/HETZNER-DEPLOYMENT.md"
 failures=0
 fail() { echo "FAIL: $1"; failures=$((failures + 1)); }
 
@@ -36,7 +38,7 @@ STUB
 # Stub docker supporting:
 #   compose version --short
 #   compose -f <file> [--profile ...] ps -a -q <svc>
-#   compose -f <file> [--profile ...] up -d --no-deps -t <sec> --wait --wait-timeout <sec> <svc>
+#   compose -f <file> [--profile ...] up -d -t <sec> --wait --wait-timeout <sec> <svc>
 #   inspect --format <fmt> <cid>
 #   events --since ... --until ... --filter ... --format ...
 #
@@ -46,10 +48,11 @@ STUB
 #   status.<svc>        (default: "running healthy")
 #   started.<svc>       (default: "2026-12-25T20:00:00Z")
 #   ps-fail.<svc>       ("1" => ps exits 1)
-#   inspect-fail.<svc>  ("1" => inspect exits 1)
+#   inspect-fail.<svc>  ("daemon" => stderr daemon error + exit 1;
+#                        "missing" => stderr "Error: No such object" + exit 1)
 #   up-change.<svc>     ("0" => unchanged [default], "1" => replace with new cid/start)
 #   up-fail.<svc>       ("always", or count of failures before succeeding)
-#   die-events.<cid>    (events output for replaced cid; default: "kill  15\ndie 0 ")
+#   die-events.<cid>    (events output; "__FAIL__" => exit 1; "__EMPTY__" => empty)
 cat > "$stub/bin/docker" <<'STUB'
 #!/usr/bin/env bash
 set -euo pipefail
@@ -76,6 +79,7 @@ if [ "${1:-}" = "events" ]; then
   printf 'events %s\n' "$cid" >> "$STUB_DIR/events"
   ev="$(read_state "die-events.$cid" $'kill  15\ndie 0 ')"
   if [ "$ev" = "__FAIL__" ]; then exit 1; fi
+  if [ "$ev" = "__EMPTY__" ]; then exit 0; fi
   if [ -n "$ev" ]; then printf '%s\n' "$ev"; fi
   exit 0
 fi
@@ -91,7 +95,14 @@ if [ "${1:-}" = "inspect" ]; then
   done
   svc="${cid#cid-}"
   svc="${svc%-v*}"
-  if [ "$(read_state "inspect-fail.$svc" "0")" = "1" ]; then exit 1; fi
+  ifail="$(read_state "inspect-fail.$svc" "0")"
+  if [ "$ifail" = "daemon" ]; then
+    echo "Cannot connect to the Docker daemon" >&2
+    exit 1
+  elif [ "$ifail" = "missing" ]; then
+    echo "Error: No such object: $cid" >&2
+    exit 1
+  fi
   st="$(read_state "status.$svc" "running healthy")"
   sa="$(read_state "started.$svc" "2026-12-25T20:00:00Z")"
   case "$fmt" in
@@ -120,7 +131,10 @@ if [ "${1:-}" = "compose" ]; then
     ps)
       svc=""
       for arg in "$@"; do svc="$arg"; done
-      if [ "$(read_state "ps-fail.$svc" "0")" = "1" ]; then exit 1; fi
+      if [ "$(read_state "ps-fail.$svc" "0")" = "1" ]; then
+        echo "Cannot connect to the Docker daemon" >&2
+        exit 1
+      fi
       cid="$(read_state "cid.$svc" "cid-$svc-v1")"
       if [ "$cid" != "missing" ] && [ -n "$cid" ]; then
         printf '%s\n' "$cid"
@@ -152,8 +166,9 @@ if [ "${1:-}" = "compose" ]; then
         exit 1
       fi
       cur_cid="$(read_state "cid.$svc" "cid-$svc-v1")"
-      if [ "$cur_cid" = "missing" ] || [ -z "$cur_cid" ] || [ "$(read_state "up-change.$svc" "0")" = "1" ]; then
+      if [ "$cur_cid" = "missing" ] || [ -z "$cur_cid" ] || [ "$(read_state "up-change.$svc" "0")" = "1" ] || [ "$(read_state "inspect-fail.$svc" "0")" = "missing" ]; then
         printf 'cid-%s-v2' "$svc" > "$STUB_DIR/state/cid.$svc"
+        printf '0' > "$STUB_DIR/state/inspect-fail.$svc"
         printf 'running healthy' > "$STUB_DIR/state/status.$svc"
         printf '2026-12-25T20:05:00Z' > "$STUB_DIR/state/started.$svc"
       else
@@ -198,13 +213,14 @@ for bad_v in "__FAIL__" "2.19.1" "1.29.2" "unknown"; do
     || fail "compose version '$bad_v' did not fail clearly: [$OUT]"
   [ ! -s "$stub/events" ] || fail "called up despite bad compose version '$bad_v'"
 done
-for good_v in "2.20.0" "v2.29.7" "5.6.1"; do
+for good_v in "2.20.0" "2.29.2" "v2.29.7" "5.6.1"; do
   reset_stub
   printf '%s' "$good_v" > "$stub/state/compose-ver"
   run_roll 0 "$stub/docker-compose.cells.yml" -- desktop-cell-1=desktop
 done
 
-# 2. Unchanged deploy (gateway-only move): leaves all 4 cells untouched (no events check, no stop/recreate).
+# 2. Unchanged deploy: no `--no-deps` (keeps Compose < 2.29.3 config hash identical),
+#    leaves all 4 cells untouched (no events check, no stop/recreate).
 reset_stub
 run_roll 0 "$stub/docker-compose.cells.yml" --profile shared-stores -- \
   desktop-cell-1=desktop desktop-cell-2=desktop saas-cell-1=saas saas-cell-2=saas
@@ -212,8 +228,8 @@ printf -- '--- unchanged deploy\n%s\n' "$OUT"
 if grep -q '^events ' "$stub/events"; then
   fail "unchanged deploy checked die events: [$(cat "$stub/events")]"
 fi
-[ "$(grep -c '^up d=1 no_deps=1 t=60 wait=1 wt=240 ' "$stub/events")" -eq 4 ] \
-  || fail "unchanged deploy did not run up -t 60 for all 4 cells: [$(cat "$stub/events")]"
+[ "$(grep -c '^up d=1 no_deps=0 t=60 wait=1 wt=240 ' "$stub/events")" -eq 4 ] \
+  || fail "unchanged deploy must run up WITHOUT --no-deps and WITH -t 60: [$(cat "$stub/events")]"
 want_unchanged='desktop-cell-1: unchanged
 desktop-cell-2: unchanged
 saas-cell-1: unchanged
@@ -227,11 +243,11 @@ printf '1' > "$stub/state/up-change.saas-cell-2"
 run_roll 0 "$stub/docker-compose.cells.yml" -- \
   desktop-cell-1=desktop saas-cell-1=saas desktop-cell-2=desktop saas-cell-2=saas
 printf -- '--- saas-only change\n%s\n' "$OUT"
-want_saas_events='up d=1 no_deps=1 t=60 wait=1 wt=240 desktop-cell-1
-up d=1 no_deps=1 t=60 wait=1 wt=240 desktop-cell-2
-up d=1 no_deps=1 t=60 wait=1 wt=240 saas-cell-1
+want_saas_events='up d=1 no_deps=0 t=60 wait=1 wt=240 desktop-cell-1
+up d=1 no_deps=0 t=60 wait=1 wt=240 desktop-cell-2
+up d=1 no_deps=0 t=60 wait=1 wt=240 saas-cell-1
 events cid-saas-cell-1-v1
-up d=1 no_deps=1 t=60 wait=1 wt=240 saas-cell-2
+up d=1 no_deps=0 t=60 wait=1 wt=240 saas-cell-2
 events cid-saas-cell-2-v1'
 [ "$(cat "$stub/events")" = "$want_saas_events" ] \
   || fail "saas-only order wrong: [$(cat "$stub/events")]"
@@ -241,7 +257,10 @@ saas-cell-1: stopped cleanly
 saas-cell-2: stopped cleanly'
 [ "$OUT" = "$want_saas_out" ] || fail "saas-only output wrong: [$OUT]"
 
-# 4. Killed cells (SIGKILL exit 137, OOM, kill signal 9, exit 143, events fail): warning only, deploy continues.
+# 4. Killed cells vs unreadable/missing event history:
+#    - SIGKILL / OOM / non-zero exit => warning "was killed"
+#    - docker events failure / empty / no die event => warning "unknown whether it stopped cleanly"
+#    Neither stops the deploy.
 reset_stub
 for s in desktop-cell-1 desktop-cell-2 saas-cell-1 saas-cell-2; do
   printf '1' > "$stub/state/up-change.$s"
@@ -252,13 +271,20 @@ printf 'die 143 ' > "$stub/state/die-events.cid-saas-cell-1-v1"
 printf '__FAIL__' > "$stub/state/die-events.cid-saas-cell-2-v1"
 run_roll 0 "$stub/docker-compose.cells.yml" -- \
   desktop-cell-1=desktop desktop-cell-2=desktop saas-cell-1=saas saas-cell-2=saas
-printf -- '--- killed cells\n%s\n' "$OUT"
+printf -- '--- killed and unknown stop events\n%s\n' "$OUT"
 want_killed='::warning title=Elsa cell stop::desktop-cell-1: was killed
 ::warning title=Elsa cell stop::desktop-cell-2: was killed
 ::warning title=Elsa cell stop::saas-cell-1: was killed
-::warning title=Elsa cell stop::saas-cell-2: was killed'
-[ "$OUT" = "$want_killed" ] || fail "killed output wrong: [$OUT]"
-[ "$(grep -c '^up ' "$stub/events")" -eq 4 ] || fail "killed cell stopped deploy"
+::warning title=Elsa cell stop::saas-cell-2: unknown whether it stopped cleanly'
+[ "$OUT" = "$want_killed" ] || fail "killed/unknown output wrong: [$OUT]"
+[ "$(grep -c '^up ' "$stub/events")" -eq 4 ] || fail "killed/unknown warning stopped deploy"
+
+reset_stub
+printf '1' > "$stub/state/up-change.desktop-cell-1"
+printf '__EMPTY__' > "$stub/state/die-events.cid-desktop-cell-1-v1"
+run_roll 0 "$stub/docker-compose.cells.yml" -- desktop-cell-1=desktop
+[ "$OUT" = "::warning title=Elsa cell stop::desktop-cell-1: unknown whether it stopped cleanly" ] \
+  || fail "empty event history did not log unknown: [$OUT]"
 
 # 5. First cell fails to become healthy: second cell and other pools are NEVER touched.
 reset_stub
@@ -281,8 +307,8 @@ printf '1' > "$stub/state/up-change.desktop-cell-1"
 printf '1' > "$stub/state/up-change.desktop-cell-2"
 run_roll 0 "$stub/docker-compose.cells.yml" -- desktop-cell-1=desktop desktop-cell-2=desktop
 printf -- '--- repair down neighbour first\n%s\n' "$OUT"
-want_repair='up d=1 no_deps=1 t=60 wait=1 wt=240 desktop-cell-2
-up d=1 no_deps=1 t=60 wait=1 wt=240 desktop-cell-1
+want_repair='up d=1 no_deps=0 t=60 wait=1 wt=240 desktop-cell-2
+up d=1 no_deps=0 t=60 wait=1 wt=240 desktop-cell-1
 events cid-desktop-cell-1-v1'
 [ "$(cat "$stub/events")" = "$want_repair" ] \
   || fail "did not repair down cell-2 before touching healthy cell-1: [$(cat "$stub/events")]"
@@ -299,28 +325,40 @@ if grep -q 'desktop-cell-1' "$stub/events"; then
   fail "healthy cell-1 was touched when down cell-2 failed repair: [$(cat "$stub/events")]"
 fi
 
-# 8. Failed `ps` or `inspect` must NOT skip `-t 60`.
+# 8. Docker ps or inspect error (Docker didn't answer): MUST stop with error BEFORE touching ANY cell in pool!
 reset_stub
-printf '1' > "$stub/state/ps-fail.desktop-cell-1"
-run_roll 0 "$stub/docker-compose.cells.yml" -- desktop-cell-1=desktop
-grep -q '^up d=1 no_deps=1 t=60 wait=1 wt=240 desktop-cell-1$' "$stub/events" \
-  || fail "failed ps skipped -t 60: [$(cat "$stub/events")]"
+printf '1' > "$stub/state/ps-fail.desktop-cell-2"
+run_roll 1 "$stub/docker-compose.cells.yml" -- desktop-cell-1=desktop desktop-cell-2=desktop
+printf -- '--- ps fails on cell-2\n%s\n' "$OUT"
+grep -q '^::error title=Elsa cell rollout::Could not query Docker for desktop-cell-2' <<<"$OUT" \
+  || fail "ps failure did not stop with clear error: [$OUT]"
+[ ! -s "$stub/events" ] || fail "ps failure touched cells in pool: [$(cat "$stub/events")]"
 
 reset_stub
-printf '1' > "$stub/state/inspect-fail.desktop-cell-1"
-run_roll 0 "$stub/docker-compose.cells.yml" -- desktop-cell-1=desktop
-grep -q '^up d=1 no_deps=1 t=60 wait=1 wt=240 desktop-cell-1$' "$stub/events" \
-  || fail "failed inspect skipped -t 60: [$(cat "$stub/events")]"
+printf 'daemon' > "$stub/state/inspect-fail.desktop-cell-2"
+run_roll 1 "$stub/docker-compose.cells.yml" -- desktop-cell-1=desktop desktop-cell-2=desktop
+printf -- '--- inspect daemon error on cell-2\n%s\n' "$OUT"
+grep -q '^::error title=Elsa cell rollout::Could not inspect desktop-cell-2' <<<"$OUT" \
+  || fail "inspect daemon failure did not stop with clear error: [$OUT]"
+[ ! -s "$stub/events" ] || fail "inspect daemon failure touched cells in pool: [$(cat "$stub/events")]"
+
+# Inspect returning "No such object" is NOT a daemon error: treated as missing container and repaired first!
+reset_stub
+printf 'missing' > "$stub/state/inspect-fail.desktop-cell-2"
+printf '1' > "$stub/state/up-change.desktop-cell-1"
+run_roll 0 "$stub/docker-compose.cells.yml" -- desktop-cell-1=desktop desktop-cell-2=desktop
+[ "$(cat "$stub/events")" = "$want_repair" ] \
+  || fail "No-such-object container was not repaired before healthy cell-1: [$(cat "$stub/events")]"
 
 # 9. Fresh installation (no containers yet): brings up every cell one by one with -t 60.
 reset_stub
 printf 'missing' > "$stub/state/cid.desktop-cell-1"
 printf 'missing' > "$stub/state/cid.desktop-cell-2"
 run_roll 0 "$stub/docker-compose.cells.yml" -- desktop-cell-1=desktop desktop-cell-2=desktop
-[ "$(grep -c '^up d=1 no_deps=1 t=60 wait=1 wt=240 ' "$stub/events")" -eq 2 ] \
+[ "$(grep -c '^up d=1 no_deps=0 t=60 wait=1 wt=240 ' "$stub/events")" -eq 2 ] \
   || fail "fresh install did not bring up both cells: [$(cat "$stub/events")]"
 
-# 10. Overall deadline (CELL_ROLL_BUDGET) clamps --wait-timeout and stops clearly when exhausted.
+# 10. Overall deadline (CELL_ROLL_BUDGET) clamps --wait-timeout.
 reset_stub
 CELL_ROLL_BUDGET=90 CELL_WAIT_TIMEOUT=240 run_roll 0 "$stub/docker-compose.cells.yml" -- desktop-cell-1=desktop
 wt_used="$(sed -n 's/^up .* wt=\([0-9]*\) desktop-cell-1$/\1/p' "$stub/events")"
@@ -343,7 +381,7 @@ CELL_FLOWS_ON="saas" CELL_WAIT_RETRY_SLEEP=1 run_roll 1 "$stub/docker-compose.ce
 reset_stub
 CELL_STOP_TIMEOUT="bad" CELL_WAIT_TIMEOUT="1;rm" CELL_ROLL_BUDGET="0" \
   run_roll 0 "$stub/docker-compose.cells.yml" -- desktop-cell-1=desktop
-grep -q '^up d=1 no_deps=1 t=60 wait=1 wt=240 desktop-cell-1$' "$stub/events" \
+grep -q '^up d=1 no_deps=0 t=60 wait=1 wt=240 desktop-cell-1$' "$stub/events" \
   || fail "bad env timeouts were used: [$(cat "$stub/events")]"
 
 reset_stub
@@ -351,16 +389,28 @@ run_roll 2 "$stub/docker-compose.cells.yml" -- 'desktop-cell-1;rm=desktop'
 [ ! -s "$stub/events" ] || fail "called docker for invalid service name"
 
 # 13. Compose file omits stop_grace_period in this PR (with comment explaining why),
-#     so the next gateway-only deploy does not recreate cells.
+#     and gateway has no depends_on (so `up ... gateway` never pulls in cells).
 if grep -qE '^[[:space:]]*stop_grace_period:' "$compose_repo"; then
   fail "$compose_repo must omit stop_grace_period in this PR so gateway deploys do not recreate all cells"
 fi
 grep -qi 'stop_grace_period' "$compose_repo" \
   || fail "$compose_repo missing comment explaining why stop_grace_period is omitted for now"
 
-# 14. Deploy workflow wiring: uploads roll-cells.sh, runs after paused-runs.sh,
-#     final --remove-orphans targets only gateway (never cells), job timeout matches budget,
-#     and documents why the later Elsa upgrade cannot use rolling order.
+# 14. Deploy workflow wiring:
+#     - preflight Compose version check right after bootstrap, BEFORE uploads/.env/tunnel
+#     - uploads roll-cells.sh, runs after paused-runs.sh
+#     - final --remove-orphans targets `gateway` WITHOUT `--no-deps` (never cells)
+#     - job timeout >= 25m and documents why the later Elsa upgrade cannot use rolling order
+bootstrap_end="$(grep -n '::endgroup::' "$wf" | head -n1 | cut -d: -f1 || true)"
+preflight_line="$(grep -n 'docker compose version --short' "$wf" | head -n1 | cut -d: -f1 || true)"
+upload_line="$(grep -n 'deploy/docker-compose\.cells\.yml' "$wf" | head -n1 | cut -d: -f1 || true)"
+if [ -z "$preflight_line" ]; then
+  fail "$wf missing preflight docker compose version check"
+elif [ -z "$bootstrap_end" ] || [ "$preflight_line" -le "$bootstrap_end" ]; then
+  fail "$wf preflight compose check does not run after bootstrap"
+elif [ -z "$upload_line" ] || [ "$preflight_line" -ge "$upload_line" ]; then
+  fail "$wf preflight compose check runs after host files are modified"
+fi
 grep -qE '^ +deploy/hetzner/roll-cells\.sh "\$\{TARGET\}:/opt/tamma-brain/deploy/roll-cells\.sh"$' "$wf" \
   || fail "$wf does not upload deploy/hetzner/roll-cells.sh"
 paused_line="$(grep -nF 'bash paused-runs.sh docker-compose.cells.yml desktop saas </dev/null || true' "$wf" | cut -d: -f1 || true)"
@@ -373,17 +423,29 @@ elif [ -z "$paused_line" ] || [ "$paused_line" -ge "$roll_line" ]; then
 elif [ -z "$orphan_line" ] || [ "$roll_line" -ge "$orphan_line" ]; then
   fail "$wf runs --remove-orphans before roll-cells.sh"
 fi
-# Final --remove-orphans must name gateway (--no-deps gateway), never all services.
-grep -qE 'up -d --remove-orphans --wait --wait-timeout [0-9]+ --no-deps gateway$' "$wf" \
-  || fail "$wf final --remove-orphans may touch cells (expected --no-deps gateway)"
-# Job timeout must exceed the 15-minute roll budget with room for post-checks (>= 25 min).
+grep -qE 'up -d --remove-orphans --wait --wait-timeout [0-9]+ gateway$' "$wf" \
+  || fail "$wf final --remove-orphans must target gateway without --no-deps"
 job_min="$(sed -nE 's/^    timeout-minutes: ([0-9]+)$/\1/p' "$wf" | head -n1)"
 [ -n "$job_min" ] && [ "$job_min" -ge 25 ] || fail "$wf job timeout-minutes ($job_min) too small for roll budget + post-checks"
 grep -qi 'Elsa upgrade' "$wf" || fail "$wf missing comment about the later Elsa upgrade"
 grep -qi 'Elsa upgrade' "$script" || fail "$script missing comment about the later Elsa upgrade"
 
-# 15. Real Docker Compose integration test (CI): small alpine dummy services.
+# Deploy README notes.
+grep -qi 'stopped on purpose' "$doc" || fail "$doc missing note that a cell stopped on purpose is started again on next deploy"
+grep -qi 'waiting for health' "$doc" || fail "$doc missing note that the rollout budget limits waiting for health"
+grep -qi 'locked at both' "$doc" || fail "$doc missing note that a run locked at both samples can be missed"
+
+# 15. Real Docker Compose integration test (CI):
+#     - Production-like DB services with healthchecks and cell `depends_on: condition: service_healthy`
+#     - Starts with OLD full-project `docker compose up -d --wait`
+#     - Verifies gateway-only deploy leaves all 4 cells AND both DBs untouched (same ID & StartedAt)
+#     - Verifies single-pool move restarts only that pool, one cell after the other
+#     - Verifies 13s slow-shutdown cell (> Docker's 10s default!) exits cleanly ("stopped cleanly")
+#     - Verifies hung cell with `-t 3` is killed ("was killed") with event-measured stop time < 10s
+#     - Verifies unhealthy first cell fails while leaving second cell and DB untouched
+#     - Verifies interrupted-deploy recovery repairs unhealthy cell first
 if [ "${1:-}" = "--docker" ]; then
+  echo "--- real docker compose version: $(docker compose version --short)"
   proj="roll-cells-test-$$"
   dc_dir="$stub/dc"
   mkdir -p "$dc_dir"
@@ -397,7 +459,25 @@ if [ "${1:-}" = "--docker" ]; then
 
   write_compose() {
     local with_orphan="${1:-0}"
+    # NOTE: Every shell variable inside `command` MUST be escaped as `$$` so
+    # Docker Compose does not interpolate it at parse time!
     cat > "$dc_file" <<'YAML'
+x-db: &db
+  image: alpine:3.20
+  healthcheck:
+    test: ["CMD", "test", "-f", "/tmp/db-ready"]
+    interval: 1s
+    timeout: 1s
+    retries: 20
+    start_period: 1s
+  command:
+    - sh
+    - -c
+    - |
+      trap 'exit 0' TERM
+      touch /tmp/db-ready
+      while true; do sleep 1 & wait $$!; done
+
 x-cell: &cell
   image: alpine:3.20
   healthcheck:
@@ -410,48 +490,68 @@ x-cell: &cell
     - sh
     - -c
     - |
-      if [ "$CELL_MODE" = "hang" ]; then
+      if [ "$$CELL_MODE" = "hang" ]; then
         trap '' TERM
       else
-        trap 'sleep 1; exit 0' TERM
+        trap 'sleep "$${CELL_STOP_DELAY:-1}"; exit 0' TERM
       fi
-      if [ "$CELL_MODE" != "unhealthy" ]; then
+      if [ "$$CELL_MODE" != "unhealthy" ]; then
         touch /tmp/healthy
       fi
-      while true; do sleep 1 & wait $!; done
+      while true; do sleep 1 & wait $$!; done
 
 services:
   gateway:
     image: alpine:3.20
     environment:
       GW_TAG: ${GW_TAG:-v1}
-    command: ["sh", "-c", "trap 'exit 0' TERM; while true; do sleep 1 & wait $!; done"]
+    command: ["sh", "-c", "trap 'exit 0' TERM; while true; do sleep 1 & wait $$!; done"]
+  elsa-desktop-db:
+    <<: *db
+  elsa-saas-db:
+    <<: *db
   desktop-cell-1:
     <<: *cell
+    depends_on:
+      elsa-desktop-db:
+        condition: service_healthy
     environment:
       CELL_TAG: ${DESKTOP_TAG:-v1}
       CELL_MODE: ${DESKTOP_C1_MODE:-clean}
+      CELL_STOP_DELAY: ${DESKTOP_C1_DELAY:-1}
   desktop-cell-2:
     <<: *cell
+    depends_on:
+      elsa-desktop-db:
+        condition: service_healthy
     environment:
       CELL_TAG: ${DESKTOP_TAG:-v1}
       CELL_MODE: ${DESKTOP_C2_MODE:-clean}
+      CELL_STOP_DELAY: ${DESKTOP_C2_DELAY:-1}
   saas-cell-1:
     <<: *cell
+    depends_on:
+      elsa-saas-db:
+        condition: service_healthy
     environment:
       CELL_TAG: ${SAAS_TAG:-v1}
       CELL_MODE: ${SAAS_C1_MODE:-clean}
+      CELL_STOP_DELAY: ${SAAS_C1_DELAY:-1}
   saas-cell-2:
     <<: *cell
+    depends_on:
+      elsa-saas-db:
+        condition: service_healthy
     environment:
       CELL_TAG: ${SAAS_TAG:-v1}
       CELL_MODE: ${SAAS_C2_MODE:-clean}
+      CELL_STOP_DELAY: ${SAAS_C2_DELAY:-1}
 YAML
     if [ "$with_orphan" = "1" ]; then
       cat >> "$dc_file" <<'YAML'
   old-orphan:
     image: alpine:3.20
-    command: ["sh", "-c", "trap 'exit 0' TERM; while true; do sleep 1 & wait $!; done"]
+    command: ["sh", "-c", "trap 'exit 0' TERM; while true; do sleep 1 & wait $$!; done"]
 YAML
     fi
   }
@@ -459,84 +559,137 @@ YAML
   dc() { docker compose -p "$proj" -f "$dc_file" --env-file "$dc_env" "$@"; }
   cid_of() { dc ps -a -q "$1" | head -n1; }
   started_of() { docker inspect --format '{{.State.StartedAt}}' "$(cid_of "$1")"; }
+  # Measure stop duration (in integer ms) of container $1 between SIGTERM (kill 15) and die.
+  stop_duration_ms() {
+    local cid="$1" since="$2" until_ts ev
+    until_ts=$(( $(date +%s) + 1 ))
+    ev="$(docker events --since "$since" --until "$until_ts" \
+      --filter "type=container" --filter "container=$cid" \
+      --format '{{.TimeNano}} {{.Action}} {{index .Actor.Attributes "signal"}}' 2>/dev/null || true)"
+    python3 -c '
+import sys
+term_ns = None
+die_ns = None
+for line in sys.stdin:
+    parts = line.strip().split()
+    if len(parts) < 2: continue
+    ts, act = int(parts[0]), parts[1]
+    sig = parts[2] if len(parts) >= 3 else ""
+    if act == "kill" and sig == "15" and term_ns is None:
+        term_ns = ts
+    elif act == "die":
+        die_ns = ts
+if term_ns is None or die_ns is None or die_ns < term_ns:
+    print(-1)
+else:
+    print((die_ns - term_ns) // 1_000_000)
+' <<<"$ev"
+  }
   roll_real() {
     COMPOSE_PROJECT_NAME="$proj" CELL_WAIT_TIMEOUT=30 CELL_ROLL_BUDGET=180 \
       bash "$script" "$dc_file" -- \
       desktop-cell-1=desktop desktop-cell-2=desktop saas-cell-1=saas saas-cell-2=saas
   }
 
+  # Starting state created with the OLD full-project `docker compose up -d --wait`,
+  # matching production before this PR.
   printf 'GW_TAG=v1\nDESKTOP_TAG=v1\nSAAS_TAG=v1\n' > "$dc_env"
   write_compose 1
-  dc up -d --wait --wait-timeout 30 gateway old-orphan >/dev/null
-  OUT="$(roll_real 2>&1)"
-  printf -- '--- real docker: initial install\n%s\n' "$OUT"
+  init_out="$(dc up -d --wait --wait-timeout 30 2>&1)"
+  if grep -q 'variable is not set' <<<"$init_out"; then
+    fail "real docker: compose interpolated an unset variable in test compose: $init_out"
+  fi
 
-  # Record initial container IDs and start times of all 4 cells.
-  d1_id="$(cid_of desktop-cell-1)"; d1_st="$(started_of desktop-cell-1)"
-  d2_id="$(cid_of desktop-cell-2)"; d2_st="$(started_of desktop-cell-2)"
-  s1_id="$(cid_of saas-cell-1)";    s1_st="$(started_of saas-cell-1)"
-  s2_id="$(cid_of saas-cell-2)";    s2_st="$(started_of saas-cell-2)"
+  db_d_id="$(cid_of elsa-desktop-db)"; db_d_st="$(started_of elsa-desktop-db)"
+  db_s_id="$(cid_of elsa-saas-db)";    db_s_st="$(started_of elsa-saas-db)"
+  d1_id="$(cid_of desktop-cell-1)";    d1_st="$(started_of desktop-cell-1)"
+  d2_id="$(cid_of desktop-cell-2)";    d2_st="$(started_of desktop-cell-2)"
+  s1_id="$(cid_of saas-cell-1)";       s1_st="$(started_of saas-cell-1)"
+  s2_id="$(cid_of saas-cell-2)";       s2_st="$(started_of saas-cell-2)"
 
-  # A. Unchanged cells (gateway changes + old-orphan removed from compose):
-  #    all 4 cells keep exact container IDs and StartedAt, orphan is removed.
+  # A. First gateway deploy after old full-project `up` (gateway changes + orphan removed):
+  #    ALL 4 cells AND BOTH DBs must keep exact container IDs and StartedAt!
   write_compose 0
   printf 'GW_TAG=v2\nDESKTOP_TAG=v1\nSAAS_TAG=v1\n' > "$dc_env"
-  dc up -d --wait --wait-timeout 30 gateway >/dev/null
+  dc up -d --wait --wait-timeout 30 elsa-desktop-db elsa-saas-db gateway >/dev/null
   OUT="$(roll_real 2>&1)"
-  printf -- '--- real docker: gateway-only deploy\n%s\n' "$OUT"
-  dc up -d --remove-orphans --wait --wait-timeout 30 --no-deps gateway >/dev/null
-  [ "$(cid_of desktop-cell-1)" = "$d1_id" ] && [ "$(started_of desktop-cell-1)" = "$d1_st" ] || fail "real docker: desktop-cell-1 changed on gateway deploy"
-  [ "$(cid_of desktop-cell-2)" = "$d2_id" ] && [ "$(started_of desktop-cell-2)" = "$d2_st" ] || fail "real docker: desktop-cell-2 changed on gateway deploy"
-  [ "$(cid_of saas-cell-1)" = "$s1_id" ] && [ "$(started_of saas-cell-1)" = "$s1_st" ] || fail "real docker: saas-cell-1 changed on gateway deploy"
-  [ "$(cid_of saas-cell-2)" = "$s2_id" ] && [ "$(started_of saas-cell-2)" = "$s2_st" ] || fail "real docker: saas-cell-2 changed on gateway deploy"
+  printf -- '--- real docker: gateway-only deploy (from old full-project up)\n%s\n' "$OUT"
+  if grep -q 'variable is not set' <<<"$OUT"; then fail "real docker: unset var warning in gateway deploy"; fi
+  dc up -d --remove-orphans --wait --wait-timeout 30 gateway >/dev/null
+  [ "$(cid_of elsa-desktop-db)" = "$db_d_id" ] && [ "$(started_of elsa-desktop-db)" = "$db_d_st" ] || fail "real docker: elsa-desktop-db changed"
+  [ "$(cid_of elsa-saas-db)" = "$db_s_id" ]    && [ "$(started_of elsa-saas-db)" = "$db_s_st" ]    || fail "real docker: elsa-saas-db changed"
+  [ "$(cid_of desktop-cell-1)" = "$d1_id" ]    && [ "$(started_of desktop-cell-1)" = "$d1_st" ]    || fail "real docker: desktop-cell-1 recreated on gateway deploy"
+  [ "$(cid_of desktop-cell-2)" = "$d2_id" ]    && [ "$(started_of desktop-cell-2)" = "$d2_st" ]    || fail "real docker: desktop-cell-2 recreated on gateway deploy"
+  [ "$(cid_of saas-cell-1)" = "$s1_id" ]       && [ "$(started_of saas-cell-1)" = "$s1_st" ]       || fail "real docker: saas-cell-1 recreated on gateway deploy"
+  [ "$(cid_of saas-cell-2)" = "$s2_id" ]       && [ "$(started_of saas-cell-2)" = "$s2_st" ]       || fail "real docker: saas-cell-2 recreated on gateway deploy"
   if docker ps -a --format '{{.Names}}' | grep -q "${proj}-old-orphan"; then
     fail "real docker: orphan container was not removed"
   fi
 
-  # B. SaaS-only move: Desktop untouched, SaaS cells replaced one after the other and stopped cleanly.
-  printf 'GW_TAG=v2\nDESKTOP_TAG=v1\nSAAS_TAG=v2\n' > "$dc_env"
+  # B. SaaS-only move (also sets SAAS_C1_DELAY=13 for the next step):
+  #    Desktop & DBs untouched; SaaS cells replaced one after the other and stopped cleanly.
+  printf 'GW_TAG=v2\nDESKTOP_TAG=v1\nSAAS_TAG=v2\nSAAS_C1_DELAY=13\n' > "$dc_env"
   OUT="$(roll_real 2>&1)"
   printf -- '--- real docker: saas-only move\n%s\n' "$OUT"
   [ "$(cid_of desktop-cell-1)" = "$d1_id" ] && [ "$(started_of desktop-cell-1)" = "$d1_st" ] || fail "real docker: desktop-cell-1 changed on saas-only move"
   [ "$(cid_of desktop-cell-2)" = "$d2_id" ] && [ "$(started_of desktop-cell-2)" = "$d2_st" ] || fail "real docker: desktop-cell-2 changed on saas-only move"
-  s1_id2="$(cid_of saas-cell-1)"; s2_id2="$(cid_of saas-cell-2)"
-  [ "$s1_id2" != "$s1_id" ] || fail "real docker: saas-cell-1 was not recreated"
-  [ "$s2_id2" != "$s2_id" ] || fail "real docker: saas-cell-2 was not recreated"
-  grep -q '^saas-cell-1: stopped cleanly$' <<<"$OUT" || fail "real docker: saas-cell-1 did not log stopped cleanly: [$OUT]"
-  grep -q '^saas-cell-2: stopped cleanly$' <<<"$OUT" || fail "real docker: saas-cell-2 did not log stopped cleanly: [$OUT]"
+  [ "$(cid_of elsa-saas-db)" = "$db_s_id" ] && [ "$(started_of elsa-saas-db)" = "$db_s_st" ] || fail "real docker: elsa-saas-db changed on saas-only move"
+  s1_slow_id="$(cid_of saas-cell-1)"
+  [ "$s1_slow_id" != "$s1_id" ] || fail "real docker: saas-cell-1 was not recreated"
+  [ "$(cid_of saas-cell-2)" != "$s2_id" ] || fail "real docker: saas-cell-2 was not recreated"
+  grep -q '^saas-cell-1: stopped cleanly$' <<<"$OUT" || fail "real docker: saas-cell-1 did not log stopped cleanly"
+  grep -q '^saas-cell-2: stopped cleanly$' <<<"$OUT" || fail "real docker: saas-cell-2 did not log stopped cleanly"
 
-  # C. Cell ignores SIGTERM: -t 3 applies to the old container being replaced, and logs "was killed" warning.
-  printf 'GW_TAG=v2\nDESKTOP_TAG=v1\nSAAS_TAG=v2\nSAAS_C1_MODE=hang\n' > "$dc_env"
-  roll_real >/dev/null 2>&1
-  t0=$SECONDS
-  printf 'GW_TAG=v2\nDESKTOP_TAG=v1\nSAAS_TAG=v3\nSAAS_C1_MODE=clean\n' > "$dc_env"
+  # C1. Slow clean stop (~13s, > Docker's 10s default!) with `-t 20`:
+  #     proves `-t` actually overrides Docker's 10s default on the replaced container!
+  since_slow=$(( $(date +%s) - 1 ))
+  printf 'GW_TAG=v2\nDESKTOP_TAG=v1\nSAAS_TAG=v3\nSAAS_C1_MODE=hang\nSAAS_C1_DELAY=1\n' > "$dc_env"
+  OUT="$(COMPOSE_PROJECT_NAME="$proj" CELL_STOP_TIMEOUT=20 CELL_WAIT_TIMEOUT=30 CELL_ROLL_BUDGET=180 \
+    bash "$script" "$dc_file" -- \
+    desktop-cell-1=desktop desktop-cell-2=desktop saas-cell-1=saas saas-cell-2=saas 2>&1)"
+  slow_ms="$(stop_duration_ms "$s1_slow_id" "$since_slow")"
+  printf -- '--- real docker: 13s slow clean stop (event stop time: %sms)\n%s\n' "$slow_ms" "$OUT"
+  grep -q '^saas-cell-1: stopped cleanly$' <<<"$OUT" \
+    || fail "real docker: 13s clean-stop cell was killed instead of stopped cleanly: [$OUT]"
+  [ "$slow_ms" -ge 12000 ] || fail "real docker: 13s cell stop duration was ${slow_ms}ms (expected >= 12000ms)"
+
+  # C2. Hung cell (ignores SIGTERM) with `-t 3`:
+  #     proves `-t 3` bounds that cell's own stop time (measured from its events: 2.5s..8s, < 10s default!).
+  s1_hang_id="$(cid_of saas-cell-1)"
+  since_hang=$(( $(date +%s) - 1 ))
+  printf 'GW_TAG=v2\nDESKTOP_TAG=v1\nSAAS_TAG=v4\nSAAS_C1_MODE=clean\nSAAS_C1_DELAY=1\n' > "$dc_env"
   OUT="$(COMPOSE_PROJECT_NAME="$proj" CELL_STOP_TIMEOUT=3 CELL_WAIT_TIMEOUT=30 CELL_ROLL_BUDGET=180 \
     bash "$script" "$dc_file" -- \
     desktop-cell-1=desktop desktop-cell-2=desktop saas-cell-1=saas saas-cell-2=saas 2>&1)"
-  took=$((SECONDS - t0))
-  printf -- '--- real docker: killed cell (%ss)\n%s\n' "$took" "$OUT"
-  [ "$took" -ge 3 ] || fail "real docker: -t 3 did not apply to replaced container (took ${took}s)"
+  hang_ms="$(stop_duration_ms "$s1_hang_id" "$since_hang")"
+  printf -- '--- real docker: hung cell with -t 3 (event stop time: %sms)\n%s\n' "$hang_ms" "$OUT"
   grep -q '^::warning title=Elsa cell stop::saas-cell-1: was killed$' <<<"$OUT" \
     || fail "real docker: hung saas-cell-1 did not warn killed: [$OUT]"
+  [ "$hang_ms" -ge 2500 ] && [ "$hang_ms" -le 8000 ] \
+    || fail "real docker: hung cell stop duration was ${hang_ms}ms (expected 2500..8000ms for -t 3)"
 
-  # D. First cell fails to become healthy: second cell keeps running untouched.
-  printf 'GW_TAG=v2\nDESKTOP_TAG=bad\nDESKTOP_C1_MODE=unhealthy\nSAAS_TAG=v3\n' > "$dc_env"
+  # D. First cell fails to become healthy: second cell and DB stay untouched!
+  printf 'GW_TAG=v2\nDESKTOP_TAG=bad\nDESKTOP_C1_MODE=unhealthy\nSAAS_TAG=v4\n' > "$dc_env"
   bad_rc=0
-  OUT="$(COMPOSE_PROJECT_NAME="$proj" CELL_STOP_TIMEOUT=3 CELL_WAIT_TIMEOUT=5 CELL_ROLL_BUDGET=60 \
+  OUT="$(COMPOSE_PROJECT_NAME="$proj" CELL_STOP_TIMEOUT=3 CELL_WAIT_TIMEOUT=6 CELL_ROLL_BUDGET=60 \
     bash "$script" "$dc_file" -- \
     desktop-cell-1=desktop desktop-cell-2=desktop saas-cell-1=saas saas-cell-2=saas 2>&1)" || bad_rc=$?
   printf -- '--- real docker: first cell unhealthy (exit %s)\n%s\n' "$bad_rc" "$OUT"
   [ "$bad_rc" -ne 0 ] || fail "real docker: unhealthy first cell did not fail"
-  [ "$(cid_of desktop-cell-2)" = "$d2_id" ] && [ "$(started_of desktop-cell-2)" = "$d2_st" ] \
-    || fail "real docker: desktop-cell-2 was touched when desktop-cell-1 failed"
+  grep -q '^::error title=Elsa cell rollout::desktop-cell-1 did not become healthy' <<<"$OUT" \
+    || fail "real docker: missing unhealthy error message"
+  [ "$(cid_of desktop-cell-2)" = "$d2_id" ]    && [ "$(started_of desktop-cell-2)" = "$d2_st" ]    || fail "real docker: desktop-cell-2 was touched when desktop-cell-1 failed"
+  [ "$(cid_of elsa-desktop-db)" = "$db_d_id" ] && [ "$(started_of elsa-desktop-db)" = "$db_d_st" ] || fail "real docker: elsa-desktop-db was touched when desktop-cell-1 failed"
 
   # E. Interrupted deploy recovery: desktop-cell-1 is unhealthy, desktop-cell-2 is healthy.
-  #    Fixing Desktop repairs desktop-cell-1 FIRST, then rolls desktop-cell-2.
-  printf 'GW_TAG=v2\nDESKTOP_TAG=v2\nDESKTOP_C1_MODE=clean\nSAAS_TAG=v3\n' > "$dc_env"
+  #    Fixing Desktop repairs desktop-cell-1 FIRST, then rolls desktop-cell-2 cleanly.
+  printf 'GW_TAG=v2\nDESKTOP_TAG=v2\nDESKTOP_C1_MODE=clean\nSAAS_TAG=v4\n' > "$dc_env"
   OUT="$(roll_real 2>&1)"
   printf -- '--- real docker: repair unhealthy cell-1 first\n%s\n' "$OUT"
   grep -q '^desktop-cell-2: stopped cleanly$' <<<"$OUT" \
     || fail "real docker: desktop-cell-2 did not roll cleanly after cell-1 repair: [$OUT]"
+  [ "$(cid_of elsa-desktop-db)" = "$db_d_id" ] && [ "$(started_of elsa-desktop-db)" = "$db_d_st" ] \
+    || fail "real docker: elsa-desktop-db changed during recovery"
 fi
 
 if [ "$failures" -ne 0 ]; then echo "$failures check(s) failed"; exit 1; fi

@@ -239,6 +239,24 @@ jobs:
             echo "::endgroup::"
           fi
 
+          # Preflight: require Docker Compose >= 2.20.0 (so `up -t 60` applies
+          # to replaced containers) BEFORE modifying any file, .env, tunnel,
+          # database, or service on the host.
+          ssh "${SSH_OPTS[@]}" "$TARGET" 'bash -s' <<'REMOTE_PREFLIGHT'
+          set -euo pipefail
+          if ! raw="$(docker compose version --short 2>/dev/null)"; then
+            echo "::error title=Docker Compose version::Could not read Docker Compose version on the host (need >= 2.20.0)."
+            exit 1
+          fi
+          ver="${raw#v}"
+          if [[ "$ver" =~ ^([0-9]+)\.([0-9]+) ]] && { [ "${BASH_REMATCH[1]}" -gt 2 ] || { [ "${BASH_REMATCH[1]}" -eq 2 ] && [ "${BASH_REMATCH[2]}" -ge 20 ]; }; }; then
+            echo "Docker Compose version: $raw"
+          else
+            echo "::error title=Docker Compose version::Docker Compose $raw on the host is unsupported; need >= 2.20.0 so 'up -t' applies to replaced containers."
+            exit 1
+          fi
+          REMOTE_PREFLIGHT
+
           # Ensure target directory exists and upload tracked compose file and cell rollout script.
           ssh "${SSH_OPTS[@]}" "$TARGET" "mkdir -p /opt/tamma-brain/deploy/build-info && chmod 700 /opt/tamma-brain/deploy"
           scp -P "$SSH_PORT" \
@@ -521,7 +539,8 @@ jobs:
           docker compose -f docker-compose.cells.yml "${PROFILES[@]}" up -d --wait --wait-timeout 60 \
             redis redis-aof-compactor elsa-desktop-db elsa-saas-db gateway
 
-          # Roll cells one by one within each pool using `up -d --no-deps -t 60 --wait`:
+          # Roll cells one by one within each pool using `up -d -t 60 --wait`
+          # (no `--no-deps`, so Compose < 2.29.3 keeps the same config hash):
           # unchanged cells are left untouched; changed cells get SIGTERM + 60s
           # grace and must be healthy before the next cell in that pool is
           # touched. Any down cell is repaired before touching a healthy
@@ -544,8 +563,10 @@ jobs:
             exit 1
           fi
 
-          # Remove any orphaned containers without recreating or starting any cell.
-          docker compose -f docker-compose.cells.yml "${PROFILES[@]}" up -d --remove-orphans --wait --wait-timeout 60 --no-deps gateway
+          # Remove any orphaned containers without recreating or starting any cell
+          # (gateway has no depends_on, so omitting --no-deps never pulls cells in
+          # and keeps gateway's config hash identical across Compose versions).
+          docker compose -f docker-compose.cells.yml "${PROFILES[@]}" up -d --remove-orphans --wait --wait-timeout 60 gateway
 
           for pool in "${FLOWS_OFF[@]}"; do
             docker compose -f docker-compose.cells.yml --profile "flows-$pool" rm -sf "flow-store-$pool"
