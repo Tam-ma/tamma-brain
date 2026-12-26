@@ -311,11 +311,17 @@ def run_closed_pool_checks(
 def build_clients(gateway_url: str, key_dir: Path) -> dict[str, SeatClient]:
     issuer = key_dir / "issuer.pem"
     dev_d = key_dir / "dev-desktop.pem"
+    dev_o = key_dir / "dev-desktop-other.pem"
     dev_s = key_dir / "dev-saas.pem"
-    return {
+    clients = {
         "desktop": SeatClient(gateway_url, issuer, dev_d, "rehearsal-tenant", "seat-desktop", "dev-desktop", "desktop"),
         "saas": SeatClient(gateway_url, issuer, dev_s, "rehearsal-tenant", "seat-saas", "dev-saas", "saas"),
     }
+    if dev_o.is_file():
+        clients["desktop_other"] = SeatClient(
+            gateway_url, issuer, dev_o, "rehearsal-tenant", "seat-desktop-other", "dev-desktop-other", "desktop"
+        )
+    return clients
 
 
 def cmd_gen_keys(key_dir: Path) -> None:
@@ -323,6 +329,7 @@ def cmd_gen_keys(key_dir: Path) -> None:
     os.chmod(key_dir, 0o700)
     issuer_pub = gen_ed25519(key_dir / "issuer.pem")
     gen_ed25519(key_dir / "dev-desktop.pem")
+    gen_ed25519(key_dir / "dev-desktop-other.pem")
     gen_ed25519(key_dir / "dev-saas.pem")
     print(f"rehearsal:{b64u(issuer_pub)}")
 
@@ -338,6 +345,136 @@ def verify_seed_finished_events(pre_ev: dict[str, Any]) -> None:
 def assert_continue_outcome(label: str, body: dict[str, Any]) -> None:
     if body.get("outcome") != "continued":
         raise RuntimeError(f"{label} did not return outcome=continued")
+
+
+def receipt_for_cycle_stage(stage_id: str) -> dict[str, Any]:
+    if stage_id == "plan":
+        return make_receipt(["plan"])
+    if stage_id == "implement":
+        return make_receipt(["patch"])
+    if stage_id == "verify":
+        return make_receipt(["test_report"])
+    if stage_id == "review":
+        return make_receipt(["review_report"])
+    if stage_id == "accept":
+        r = make_receipt([])
+        r["acceptance"] = {"criteria": 1, "met": 1, "unmet": 0, "untested": 0}
+        return r
+    return make_receipt([])
+
+
+def drive_cycle_to_complete(
+    d: SeatClient,
+    run_token: str,
+    step_seq: int,
+    stage_id: str,
+    label: str,
+    max_steps: int = 20,
+) -> list[str]:
+    """Advance a desktop-issue-cycle run from its current step to complete, asserting each stage."""
+    stages = [stage_id]
+    cur_tok = run_token
+    cur_seq = step_seq
+    cur_stage = stage_id
+    for _ in range(max_steps):
+        st, _, body = d.request(
+            "POST",
+            "/v1/workflows/next-step",
+            {
+                "run_token": cur_tok,
+                "step_seq": cur_seq,
+                "stage_id": cur_stage,
+                "receipt": receipt_for_cycle_stage(cur_stage),
+            },
+            caps=CAP_BY_RUN_ID,
+            retries=5,
+        )
+        assert_ok(f"{label} step {cur_stage}", st, body)
+        cur_tok = body["run_token"]
+        dec = body["decision"]
+        kind = dec["kind"]
+        if kind == "complete":
+            stages.append("complete")
+            return stages
+        if kind == "await_human":
+            wait_id = dec["body"]["wait_id"]
+            st_r, _, b_r = d.request(
+                "POST",
+                "/v1/workflows/respond",
+                {
+                    "run_token": cur_tok,
+                    "wait_id": wait_id,
+                    "choice": "approve",
+                    "answered_by": "user",
+                },
+                caps=CAP_BY_RUN_ID,
+                retries=5,
+            )
+            assert_ok(f"{label} approve at {cur_stage}", st_r, b_r)
+            cur_tok = b_r["run_token"]
+            dec = b_r["decision"]
+            kind = dec["kind"]
+            if kind == "complete":
+                stages.append("complete")
+                return stages
+        if kind != "execute":
+            raise RuntimeError(f"{label} at {cur_stage} unexpected {err_code(body)}")
+        cur_seq = dec["body"]["step_seq"]
+        cur_stage = dec["body"]["stage_id"]
+        stages.append(cur_stage)
+    raise RuntimeError(f"{label} did not reach complete within {max_steps} steps")
+
+
+def drive_hold_notes_to_complete(
+    d: SeatClient,
+    run_token: str,
+    step_seq: int,
+    stage_id: str,
+    label: str,
+) -> list[str]:
+    """Advance a hold-notes run from its current step to complete, asserting each stage."""
+    stages = [stage_id]
+    cur_tok, cur_seq, cur_stage = run_token, step_seq, stage_id
+    for _ in range(6):
+        st, _, body = d.request(
+            "POST",
+            "/v1/workflows/next-step",
+            {
+                "run_token": cur_tok,
+                "step_seq": cur_seq,
+                "stage_id": cur_stage,
+                "receipt": make_receipt([], executed_role="developer"),
+            },
+            caps=CAP_BY_RUN_ID,
+            retries=5,
+        )
+        assert_ok(f"{label} step {cur_stage}", st, body)
+        cur_tok = body["run_token"]
+        kind = body["decision"]["kind"]
+        if kind == "complete":
+            stages.append("complete")
+            return stages
+        if kind != "execute":
+            raise RuntimeError(f"{label} at {cur_stage} unexpected {err_code(body)}")
+        cur_seq = body["decision"]["body"]["step_seq"]
+        cur_stage = body["decision"]["body"]["stage_id"]
+        stages.append(cur_stage)
+    raise RuntimeError(f"{label} did not reach complete within 6 steps")
+
+
+def catalog_delivers_changes(d: SeatClient, workflow_id: str, label: str) -> bool:
+    st, _, body = d.request("GET", "/v1/workflows/catalog", None, caps=CAP_BY_RUN_ID, retries=5)
+    assert_ok(f"{label} /v1/workflows/catalog", st, body)
+    flows = body.get("flows")
+    if not isinstance(flows, list):
+        raise RuntimeError(f"{label} catalog missing flows list")
+    for entry in flows:
+        if isinstance(entry, dict) and entry.get("workflow_id") == workflow_id:
+            val = entry.get("delivers_changes")
+            if not isinstance(val, bool):
+                raise RuntimeError(f"{label} catalog {workflow_id} missing bool delivers_changes")
+            return val
+    raise RuntimeError(f"{label} catalog missing {workflow_id}")
 
 
 def cmd_seed(gateway_url: str, key_dir: Path, state_path: Path) -> None:
@@ -453,8 +590,8 @@ def cmd_seed(gateway_url: str, key_dir: Path, state_path: Path) -> None:
         raise RuntimeError(f"expected spawn_sub_workflows for fanout_cycle_run, got {err_code(body)}")
     state["fanout_cycle_run"] = {"run_id": fc["run_id"]}
 
-    # Desktop run 3d: nested sub-flow (split-work -> 2x contract-part children).
-    def seed_split_work(label: str) -> dict[str, Any]:
+    # Desktop run 3d: nested sub-flow (split-work -> Nx contract-part children).
+    def seed_split_work(label: str, targets: int = 2) -> dict[str, Any]:
         st_s, _, b_s = d.request(
             "POST",
             "/v1/workflows/start",
@@ -465,7 +602,7 @@ def cmd_seed(gateway_url: str, key_dir: Path, state_path: Path) -> None:
         cur_s = cursor_from_start(b_s)
         role_s = b_s["directive"].get("role", "architect")
         rcpt_s = make_receipt([], executed_role=role_s)
-        rcpt_s["targets"] = 2
+        rcpt_s["targets"] = targets
         st_n, _, b_n = d.request(
             "POST",
             "/v1/workflows/next-step",
@@ -493,8 +630,8 @@ def cmd_seed(gateway_url: str, key_dir: Path, state_path: Path) -> None:
                     "target": ch.get("target"),
                 }
             )
-        if len(kids) != 2:
-            raise RuntimeError(f"expected 2 children for {label}, got {len(kids)}")
+        if len(kids) != targets:
+            raise RuntimeError(f"expected {targets} children for {label}, got {len(kids)}")
         return {
             "run_id": cur_s["run_id"],
             "run_token": b_n["run_token"],
@@ -504,6 +641,138 @@ def cmd_seed(gateway_url: str, key_dir: Path, state_path: Path) -> None:
         }
 
     state["nested_subflow_run"] = seed_split_work("Nested sub-flow move")
+    state["cancel_parent_run"] = seed_split_work("Cancel parent with children", targets=2)
+    state["cancel_wide_run"] = seed_split_work("Wide fan-out cancel run", targets=6)
+
+    # Reading flow (read-notes, git_read/forge_read/web): delivers_changes is true on 7b9904a,
+    # false on b1be75c (#939). Save client_request_id to verify repeated-start replay keeps true.
+    read_notes_req_id = "rehearsal-read-notes-start-1"
+    read_notes_issue = make_issue("Reading flow delivery check", [])
+    if catalog_delivers_changes(d, "read-notes", "[seed]") is not True:
+        raise RuntimeError("[seed] expected read-notes catalog delivers_changes=True on 7b9904a")
+    st_rn, _, b_rn = d.request(
+        "POST",
+        "/v1/workflows/start",
+        {
+            "workflow_id": "read-notes",
+            "issue": read_notes_issue,
+            "protocol_version": "v2",
+            "client_request_id": read_notes_req_id,
+        },
+        caps=CAP_BY_RUN_ID,
+    )
+    assert_ok("seed read_notes_run", st_rn, b_rn)
+    if b_rn.get("delivers_changes") is not True:
+        raise RuntimeError("[seed] expected read_notes_run start delivers_changes=True on 7b9904a")
+    rn_cur = cursor_from_start(b_rn)
+    rn_cur["client_request_id"] = read_notes_req_id
+    rn_cur["issue"] = read_notes_issue
+    state["read_notes_run"] = rn_cur
+
+    # Time-limit parity runs (all started on 7b9904a, UpdatedAt aged while stopped):
+    # (a) waiting at a question, >24h old
+    st_tq, _, b_tq = d.request(
+        "POST",
+        "/v1/workflows/start",
+        {
+            "workflow_id": "desktop-issue-cycle",
+            "issue": make_issue("Time-limit question run", ["docs", "plan-approval"]),
+            "protocol_version": "v2",
+        },
+        caps=CAP_BY_RUN_ID,
+    )
+    assert_ok("seed tl_question_run start", st_tq, b_tq)
+    tq_cur = cursor_from_start(b_tq)
+    st_tq2, _, b_tq2 = d.request(
+        "POST",
+        "/v1/workflows/next-step",
+        {
+            "run_token": tq_cur["run_token"],
+            "step_seq": tq_cur["step_seq"],
+            "stage_id": tq_cur["stage_id"],
+            "receipt": make_receipt(["plan"]),
+        },
+        caps=CAP_BY_RUN_ID,
+    )
+    assert_ok("seed tl_question_run await_human", st_tq2, b_tq2)
+    if b_tq2["decision"]["kind"] != "await_human":
+        raise RuntimeError(f"expected await_human for tl_question_run, got {err_code(b_tq2)}")
+    state["tl_question_run"] = {
+        "run_id": tq_cur["run_id"],
+        "run_token": b_tq2["run_token"],
+        "wait_id": b_tq2["decision"]["body"]["wait_id"],
+    }
+
+    # (b1) parent with parked subtasks just under 24h; (b2) root >24h with recent child
+    state["tl_parent_under_run"] = seed_split_work("Time-limit parent under 24h", targets=2)
+    state["tl_parent_recent_child_run"] = seed_split_work("Time-limit parent recent child", targets=2)
+
+    # (b3) parent >24h where one subtask waits for a person (>24h)
+    st_th, _, b_th = d.request(
+        "POST",
+        "/v1/workflows/start",
+        {
+            "workflow_id": "desktop-issue-cycle",
+            "issue": make_issue("Time-limit parent human child", ["docs", "fanout:2"]),
+            "protocol_version": "v2",
+        },
+        caps=CAP_BY_RUN_ID,
+    )
+    assert_ok("seed tl_parent_human_child_run start", st_th, b_th)
+    th_cur = cursor_from_start(b_th)
+    st_th2, _, b_th2 = d.request(
+        "POST",
+        "/v1/workflows/next-step",
+        {
+            "run_token": th_cur["run_token"],
+            "step_seq": th_cur["step_seq"],
+            "stage_id": th_cur["stage_id"],
+            "receipt": make_receipt(["plan"]),
+        },
+        caps=CAP_BY_RUN_ID,
+    )
+    assert_ok("seed tl_parent_human_child_run spawn", st_th2, b_th2)
+    if b_th2["decision"]["kind"] != "spawn_sub_workflows":
+        raise RuntimeError(f"expected spawn_sub_workflows for tl_parent_human_child_run, got {err_code(b_th2)}")
+    th_children = b_th2["decision"]["body"]["children"]
+    ch0 = th_children[0]
+    st_ch0, _, b_ch0 = d.request(
+        "POST",
+        "/v1/workflows/next-step",
+        {
+            "run_token": ch0["child_run_token"],
+            "step_seq": ch0["directive"]["step_seq"],
+            "stage_id": ch0["directive"]["stage_id"],
+            "receipt": {"status": "blocked", "documents": []},
+        },
+        caps=CAP_BY_RUN_ID,
+    )
+    assert_ok("seed tl_parent_human_child_run child0 blocked", st_ch0, b_ch0)
+    if b_ch0["decision"]["kind"] != "await_human":
+        raise RuntimeError(f"expected child0 await_human for tl_parent_human_child_run, got {err_code(b_ch0)}")
+    state["tl_parent_human_child_run"] = {
+        "run_id": th_cur["run_id"],
+        "children": [
+            {"child_run_id": ch0["child_run_id"], "wait_id": b_ch0["decision"]["body"]["wait_id"]},
+            {"child_run_id": th_children[1]["child_run_id"]},
+        ],
+    }
+
+    # (c) single run close to 24h limit + 3 control runs (>24h, closed by sweeps on 7b9904a & b1be75c)
+    for key, title in (
+        ("tl_close_to_limit_run", "Time-limit close to 24h"),
+        ("tl_control_pre_run", "Time-limit control pre-move"),
+        ("tl_control_restore_run", "Time-limit control restore"),
+        ("tl_control_move_run", "Time-limit control move"),
+    ):
+        st_tl, _, b_tl = d.request(
+            "POST",
+            "/v1/workflows/start",
+            {"workflow_id": "hold-notes", "issue": make_issue(title, []), "protocol_version": "v2"},
+            caps=CAP_BY_RUN_ID,
+        )
+        assert_ok(f"seed {key}", st_tl, b_tl)
+        state[key] = cursor_from_start(b_tl)
 
     # Desktop runs 4, 5 & 6: untouched during after-move so they verify cleanly after backup restore
     # without colliding with Redis position high-water marks from after-move.
@@ -610,9 +879,28 @@ def cmd_seed(gateway_url: str, key_dir: Path, state_path: Path) -> None:
         "pre_move_events": pre_ev.get("events", []),
     }
 
+    # Record pre-move active-list snapshot for core runs (stage, waiting kind, step_seq, child count)
+    # so after-move and after-restore verify sweeps did not alter any live run (#923).
+    st_act, _, b_act = d.request("POST", "/v1/workflows/active", {}, caps=CAP_BY_RUN_ID, retries=3)
+    assert_ok("seed /v1/workflows/active snapshot", st_act, b_act)
+    act_by_id = {r["run_id"]: r for r in b_act.get("runs", []) if isinstance(r, dict) and isinstance(r.get("run_id"), str)}
+    pre_snap: dict[str, dict[str, Any]] = {}
+    for key in ("step_run", "human_run", "fanout_cycle_run", "nested_subflow_run", "restore_step_run", "restore_human_run", "restore_nested_run"):
+        rid = state[key]["run_id"]
+        entry = act_by_id.get(rid)
+        if entry is None:
+            raise RuntimeError(f"seed active snapshot missing {key}")
+        pre_snap[key] = {
+            "stage_id": entry.get("stage_id"),
+            "step_seq": entry.get("step_seq"),
+            "waiting_for": entry.get("waiting_for"),
+            "child_count": len(entry.get("child_states") or []),
+        }
+    state["pre_move_active_snapshot"] = pre_snap
+
     state_path.write_text(json.dumps(state), encoding="utf-8")
     os.chmod(state_path, 0o600)
-    print(">>> Seeded desktop runs (move + interrupted resume + fanout + nested + finished + restore sets) and SaaS control run")
+    print(">>> Seeded desktop runs (move + interrupted resume + fanout + nested + read-notes + cancel + time-limit + finished + restore sets) and SaaS control run")
 
 
 def cmd_seed_timer(gateway_url: str, key_dir: Path, state_path: Path, timeout_s: int) -> None:
@@ -782,7 +1070,7 @@ def cmd_verify_before_move(gateway_url: str, key_dir: Path, state_path: Path) ->
         raise RuntimeError(f"[before-move] expected HTTP 409 for interrupted_resume_run, got HTTP {st} code={err_code(body)}")
     print(f">>> [before-move] interrupted_resume_run: response verified")
 
-    # 2. The issue cycle that waits for its subtasks.
+    # 2. The issue cycle that waits for its subtasks (7b9904a already has #908).
     fc = state["fanout_cycle_run"]
     st, _, body = d.request(
         "POST",
@@ -791,9 +1079,12 @@ def cmd_verify_before_move(gateway_url: str, key_dir: Path, state_path: Path) ->
         caps=CAP_BY_RUN_ID,
         retries=1,
     )
-    if st != 502:
-        raise RuntimeError(f"[before-move] expected HTTP 502 for fanout_cycle_run /continue, got HTTP {st} code={err_code(body)}")
-    print(f">>> [before-move] fanout_cycle_run /continue: response verified")
+    assert_ok("[before-move] fanout_cycle_run /continue", st, body)
+    assert_continue_outcome("[before-move] fanout_cycle_run /continue", body)
+    children = body.get("next", {}).get("decision", {}).get("body", {}).get("children", [])
+    if len(children) != 2:
+        raise RuntimeError(f"[before-move] fanout_cycle_run expected 2 live children, got {len(children)}")
+    print(f">>> [before-move] fanout_cycle_run /continue: HTTP 200 outcome=continued (2 live children)")
 
 
 def cmd_check_saas(gateway_url: str, key_dir: Path, state_path: Path) -> None:
@@ -1001,7 +1292,8 @@ def cmd_verify_reopened(
     import seed  # type: ignore
 
     state = json.loads(state_path.read_text(encoding="utf-8"))
-    d = build_clients(gateway_url, key_dir)["desktop"]
+    clients = build_clients(gateway_url, key_dir)
+    d = clients["desktop"]
     if phase == "after-restore":
         sr = state["restore_step_run"]
         hr = state["restore_human_run"]
@@ -1036,6 +1328,41 @@ def cmd_verify_reopened(
         f"{len(expected_orig)} original runs verified by id)"
     )
 
+    # 1b (#923): compare active entries of core runs against pre-move snapshot
+    #    (proving sweeps did not close or alter stage/step/waiting/children).
+    pre_snap = state.get("pre_move_active_snapshot")
+    if isinstance(pre_snap, dict):
+        act_by_id = {
+            r["run_id"]: r
+            for r in body.get("runs", [])
+            if isinstance(r, dict) and isinstance(r.get("run_id"), str)
+        }
+        check_keys = (
+            ("restore_step_run", "restore_human_run", "restore_nested_run", "step_run", "human_run", "fanout_cycle_run", "nested_subflow_run")
+            if phase == "after-restore"
+            else ("step_run", "human_run", "fanout_cycle_run", "nested_subflow_run")
+        )
+        for key in check_keys:
+            if key not in state or key not in pre_snap:
+                continue
+            rid = state[key]["run_id"]
+            entry = act_by_id.get(rid)
+            if entry is None:
+                raise RuntimeError(f"[{phase}] #923 snapshot check: {key} missing from /active")
+            want = pre_snap[key]
+            got = {
+                "stage_id": entry.get("stage_id"),
+                "step_seq": entry.get("step_seq"),
+                "waiting_for": entry.get("waiting_for"),
+                "child_count": len(entry.get("child_states") or []),
+            }
+            if got != want:
+                raise RuntimeError(
+                    f"[{phase}] #923 snapshot check: {key} changed across move/sweeps "
+                    f"(stage/step/waiting/children mismatch)"
+                )
+        print(f">>> [{phase}] #923 sweep stability: {len(check_keys)} core runs unchanged in stage/step/waiting/children")
+
     # 2. /v1/workflows/open: page through to the end, refuse incomplete, exact set check.
     def fetch_open_page(after_cursor: dict[str, Any] | None) -> dict[str, Any]:
         req_body: dict[str, Any] = {}
@@ -1055,6 +1382,25 @@ def cmd_verify_reopened(
         f"({open_pages} page(s), exact {len(seen_open)} open runs verified)"
     )
 
+    # 2b (#923): ownership isolation — another Desktop seat sees 0 runs in /active & /open,
+    #    and SaaS seat sees 0 of Desktop's runs in /active & /open.
+    other_d = clients.get("desktop_other")
+    if other_d is not None:
+        for ep in ("/v1/workflows/active", "/v1/workflows/open"):
+            st_od, _, b_od = other_d.request("POST", ep, {}, caps=CAP_BY_RUN_ID, retries=5)
+            assert_ok(f"[{phase}] desktop_other {ep}", st_od, b_od)
+            if b_od.get("runs"):
+                raise RuntimeError(f"[{phase}] #923 ownership isolation: desktop_other saw runs on {ep}")
+    saas_c = clients.get("saas")
+    if saas_c is not None and expected_orig:
+        for ep in ("/v1/workflows/active", "/v1/workflows/open"):
+            st_s, _, b_s = saas_c.request("POST", ep, {}, caps=CAP_BY_RUN_ID, retries=5)
+            assert_ok(f"[{phase}] saas {ep}", st_s, b_s)
+            saas_ids = {r.get("run_id") for r in b_s.get("runs", []) if isinstance(r, dict)}
+            if saas_ids & expected_orig:
+                raise RuntimeError(f"[{phase}] #923 ownership isolation: saas saw desktop run on {ep}")
+        print(f">>> [{phase}] #923 ownership isolation: desktop_other=0 runs, saas=0 desktop runs")
+
     # 3. /v1/workflows/continue (fresh on after-move; also works on restore_step_run)
     cont_id = cr["run_id"] if phase != "after-restore" else sr["run_id"]
     if phase != "after-restore":
@@ -1063,25 +1409,17 @@ def cmd_verify_reopened(
         assert_continue_outcome(f"[{phase}] /continue", body)
         print(f">>> [{phase}] POST /v1/workflows/continue: HTTP 200 outcome=continued")
 
-    # 4. /v1/workflows/next-step
-    st, _, body = d.request(
-        "POST",
-        "/v1/workflows/next-step",
-        {
-            "run_token": sr["run_token"],
-            "step_seq": sr["step_seq"],
-            "stage_id": sr["stage_id"],
-            "receipt": make_receipt(["plan"]),
-        },
-        caps=CAP_BY_RUN_ID,
-        retries=5,
+    # 4. /v1/workflows/next-step: drive step_run (or restore_step_run) all the way to complete!
+    step_stages = drive_cycle_to_complete(
+        d,
+        sr["run_token"],
+        sr["step_seq"],
+        sr["stage_id"],
+        f"[{phase}] step_run",
     )
-    assert_ok(f"[{phase}] /v1/workflows/next-step", st, body)
-    if body["decision"]["kind"] != "execute":
-        raise RuntimeError(f"[{phase}] /next-step expected execute, got {err_code(body)}")
-    print(f">>> [{phase}] POST /v1/workflows/next-step: HTTP 200 -> {body['decision']['body']['stage_id']}")
+    print(f">>> [{phase}] step_run completed: {' -> '.join(step_stages)}")
 
-    # 5. /v1/workflows/respond
+    # 5. /v1/workflows/respond: answer human_run (or restore_human_run) and drive all the way to complete!
     st, _, body = d.request(
         "POST",
         "/v1/workflows/respond",
@@ -1097,7 +1435,101 @@ def cmd_verify_reopened(
     assert_ok(f"[{phase}] /v1/workflows/respond", st, body)
     if body["decision"]["kind"] != "execute":
         raise RuntimeError(f"[{phase}] /respond expected execute, got {err_code(body)}")
-    print(f">>> [{phase}] POST /v1/workflows/respond: HTTP 200 -> {body['decision']['body']['stage_id']}")
+    human_stages = drive_cycle_to_complete(
+        d,
+        body["run_token"],
+        body["decision"]["body"]["step_seq"],
+        body["decision"]["body"]["stage_id"],
+        f"[{phase}] human_run",
+    )
+    print(f">>> [{phase}] human_run responded & completed: approve -> {' -> '.join(human_stages)}")
+
+    # 5b (Addition 2): reading flow (read-notes) delivers_changes across move & restore.
+    if "read_notes_run" in state:
+        rn = state["read_notes_run"]
+        want_new_delivers = phase == "after-restore"
+        # Repeated start with same client_request_id: must return stored delivers_changes=True
+        # and the same run_id on BOTH b1be75c and restored 7b9904a!
+        st_rep, _, b_rep = d.request(
+            "POST",
+            "/v1/workflows/start",
+            {
+                "workflow_id": "read-notes",
+                "issue": rn["issue"],
+                "protocol_version": "v2",
+                "client_request_id": rn["client_request_id"],
+            },
+            caps=CAP_BY_RUN_ID,
+            retries=5,
+        )
+        assert_ok(f"[{phase}] read_notes repeated start", st_rep, b_rep)
+        if b_rep.get("run_id") != rn["run_id"]:
+            raise RuntimeError(f"[{phase}] read_notes repeated start returned a different run_id")
+        if b_rep.get("delivers_changes") is not True:
+            raise RuntimeError(
+                f"[{phase}] read_notes repeated start delivers_changes={b_rep.get('delivers_changes')!r}, expected True"
+            )
+        # Catalog delivers_changes: false on b1be75c (after-move), true on 7b9904a (after-restore).
+        cat_dc = catalog_delivers_changes(d, "read-notes", f"[{phase}]")
+        if cat_dc is not want_new_delivers:
+            raise RuntimeError(
+                f"[{phase}] read-notes catalog delivers_changes={cat_dc!r}, expected {want_new_delivers!r}"
+            )
+        # New start delivers_changes: false on b1be75c, true on 7b9904a.
+        st_new, _, b_new = d.request(
+            "POST",
+            "/v1/workflows/start",
+            {
+                "workflow_id": "read-notes",
+                "issue": make_issue(f"Fresh read-notes {phase}", []),
+                "protocol_version": "v2",
+            },
+            caps=CAP_BY_RUN_ID,
+            retries=5,
+        )
+        assert_ok(f"[{phase}] read_notes new start", st_new, b_new)
+        if b_new.get("delivers_changes") is not want_new_delivers:
+            raise RuntimeError(
+                f"[{phase}] read_notes new start delivers_changes={b_new.get('delivers_changes')!r}, expected {want_new_delivers!r}"
+            )
+        # Finish the fresh read-notes run so it doesn't linger in /open.
+        fresh_cur = cursor_from_start(b_new)
+        st_fn, _, b_fn = d.request(
+            "POST",
+            "/v1/workflows/next-step",
+            {
+                "run_token": fresh_cur["run_token"],
+                "step_seq": fresh_cur["step_seq"],
+                "stage_id": fresh_cur["stage_id"],
+                "receipt": make_receipt([], executed_role="developer"),
+            },
+            caps=CAP_BY_RUN_ID,
+            retries=5,
+        )
+        assert_ok(f"[{phase}] fresh read_notes finish", st_fn, b_fn)
+        if b_fn["decision"]["kind"] != "complete":
+            raise RuntimeError(f"[{phase}] fresh read_notes expected complete, got {err_code(b_fn)}")
+        if phase == "after-move":
+            # Also finish the original read_notes_run on b1be75c.
+            st_fo, _, b_fo = d.request(
+                "POST",
+                "/v1/workflows/next-step",
+                {
+                    "run_token": rn["run_token"],
+                    "step_seq": rn["step_seq"],
+                    "stage_id": rn["stage_id"],
+                    "receipt": make_receipt([], executed_role="developer"),
+                },
+                caps=CAP_BY_RUN_ID,
+                retries=5,
+            )
+            assert_ok(f"[{phase}] original read_notes finish", st_fo, b_fo)
+            if b_fo["decision"]["kind"] != "complete":
+                raise RuntimeError(f"[{phase}] original read_notes expected complete, got {err_code(b_fo)}")
+        print(
+            f">>> [{phase}] read-notes delivers_changes: repeated_start=True "
+            f"catalog={cat_dc} new_start={b_new.get('delivers_changes')}"
+        )
 
     # 6. /v1/workflows/start
     st, _, body = d.request(
@@ -1266,10 +1698,107 @@ def cmd_verify_reopened(
         assert_ok("[after-move] fanout_cycle fan-in", st, body)
         if body["decision"]["kind"] != "execute" or body["decision"]["body"]["stage_id"] != "verify":
             raise RuntimeError(f"[after-move] fanout_cycle fan-in expected verify, got {err_code(body)}")
-        print(">>> [after-move] fanout_cycle_run /continue returned 200, children completed, parent -> verify")
+        fc_stages = drive_cycle_to_complete(
+            d,
+            body["run_token"],
+            body["decision"]["body"]["step_seq"],
+            body["decision"]["body"]["stage_id"],
+            "[after-move] fanout_cycle_run",
+        )
+        print(
+            f">>> [after-move] fanout_cycle_run /continue -> children completed -> fan-in -> "
+            f"{' -> '.join(fc_stages)}"
+        )
 
         # 9. Nested sub-flow (split-work -> contract-part) started on old cells completes on new cells.
         finish_nested_split_work("nested_subflow_run", state["nested_subflow_run"])
+
+        # 9b (#923): Cancel an extra waiting parent with children; children end too;
+        #     repeated cancel returns identical outcome, done_actions, and open_actions.
+        if "cancel_parent_run" in state:
+            cp = state["cancel_parent_run"]
+            st_c1, _, b_c1 = d.request(
+                "POST",
+                "/v1/workflows/open/cancel",
+                {"run_id": cp["run_id"]},
+                caps=CAP_BY_RUN_ID,
+                retries=5,
+            )
+            assert_ok("[after-move] cancel_parent_run 1st cancel", st_c1, b_c1)
+            if b_c1.get("outcome") != "cancelled":
+                raise RuntimeError(f"[after-move] cancel_parent_run expected cancelled, got {err_code(b_c1)}")
+            st_c2, _, b_c2 = d.request(
+                "POST",
+                "/v1/workflows/open/cancel",
+                {"run_id": cp["run_id"]},
+                caps=CAP_BY_RUN_ID,
+                retries=5,
+            )
+            assert_ok("[after-move] cancel_parent_run 2nd cancel", st_c2, b_c2)
+            if (
+                b_c2.get("outcome") != b_c1.get("outcome")
+                or b_c2.get("done_actions") != b_c1.get("done_actions")
+                or b_c2.get("open_actions") != b_c1.get("open_actions")
+            ):
+                raise RuntimeError("[after-move] repeated cancel differed in outcome/done_actions/open_actions")
+            for idx, ch in enumerate(cp["children"]):
+                st_ce, _, b_ce = d.request(
+                    "POST",
+                    "/v1/workflows/events",
+                    {"run_token": ch["run_token"]},
+                    caps=CAP_BY_RUN_ID,
+                    retries=5,
+                )
+                assert_ok(f"[after-move] cancel_parent child {idx} /events", st_ce, b_ce)
+                fin_evs = [
+                    e for e in b_ce.get("events", [])
+                    if isinstance(e, dict) and e.get("kind") == "run.finished" and e.get("outcome") == "cancelled"
+                ]
+                if len(fin_evs) != 1:
+                    raise RuntimeError(f"[after-move] cancel_parent child {idx} did not end cancelled")
+            print(
+                ">>> [after-move] #923 cancel_parent_run: parent & 2 children cancelled; "
+                "repeated cancel matched outcome, done_actions, and open_actions"
+            )
+
+        # 9c (Time-limit parity): answer >24h tl_question_run and finish it;
+        #     advance 23h tl_close_to_limit_run to complete.
+        if "tl_question_run" in state:
+            tq = state["tl_question_run"]
+            st_tq, _, b_tq = d.request(
+                "POST",
+                "/v1/workflows/respond",
+                {
+                    "run_token": tq["run_token"],
+                    "wait_id": tq["wait_id"],
+                    "choice": "approve",
+                    "answered_by": "user",
+                },
+                caps=CAP_BY_RUN_ID,
+                retries=5,
+            )
+            assert_ok("[after-move] tl_question_run /respond (>24h)", st_tq, b_tq)
+            if b_tq["decision"]["kind"] != "execute":
+                raise RuntimeError(f"[after-move] tl_question_run expected execute, got {err_code(b_tq)}")
+            tq_stages = drive_cycle_to_complete(
+                d,
+                b_tq["run_token"],
+                b_tq["decision"]["body"]["step_seq"],
+                b_tq["decision"]["body"]["stage_id"],
+                "[after-move] tl_question_run",
+            )
+            print(f">>> [after-move] tl_question_run (>24h) answered & completed: {' -> '.join(tq_stages)}")
+
+        if "tl_close_to_limit_run" in state:
+            tc = state["tl_close_to_limit_run"]
+            tc_stages = drive_hold_notes_to_complete(
+                d,
+                tc["run_token"],
+                tc["step_seq"],
+                tc["stage_id"],
+                "[after-move] tl_close_to_limit_run",
+            )
+            print(f">>> [after-move] tl_close_to_limit_run (23h) completed: {' -> '.join(tc_stages)}")
 
         # 10. Finished-before-move replay proof: repeating its last receipt (next-step has no
         #     client_request_id) returns the EXACT same full ending response JSON.
@@ -1371,9 +1900,42 @@ def cmd_verify_post_empty_survived(gateway_url: str, key_dir: Path, state_path: 
     print(">>> [stale-retry] Post-reset run survived stale retry A intact (active + events HTTP 200)")
 
 
+def cmd_cancel_wide(gateway_url: str, key_dir: Path, state_path: Path) -> None:
+    """Cancel the widest fan-out run (6 children) on b1be75c while rehearse.sh samples DB connections."""
+    state = json.loads(state_path.read_text(encoding="utf-8"))
+    cw = state["cancel_wide_run"]
+    d = build_clients(gateway_url, key_dir)["desktop"]
+    st, _, body = d.request(
+        "POST",
+        "/v1/workflows/open/cancel",
+        {"run_id": cw["run_id"]},
+        caps=CAP_BY_RUN_ID,
+        retries=5,
+    )
+    assert_ok("[after-move] cancel_wide_run /open/cancel", st, body)
+    if body.get("outcome") != "cancelled":
+        raise RuntimeError(f"[after-move] cancel_wide_run expected cancelled, got {err_code(body)}")
+    for idx, ch in enumerate(cw["children"]):
+        st_ce, _, b_ce = d.request(
+            "POST",
+            "/v1/workflows/events",
+            {"run_token": ch["run_token"]},
+            caps=CAP_BY_RUN_ID,
+            retries=5,
+        )
+        assert_ok(f"[after-move] cancel_wide child {idx} /events", st_ce, b_ce)
+        fin_evs = [
+            e for e in b_ce.get("events", [])
+            if isinstance(e, dict) and e.get("kind") == "run.finished" and e.get("outcome") == "cancelled"
+        ]
+        if len(fin_evs) != 1:
+            raise RuntimeError(f"[after-move] cancel_wide child {idx} did not end cancelled")
+    print(f">>> [after-move] cancel_wide_run (parent + {len(cw['children'])} children) cancelled")
+
+
 def main() -> None:
     if len(sys.argv) < 3:
-        raise SystemExit("usage: driver.py <gen-keys|seed|seed-timer|verify-before-move|verify-timer|verify-finished-cell|check-saas|check-closed-pool|check-pool-offline|check-pool-open|check-hold-succeeds|verify-reopened|verify-empty|verify-post-empty-survived> ...")
+        raise SystemExit("usage: driver.py <gen-keys|seed|seed-timer|verify-before-move|verify-timer|verify-finished-cell|cancel-wide|check-saas|check-closed-pool|check-pool-offline|check-pool-open|check-hold-succeeds|verify-reopened|verify-empty|verify-post-empty-survived> ...")
     cmd = sys.argv[1]
     if cmd == "gen-keys":
         cmd_gen_keys(Path(sys.argv[2]))
@@ -1387,6 +1949,8 @@ def main() -> None:
         cmd_verify_timer(sys.argv[2], Path(sys.argv[3]), Path(sys.argv[4]), int(sys.argv[5]))
     elif cmd == "verify-finished-cell":
         cmd_verify_finished_cell(sys.argv[2], Path(sys.argv[3]), Path(sys.argv[4]))
+    elif cmd == "cancel-wide":
+        cmd_cancel_wide(sys.argv[2], Path(sys.argv[3]), Path(sys.argv[4]))
     elif cmd == "check-saas":
         cmd_check_saas(sys.argv[2], Path(sys.argv[3]), Path(sys.argv[4]))
     elif cmd == "check-closed-pool":

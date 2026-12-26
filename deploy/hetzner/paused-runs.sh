@@ -80,6 +80,7 @@ engine_of() {
   c9dc5e4) echo 25 ;;
   6ddd6c0) echo 25 ;;
   7b9904a) echo 27 ;;
+  b1be75c) echo 28 ;;
   esac
 }
 

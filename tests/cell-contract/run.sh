@@ -273,6 +273,15 @@ if grep -q 'EngineTemporaryErrorRetry = 27' "$engine_cs" \
   && grep -q 'TemporaryErrorRetry = "temporary_error_retry"' "$dtos"; then
   export CELL_CONTRACT_ENGINE_27=1
 fi
+# Engine 28 cells (Tamma b1be75c6: #933, #934, #935, #938, #939): verify accepts_checks_absent /
+# checks_absent, desktop-debug settle_choices, automatic open-findings settle handover to the
+# person, stage-level action.outcome without declared action calls, and delivers_changes meaning
+# landing code in the repository. real_cell_disputes runs them on the second index (real_engine28.rs).
+if grep -q 'RuleChecksAbsent = "verify checks_absent"' "$engine_cs" \
+  && grep -q 'SettleChoices = "settle_choices"' "$dtos" \
+  && grep -q '\[JsonPropertyName("accepts_checks_absent")\]' "$dtos"; then
+  export CELL_CONTRACT_ENGINE_28=1
+fi
 # A cell version whose matrix entry requires them (REQUIRE_FILE_POOLS=1,
 # REQUIRE_DATA_CALLS=1, REQUIRE_ORCHESTRATOR_ASKS=1, REQUIRE_LATER_READS=1,
 # REQUIRE_RELEASE_PUBLISH=1, REQUIRE_FAN_OUT_STATES=1, REQUIRE_OPEN_APPROVAL_WAITS=1,
@@ -282,13 +291,14 @@ fi
 # REQUIRE_ENDED_BY_CELL=1, REQUIRE_RED_TESTS_EDITED=1, REQUIRE_REFUSAL_DISPUTE=1,
 # REQUIRE_REFUSAL_FLOWS=1, REQUIRE_REVIEW_CALL_STAGE=1, REQUIRE_ENGINE_23=1,
 # REQUIRE_RUN_UNREADABLE=1, REQUIRE_ENGINE_24=1, REQUIRE_ENGINE_25=1, REQUIRE_BY_RUN_ID=1,
-# REQUIRE_BY_RUN_ID_PARENT=1, REQUIRE_ENGINE_26=1, REQUIRE_ENGINE_27=1) fails here when
+# REQUIRE_BY_RUN_ID_PARENT=1, REQUIRE_ENGINE_26=1, REQUIRE_ENGINE_27=1,
+# REQUIRE_ENGINE_28=1) fails here when
 # the source check above misses one, instead of skipping its cases or checking the older catalog.
 for feature in FILE_POOLS DATA_CALLS ORCHESTRATOR_ASKS LATER_READS RELEASE_PUBLISH FAN_OUT_STATES \
   OPEN_APPROVAL_WAITS READ_ONLY_STEPS PR_DELIVERY PREVIEW_TEARDOWN LOCAL_FLOWS \
   ASSUMPTIONS MARKED_ANSWERS HISTORY_INCOMPLETE REPAIR_TURNS ENGINE_21_CALLS ENDED_BY_CELL \
   RED_TESTS_EDITED REFUSAL_DISPUTE REFUSAL_FLOWS REVIEW_CALL_STAGE ENGINE_23 RUN_UNREADABLE \
-  ENGINE_24 ENGINE_25 BY_RUN_ID BY_RUN_ID_PARENT ENGINE_26 ENGINE_27; do
+  ENGINE_24 ENGINE_25 BY_RUN_ID BY_RUN_ID_PARENT ENGINE_26 ENGINE_27 ENGINE_28; do
   required="REQUIRE_$feature" found="CELL_CONTRACT_$feature"
   if [[ "${!required:-0}" == "1" && "${!found:-0}" != "1" ]]; then
     echo "::error::this cell version requires the $feature cases, but its source does not declare them where run.sh looks" >&2
@@ -305,7 +315,7 @@ echo ">>> Engine 20: assumptions: ${CELL_CONTRACT_ASSUMPTIONS:-0} (required: ${R
 echo ">>> Engine 21: calls: ${CELL_CONTRACT_ENGINE_21_CALLS:-0} (required: ${REQUIRE_ENGINE_21_CALLS:-0}, gateway required: ${REQUIRE_GATEWAY_ENGINE_21_CALLS:-0}); ended_by_cell: ${CELL_CONTRACT_ENDED_BY_CELL:-0} (required: ${REQUIRE_ENDED_BY_CELL:-0}, gateway required: ${REQUIRE_GATEWAY_ENDED_BY_CELL:-0}); red_tests_edited: ${CELL_CONTRACT_RED_TESTS_EDITED:-0} (required: ${REQUIRE_RED_TESTS_EDITED:-0}, gateway required: ${REQUIRE_GATEWAY_RED_TESTS_EDITED:-0})"
 echo ">>> Engine 22: refusal disputes: ${CELL_CONTRACT_REFUSAL_DISPUTE:-0} (required: ${REQUIRE_REFUSAL_DISPUTE:-0}, gateway required: ${REQUIRE_GATEWAY_REFUSAL_DISPUTE:-0}); refusal flows: ${CELL_CONTRACT_REFUSAL_FLOWS:-0} (required: ${REQUIRE_REFUSAL_FLOWS:-0}, gateway required: ${REQUIRE_GATEWAY_REFUSAL_FLOWS:-0}); call stage 'review': ${CELL_CONTRACT_REVIEW_CALL_STAGE:-0} (required: ${REQUIRE_REVIEW_CALL_STAGE:-0})"
 echo ">>> Engine 23: ${CELL_CONTRACT_ENGINE_23:-0} (required: ${REQUIRE_ENGINE_23:-0}); run_unreadable: ${CELL_CONTRACT_RUN_UNREADABLE:-0} (required: ${REQUIRE_RUN_UNREADABLE:-0}); engine 24: ${CELL_CONTRACT_ENGINE_24:-0} (required: ${REQUIRE_ENGINE_24:-0}); engine 25: ${CELL_CONTRACT_ENGINE_25:-0} (required: ${REQUIRE_ENGINE_25:-0}); runs by run id: ${CELL_CONTRACT_BY_RUN_ID:-0} (required: ${REQUIRE_BY_RUN_ID:-0}); a waiting parent too: ${CELL_CONTRACT_BY_RUN_ID_PARENT:-0} (required: ${REQUIRE_BY_RUN_ID_PARENT:-0})"
-echo ">>> Engine 26 (approval_changes): ${CELL_CONTRACT_ENGINE_26:-0} (required: ${REQUIRE_ENGINE_26:-0}, gateway required: ${REQUIRE_GATEWAY_APPROVAL_CHANGES:-0}); engine 27 (temporary_error_retry): ${CELL_CONTRACT_ENGINE_27:-0} (required: ${REQUIRE_ENGINE_27:-0})"
+echo ">>> Engine 26 (approval_changes): ${CELL_CONTRACT_ENGINE_26:-0} (required: ${REQUIRE_ENGINE_26:-0}, gateway required: ${REQUIRE_GATEWAY_APPROVAL_CHANGES:-0}); engine 27 (temporary_error_retry): ${CELL_CONTRACT_ENGINE_27:-0} (required: ${REQUIRE_ENGINE_27:-0}); engine 28 (checks_absent/settle_choices/delivers_changes): ${CELL_CONTRACT_ENGINE_28:-0} (required: ${REQUIRE_ENGINE_28:-0}, gateway settle_choices required: ${REQUIRE_GATEWAY_SETTLE_CHOICES:-0})"
 if reads_store "$TAMMA_CHECKOUT"; then
   cargo build -p tamma-brain-lite --example cell_contract_store
   target_dir="$(cargo metadata --format-version 1 --no-deps | python3 -c 'import json, sys; print(json.load(sys.stdin)["target_directory"])')"
@@ -689,8 +699,8 @@ if [[ -n "$STORE_DIR" && "${#NEXT_FLOWS[@]}" -gt 0 ]]; then
   RUST_LOG="${RUST_LOG:-warn,tamma_brain_server=info}" \
     scripts/run-one-test.sh cargo test -p tamma-brain-server --test elsa_cells real_engine22::real_cell_disputes -- --ignored --exact --nocapture
   echo ">>> Refusal dispute check: passed"
-elif [[ "${REQUIRE_REFUSAL_DISPUTE:-0}" == 1 || "${REQUIRE_ENGINE_23:-0}" == 1 || "${REQUIRE_RUN_UNREADABLE:-0}" == 1 || "${REQUIRE_ENGINE_24:-0}" == 1 || "${REQUIRE_ENGINE_25:-0}" == 1 || "${REQUIRE_ENGINE_26:-0}" == 1 || "${REQUIRE_ENGINE_27:-0}" == 1 ]]; then
-  echo "::error::this cell version requires the refusal dispute, engine 23 to 27 or run_unreadable cases, but there is no second index for it (it needs the flow store and refusal_flows)" >&2
+elif [[ "${REQUIRE_REFUSAL_DISPUTE:-0}" == 1 || "${REQUIRE_ENGINE_23:-0}" == 1 || "${REQUIRE_RUN_UNREADABLE:-0}" == 1 || "${REQUIRE_ENGINE_24:-0}" == 1 || "${REQUIRE_ENGINE_25:-0}" == 1 || "${REQUIRE_ENGINE_26:-0}" == 1 || "${REQUIRE_ENGINE_27:-0}" == 1 || "${REQUIRE_ENGINE_28:-0}" == 1 ]]; then
+  echo "::error::this cell version requires the refusal dispute, engine 23 to 28 or run_unreadable cases, but there is no second index for it (it needs the flow store and refusal_flows)" >&2
   exit 1
 else
   echo ">>> Refusal dispute check NOT RUN: these cells have no disputed refusals"

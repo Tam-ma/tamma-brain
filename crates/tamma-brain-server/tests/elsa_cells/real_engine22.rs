@@ -22,6 +22,7 @@ use super::real_engine24::*;
 use super::real_engine25::*;
 use super::real_engine26::*;
 use super::real_engine27::*;
+use super::real_engine28::*;
 use super::real_way_back::a_version_is_taken_back;
 use super::*;
 use std::{
@@ -1393,6 +1394,17 @@ async fn real_cell_disputes() {
                     &seat("e27-old-client").await,
                 )
                 .await;
+            }),
+        )
+        .await,
+        when(
+            engine_28_found(),
+            "engine 28 checks_absent, sync outcome, settle_choices, person handover, delivers_changes",
+            failed("engine 28", async {
+                let s = seat("e28-checks").await;
+                checks_absent_and_sync_outcome_on_real_cells(&s).await;
+                settle_choices_and_person_handover_on_real_cells(&seat("e28-settle").await).await;
+                delivers_changes_on_real_cells(&seat("e28-delivery").await).await;
             }),
         )
         .await,

@@ -146,7 +146,7 @@ classify="$(cat <<'PY'
 import base64, json, os, sys
 
 # Fixed allowlist of definition IDs that are already public:
-# - Built-in Elsa workflow DefinitionIds in Tam-ma/tamma (apps/tamma-elsa/src/, commit 7b9904a13)
+# - Built-in Elsa workflow DefinitionIds in Tam-ma/tamma (apps/tamma-elsa/src/, commit b1be75c63)
 # - Coded Brain flow IDs in Tam-ma/tamma (BrainCellBridgeService.cs RootWorkflows + ChildWorkflows)
 # - Public Brain catalog / contract-test flow IDs in Tam-ma/tamma-brain (tests/cell-contract/flows*)
 # Every definition ID not in this set is printed as "<other>" so private flow
@@ -263,6 +263,7 @@ PUBLIC_DEFINITION_IDS = frozenset({
     "merge-when-green",
     "plan",
     "publish-release",
+    "read-notes",
     "release-part",
     "requirement-question",
     "review-changes",

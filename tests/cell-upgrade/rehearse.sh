@@ -14,8 +14,8 @@ REPO_ROOT="$PWD"
 : "${ELSA_LIVE_DIR:?ELSA_LIVE_DIR is required}"
 : "${ELSA_NEXT_DIR:?ELSA_NEXT_DIR is required}"
 
-OLD_TAG="${OLD_TAG:-sha-$(git -C "$ELSA_LIVE_DIR" rev-parse --short=7 HEAD 2>/dev/null || echo 6ddd6c0)}"
-NEW_TAG="${NEW_TAG:-sha-$(git -C "$ELSA_NEXT_DIR" rev-parse --short=7 HEAD 2>/dev/null || echo 7b9904a)}"
+OLD_TAG="${OLD_TAG:-sha-$(git -C "$ELSA_LIVE_DIR" rev-parse --short=7 HEAD 2>/dev/null || echo 7b9904a)}"
+NEW_TAG="${NEW_TAG:-sha-$(git -C "$ELSA_NEXT_DIR" rev-parse --short=7 HEAD 2>/dev/null || echo b1be75c)}"
 NEW2_TAG="${NEW2_TAG:-sha-abcdef2}"
 # Validate image tags against invoke-pool-move.sh before building any images.
 for _t in "$OLD_TAG" "$NEW_TAG" "$NEW2_TAG"; do
@@ -149,6 +149,96 @@ run_rehearsal_psql() {
   fi
 }
 
+# Sample PostgreSQL max_connections, superuser_reserved_connections, and active client
+# connections for a pool DB. Fails if client connections come within 20 of max_connections.
+DB_PEAK_DESKTOP=0
+DB_PEAK_SAAS=0
+sample_db_conns() {
+  local pool="$1" phase="$2" db_svc="elsa-${1}-db" row max_c res_c cur_c limit_c
+  row="$(run_rehearsal_psql "$db_svc" -t -A -c "SELECT current_setting('max_connections')::int || '|' || current_setting('superuser_reserved_connections')::int || '|' || (SELECT count(*) FROM pg_stat_activity WHERE backend_type = 'client backend');")"
+  IFS='|' read -r max_c res_c cur_c <<<"$row"
+  if [ "$pool" = "desktop" ] && [ "$cur_c" -gt "$DB_PEAK_DESKTOP" ]; then DB_PEAK_DESKTOP="$cur_c"; fi
+  if [ "$pool" = "saas" ] && [ "$cur_c" -gt "$DB_PEAK_SAAS" ]; then DB_PEAK_SAAS="$cur_c"; fi
+  echo ">>> [db-conns] pool=${pool} phase=${phase} max_connections=${max_c} superuser_reserved=${res_c} client_connections=${cur_c}"
+  limit_c=$((max_c - 20))
+  if [ "$cur_c" -gt "$limit_c" ]; then
+    echo "::error::[db-conns] pool=${pool} phase=${phase} client_connections=${cur_c} came within 20 of max_connections=${max_c}" >&2
+    exit 1
+  fi
+}
+
+# Assert no old cell sessions remain connected to the pool DB once both cells are stopped.
+assert_no_cell_sessions() {
+  local pool="$1" phase="$2" db_svc="elsa-${1}-db" rem
+  rem="$(run_rehearsal_psql "$db_svc" -t -A -c "SELECT count(*) FROM pg_stat_activity WHERE backend_type = 'client backend' AND usename = 'elsa' AND pid <> pg_backend_pid();")"
+  echo ">>> [db-conns] pool=${pool} phase=${phase} remaining_cell_sessions=${rem}"
+  if [ "$rem" != "0" ]; then
+    echo "::error::[db-conns] pool=${pool} phase=${phase}: ${rem} cell session(s) still connected after stop" >&2
+    exit 1
+  fi
+}
+
+# Age UpdatedAt of our own time-limit parity runs in elsa-desktop-db while desktop cells
+# are stopped (same SQL for 7b9904a and b1be75c; no change to product settings).
+age_time_limit_runs() {
+  local ctrl_key="$1" sql
+  sql="$(python3 - "$RUNS_JSON" "$ctrl_key" <<'PY'
+import json, sys
+runs = json.load(open(sys.argv[1]))
+ctrl_key = sys.argv[2]
+def q(s): return "'" + s.replace("'", "''") + "'"
+stmts = ["BEGIN;"]
+# (a) waiting at a question, >24h old
+stmts.append(f'UPDATE "Elsa"."WorkflowInstances" SET "UpdatedAt" = NOW() - interval \'48 hours\' WHERE "CorrelationId" = {q(runs["tl_question_run"]["run_id"])};')
+# (b1) parent with parked subtasks just under 24h (root + all children)
+u = runs["tl_parent_under_run"]
+u_ids = [u["run_id"]] + [c["child_run_id"] for c in u["children"]]
+stmts.append(f'UPDATE "Elsa"."WorkflowInstances" SET "UpdatedAt" = NOW() - interval \'23 hours\' WHERE "CorrelationId" IN ({",".join(q(x) for x in u_ids)});')
+# (b2) root >24h, child 0 >24h, child 1 touched 1h ago
+rc = runs["tl_parent_recent_child_run"]
+stmts.append(f'UPDATE "Elsa"."WorkflowInstances" SET "UpdatedAt" = NOW() - interval \'48 hours\' WHERE "CorrelationId" IN ({q(rc["run_id"])}, {q(rc["children"][0]["child_run_id"])});')
+stmts.append(f'UPDATE "Elsa"."WorkflowInstances" SET "UpdatedAt" = NOW() - interval \'1 hour\' WHERE "CorrelationId" = {q(rc["children"][1]["child_run_id"])};')
+# (b3) parent >24h where child 0 waits for a person (>24h)
+hc = runs["tl_parent_human_child_run"]
+hc_ids = [hc["run_id"]] + [c["child_run_id"] for c in hc["children"]]
+stmts.append(f'UPDATE "Elsa"."WorkflowInstances" SET "UpdatedAt" = NOW() - interval \'48 hours\' WHERE "CorrelationId" IN ({",".join(q(x) for x in hc_ids)});')
+# (c) single run close to 24h limit
+stmts.append(f'UPDATE "Elsa"."WorkflowInstances" SET "UpdatedAt" = NOW() - interval \'23 hours\' WHERE "CorrelationId" = {q(runs["tl_close_to_limit_run"]["run_id"])};')
+# control run well over 24h (must be closed by the sweep on both versions)
+stmts.append(f'UPDATE "Elsa"."WorkflowInstances" SET "UpdatedAt" = NOW() - interval \'48 hours\' WHERE "CorrelationId" = {q(runs[ctrl_key]["run_id"])};')
+stmts.append("COMMIT;")
+print("\n".join(stmts))
+PY
+)"
+  run_rehearsal_psql elsa-desktop-db <<<"$sql" >/dev/null
+}
+
+# Prove a parked-run sweep really ran (control run closed to Finished) and assert all 5
+# protected runs (a, b1, b2, b3, c) stayed Running/open.
+verify_time_limit_sweep() {
+  local phase="$1" ctrl_key="$2" ctrl_id ctrl_st ok=0
+  ctrl_id="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))[sys.argv[2]]["run_id"])' "$RUNS_JSON" "$ctrl_key")"
+  for _ in $(seq 1 60); do
+    ctrl_st="$(run_rehearsal_psql elsa-desktop-db -t -A -v run_id="$ctrl_id" -c 'SELECT COALESCE(MIN("Status"), '\'''\'') FROM "Elsa"."WorkflowInstances" WHERE "CorrelationId" = :'run_id';')"
+    if [ "$ctrl_st" = "Finished" ]; then ok=1; break; fi
+    sleep 1
+  done
+  if [ "$ok" -ne 1 ]; then
+    echo "::error::[time-limit:${phase}] control run (${ctrl_key}) was not closed by parked-run sweep within 60s" >&2
+    exit 1
+  fi
+  local check_key cid st
+  for check_key in tl_question_run tl_parent_under_run tl_parent_recent_child_run tl_parent_human_child_run tl_close_to_limit_run; do
+    cid="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))[sys.argv[2]]["run_id"])' "$RUNS_JSON" "$check_key")"
+    st="$(run_rehearsal_psql elsa-desktop-db -t -A -v run_id="$cid" -c 'SELECT COALESCE(MIN("Status"), '\'''\'') || '\''|'\'' || COALESCE(MIN("FinishedAt"::text), '\''NULL'\'') FROM "Elsa"."WorkflowInstances" WHERE "CorrelationId" = :'run_id' AND "ParentWorkflowInstanceId" IS NULL;')"
+    if [ "$st" != "Running|NULL" ]; then
+      echo "::error::[time-limit:${phase}] protected run ${check_key} did not stay Running" >&2
+      exit 1
+    fi
+  done
+  echo ">>> [time-limit:${phase}] sweep confirmed (${ctrl_key}=Finished); all 5 protected runs (a, b1, b2, b3, c) stayed Running"
+}
+
 # 1. Build gateway + relay binaries and released cell image.
 if [ -z "${TAMMA_BRAIN_SERVER_BIN:-}" ] || [ -z "${CELL_CONTRACT_RELAY_BIN:-}" ]; then
   cargo build --release -p tamma-brain-server
@@ -167,7 +257,7 @@ store_key="$(python3 tests/cell-upgrade/seed.py build-store \
   tests/cell-contract/prompts \
   "$STORE_DIR" \
   "$FLOWS_CHANNEL" \
-  25)"
+  27)"
 chmod -R a+rX "$STORE_DIR"
 
 docker build -q -t "$OLD_IMAGE" \
@@ -299,10 +389,18 @@ echo ">>> [proof] Elsa.KeyValuePairs columns=${kv_cols} flow_index_row=${kv_has}
 section_done "1. booted on main compose, applied new compose: all 4 container IDs unchanged, switch unset"
 
 # 2. Seed Desktop runs (step, question, an interrupted resume, fan-out issue cycle,
-#    nested sub-flow, plus restore set) & SaaS live probe.
+#    nested sub-flow, read-notes, cancel parent/wide, time-limit parity, plus restore set) & SaaS live probe.
 python3 tests/cell-upgrade/driver.py seed       "$GATEWAY_URL" "$KEY_DIR" "$RUNS_JSON"
 python3 tests/cell-upgrade/driver.py check-saas "$GATEWAY_URL" "$KEY_DIR" "$RUNS_JSON"
+# Time-limit parity pre-move check on 7b9904a: age UpdatedAt while desktop cells are stopped,
+# restart 7b9904a so its startup sweep runs, verify control closes and all 5 protected runs stay Running.
+dc stop -t 30 desktop-cell-1 desktop-cell-2 >/dev/null
+age_time_limit_runs tl_control_pre_run
+dc up -d --wait --wait-timeout 180 desktop-cell-1 desktop-cell-2 >/dev/null
+verify_time_limit_sweep "pre-move-7b9904a" tl_control_pre_run
 python3 tests/cell-upgrade/seed.py   seed-runs  "$PROJ" "$WORK_DIR" "$REPO_ROOT" "$RUNS_JSON" "$SEED_STATE_JSON"
+sample_db_conns desktop "on-7b9904a"
+sample_db_conns saas    "on-7b9904a"
 # An interrupted resume: delete its bookmark row from Elsa.Bookmarks while WorkflowInstances stays Suspended.
 resume_run_id="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["interrupted_resume_run"]["run_id"])' "$RUNS_JSON")"
 deleted_bm="$(run_rehearsal_psql elsa-desktop-db -t -A -v run_id="$resume_run_id" <<'SQL' | wc -l | tr -d ' '
@@ -679,6 +777,12 @@ m2="$(run_rehearsal_psql elsa-desktop-db -t -A -c 'SELECT v FROM _restore_marker
 run_rehearsal_psql elsa-desktop-db -c 'DROP TABLE _restore_marker;' >/dev/null
 check_resume_env desktop-cell-1 ""
 check_resume_env desktop-cell-2 ""
+# Time-limit parity check on restored 7b9904a: age UpdatedAt while stopped, restart 7b9904a,
+# verify tl_control_restore_run closes and all 5 protected runs stay Running.
+dc stop -t 30 desktop-cell-1 desktop-cell-2 >/dev/null
+age_time_limit_runs tl_control_restore_run
+dc up -d --wait --wait-timeout 180 desktop-cell-1 desktop-cell-2 >/dev/null
+verify_time_limit_sweep "after-restore-7b9904a" tl_control_restore_run
 python3 tests/cell-upgrade/driver.py verify-reopened "$GATEWAY_URL" "$KEY_DIR" "$RUNS_JSON" after-restore "$SEED_STATE_JSON"
 python3 tests/cell-upgrade/driver.py check-saas      "$GATEWAY_URL" "$KEY_DIR" "$RUNS_JSON"
 
@@ -796,6 +900,10 @@ python3 tests/cell-upgrade/driver.py check-closed-pool "$GATEWAY_URL" "$KEY_DIR"
 # Wait relative to the stored deadline until strictly past expires_at_ms while both old cells stay stopped.
 python3 -c 'import sys,time; rem=(int(sys.argv[1])+2000-int(time.time()*1000))/1000.0; rem>0 and time.sleep(rem)' "$timer_exp_ms"
 check_timer_stopped_db "after-deadline-still-stopped"
+# Assert no old cell sessions remain before starting the first new cell, and age time-limit
+# parity runs while desktop cells are stopped so b1be75c's startup sweep checks them.
+assert_no_cell_sessions desktop "after-stop-before-b1be75c"
+age_time_limit_runs tl_control_move_run
 cp "${WORK_DIR}/.env" "${WORK_DIR}/incoming.env"
 sed -i "s|^TAMMA_ELSA_DESKTOP_IMAGE=.*|TAMMA_ELSA_DESKTOP_IMAGE=${NEW_IMAGE}|" "${WORK_DIR}/incoming.env"
 filt_err="$(COMPOSE_PROJECT="$PROJ" bash deploy/hetzner/apply-pool-pins.sh "${WORK_DIR}/.env" "${WORK_DIR}/incoming.env" "$STATE_DIR" \
@@ -806,6 +914,7 @@ section_done "4b. upgrade kill #2 during_stop: both old cells stopped, timer ver
 # Note (Point 7): once the first new cell starts here, Elsa's startup scheduler MAY fire the
 # overdue DelayFor timer before the gateway opens; the guarantee is one firing after stop_confirmed_ms.
 kill_pg_at "after_one_started" "$OP_UPG" upgrade "$NEW_TAG" RUN_ATTEMPT=2
+sample_db_conns desktop "during-move-half-started"
 section_done "4c. upgrade kill #3 after_one_started (attempt 2 continuation, half-started pool): PGID & lock gone, SaaS OK"
 
 kill_pg_at "after_pin" "$OP_UPG" upgrade "$NEW_TAG"
@@ -862,7 +971,31 @@ if [ "$t_cnt" != "1" ] || [ "$t_st" != "Finished" ] || [ "$t_bms" != "0" ] || [ 
   echo "::error::timer_run post-move DB check did not match expected Finished state with 0 bookmarks" >&2; exit 1
 fi
 
+# Time-limit parity check on b1be75c: verify startup sweep closed tl_control_move_run and
+# left all 5 protected runs (a, b1, b2, b3, c) Running before verify-reopened finishes (a) & (c).
+verify_time_limit_sweep "after-move-b1be75c" tl_control_move_run
+sample_db_conns desktop "on-b1be75c"
+sample_db_conns saas    "on-b1be75c"
+
 python3 tests/cell-upgrade/driver.py verify-reopened "$GATEWAY_URL" "$KEY_DIR" "$RUNS_JSON" after-move "$SEED_STATE_JSON"
+
+# Cancel widest fan-out run (6 children) on b1be75c while sampling DB connections.
+python3 tests/cell-upgrade/driver.py cancel-wide "$GATEWAY_URL" "$KEY_DIR" "$RUNS_JSON" &
+cw_pid=$!
+while kill -0 "$cw_pid" 2>/dev/null; do
+  sample_db_conns desktop "on-b1be75c-cancel-wide"
+  sleep 0.2
+done
+wait "$cw_pid"
+sample_db_conns desktop "on-b1be75c-after-cancel-wide"
+echo ">>> [db-conns] PEAK client_connections desktop=${DB_PEAK_DESKTOP} saas=${DB_PEAK_SAAS}"
+
+# Addition 3: after runs started/advanced on b1be75c following reopening, restore MUST be refused!
+rc=0; post_reop_rest="$(RESTORE_MOVE_ID="$OP_UPG" run_wrapper "rehearsal-rest-post-reopen" restore "" 0 2>&1)" || rc=$?
+if [ "$rc" -eq 0 ] || ! grep -q "restore_no_unfinished_move" <<<"$post_reop_rest"; then
+  echo "::error::restore after post-reopen b1be75c runs was not refused!" >&2; exit 1
+fi
+echo ">>> [after-move] restore after post-reopen b1be75c runs refused (restore_no_unfinished_move)"
 
 # Point 8: prove finished_run read actually hits the upgraded 7b9904a cell (not Redis alone!),
 # returns the exact same instance & complete ending, and nothing new started in Postgres.

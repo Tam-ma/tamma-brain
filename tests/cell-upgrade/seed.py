@@ -67,6 +67,7 @@ REQUIRED_ENABLED_FLOWS = (
     "desktop-coding",
     "hold-notes",
     "hosted-notes",
+    "read-notes",
     "split-work",
     "contract-part",
 )
@@ -141,6 +142,10 @@ def stage_synthetic_store_inputs(
     for entry in sorted(base_flows_dir.iterdir()):
         if entry.is_dir():
             shutil.copytree(entry, flows_dir / entry.name)
+
+    read_notes_src = base_flows_dir.parent / "flows-next" / "read-notes"
+    if read_notes_src.is_dir() and not (flows_dir / "read-notes").exists():
+        shutil.copytree(read_notes_src, flows_dir / "read-notes")
 
     template_path = base_flows_dir / "hold-notes" / "1.0.0.json"
     template_flow = json.loads(template_path.read_text(encoding="utf-8"))
@@ -950,33 +955,50 @@ def fetch_and_verify_open_directive_bookmarks(
 
 def expected_desktop_open_originals(runs: dict[str, Any], phase: str) -> set[str]:
     """Exact set of driver-seeded open root run IDs on Desktop at a given rehearsal point."""
-    base_keys = [
-        "step_run",
-        "human_run",
+    stay_open_keys = [
         "continue_run",
         "interrupted_resume_run",
+        "tl_parent_under_run",
+        "tl_parent_recent_child_run",
+        "tl_parent_human_child_run",
+    ]
+    move_finish_keys = [
+        "step_run",
+        "human_run",
         "fanout_cycle_run",
+        "nested_subflow_run",
+        "read_notes_run",
+        "cancel_parent_run",
+        "cancel_wide_run",
+        "tl_question_run",
+        "tl_close_to_limit_run",
+    ]
+    restore_finish_keys = [
         "restore_step_run",
         "restore_human_run",
+        "restore_nested_run",
+        "tl_control_move_run",
     ]
     if phase == "after-restore":
-        # Before verify-reopened(after-restore) finishes restore_nested_run.
-        keys = base_keys + ["nested_subflow_run", "restore_nested_run"]
+        # Before verify-reopened(after-restore) finishes restore_* runs.
+        # tl_control_pre_run and tl_control_restore_run were already closed by sweeps.
+        keys = stay_open_keys + move_finish_keys + restore_finish_keys
         post_reopen: list[str] = []
     elif phase == "after-move":
-        # At the start of verify-reopened(after-move): restore_nested_run is finished,
-        # nested_subflow_run is still open, and after-restore started one post_reopen run.
-        keys = base_keys + ["nested_subflow_run"]
+        # At the start of verify-reopened(after-move): restore_* runs are finished,
+        # tl_control_move_run was closed by b1be75c startup sweep, timer_run expired,
+        # and after-restore started one post_reopen run.
+        keys = stay_open_keys + move_finish_keys
         post_reopen = list(runs.get("post_reopen_runs", []))
     elif phase == "post-verify-after-move":
-        # After verify-reopened(after-move) finished nested_subflow_run and started
+        # After verify-reopened(after-move) finished move_finish_keys and started
         # a second post_reopen run.
-        keys = base_keys
+        keys = stay_open_keys
         post_reopen = list(runs.get("post_reopen_runs", []))
     else:
         raise RuntimeError(f"unknown desktop phase: {phase!r}")
 
-    ids = {runs[k]["run_id"] for k in keys}
+    ids = {runs[k]["run_id"] for k in keys if k in runs}
     ids.update(r for r in post_reopen if isinstance(r, str) and r)
     return ids
 

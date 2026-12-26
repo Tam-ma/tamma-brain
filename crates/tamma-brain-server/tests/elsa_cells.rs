@@ -19950,6 +19950,10 @@ mod real_engine26;
 #[path = "elsa_cells/real_engine27.rs"]
 mod real_engine27;
 
+// Tamma engine 28 (`b1be75c6`: #933, #934, #935, #938, #939) on the real cells (real_cell_disputes).
+#[path = "elsa_cells/real_engine28.rs"]
+mod real_engine28;
+
 /// Runs by their run id on the real cells: listed, cancelled, continued.
 #[path = "elsa_cells/real_by_run_id.rs"]
 mod real_by_run_id;

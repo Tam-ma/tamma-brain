@@ -95,7 +95,7 @@ The production deploy alone makes, sets and rotates the key (`deploy/hetzner/flo
 
 `scripts/test-flow-relay-keys.sh` fails a rotation at every step in turn and checks both rules.
 
-A move to `sha-7b9904a` does not use the steps in this paragraph: it is a whole-pool move, SaaS first ("Moving the cells to `sha-7b9904a`" below). A pool changes its engine image only by a whole-pool move: run the deploy with `pool_upgrade_action=upgrade`, for one pool after the other, and set the pool's variable to the new tag afterwards. A normal deploy refuses another image, also when the same tag was published again, and never pulls a cell image that is already on the host. It also refuses a pool that has a database but no cell containers, because nothing shows which image wrote it: start that pool's cells on their old image first. Before the pool is open again, the way back is `pool_upgrade_action=restore`; after that, move on to a fixed image. The older sections below describe how it was done before this rule.
+A move to `sha-b1be75c` does not use the steps in this paragraph: it is a whole-pool move, SaaS first ("Moving the cells to `sha-b1be75c`" below). A pool changes its engine image only by a whole-pool move: run the deploy with `pool_upgrade_action=upgrade`, for one pool after the other, and set the pool's variable to the new tag afterwards. A normal deploy refuses another image, also when the same tag was published again, and never pulls a cell image that is already on the host. It also refuses a pool that has a database but no cell containers, because nothing shows which image wrote it: start that pool's cells on their old image first. Before the pool is open again, the way back is `pool_upgrade_action=restore`; after that, move on to a fixed image. The older sections below describe how it was done before this rule.
 
 While a pool is closed on purpose for a cell move (every cell in the pool marked `offline`, or `draining`/`offline` for new `start` calls), or whenever a pinned run's own cell is marked `offline` (whatever the other cells in the pool are doing), the gateway holds `start`, `next-step`, `respond`, `continue`, `cancel`, `/active`, and `/open` requests for up to `TAMMA_BRAIN_CLOSED_POOL_WAIT_SECS` (default `45`, `0` disables, values above `45` are clamped to `45`) until a usable cell is back, instead of answering `503` immediately so released Desktops (whose short retry loop gives up after ~10 s) do not fail in-flight cycles. Concurrent held requests are capped per pool by `TAMMA_BRAIN_CLOSED_POOL_MAX_WAITERS` (default `256` per pool, plus a small per-seat cap of `8`); requests above either cap, waits that reach the deadline, unhealthy or crashed cells (still `active`), and waits interrupted by gateway shutdown receive the usual `503 CELL.UNAVAILABLE` (`Retry-After: 5`), and the other pool is unaffected.
 
@@ -281,64 +281,44 @@ Both pools run `sha-6ddd6c0`. CI's cell contract job "live sha-6ddd6c0" checks `
 
 **Rollback** to `sha-c9dc5e4`, Desktop first if both pools moved. New questions lose both fields, so Desktop asks the person. An automatic `escalate` ends the run again wherever that cell takes one.
 
-#### Moving the cells to `sha-7b9904a` (engine 27)
+#### Moving the cells to `sha-7b9904a` (engine 27): done
 
-Both pools run `sha-6ddd6c0`. CI's cell contract job "engine 27, 7b9904a1" checks `sha-7b9904a` on real cells (including engine 26 `approval_changes`, `#908` waiting-parent `continue`, unchanged old-client behaviour while the gateway does not declare `temporary_error_retry`, upgrade from `6ddd6c0f` with paused runs, and rollback to `6ddd6c0f`). The whole-pool move rehearsal (`tests/cell-upgrade/rehearse.sh`) moves `sha-6ddd6c0` -> `sha-7b9904a` -> restore `sha-6ddd6c0` end-to-end.
+Both pools run `sha-7b9904a`. CI's cell contract job "live sha-7b9904a" checks `sha-7b9904a` on real cells (including engine 26 `approval_changes`, `#908` waiting-parent `continue`, unchanged old-client behaviour while the gateway does not declare `temporary_error_retry`, upgrade from `6ddd6c0f` with paused runs, and rollback to `6ddd6c0f`).
 
-Use a **whole-pool move** (SaaS first, then Desktop) so `TAMMA_BRAIN_CELL_RESUME_UNCLAIMED=true` is enabled cleanly with no old cell running beside a new one:
+1. **SaaS first, then Desktop**, using a whole-pool move (`pool_upgrade_action=upgrade`, `pool_upgrade_image_tag=sha-7b9904a`), setting `TAMMA_ELSA_TAG_SAAS` and `TAMMA_ELSA_TAG_DESKTOP` to `sha-7b9904a`, and running one normal deploy afterwards to clear both pins.
 
-Choose a quiet time. In the rehearsal, with very small databases, a pool was closed for 45 s by a move, and for about 80 s by an interrupted move and the restore after it. The gateway holds requests for at most 45 s, so clients can get `503` with a retry even when the move goes well. A real database takes longer to back up. To go back is also longer than the hold.
-
-**Steps, in this order:**
-
-1. **Before the move**, with nothing dispatched yet. Every point must be true:
-  - The deploy of the merged gateway ("Deploy Hetzner Docker Compose") succeeded, and it printed both pools' reports.
-  - Confirm no unfinished move (`move-desktop.env` or `move-saas.env`) exists on the host before rolling out this script version; if an unfinished move was written by an older script version (without `MOVE_ID` and image identity), finish it with the script version that started it first (this version refuses legacy move files and changes nothing).
-  - Read both normal-deploy reports (`paused runs` / `running runs` / `runs needing a newer engine`, `stuck runs`, and `unexpected runs` for `desktop` and `saas`) and confirm no `unknown` and no unexpected `some`.
-  - Write down the digest of the target image, `docker buildx imagetools inspect ghcr.io/tam-ma/tamma-elsa:sha-7b9904a`, to compare it with the running cells afterwards. Write down the digest that both pools run now too (the deploy log's `digest=sha256:…`).
-  - Start test runs of your own on Desktop (SaaS has no seats yet): one at a step, one at a question or approval, and one issue cycle that waits for its subtasks. Without them the checks after the move have nothing to look at.
-  - Check free disk space on **both** filesystems: the backup/state directory (`/opt/tamma-brain/upgrade-state`) AND the PostgreSQL data volume (`/var/lib/postgresql/data`) each need at least **3× the `elsa` database size** (or 3× the backup size) **and at least 512 MiB** free (the script refuses to start below that).
-  - Confirm there are no open timers or unfinished claims that surprise us.
-2. **Move SaaS:** dispatch "Deploy Hetzner Docker Compose" with `pool_upgrade_action=upgrade`, `pool_upgrade_pool=saas` and `pool_upgrade_image_tag=sha-7b9904a`. Write down the Move ID it prints: a restore needs it.
-3. **After SaaS and before Desktop:**
-  - Confirm both SaaS cells run the digest written down in step 1, and are registered active in `/v1/admin/cells`.
-  - Confirm the flow store index loaded cleanly on both SaaS cells.
-  - Confirm `stuck runs: saas none` and no new errors in cell log summaries.
-  - Check the measured closed time (`pool closed duration (upgrade)`).
-  - Set the environment variable `TAMMA_ELSA_TAG_SAAS` to `sha-7b9904a`.
-4. **Move Desktop:** the same dispatch with `pool_upgrade_pool=desktop`.
-5. **After Desktop:** the same checks for the Desktop cells (digest, registration, flow store index, `stuck runs: desktop none`, cell log summary, closed time). Then verify that the saved step, the question and the waiting parent (`continue`) of step 1 go on, and that a new run finishes. Set `TAMMA_ELSA_TAG_DESKTOP` to `sha-7b9904a`.
-6. **Run one normal deploy** and confirm that it keeps both pools on `sha-7b9904a` and clears both pins. Then cancel the test runs.
-
-**In this move no run may be lost.** Do not use `reset_empty`, and do not reload a backup by hand after a pool has reopened, whatever the recovery table below allows in general. If neither `upgrade` nor `restore` helps, leave the pool closed and ask first.
-
-**What changes for runs:**
+**What changed for runs:**
 
 - `#908`: `/v1/workflows/continue` also answers for an issue cycle waiting for its subtasks.
-- `#909` (engine 26): clients declaring `approval_changes` get `request_changes` / `rework` / `changed: false` at approvals; today's gateway already forwards and guards it (#157). Opted-in runs are pinned to engine 26.
-- `#913` & `#918`: automatic retry limits, `same_result_after_answer` person handover, and direction-by-hash on stuck coding/debug review loops (gateway #164, #168).
+- `#909` (engine 26): clients declaring `approval_changes` get `request_changes` / `rework` / `changed: false` at approvals; opted-in runs are pinned to engine 26.
+- `#913` & `#918`: automatic retry limits, `same_result_after_answer` person handover, and direction-by-hash on stuck coding/debug review loops.
 - `#916`: durable per-instance claim fence, and going on after an interrupted resume (`TAMMA_BRAIN_CELL_RESUME_UNCLAIMED=true`).
-- `#912` (engine 27): `temporary_error_retry` is present in the cells, but today's gateway does not declare or forward it yet, so released Desktops keep today's behaviour.
+- `#912` (engine 27): `temporary_error_retry` is present in the cells, but the gateway does not declare or forward it yet.
 
-**Rollback:**
+#### Moving the cells to `sha-b1be75c` (engine 28)
 
-- **When `pool_upgrade_action=restore` works:** ONLY for the **current unfinished move** that has already written `move-<pool>.env` with its own verified backup (`elsa-<pool>-<move_id>.pgdump.gz`) and immutable pre-move image identity (`OLD_IMAGE_ID` / `OLD_IMAGE_DIGEST`, verified equal across both running cells and `.env` before closing), and **before reopening has begun** (`PHASE` is not `reopening` or `fix_forward`). Dispatch "Deploy Hetzner Docker Compose" with `pool_upgrade_action=restore`, `pool_upgrade_pool=<pool>`, an empty `pool_upgrade_image_tag`, and `pool_upgrade_restore_move_id=<move_id>` (the exact Move ID printed by the unfinished upgrade and recorded in `move-<pool>.env` and the backup filename). The script checks that `pool_upgrade_restore_move_id` matches the current unfinished move's `MOVE_ID`, pool, `OLD_IMAGE`, immutable `OLD_IMAGE_ID`, backup filename, and SHA-256 checksum, looks up `OLD_IMAGE_ID` locally before pulling (pulling only by immutable `OLD_IMAGE_DIGEST` if missing locally), reloads that backup, keeps the release tag (`repo:sha-<tag>`) in `.env` and pins bound to `OLD_IMAGE_ID`, and starts and verifies that exact image ID with the earlier `TAMMA_BRAIN_CELL_RESUME_UNCLAIMED` setting.
-- **When `pool_upgrade_action=restore` is refused (database untouched):**
-  - No `pool_upgrade_restore_move_id`, a wrong ID, or an earlier move's ID.
-  - A move that failed in preflight before writing `move-<pool>.env` or before completing its verified backup.
-  - Once `reopening` has begun (or after a move has finished — `done-<pool>.env` is never restored by workflow dispatch).
-- **What to do after reopening or after a finished move:** **fix forward** with a corrected newer image (`pool_upgrade_action=upgrade` with the fixed pinned `pool_upgrade_image_tag`). Restoring a pre-move backup after reopening would delete every run started since reopening and set other runs back to an older step while the gateway's Redis still holds newer positions; if an operator explicitly decides to discard work done since reopening, follow the manual recovery procedure below.
-- **Do not downgrade only the image on the current database:** going back to `sha-6ddd6c0` on the current database is not a way out, because `sha-6ddd6c0` cannot finish a step the new engine (`sha-7b9904a`) accepted and did not complete. Do not run a rolling downgrade with `TAMMA_BRAIN_CELL_RESUME_UNCLAIMED=true`.
-
-#### Moving the cells from engine 27 to engine 28
+Both pools run `sha-7b9904a`. CI's cell contract job "engine 28, b1be75c6" checks `sha-b1be75c` on real cells (including `#933`, `#934`, `#935`, `#938`, `#939`, upgrade from `7b9904a1` with paused runs, and rollback to `7b9904a1`). The whole-pool move rehearsal (`tests/cell-upgrade/rehearse.sh`) moves `sha-7b9904a` -> `sha-b1be75c` -> restore `sha-7b9904a` end-to-end.
 
 Deploy in this order:
 
-1. **Gateway first**, so `accepts_checks_absent` on steps and `checks_absent` on receipts pass through and invalid values return `400 invalid_checks_absent`. Older cells ignore unknown receipt fields and emit no `accepts_checks_absent`, so they keep working unchanged.
-2. **Whole-pool cell move** (SaaS first, then Desktop) to the engine 28 cell image. Verify steps then announce `build` or `lint` in `accepts_checks_absent` and accept `checks_absent` (`build`, `lint`, `typecheck`, up to 16 entries) for a check the project does not define (a defined check whose command is missing or cannot run is failed or a missing tool, not absent). Steps issued before the move carry no `accepts_checks_absent` and behave unchanged.
-3. **Desktop app last**, to report `checks_absent` when a step announces it.
+1. **Gateway first** (already live on `main`), so `accepts_checks_absent` / `checks_absent`, `settle_choices`, stage-level `action.outcome`, and `delivers_changes` pass through and invalid `checks_absent` values return `400 invalid_checks_absent`.
+2. **Whole-pool cell move** (**SaaS first, then Desktop**) with `pool_upgrade_action=upgrade` and `pool_upgrade_image_tag=sha-b1be75c`, following the general procedure in **Whole-pool cell moves and recovery** below (confirm clean pre-move reports and free disk space, record the target digest of `ghcr.io/tam-ma/tamma-elsa:sha-b1be75c` and Move ID, verify digests/registration/flow index/`stuck runs: none` after each pool, update `TAMMA_ELSA_TAG_SAAS` then `TAMMA_ELSA_TAG_DESKTOP` to `sha-b1be75c`, and finish with one normal deploy to clear both pins).
+3. **Desktop app last**, to report `checks_absent` when a step announces it and to use `settle_choices` on `desktop-debug`.
 
-**Restore** goes back to engine 27 (`sha-7b9904a`): engine 28 bookmarks keep plain engine 27 required flags, and older cells ignore `checks_absent` and emit no `accepts_checks_absent`.
+**What changes for runs:**
+
+- `#923`: parked-tree expiry, the sweep that finishes interrupted cancels, ownership checks on `/v1/workflows/active` and `/v1/workflows/open`, unstarted children handling, cumulative done-action summaries on cancel, and the lock pool's minimum size.
+- `#933`: an automatic answer choosing to finish with open review findings (`accept` / known-issue / tech-debt) hands the same question over to the person (`person_only: true`, same `wait_id`); a person's answer is taken.
+- `#934` (engine 28): verify steps announce `accepts_checks_absent` (`["build", "lint"]`) and accept `checks_absent` (`build`, `lint`, `typecheck`, up to 16 entries) for a check the project does not define (unknown names return `400 invalid_checks_absent`; steps issued before the move carry no `accepts_checks_absent` and behave unchanged).
+- `#935`: `desktop-debug` runs for clients declaring `settle_choices` advance from exhausted `settle` without votes to `settle_orchestrator` (`review_settle_person`); clients without `settle_choices` keep today's `step_failed` wait on `settle`.
+- `#938`: stage-level `action.outcome` is recorded (omitting `action_key`) when a step asks for `action_outcome` without a declared action call (such as `desktop-issue-cycle`/`sync`).
+- `#939`: `delivers_changes` in `/v1/workflows/catalog` and `/v1/workflows/start` reports whether a flow lands code in the repository (`desktop-issue-cycle`: `true`; `desktop-triage` and reading flows with `git_read`/`forge_read`/`web`: `false`). Runs started before the move keep their stored `delivers_changes` value on repeated starts.
+
+**Rollback:**
+
+- **Before reopening has begun** (`PHASE` is not `reopening` or `fix_forward`): dispatch `pool_upgrade_action=restore` with empty `pool_upgrade_image_tag` and `pool_upgrade_restore_move_id=<move_id>` to restore `sha-7b9904a` and its pre-move backup. Engine 28 bookmarks keep plain engine 27 required flags, and older cells ignore `checks_absent` and emit no `accepts_checks_absent`.
+- **Once reopening has begun or after a finished move**: `pool_upgrade_action=restore` is refused; **fix forward** with a corrected newer image (`pool_upgrade_action=upgrade`). A manual restore of the pre-move backup after reopening would lose **every run begun since the reopening, and every step done since then in older runs** (while the gateway's Redis still holds newer positions).
+- **Do not downgrade only the image on the current database** or run a rolling downgrade with `TAMMA_BRAIN_CELL_RESUME_UNCLAIMED=true`.
 
 **Going back to an older Lite.** A Lite step that announces `accepts_checks_absent` carries a version 8 run token. A Lite from before it cannot read that token: a receipt answers `401 invalid_run_token` and continuing the run answers `404 unknown_instance`. The run can go on once a Lite that reads version 8 is back, as long as Lite still keeps the run (an idle run is kept for a limited time) and its flow version. So go forward with a fix rather than back, or keep the current Lite until those steps are finished.
 
