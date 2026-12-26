@@ -2921,10 +2921,9 @@ pub struct StepReceipt {
     /// Engine 22: what the client measured about the disputed refusal.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub verification: Option<Box<crate::RefusalVerification>>,
-    /// Of a `file_issue` step, with `action_outcome: done`: the issue the
-    /// client filed or used again. The cell never refuses over it, so a
-    /// value it could not use counts as missing, which means "not filed".
-    /// The issue's address is not kept and never sent on.
+    /// The issue reported by a completed `file_issue` action. An unusable
+    /// value counts as absent. The forwarded fields are `number`, `reused`
+    /// and `doc_location`.
     #[serde(
         default,
         deserialize_with = "filed_issue_or_missing",

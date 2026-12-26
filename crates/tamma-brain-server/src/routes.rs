@@ -1238,21 +1238,12 @@ fn note_heads(
     Ok(st.backend.note_heads(&resp.run_token, children)?)
 }
 
-/// The request as a gateway without `filed_issue` read it, so that the same
-/// request finds the answer that one stored.
-fn without_filed_issue(req: &NextStepRequest) -> Option<NextStepRequest> {
-    req.receipt.filed_issue?;
-    let mut earlier = req.clone();
-    earlier.receipt.filed_issue = None;
-    Some(earlier)
-}
-
 async fn next_step(
     State(st): State<AppState>,
     auth: WaitAuthed,
     deadline: Option<Extension<WaitDeadline>>,
     headers: HeaderMap,
-    WireJson(req): WireJson<NextStepRequest>,
+    WireJson(mut req): WireJson<NextStepRequest>,
 ) -> Result<Response, ApiError> {
     let ctx = &auth.ctx;
     let mut now = st.now();
@@ -1286,17 +1277,12 @@ async fn next_step(
         step_seq: req.step_seq,
         op: Op::NextStep,
     };
+    // The filed issue is not part of what makes a receipt the same: a client
+    // that does the step again finds the issue it filed and says `reused`.
+    let filed_issue = req.receipt.filed_issue.take();
     let fp = request_fingerprint(&encode(&req)?, opted_in);
-    let mut cached = st.idem.lookup(&key, &fp, now);
-    if matches!(cached, IdemOutcome::Conflict) {
-        if let Some(earlier) = without_filed_issue(&req) {
-            let fp = request_fingerprint(&encode(&earlier)?, opted_in);
-            cached = match st.idem.lookup(&key, &fp, now) {
-                IdemOutcome::Hit(body) => IdemOutcome::Hit(body),
-                _ => IdemOutcome::Conflict,
-            };
-        }
-    }
+    req.receipt.filed_issue = filed_issue;
+    let cached = st.idem.lookup(&key, &fp, now);
     if let IdemOutcome::Hit(body) = cached {
         st.metrics.idempotent_replay();
         return deliver(body, true, &workflow_id, &declared, opted_in);

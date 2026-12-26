@@ -1,5 +1,4 @@
-//! Names of the receipt fields of a request that this protocol version does
-//! not have. The typed parse skips such a field; this names it for the log.
+//! Collects unrecognized top-level receipt field names for diagnostics.
 
 use std::{collections::BTreeSet, fmt, sync::OnceLock};
 
@@ -11,7 +10,7 @@ const MAX_NAME_LEN: usize = 40;
 
 /// The names of the unread top-level fields of `body`'s `receipt`, sorted.
 /// `(other)` stands for one that is not a plain field name, since a name comes
-/// from the client. Values are skipped, never built or kept.
+/// from the client. The scanner skips field values.
 pub fn unread_receipt_fields(body: &[u8]) -> Vec<String> {
     let mut names = BTreeSet::new();
     let mut de = serde_json::Deserializer::from_slice(body);

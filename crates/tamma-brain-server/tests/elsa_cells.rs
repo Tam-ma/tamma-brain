@@ -19354,35 +19354,39 @@ async fn a_second_client_with_a_different_receipt_gets_a_conflict() {
     assert_eq!(same.raw, first.raw);
 }
 
-/// The same request finds the answer stored for it when `filed_issue` was not
-/// read yet; another filing for an answered step is a conflict.
+/// A receipt sent again is the same with or without its filed issue; the
+/// cell gets the issue of the first one, without its address.
 #[tokio::test]
-async fn a_filed_issue_finds_the_answer_stored_without_it() {
+async fn a_repeated_receipt_is_the_same_whatever_issue_it_names() {
     let t = topology(&["desktop-cell-1"], &["saas-cell-1"]).await;
     let c =
         t.h.client_on("tenant-fi", "seat-fi", CellPool::Desktop)
             .await;
-    let filed = |number: u32| {
+    let filed = |reused: bool| {
         let mut r = receipt(&["plan"]);
-        r["filed_issue"] = json!({"number": number, "reused": false, "doc_location": "wiki"});
+        r["filed_issue"] = json!({"number": 41, "reused": reused, "doc_location": "wiki",
+                                  "url": "https://example.com/o/r/issues/41"});
         r
     };
-    for (stored, sent, status) in [
-        (receipt(&["plan"]), filed(41), StatusCode::OK),
-        (filed(41), filed(41), StatusCode::OK),
-        (filed(41), filed(42), StatusCode::CONFLICT),
-        (filed(41), receipt(&["plan"]), StatusCode::CONFLICT),
+    for (sent, again) in [
+        (receipt(&["plan"]), filed(false)),
+        (filed(false), filed(true)),
+        (filed(false), receipt(&["plan"])),
     ] {
         let start = c.start_v2("single-issue-cycle").await;
         let cur = Cursor::from_start(&start);
-        let first = c
-            .next(&cur.run_token, cur.step_seq, &cur.stage, stored)
-            .await;
+        let first = c.next(&cur.run_token, cur.step_seq, &cur.stage, sent).await;
         assert_eq!(first.status, StatusCode::OK, "{}", first.body);
         let hits = t.desktop[0].hit_count();
-        let again = c.next(&cur.run_token, cur.step_seq, &cur.stage, sent).await;
-        assert_eq!(again.status, status, "{}", again.body);
-        assert_eq!(again.raw == first.raw, status == StatusCode::OK);
+        let r = c
+            .next(&cur.run_token, cur.step_seq, &cur.stage, again)
+            .await;
+        assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+        assert_eq!(r.raw, first.raw);
+        let other = c
+            .next(&cur.run_token, cur.step_seq, &cur.stage, failing())
+            .await;
+        assert_eq!(other.status, StatusCode::CONFLICT, "{}", other.body);
         assert_eq!(t.desktop[0].hit_count(), hits, "not asked of the cell");
     }
 }
