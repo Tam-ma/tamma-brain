@@ -100,19 +100,35 @@ fn min_desktop_version_setting_rejects_bad_values_and_allows_empty_or_xyz() {
     assert!(version(&[base, ("TAMMA_BRAIN_MIN_DESKTOP_VERSION", "0.1.69")]).is_some());
 
     // Non-x.y.z values fail at startup.
-    for bad in [
-        "not-a-version",
-        "0.1",
-        "0.1.69.1",
-        "0.1.69-dev",
-        "0.1.69+build",
-        "v0.1.69",
-        "01.2.3",
+    for var in [
+        "TAMMA_BRAIN_MIN_DESKTOP_VERSION",
+        "TAMMA_BRAIN_MIN_DESKTOP_VERSION_START",
+        "TAMMA_BRAIN_DESKTOP_PAUSE_VERSION",
     ] {
-        assert_eq!(
-            version(&[base, ("TAMMA_BRAIN_MIN_DESKTOP_VERSION", bad)]),
-            None,
-            "expected startup failure for `{bad}`"
+        // Empty = off (starts).
+        assert!(
+            version(&[base, (var, "")]).is_some(),
+            "expected startup success for empty {var}"
         );
+        // Valid x.y.z (starts).
+        assert!(
+            version(&[base, (var, "0.1.78")]).is_some(),
+            "expected startup success for valid {var}"
+        );
+        for bad in [
+            "not-a-version",
+            "0.1",
+            "0.1.69.1",
+            "0.1.69-dev",
+            "0.1.69+build",
+            "v0.1.69",
+            "01.2.3",
+        ] {
+            assert_eq!(
+                version(&[base, (var, bad)]),
+                None,
+                "expected startup failure for {var}=`{bad}`"
+            );
+        }
     }
 }

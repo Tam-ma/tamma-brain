@@ -1001,6 +1001,10 @@ async fn start_run(
         }
         None => None,
     };
+    // Refuse a genuinely new start from a client below
+    // `TAMMA_BRAIN_MIN_DESKTOP_VERSION_START` (idempotent replays of an
+    // already-started `client_request_id` already returned above).
+    client_version::check_start(&st, &headers)?;
     let waited = wait_pool(
         &st,
         ctx.pool,

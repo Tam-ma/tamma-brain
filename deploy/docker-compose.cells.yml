@@ -183,8 +183,11 @@ services:
     environment:
       TAMMA_BRAIN_ADDR: 0.0.0.0:8080
       TAMMA_BRAIN_DEV_MODE: ${TAMMA_BRAIN_DEV_MODE:-}
-      # Lowest supported Tamma Desktop version (x.y.z). Empty = off.
+      # Lowest supported Tamma Desktop versions (plain x.y.z). Empty = off.
+      # Raising TAMMA_BRAIN_MIN_DESKTOP_VERSION cuts off running runs.
       TAMMA_BRAIN_MIN_DESKTOP_VERSION: ${TAMMA_BRAIN_MIN_DESKTOP_VERSION:-}
+      TAMMA_BRAIN_MIN_DESKTOP_VERSION_START: ${TAMMA_BRAIN_MIN_DESKTOP_VERSION_START:-}
+      TAMMA_BRAIN_DESKTOP_PAUSE_VERSION: ${TAMMA_BRAIN_DESKTOP_PAUSE_VERSION:-}
       # Empty = in-memory stores. See the shared-stores profile below.
       TAMMA_BRAIN_REDIS_URL: ${TAMMA_BRAIN_REDIS_URL:-}
       TAMMA_BRAIN_REDIS_PREFIX: ${TAMMA_BRAIN_REDIS_PREFIX:-tamma:brain:v1}

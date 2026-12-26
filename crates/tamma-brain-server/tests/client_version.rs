@@ -612,3 +612,432 @@ async fn refused_call_reaches_neither_auth_nor_database_nor_cell() {
         4
     );
 }
+
+fn assert_protocol_update_required(r: &Resp, label: &str) {
+    assert_eq!(
+        r.status,
+        StatusCode::UPGRADE_REQUIRED,
+        "{label}: got {} {}",
+        r.status,
+        shown(&r.body)
+    );
+    assert_eq!(
+        r.body,
+        json!({
+            "code": "PROTOCOL.UPDATE_REQUIRED",
+            "message": "Update Tamma Desktop to keep using Tamma AI.",
+        }),
+        "{label}"
+    );
+    assert!(
+        !r.headers.contains_key(header::RETRY_AFTER),
+        "{label}: must not send Retry-After"
+    );
+}
+
+#[tokio::test]
+async fn hard_floor_above_0_1_70_uses_protocol_update_required_for_0_1_70_and_newer() {
+    let h = harness_with_min(Some(PlainVersion::new(0, 1, 80)));
+
+    // 0.1.69 (below 0.1.70): keeps legacy answers (426 WORKFLOW.VERSION_RETIRED,
+    // and 401 invalid_run_token on next-step/respond).
+    for (method, path) in [
+        (Method::POST, "/v1/workflows/start"),
+        (Method::GET, WORKFLOW_CATALOG_PATH),
+    ] {
+        let r = h
+            .send(plain_req(
+                method,
+                path,
+                Some("tamma-desktop/0.1.69"),
+                Body::empty(),
+            ))
+            .await;
+        assert_version_retired(&r, &format!("0.1.69 {path}"));
+    }
+    for path in ["/v1/workflows/next-step", "/v1/workflows/respond"] {
+        let r = h
+            .send(plain_req(
+                Method::POST,
+                path,
+                Some("tamma-desktop/0.1.69"),
+                Body::empty(),
+            ))
+            .await;
+        assert_invalid_run_token(&r, &format!("0.1.69 {path}"));
+    }
+
+    // 0.1.70 and 0.1.78: 426 PROTOCOL.UPDATE_REQUIRED on EVERY refused route,
+    // including next-step, respond, start, and GET catalog.
+    for ua in ["tamma-desktop/0.1.70", "tamma-desktop/0.1.78"] {
+        for (method, path) in [
+            (Method::POST, "/v1/workflows/start"),
+            (Method::POST, "/v1/workflows/next-step"),
+            (Method::POST, "/v1/workflows/respond"),
+            (Method::GET, WORKFLOW_CATALOG_PATH),
+        ] {
+            let r = h
+                .send(plain_req(method, path, Some(ua), Body::empty()))
+                .await;
+            assert_protocol_update_required(&r, &format!("{ua} {path}"));
+        }
+    }
+
+    // 0.1.80: passes through to auth (401 unauthorized, not 426).
+    for (method, path) in [
+        (Method::POST, "/v1/workflows/start"),
+        (Method::POST, "/v1/workflows/next-step"),
+        (Method::POST, "/v1/workflows/respond"),
+        (Method::GET, WORKFLOW_CATALOG_PATH),
+    ] {
+        let r = h
+            .send(plain_req(
+                method,
+                path,
+                Some("tamma-desktop/0.1.80"),
+                Body::empty(),
+            ))
+            .await;
+        assert_eq!(r.status, StatusCode::UNAUTHORIZED, "0.1.80 {path}");
+        assert_eq!(r.body["code"], "unauthorized", "0.1.80 {path}");
+    }
+}
+
+#[tokio::test]
+async fn start_floor_refuses_new_start_but_allows_existing_run_children_and_start_replay() {
+    let pools = cell::Pools::start();
+    let h = Harness::with(Options {
+        min_desktop_version: Some(PlainVersion::new(0, 1, 69)),
+        min_desktop_version_start: Some(PlainVersion::new(0, 1, 80)),
+        desktop_pause_version: None,
+        pools: Some(pools.clone()),
+        ..Options::default()
+    });
+    let c = h.client("tenant-sf", "seat-sf").await;
+
+    // 0.1.68 still gets today's legacy answers.
+    let r68_start = h
+        .send(plain_req(
+            Method::POST,
+            "/v1/workflows/start",
+            Some("tamma-desktop/0.1.68"),
+            Body::empty(),
+        ))
+        .await;
+    assert_version_retired(&r68_start, "0.1.68 start");
+    let r68_next = h
+        .send(plain_req(
+            Method::POST,
+            "/v1/workflows/next-step",
+            Some("tamma-desktop/0.1.68"),
+            Body::empty(),
+        ))
+        .await;
+    assert_invalid_run_token(&r68_next, "0.1.68 next-step");
+
+    // 0.1.75 (below start floor 0.1.80): a new start is refused with 426 PROTOCOL.UPDATE_REQUIRED,
+    // without touching the cell.
+    let hits_before = pools.desktop.hits().len();
+    let new_start = h
+        .send(authed_req(
+            &c,
+            Method::POST,
+            "/v1/workflows/start",
+            Some("tamma-desktop/0.1.75"),
+            Body::from(
+                json!({
+                    "workflow_id": "sample-main",
+                    "issue": issue(),
+                    "protocol_version": "v2",
+                    "client_request_id": "new-start-75",
+                })
+                .to_string(),
+            ),
+        ))
+        .await;
+    assert_protocol_update_required(&new_start, "0.1.75 new start");
+    assert_eq!(pools.desktop.hits().len(), hits_before);
+
+    // A start that already succeeded (e.g. before the floor was raised) can be
+    // replayed with the same client_request_id even by 0.1.75.
+    let shared_start_body = json!({
+        "workflow_id": "sample-main",
+        "issue": issue(),
+        "protocol_version": "v2",
+        "client_request_id": "already-started-run",
+    });
+    let started = h
+        .send(authed_req(
+            &c,
+            Method::POST,
+            "/v1/workflows/start",
+            Some("tamma-desktop/0.1.80"),
+            Body::from(shared_start_body.to_string()),
+        ))
+        .await;
+    assert_eq!(started.status, StatusCode::OK, "{}", shown(&started.body));
+
+    let replayed = h
+        .send(authed_req(
+            &c,
+            Method::POST,
+            "/v1/workflows/start",
+            Some("tamma-desktop/0.1.75"),
+            Body::from(shared_start_body.to_string()),
+        ))
+        .await;
+    assert_eq!(replayed.status, StatusCode::OK, "{}", shown(&replayed.body));
+    assert!(replayed
+        .headers
+        .contains_key(tamma_brain_protocol::IDEMPOTENT_REPLAY_HEADER));
+    assert_eq!(replayed.raw, started.raw);
+
+    // Device registration, catalog, active, open, events, evaluate, orc/decide,
+    // respond, continue, cancel all stay allowed for 0.1.75.
+    let cat = h
+        .send(authed_req(
+            &c,
+            Method::GET,
+            WORKFLOW_CATALOG_PATH,
+            Some("tamma-desktop/0.1.75"),
+            Body::empty(),
+        ))
+        .await;
+    assert_ne!(cat.status, StatusCode::UPGRADE_REQUIRED, "catalog");
+    let reg = h
+        .send(plain_req(
+            Method::POST,
+            "/v1/devices/register",
+            Some("tamma-desktop/0.1.75"),
+            Body::empty(),
+        ))
+        .await;
+    assert_eq!(reg.status, StatusCode::UNAUTHORIZED, "register allowed");
+
+    // Existing open run (parent + spawned child runs) goes all the way to completion on 0.1.75.
+    let mut cur = Cursor::from_start(&started);
+    let mut safety = 0;
+    loop {
+        safety += 1;
+        assert!(safety < 20, "run did not finish");
+        let r = h
+            .send(authed_req(
+                &c,
+                Method::POST,
+                "/v1/workflows/next-step",
+                Some("tamma-desktop/0.1.75"),
+                Body::from(
+                    json!({
+                        "run_token": cur.run_token,
+                        "step_seq": cur.step_seq,
+                        "stage_id": cur.stage,
+                        "receipt": receipt(&["plan", "patch", "review", "test_report", "summary"]),
+                    })
+                    .to_string(),
+                ),
+            ))
+            .await;
+        assert_eq!(r.status, StatusCode::OK, "parent step: {}", shown(&r.body));
+        let kind = cur.apply(&r);
+        if kind == "complete" || kind == "halt" || kind == "escalate" {
+            break;
+        }
+        if kind == "spawn_sub_workflows" {
+            let children = r.body["decision"]["body"]["children"]
+                .as_array()
+                .expect("children");
+            let mut summaries = Vec::new();
+            for ch in children {
+                let mut ccur = Cursor {
+                    run_token: ch["run_token"].clone(),
+                    step_seq: ch["directive"]["step_seq"].as_u64().expect("seq"),
+                    stage: ch["directive"]["stage_id"]
+                        .as_str()
+                        .expect("stage")
+                        .to_string(),
+                };
+                let cr = h
+                    .send(authed_req(
+                        &c,
+                        Method::POST,
+                        "/v1/workflows/next-step",
+                        Some("tamma-desktop/0.1.75"),
+                        Body::from(
+                            json!({
+                                "run_token": ccur.run_token,
+                                "step_seq": ccur.step_seq,
+                                "stage_id": ccur.stage,
+                                "receipt": receipt(&["test_report"]),
+                            })
+                            .to_string(),
+                        ),
+                    ))
+                    .await;
+                assert_eq!(cr.status, StatusCode::OK, "child step: {}", shown(&cr.body));
+                let ckind = ccur.apply(&cr);
+                assert_eq!(ckind, "complete");
+                summaries.push(json!({
+                    "child_run_id": ch["child_run_id"],
+                    "outcome": "succeeded",
+                    "completion_proof": cr.body["run_token"],
+                }));
+            }
+            let mut fan = receipt(&[]);
+            fan["child_summaries"] = json!(summaries);
+            let fr = h
+                .send(authed_req(
+                    &c,
+                    Method::POST,
+                    "/v1/workflows/next-step",
+                    Some("tamma-desktop/0.1.75"),
+                    Body::from(
+                        json!({
+                            "run_token": cur.run_token,
+                            "step_seq": cur.step_seq,
+                            "stage_id": cur.stage,
+                            "receipt": fan,
+                        })
+                        .to_string(),
+                    ),
+                ))
+                .await;
+            assert_eq!(fr.status, StatusCode::OK, "fan-in: {}", shown(&fr.body));
+            let fkind = cur.apply(&fr);
+            if fkind == "complete" || fkind == "halt" || fkind == "escalate" {
+                break;
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn pause_version_refuses_mid_run_without_mutating_and_newer_version_continues() {
+    let pools = cell::Pools::start();
+    let h = Harness::with(Options {
+        min_desktop_version: Some(PlainVersion::new(0, 1, 69)),
+        min_desktop_version_start: Some(PlainVersion::new(0, 1, 85)),
+        desktop_pause_version: Some(PlainVersion::new(0, 1, 80)),
+        pools: Some(pools.clone()),
+        ..Options::default()
+    });
+    let c = h.client("tenant-pv", "seat-pv").await;
+
+    // Start a run with 0.1.85 and advance to step 2.
+    let started = h
+        .send(authed_req(
+            &c,
+            Method::POST,
+            "/v1/workflows/start",
+            Some("tamma-desktop/0.1.85"),
+            Body::from(
+                json!({
+                    "workflow_id": "single-issue-cycle",
+                    "issue": issue(),
+                    "protocol_version": "v2",
+                })
+                .to_string(),
+            ),
+        ))
+        .await;
+    assert_eq!(started.status, StatusCode::OK, "{}", shown(&started.body));
+    let mut cur = Cursor::from_start(&started);
+    let step1 = h
+        .send(authed_req(
+            &c,
+            Method::POST,
+            "/v1/workflows/next-step",
+            Some("tamma-desktop/0.1.85"),
+            Body::from(
+                json!({
+                    "run_token": cur.run_token,
+                    "step_seq": cur.step_seq,
+                    "stage_id": cur.stage,
+                    "receipt": receipt(&["plan"]),
+                })
+                .to_string(),
+            ),
+        ))
+        .await;
+    assert_eq!(step1.status, StatusCode::OK, "{}", shown(&step1.body));
+    assert_eq!(cur.apply(&step1), "execute");
+    let step2_seq = cur.step_seq;
+    let step2_stage = cur.stage.clone();
+
+    // 0.1.82 (>= pause 0.1.80 AND < start floor 0.1.85): refused on next-step,
+    // respond, and continue with 426 PROTOCOL.UPDATE_REQUIRED, without touching the cell.
+    let hits_before = pools.desktop.hits().len();
+    for path in [
+        "/v1/workflows/next-step",
+        "/v1/workflows/respond",
+        "/v1/workflows/continue",
+    ] {
+        let r = h
+            .send(plain_req(
+                Method::POST,
+                path,
+                Some("tamma-desktop/0.1.82"),
+                Body::from("{not json"),
+            ))
+            .await;
+        assert_protocol_update_required(&r, &format!("0.1.82 {path}"));
+    }
+    assert_eq!(pools.desktop.hits().len(), hits_before);
+
+    // Cancel stays allowed for 0.1.82.
+    let cancel_probe = h
+        .send(plain_req(
+            Method::POST,
+            "/v1/workflows/cancel",
+            Some("tamma-desktop/0.1.82"),
+            Body::empty(),
+        ))
+        .await;
+    assert_eq!(cancel_probe.status, StatusCode::UNAUTHORIZED);
+    assert_eq!(cancel_probe.body["code"], "unauthorized");
+
+    // 0.1.75 (< pause 0.1.80): NOT refused in the middle of a run.
+    let resumed_75 = h
+        .send(authed_req(
+            &c,
+            Method::POST,
+            "/v1/workflows/respond",
+            Some("tamma-desktop/0.1.75"),
+            Body::from(
+                json!({
+                    "run_token": cur.run_token,
+                    "resume_state": "suspended",
+                })
+                .to_string(),
+            ),
+        ))
+        .await;
+    assert_eq!(
+        resumed_75.status,
+        StatusCode::OK,
+        "0.1.75 mid-run respond must pass: {}",
+        shown(&resumed_75.body)
+    );
+    assert_eq!(resumed_75.body["decision"]["body"]["step_seq"], step2_seq);
+    assert_eq!(resumed_75.body["decision"]["body"]["stage_id"], step2_stage);
+
+    // Same run continues at the exact same step with newer version 0.1.85 and finishes.
+    let done = h
+        .send(authed_req(
+            &c,
+            Method::POST,
+            "/v1/workflows/next-step",
+            Some("tamma-desktop/0.1.85"),
+            Body::from(
+                json!({
+                    "run_token": cur.run_token,
+                    "step_seq": cur.step_seq,
+                    "stage_id": cur.stage,
+                    "receipt": receipt(&["patch"]),
+                })
+                .to_string(),
+            ),
+        ))
+        .await;
+    assert_eq!(done.status, StatusCode::OK, "{}", shown(&done.body));
+    assert_eq!(done.body["decision"]["kind"], "complete");
+}

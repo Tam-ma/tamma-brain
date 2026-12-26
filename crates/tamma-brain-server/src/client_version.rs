@@ -1,7 +1,21 @@
-//! Minimum Tamma Desktop client version gate (`TAMMA_BRAIN_MIN_DESKTOP_VERSION`).
+//! Minimum Tamma Desktop client version gate.
 //!
-//! Runs before body parsing, authentication, database/Redis access, or cell
-//! calls. Never logs or labels the client-supplied `User-Agent` value.
+//! Three optional plain `x.y.z` settings (empty/unset = off):
+//! - `TAMMA_BRAIN_MIN_DESKTOP_VERSION`: hard floor that refuses all gated
+//!   routes before body parsing, auth, Redis, or cell calls. Versions below
+//!   [`UPDATE_REQUIRED_CODE_VERSION`] (`0.1.70`) receive the legacy answers
+//!   (`426 WORKFLOW.VERSION_RETIRED`, or `401 invalid_run_token` on
+//!   `next-step`/`respond`); versions at or above it receive
+//!   `426 PROTOCOL.UPDATE_REQUIRED` everywhere.
+//! - `TAMMA_BRAIN_MIN_DESKTOP_VERSION_START`: soft floor that refuses new
+//!   `POST /v1/workflows/start` requests with `426 PROTOCOL.UPDATE_REQUIRED`
+//!   while allowing existing runs (and idempotent start replays) to finish.
+//! - `TAMMA_BRAIN_DESKTOP_PAUSE_VERSION`: first Desktop version that can pause
+//!   a run for an update; versions `>= pause` and `< min_start` are also
+//!   refused with `426 PROTOCOL.UPDATE_REQUIRED` on `next-step`, `respond`,
+//!   and `continue` (while `cancel` stays allowed).
+//!
+//! Never logs or labels the client-supplied `User-Agent` value.
 
 use std::fmt;
 
@@ -22,6 +36,12 @@ const MAX_USER_AGENT_BYTES: usize = 256;
 
 /// Exact product token sent by Tamma Desktop (`User-Agent: tamma-desktop/<version>`).
 const DESKTOP_PRODUCT: &str = "tamma-desktop";
+
+/// First Tamma Desktop version that understands `426 PROTOCOL.UPDATE_REQUIRED`
+/// (shows "Update Tamma" and stops instead of retrying).
+pub const UPDATE_REQUIRED_CODE_VERSION: PlainVersion = PlainVersion::new(0, 1, 70);
+
+const UPDATE_MESSAGE: &str = "Update Tamma Desktop to keep using Tamma AI.";
 
 /// Plain `x.y.z` version (three non-negative integers, no pre-release or build
 /// metadata).
@@ -74,20 +94,22 @@ impl fmt::Display for PlainVersion {
     }
 }
 
-/// What the gate does for a matched `(method, route)` when the client is an
-/// old Tamma Desktop version.
+/// What the hard floor (`TAMMA_BRAIN_MIN_DESKTOP_VERSION`) does for a matched
+/// `(method, route)` when the client is an old Tamma Desktop version.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RoutePolicy {
     /// Never refused by the version gate.
     Allow,
-    /// Refused with 426 `WORKFLOW.VERSION_RETIRED`.
+    /// Refused with `426 WORKFLOW.VERSION_RETIRED` (below 0.1.70) or
+    /// `426 PROTOCOL.UPDATE_REQUIRED` (0.1.70 and newer).
     RefuseVersionRetired,
-    /// Refused with the exact `invalid_run_token` response (401).
+    /// Refused with `401 invalid_run_token` (below 0.1.70) or
+    /// `426 PROTOCOL.UPDATE_REQUIRED` (0.1.70 and newer).
     RefuseInvalidRunToken,
 }
 
-/// Classify every gateway route. Unknown routes and cleanup/ops/admin/webhook
-/// routes default to [`RoutePolicy::Allow`].
+/// Classify every gateway route for the hard floor. Unknown routes and
+/// cleanup/ops/admin/webhook routes default to [`RoutePolicy::Allow`].
 pub fn policy(method: &Method, path: &str) -> RoutePolicy {
     match (method, path) {
         (&Method::POST, "/v1/workflows/next-step" | "/v1/workflows/respond") => {
@@ -108,6 +130,24 @@ pub fn policy(method: &Method, path: &str) -> RoutePolicy {
         | (&Method::GET | &Method::HEAD, gh::PATH_EVENTS) => RoutePolicy::RefuseVersionRetired,
         _ => RoutePolicy::Allow,
     }
+}
+
+fn is_mid_run_pause_route(method: &Method, path: &str) -> bool {
+    matches!(
+        (method, path),
+        (
+            &Method::POST,
+            "/v1/workflows/next-step" | "/v1/workflows/respond" | "/v1/workflows/continue"
+        )
+    )
+}
+
+fn protocol_update_required() -> ApiError {
+    ApiError::new(
+        StatusCode::UPGRADE_REQUIRED,
+        ErrorCode::ProtocolUpdateRequired,
+        UPDATE_MESSAGE,
+    )
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -148,38 +188,56 @@ fn parse_user_agent(headers: &HeaderMap) -> AgentVersion {
     }
 }
 
-/// Route middleware enforcing `TAMMA_BRAIN_MIN_DESKTOP_VERSION` before body
-/// parsing, authentication, database/Redis access, or cell calls.
+/// Route middleware enforcing the hard floor (`TAMMA_BRAIN_MIN_DESKTOP_VERSION`)
+/// and mid-run pause (`TAMMA_BRAIN_DESKTOP_PAUSE_VERSION` with
+/// `TAMMA_BRAIN_MIN_DESKTOP_VERSION_START`) before body parsing,
+/// authentication, database/Redis access, or cell calls.
 pub async fn enforce(State(st): State<AppState>, req: Request, next: Next) -> Response {
-    let Some(min) = st.min_desktop_version else {
-        return next.run(req).await;
-    };
     let path = req
         .extensions()
         .get::<MatchedPath>()
         .map(|m| m.as_str())
         .unwrap_or_else(|| req.uri().path());
-    let route_policy = policy(req.method(), path);
-    if route_policy == RoutePolicy::Allow {
+    let hard_policy = policy(req.method(), path);
+    let check_hard = st.min_desktop_version.is_some() && hard_policy != RoutePolicy::Allow;
+    let check_pause = st.desktop_pause_version.is_some()
+        && st.min_desktop_version_start.is_some()
+        && is_mid_run_pause_route(req.method(), path);
+    if !check_hard && !check_pause {
         return next.run(req).await;
     }
     match parse_user_agent(req.headers()) {
-        AgentVersion::Desktop(v) if v < min => {
-            st.metrics.client_version(ClientVersionOutcome::Refused);
-            match route_policy {
-                RoutePolicy::RefuseInvalidRunToken => {
-                    ApiError::from(CoreError::InvalidRunToken).into_response()
+        AgentVersion::Desktop(v) => {
+            if check_hard && st.min_desktop_version.is_some_and(|min| v < min) {
+                st.metrics.client_version(ClientVersionOutcome::Refused);
+                if v >= UPDATE_REQUIRED_CODE_VERSION {
+                    return protocol_update_required().into_response();
                 }
-                RoutePolicy::RefuseVersionRetired => ApiError::new(
-                    StatusCode::UPGRADE_REQUIRED,
-                    ErrorCode::WorkflowVersionRetired,
-                    "Update Tamma Desktop to keep using Tamma AI.",
-                )
-                .into_response(),
-                RoutePolicy::Allow => unreachable!(),
+                return match hard_policy {
+                    RoutePolicy::RefuseInvalidRunToken => {
+                        ApiError::from(CoreError::InvalidRunToken).into_response()
+                    }
+                    RoutePolicy::RefuseVersionRetired => ApiError::new(
+                        StatusCode::UPGRADE_REQUIRED,
+                        ErrorCode::WorkflowVersionRetired,
+                        UPDATE_MESSAGE,
+                    )
+                    .into_response(),
+                    RoutePolicy::Allow => unreachable!(),
+                };
             }
+            if check_pause
+                && matches!(
+                    (st.desktop_pause_version, st.min_desktop_version_start),
+                    (Some(pause), Some(min_start)) if v >= pause && v < min_start
+                )
+            {
+                st.metrics.client_version(ClientVersionOutcome::Refused);
+                return protocol_update_required().into_response();
+            }
+            next.run(req).await
         }
-        AgentVersion::Desktop(_) | AgentVersion::OtherProduct => next.run(req).await,
+        AgentVersion::OtherProduct => next.run(req).await,
         AgentVersion::NoVersion => {
             st.metrics.client_version(ClientVersionOutcome::NoVersion);
             next.run(req).await
@@ -187,6 +245,36 @@ pub async fn enforce(State(st): State<AppState>, req: Request, next: Next) -> Re
         AgentVersion::Unreadable => {
             st.metrics.client_version(ClientVersionOutcome::Unreadable);
             next.run(req).await
+        }
+    }
+}
+
+/// Enforces `TAMMA_BRAIN_MIN_DESKTOP_VERSION_START` on a new
+/// `POST /v1/workflows/start` (called after the idempotency cache check so a
+/// retry of an already-started `client_request_id` still replays, and before
+/// any pool wait or cell work).
+pub fn check_start(st: &AppState, headers: &HeaderMap) -> Result<(), ApiError> {
+    let Some(min_start) = st.min_desktop_version_start else {
+        return Ok(());
+    };
+    let already_observed = st.min_desktop_version.is_some();
+    match parse_user_agent(headers) {
+        AgentVersion::Desktop(v) if v < min_start => {
+            st.metrics.client_version(ClientVersionOutcome::Refused);
+            Err(protocol_update_required())
+        }
+        AgentVersion::Desktop(_) | AgentVersion::OtherProduct => Ok(()),
+        AgentVersion::NoVersion => {
+            if !already_observed {
+                st.metrics.client_version(ClientVersionOutcome::NoVersion);
+            }
+            Ok(())
+        }
+        AgentVersion::Unreadable => {
+            if !already_observed {
+                st.metrics.client_version(ClientVersionOutcome::Unreadable);
+            }
+            Ok(())
         }
     }
 }
