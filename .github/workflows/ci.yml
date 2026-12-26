@@ -458,8 +458,8 @@ jobs:
   # upgrade-cell-pool.sh, PostgreSQL 16, shared Redis 7.4, real gateway, and
   # two pools of two cells each (live sha-6ddd6c0 -> next sha-7b9904a). Verifies
   # closed-pool 503 CELL.UNAVAILABLE + Retry-After on start, next-step, respond,
-  # continue, /active, and /open, TAMMA_BRAIN_CELL_RESUME_UNCLAIMED freeing a
-  # pre-move stuck run, continuing a waiting issue cycle and nested sub-flow,
+  # continue, /active, and /open, going on after an interrupted resume
+  # (TAMMA_BRAIN_CELL_RESUME_UNCLAIMED), a waiting issue cycle and a nested sub-flow,
   # failure at each step, lost-connection retry, restore, and reset_empty while
   # SaaS keeps working.
   cell-pool-move-rehearsal:

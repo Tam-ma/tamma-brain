@@ -220,13 +220,12 @@ echo ">>> [proof] Elsa.KeyValuePairs columns=${kv_cols} flow_index_row=${kv_has}
 [ "$kv_has" = "yes" ] || { echo "::error::flow index row missing in Elsa.KeyValuePairs" >&2; exit 1; }
 section_done "1. booted on main compose, applied new compose: all 4 container IDs unchanged, switch unset"
 
-# 2. Seed Desktop runs (step, question, stuck-mid-resume, fan-out issue cycle,
+# 2. Seed Desktop runs (step, question, an interrupted resume, fan-out issue cycle,
 #    nested sub-flow, plus restore set) & SaaS live probe.
 python3 tests/cell-upgrade/driver.py seed       "$GATEWAY_URL" "$KEY_DIR" "$RUNS_JSON"
-# Simulate a run stuck on old cells (6ddd6c0, pre-#916) by a kill mid-resume:
-# delete its bookmark row from Elsa.Bookmarks while WorkflowInstances stays Suspended.
-stuck_run_id="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["stuck_resume_run"]["run_id"])' "$RUNS_JSON")"
-deleted_bm="$(dc exec -T elsa-desktop-db psql -X -q -t -A -U elsa -d elsa -v run_id="$stuck_run_id" <<'SQL' | wc -l | tr -d ' '
+# An interrupted resume: delete its bookmark row from Elsa.Bookmarks while WorkflowInstances stays Suspended.
+resume_run_id="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["interrupted_resume_run"]["run_id"])' "$RUNS_JSON")"
+deleted_bm="$(dc exec -T elsa-desktop-db psql -X -q -t -A -U elsa -d elsa -v run_id="$resume_run_id" <<'SQL' | wc -l | tr -d ' '
 DELETE FROM "Elsa"."Bookmarks" b
 USING "Elsa"."WorkflowInstances" w
 WHERE b."WorkflowInstanceId" = w."Id"
@@ -234,10 +233,7 @@ WHERE b."WorkflowInstanceId" = w."Id"
 RETURNING b."Id";
 SQL
 )"
-[ "$deleted_bm" -ge 1 ] || { echo "::error::failed to delete bookmark row for stuck_resume_run" >&2; exit 1; }
-# Prove on OLD cells (6ddd6c0) before the move:
-#  - stuck_resume_run fails with 409 (bookmark_claimed)
-#  - fanout_cycle_run /continue fails with 502 (pre-#908)
+[ "$deleted_bm" -ge 1 ] || { echo "::error::failed to delete bookmark row for interrupted_resume_run" >&2; exit 1; }
 finished_run_id="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["finished_run"]["run_id"])' "$RUNS_JSON")"
 pre_fin_row="$(dc exec -T elsa-desktop-db psql -X -q -t -A -U elsa -d elsa -v run_id="$finished_run_id" <<'SQL'
 SELECT COUNT(*) || '|' || COALESCE(MIN("Id"), '') || '|' || COALESCE(MIN("Status"), '') || '|' || COALESCE(MIN("FinishedAt"::text), '')
@@ -248,7 +244,7 @@ SQL
   || { echo "::error::unexpected pre-move finished_run DB row: ${pre_fin_row}" >&2; exit 1; }
 python3 tests/cell-upgrade/driver.py verify-before-move "$GATEWAY_URL" "$KEY_DIR" "$RUNS_JSON"
 python3 tests/cell-upgrade/driver.py check-saas         "$GATEWAY_URL" "$KEY_DIR" "$RUNS_JSON"
-section_done "2. seeded desktop runs (incl. stuck-resume, fanout cycle, nested sub-flow), verified 409/502 on old cells & SaaS probe"
+section_done "2. seeded desktop runs (incl. interrupted resume, fanout cycle, nested sub-flow), verified baseline responses & SaaS probe"
 
 # Run the REAL workflow wrapper (invoke-pool-move.sh -> ssh/scp stand-in ->
 # run-pool-move-remote.sh -> upgrade-cell-pool.sh).

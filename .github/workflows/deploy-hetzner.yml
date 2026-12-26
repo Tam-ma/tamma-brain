@@ -379,8 +379,16 @@ jobs:
           REMOTE_PREFLIGHT
 
           # Optional GHCR auth for private images (e.g. tamma-elsa) over stdin.
+          # A restore goes on without it: its image is normally on the host already, and
+          # run-pool-move-remote.sh stops before touching the pool if it is not.
           if [ -n "$GHCR_PULL_TOKEN" ]; then
-            printf '%s' "$GHCR_PULL_TOKEN" | ssh "${SSH_OPTS[@]}" "$TARGET" "docker login ghcr.io -u '$GHCR_PULL_USER' --password-stdin >/dev/null"
+            if ! printf '%s' "$GHCR_PULL_TOKEN" | ssh "${SSH_OPTS[@]}" "$TARGET" "docker login ghcr.io -u '$GHCR_PULL_USER' --password-stdin >/dev/null"; then
+              if [ "$POOL_UPGRADE_ACTION" != "restore" ]; then
+                echo "::error title=Registry login::Could not log in to ghcr.io on the host."
+                exit 1
+              fi
+              echo "::warning title=Registry login::Could not log in to ghcr.io on the host; the restore goes on with the image on the host."
+            fi
           fi
 
           # Whole-pool move / restore / reset_empty path (workflow_dispatch only):
@@ -934,8 +942,11 @@ jobs:
             rem=$(( report_deadline - SECONDS ))
             pool_to="$UNEXPECTED_RUNS_PER_POOL"
             if [ "$rem" -lt "$pool_to" ]; then pool_to="$rem"; fi
-            # Require ConnectTimeout + remote_to + kill-after (2s) < pool_to so
-            # the remote process always releases deploy.lock before the runner gives up.
+            # The remote side gets the absolute time at which it must be gone, one
+            # second before the runner gives up. It works out what is left when it
+            # really starts (kill-after included), and does not take deploy.lock when
+            # nothing is left. ConnectTimeout + remote_to + kill-after (2s) < pool_to
+            # stays the upper bound, whatever the host's clock says.
             if [ "$pool_to" -lt 6 ]; then
               echo "unexpected runs (non-brain): $pool unknown"
               echo "unexpected runs (disabled-brain): $pool unknown"
@@ -944,11 +955,11 @@ jobs:
             ssh_ct=5
             if [ "$pool_to" -lt 10 ]; then ssh_ct=2; fi
             remote_to=$(( pool_to - ssh_ct - 3 ))
-            inner_to=$(( remote_to > 3 ? remote_to - 2 : 1 ))
+            expires_at=$(( $(date +%s) + pool_to - 1 ))
             rc=0
             out=""
             out="$(timeout --kill-after=5s "${pool_to}s" ssh -o ConnectTimeout="${ssh_ct}" "${SSH_OPTS[@]}" "$TARGET" \
-              "timeout --kill-after=2s ${remote_to}s bash -c 'cd /opt/tamma-brain/deploy && mkdir -p /opt/tamma-brain/upgrade-state && chmod 700 /opt/tamma-brain/upgrade-state && exec 9>/opt/tamma-brain/upgrade-state/deploy.lock && flock -n 9 || exit 75; [ ! -e \"/opt/tamma-brain/upgrade-state/move-\$1.env\" ] || exit 75; UNEXPECTED_RUNS_TIMEOUT=\"\$2\" bash -s -- docker-compose.cells.yml \"\$1\" 9>&-' _ '$pool' '${inner_to}s'" \
+              "left=\$(( ${expires_at} - \$(date +%s) - 2 )); if [ \$left -gt ${remote_to} ]; then left=${remote_to}; fi; [ \$left -ge 1 ] || exit 75; inner=1; if [ \$left -gt 3 ]; then inner=\$(( left - 2 )); fi; exec timeout --kill-after=2s \${left}s bash -c 'cd /opt/tamma-brain/deploy && mkdir -p /opt/tamma-brain/upgrade-state && chmod 700 /opt/tamma-brain/upgrade-state && exec 9>/opt/tamma-brain/upgrade-state/deploy.lock && flock -n 9 || exit 75; [ ! -e \"/opt/tamma-brain/upgrade-state/move-\$1.env\" ] || exit 75; UNEXPECTED_RUNS_TIMEOUT=\"\$2\" bash -s -- docker-compose.cells.yml \"\$1\" 9>&-' _ '$pool' \${inner}s" \
               < deploy/hetzner/unexpected-runs.sh 2>/dev/null)" || rc=$?
             POOL="$pool" SSH_RC="$rc" UNEXP_OUT="$out" UNEXP_SRC="deploy/hetzner/unexpected-runs.sh" python3 - <<'PY' || {
           import os, re, sys

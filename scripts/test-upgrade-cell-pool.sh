@@ -163,6 +163,28 @@ run_p6 "quote in GHCR_PULL_USER rejected" 1 "::error::GHCR_PULL_USER" GHCR_PULL_
 run_p6 "quote in GITHUB_RUN_ID rejected" 1 "::error::GITHUB_RUN_ID" GITHUB_RUN_ID="123';id"
 run_p6 "quote in GITHUB_RUN_ATTEMPT rejected" 1 "::error::GITHUB_RUN_ATTEMPT" GITHUB_RUN_ATTEMPT="1';id"
 
+# Registry login: a restore goes on without it, everything else stops.
+login_block="$(awk '
+  /^          if \[ -n "\$GHCR_PULL_TOKEN" \]; then$/ { on = 1 }
+  on { print substr($0, 11) }
+  on && /^          fi$/ { exit }
+' "$wf")"
+grep -q 'docker login ghcr.io' <<<"$login_block" || fail "could not extract the registry login block"
+run_login() {
+  local want_rc="$1" want_out="$2" login_rc="$3" action="$4" out="" rc=0
+  out="$(LOGIN_RC="$login_rc" GHCR_PULL_TOKEN=tok GHCR_PULL_USER=octocat TARGET=u@h POOL_UPGRADE_ACTION="$action" \
+    bash -euo pipefail -c 'ssh() { cat >/dev/null; return "$LOGIN_RC"; }; SSH_OPTS=(-o BatchMode=yes); '"$login_block"'
+echo reached-the-move' 2>&1)" || rc=$?
+  [ "$rc" -eq "$want_rc" ] || fail "registry login ($action, login rc=$login_rc): rc=$rc, want $want_rc ($out)"
+  grep -q "$want_out" <<<"$out" || fail "registry login ($action, login rc=$login_rc): missing [$want_out] in [$out]"
+  if grep -q 'tok' <<<"$out"; then fail "registry login printed the token"; fi
+}
+run_login 0 reached-the-move 0 upgrade
+run_login 0 reached-the-move 1 restore
+run_login 1 '::error title=Registry login::' 1 upgrade
+run_login 1 '::error title=Registry login::' 1 reset_empty
+run_login 1 '::error title=Registry login::' 1 ''
+
 # 3. apply-pool-pins.sh: unfinished move, one-off tag keeps pin, saved var clears pin
 mkdir -p "$stub/pins/state"
 cat > "$stub/pins/old.env" <<'ENV'

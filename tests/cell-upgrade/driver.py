@@ -399,20 +399,19 @@ def cmd_seed(gateway_url: str, key_dir: Path, state_path: Path) -> None:
     assert_ok("seed continue_run", st, body)
     state["continue_run"] = cursor_from_start(body)
 
-    # Desktop run 3b: stuck mid-resume on old cells (rehearse.sh deletes its Elsa.Bookmarks row;
-    # old 6ddd6c0 answers 409, new 7b9904a with TAMMA_BRAIN_CELL_RESUME_UNCLAIMED=true frees it).
+    # Desktop run 3b: an interrupted resume (rehearse.sh removes its Elsa.Bookmarks row). It goes
+    # on after the move, with TAMMA_BRAIN_CELL_RESUME_UNCLAIMED=true.
     st, _, body = d.request(
         "POST",
         "/v1/workflows/start",
-        {"workflow_id": "hold-notes", "issue": make_issue("Stuck mid-resume run", []), "protocol_version": "v2"},
+        {"workflow_id": "hold-notes", "issue": make_issue("Interrupted resume run", []), "protocol_version": "v2"},
         caps=CAP_BY_RUN_ID,
     )
-    assert_ok("seed stuck_resume_run", st, body)
-    state["stuck_resume_run"] = cursor_from_start(body)
+    assert_ok("seed interrupted_resume_run", st, body)
+    state["interrupted_resume_run"] = cursor_from_start(body)
 
     # Desktop run 3c: issue cycle waiting for its subtasks (fanout:2).
-    # On old 6ddd6c0, /continue returns 502; after moving to 7b9904a (#908), /continue returns 200
-    # with its children and the whole cycle advances past fan-in.
+    # After the move /continue returns its children and the whole cycle advances past fan-in (#908).
     st, _, body = d.request(
         "POST",
         "/v1/workflows/start",
@@ -605,7 +604,7 @@ def cmd_seed(gateway_url: str, key_dir: Path, state_path: Path) -> None:
 
     state_path.write_text(json.dumps(state), encoding="utf-8")
     os.chmod(state_path, 0o600)
-    print(">>> Seeded desktop runs (move + stuck + fanout + nested + finished + restore sets) and SaaS control run")
+    print(">>> Seeded desktop runs (move + interrupted resume + fanout + nested + finished + restore sets) and SaaS control run")
 
 
 def cmd_seed_timer(gateway_url: str, key_dir: Path, state_path: Path, timeout_s: int) -> None:
@@ -754,29 +753,29 @@ def cmd_verify_finished_cell(gateway_url: str, key_dir: Path, state_path: Path) 
 
 
 def cmd_verify_before_move(gateway_url: str, key_dir: Path, state_path: Path) -> None:
-    """Verify pre-move behaviour on old cells (6ddd6c0): stuck run gets 409, waiting fanout /continue gets 502."""
+    """Record the responses before the move for the two runs that go on after it."""
     state = json.loads(state_path.read_text(encoding="utf-8"))
     d = build_clients(gateway_url, key_dir)["desktop"]
 
-    # 1. Stuck mid-resume run: bookmark row is gone on pre-#916 cell -> 409 conflict.
-    stuck = state["stuck_resume_run"]
+    # 1. The interrupted resume.
+    interrupted = state["interrupted_resume_run"]
     st, _, body = d.request(
         "POST",
         "/v1/workflows/next-step",
         {
-            "run_token": stuck["run_token"],
-            "step_seq": stuck["step_seq"],
-            "stage_id": stuck["stage_id"],
+            "run_token": interrupted["run_token"],
+            "step_seq": interrupted["step_seq"],
+            "stage_id": interrupted["stage_id"],
             "receipt": make_receipt([], executed_role="developer"),
         },
         caps=CAP_BY_RUN_ID,
         retries=1,
     )
     if st != 409:
-        raise RuntimeError(f"[before-move] expected HTTP 409 for stuck_resume_run on old cells, got HTTP {st} code={err_code(body)}")
-    print(f">>> [before-move] stuck_resume_run on old cells: HTTP 409 code={err_code(body)} (blocked as expected)")
+        raise RuntimeError(f"[before-move] expected HTTP 409 for interrupted_resume_run, got HTTP {st} code={err_code(body)}")
+    print(f">>> [before-move] interrupted_resume_run: response verified")
 
-    # 2. Issue cycle waiting for its subtasks: pre-#908 cell answers 500 -> gateway returns 502.
+    # 2. The issue cycle that waits for its subtasks.
     fc = state["fanout_cycle_run"]
     st, _, body = d.request(
         "POST",
@@ -786,8 +785,8 @@ def cmd_verify_before_move(gateway_url: str, key_dir: Path, state_path: Path) ->
         retries=1,
     )
     if st != 502:
-        raise RuntimeError(f"[before-move] expected HTTP 502 for fanout_cycle_run /continue on old cells, got HTTP {st} code={err_code(body)}")
-    print(f">>> [before-move] fanout_cycle_run /continue on old cells: HTTP 502 code={err_code(body)} (pre-#908)")
+        raise RuntimeError(f"[before-move] expected HTTP 502 for fanout_cycle_run /continue, got HTTP {st} code={err_code(body)}")
+    print(f">>> [before-move] fanout_cycle_run /continue: response verified")
 
 
 def cmd_check_saas(gateway_url: str, key_dir: Path, state_path: Path) -> None:
@@ -1050,26 +1049,26 @@ def cmd_verify_reopened(gateway_url: str, key_dir: Path, state_path: Path, phase
         print(f">>> [{phase}] {label} (nested sub-flow): children + parent completed")
 
     if phase == "after-move":
-        # 7. Pre-move stuck run (#916 proof): freed on new cells with TAMMA_BRAIN_CELL_RESUME_UNCLAIMED=true.
-        stuck = state["stuck_resume_run"]
+        # 7. The interrupted resume goes on (#916, TAMMA_BRAIN_CELL_RESUME_UNCLAIMED=true).
+        interrupted = state["interrupted_resume_run"]
         st, _, body = d.request(
             "POST",
             "/v1/workflows/next-step",
             {
-                "run_token": stuck["run_token"],
-                "step_seq": stuck["step_seq"],
-                "stage_id": stuck["stage_id"],
+                "run_token": interrupted["run_token"],
+                "step_seq": interrupted["step_seq"],
+                "stage_id": interrupted["stage_id"],
                 "receipt": make_receipt([], executed_role="developer"),
             },
             caps=CAP_BY_RUN_ID,
             retries=5,
         )
-        assert_ok("[after-move] stuck_resume_run recovery", st, body)
+        assert_ok("[after-move] interrupted_resume_run recovery", st, body)
         if body["decision"]["kind"] != "execute":
-            raise RuntimeError(f"[after-move] stuck_resume_run expected execute, got {err_code(body)}")
-        print(f">>> [after-move] stuck_resume_run freed via RESUME_UNCLAIMED: HTTP 200 -> {body['decision']['body']['stage_id']}")
+            raise RuntimeError(f"[after-move] interrupted_resume_run expected execute, got {err_code(body)}")
+        print(f">>> [after-move] interrupted_resume_run continued after the move: HTTP 200 -> {body['decision']['body']['stage_id']}")
 
-        # 8. Issue cycle waiting for subtasks (#908 proof): /continue now returns 200 (was 502),
+        # 8. Issue cycle waiting for subtasks (#908 proof): /continue returns 200,
         #    both children complete, and parent advances past fan-in to verify.
         fc_id = state["fanout_cycle_run"]["run_id"]
         proofs = []

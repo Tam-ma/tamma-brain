@@ -329,7 +329,7 @@ grep -qF 'timeout --kill-after=5s' <<<"$wf_block" \
   || fail "extracted workflow block missing per-pool hard timeout"
 grep -qF 'flock -n 9' <<<"$wf_block" \
   || fail "extracted workflow block missing non-blocking deploy.lock check"
-grep -qF 'timeout --kill-after=2s ${remote_to}s bash -c' <<<"$wf_block" \
+grep -qF 'exec timeout --kill-after=2s \${left}s bash -c' <<<"$wf_block" \
   || fail "extracted workflow block missing remote timeout wrapping deploy.lock"
 grep -qF -- '-o ConnectTimeout=' <<<"$wf_block" \
   || fail "extracted workflow block missing per-call SSH ConnectTimeout bounded under pool_to"
@@ -375,20 +375,22 @@ esac
 printf '%s\n' "$pool" >> "$STUB_DIR/wf-ssh-pools"
 case "${WF_SSH_MODE}" in
   slow-connect-lock)
-    # Simulate a slow SSH connection (2s) followed by a remote process that
-    # holds deploy.lock, ignores SIGTERM, and runs under the remote timeout
-    # parsed from the actual command string.
+    # The remote command really starts only after SLOW_START seconds, on its own
+    # (the host does not notice that the runner is gone). The command's own part up
+    # to `exec timeout` runs as written; what it starts holds the lock and ignores
+    # SIGTERM. slow-remote.log says when it took the lock and when it was gone.
     cat >/dev/null
-    sleep 2
-    rto="$(sed -nE 's/.*timeout --kill-after=2s ([0-9]+)s bash.*/\1/p' <<<"$cmd" | head -n1)"
-    [ -n "$rto" ] || exit 2
-    exec "$STUB_DIR/wf-bin/timeout" --kill-after=2s "${rto}s" bash -c '
-      exec 9>"$1"
-      python3 -c "import fcntl; fcntl.flock(9, fcntl.LOCK_EX | fcntl.LOCK_NB)" 9>&9
-      ( trap "" TERM; sleep 30 ) 9>&- &
-      trap "" TERM
-      sleep 30
-    ' _ "$STUB_DIR/slow-deploy.lock"
+    head_part="${cmd%%bash -c *}"
+    [ "$head_part" != "$cmd" ] || exit 2
+    (
+      sleep "${SLOW_START:-2}"
+      rc=0
+      bash -c "PATH=\"$STUB_DIR/wf-bin:\$PATH\"; ${head_part}bash \"$STUB_DIR/slow-holder.sh\"" || rc=$?
+      echo "gone $(date +%s) rc=$rc" >> "$STUB_DIR/slow-remote.log"
+    ) </dev/null >/dev/null 2>&1 &
+    if [ "${SLOW_START:-2}" -gt 2 ]; then exec sleep 30; fi
+    wait
+    exit 137
     ;;
   real-script)
     # Run the streamed script from stdin against our stub docker & .env!
@@ -456,6 +458,14 @@ case "${WF_SSH_MODE}" in
 esac
 WFSSH
 chmod +x "$stub/wf-bin/ssh"
+cat > "$stub/slow-holder.sh" <<'HOLDER'
+exec 9>"$STUB_DIR/slow-deploy.lock"
+python3 -c "import fcntl; fcntl.flock(9, fcntl.LOCK_EX | fcntl.LOCK_NB)" 9>&9
+echo "locked $(date +%s)" >> "$STUB_DIR/slow-remote.log"
+( trap "" TERM; exec sleep 8 ) 9>&- &
+trap "" TERM
+sleep 30
+HOLDER
 
 run_wf_case() {
   local label="$1" mode="$2" want="$3"
@@ -536,6 +546,7 @@ fi
 # with pool_to=6s: ConnectTimeout=2 + remote_to=1 + kill_after=2 = 5s < 6s, so remote kills &
 # releases deploy.lock strictly before runner SSH timeout, and block exits 0!
 : > "$stub/slow-deploy.lock"
+: > "$stub/slow-remote.log"
 run_wf_case "slow SSH connection releases deploy.lock before runner timeout" slow-connect-lock "$UNKNOWN_BOTH" \
   CELLS="desktop-cell-1=desktop desktop-cell-2=desktop" UNEXPECTED_RUNS_SSH_TIMEOUT=6s UNEXPECTED_RUNS_BUDGET=20
 grep -q -- '-o ConnectTimeout=2 -o BatchMode=yes -o ConnectTimeout=15' "$stub/wf-ssh-argv" \
@@ -543,6 +554,15 @@ grep -q -- '-o ConnectTimeout=2 -o BatchMode=yes -o ConnectTimeout=15' "$stub/wf
 if ! python3 -c 'import fcntl, sys; fd=open(sys.argv[1],"r+"); fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)' "$stub/slow-deploy.lock" 2>/dev/null; then
   fail "[wf] deploy.lock remained held after slow SSH connection timed out!"
 fi
+grep -q '^locked ' "$stub/slow-remote.log" || fail "[wf] slow connection case never held the lock (it proves nothing)"
+# A remote command that starts later than ConnectTimeout allows for (login, a busy host)
+# finds its time over: it never takes the lock, also not after the runner has gone.
+: > "$stub/slow-remote.log"
+run_wf_case "remote command starts too late: lock never taken" slow-connect-lock "$UNKNOWN_BOTH" \
+  CELLS="desktop-cell-1=desktop desktop-cell-2=desktop" UNEXPECTED_RUNS_SSH_TIMEOUT=6s UNEXPECTED_RUNS_BUDGET=20 SLOW_START=5
+for _ in $(seq 1 20); do grep -q '^gone ' "$stub/slow-remote.log" && break; sleep 0.5; done
+grep -q '^gone [0-9]* rc=75$' "$stub/slow-remote.log" || fail "[wf] late remote command did not refuse: $(cat "$stub/slow-remote.log")"
+if grep -q '^locked ' "$stub/slow-remote.log"; then fail "[wf] late remote command took deploy.lock"; fi
 
 # Point 4: hanging remote query holding deploy.lock MUST be killed by the remote timeout
 # (shorter than the runner SSH limit) and MUST NOT leave deploy.lock held!
