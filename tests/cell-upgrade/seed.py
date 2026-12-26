@@ -2087,7 +2087,7 @@ def cmd_self_test(repo_root: Path, relay_bin: str | None = None) -> None:
             f"seed.py:865 leaked status/sub_status: {exc!r}"
         )
 
-    # 7d) M9: sentinel tests over all response/DB failure paths in seed.py and driver.py.
+    # 7d) M9: sentinel tests over all response/DB/store failure paths in seed.py and driver.py.
     for fn, args, sentinel in [
         (decode_workflow_data, ("{}", "SECRET_ALGO_DEC_M9"), "SECRET_ALGO_DEC_M9"),
         (encode_workflow_data, ("{}", "SECRET_ALGO_ENC_M9"), "SECRET_ALGO_ENC_M9"),
@@ -2101,19 +2101,17 @@ def cmd_self_test(repo_root: Path, relay_bin: str | None = None) -> None:
             extract_template_ids,
             (
                 {
-                    "workflow_instance": {
-                        "Id": "aaaaaaaaaaaa1111",
-                        "CorrelationId": "bbbbbbbbbbbb2222",
-                        "ParentWorkflowInstanceId": None,
-                        "DataCompressionAlgorithm": "None",
-                        "Data": "{}",
-                        "Status": "SECRET_OPEN_ST_M9",
-                        "SubStatus": "SECRET_OPEN_SUB_M9",
-                    },
-                    "bookmarks": [],
-                    "activities": [],
-                    "logs": [],
+                    "Id": "aaaaaaaaaaaa1111",
+                    "CorrelationId": "bbbbbbbbbbbb2222",
+                    "ParentWorkflowInstanceId": None,
+                    "DataCompressionAlgorithm": "None",
+                    "Data": "{}",
+                    "Status": "SECRET_OPEN_ST_M9",
+                    "SubStatus": "SECRET_OPEN_SUB_M9",
                 },
+                [],
+                [],
+                [],
                 True,
             ),
             "SECRET_OPEN_ST_M9",
@@ -2122,19 +2120,17 @@ def cmd_self_test(repo_root: Path, relay_bin: str | None = None) -> None:
             extract_template_ids,
             (
                 {
-                    "workflow_instance": {
-                        "Id": "aaaaaaaaaaaa1111",
-                        "CorrelationId": "bbbbbbbbbbbb2222",
-                        "ParentWorkflowInstanceId": None,
-                        "DataCompressionAlgorithm": "None",
-                        "Data": "{}",
-                        "Status": "SECRET_FIN_ST_M9",
-                        "SubStatus": "Finished",
-                    },
-                    "bookmarks": [],
-                    "activities": [],
-                    "logs": [],
+                    "Id": "aaaaaaaaaaaa1111",
+                    "CorrelationId": "bbbbbbbbbbbb2222",
+                    "ParentWorkflowInstanceId": None,
+                    "DataCompressionAlgorithm": "None",
+                    "Data": "{}",
+                    "Status": "SECRET_FIN_ST_M9",
+                    "SubStatus": "Finished",
                 },
+                [],
+                [],
+                [],
                 False,
             ),
             "SECRET_FIN_ST_M9",
@@ -2161,6 +2157,64 @@ def cmd_self_test(repo_root: Path, relay_bin: str | None = None) -> None:
         except RuntimeError as exc:
             assert sentinel not in str(exc), f"M9: {fn.__name__} leaked {sentinel}: {exc!r}"
             assert "SECRET_OPEN_SUB_M9" not in str(exc), f"M9: leaked SubStatus: {exc!r}"
+
+    # M9: verify_built_store schema/target/channel/seq sentinels
+    with tempfile.TemporaryDirectory(prefix="rehearsal-m9-store-") as m9s_tmp:
+        m9s_dir = Path(m9s_tmp)
+        (m9s_dir / "production").mkdir()
+        pad = "x" * MIN_ENVELOPE_BYTES
+
+        def _b64u_json(obj: dict[str, Any]) -> str:
+            return base64.urlsafe_b64encode(json.dumps(obj).encode("utf-8")).decode("ascii").rstrip("=")
+
+        for env_obj, sentinel in [
+            ({"schema": "SECRET_ENV_SCHEMA_M9", "pad": pad}, "SECRET_ENV_SCHEMA_M9"),
+            (
+                {
+                    "schema": "tamma.signed-flow-index.v1",
+                    "payload": _b64u_json({"schema": "SECRET_IDX_SCHEMA_M9", "pad": pad}),
+                },
+                "SECRET_IDX_SCHEMA_M9",
+            ),
+            (
+                {
+                    "schema": "tamma.signed-flow-index.v1",
+                    "payload": _b64u_json(
+                        {
+                            "schema": "tamma.flow-index.v1",
+                            "target": "SECRET_TGT_M9",
+                            "channel": "SECRET_CHAN_M9",
+                            "seq": 1,
+                            "pad": pad,
+                        }
+                    ),
+                },
+                "SECRET_TGT_M9",
+            ),
+            (
+                {
+                    "schema": "tamma.signed-flow-index.v1",
+                    "payload": _b64u_json(
+                        {
+                            "schema": "tamma.flow-index.v1",
+                            "target": "brain",
+                            "channel": "production",
+                            "seq": "SECRET_SEQ_M9",
+                            "pad": pad,
+                        }
+                    ),
+                },
+                "SECRET_SEQ_M9",
+            ),
+        ]:
+            (m9s_dir / "production" / "index.json").write_text(json.dumps(env_obj), encoding="utf-8")
+            try:
+                verify_built_store(m9s_dir, "production")
+                raise AssertionError(f"M9: verify_built_store did not fail for {sentinel}")
+            except RuntimeError as exc:
+                assert sentinel not in str(exc) and "SECRET_CHAN_M9" not in str(exc), (
+                    f"M9: verify_built_store leaked sentinel: {exc!r}"
+                )
 
     # M9: cmd_seed_timer expires_at_ms & cmd_verify_reopened /continue outcome sentinels
     with tempfile.TemporaryDirectory(prefix="rehearsal-m9-") as m9_tmp:
