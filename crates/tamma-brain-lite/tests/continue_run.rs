@@ -21,7 +21,7 @@ fn goes_on(s: &Seat<'_>, run_id: &str) -> (Cursor, Value) {
     assert_eq!(r.status, 200, "{}", r.body);
     assert_eq!(r.body["outcome"], "continued", "{}", r.body);
     assert_eq!(r.body["run_id"], run_id);
-    let next = r.body["next"].clone();
+    let next = r.body["next"].to_value();
     (cursor(&next["run_token"], &next["decision"]["body"]), next)
 }
 
@@ -75,7 +75,7 @@ fn at_children(s: &Seat<'_>) -> (String, Cursor, Vec<(String, Cursor)>) {
         (kind, r) = run.step(s, receipt(&["plan"]));
     }
     assert_eq!(kind, "spawn_sub_workflows", "{}", r.body);
-    (id, run, children(&r.body))
+    (id, run, children(&r.body.to_value()))
 }
 
 fn children(answer: &Value) -> Vec<(String, Cursor)> {
@@ -332,7 +332,7 @@ fn a_parent_and_its_parts_go_on() {
     assert_eq!(states[0].get("completion_proof"), None);
     assert_eq!(states[1]["outcome"], "completed");
     // What the first computer lost with the part's last answer.
-    proofs[0].1 = states[1]["completion_proof"].clone();
+    proofs[0].1 = Body::from(states[1]["completion_proof"].clone());
 
     // The part's older token stopped with the parent's.
     let answer = |token: &Value| json!({"run_token": token, "wait_id": wait, "choice": "retry", "answered_by": "user"});

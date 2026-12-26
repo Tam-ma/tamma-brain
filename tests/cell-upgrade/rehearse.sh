@@ -378,8 +378,98 @@ kill_pg_at() {
     sleep 0.2
   done
   [ "$alive" -eq 0 ] || { echo "::error::process group ${pgid} still has live processes after kill at '${point}'" >&2; exit 1; }
-  flock -n "${STATE_DIR}/deploy.lock" true \
-    || { echo "::error::deploy.lock still held after killing process group at '${point}'" >&2; exit 1; }
+
+  # Verify deploy.lock release. At kill points where a bounded command runs under GNU timeout
+  # with FD 9 kept on purpose (during_stop: compose stop; during_load: pg_restore), GNU timeout
+  # puts that command in its own process group so it survives -PGID kill until it finishes or
+  # hits its timeout + -k deadline. Verify ONLY that bounded command holds the lock, that a
+  # concurrent move and restore are refused in the meantime, and that the lock frees in time.
+  local allowed_kind="" lock_deadline_s=0
+  case "$point" in
+    during_stop) allowed_kind="stop"; lock_deadline_s=$(( ${STOP_TIMEOUT:-60} + 60 + 10 )) ;;
+    during_load) allowed_kind="load"; lock_deadline_s=$(( ${DUMP_TIMEOUT:-300} + 30 + 10 )) ;;
+  esac
+  if ! flock -n "${STATE_DIR}/deploy.lock" true 2>/dev/null; then
+    local holders_out="" holders_rc=0
+    holders_out="$(python3 - "${STATE_DIR}/deploy.lock" "$allowed_kind" <<'PY'
+import os, sys
+lock_path = os.path.realpath(sys.argv[1])
+allowed = sys.argv[2]
+lock_st = os.stat(lock_path)
+my_pid = os.getpid()
+holders = []
+if os.path.isdir("/proc"):
+    for name in os.listdir("/proc"):
+        if not name.isdigit():
+            continue
+        pid = int(name)
+        if pid == my_pid:
+            continue
+        fd_dir = f"/proc/{pid}/fd"
+        try:
+            fds = os.listdir(fd_dir)
+        except OSError:
+            continue
+        holds = False
+        for fd in fds:
+            try:
+                st = os.stat(f"{fd_dir}/{fd}")
+                if st.st_ino == lock_st.st_ino and st.st_dev == lock_st.st_dev:
+                    holds = True
+                    break
+            except OSError:
+                continue
+        if holds:
+            try:
+                cmd = open(f"/proc/{pid}/cmdline", "rb").read().replace(b"\x00", b" ").decode("utf-8", "replace").strip()
+            except OSError:
+                cmd = "<exited>"
+            holders.append((pid, cmd))
+if not holders:
+    print("holders=none")
+    sys.exit(0)
+bad = []
+for pid, cmd in holders:
+    ok = False
+    if allowed == "stop":
+        ok = ("timeout" in cmd and "stop" in cmd) or ("docker" in cmd and "stop" in cmd)
+    elif allowed == "load":
+        ok = ("timeout" in cmd and "pg_restore" in cmd) or ("docker" in cmd and "pg_restore" in cmd)
+    if not ok:
+        bad.append(f"{pid}:{cmd}")
+    print(f"holder pid={pid} cmd={cmd}")
+if bad:
+    print("unexpected=" + "; ".join(bad))
+    sys.exit(2)
+PY
+)" || holders_rc=$?
+    if [ -z "$allowed_kind" ] || [ "$holders_rc" -ne 0 ]; then
+      echo "::error::deploy.lock held by unexpected process after killing process group at '${point}': ${holders_out}" >&2
+      exit 1
+    fi
+    # While the surviving bounded command holds deploy.lock, a second move AND a restore must be refused.
+    if ! flock -n "${STATE_DIR}/deploy.lock" true 2>/dev/null; then
+      local c_upg_rc=0 c_rest_rc=0
+      RUN_ATTEMPT=2 run_wrapper "$op_id" upgrade "$tag" 0 >/dev/null 2>&1 || c_upg_rc=$?
+      [ "$c_upg_rc" -ne 0 ] || { echo "::error::concurrent upgrade was allowed while surviving ${allowed_kind} held deploy.lock at '${point}'" >&2; exit 1; }
+      if ! flock -n "${STATE_DIR}/deploy.lock" true 2>/dev/null; then
+        RESTORE_MOVE_ID="$op_id" run_wrapper "${op_id}-lock-rest" restore "" 0 >/dev/null 2>&1 || c_rest_rc=$?
+        [ "$c_rest_rc" -ne 0 ] || { echo "::error::concurrent restore was allowed while surviving ${allowed_kind} held deploy.lock at '${point}'" >&2; exit 1; }
+      fi
+    fi
+    local lock_t0=$SECONDS lock_freed=0
+    while [ $((SECONDS - lock_t0)) -le "$lock_deadline_s" ]; do
+      if flock -n "${STATE_DIR}/deploy.lock" true 2>/dev/null; then
+        lock_freed=1; break
+      fi
+      sleep 0.2
+    done
+    if [ "$lock_freed" -ne 1 ]; then
+      echo "::error::deploy.lock remained held past ${lock_deadline_s}s limit at '${point}' (${holders_out})" >&2
+      exit 1
+    fi
+    echo ">>> [kill_pg_at:${point}] surviving bounded ${allowed_kind} held deploy.lock, refused concurrent upgrade/restore, released in $((SECONDS - lock_t0))s (limit ${lock_deadline_s}s)"
+  fi
   if [ "$pool" = "desktop" ]; then
     python3 tests/cell-upgrade/driver.py check-saas "$GATEWAY_URL" "$KEY_DIR" "$RUNS_JSON"
   fi
@@ -401,6 +491,18 @@ assert_went_back() {
       || { echo "::error::${what}: ${c} runs image ${got_img}, want ${want_img_id}" >&2; exit 1; }
   done
   python3 tests/cell-upgrade/driver.py check-pool-open "$GATEWAY_URL" "$KEY_DIR"
+}
+
+# Terminate a cell container with SIGKILL directly (never SIGTERM) and assert exit code 137.
+kill_cell_unclean() {
+  local svc="$1" cid st
+  cid="$(dc ps -q "$svc" | head -n1)"
+  [ -n "$cid" ] || { echo "::error::kill_cell_unclean: ${svc} is not running" >&2; exit 1; }
+  docker kill -s KILL "$cid" >/dev/null
+  docker wait "$cid" >/dev/null
+  st="$(docker inspect --format '{{.State.Status}} {{.State.ExitCode}}' "$cid")"
+  [ "$st" = "exited 137" ] \
+    || { echo "::error::kill_cell_unclean: ${svc} ended as '${st}', want 'exited 137'" >&2; exit 1; }
 }
 
 # 3. Point 6: Named unfinished-move restore drills (OLD -> NEW interrupted BEFORE reopening,
@@ -468,10 +570,17 @@ section_done "3d. restore finished on real backup (${OLD_TAG}), saved runs advan
 #     fails with unclean_stop before any new cell starts, and proves by image ID that
 #     both cells run OLD_IMAGE again (distinct from NEW_IMAGE).
 kill_pg_at "after_one_offline" "rehearsal-unclean-old-to-new" upgrade "$NEW_TAG"
-dc stop -t 0 desktop-cell-1 >/dev/null
+kill_cell_unclean desktop-cell-1
 rc=0; unc_out="$(run_wrapper "rehearsal-unclean-old-to-new" upgrade "$NEW_TAG" 0 2>&1)" || rc=$?
 if [ "$rc" -eq 0 ] || ! grep -q "unclean_stop" <<<"$unc_out"; then
-  echo "::error::unclean stop (OLD->NEW) did not fail the move" >&2; exit 1
+  if [ "$rc" -eq 0 ]; then
+    echo "::error::unclean stop (OLD->NEW) unexpectedly succeeded (rc=0)" >&2
+  else
+    echo "::error::unclean stop (OLD->NEW) failed without unclean_stop (rc=${rc})" >&2
+  fi
+  echo "--- last 25 lines of move output ---" >&2
+  tail -n 25 <<<"$unc_out" >&2
+  exit 1
 fi
 assert_went_back "unclean stop (OLD->NEW)" "$unc_out" "$old_img_id"
 section_done "3e. OLD->NEW failure before new cells start went back to OLD image (verified by image ID)"
@@ -693,7 +802,7 @@ dc up -d --wait --wait-timeout 120 desktop-cell-1 >/dev/null
 # Resumed move with an uncleanly stopped cell proceeds when ACCEPT_UNCLEAN_STOP=1.
 # (The go-back path on unclean_stop runs in 3e for OLD -> NEW.)
 kill_pg_at "after_one_offline" "rehearsal-unclean-acc" upgrade "$NEW_TAG"
-dc stop -t 0 desktop-cell-1 >/dev/null
+kill_cell_unclean desktop-cell-1
 run_wrapper "rehearsal-unclean-acc" upgrade "$NEW_TAG" 1 >/dev/null
 
 dc exec -T elsa-desktop-db psql -X -q -v ON_ERROR_STOP=1 -U elsa -d elsa <<'SQL'

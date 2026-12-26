@@ -382,13 +382,53 @@ exit 1
 STUB
 chmod +x "$stub/u/stuck-runs.sh" "$stub/u/unexpected-runs.sh"
 
-# Runs the command without a limit. STUB_LIMIT_HIT=<stop|up> cuts that compose command after 1 s.
-cat > "$stub/u/bin/timeout" <<'STUB'
+# Use real GNU timeout when installed (never hide its process-group behaviour behind a stub).
+# Only when STUB_LIMIT_HIT matches a compose command do we shorten the limit to 1s (still via
+# real GNU timeout). On macOS without GNU timeout, fall back to a Python wrapper that also puts
+# its child in its own process group and enforces -k <grace> <secs>.
+REAL_GNU_TIMEOUT=""
+if _cand="$(command -v timeout 2>/dev/null)" && "$_cand" --version 2>&1 | grep -qi 'GNU'; then
+  REAL_GNU_TIMEOUT="$_cand"
+elif _cand="$(command -v gtimeout 2>/dev/null)" && "$_cand" --version 2>&1 | grep -qi 'GNU'; then
+  REAL_GNU_TIMEOUT="$_cand"
+fi
+cat > "$stub/u/bin/timeout" <<STUB
 #!/usr/bin/env bash
-if [ "$1" = "-k" ]; then shift 2; fi
-shift
-if [ -n "${STUB_LIMIT_HIT:-}" ] && [[ " $* " == *" compose "*" ${STUB_LIMIT_HIT} "* ]]; then exec perl -e 'alarm 1; exec @ARGV' "$@"; fi
-exec "$@"
+REAL_TO="${REAL_GNU_TIMEOUT}"
+STUB
+cat >> "$stub/u/bin/timeout" <<'STUB'
+kill_after=""
+if [ "${1:-}" = "-k" ]; then kill_after="$2"; shift 2; fi
+secs="$1"; shift
+if [ -n "${STUB_LIMIT_HIT:-}" ] && [[ " $* " == *" compose "*" ${STUB_LIMIT_HIT} "* ]]; then
+  secs="1"; kill_after="1"
+fi
+if [ -n "$REAL_TO" ]; then
+  if [ -n "$kill_after" ]; then exec "$REAL_TO" -k "$kill_after" "$secs" "$@"; else exec "$REAL_TO" "$secs" "$@"; fi
+fi
+exec perl -MPOSIX=setsid,EINTR -e '
+my ($secs, $ka, @cmd) = @ARGV;
+my $pid = fork();
+die "fork: $!" unless defined $pid;
+if ($pid == 0) { setsid(); exec @cmd or exit 127; }
+my $timed_out = 0;
+for my $s (qw(TERM INT HUP)) { $SIG{$s} = sub { kill $s, -$pid; }; }
+$SIG{ALRM} = sub {
+  $timed_out = 1;
+  kill "TERM", -$pid;
+  $SIG{ALRM} = sub { kill "KILL", -$pid; };
+  alarm($ka > 0 ? $ka : 1);
+};
+alarm($secs);
+while (1) {
+  my $r = waitpid($pid, 0);
+  last if $r == $pid || ($r < 0 && $! != EINTR);
+}
+my $st = $?;
+alarm(0);
+exit 124 if $timed_out;
+exit(($st & 127) ? 128 + ($st & 127) : ($st >> 8));
+' "$secs" "${kill_after:-0}" "$@"
 STUB
 chmod +x "$stub/u/bin/timeout"
 cat > "$stub/u/bin/curl" <<'STUB'
@@ -415,6 +455,9 @@ if [[ "$url" == */v1/admin/cells/offline ]]; then
     if [ "$of_n" -le "${STUB_FAIL_OFFLINE_COUNT:-99}" ]; then exit 22; fi
   fi
   if [ "${STUB_OFFLINE_STAYS_ACTIVE:-}" != "$cid" ]; then
+    if [ "${STUB_FAIL_OFFLINE_AFTER_BACK:-0}" = "1" ] && grep -q '/v1/admin/cells/register' "$STUB_LOG" 2>/dev/null; then
+      exit 22
+    fi
     echo "offline" > "$STUB_DIR/status.$cid"
   fi
   printf '{"ok":true}\n'; exit 0
@@ -441,6 +484,15 @@ STUB
 cat > "$stub/u/bin/docker" <<'STUB'
 #!/usr/bin/env bash
 set -euo pipefail
+find_script_pid() {
+  local p="$PPID" cmd=""
+  for _ in 1 2 3 4 5 6; do
+    [ -n "$p" ] && [ "$p" -gt 1 ] || break
+    cmd="$(ps -o command= -p "$p" 2>/dev/null || true)"
+    case "$cmd" in *upgrade-cell-pool.sh*) printf '%s\n' "$p"; return 0 ;; esac
+    p="$(ps -o ppid= -p "$p" 2>/dev/null | tr -d ' ' || true)"
+  done
+}
 cmd="${1:-}"; shift || true
 case "$cmd" in
   ps) echo ""; exit 0 ;;
@@ -458,7 +510,7 @@ case "$cmd" in
     img_arg="${*: -1}"
     if [[ "$*" == *"{{.Id}}"* ]]; then
       tag_key="$(printf '%s' "$img_arg" | tr '/:@' '___')"
-      if [ -n "${STUB_TARGET_LATE:-}" ] && [[ "$img_arg" == *:sha-next* ]] && [ -f "$STUB_DIR/state/move-desktop.env" ]; then
+      if [ -n "${STUB_TARGET_LATE:-}" ] && [ "$img_arg" = "${TARGET_IMAGE:-}" ] && [ -f "$STUB_DIR/state/move-desktop.env" ]; then
         if [ "$STUB_TARGET_LATE" = "gone" ]; then exit 1; fi
         echo "sha256:published-again"; exit 0
       fi
@@ -468,7 +520,8 @@ case "$cmd" in
       elif [[ "$img_arg" == sha256:* ]]; then
         if [ "${STUB_LOCAL_ID_MISSING:-0}" = "1" ] || [ "${STUB_RESTORE_IMAGE_ID_CHANGED:-0}" = "1" ]; then exit 1; fi
         printf '%s\n' "$img_arg"
-      elif [ "${STUB_TAG_POINTS_OTHER:-0}" = "1" ] || [ "${STUB_RESTORE_IMAGE_ID_CHANGED:-0}" = "1" ]; then
+      elif [ "${STUB_TAG_POINTS_OTHER:-0}" = "1" ] || [ "${STUB_RESTORE_IMAGE_ID_CHANGED:-0}" = "1" ] \
+        || { [ "${STUB_TAG_POINTS_OTHER_LATE:-0}" = "1" ] && [ -f "$STUB_DIR/state/move-desktop.env" ]; }; then
         echo "sha256:mutated-tag-image-id"
       else
         echo "sha256:stub-image-id"
@@ -478,6 +531,7 @@ case "$cmd" in
     fi
     exit 0 ;;
   inspect)
+    if [ "${STUB_HANG_CMD:-}" = "inspect" ]; then exec sleep 6; fi
     fmt="" target=""
     while [ "$#" -gt 0 ]; do
       case "$1" in --format|-f) fmt="$2"; shift 2 ;; *) target="$1"; shift ;; esac
@@ -530,15 +584,26 @@ case "$cmd" in
     printf 'compose %s %s\n' "$sub" "$*" >> "$STUB_LOG"
     case "$sub" in
       stop)
+        if [ -n "${STUB_STOP_STARTED_MARKER:-}" ]; then : > "$STUB_STOP_STARTED_MARKER"; fi
+        if [ -n "${STUB_STOP_SLEEP:-}" ]; then
+          trap '' TERM
+          sleep "$STUB_STOP_SLEEP"
+          printf 'stop_ended\n' >> "$STUB_LOG"; exit 0
+        fi
         if [ "${STUB_LIMIT_HIT:-}" = "stop" ]; then exec sleep 60; fi
         # A signal while cells are still stopping; the docker command goes on for a moment.
-        if [ -n "${STUB_SIGNAL_IN_STOP:-}" ]; then kill -s "$STUB_SIGNAL_IN_STOP" "$PPID"; sleep 1; fi
+        if [ -n "${STUB_SIGNAL_IN_STOP:-}" ]; then
+          sig_target="$(find_script_pid)"
+          [ -n "$sig_target" ] && kill -s "$STUB_SIGNAL_IN_STOP" "$sig_target"
+          sleep 1
+        fi
         printf 'stop_ended\n' >> "$STUB_LOG"; exit 0 ;;
       up)
         if [ "${STUB_LIMIT_HIT:-}" = "up" ]; then exec sleep 60; fi
         if [[ "$*" == *--no-recreate* ]]; then
-          for s in ${STUB_SIGNALS_IN_BACK:-}; do kill -s "$s" "$PPID"; sleep 0.1; done
-          if [ -n "${STUB_BACK_MARKER:-}" ]; then echo "$PPID" > "$STUB_BACK_MARKER.tmp"; mv "$STUB_BACK_MARKER.tmp" "$STUB_BACK_MARKER"; sleep 3; fi
+          up_target="$(find_script_pid)"
+          for s in ${STUB_SIGNALS_IN_BACK:-}; do [ -n "$up_target" ] && kill -s "$s" "$up_target"; sleep 0.1; done
+          if [ -n "${STUB_BACK_MARKER:-}" ]; then echo "$up_target" > "$STUB_BACK_MARKER.tmp"; mv "$STUB_BACK_MARKER.tmp" "$STUB_BACK_MARKER"; sleep 3; fi
         fi
         exit 0 ;;
       config)
@@ -546,11 +611,17 @@ case "$cmd" in
         if [ "${STUB_CONFIG_LATE_FAILS:-0}" = "1" ] && [ -f "$STUB_DIR/state/move-desktop.env" ]; then exit 1; fi
         exit 0 ;;
       ps)
+        if [ "${STUB_HANG_CMD:-}" = "ps" ]; then exec sleep 60; fi
         ps_svc="stub" ps_only_running=1
         for a in "$@"; do
           if [ "$a" = "-aq" ] || [ "$a" = "-a" ]; then ps_only_running=0; fi
           if [[ "$a" =~ ^(desktop|saas)-cell-[12]$ ]]; then ps_svc="$a"; fi
         done
+        if [ -n "${STUB_MISSING_CONTAINER:-}" ] && [ "$ps_svc" = "$STUB_MISSING_CONTAINER" ] && [ -f "$STUB_DIR/state/move-desktop.env" ]; then
+          if ! grep -q '^compose up --pull never -d --no-recreate' "$STUB_LOG" 2>/dev/null; then
+            exit 0
+          fi
+        fi
         if [ "$ps_only_running" -eq 1 ] && [ -n "${STUB_STOPPED_CELL:-}" ] && [ "$ps_svc" = "$STUB_STOPPED_CELL" ]; then
           exit 0
         fi
@@ -621,13 +692,13 @@ else
 if [ "${1:-}" = "events" ]; then sleep 30; fi
 STUB
   chmod +x "$stub/fd9/bin/docker"
-  watch_fn="$(awk '/^watch_events\(\)/ { on=1 } on { print } on && /^}$/ { exit }' "$roll")"
+  watch_fn="$(awk '/^run_bounded\(\)/,/^}/ { print } /^watch_events\(\)/,/^}/ { print }' "$roll")"
   (
     exec 9>"$stub/fd9/deploy.lock"
     flock -n 9
-    PATH="$stub/fd9/bin:$PATH"
+    PATH="$stub/fd9/bin:$stub/u/bin:$PATH"
     # shellcheck disable=SC2034
-    stop_event_format='{{.Action}}'
+    stop_timeout=60 wait_timeout=240 stop_event_format='{{.Action}}'
     eval "$watch_fn"
     watch_events cid1 0
     # shellcheck disable=SC2154
@@ -831,11 +902,15 @@ STUB
     went_back "signal $sig" "$(cat "$stub/u/sig.out")" "$img_now"
   done
 
-  # What was fine before closing may fail after it.
+  # What was fine before closing may fail after it. If OLD_IMAGE_ID itself is gone from the host,
+  # the way back starts nothing and leaves the pool closed.
   : > "$stub/u/log"
   rc=0; out="$(run_u op-back-image upgrade TARGET_IMAGE="ghcr.io/tam-ma/tamma-elsa:sha-next340" STUB_OLD_IMAGE_LATE_GONE=1 2>&1)" || rc=$?
-  if [ "$rc" -eq 0 ] || ! grep -q '/offline' "$stub/u/log"; then fail "an old image that went missing after closing did not fail the move: $out"; fi
-  went_back "old image gone after closing" "$out" "$img_now"
+  if [ "$rc" -eq 0 ] || ! grep -q '/offline' "$stub/u/log" || grep -q '^compose up ' "$stub/u/log" || ! grep -q "remains CLOSED" <<<"$out"; then
+    fail "an old image that went missing after closing must fail closed without starting cells: $out"
+  fi
+  rm -f "$stub/u/state/move-desktop.env" "$stub/u/state/elsa-desktop-op-back-image.pgdump.gz"
+  echo "active" > "$stub/u/status.desktop-cell-1"; echo "active" > "$stub/u/status.desktop-cell-2"
 
   for late in STUB_TARGET_LATE=gone STUB_TARGET_LATE=other STUB_CONFIG_LATE_FAILS=1 STUB_LIMIT_HIT=stop; do
     : > "$stub/u/log"
@@ -1525,6 +1600,174 @@ LEG
   if [ "$rc" -eq 0 ] || grep -q "was not closed" <<<"$out_gw" || ! grep -q "state is UNKNOWN" <<<"$out_gw"; then
     fail "F6 (gateway down preflight): did not say UNKNOWN! rc=$rc out=$out_gw"
   fi
+
+  # R1: Retry after kill with both cells stopped and CELLS_STARTED=no arms way-back BEFORE pull/staging.
+  #     With registry down on retry, old cells start and pool opens again!
+  rm -f "$stub/u/state/move-desktop.env" "$stub/u/state/done-desktop.env" "$stub/u/r1.marker"
+  img_r1="$(grep -m1 '^TAMMA_ELSA_DESKTOP_IMAGE=' "$stub/u/.env" | cut -d= -f2-)"
+  ( run_u op-r1-kill upgrade TARGET_IMAGE="ghcr.io/tam-ma/tamma-elsa:sha-next801" \
+      TEST_KILL_AT=after_stop TEST_KILL_MARKER="$stub/u/r1.marker" >/dev/null 2>&1 ) &
+  r1_job=$!
+  for _ in $(seq 1 100); do [ -f "$stub/u/r1.marker" ] && break; sleep 0.1; done
+  r1_pid="$(pgrep -f "upgrade-cell-pool.sh upgrade $stub/u/docker-compose.cells.yml" | head -n1 || true)"
+  if [ -n "$r1_pid" ]; then
+    pkill -9 -P "$r1_pid" 2>/dev/null || true
+    kill -9 "$r1_pid" 2>/dev/null || true
+  fi
+  wait "$r1_job" 2>/dev/null || true
+  if [ ! -f "$stub/u/state/move-desktop.env" ] || ! grep -q '^CELLS_STARTED=no$' "$stub/u/state/move-desktop.env"; then
+    fail "R1 setup: expected move file with CELLS_STARTED=no"
+  fi
+  : > "$stub/u/log"
+  rc=0; out_r1="$(run_u op-r1-kill upgrade TARGET_IMAGE="ghcr.io/tam-ma/tamma-elsa:sha-next801" \
+    STUB_RUN_ATTEMPT=2 PULL_TARGET=1 STUB_REGISTRY_DOWN=1 2>&1)" || rc=$?
+  [ "$rc" -ne 0 ] || fail "R1: retry with registry down should exit non-zero"
+  went_back "R1 retry with registry down" "$out_r1" "$img_r1"
+
+  # R2: Bounded calls helper in upgrade-cell-pool.sh (no hanging docker inspect/ps under lock).
+  grep -q '^run_bounded()' "$upgrade" || fail "R2: upgrade-cell-pool.sh missing run_bounded helper"
+  : > "$stub/u/log"
+  t_r2=$SECONDS
+  rc=0; out_r2="$(run_u op-r2-hang upgrade TARGET_IMAGE="ghcr.io/tam-ma/tamma-elsa:sha-next802" \
+    CMD_TIMEOUT=1 STUB_HANG_CMD=inspect 2>&1)" || rc=$?
+  elapsed_r2=$((SECONDS - t_r2))
+  if [ "$rc" -eq 0 ] || [ "$elapsed_r2" -ge 5 ]; then
+    fail "R2: hanging docker inspect was not bounded (rc=$rc elapsed=${elapsed_r2}s out=$out_r2)"
+  fi
+
+  # R3: Way-back checks surviving container images, retags moved OLD_IMAGE from OLD_IMAGE_ID
+  #     when a container is missing, and starts nothing if OLD_IMAGE_ID is gone.
+  # R3a: Tag republished + desktop-cell-2 missing -> retags OLD_IMAGE to OLD_IMAGE_ID before compose up!
+  rm -f "$stub/u/tag."* "$stub/u/state/move-desktop.env" "$stub/u/state/done-desktop.env"
+  : > "$stub/u/log"
+  rc=0; out_r3a="$(run_u op-r3a upgrade TARGET_IMAGE="ghcr.io/tam-ma/tamma-elsa:sha-next803" \
+    STUB_UNEXP_LATE=1 STUB_UNEXP_NB=some STUB_TAG_POINTS_OTHER_LATE=1 STUB_MISSING_CONTAINER=desktop-cell-2 2>&1)" || rc=$?
+  [ "$rc" -ne 0 ] || fail "R3a: should fail move on late unexpected runs"
+  went_back "R3a republished tag + missing container" "$out_r3a" "$img_r1"
+  retag_line="$(grep -n "^docker_tag sha256:stub-image-id ${img_r1}$" "$stub/u/log" | head -n1 | cut -d: -f1 || true)"
+  up_line="$(grep -n '^compose up --pull never -d --no-recreate' "$stub/u/log" | head -n1 | cut -d: -f1 || true)"
+  if [ -z "$retag_line" ] || [ -z "$up_line" ] || [ "$retag_line" -ge "$up_line" ]; then
+    fail "R3a: way-back did not retag OLD_IMAGE before compose up! log=$(cat "$stub/u/log")"
+  fi
+  rm -f "$stub/u/tag."*
+
+  # R3b: OLD_IMAGE_ID gone on host -> way-back starts NOTHING, stays closed, says so!
+  : > "$stub/u/log"
+  rc=0; out_r3b="$(run_u op-r3b upgrade TARGET_IMAGE="ghcr.io/tam-ma/tamma-elsa:sha-next803" \
+    STUB_OLD_IMAGE_LATE_GONE=1 2>&1)" || rc=$?
+  if [ "$rc" -eq 0 ] || grep -q '^compose up ' "$stub/u/log" || ! grep -q "remains CLOSED" <<<"$out_r3b" || grep -q "is OPEN again" <<<"$out_r3b"; then
+    fail "R3b: OLD_IMAGE_ID gone must start nothing and stay closed! rc=$rc out=$out_r3b log=$(cat "$stub/u/log")"
+  fi
+  rm -f "$stub/u/state/move-desktop.env" "$stub/u/state/elsa-desktop-op-back-image.pgdump.gz"
+  echo "active" > "$stub/u/status.desktop-cell-1"; echo "active" > "$stub/u/status.desktop-cell-2"
+
+  # R3c: Surviving container with wrong image -> way-back starts NOTHING, stays closed!
+  : > "$stub/u/log"
+  rc=0; out_r3c="$(run_u op-r3c upgrade TARGET_IMAGE="ghcr.io/tam-ma/tamma-elsa:sha-next803" \
+    STUB_UNEXP_LATE=1 STUB_UNEXP_NB=some STUB_WRONG_IMAGE_CELL=desktop-cell-1 2>&1)" || rc=$?
+  if [ "$rc" -eq 0 ] || grep -q '^compose up ' "$stub/u/log" || ! grep -q "remains CLOSED" <<<"$out_r3c" || grep -q "is OPEN again" <<<"$out_r3c"; then
+    fail "R3c: surviving container with wrong image must start nothing and stay closed! rc=$rc out=$out_r3c log=$(cat "$stub/u/log")"
+  fi
+  rm -f "$stub/u/state/move-desktop.env" "$stub/u/state/elsa-desktop-op-back-image.pgdump.gz"
+  echo "active" > "$stub/u/status.desktop-cell-1"; echo "active" > "$stub/u/status.desktop-cell-2"
+
+  # R4: Kill during settings writes (after .env updated, before CELLS_STARTED=yes), then failed retry ->
+  #     puts old settings (.env and pool-desktop.env) back, starts old cells, reopens pool!
+  rm -f "$stub/u/r4.marker" "$stub/u/pool-desktop.env"
+  ( run_u op-r4-kill upgrade TARGET_IMAGE="ghcr.io/tam-ma/tamma-elsa:sha-next804" \
+      TEST_KILL_AT=during_write_settings TEST_KILL_MARKER="$stub/u/r4.marker" >/dev/null 2>&1 ) &
+  r4_job=$!
+  for _ in $(seq 1 100); do [ -f "$stub/u/r4.marker" ] && break; sleep 0.1; done
+  if [ ! -f "$stub/u/r4.marker" ]; then
+    wait "$r4_job" 2>/dev/null || true
+    fail "R4: upgrade never reached TEST_KILL_AT=during_write_settings"
+  else
+    r4_pid="$(pgrep -f "upgrade-cell-pool.sh upgrade $stub/u/docker-compose.cells.yml" | head -n1 || true)"
+    if [ -n "$r4_pid" ]; then
+      pkill -9 -P "$r4_pid" 2>/dev/null || true
+      kill -9 "$r4_pid" 2>/dev/null || true
+    fi
+    wait "$r4_job" 2>/dev/null || true
+    grep -q '^TAMMA_ELSA_DESKTOP_IMAGE=ghcr\.io/tam-ma/tamma-elsa:sha-next804$' "$stub/u/.env" \
+      || fail "R4: .env was not partly written before kill"
+    grep -q '^CELLS_STARTED=no$' "$stub/u/state/move-desktop.env" \
+      || fail "R4: CELLS_STARTED was already yes before new cells started!"
+    : > "$stub/u/log"
+    rc=0; out_r4="$(run_u op-r4-kill upgrade TARGET_IMAGE="ghcr.io/tam-ma/tamma-elsa:sha-next804" \
+      STUB_RUN_ATTEMPT=2 PULL_TARGET=1 STUB_REGISTRY_DOWN=1 2>&1)" || rc=$?
+    [ "$rc" -ne 0 ] || fail "R4: failed retry should exit non-zero"
+    went_back "R4 kill during settings writes + failed retry" "$out_r4" "$img_r1"
+    [ ! -f "$stub/u/pool-desktop.env" ] || fail "R4: pool-desktop.env was not restored to unset"
+  fi
+  rm -f "$stub/u/state/move-desktop.env"
+  printf 'TAMMA_ELSA_DESKTOP_IMAGE=%s\n' "$img_r1" > "$stub/u/.env"
+  echo "active" > "$stub/u/status.desktop-cell-1"; echo "active" > "$stub/u/status.desktop-cell-2"
+
+  # R5: Failed way-back where open_pool succeeded, check_cell_live failed, and close_pool failed ->
+  #     must NEVER print "was not closed", MUST print "UNKNOWN, check"!
+  : > "$stub/u/log"
+  rm -f "$stub/u/hc.count"
+  # 2 health checks pass for wait_cell_ready (cell-1, cell-2), 3rd fails in check_cell_live after open_pool!
+  rc=0; out_r5="$(run_u op-r5-state upgrade TARGET_IMAGE="ghcr.io/tam-ma/tamma-elsa:sha-next805" \
+    STUB_UNEXP_LATE=1 STUB_UNEXP_NB=some STUB_FAIL_HEALTH_AFTER=2 STUB_FAIL_OFFLINE_AFTER_BACK=1 2>&1)" || rc=$?
+  if [ "$rc" -eq 0 ] || grep -q "was not closed" <<<"$out_r5" || ! grep -qi "unknown, check" <<<"$out_r5"; then
+    fail "R5: failed way-back with active gateway printed wrong state! rc=$rc out=$out_r5"
+  fi
+  rm -f "$stub/u/state/move-desktop.env" "$stub/u/hc.count"
+  echo "active" > "$stub/u/status.desktop-cell-1"; echo "active" > "$stub/u/status.desktop-cell-2"
+
+  # R8: deploy-hetzner.yml gives moves/restores their own higher job timeout-minutes while normal deploys keep 30.
+  grep -qE '^    timeout-minutes: \$\{\{ inputs\.pool_upgrade_action != '\'''\'' && [0-9]+ \|\| 30 \}\}$' "$wf" \
+    || fail "R8: deploy-hetzner.yml missing separate job timeout-minutes for moves/restores (keeping 30 for normal deploys)"
+
+  # R9: With real GNU timeout (or process-group-isolating timeout), killing the move process group during stop
+  #     leaves deploy.lock HELD while the surviving stop runs, then releases it within the stop deadline.
+  if [ -n "${CI:-}" ]; then
+    real_to="$(command -v timeout || true)"
+    if [ -z "$real_to" ] || ! "$real_to" --version 2>&1 | grep -qi 'GNU'; then
+      fail "R9: CI must run with real GNU timeout"
+    fi
+  fi
+  : > "$stub/u/log"
+  rm -f "$stub/u/r9.kill" "$stub/u/r9.stop" "$stub/u/state/move-desktop.env"
+  r9_pgid="$(python3 -c '
+import os, subprocess, sys
+p = subprocess.Popen(sys.argv[1:], start_new_session=True, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+p.stdin.write(b"test-admin-secret")
+p.stdin.close()
+print(p.pid)
+' env PATH="$stub/u/bin:$PATH" OP_ID=op-r9 RUN_ATTEMPT=1 STUB_DIR="$stub/u" STUB_LOG="$stub/u/log" STATE_DIR="$stub/u/state" \
+    STUCK_RUNS_SCRIPT="$stub/u/stuck-runs.sh" UNEXPECTED_RUNS_SCRIPT="$stub/u/unexpected-runs.sh" \
+    MIN_FREE_MIB=1 DRAIN_WAIT=0 WAIT_TIMEOUT=2 CLOSE_RETRY_WAIT=0 STOP_LIMIT=6 \
+    TARGET_IMAGE="ghcr.io/tam-ma/tamma-elsa:sha-next809" \
+    TEST_KILL_AT=during_stop TEST_KILL_MARKER="$stub/u/r9.kill" \
+    STUB_STOP_STARTED_MARKER="$stub/u/r9.stop" STUB_STOP_SLEEP=2 \
+    bash "$upgrade" upgrade "$stub/u/docker-compose.cells.yml" -- desktop)"
+  for _ in $(seq 1 100); do [ -f "$stub/u/r9.kill" ] && [ -f "$stub/u/r9.stop" ] && break; sleep 0.1; done
+  kill -9 -- "-${r9_pgid}" 2>/dev/null || true
+  for _ in $(seq 1 50); do
+    ps -o pgid= -e 2>/dev/null | awk -v g="$r9_pgid" '$1 == g { found=1 } END { exit !found }' || break
+    sleep 0.1
+  done
+  if flock -n "$stub/u/state/deploy.lock" true 2>/dev/null; then
+    fail "R9: deploy.lock was NOT held while surviving stop still ran after killing PGID"
+  else
+    # While the surviving stop holds deploy.lock, both a second move and a restore must be refused.
+    r9_upg_rc=0; run_u op-r9 upgrade TARGET_IMAGE="ghcr.io/tam-ma/tamma-elsa:sha-next809" STUB_RUN_ATTEMPT=2 >/dev/null 2>&1 || r9_upg_rc=$?
+    [ "$r9_upg_rc" -ne 0 ] || fail "R9: second upgrade was allowed while surviving stop held deploy.lock"
+    if ! flock -n "$stub/u/state/deploy.lock" true 2>/dev/null; then
+      r9_rest_rc=0; run_u op-r9-rest restore RESTORE_MOVE_ID="op-r9" >/dev/null 2>&1 || r9_rest_rc=$?
+      [ "$r9_rest_rc" -ne 0 ] || fail "R9: restore was allowed while surviving stop held deploy.lock"
+    fi
+  fi
+  r9_freed=0
+  for _ in $(seq 1 80); do
+    if flock -n "$stub/u/state/deploy.lock" true 2>/dev/null; then r9_freed=1; break; fi
+    sleep 0.1
+  done
+  [ "$r9_freed" -eq 1 ] || fail "R9: deploy.lock was not released within stop deadline"
+  rm -f "$stub/u/state/move-desktop.env" "$stub/u/state/elsa-desktop-op-back-image.pgdump.gz"
+  echo "active" > "$stub/u/status.desktop-cell-1"; echo "active" > "$stub/u/status.desktop-cell-2"
 fi
 
 if [ "$failures" -gt 0 ]; then echo "test-upgrade-cell-pool.sh: $failures failure(s)" >&2; exit 1; fi

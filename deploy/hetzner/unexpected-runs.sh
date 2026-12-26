@@ -140,8 +140,8 @@ SELECT '\''END|OK'\'';'
 runs_raw="$(ask_db "$runs_sql")" || emit unknown unknown "runs query"
 
 # 3. Validate index + classify unfinished DefinitionIds strictly in Python. The index and
-#    the runs go in on stdin with a NUL between them: Linux takes no single argument or
-#    environment value over 128 KiB, and the production index is larger.
+#    the runs go in on stdin with a NUL between them so size is not capped by command-line
+#    or environment limits.
 classify="$(cat <<'PY'
 import base64, json, os, sys
 

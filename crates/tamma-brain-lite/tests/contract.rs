@@ -115,7 +115,7 @@ fn lite_cancel_long_pause_and_long_event_log_work_end_to_end() {
     assert!(c2.replay);
     let stale = s.next(&run, receipt(&["plan"]));
     assert_eq!(stale.status, 409, "{}", stale.body);
-    let ev = s.events(&c1.body["run_token"], 0);
+    let ev = s.events(&c1.body["run_token"].to_value(), 0);
     assert_eq!(ev.status, 200, "{}", ev.body);
     assert_eq!(
         event_kinds(&ev.body).last().map(String::as_str),
@@ -473,14 +473,14 @@ fn router_over_http() {
         ..Default::default()
     });
     assert_eq!(r.status, 200);
-    assert_eq!(r.body, b"ok");
+    assert_healthz_ok(&r);
     println!("PASS via router: GET /healthz → Hetzner");
 }
 
 #[test]
 fn a_failed_check_prints_no_value_of_the_answer() {
     let shown = |v: Value| {
-        let b = Body(v);
+        let b = Body::from(v);
         assert_eq!(format!("{b}"), format!("{b:?}"));
         b.to_string()
     };
@@ -494,4 +494,83 @@ fn a_failed_check_prints_no_value_of_the_answer() {
     assert!(!shown(json!("text")).contains("text"));
     let edge: Value = serde_json::from_str(EDGE_LAG).expect("json");
     assert_eq!(shown(edge), EDGE_LAG);
+
+    let panic_text = |f: fn()| -> String {
+        let err = std::panic::catch_unwind(f).expect_err("expected panic");
+        if let Some(s) = err.downcast_ref::<String>() {
+            s.clone()
+        } else if let Some(s) = err.downcast_ref::<&str>() {
+            (*s).to_string()
+        } else {
+            String::new()
+        }
+    };
+
+    // 1. Indexing Body must not yield an unredacted value in panic output (events list).
+    let ev_panic = panic_text(|| {
+        let b = Body::from(json!({
+            "events": [{"seq": 1, "kind": "stage.changed", "summary": "SECRET_EVENT_TEXT_123"}]
+        }));
+        assert_eq!(b["events"], json!([]));
+    });
+    assert!(
+        !ev_panic.contains("SECRET_EVENT_TEXT_123"),
+        "events list leaked into panic: {ev_panic}"
+    );
+
+    // 2. Indexing Body for run ids must not leak them into panic output.
+    let id_panic = panic_text(|| {
+        let b1 = Body::from(json!({"run_id": "SECRET_RUN_ID_ALPHA"}));
+        let b2 = Body::from(json!({"run_id": "SECRET_RUN_ID_BETA"}));
+        assert_eq!(b1["run_id"], b2["run_id"]);
+    });
+    assert!(
+        !id_panic.contains("SECRET_RUN_ID_ALPHA") && !id_panic.contains("SECRET_RUN_ID_BETA"),
+        "run ids leaked into panic: {id_panic}"
+    );
+
+    // 3. Real assertion helpers used by contract & router checks (events, run ids, health body).
+    let ev_helper_panic = panic_text(|| {
+        let tail = Resp {
+            status: 200,
+            body: Body::from(json!({"events": [{"summary": "SECRET_TAIL_EVENT_456"}]})),
+            replay: false,
+        };
+        assert_empty_events(&tail);
+    });
+    assert!(
+        !ev_helper_panic.contains("SECRET_TAIL_EVENT_456"),
+        "events helper leaked value into panic: {ev_helper_panic}"
+    );
+
+    let id_helper_panic = panic_text(|| {
+        let s1 = Resp {
+            status: 200,
+            body: Body::from(json!({"run_id": "SECRET_ID_ONE"})),
+            replay: false,
+        };
+        let s2 = Resp {
+            status: 200,
+            body: Body::from(json!({"run_id": "SECRET_ID_TWO"})),
+            replay: false,
+        };
+        assert_same_run_id(&s1, &s2);
+    });
+    assert!(
+        !id_helper_panic.contains("SECRET_ID_ONE") && !id_helper_panic.contains("SECRET_ID_TWO"),
+        "run id helper leaked value into panic: {id_helper_panic}"
+    );
+
+    let health_panic = panic_text(|| {
+        let r = tamma_brain_lite::LiteResponse {
+            status: 200,
+            headers: vec![],
+            body: b"SECRET_HEALTH_BODY_789".to_vec(),
+        };
+        assert_healthz_ok(&r);
+    });
+    assert!(
+        !health_panic.contains("SECRET_HEALTH_BODY_789") && !health_panic.contains("83, 69, 67"),
+        "health body leaked value into panic: {health_panic}"
+    );
 }
