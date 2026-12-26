@@ -64,6 +64,11 @@ on:
         required: false
         default: ""
         type: string
+      pool_upgrade_restore_move_id:
+        description: "Move ID to restore (required for restore; must match the current unfinished move's backup; leave empty for upgrade/reset_empty)"
+        required: false
+        default: ""
+        type: string
       pool_upgrade_accept_unclean_stop:
         description: "Allow continuing a whole-pool move if a cell did not stop cleanly (default false)"
         required: false
@@ -185,6 +190,7 @@ jobs:
           POOL_UPGRADE_ACTION: ${{ inputs.pool_upgrade_action || '' }}
           POOL_UPGRADE_POOL: ${{ inputs.pool_upgrade_pool || '' }}
           POOL_UPGRADE_IMAGE_TAG: ${{ inputs.pool_upgrade_image_tag || '' }}
+          POOL_UPGRADE_RESTORE_MOVE_ID: ${{ inputs.pool_upgrade_restore_move_id || '' }}
           POOL_UPGRADE_ACCEPT_UNCLEAN: ${{ inputs.pool_upgrade_accept_unclean_stop && '1' || '0' }}
           POOL_UPGRADE_ACCEPT_UNEXPECTED: ${{ inputs.pool_upgrade_accept_unexpected_runs && '1' || '0' }}
         run: |
@@ -208,6 +214,30 @@ jobs:
             echo "::error::HETZNER_SSH_PORT must be a numeric TCP port."
             exit 1
           fi
+          if [[ ! "$HETZNER_HOST" =~ ^[A-Za-z0-9._:-]+$ ]] || [[ "$HETZNER_HOST" == -* ]]; then
+            echo "::error::HETZNER_HOST has unexpected characters."
+            exit 1
+          fi
+          if [[ -n "$GHCR_PULL_TOKEN" && ! "$GHCR_PULL_USER" =~ ^[A-Za-z0-9._-]+(\[bot\])?$ ]]; then
+            echo "::error::GHCR_PULL_USER has unexpected characters."
+            exit 1
+          fi
+          if [[ -n "${GITHUB_RUN_ID:-}" && ! "$GITHUB_RUN_ID" =~ ^[A-Za-z0-9._-]+$ ]]; then
+            echo "::error::GITHUB_RUN_ID has unexpected characters."
+            exit 1
+          fi
+          if [[ -n "${GITHUB_RUN_ATTEMPT:-}" && ! "$GITHUB_RUN_ATTEMPT" =~ ^[A-Za-z0-9._-]+$ ]]; then
+            echo "::error::GITHUB_RUN_ATTEMPT has unexpected characters."
+            exit 1
+          fi
+          for pool in DESKTOP SAAS; do
+            saved_var="SAVED_ELSA_TAG_${pool}"
+            saved_tag="${!saved_var}"
+            if [[ -n "$saved_tag" && ! "$saved_tag" =~ ^(sha-[0-9a-f]{7,40}|[0-9]+\.[0-9]+\.[0-9]+)$ ]]; then
+              echo "::error::TAMMA_ELSA_TAG_${pool} must be empty, sha-<commit>, or a version."
+              exit 1
+            fi
+          done
 
           # Verify required runtime secrets before touching the host.
           missing=()
@@ -264,8 +294,16 @@ jobs:
               if [ -n "$POOL_UPGRADE_IMAGE_TAG" ]; then
                 echo "::error::Do not set pool_upgrade_image_tag for restore; restore always uses the saved old image."; exit 1
               fi
-            elif [[ ! "$POOL_UPGRADE_IMAGE_TAG" =~ ^(sha-[0-9a-f]{7,40}|[0-9]+\.[0-9]+\.[0-9]+)$ ]]; then
-              echo "::error::pool_upgrade_image_tag must be a pinned sha-<commit> or semver tag (never main/latest)."; exit 1
+              if [[ ! "$POOL_UPGRADE_RESTORE_MOVE_ID" =~ ^[A-Za-z0-9._-]+$ ]]; then
+                echo "::error::pool_upgrade_restore_move_id is required for restore and must match the unfinished move's id."; exit 1
+              fi
+            else
+              if [ -n "$POOL_UPGRADE_RESTORE_MOVE_ID" ]; then
+                echo "::error::Do not set pool_upgrade_restore_move_id except for restore."; exit 1
+              fi
+              if [[ ! "$POOL_UPGRADE_IMAGE_TAG" =~ ^(sha-[0-9a-f]{7,40}|[0-9]+\.[0-9]+\.[0-9]+)$ ]]; then
+                echo "::error::pool_upgrade_image_tag must be a pinned sha-<commit> or semver tag (never main/latest)."; exit 1
+              fi
             fi
             if [ -z "$ADMIN_TOKEN" ]; then
               echo "::error::Missing secret LITE_CONTRACT_ADMIN_TOKEN required for gateway admin offline/register."; exit 1
@@ -341,8 +379,16 @@ jobs:
           REMOTE_PREFLIGHT
 
           # Optional GHCR auth for private images (e.g. tamma-elsa) over stdin.
+          # A restore goes on without it: its image is normally on the host already, and
+          # run-pool-move-remote.sh stops before touching the pool if it is not.
           if [ -n "$GHCR_PULL_TOKEN" ]; then
-            printf '%s' "$GHCR_PULL_TOKEN" | ssh "${SSH_OPTS[@]}" "$TARGET" "docker login ghcr.io -u '$GHCR_PULL_USER' --password-stdin >/dev/null"
+            if ! printf '%s' "$GHCR_PULL_TOKEN" | ssh "${SSH_OPTS[@]}" "$TARGET" "docker login ghcr.io -u '$GHCR_PULL_USER' --password-stdin >/dev/null"; then
+              if [ "$POOL_UPGRADE_ACTION" != "restore" ]; then
+                echo "::error title=Registry login::Could not log in to ghcr.io on the host."
+                exit 1
+              fi
+              echo "::warning title=Registry login::Could not log in to ghcr.io on the host; the restore goes on with the image on the host."
+            fi
           fi
 
           # Whole-pool move / restore / reset_empty path (workflow_dispatch only):
@@ -352,7 +398,7 @@ jobs:
           # pipes ONLY the admin token on stdin, and requires POOL_MOVE_DONE last.
           if [ -n "$POOL_UPGRADE_ACTION" ]; then
             UPGRADE_STATUS=0
-            ADMIN_TOKEN="$ADMIN_TOKEN" RUN_ATTEMPT="${GITHUB_RUN_ATTEMPT:-}" ACCEPT_UNEXPECTED_RUNS="$POOL_UPGRADE_ACCEPT_UNEXPECTED" bash deploy/hetzner/invoke-pool-move.sh \
+            ADMIN_TOKEN="$ADMIN_TOKEN" RUN_ATTEMPT="${GITHUB_RUN_ATTEMPT:-}" ACCEPT_UNEXPECTED_RUNS="$POOL_UPGRADE_ACCEPT_UNEXPECTED" RESTORE_MOVE_ID="$POOL_UPGRADE_RESTORE_MOVE_ID" bash deploy/hetzner/invoke-pool-move.sh \
               "${GITHUB_RUN_ID}" "$POOL_UPGRADE_ACTION" "$POOL_UPGRADE_POOL" "$POOL_UPGRADE_IMAGE_TAG" \
               "$POOL_UPGRADE_ACCEPT_UNCLEAN" "$TARGET" "$SSH_PORT" "$SSH_DIR" || UPGRADE_STATUS=$?
             for n in 1 2; do
@@ -371,6 +417,10 @@ jobs:
           # Upload ALL deploy files to a per-run staging folder; copied into
           # /opt/tamma-brain/deploy only AFTER deploy.lock is held inside REMOTE_DEPLOY.
           STAGE_DIR="/opt/tamma-brain/deploy/.stage-${GITHUB_RUN_ID:-local}-${GITHUB_RUN_ATTEMPT:-1}"
+          if [[ ! "$STAGE_DIR" =~ ^/opt/tamma-brain/deploy/\.stage-[A-Za-z0-9._-]+$ ]]; then
+            echo "::error::Invalid staging directory name."
+            exit 1
+          fi
           RELAY_DIR=""
           cleanup_deploy() {
             if [ -n "${STAGE_DIR:-}" ] && [[ "$STAGE_DIR" == /opt/tamma-brain/deploy/.stage-* ]] && [ -d "${SSH_DIR:-}" ]; then
@@ -785,7 +835,11 @@ jobs:
             fi
           else
             if DEPLOYED_CELLS="$(ssh "${SSH_OPTS[@]}" "$TARGET" "cat /opt/tamma-brain/deploy/deploy-cells.txt" 2>/dev/null)"; then
-              if [ "$DEPLOYED_CELLS" = "NONE" ]; then CELLS=""; elif [ -n "$DEPLOYED_CELLS" ]; then CELLS="$DEPLOYED_CELLS"; fi
+              if [ "$DEPLOYED_CELLS" = "NONE" ]; then
+                CELLS=""
+              elif [[ "$DEPLOYED_CELLS" =~ ^([a-z0-9-]+=[a-z0-9]+(\ +)?)+$ ]]; then
+                CELLS="$DEPLOYED_CELLS"
+              fi
             fi
           fi
           if [ "${CELLS// /}" != "${ALL_CELLS// /}" ]; then
@@ -857,4 +911,165 @@ jobs:
             fi
           elif [ -n "$RELAY_DIR" ] && [ -z "${RELAY_SKIPPED:-}" ] && [ -n "${POOLS_SKIPPED:-}" ]; then
             echo "::notice::Skipped retiring the old flow-relay key because a cell pool was left out of this deploy."
+          fi
+
+          # Read-only report per pool for unexpected unfinished runs (non-brain
+          # workflows or switched-off Brain flows). Runs AFTER everything the
+          # deploy must do (including relay-key retirement), under its own small
+          # time budget. Skips excluded pools, tries the host deploy.lock without
+          # waiting (holding it only for the single short query), checks the SSH
+          # exit code (0 = clean none/none, 1 = valid some/unknown, anything else
+          # = unknown), and filters definitions against the single fixed allowlist
+          # read from deploy/hetzner/unexpected-runs.sh (unlisted -> <other>).
+          {
+          UNEXPECTED_RUNS_BUDGET="${UNEXPECTED_RUNS_BUDGET:-45}"
+          [[ "$UNEXPECTED_RUNS_BUDGET" =~ ^[1-9][0-9]{0,2}$ ]] || UNEXPECTED_RUNS_BUDGET=45
+          UNEXPECTED_RUNS_PER_POOL="${UNEXPECTED_RUNS_SSH_TIMEOUT:-20}"
+          UNEXPECTED_RUNS_PER_POOL="${UNEXPECTED_RUNS_PER_POOL%s}"
+          [[ "$UNEXPECTED_RUNS_PER_POOL" =~ ^[1-9][0-9]{0,2}$ ]] || UNEXPECTED_RUNS_PER_POOL=20
+          report_deadline=$(( SECONDS + UNEXPECTED_RUNS_BUDGET ))
+          for pool in desktop saas; do
+            if [[ " ${CELLS} " != *"=${pool}"* ]]; then
+              echo "unexpected runs (non-brain): $pool unknown"
+              echo "unexpected runs (disabled-brain): $pool unknown"
+              continue
+            fi
+            if [ ! -r deploy/hetzner/unexpected-runs.sh ]; then
+              echo "unexpected runs (non-brain): $pool unknown"
+              echo "unexpected runs (disabled-brain): $pool unknown"
+              continue
+            fi
+            rem=$(( report_deadline - SECONDS ))
+            pool_to="$UNEXPECTED_RUNS_PER_POOL"
+            if [ "$rem" -lt "$pool_to" ]; then pool_to="$rem"; fi
+            # The remote side gets the absolute time at which it must be gone, one
+            # second before the runner gives up. It works out what is left when it
+            # really starts (kill-after included), and does not take deploy.lock when
+            # nothing is left. ConnectTimeout + remote_to + kill-after (2s) < pool_to
+            # stays the upper bound, whatever the host's clock says.
+            if [ "$pool_to" -lt 6 ]; then
+              echo "unexpected runs (non-brain): $pool unknown"
+              echo "unexpected runs (disabled-brain): $pool unknown"
+              continue
+            fi
+            ssh_ct=5
+            if [ "$pool_to" -lt 10 ]; then ssh_ct=2; fi
+            remote_to=$(( pool_to - ssh_ct - 3 ))
+            expires_at=$(( $(date +%s) + pool_to - 1 ))
+            rc=0
+            out=""
+            out="$(timeout --kill-after=5s "${pool_to}s" ssh -o ConnectTimeout="${ssh_ct}" "${SSH_OPTS[@]}" "$TARGET" \
+              "left=\$(( ${expires_at} - \$(date +%s) - 2 )); if [ \$left -gt ${remote_to} ]; then left=${remote_to}; fi; [ \$left -ge 1 ] || exit 75; inner=1; if [ \$left -gt 3 ]; then inner=\$(( left - 2 )); fi; exec timeout --kill-after=2s \${left}s bash -c 'cd /opt/tamma-brain/deploy && mkdir -p /opt/tamma-brain/upgrade-state && chmod 700 /opt/tamma-brain/upgrade-state && exec 9>/opt/tamma-brain/upgrade-state/deploy.lock && flock -n 9 || exit 75; [ ! -e \"/opt/tamma-brain/upgrade-state/move-\$1.env\" ] || exit 75; UNEXPECTED_RUNS_TIMEOUT=\"\$2\" bash -s -- docker-compose.cells.yml \"\$1\" 9>&-' _ '$pool' \${inner}s" \
+              < deploy/hetzner/unexpected-runs.sh 2>/dev/null)" || rc=$?
+            POOL="$pool" SSH_RC="$rc" UNEXP_OUT="$out" UNEXP_SRC="deploy/hetzner/unexpected-runs.sh" python3 - <<'PY' || {
+          import os, re, sys
+
+          pool = os.environ["POOL"]
+          rc = int(os.environ["SSH_RC"])
+          raw = os.environ.get("UNEXP_OUT", "")
+          src = os.environ["UNEXP_SRC"]
+
+          def emit_unknown():
+              print(f"unexpected runs (non-brain): {pool} unknown")
+              print(f"unexpected runs (disabled-brain): {pool} unknown")
+
+          if rc not in (0, 1):
+              emit_unknown()
+              sys.exit(0)
+
+          # Load the single fixed allowlist directly from deploy/hetzner/unexpected-runs.sh.
+          allowed = set()
+          try:
+              in_block = False
+              with open(src, encoding="utf-8") as f:
+                  for ln in f:
+                      s = ln.strip()
+                      if s == "# BEGIN PUBLIC_DEFINITION_IDS":
+                          in_block = True
+                          continue
+                      if s == "# END PUBLIC_DEFINITION_IDS":
+                          in_block = False
+                          break
+                      if in_block:
+                          m = re.match(r'^"([a-z0-9][a-z0-9._-]*)",$', s)
+                          if m:
+                              allowed.add(m.group(1))
+          except Exception:
+              emit_unknown()
+              sys.exit(0)
+
+          if not allowed:
+              emit_unknown()
+              sys.exit(0)
+
+          re_nb = re.compile(rf"^unexpected runs \(non-brain\): {re.escape(pool)} (none|some|unknown)$")
+          re_db = re.compile(rf"^unexpected runs \(disabled-brain\): {re.escape(pool)} (none|some|unknown)$")
+          re_nb_d = re.compile(rf"^unexpected runs \(non-brain\) definitions: {re.escape(pool)} ([a-z0-9][a-z0-9._-]{{0,63}}|<other>|<more>)(,([a-z0-9][a-z0-9._-]{{0,63}}|<other>|<more>))*$")
+          re_db_d = re.compile(rf"^unexpected runs \(disabled-brain\) definitions: {re.escape(pool)} ([a-z0-9][a-z0-9._-]{{0,63}}|<other>|<more>)(,([a-z0-9][a-z0-9._-]{{0,63}}|<other>|<more>))*$")
+
+          def filter_defs(line):
+              prefix, items_str = line.rsplit(" ", 1)
+              tokens = items_str.split(",")
+              has_more = "<more>" in tokens
+              mapped = sorted({t if (t in allowed or t == "<other>") else "<other>" for t in tokens if t != "<more>"})
+              if len(mapped) > 20:
+                  mapped = mapped[:20]
+                  has_more = True
+              if has_more:
+                  mapped.append("<more>")
+              return f"{prefix} {','.join(mapped)}"
+
+          nb_v = db_v = None
+          nb_d = db_d = None
+          for ln in raw.splitlines():
+              ln = ln.rstrip("\r")
+              if not ln:
+                  continue
+              m = re_nb.match(ln)
+              if m and nb_v is None:
+                  nb_v = m.group(1); continue
+              m = re_db.match(ln)
+              if m and db_v is None:
+                  db_v = m.group(1); continue
+              if re_nb_d.match(ln) and nb_d is None:
+                  nb_d = filter_defs(ln); continue
+              if re_db_d.match(ln) and db_d is None:
+                  db_d = filter_defs(ln); continue
+              emit_unknown()
+              sys.exit(0)
+
+          if nb_v is None or db_v is None:
+              emit_unknown()
+              sys.exit(0)
+          if (nb_d is not None and nb_v != "some") or (db_d is not None and db_v != "some"):
+              emit_unknown()
+              sys.exit(0)
+          if rc == 0 and (nb_v != "none" or db_v != "none"):
+              emit_unknown()
+              sys.exit(0)
+          if rc == 1 and nb_v == "none" and db_v == "none":
+              emit_unknown()
+              sys.exit(0)
+
+          print(f"unexpected runs (non-brain): {pool} {nb_v}")
+          if nb_d is not None:
+              print(nb_d)
+          print(f"unexpected runs (disabled-brain): {pool} {db_v}")
+          if db_d is not None:
+              print(db_d)
+          PY
+              echo "unexpected runs (non-brain): $pool unknown"
+              echo "unexpected runs (disabled-brain): $pool unknown"
+            }
+          done
+          } || true
+
+          # Which `timeout` the host has, and that it ends a command as the reports above
+          # rely on. Only its one fixed line is printed; it cannot fail the deploy.
+          TIME_LIMIT="$(timeout --kill-after=2s 15s ssh -o ConnectTimeout=5 "${SSH_OPTS[@]}" "$TARGET" "bash -s" \
+            < deploy/hetzner/time-limit-check.sh 2>/dev/null)" || true
+          if [[ "$TIME_LIMIT" =~ ^time\ limit\ on\ the\ host:\ (gnu|uutils|other),\ lock\ let\ go:\ (yes|no|unknown)$ ]]; then
+            echo "$TIME_LIMIT"
+          else
+            echo "time limit on the host: unknown"
           fi

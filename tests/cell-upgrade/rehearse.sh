@@ -14,8 +14,8 @@ REPO_ROOT="$PWD"
 : "${ELSA_LIVE_DIR:?ELSA_LIVE_DIR is required}"
 : "${ELSA_NEXT_DIR:?ELSA_NEXT_DIR is required}"
 
-OLD_TAG="sha-c9dc5e4"
-NEW_TAG="sha-6ddd6c0"
+OLD_TAG="${OLD_TAG:-sha-$(git -C "$ELSA_LIVE_DIR" rev-parse --short=7 HEAD 2>/dev/null || echo 6ddd6c0)}"
+NEW_TAG="${NEW_TAG:-sha-$(git -C "$ELSA_NEXT_DIR" rev-parse --short=7 HEAD 2>/dev/null || echo 7b9904a)}"
 IMAGE_REPO="tamma-elsa"
 OLD_IMAGE="${IMAGE_REPO}:${OLD_TAG}"
 NEW_IMAGE="${IMAGE_REPO}:${NEW_TAG}"
@@ -220,10 +220,31 @@ echo ">>> [proof] Elsa.KeyValuePairs columns=${kv_cols} flow_index_row=${kv_has}
 [ "$kv_has" = "yes" ] || { echo "::error::flow index row missing in Elsa.KeyValuePairs" >&2; exit 1; }
 section_done "1. booted on main compose, applied new compose: all 4 container IDs unchanged, switch unset"
 
-# 2. Seed Desktop runs + SaaS live probe.
+# 2. Seed Desktop runs (step, question, an interrupted resume, fan-out issue cycle,
+#    nested sub-flow, plus restore set) & SaaS live probe.
 python3 tests/cell-upgrade/driver.py seed       "$GATEWAY_URL" "$KEY_DIR" "$RUNS_JSON"
-python3 tests/cell-upgrade/driver.py check-saas "$GATEWAY_URL" "$KEY_DIR" "$RUNS_JSON"
-section_done "2. seeded desktop runs & verified SaaS probe"
+# An interrupted resume: delete its bookmark row from Elsa.Bookmarks while WorkflowInstances stays Suspended.
+resume_run_id="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["interrupted_resume_run"]["run_id"])' "$RUNS_JSON")"
+deleted_bm="$(dc exec -T elsa-desktop-db psql -X -q -t -A -U elsa -d elsa -v run_id="$resume_run_id" <<'SQL' | wc -l | tr -d ' '
+DELETE FROM "Elsa"."Bookmarks" b
+USING "Elsa"."WorkflowInstances" w
+WHERE b."WorkflowInstanceId" = w."Id"
+  AND w."CorrelationId" = :'run_id'
+RETURNING b."Id";
+SQL
+)"
+[ "$deleted_bm" -ge 1 ] || { echo "::error::failed to delete bookmark row for interrupted_resume_run" >&2; exit 1; }
+finished_run_id="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["finished_run"]["run_id"])' "$RUNS_JSON")"
+pre_fin_row="$(dc exec -T elsa-desktop-db psql -X -q -t -A -U elsa -d elsa -v run_id="$finished_run_id" <<'SQL'
+SELECT COUNT(*) || '|' || COALESCE(MIN("Id"), '') || '|' || COALESCE(MIN("Status"), '') || '|' || COALESCE(MIN("FinishedAt"::text), '')
+FROM "Elsa"."WorkflowInstances" WHERE "CorrelationId" = :'run_id';
+SQL
+)"
+[[ "$pre_fin_row" == 1\|*\|Finished\|* ]] \
+  || { echo "::error::unexpected pre-move finished_run DB row: ${pre_fin_row}" >&2; exit 1; }
+python3 tests/cell-upgrade/driver.py verify-before-move "$GATEWAY_URL" "$KEY_DIR" "$RUNS_JSON"
+python3 tests/cell-upgrade/driver.py check-saas         "$GATEWAY_URL" "$KEY_DIR" "$RUNS_JSON"
+section_done "2. seeded desktop runs (incl. interrupted resume, fanout cycle, nested sub-flow), verified baseline responses & SaaS probe"
 
 # Run the REAL workflow wrapper (invoke-pool-move.sh -> ssh/scp stand-in ->
 # run-pool-move-remote.sh -> upgrade-cell-pool.sh).
@@ -233,6 +254,7 @@ run_wrapper() {
   env \
     ADMIN_TOKEN="$ADMIN_TOK" \
     RUN_ATTEMPT="${RUN_ATTEMPT:-1}" \
+    RESTORE_MOVE_ID="${RESTORE_MOVE_ID:-}" \
     SSH_BIN="${BIN_DIR}/ssh" \
     SCP_BIN="${BIN_DIR}/scp" \
     REMOTE_DEPLOY_DIR="$WORK_DIR" \
@@ -258,11 +280,13 @@ run_wrapper() {
 # verify NO process in that group remains AND flock is released, and check SaaS.
 kill_pg_at() {
   local point="$1" op_id="$2" action="$3" tag="$4"; shift 4
+  local pool="${MOVE_POOL:-desktop}"
   local marker="${WORK_DIR}/kill-marker-${point}"
   rm -f "$marker"
   setsid env \
     ADMIN_TOKEN="$ADMIN_TOK" \
     RUN_ATTEMPT="${RUN_ATTEMPT:-1}" \
+    RESTORE_MOVE_ID="${RESTORE_MOVE_ID:-}" \
     SSH_BIN="${BIN_DIR}/ssh" \
     SCP_BIN="${BIN_DIR}/scp" \
     REMOTE_DEPLOY_DIR="$WORK_DIR" \
@@ -282,7 +306,7 @@ kill_pg_at() {
     TEST_KILL_MARKER="$marker" \
     "$@" \
     bash deploy/hetzner/invoke-pool-move.sh \
-      "$op_id" "$action" desktop "$tag" 0 "rehearsal@local" 22 "$SSH_DIR" \
+      "$op_id" "$action" "$pool" "$tag" 0 "rehearsal@local" 22 "$SSH_DIR" \
       > "${WORK_DIR}/bg-${point}.log" 2>&1 &
   local pgid=$!
 
@@ -353,40 +377,149 @@ kill_pg_at() {
   [ "$alive" -eq 0 ] || { echo "::error::process group ${pgid} still has live processes after kill at '${point}'" >&2; exit 1; }
   flock -n "${STATE_DIR}/deploy.lock" true \
     || { echo "::error::deploy.lock still held after killing process group at '${point}'" >&2; exit 1; }
-  python3 tests/cell-upgrade/driver.py check-saas "$GATEWAY_URL" "$KEY_DIR" "$RUNS_JSON"
+  if [ "$pool" = "desktop" ]; then
+    python3 tests/cell-upgrade/driver.py check-saas "$GATEWAY_URL" "$KEY_DIR" "$RUNS_JSON"
+  fi
 }
 
-# 3. Upgrade kill drills 1..5 through the real wrapper:
-#    after_one_offline -> during_stop (check 6-endpoint 503 + normal deploy skip) ->
-#    after_one_started -> after_pin -> before_final_line -> retry same OP_ID!
+# 3. Point 6: Named unfinished-move restore drills (OLD -> NEW interrupted BEFORE reopening,
+#    then restore back to OLD with RESTORE_MOVE_ID matching that exact unfinished move):
+#    - missing/wrong RESTORE_MOVE_ID -> refused, DB untouched
+#    - between_drop_and_create -> during_load -> after_one_started (marker row!) ->
+#      after_pin (marker row!) -> after_one_registered (stop cell-2, verify marker survived!)
+#    - restored 6ddd6c0 advances restore_step_run, restore_human_run, restore_nested_run
+#    - finished move & preflight failure followed by restore -> refused, DB untouched!
+OP_PRE_REST="rehearsal-upg-pre-rest"
+OP_REST="rehearsal-rest-1"
+kill_pg_at "after_one_started" "$OP_PRE_REST" upgrade "$NEW_TAG"
+for bad_mid in "" "wrong-move-id"; do
+  rc=0; RESTORE_MOVE_ID="$bad_mid" run_wrapper "rehearsal-rest-bad" restore "" 0 >/dev/null 2>&1 || rc=$?
+  [ "$rc" -ne 0 ] || { echo "::error::restore with bad RESTORE_MOVE_ID='${bad_mid}' was not refused!" >&2; exit 1; }
+done
+
+kill_pg_at "between_drop_and_create" "$OP_REST" restore "" RESTORE_MOVE_ID="$OP_PRE_REST"
+section_done "3a. restore kill #1 between_drop_and_create (named move_id=${OP_PRE_REST}): PGID & lock gone, SaaS OK"
+
+kill_pg_at "during_load" "$OP_REST" restore "" RESTORE_MOVE_ID="$OP_PRE_REST"
+rc=0; bad_upg="$(run_wrapper "rehearsal-upg-mid-restore" upgrade "$NEW_TAG" 0 2>&1)" || rc=$?
+if [ "$rc" -eq 0 ] || ! grep -q "db_unfinished" <<<"$bad_upg"; then
+  echo "::error::upgrade was allowed after interrupted pg_restore!" >&2; exit 1
+fi
+section_done "3b. restore kill #2 during_load: PGID & lock gone, upgrade refused, SaaS OK"
+
+kill_pg_at "after_one_started" "$OP_REST" restore "" RESTORE_MOVE_ID="$OP_PRE_REST"
+dc exec -T elsa-desktop-db psql -X -q -v ON_ERROR_STOP=1 -U elsa -d elsa \
+  -c 'CREATE TABLE _restore_marker (v int); INSERT INTO _restore_marker VALUES (42);' >/dev/null
+kill_pg_at "after_pin" "$OP_REST" restore "" RESTORE_MOVE_ID="$OP_PRE_REST"
+m1="$(dc exec -T elsa-desktop-db psql -X -q -t -A -U elsa -d elsa -c 'SELECT v FROM _restore_marker;')"
+[ "$m1" = "42" ] || { echo "::error::repeated restore after after_one_started dropped DB and lost marker!" >&2; exit 1; }
+section_done "3c. restore kills (after_one_started + after_pin): PHASE=db_done preserved marker row"
+
+kill_pg_at "after_one_registered" "$OP_REST" restore "" RESTORE_MOVE_ID="$OP_PRE_REST"
+rc=0; run_wrapper "rehearsal-reopen-refuse" reset_empty "$NEW_TAG" 0 >/dev/null 2>&1 || rc=$?
+[ "$rc" -ne 0 ] || { echo "::error::reset_empty was allowed once phase=reopening was set" >&2; exit 1; }
+dc stop -t 10 desktop-cell-2 >/dev/null
+rest_out="$(RUN_ATTEMPT=2 RESTORE_MOVE_ID="$OP_PRE_REST" run_wrapper "$OP_REST" restore "" 0 2>&1)"
+grep -q "^POOL_MOVE_DONE action=restore pool=desktop tag=${OLD_TAG}$" <<<"$rest_out" \
+  || { echo "::error::restore did not finish after after_one_registered kill" >&2; exit 1; }
+m2="$(dc exec -T elsa-desktop-db psql -X -q -t -A -U elsa -d elsa -c 'SELECT v FROM _restore_marker;')"
+[ "$m2" = "42" ] || { echo "::error::repeated restore after after_pin/after_one_registered wiped DB!" >&2; exit 1; }
+dc exec -T elsa-desktop-db psql -X -q -v ON_ERROR_STOP=1 -U elsa -d elsa -c 'DROP TABLE _restore_marker;' >/dev/null
+check_resume_env desktop-cell-1 ""
+check_resume_env desktop-cell-2 ""
+python3 tests/cell-upgrade/driver.py verify-reopened "$GATEWAY_URL" "$KEY_DIR" "$RUNS_JSON" after-restore
+python3 tests/cell-upgrade/driver.py check-saas      "$GATEWAY_URL" "$KEY_DIR" "$RUNS_JSON"
+
+# Point 6: finished move (done-desktop.env only) AND preflight failure followed by restore MUST be refused!
+rc=0; fin_rest="$(RESTORE_MOVE_ID="$OP_PRE_REST" run_wrapper "rehearsal-rest-finished" restore "" 0 2>&1)" || rc=$?
+if [ "$rc" -eq 0 ] || ! grep -q "restore_no_unfinished_move" <<<"$fin_rest"; then
+  echo "::error::restore on finished move was not refused!" >&2; exit 1
+fi
+rc=0; run_wrapper "rehearsal-preflight-fail" upgrade "$NEW_TAG" 0 MIN_FREE_MIB=999999999 >/dev/null 2>&1 || rc=$?
+[ "$rc" -ne 0 ] || { echo "::error::preflight low-disk upgrade unexpectedly succeeded!" >&2; exit 1; }
+rc=0; pf_rest="$(RESTORE_MOVE_ID="$OP_PRE_REST" run_wrapper "rehearsal-rest-after-pf" restore "" 0 2>&1)" || rc=$?
+if [ "$rc" -eq 0 ] || ! grep -q "restore_no_unfinished_move" <<<"$pf_rest"; then
+  echo "::error::restore after preflight failure was not refused!" >&2; exit 1
+fi
+section_done "3d. restore finished on real backup (${OLD_TAG}), saved runs advanced, finished & preflight-fail restores refused"
+
+# 4. Full upgrade kill drills (OLD -> NEW) + Point 7 overdue timer + Point 8 finished-run cell read:
+#    Use a generous rehearsal-only deadline (default 135s) covering 3 kill drills, 2x 10s drain,
+#    and up to a 60s container stop on a slow runner so the deadline stays strictly after stop.
+REHEARSAL_TIMER_SECONDS="${REHEARSAL_TIMER_SECONDS:-135}"
+python3 tests/cell-upgrade/driver.py seed-timer "$GATEWAY_URL" "$KEY_DIR" "$RUNS_JSON" "$REHEARSAL_TIMER_SECONDS"
 OP_UPG="rehearsal-upg-1"
 
 kill_pg_at "after_one_offline" "$OP_UPG" upgrade "$NEW_TAG"
-section_done "3a. kill #1 after_one_offline: PGID & lock gone, SaaS OK"
+section_done "4a. upgrade kill #1 after_one_offline: PGID & lock gone, SaaS OK"
 
 kill_pg_at "during_stop" "$OP_UPG" upgrade "$NEW_TAG"
+kill_pg_at "after_stop" "$OP_UPG" upgrade "$NEW_TAG" RUN_ATTEMPT=2
+# Point 7 (part 1): require BOTH old container IDs exist and report stopped (exited false),
+# record stop_confirmed_ms, verify deadline has NOT passed yet and both the unfinished run and
+# stored Elsa.Delay timer bookmark exist in Postgres BEFORE the deadline.
+for old_c in desktop-cell-1 desktop-cell-2; do
+  old_cid="$(dc ps -aq "$old_c" | head -n1)"
+  [ -n "$old_cid" ] || { echo "::error::${old_c} container ID missing after after_stop!" >&2; exit 1; }
+  old_state="$(docker inspect --format '{{.State.Status}} {{.State.Running}}' "$old_cid")"
+  [ "$old_state" = "exited false" ] \
+    || { echo "::error::${old_c} state was '${old_state}' (expected 'exited false') after after_stop!" >&2; exit 1; }
+done
+stop_confirmed_ms="$(python3 -c 'import time; print(int(time.time()*1000))')"
+timer_run_id="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["timer_run"]["run_id"])' "$RUNS_JSON")"
+timer_exp_ms="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["timer_run"]["expires_at_ms"])' "$RUNS_JSON")"
+[ "$stop_confirmed_ms" -lt "$timer_exp_ms" ] \
+  || { echo "::error::timer deadline (${timer_exp_ms}) already passed before old containers stopped (${stop_confirmed_ms})!" >&2; exit 1; }
+check_timer_stopped_db() {
+  local phase_lbl="$1" row
+  row="$(dc exec -T elsa-desktop-db psql -X -q -t -A -U elsa -d elsa -v run_id="$timer_run_id" <<'SQL'
+SELECT COUNT(DISTINCT w."Id") || '|' || COALESCE(MIN(w."Status"), '') || '|' ||
+       COALESCE(MIN(w."FinishedAt"::text), 'NULL') || '|' ||
+       COUNT(b."Id") FILTER (WHERE b."Name" = 'Elsa.Delay')
+FROM "Elsa"."WorkflowInstances" w
+LEFT JOIN "Elsa"."Bookmarks" b ON b."WorkflowInstanceId" = w."Id"
+WHERE w."CorrelationId" = :'run_id';
+SQL
+)"
+  [ "$row" = "1|Running|NULL|1" ] \
+    || { echo "::error::[timer ${phase_lbl}] expected '1|Running|NULL|1' (1 unfinished run + 1 Elsa.Delay bookmark), got '${row}'" >&2; exit 1; }
+}
+check_timer_stopped_db "before-deadline"
+after_before_query_ms="$(python3 -c 'import time; print(int(time.time()*1000))')"
+[ "$after_before_query_ms" -lt "$timer_exp_ms" ] \
+  || { echo "::error::timer deadline (${timer_exp_ms}) already passed by the time before-deadline DB check finished (${after_before_query_ms})!" >&2; exit 1; }
 python3 tests/cell-upgrade/driver.py check-closed-pool "$GATEWAY_URL" "$KEY_DIR" "$RUNS_JSON"
+# Wait relative to the stored deadline until strictly past expires_at_ms while both old cells stay stopped.
+python3 -c 'import sys,time; rem=(int(sys.argv[1])+2000-int(time.time()*1000))/1000.0; rem>0 and time.sleep(rem)' "$timer_exp_ms"
+check_timer_stopped_db "after-deadline-still-stopped"
 cp "${WORK_DIR}/.env" "${WORK_DIR}/incoming.env"
 sed -i "s|^TAMMA_ELSA_DESKTOP_IMAGE=.*|TAMMA_ELSA_DESKTOP_IMAGE=${NEW_IMAGE}|" "${WORK_DIR}/incoming.env"
 filt_err="$(bash deploy/hetzner/apply-pool-pins.sh "${WORK_DIR}/.env" "${WORK_DIR}/incoming.env" "$STATE_DIR" \
   "desktop-cell-1=desktop desktop-cell-2=desktop saas-cell-1=saas saas-cell-2=saas" 2>&1 >/dev/null || true)"
 grep -q "unfinished whole-pool move" <<<"$filt_err" || { echo "::error::normal deploy did not skip unfinished move" >&2; exit 1; }
-section_done "3b. kill #2 during_stop: deploy.lock blocked normal deploy, 6-endpoint 503/Retry-After, unfinished skip"
+section_done "4b. upgrade kill #2 during_stop: both old cells stopped, timer verified before & after deadline while stopped, 6-endpoint 503"
 
+# Note (Point 7): once the first new cell starts here, Elsa's startup scheduler MAY fire the
+# overdue DelayFor timer before the gateway opens; the guarantee is one firing after stop_confirmed_ms.
 kill_pg_at "after_one_started" "$OP_UPG" upgrade "$NEW_TAG" RUN_ATTEMPT=2
-section_done "3c. kill #3 after_one_started (attempt 2 continuation, half-started pool): PGID & lock gone, SaaS OK"
+section_done "4c. upgrade kill #3 after_one_started (attempt 2 continuation, half-started pool): PGID & lock gone, SaaS OK"
 
 kill_pg_at "after_pin" "$OP_UPG" upgrade "$NEW_TAG"
 [ -f "${STATE_DIR}/pin-desktop.env" ] || { echo "::error::pin file missing at after_pin" >&2; exit 1; }
-section_done "3d. kill #4 after_pin: PGID & lock gone, pin present, SaaS OK"
+section_done "4d. upgrade kill #4 after_pin: PGID & lock gone, pin present, SaaS OK"
 
 kill_pg_at "after_one_registered" "$OP_UPG" upgrade "$NEW_TAG"
+# Point 6: restore once PHASE=reopening has begun MUST be refused (even with matching RESTORE_MOVE_ID)!
+rc=0; reop_rest="$(RESTORE_MOVE_ID="$OP_UPG" run_wrapper "rehearsal-rest-reopening" restore "" 0 2>&1)" || rc=$?
+if [ "$rc" -eq 0 ] || ! grep -q "reopening_locked" <<<"$reop_rest"; then
+  echo "::error::restore during PHASE=reopening was not refused!" >&2; exit 1
+fi
 # Round 6 Point 2: desktop killed after 1 cell registered -> saas MUST refuse!
 rc=0; saas_early="$(MOVE_POOL=saas run_wrapper "rehearsal-saas-early" upgrade "$NEW_TAG" 0 2>&1)" || rc=$?
 if [ "$rc" -eq 0 ] || ! grep -q "was not closed" <<<"$saas_early"; then
   echo "::error::saas move started while desktop was unfinished (1 cell registered)!" >&2; exit 1
 fi
-section_done "3d2. kill after_one_registered on desktop: saas move refused while desktop unfinished"
+section_done "4d2. kill after_one_registered on desktop: restore refused (reopening_locked) & saas refused"
 
 kill_pg_at "before_final_line" "$OP_UPG" upgrade "$NEW_TAG"
 [ ! -f "${STATE_DIR}/move-desktop.env" ] && [ -f "${STATE_DIR}/done-desktop.env" ] \
@@ -399,18 +532,50 @@ grep -q "^POOL_MOVE_DONE action=upgrade pool=desktop tag=${NEW_TAG}$" <<<"$idem_
 if grep -q "Closing pool" <<<"$idem_out"; then
   echo "::error::same OP_ID retry re-closed the pool instead of using done file" >&2; exit 1
 fi
-[ "$(find "$STATE_DIR" -maxdepth 1 -name 'elsa-desktop-*.pgdump.gz' | wc -l | tr -d ' ')" -eq 1 ] \
-  || { echo "::error::retries created more than 1 backup" >&2; exit 1; }
+[ "$(find "$STATE_DIR" -maxdepth 1 -name "elsa-desktop-${OP_UPG}.pgdump.gz" | wc -l | tr -d ' ')" -eq 1 ] \
+  || { echo "::error::expected exactly 1 backup for ${OP_UPG}" >&2; exit 1; }
 
 check_resume_env desktop-cell-1 "true"
 check_resume_env desktop-cell-2 "true"
 check_resume_env saas-cell-1    ""
 check_resume_env saas-cell-2    ""
-python3 tests/cell-upgrade/driver.py verify-reopened "$GATEWAY_URL" "$KEY_DIR" "$RUNS_JSON" after-move
-python3 tests/cell-upgrade/driver.py check-saas      "$GATEWAY_URL" "$KEY_DIR" "$RUNS_JSON"
-section_done "3e. kill #5 before_final_line + same OP_ID idempotency, 1 backup, switch=true, 6 endpoints 200 OK"
 
-# 3f. Explicit check (#167): requests sent while the pool is closed just before reopening
+# Point 7 (part 2): read /v1/workflows/events FIRST (WITHOUT /continue!) and verify DB state.
+python3 tests/cell-upgrade/driver.py verify-timer "$GATEWAY_URL" "$KEY_DIR" "$RUNS_JSON" "$stop_confirmed_ms"
+timer_db="$(dc exec -T elsa-desktop-db psql -X -q -t -A -U elsa -d elsa -v run_id="$timer_run_id" <<'SQL'
+SELECT COUNT(DISTINCT w."Id") || '|' || COALESCE(MIN(w."Status"), '') || '|' ||
+       COALESCE(CAST(FLOOR(EXTRACT(EPOCH FROM MIN(w."FinishedAt")) * 1000) AS bigint)::text, '0') || '|' ||
+       COUNT(b."Id")
+FROM "Elsa"."WorkflowInstances" w
+LEFT JOIN "Elsa"."Bookmarks" b ON b."WorkflowInstanceId" = w."Id"
+WHERE w."CorrelationId" = :'run_id';
+SQL
+)"
+IFS='|' read -r t_cnt t_st t_fin_ms t_bms <<<"$timer_db"
+if [ "$t_cnt" != "1" ] || [ "$t_st" != "Finished" ] || [ "$t_bms" != "0" ] || [ "$t_fin_ms" -lt "$stop_confirmed_ms" ]; then
+  echo "::error::timer_run post-move DB check failed: got '${timer_db}' (stop_confirmed_ms=${stop_confirmed_ms})" >&2; exit 1
+fi
+
+python3 tests/cell-upgrade/driver.py verify-reopened "$GATEWAY_URL" "$KEY_DIR" "$RUNS_JSON" after-move
+
+# Point 8: prove finished_run read actually hits the upgraded 7b9904a cell (not Redis alone!),
+# returns the exact same instance & complete ending, and nothing new started in Postgres.
+ev_hits_before="$(dc logs --no-color desktop-cell-1 desktop-cell-2 2>/dev/null | grep -c 'HTTP POST /internal/brain/v1/workflows/events responded 200' || true)"
+python3 tests/cell-upgrade/driver.py verify-finished-cell "$GATEWAY_URL" "$KEY_DIR" "$RUNS_JSON"
+ev_hits_after="$(dc logs --no-color desktop-cell-1 desktop-cell-2 2>/dev/null | grep -c 'HTTP POST /internal/brain/v1/workflows/events responded 200' || true)"
+[ "$ev_hits_after" -eq $((ev_hits_before + 1)) ] \
+  || { echo "::error::finished_run /events did not hit upgraded desktop cell (before=${ev_hits_before} after=${ev_hits_after})" >&2; exit 1; }
+post_fin_row="$(dc exec -T elsa-desktop-db psql -X -q -t -A -U elsa -d elsa -v run_id="$finished_run_id" <<'SQL'
+SELECT COUNT(*) || '|' || COALESCE(MIN("Id"), '') || '|' || COALESCE(MIN("Status"), '') || '|' || COALESCE(MIN("FinishedAt"::text), '')
+FROM "Elsa"."WorkflowInstances" WHERE "CorrelationId" = :'run_id';
+SQL
+)"
+[ "$post_fin_row" = "$pre_fin_row" ] \
+  || { echo "::error::finished_run DB row changed after replay/read: before='${pre_fin_row}' after='${post_fin_row}'" >&2; exit 1; }
+python3 tests/cell-upgrade/driver.py check-saas      "$GATEWAY_URL" "$KEY_DIR" "$RUNS_JSON"
+section_done "4e. upgrade done + idempotency, Point 7 overdue timer (/events first, no /continue), Point 8 finished replay + upgraded-cell hit proof"
+
+# 4f. Explicit check (#167): requests sent while the pool is closed just before reopening
 #     are held by the gateway and return HTTP 200 as soon as the pool opens again.
 for c in desktop-cell-1 desktop-cell-2; do
   printf 'header = "Authorization: Bearer %s"\n' "$ADMIN_TOK" \
@@ -425,9 +590,9 @@ for c in desktop-cell-1 desktop-cell-2; do
         --data-binary "{\"cell_id\":\"${c}\",\"pool\":\"desktop\",\"base_url\":\"http://${c}:8080\",\"region\":\"\",\"weight\":100,\"max_tenants\":0}" >/dev/null
 done
 wait "$hold_pid"
-section_done "3f. closed-pool hold: requests sent before reopen were held and returned HTTP 200 on reopen"
+section_done "4f. closed-pool hold: requests sent before reopen were held and returned HTTP 200 on reopen"
 
-# 4. Normal deploy after successful move:
+# 5. Normal deploy after successful move:
 #    - one-off elsa_image_tag matching PIN_TAG while saved var is old MUST keep pin
 #    - old GitHub var gets overridden by pin
 #    - saved var matching PIN_TAG clears pin; pool-desktop.env persists
@@ -448,49 +613,9 @@ SAVED_ELSA_TAG_DESKTOP="$NEW_TAG" SAVED_ELSA_TAG_SAAS="$OLD_TAG" \
   bash deploy/hetzner/apply-pool-pins.sh "${WORK_DIR}/.env" "${WORK_DIR}/new-gh.env" "$STATE_DIR" "desktop-cell-1=desktop saas-cell-1=saas" >/dev/null
 [ ! -f "${STATE_DIR}/pin-desktop.env" ] || { echo "::error::pin not cleared when saved var matched" >&2; exit 1; }
 [ -f "${WORK_DIR}/pool-desktop.env" ] || { echo "::error::pool-desktop.env disappeared" >&2; exit 1; }
-section_done "4. pin kept on one-off tag, protected old tag & cleared when saved var matched"
+section_done "5. pin kept on one-off tag, protected old tag & cleared when saved var matched"
 
-# 5. Restore kill drills using the REAL done-desktop.env created by Section 3 (NEVER hand-crafted!):
-#    between_drop_and_create -> during_load -> after_one_started (marker row!) ->
-#    after_pin (marker row!) -> after_one_registered (stop cell-2, verify marker survived!)
-OP_REST="rehearsal-rest-1"
-kill_pg_at "between_drop_and_create" "$OP_REST" restore ""
-section_done "5a. kill #6 between_drop_and_create: PGID & lock gone, SaaS OK"
-
-kill_pg_at "during_load" "$OP_REST" restore ""
-rc=0; bad_upg="$(run_wrapper "rehearsal-upg-mid-restore" upgrade "$NEW_TAG" 0 2>&1)" || rc=$?
-if [ "$rc" -eq 0 ] || ! grep -q "db_unfinished" <<<"$bad_upg"; then
-  echo "::error::upgrade was allowed after interrupted pg_restore!" >&2; exit 1
-fi
-section_done "5b. kill #7 during_load (live pg_restore killed): PGID & lock gone, upgrade refused, SaaS OK"
-
-# Round 6 Point 1: kill restore at after_one_started AND after_pin; plant a marker row in elsa
-# after_one_started and prove it SURVIVES both repeated restores (PHASE=db_done never re-drops DB!).
-kill_pg_at "after_one_started" "$OP_REST" restore ""
-dc exec -T elsa-desktop-db psql -X -q -v ON_ERROR_STOP=1 -U elsa -d elsa \
-  -c 'CREATE TABLE _restore_marker (v int); INSERT INTO _restore_marker VALUES (42);' >/dev/null
-kill_pg_at "after_pin" "$OP_REST" restore ""
-m1="$(dc exec -T elsa-desktop-db psql -X -q -t -A -U elsa -d elsa -c 'SELECT v FROM _restore_marker;')"
-[ "$m1" = "42" ] || { echo "::error::repeated restore after after_one_started dropped DB and lost marker!" >&2; exit 1; }
-section_done "5c. Round 6 Point 1 kills (after_one_started + after_pin): PHASE=db_done preserved marker row"
-
-kill_pg_at "after_one_registered" "$OP_REST" restore ""
-rc=0; run_wrapper "rehearsal-reopen-refuse" reset_empty "$NEW_TAG" 0 >/dev/null 2>&1 || rc=$?
-[ "$rc" -ne 0 ] || { echo "::error::reset_empty was allowed once phase=reopening was set" >&2; exit 1; }
-dc stop -t 10 desktop-cell-2 >/dev/null
-rest_out="$(RUN_ATTEMPT=2 run_wrapper "$OP_REST" restore "" 0 2>&1)"
-grep -q "^POOL_MOVE_DONE action=restore pool=desktop tag=${OLD_TAG}$" <<<"$rest_out" \
-  || { echo "::error::restore did not finish after after_one_registered kill" >&2; exit 1; }
-m2="$(dc exec -T elsa-desktop-db psql -X -q -t -A -U elsa -d elsa -c 'SELECT v FROM _restore_marker;')"
-[ "$m2" = "42" ] || { echo "::error::repeated restore after after_pin/after_one_registered wiped DB!" >&2; exit 1; }
-check_resume_env desktop-cell-1 ""
-check_resume_env desktop-cell-2 ""
-python3 tests/cell-upgrade/driver.py verify-reopened "$GATEWAY_URL" "$KEY_DIR" "$RUNS_JSON" after-restore
-python3 tests/cell-upgrade/driver.py check-saas      "$GATEWAY_URL" "$KEY_DIR" "$RUNS_JSON"
-section_done "5d. restore finished on real backup from done-desktop.env: marker survived, switch unset, saved runs advanced on ${OLD_TAG}"
-
-# 6. Clean uninterrupted Desktop upgrade (OLD -> NEW) and Desktop restore (NEW -> OLD),
-#    using the real 10s drain, measuring per-phase & total downtime on one line.
+# 6. Clean uninterrupted Desktop upgrade timing & unfinished-move restore timing (10s drain).
 extract_timing() {
   local pool="$1" action="$2" out="$3" line
   line="$(grep -m1 -E "^>>> \[${pool}\] pool closed duration \(${action}\): [0-9]+s \(drain=[0-9]+s stop=[0-9]+s backup=[0-9]+s check=[0-9]+s db=[0-9]+s start_health=[0-9]+s stuck=[0-9]+s reopen=[0-9]+s\); the gateway holds requests up to 45s while closed unless waiter limits are reached$" <<<"$out" || true)"
@@ -502,13 +627,12 @@ total_of() { sed -nE 's/^>>> \[[^]]+\] pool closed duration \([^)]+\): ([0-9]+)s
 desk_upg_out="$(run_wrapper "rehearsal-time-desk-upg" upgrade "$NEW_TAG" 0 2>&1)"
 desk_upg_line="$(extract_timing desktop upgrade "$desk_upg_out")"
 echo "$desk_upg_line"
-desk_rest_out="$(run_wrapper "rehearsal-time-desk-rest" restore "" 0 2>&1)"
+kill_pg_at "after_one_started" "rehearsal-time-desk-seed" upgrade "$NEW_TAG"
+desk_rest_out="$(RESTORE_MOVE_ID="rehearsal-time-desk-seed" run_wrapper "rehearsal-time-desk-rest" restore "" 0 2>&1)"
 desk_rest_line="$(extract_timing desktop restore "$desk_rest_out")"
 echo "$desk_rest_line"
 echo "DOWNTIME_SUMMARY pool=desktop upgrade=$(total_of "$desk_upg_line")s restore=$(total_of "$desk_rest_line")s (the gateway holds requests up to 45s while closed unless waiter limits are reached)"
-# Upgrade desktop back onto NEW_TAG so desktop is finished on NEW_TAG before SaaS drills.
-run_wrapper "rehearsal-desk-final-upg" upgrade "$NEW_TAG" 0 >/dev/null
-section_done "6. clean desktop upgrade (${OLD_TAG}->${NEW_TAG}) & restore timings with 10s drain"
+section_done "6. clean desktop upgrade & unfinished-move restore timings with 10s drain"
 
 # 7. Failure drills + unexpected unfinished runs drills (Desktop & SaaS) + clean SaaS timings.
 for c in saas-cell-1 saas-cell-2; do
@@ -525,6 +649,15 @@ if [ "$rc" -eq 0 ] || ! grep -q "was not closed" <<<"$other_out"; then
   echo "::error::did not refuse closing desktop while saas was closed" >&2; exit 1
 fi
 
+# Point 4: fresh move with a stopped cell MUST be refused at preflight before closing anything.
+dc stop -t 10 desktop-cell-1 >/dev/null
+rc=0; fresh_stop_out="$(run_wrapper "rehearsal-fresh-stopped" upgrade "$NEW_TAG" 0 2>&1)" || rc=$?
+if [ "$rc" -eq 0 ] || ! grep -q "preflight_old_image" <<<"$fresh_stop_out" || [ -f "${STATE_DIR}/move-desktop.env" ]; then
+  echo "::error::fresh move with stopped cell was not refused at preflight" >&2; exit 1
+fi
+dc up -d --wait --wait-timeout 120 desktop-cell-1 >/dev/null
+# Resumed move with an uncleanly stopped cell MUST fail closed with unclean_stop until ALLOW_UNCLEAN_STOP=1.
+kill_pg_at "after_one_offline" "rehearsal-unclean" upgrade "$NEW_TAG"
 dc stop -t 0 desktop-cell-1 >/dev/null
 rc=0; unc_out="$(run_wrapper "rehearsal-unclean" upgrade "$NEW_TAG" 0 2>&1)" || rc=$?
 if [ "$rc" -eq 0 ] || ! grep -q "unclean_stop" <<<"$unc_out"; then
@@ -590,12 +723,13 @@ dc exec -T elsa-desktop-db psql -X -q -v ON_ERROR_STOP=1 -U elsa -d elsa \
   -c "DELETE FROM \"Elsa\".\"WorkflowInstances\" WHERE \"Id\" = 'drill-disabled-child-1';" >/dev/null
 section_done "7b. desktop unexpected runs: (a) non-brain & (b) switched-off child stopped move, explicit accept continued"
 
-# 7c. SaaS pool: clean SaaS upgrade (OLD->NEW) & restore (NEW->OLD) timings FIRST (on a clean DB),
+# 7c. SaaS pool: clean SaaS upgrade (OLD->NEW) & unfinished-move restore timings FIRST (on a clean DB),
 #     then (a) hourly-analytics-rollup drill so the drill row is never restored from an earlier backup!
 saas_upg_out="$(MOVE_POOL=saas run_wrapper "rehearsal-time-saas-upg" upgrade "$NEW_TAG" 0 2>&1)"
 saas_upg_line="$(extract_timing saas upgrade "$saas_upg_out")"
 echo "$saas_upg_line"
-saas_rest_out="$(MOVE_POOL=saas run_wrapper "rehearsal-time-saas-rest" restore "" 0 2>&1)"
+MOVE_POOL=saas kill_pg_at "after_one_started" "rehearsal-time-saas-seed" upgrade "$NEW_TAG"
+saas_rest_out="$(MOVE_POOL=saas RESTORE_MOVE_ID="rehearsal-time-saas-seed" run_wrapper "rehearsal-time-saas-rest" restore "" 0 2>&1)"
 saas_rest_line="$(extract_timing saas restore "$saas_rest_out")"
 echo "$saas_rest_line"
 echo "DOWNTIME_SUMMARY pool=saas upgrade=$(total_of "$saas_upg_line")s restore=$(total_of "$saas_rest_line")s (the gateway holds requests up to 45s while closed unless waiter limits are reached)"

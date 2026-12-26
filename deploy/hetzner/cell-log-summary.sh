@@ -10,12 +10,14 @@
 # It is read whole into a variable first: nothing stops reading early, so a
 # writer never gets SIGPIPE. Prints, in this order:
 #
-#   skipped: <cell> Brain flow <id>@<version> (<hex>…) skipped: <reason>
-#   ::warning title=Elsa flow skipped::<cell>: Brain flow <id>@<version> (<hex>…) skipped: <reason>
-#       for a line in the cell's exact format ([HH:MM:SS INF|WRN|ERR] Brain
-#       flow ...), rebuilt from its checked fields: id [a-z0-9-]{1,64},
-#       version semver, hash prefix [0-9a-f]{6,16}, reason [a-z_]{1,40}.
-#       At most 20 per cell; the rest are counted only.
+#   skipped: <cell> <n> x <id>
+#   ::warning title=Elsa flow skipped::<cell>: <n> x <id>
+#       for lines in the cell's exact format ([HH:MM:SS INF|WRN|ERR] Brain
+#       flow ...), grouped by definition ID from the single fixed public
+#       definition ID allowlist in deploy/hetzner/unexpected-runs.sh (every
+#       other valid slug is mapped to "<other>"; never prints version suffix,
+#       hash, or skip reason text). At most 20 distinct labels per cell; any
+#       remainder is counted only.
 #   skipped: <cell> <n> x skipped (unparsed)
 #       other lines that mention "Brain flow" and "skipped": a count only.
 #   errors (before last start): <cell> <n> x <label>
@@ -99,12 +101,30 @@ if [ "${#log}" -gt "$max_bytes" ]; then
   exit 0
 fi
 
-out="$(awk -v cell="$cell" '
+# Load the single shared public definition ID allowlist from unexpected-runs.sh
+# next to this script (no environment override; fail-closed to empty -> <other>).
+script_dir="$(cd "$(dirname "$0")" && pwd)"
+pub_ids_src="${script_dir}/unexpected-runs.sh"
+pub_ids=""
+if [ -r "$pub_ids_src" ]; then
+  pub_ids="$(awk '
+    /^# BEGIN PUBLIC_DEFINITION_IDS$/ { on = 1; next }
+    /^# END PUBLIC_DEFINITION_IDS$/   { on = 0; exit }
+    on && /^[[:space:]]*"[a-z0-9][a-z0-9._-]*",[[:space:]]*$/ {
+      s = $0; sub(/^[[:space:]]*"/, "", s); sub(/",[[:space:]]*$/, "", s)
+      printf "%s%s", (n++ ? " " : ""), s
+    }
+  ' "$pub_ids_src" 2>/dev/null || true)"
+fi
+
+out="$(awk -v cell="$cell" -v pub_list="$pub_ids" '
 BEGIN {
   ell = sprintf("%c%c%c", 226, 128, 166)   # U+2026, as the cell writes it
   tail = ell ") skipped: "
   ansi = sprintf("%c", 27) "\\[[0-9;]*m"
   shown = 0; strict = 0; unparsed = 0; errors = 0
+  split(pub_list, p_arr, " ")
+  for (i in p_arr) if (p_arr[i] != "") pub[p_arr[i]] = 1
   # Fixed categories: the first that matches names the error.
   ncat = 6
   pat[1] = "platform_events";               label[1] = "platform_events (known)"
@@ -113,15 +133,13 @@ BEGIN {
   pat[4] = "TenantCleanupRequestedTrigger"; label[4] = "TenantCleanupRequestedTrigger"
   pat[5] = "TenantDeleteRequestedTrigger";  label[5] = "TenantDeleteRequestedTrigger"
   pat[6] = "nalytics rollup";               label[6] = "analytics rollup"
-  # Exception types that may be printed: these names, or a type name in
-  # these namespaces.
-  split("TaskCanceledException OperationCanceledException TimeoutException InvalidOperationException ArgumentException NullReferenceException HttpRequestException DbUpdateException NpgsqlException PostgresException", t, " ")
-  for (i in t) bare[t[i]] = 1
-  split("System. Npgsql. Microsoft.EntityFrameworkCore. System.Net.Http. System.Text.Json. Elsa.", t, " ")
-  for (i in t) nspace[t[i]] = 1
+  # Fixed list of exact exception type names allowed in public log summaries.
+  # No namespace wildcards; any other exception type becomes "<other exception>".
+  split("TaskCanceledException OperationCanceledException TimeoutException InvalidOperationException ArgumentException ArgumentNullException NullReferenceException HttpRequestException DbUpdateException DbUpdateConcurrencyException NpgsqlException PostgresException IOException SocketException JsonException FormatException NotSupportedException ObjectDisposedException UnauthorizedAccessException AggregateException System.TaskCanceledException System.Threading.Tasks.TaskCanceledException System.OperationCanceledException System.TimeoutException System.InvalidOperationException System.ArgumentException System.ArgumentNullException System.NullReferenceException System.AggregateException System.FormatException System.NotSupportedException System.ObjectDisposedException System.UnauthorizedAccessException System.IO.IOException System.Net.Http.HttpRequestException System.Net.Sockets.SocketException System.Text.Json.JsonException Microsoft.EntityFrameworkCore.DbUpdateException Microsoft.EntityFrameworkCore.DbUpdateConcurrencyException Npgsql.NpgsqlException Npgsql.PostgresException Elsa.Workflows.Exceptions.WorkflowGraphNotFoundException Elsa.Workflows.Exceptions.TypeConversionException", t, " ")
+  for (i in t) allowed_exc[t[i]] = 1
 }
-# skip_line(line): the rebuilt "Brain flow ..." text, or "" if it is not
-# exactly the cell format.
+# skip_line(line): the allowed definition ID (or "<other>") if line matches the
+# exact cell format, or "" otherwise. Never returns version, hash, or reason text.
 function skip_line(line,    rest, at, sp, el, id, ver, hex, reason) {
   rest = line
   gsub(ansi, "", rest)
@@ -139,7 +157,7 @@ function skip_line(line,    rest, at, sp, el, id, ver, hex, reason) {
   if (ver !~ /^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.]+)?$/ || length(ver) > 40) return ""
   if (hex !~ /^[0-9a-f]+$/ || length(hex) < 6 || length(hex) > 16) return ""
   if (reason !~ /^[a-z_]+$/ || length(reason) > 40) return ""
-  return "Brain flow " id "@" ver " (" hex ell ") skipped: " reason
+  return (id in pub) ? id : "<other>"
 }
 { L[NR] = $0 }
 # body(line): the line without the compose prefix, colour codes and CR.
@@ -168,22 +186,10 @@ function poller_known(i,    j) {
   }
   return 0
 }
-# listed(t): t is a complete .NET exception type name we may print.
-function listed(t,    ns, rest) {
-  if (length(t) > 120) return 0
-  if (t in bare) return 1
-  for (ns in nspace) {
-    if (index(t, ns) == 1) {
-      rest = substr(t, length(ns) + 1)
-      if (rest ~ /^([A-Z][A-Za-z0-9]*\.)*[A-Z][A-Za-z0-9]*Exception$/) return 1
-    }
-  }
-  return 0
-}
 # exc_type(i): for the 5 lines after line i, in the same entry: the first
 # token ending in "Exception" at the start of a trimmed line (or right after
-# a leading "---> "), followed by a boundary. Its name if listed,
-# "unlisted type" if not, "no type" if there is none.
+# a leading "---> "), followed by a boundary. Its exact name if in the fixed
+# allowlist, "<other exception>" if not, "no type" if there is none.
 function exc_type(i,    j, t, tok) {
   for (j = i + 1; j <= i + 5 && j <= NR; j++) {
     if (is_entry(j, "[A-Z][A-Z][A-Z]")) break
@@ -193,7 +199,7 @@ function exc_type(i,    j, t, tok) {
     if (!match(t, /^[A-Za-z0-9_.]+/)) continue
     tok = substr(t, 1, RLENGTH)
     if (tok !~ /.Exception$/) continue
-    return listed(tok) ? tok : "unlisted type"
+    return (tok in allowed_exc) ? tok : "<other exception>"
   }
   return "no type"
 }
@@ -266,11 +272,7 @@ END {
     s = skip_line(L[i])
     if (s != "") {
       strict++
-      if (shown < 20) {
-        shown++
-        print "skipped: " cell " " s
-        print "::warning title=Elsa flow skipped::" cell ": " s
-      }
+      skip_cnt[s]++
       continue
     }
     if (index(L[i], "Brain flow") && index(L[i], "skipped")) unparsed++
@@ -281,7 +283,22 @@ END {
       if (i > start) { since++; after[k]++ } else { before[k]++ }
     }
   }
-  if (strict > shown) print "skipped: " cell " " (strict - shown) " x skipped (not shown)"
+  sn = 0
+  for (k in skip_cnt) snm[++sn] = k
+  sshown = (sn <= 20) ? sn : 20
+  for (i = 1; i <= sshown; i++) {
+    best = i
+    for (j = i + 1; j <= sn; j++)
+      if (skip_cnt[snm[j]] > skip_cnt[snm[best]] || (skip_cnt[snm[j]] == skip_cnt[snm[best]] && snm[j] < snm[best])) best = j
+    stmp = snm[i]; snm[i] = snm[best]; snm[best] = stmp
+    print "skipped: " cell " " skip_cnt[snm[i]] " x " snm[i]
+    print "::warning title=Elsa flow skipped::" cell ": " skip_cnt[snm[i]] " x " snm[i]
+  }
+  if (sn > sshown) {
+    srest = 0
+    for (j = sshown + 1; j <= sn; j++) srest += skip_cnt[snm[j]]
+    print "skipped: " cell " " srest " x (" (sn - sshown) " more flows)"
+  }
   if (unparsed) print "skipped: " cell " " unparsed " x skipped (unparsed)"
   report("before last start", before)
   report("since last start", after)
