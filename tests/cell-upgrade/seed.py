@@ -325,6 +325,10 @@ def _unwrap_elsa_list(val: Any) -> list[Any]:
     return []
 
 
+# Long enough that replacing an id never touches other text.
+MIN_ID_LEN = 10
+
+
 def extract_template_ids(
     wi: dict[str, Any],
     bookmarks: list[dict[str, Any]],
@@ -335,9 +339,10 @@ def extract_template_ids(
     """Validate a template run and extract every ID that must be replaced."""
     wi_id = wi.get("Id")
     corr_id = wi.get("CorrelationId")
-    if not isinstance(wi_id, str) or len(wi_id) < 16:
+    # Elsa ids are hex without leading zeros, so some have fewer than 16 characters.
+    if not isinstance(wi_id, str) or len(wi_id) < MIN_ID_LEN:
         raise RuntimeError(f"unexpected template WorkflowInstance Id: {wi_id!r}")
-    if not isinstance(corr_id, str) or len(corr_id) < 16:
+    if not isinstance(corr_id, str) or len(corr_id) < MIN_ID_LEN:
         raise RuntimeError(f"unexpected template CorrelationId: {corr_id!r}")
     if wi.get("ParentWorkflowInstanceId"):
         raise RuntimeError("template run must be a root run (ParentWorkflowInstanceId IS NULL)")
