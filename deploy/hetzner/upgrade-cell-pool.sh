@@ -468,10 +468,11 @@ fi
 if [ -f "${STATE_DIR}/move-${OTHER_POOL}.env" ]; then
   fail_preflight "other_pool_unfinished" "Pool ${OTHER_POOL} has an unfinished move; finish ${OTHER_POOL} before starting ${POOL}."
 fi
-if [ "$POOL" = "saas" ]; then
-  [ -f "${STATE_DIR}/done-desktop.env" ] || fail_preflight "desktop_not_done" "Desktop pool move is not completed yet; finish desktop before starting saas."
-  if ! check_cell_healthy desktop-cell-1 || ! check_cell_healthy desktop-cell-2; then
-    fail_preflight "desktop_unhealthy" "Both desktop cells must pass live health checks before starting saas."
+# Either pool may go first. The other one serves alone meanwhile, so a new move starts
+# only while both of its cells are healthy. One that has begun may always be finished.
+if [ "$MOVE_ACTION" = "upgrade" ] && [ -z "$PHASE" ]; then
+  if ! check_cell_healthy "${OTHER_POOL}-cell-1" || ! check_cell_healthy "${OTHER_POOL}-cell-2"; then
+    fail_preflight "other_pool_unhealthy" "Both ${OTHER_POOL} cells must pass live health checks before starting ${POOL}."
   fi
 fi
 

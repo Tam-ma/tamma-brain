@@ -866,7 +866,7 @@ LEG
   fi
   grep -q '^POOL_MOVE_DONE action=restore pool=desktop ' <<<"$out" || fail "r6-p1 repeated restore missing POOL_MOVE_DONE"
 
-  # Round 6 Point 2: saas MUST NOT move while desktop is unfinished or either desktop cell is offline/unhealthy!
+  # A pool must not start while the other one is unfinished, offline or unhealthy.
   printf 'TAMMA_ELSA_SAAS_IMAGE=ghcr.io/tam-ma/tamma-elsa:sha-c9dc5e4\n' >> "$stub/u/.env"
   # 2a: desktop killed with 1 cell registered (move-desktop.env exists, desktop-cell-1 active, desktop-cell-2 offline)
   cp "$stub/u/state/done-desktop.env" "$stub/u/state/move-desktop.env"
@@ -884,15 +884,17 @@ LEG
   echo "active" > "$stub/u/status.desktop-cell-2"
   rc=0; out="$(STUB_POOL=saas run_u op-r6-p2-c upgrade STUB_UNHEALTHY_CELL=desktop-cell-2 TARGET_IMAGE="ghcr.io/tam-ma/tamma-elsa:sha-next555" 2>&1)" || rc=$?
   [ "$rc" -ne 0 ] || fail "Round 6 Point 2: saas started while desktop-cell-2 failed live health check!"
-  # 2d: desktop never completed (done-desktop.env absent) -> saas refuses!
+  # 2d: the same the other way round: desktop refuses while a saas cell fails its health check.
+  rc=0; out="$(run_u op-r6-p2-d upgrade STUB_UNHEALTHY_CELL=saas-cell-2 TARGET_IMAGE="ghcr.io/tam-ma/tamma-elsa:sha-next555" 2>&1)" || rc=$?
+  if [ "$rc" -eq 0 ] || ! grep -q "Both saas cells must pass" <<<"$out"; then
+    fail "desktop started while saas-cell-2 failed its health check: $out"
+  fi
+  # 2e: SaaS first: desktop was never moved (no done-desktop.env), its cells are active and healthy.
   mv "$stub/u/state/done-desktop.env" "$stub/u/state/done-desktop.env.bak"
-  rc=0; out="$(STUB_POOL=saas run_u op-r6-p2-d upgrade TARGET_IMAGE="ghcr.io/tam-ma/tamma-elsa:sha-next555" 2>&1)" || rc=$?
-  [ "$rc" -ne 0 ] || fail "Round 6 Point 2: saas started before desktop move completed (no done-desktop.env)!"
-  mv "$stub/u/state/done-desktop.env.bak" "$stub/u/state/done-desktop.env"
-  # 2e: desktop completed + both desktop cells active & healthy -> saas succeeds!
   out="$(STUB_POOL=saas run_u op-r6-p2-ok upgrade TARGET_IMAGE="ghcr.io/tam-ma/tamma-elsa:sha-next555" 2>&1)" \
-    || fail "Round 6 Point 2: saas failed even though desktop is finished and healthy: $out"
-  grep -q '^POOL_MOVE_DONE action=upgrade pool=saas tag=sha-next555$' <<<"$out" || fail "r6-p2 saas missing POOL_MOVE_DONE"
+    || fail "saas first failed with a healthy desktop pool: $out"
+  mv "$stub/u/state/done-desktop.env.bak" "$stub/u/state/done-desktop.env"
+  grep -q '^POOL_MOVE_DONE action=upgrade pool=saas tag=sha-next555$' <<<"$out" || fail "saas first: missing POOL_MOVE_DONE"
 
   # 5h. Finished move CANNOT be restored by workflow dispatch (database untouched); backup retention <= 2, no .sha256.
   # shellcheck disable=SC1091

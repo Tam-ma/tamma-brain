@@ -51,7 +51,7 @@ on:
           - restore
           - reset_empty
       pool_upgrade_pool:
-        description: "Pool to move, restore, or reset empty (desktop before saas)"
+        description: "Pool to move, restore, or reset empty (either may go first; the other must be healthy)"
         required: false
         default: ""
         type: choice
