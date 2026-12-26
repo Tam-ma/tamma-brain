@@ -60,12 +60,13 @@ jobs:
           fi
           day=""
           taken=""
+          has_manifest=0
           if [ -n "$INPUT_DATE" ]; then
             d="$INPUT_DATE"
+            rm -f enc/manifest.json
             if get "$d" manifest.json && taken="$(jq -er '.taken_at_ms' enc/manifest.json 2>/dev/null)" && [[ "$taken" =~ ^[0-9]{13}$ ]]; then
-              mv enc/manifest.json "$RUNNER_TEMP/manifest.json"
-              get "$d" elsa-desktop.pgdump.gz.age || { echo "::error::elsa-desktop missing for $d"; exit 1; }
               day="$d"
+              has_manifest=1
             elif get "$d" elsa-desktop.pgdump.gz.age; then
               echo "::warning::brain/$d has no manifest.json; using midnight UTC"
               taken=$(( $(date -u -d "$d" +%s) * 1000 ))
@@ -77,18 +78,66 @@ jobs:
             for d in "${days[@]}"; do
               rm -f enc/manifest.json
               if get "$d" manifest.json && taken="$(jq -er '.taken_at_ms' enc/manifest.json 2>/dev/null)" && [[ "$taken" =~ ^[0-9]{13}$ ]]; then
-                mv enc/manifest.json "$RUNNER_TEMP/manifest.json"
                 day="$d"
+                has_manifest=1
                 break
               fi
             done
-            if [ -n "$day" ]; then
-              get "$day" elsa-desktop.pgdump.gz.age || { echo "::error::elsa-desktop missing for complete manifest $day"; exit 1; }
-            fi
           fi
           [ -n "$day" ] || { echo "::error::no complete backup found for ${days[*]}"; exit 1; }
-          get "$day" elsa-saas.pgdump.gz.age || { echo "::error::elsa-saas missing for $day"; exit 1; }
-          get "$day" redis.rdb.gz.age || { echo "::error::redis missing for $day"; exit 1; }
+          if [ "$has_manifest" = 1 ]; then
+            # Verify all three downloaded object hashes against manifest.json so a repeated
+            # backup on the same day cannot mix generations. Retry on mismatch; fail clearly
+            # instead of silently stepping back to an older day.
+            verified=0
+            for attempt in 1 2 3; do
+              if [ "$attempt" -gt 1 ]; then
+                rm -f enc/manifest.json
+                if ! get "$day" manifest.json; then
+                  echo "::warning::brain/$day manifest.json fetch failed on attempt ${attempt}/3"
+                  if [ "$attempt" -lt 3 ]; then sleep 15; fi
+                  continue
+                fi
+                taken="$(jq -er '.taken_at_ms' enc/manifest.json 2>/dev/null || true)"
+                if [[ ! "$taken" =~ ^[0-9]{13}$ ]]; then
+                  echo "::warning::brain/$day manifest.json had invalid taken_at_ms on attempt ${attempt}/3"
+                  if [ "$attempt" -lt 3 ]; then sleep 15; fi
+                  continue
+                fi
+              fi
+              ok=1
+              for obj in elsa-desktop.pgdump.gz.age elsa-saas.pgdump.gz.age redis.rdb.gz.age; do
+                rm -f "enc/$obj"
+                want_sha="$(jq -er --arg n "$obj" '.objects[] | select(.name == $n) | .sha256' enc/manifest.json 2>/dev/null || true)"
+                if [[ ! "$want_sha" =~ ^[0-9a-f]{64}$ ]]; then
+                  echo "::warning::brain/$day manifest.json missing valid sha256 for $obj (attempt ${attempt}/3)"
+                  ok=0; break
+                fi
+                if ! get "$day" "$obj"; then
+                  echo "::warning::brain/$day failed downloading $obj (attempt ${attempt}/3)"
+                  ok=0; break
+                fi
+                got_sha="$(sha256sum "enc/$obj" | cut -d' ' -f1)"
+                if [ "$got_sha" != "$want_sha" ]; then
+                  echo "::warning::brain/$day hash mismatch for $obj on attempt ${attempt}/3 (concurrent upload or corrupt object)"
+                  ok=0; break
+                fi
+              done
+              if [ "$ok" = 1 ]; then
+                mv enc/manifest.json "$RUNNER_TEMP/manifest.json"
+                verified=1
+                break
+              fi
+              if [ "$attempt" -lt 3 ]; then sleep 15; fi
+            done
+            if [ "$verified" != 1 ]; then
+              echo "::error::brain/$day backup objects did not match manifest.json hashes after 3 attempts; refusing to fall back to an older day."
+              exit 1
+            fi
+          else
+            get "$day" elsa-saas.pgdump.gz.age || { echo "::error::elsa-saas missing for $day"; exit 1; }
+            get "$day" redis.rdb.gz.age || { echo "::error::redis missing for $day"; exit 1; }
+          fi
           echo "DAY=$day" >> "$GITHUB_ENV"
           [[ "$taken" =~ ^[0-9]{13}$ ]] || { echo "::error::bad backup time $taken"; exit 1; }
           echo "TAKEN_AT_MS=$taken" >> "$GITHUB_ENV"

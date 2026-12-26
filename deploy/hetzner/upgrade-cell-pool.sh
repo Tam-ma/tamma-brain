@@ -109,13 +109,13 @@ KILL_GRACE=10
 RUN_DEADLINE_SECONDS="${RUN_DEADLINE_SECONDS:-10200}"
 
 # Complete worst-case budget (counting +10s timeout -k grace on every bounded call,
-# two sha256sum passes per dump, repeated space checks, history reads, foreign backup checks,
-# second stopped check, repeated session checks, inspections, state writes, and final report):
+# two sha256sum passes per dump, repeated space checks, history reads, foreign backup/network
+# checks, second stopped check, repeated session checks, inspections, state writes, and final report):
 # Defaults: B_CMD=40s, B_STOP=130s, B_UP=310s, B_DUMP=340s, B_PULL=910s,
 #   B_SESSIONS=404s (5 tries x 2 psql + 4s), B_DUMP_OP=1360s (dump + sha + verify sha + restore -f /dev/null),
 #   B_UNEXP=70s, FINAL_REPORT_BUDGET=360s (2 pool + 6 cells + 1 move-file disk read = 9*B_CMD),
-#   GO_BACK_BUDGET=2604s (43.4m), CLOSE_TO_END_BUDGET=6072s (101.2m),
-#   TOTAL_WORST_CASE_BUDGET=9892s (164.9m) <= RUN_DEADLINE_SECONDS=10200s (170m) < 180m job timeout.
+#   GO_BACK_BUDGET=2604s (43.4m), CLOSE_TO_END_BUDGET=6112s (101.9m),
+#   TOTAL_WORST_CASE_BUDGET=10012s (166.9m) <= RUN_DEADLINE_SECONDS=10200s (170m) < 180m job timeout.
 B_CMD=$((CMD_TIMEOUT + KILL_GRACE))
 B_STOP=$((STOP_LIMIT + KILL_GRACE))
 B_UP=$((UP_LIMIT + KILL_GRACE))
@@ -133,14 +133,14 @@ FINAL_REPORT_BUDGET=$((9 * B_CMD))
 GO_BACK_BUDGET=$(( B_STOP + B_UP + WAIT_TIMEOUT + 39 * B_CMD + FINAL_REPORT_BUDGET + 4 ))
 # Close-to-end (upgrade): write_move + close_pool (8*B_CMD+4) + write_move + drain (B_CMD+DRAIN_WAIT) +
 #   stop + studio_stop (2*B_STOP+B_CMD) + first assert_stopped/unclean (8*B_CMD) + check_space (3*B_CMD) +
-#   clear_sessions (B_SESSIONS) + real dump (B_DUMP_OP) + write_move (B_CMD) + second assert_stopped
-#   (4*B_CMD) + post-stop checks (4*B_CMD + B_UNEXP) + settings/move writes (2*B_CMD) + GO_BACK_BUDGET.
-CLOSE_TO_END_BUDGET=$(( 34 * B_CMD + DRAIN_WAIT + 4 + 2 * B_STOP + B_SESSIONS + B_DUMP_OP + B_UNEXP + GO_BACK_BUDGET ))
-# Pre-close: history/state reads (3*B_CMD) + foreign backup checks x2 (3*B_CMD) + stage (3*B_CMD) +
+#   network check + clear_sessions (B_CMD + B_SESSIONS) + real dump (B_DUMP_OP) + write_move (B_CMD) +
+#   second assert_stopped (4*B_CMD) + post-stop checks (4*B_CMD + B_UNEXP) + settings/move writes (2*B_CMD) + GO_BACK_BUDGET.
+CLOSE_TO_END_BUDGET=$(( 35 * B_CMD + DRAIN_WAIT + 4 + 2 * B_STOP + B_SESSIONS + B_DUMP_OP + B_UNEXP + GO_BACK_BUDGET ))
+# Pre-close: history/state reads (3*B_CMD) + foreign backup & DB-network checks x2 (5*B_CMD) + stage (3*B_CMD) +
 #   pull (B_PULL) + preflight inspections/queries & repeated check_space x2 (27*B_CMD) +
 #   trial dump (B_DUMP_OP) + stuck/unexpected (B_CMD + B_UNEXP).
 # shellcheck disable=SC2034
-TOTAL_WORST_CASE_BUDGET=$(( 37 * B_CMD + B_PULL + B_DUMP_OP + B_UNEXP + CLOSE_TO_END_BUDGET ))
+TOTAL_WORST_CASE_BUDGET=$(( 39 * B_CMD + B_PULL + B_DUMP_OP + B_UNEXP + CLOSE_TO_END_BUDGET ))
 
 # Cap a step's timeout by the remaining run budget, keeping GO_BACK_BUDGET reserved while armed.
 cap_secs() {
@@ -602,11 +602,11 @@ sys.exit(0 if ok else 1)
 
 load_state_file() {
   local f="$1" strict_ids=0
-  OP_ID="" MOVE_ID="" MOVE_ACTION="" OLD_IMAGE="" OLD_IMAGE_ID="" OLD_IMAGE_DIGEST="" NEW_IMAGE="" NEW_IMAGE_ID="" PRIOR_IMAGE_IDS="" STARTED_IMAGE_IDS="" OLD_RESUME="" NEW_RESUME="" BACKUP_FILE="" BACKUP_SHA256="" PHASE="" DB_STATE="" CLOSED_AT="" CELLS_STARTED=""
+  OP_ID="" MOVE_ID="" MOVE_ACTION="" OLD_IMAGE="" OLD_IMAGE_ID="" OLD_IMAGE_DIGEST="" NEW_IMAGE="" NEW_IMAGE_ID="" PRIOR_IMAGE_IDS="" STARTED_IMAGE_IDS="" LAST_UPGRADE_IMAGE_ID="" CELL_DB_ADDRS="" OLD_RESUME="" NEW_RESUME="" BACKUP_FILE="" BACKUP_SHA256="" PHASE="" DB_STATE="" CLOSED_AT="" CELLS_STARTED=""
   if [ ! -f "$f" ] || [ -d "$f" ] || [ ! -r "$f" ] || ! bash -n "$f" 2>/dev/null; then return 1; fi
   if is_prod_path "${COMPOSE_DIR:-}" || is_prod_path "${STATE_DIR:-}"; then strict_ids=1; fi
   STRICT_IDS="$strict_ids" run_bounded "$CMD_TIMEOUT" python3 -c '
-import os, re, sys
+import ipaddress, os, re, sys
 # Exactly what write_move_file writes: nothing else may reach the shell below.
 sq = chr(39) * 2
 flag, word = sq + "|true|false", sq + r"|(?:[\w./:@=+,%~-]|\\.)+"
@@ -619,7 +619,8 @@ img_list = sq + r"|" + img_id + r"(?:\\?," + img_id + r")*"
 want = {
     "OP_ID": r"[A-Za-z0-9._-]+", "MOVE_ID": r"[A-Za-z0-9._-]+", "MOVE_ACTION": "upgrade|restore|reset_empty",
     "OLD_IMAGE": word, "OLD_IMAGE_ID": img_id, "OLD_IMAGE_DIGEST": word, "NEW_IMAGE": word, "NEW_IMAGE_ID": opt_img_id,
-    "PRIOR_IMAGE_IDS": img_list, "STARTED_IMAGE_IDS": img_list,
+    "PRIOR_IMAGE_IDS": img_list, "STARTED_IMAGE_IDS": img_list, "LAST_UPGRADE_IMAGE_ID": opt_img_id,
+    "CELL_DB_ADDRS": sq + r"|[0-9a-fA-F:.,\\]+",
     "OLD_RESUME": flag, "NEW_RESUME": flag, "BACKUP_FILE": word, "BACKUP_SHA256": word,
     "PHASE": sq + "|db_done|reopening|fix_forward", "DB_STATE": sq + "|restore|reset_empty", "CLOSED_AT": sq + "|[0-9]+",
     "CELLS_STARTED": sq + "|yes|no",
@@ -627,8 +628,20 @@ want = {
 with open(sys.argv[1], encoding="utf-8") as fh:
     lines = [ln.partition("=") for ln in fh.read().split("\n") if ln]
 keys = [k for k, _, _ in lines]
-req = set(want) - {"CELLS_STARTED", "NEW_IMAGE_ID", "PRIOR_IMAGE_IDS", "STARTED_IMAGE_IDS"}
+req = set(want) - {"CELLS_STARTED", "NEW_IMAGE_ID", "PRIOR_IMAGE_IDS", "STARTED_IMAGE_IDS", "LAST_UPGRADE_IMAGE_ID", "CELL_DB_ADDRS"}
 ok = len(keys) == len(set(keys)) and req <= set(keys) <= set(want) and all(re.fullmatch(want[k], v, re.ASCII) for k, _, v in lines)
+if ok:
+    for k, _, v in lines:
+        if k == "CELL_DB_ADDRS" and v != sq:
+            if not re.fullmatch(r"[0-9a-fA-F:.]+(?:\\?,[0-9a-fA-F:.]+)*", v, re.ASCII):
+                ok = False
+                break
+            for tok in re.split(r"\\?,", v):
+                try:
+                    ipaddress.ip_address(tok)
+                except ValueError:
+                    ok = False
+                    break
 sys.exit(0 if ok else 1)
 ' "$f" 2>>"$DETAIL_LOG" || return 1
   # shellcheck disable=SC1090
@@ -688,8 +701,8 @@ load_prior_ids_from_done() {
 
 write_move_file_raw() {
   local c
-  c="$(printf 'OP_ID=%q\nMOVE_ID=%q\nMOVE_ACTION=%q\nOLD_IMAGE=%q\nOLD_IMAGE_ID=%q\nOLD_IMAGE_DIGEST=%q\nNEW_IMAGE=%q\nNEW_IMAGE_ID=%q\nPRIOR_IMAGE_IDS=%q\nSTARTED_IMAGE_IDS=%q\nOLD_RESUME=%q\nNEW_RESUME=%q\nBACKUP_FILE=%q\nBACKUP_SHA256=%q\nPHASE=%q\nDB_STATE=%q\nCLOSED_AT=%q\nCELLS_STARTED=%q\n' \
-    "$OP_ID" "$MOVE_ID" "$MOVE_ACTION" "$OLD_IMAGE" "$OLD_IMAGE_ID" "$OLD_IMAGE_DIGEST" "$NEW_IMAGE" "$NEW_IMAGE_ID" "$PRIOR_IMAGE_IDS" "$STARTED_IMAGE_IDS" "$OLD_RESUME" "$NEW_RESUME" "$BACKUP_FILE" "$BACKUP_SHA256" "$PHASE" "$DB_STATE" "$CLOSED_AT" "$CELLS_STARTED")"
+  c="$(printf 'OP_ID=%q\nMOVE_ID=%q\nMOVE_ACTION=%q\nOLD_IMAGE=%q\nOLD_IMAGE_ID=%q\nOLD_IMAGE_DIGEST=%q\nNEW_IMAGE=%q\nNEW_IMAGE_ID=%q\nPRIOR_IMAGE_IDS=%q\nSTARTED_IMAGE_IDS=%q\nLAST_UPGRADE_IMAGE_ID=%q\nCELL_DB_ADDRS=%q\nOLD_RESUME=%q\nNEW_RESUME=%q\nBACKUP_FILE=%q\nBACKUP_SHA256=%q\nPHASE=%q\nDB_STATE=%q\nCLOSED_AT=%q\nCELLS_STARTED=%q\n' \
+    "$OP_ID" "$MOVE_ID" "$MOVE_ACTION" "$OLD_IMAGE" "$OLD_IMAGE_ID" "$OLD_IMAGE_DIGEST" "$NEW_IMAGE" "$NEW_IMAGE_ID" "$PRIOR_IMAGE_IDS" "$STARTED_IMAGE_IDS" "$LAST_UPGRADE_IMAGE_ID" "$CELL_DB_ADDRS" "$OLD_RESUME" "$NEW_RESUME" "$BACKUP_FILE" "$BACKUP_SHA256" "$PHASE" "$DB_STATE" "$CLOSED_AT" "$CELLS_STARTED")"
   atomic_write "$MOVE_FILE" "$c"
 }
 
@@ -727,12 +740,121 @@ run_psql() {
   run_bounded --keep-lock "$CMD_TIMEOUT" docker exec -i "$cid" sh -c 't="$1"; db="$2"; export PGAPPNAME="$3"; shift 3; exec timeout -k 10 "$t" psql -X -q -v ON_ERROR_STOP=1 -U "$POSTGRES_USER" -d "$db" "$@"' _ "$CMD_TIMEOUT" "$db" "$DB_APP_NAME" "$@" 2>>"$DETAIL_LOG"
 }
 
+DB_NET_NAMES=""
+
+# Read each running cell container's IP(s) on the database container's Docker network(s)
+# (ignoring other networks on multi-network cells) and merge them into CELL_DB_ADDRS.
+# Fails closed if the DB container's networks cannot be inspected.
+refresh_cell_db_addrs() {
+  local db_cid="$1" svc cid_out cid raw parsed nets_line addrs_line addr
+  local -a targets=("$db_cid")
+  for svc in "$CELL1" "$CELL2"; do
+    cid_out="$(service_cids running "$svc")" || return 1
+    while IFS= read -r cid; do
+      if [ -n "$cid" ]; then targets+=("$cid"); fi
+    done <<<"$cid_out"
+  done
+  raw="$(run_bounded "$CMD_TIMEOUT" docker inspect --format '{{json .NetworkSettings.Networks}}' "${targets[@]}" 2>>"$DETAIL_LOG")" || return 1
+  parsed="$(printf '%s\n' "$raw" | run_bounded "$CMD_TIMEOUT" python3 -c '
+import ipaddress, json, sys
+lines = [ln.strip() for ln in sys.stdin if ln.strip()]
+if not lines:
+    sys.exit(1)
+db_nets = json.loads(lines[0]) or {}
+if not isinstance(db_nets, dict) or not db_nets:
+    sys.exit(1)
+net_names = sorted(db_nets.keys())
+addrs = []
+for ln in lines[1:]:
+    cnets = json.loads(ln) or {}
+    if not isinstance(cnets, dict):
+        continue
+    for net in net_names:
+        meta = cnets.get(net)
+        if not isinstance(meta, dict):
+            continue
+        for key in ("IPAddress", "GlobalIPv6Address"):
+            val = (meta.get(key) or "").strip()
+            if not val:
+                continue
+            ip = ipaddress.ip_address(val).compressed
+            if ip not in addrs:
+                addrs.append(ip)
+print(",".join(net_names))
+print(",".join(addrs))
+' 2>>"$DETAIL_LOG")" || return 1
+  nets_line="$(sed -n '1p' <<<"$parsed")"
+  addrs_line="$(sed -n '2p' <<<"$parsed")"
+  [ -n "$nets_line" ] || return 1
+  DB_NET_NAMES="$nets_line"
+  local old_ifs="$IFS"
+  IFS=','
+  for addr in $addrs_line; do
+    if [ -n "$addr" ]; then
+      CELL_DB_ADDRS="$(add_prior_id "$CELL_DB_ADDRS" "$addr")"
+    fi
+  done
+  IFS="$old_ifs"
+  return 0
+}
+
+# Remove any saved address in CELL_DB_ADDRS that is currently assigned to a non-cell
+# container on the database network (guards against IP reuse after a cell stops).
+# Fails closed if the DB network cannot be inspected.
+filter_reused_cell_db_addrs() {
+  local db_cid="$1" svc cid_out cid net raw
+  if [ -z "${CELL_DB_ADDRS:-}" ]; then printf ''; return 0; fi
+  if [ -z "${DB_NET_NAMES:-}" ]; then
+    refresh_cell_db_addrs "$db_cid" || return 1
+  fi
+  local -a db_nets=() own_cids=("$db_cid")
+  local old_ifs="$IFS"
+  IFS=','
+  for net in $DB_NET_NAMES; do
+    if [ -n "$net" ]; then db_nets+=("$net"); fi
+  done
+  IFS="$old_ifs"
+  [ "${#db_nets[@]}" -gt 0 ] || return 1
+  for svc in "$CELL1" "$CELL2"; do
+    cid_out="$(service_cids all "$svc")" || return 1
+    while IFS= read -r cid; do
+      if [ -n "$cid" ]; then own_cids+=("$cid"); fi
+    done <<<"$cid_out"
+  done
+  raw="$(run_bounded "$CMD_TIMEOUT" docker network inspect --format '{{json .Containers}}' "${db_nets[@]}" 2>>"$DETAIL_LOG")" || return 1
+  printf '%s\n' "$raw" | CELL_DB_ADDRS="$CELL_DB_ADDRS" OWN_CIDS="$(printf '%s\n' "${own_cids[@]}")" run_bounded "$CMD_TIMEOUT" python3 -c '
+import ipaddress, json, os, sys
+saved = [a for a in os.environ.get("CELL_DB_ADDRS", "").split(",") if a]
+own = [c for c in os.environ.get("OWN_CIDS", "").splitlines() if c]
+def is_own(cid: str) -> bool:
+    return any(cid == o or cid.startswith(o) or o.startswith(cid) for o in own)
+reused = set()
+for ln in sys.stdin:
+    ln = ln.strip()
+    if not ln:
+        continue
+    ctrs = json.loads(ln) or {}
+    if not isinstance(ctrs, dict):
+        sys.exit(1)
+    for cid, meta in ctrs.items():
+        if is_own(cid) or not isinstance(meta, dict):
+            continue
+        for key in ("IPv4Address", "IPv6Address"):
+            val = (meta.get(key) or "").strip()
+            if not val:
+                continue
+            reused.add(ipaddress.ip_interface(val).ip.compressed)
+kept = [a for a in saved if ipaddress.ip_address(a).compressed not in reused]
+print(",".join(kept), end="")
+' 2>>"$DETAIL_LOG"
+}
+
 # Check whether any foreign client backend (not positively known as this move's own
-# local client or a pool cell's TCP connection on db-<pool>) is connected to 'elsa'.
+# local client or a pool cell's IP on the DB network) is connected to 'elsa'.
 # PostgreSQL internal workers (backend_type <> 'client backend') are ignored.
 has_foreign_db_session() {
-  local cid="$1" cnt=""
-  cnt="$(run_psql "$cid" postgres -t -A -v app="$DB_APP_NAME" <<'SQL'
+  local cid="$1" eff_addrs="${2:-}" cnt=""
+  cnt="$(run_psql "$cid" postgres -t -A -v app="$DB_APP_NAME" -v cell_addrs="$eff_addrs" <<'SQL'
 SELECT COUNT(*)
 FROM pg_stat_activity
 WHERE backend_type = 'client backend'
@@ -741,6 +863,8 @@ WHERE backend_type = 'client backend'
   AND NOT (client_addr IS NULL AND application_name = :'app')
   AND NOT (
     client_addr IS NOT NULL
+    AND NULLIF(:'cell_addrs', '') IS NOT NULL
+    AND client_addr = ANY(string_to_array(:'cell_addrs', ',')::inet[])
     AND NOT (client_addr <<= inet '127.0.0.0/8' OR client_addr <<= inet '::1/128')
     AND (COALESCE(application_name, '') = '' OR application_name LIKE 'tamma-api;%' OR application_name LIKE 'tamma-tenant;%')
   );
@@ -752,48 +876,88 @@ SQL
   return 1
 }
 
-# Fail closed if a foreign session/backup is active OR if the database lookup fails.
+# Fail closed if a foreign session/backup is active OR if the database/network lookup fails.
 # Never triggers go_back (which would restart cells and reopen the pool during a backup).
 refuse_if_foreign_session() {
-  local db_cid="${1:-}" rc=0
+  local db_cid="${1:-}" eff_addrs="" rc=0
   if [ -z "$db_cid" ]; then
     db_cid="$(single_running_cid "$DB_SVC")" || {
       CAN_GO_BACK=0
       fail_preflight "backup_check_failed" "Could not check for active database sessions on ${POOL}; refusing without changing the pool."
     }
   fi
-  has_foreign_db_session "$db_cid" || rc=$?
+  if ! refresh_cell_db_addrs "$db_cid"; then
+    CAN_GO_BACK=0
+    fail_preflight "backup_check_failed" "Could not inspect database network addresses for ${POOL}; refusing without changing the pool."
+  fi
+  if ! eff_addrs="$(filter_reused_cell_db_addrs "$db_cid")"; then
+    CAN_GO_BACK=0
+    fail_preflight "backup_check_failed" "Could not inspect database network containers for ${POOL}; refusing without changing the pool."
+  fi
+  has_foreign_db_session "$db_cid" "$eff_addrs" || rc=$?
   if [ "$rc" -eq 0 ]; then
     CAN_GO_BACK=0
-    fail_preflight "backup_in_progress" "Another database session or backup is active on ${POOL}; refusing without changing the pool. Retry after it finishes."
+    if [ -z "$eff_addrs" ]; then
+      fail_preflight "backup_in_progress" "Active database session on ${POOL} cannot be matched to known cell addresses (no cell addresses recorded); refusing without ending any session or changing the pool."
+    fi
+    fail_preflight "backup_in_progress" "Another database session or backup is active on ${POOL}; refusing without ending any session or changing the pool. Retry after it finishes."
   elif [ "$rc" -eq 2 ]; then
     CAN_GO_BACK=0
     fail_preflight "backup_check_failed" "Could not check for active database sessions on ${POOL}; refusing without changing the pool."
   fi
 }
 
-# Terminate ONLY client sessions positively known as this move's own (local Unix socket
-# with PGAPPNAME) or lingering pool-cell TCP connections on 'elsa'. Any other client
-# session on 'elsa' (including pg_dump with any PGAPPNAME or manual clients) is NEVER
-# terminated and leaves COUNT(*) > 0 so the caller refuses with nothing ended.
+# Conditionally terminate ONLY client sessions positively known as this move's own (local Unix
+# socket with PGAPPNAME) or lingering pool-cell TCP connections matching recorded non-reused
+# DB-network addresses, ONLY when zero foreign sessions exist — checked and executed atomically
+# in the SAME SQL statement. If any foreign or unidentified session exists, NOTHING is terminated
+# (not even cell sessions) and the call returns immediately.
 clear_elsa_sessions() {
-  local cid="$1" cnt="" try
+  local cid="$1" eff_addrs="" res="" f_cnt="" t_cnt="" cnt="" try
+  eff_addrs="$(filter_reused_cell_db_addrs "$cid")" || return 1
   for try in 1 2 3 4 5; do
-    run_psql "$cid" postgres -v app="$DB_APP_NAME" <<'SQL' >/dev/null || return 1
-SELECT pg_terminate_backend(pid)
-FROM pg_stat_activity
-WHERE backend_type = 'client backend'
-  AND pid <> pg_backend_pid()
-  AND (
-    (datname IN ('elsa', 'postgres') AND client_addr IS NULL AND application_name = :'app')
-    OR (
-      datname = 'elsa'
-      AND client_addr IS NOT NULL
+    res="$(run_psql "$cid" postgres -t -A -F '|' -v app="$DB_APP_NAME" -v cell_addrs="$eff_addrs" <<'SQL'
+WITH foreign_sessions AS (
+  SELECT pid
+  FROM pg_stat_activity
+  WHERE backend_type = 'client backend'
+    AND datname = 'elsa'
+    AND pid <> pg_backend_pid()
+    AND NOT (client_addr IS NULL AND application_name = :'app')
+    AND NOT (
+      client_addr IS NOT NULL
+      AND NULLIF(:'cell_addrs', '') IS NOT NULL
+      AND client_addr = ANY(string_to_array(:'cell_addrs', ',')::inet[])
       AND NOT (client_addr <<= inet '127.0.0.0/8' OR client_addr <<= inet '::1/128')
       AND (COALESCE(application_name, '') = '' OR application_name LIKE 'tamma-api;%' OR application_name LIKE 'tamma-tenant;%')
     )
-  );
+)
+SELECT
+  (SELECT COUNT(*) FROM foreign_sessions) AS foreign_count,
+  (
+    SELECT COUNT(pg_terminate_backend(pid))
+    FROM pg_stat_activity
+    WHERE NOT EXISTS (SELECT 1 FROM foreign_sessions)
+      AND backend_type = 'client backend'
+      AND pid <> pg_backend_pid()
+      AND (
+        (datname IN ('elsa', 'postgres') AND client_addr IS NULL AND application_name = :'app')
+        OR (
+          datname = 'elsa'
+          AND client_addr IS NOT NULL
+          AND NULLIF(:'cell_addrs', '') IS NOT NULL
+          AND client_addr = ANY(string_to_array(:'cell_addrs', ',')::inet[])
+          AND NOT (client_addr <<= inet '127.0.0.0/8' OR client_addr <<= inet '::1/128')
+          AND (COALESCE(application_name, '') = '' OR application_name LIKE 'tamma-api;%' OR application_name LIKE 'tamma-tenant;%')
+        )
+      )
+  ) AS terminated_count;
 SQL
+)" || return 1
+    res="$(tr -d '[:space:]' <<<"$res")"
+    IFS='|' read -r f_cnt t_cnt <<<"$res"
+    if [[ ! "$f_cnt" =~ ^[0-9]+$ ]] || [[ ! "$t_cnt" =~ ^[0-9]+$ ]]; then return 1; fi
+    if [ "$f_cnt" != "0" ]; then return 2; fi
     cnt="$(run_psql "$cid" postgres -t -A -v app="$DB_APP_NAME" <<'SQL'
 SELECT COUNT(*)
 FROM pg_stat_activity
@@ -810,6 +974,16 @@ SQL
     if [ "$try" -lt 5 ]; then sleep 1; fi
   done
   return 1
+}
+
+require_clear_elsa_sessions() {
+  local cid="$1" what="$2" rc=0
+  clear_elsa_sessions "$cid" || rc=$?
+  if [ "$rc" -eq 2 ]; then
+    fail_stop "db_sessions_active" "Foreign or unidentified database session on 'elsa' is active; terminated nothing and refusing to ${what}."
+  elif [ "$rc" -ne 0 ]; then
+    fail_stop "db_sessions_active" "Previous database sessions on 'elsa' are still active; refusing to ${what}."
+  fi
 }
 
 gateway_cells() {
@@ -1019,7 +1193,7 @@ fi
 # go_back (so a backup refusal never restarts cells or reopens the pool), then arm go_back
 # BEFORE staging files or pulling the target image.
 FRESH_MOVE=0
-OP_ID="$IN_OP_ID" MOVE_ID="" MOVE_ACTION="" OLD_IMAGE="" OLD_IMAGE_ID="" OLD_IMAGE_DIGEST="" NEW_IMAGE="" NEW_IMAGE_ID="" PRIOR_IMAGE_IDS="" STARTED_IMAGE_IDS="" OLD_RESUME="" NEW_RESUME="" BACKUP_FILE="" BACKUP_SHA256="" PHASE="" DB_STATE="" CLOSED_AT="" CELLS_STARTED=""
+OP_ID="$IN_OP_ID" MOVE_ID="" MOVE_ACTION="" OLD_IMAGE="" OLD_IMAGE_ID="" OLD_IMAGE_DIGEST="" NEW_IMAGE="" NEW_IMAGE_ID="" PRIOR_IMAGE_IDS="" STARTED_IMAGE_IDS="" LAST_UPGRADE_IMAGE_ID="" CELL_DB_ADDRS="" OLD_RESUME="" NEW_RESUME="" BACKUP_FILE="" BACKUP_SHA256="" PHASE="" DB_STATE="" CLOSED_AT="" CELLS_STARTED=""
 if [ -e "$MOVE_FILE" ] || [ -L "$MOVE_FILE" ]; then
   POOL_STATE="unknown"
   if ! load_state_file "$MOVE_FILE"; then
@@ -1032,6 +1206,7 @@ if [ -e "$MOVE_FILE" ] || [ -L "$MOVE_FILE" ]; then
     CELL_START_TRIED=1
     if [ "$MOVE_ACTION" = "upgrade" ] && [ -n "$NEW_IMAGE_ID" ]; then
       STARTED_IMAGE_IDS="$(add_prior_id "$STARTED_IMAGE_IDS" "$NEW_IMAGE_ID")"
+      if [ -z "$LAST_UPGRADE_IMAGE_ID" ]; then LAST_UPGRADE_IMAGE_ID="$NEW_IMAGE_ID"; fi
     fi
   fi
   if [ -n "$CLOSED_AT" ] && [ "$CELLS_STARTED" = "no" ]; then STOP_STARTED=1; fi
@@ -1118,19 +1293,23 @@ if [ "$FRESH_MOVE" = "0" ]; then
     fi
   fi
 
-  # During an unfinished move with CELLS_STARTED=yes, refuse reverting to an earlier
-  # interrupted upgrade target once a newer fix-forward target has started.
-  if [ "$ACTION" = "upgrade" ] && [ "$CELLS_STARTED" = "yes" ] && [ "$MOVE_ACTION" = "upgrade" ] \
-    && [ -n "$NEW_IMAGE_ID" ] && [ "$RESOLVED_TARGET_ID" != "$NEW_IMAGE_ID" ] \
-    && has_prior_id "$STARTED_IMAGE_IDS" "$RESOLVED_TARGET_ID"; then
+  # During an unfinished move with CELLS_STARTED=yes, refuse reverting to any upgrade image
+  # started earlier than the last started upgrade image (LAST_UPGRADE_IMAGE_ID), even after an
+  # aborted restore overwrote MOVE_ACTION=restore, until a restore has really completed.
+  eff_last_upg="$LAST_UPGRADE_IMAGE_ID"
+  if [ -z "$eff_last_upg" ] && [ "$MOVE_ACTION" = "upgrade" ]; then eff_last_upg="$NEW_IMAGE_ID"; fi
+  if [ "$ACTION" = "upgrade" ] && [ "$CELLS_STARTED" = "yes" ] && [ -n "$STARTED_IMAGE_IDS" ] \
+    && has_prior_id "$STARTED_IMAGE_IDS" "$RESOLVED_TARGET_ID" \
+    && [ "$RESOLVED_TARGET_ID" != "$eff_last_upg" ]; then
     fail_preflight "upgrade_to_prior_image" "Target image for ${POOL} matches an earlier interrupted engine image superseded during this move; nothing was changed. Run upgrade with a current or newer image tag."
   fi
 
-  # Keep interrupted target image IDs in STARTED_IMAGE_IDS across fix-forward and aborted
-  # restores; they are promoted into PRIOR_IMAGE_IDS when an upgrade finishes, or cleared
-  # only when a restore really completes.
+  # Keep interrupted target image IDs in STARTED_IMAGE_IDS and LAST_UPGRADE_IMAGE_ID across
+  # fix-forward and aborted restores; they are promoted into PRIOR_IMAGE_IDS when an upgrade
+  # finishes, or cleared only when a restore really completes.
   if [ "$CELLS_STARTED" = "yes" ] && [ "$MOVE_ACTION" = "upgrade" ] && [ -n "$NEW_IMAGE_ID" ]; then
     STARTED_IMAGE_IDS="$(add_prior_id "$STARTED_IMAGE_IDS" "$NEW_IMAGE_ID")"
+    if [ -z "$LAST_UPGRADE_IMAGE_ID" ]; then LAST_UPGRADE_IMAGE_ID="$NEW_IMAGE_ID"; fi
   fi
 
   if [ "$PHASE" = "reopening" ] || [ "$PHASE" = "fix_forward" ]; then
@@ -1339,7 +1518,7 @@ if [ -z "$PHASE" ]; then
     echo ">>> [${POOL}] Backing up ${DB_SVC} and verifying full archive (move_id=${MOVE_ID})"
     dump="${STATE_DIR}/elsa-${POOL}-${MOVE_ID}.pgdump.gz"; tmp_dump="${dump}.tmp.$$"
     check_space "$DB_CID" || fail_stop "backup_space" "Not enough free space for the backup; database was not modified."
-    clear_elsa_sessions "$DB_CID" || fail_stop "db_sessions_active" "Previous database sessions on 'elsa' are still active; refusing to start backup."
+    require_clear_elsa_sessions "$DB_CID" "start backup"
     dump_database "$tmp_dump" || fail_stop "backup" "Database backup failed or could not be verified; database was not modified."
     sha="$DUMP_SHA"
     mv "$tmp_dump" "$dump" || { rm -f "$tmp_dump"; fail_stop "backup" "Could not finalize backup file."; }
@@ -1355,14 +1534,14 @@ if [ -z "$PHASE" ]; then
     t0=$SECONDS
     DB_STATE="$MOVE_ACTION"; write_move_file
     echo ">>> [${POOL}] Recreating database 'elsa' (${MOVE_ACTION})"
-    clear_elsa_sessions "$DB_CID" || fail_stop "db_sessions_active" "Previous database sessions on 'elsa' are still active; refusing to drop database 'elsa'."
+    require_clear_elsa_sessions "$DB_CID" "drop database 'elsa'"
     run_psql "$DB_CID" postgres <<<"DROP DATABASE IF EXISTS elsa;" || fail_stop "db_drop" "Failed dropping database 'elsa'."
     test_hook "between_drop_and_create"
-    clear_elsa_sessions "$DB_CID" || fail_stop "db_sessions_active" "Previous database sessions on 'elsa' are still active; refusing to create database 'elsa'."
+    require_clear_elsa_sessions "$DB_CID" "create database 'elsa'"
     run_psql "$DB_CID" postgres <<<"CREATE DATABASE elsa OWNER elsa;" || fail_stop "db_create" "Failed creating database 'elsa'."
     if [ "$MOVE_ACTION" = "restore" ]; then
       echo ">>> [${POOL}] Loading verified backup into 'elsa'"
-      clear_elsa_sessions "$DB_CID" || fail_stop "db_sessions_active" "Previous database sessions on 'elsa' are still active; refusing to load backup into 'elsa'."
+      require_clear_elsa_sessions "$DB_CID" "load backup into 'elsa'"
       # pg_restore keeps FD 9 so a load never keeps writing after the deploy lock is free.
       # shellcheck disable=SC2016
       run_bounded "$DUMP_LIMIT" gunzip -c "$BACKUP_FILE" 2>>"$DETAIL_LOG" \
@@ -1416,23 +1595,31 @@ fi
 write_pool_settings "$START_IMAGE" "$NEW_RESUME" 1 || fail_stop "update_env" "Could not write the pool's image and resume switch."
 echo ">>> [${POOL}] Starting ${CELL1} and ${CELL2} together"
 # Go-back stays armed until CELLS_STARTED=yes is durably saved on disk; a failed write goes back.
-# Also record NEW_IMAGE_ID in STARTED_IMAGE_IDS before starting upgrade cells so an interrupted
-# target is remembered across fix-forward and aborted restores.
+# Also record NEW_IMAGE_ID in STARTED_IMAGE_IDS and LAST_UPGRADE_IMAGE_ID before starting
+# upgrade cells so an interrupted target is remembered across fix-forward and aborted restores.
 need_start_write=0
 prev_cs="$CELLS_STARTED"
 prev_started="$STARTED_IMAGE_IDS"
+prev_last_upg="$LAST_UPGRADE_IMAGE_ID"
 if [ "$CELLS_STARTED" != "yes" ]; then
   CELLS_STARTED="yes"
   need_start_write=1
 fi
-if [ "$MOVE_ACTION" = "upgrade" ] && [ -n "$NEW_IMAGE_ID" ] && ! has_prior_id "$STARTED_IMAGE_IDS" "$NEW_IMAGE_ID"; then
-  STARTED_IMAGE_IDS="$(add_prior_id "$STARTED_IMAGE_IDS" "$NEW_IMAGE_ID")"
-  need_start_write=1
+if [ "$MOVE_ACTION" = "upgrade" ] && [ -n "$NEW_IMAGE_ID" ]; then
+  if ! has_prior_id "$STARTED_IMAGE_IDS" "$NEW_IMAGE_ID"; then
+    STARTED_IMAGE_IDS="$(add_prior_id "$STARTED_IMAGE_IDS" "$NEW_IMAGE_ID")"
+    need_start_write=1
+  fi
+  if [ "$LAST_UPGRADE_IMAGE_ID" != "$NEW_IMAGE_ID" ]; then
+    LAST_UPGRADE_IMAGE_ID="$NEW_IMAGE_ID"
+    need_start_write=1
+  fi
 fi
 if [ "$need_start_write" -eq 1 ]; then
   if ! write_move_file_raw; then
     CELLS_STARTED="$prev_cs"
     STARTED_IMAGE_IDS="$prev_started"
+    LAST_UPGRADE_IMAGE_ID="$prev_last_upg"
     fail_stop "write_move_file" "Could not record CELLS_STARTED=yes before starting new cells."
   fi
 fi
@@ -1486,7 +1673,7 @@ echo ">>> [${POOL}] pool closed duration (${MOVE_ACTION}): ${closed_s}s (drain=$
 if [ "$closed_s" -gt "$CLOSED_WARN_SECONDS" ]; then echo "::warning title=Pool ${POOL} closed duration::Pool ${POOL} was closed for ${closed_s}s (threshold ${CLOSED_WARN_SECONDS}s)."; fi
 
 # Step 8: record superseded prior image IDs (including any interrupted targets recorded in
-# STARTED_IMAGE_IDS across fix-forward or aborted restores), clear STARTED_IMAGE_IDS once
+# STARTED_IMAGE_IDS across fix-forward or aborted restores), clear transient move fields once
 # the move or restore has really finished, rename move file to done file in one step,
 # prune old backups (keep 2), print final line.
 if [ "$MOVE_ACTION" = "upgrade" ]; then
@@ -1497,17 +1684,23 @@ if [ "$MOVE_ACTION" = "upgrade" ]; then
   if [ -n "$STARTED_IMAGE_IDS" ]; then
     next_prior="$(merge_prior_ids_except "$next_prior" "$STARTED_IMAGE_IDS" "$NEW_IMAGE_ID")"
   fi
-  if [ "$next_prior" != "$PRIOR_IMAGE_IDS" ] || [ -n "$STARTED_IMAGE_IDS" ]; then
+  if [ "$next_prior" != "$PRIOR_IMAGE_IDS" ] || [ -n "$STARTED_IMAGE_IDS" ] || [ -n "$LAST_UPGRADE_IMAGE_ID" ] || [ -n "$CELL_DB_ADDRS" ]; then
     PRIOR_IMAGE_IDS="$next_prior"
     STARTED_IMAGE_IDS=""
+    LAST_UPGRADE_IMAGE_ID=""
+    CELL_DB_ADDRS=""
     write_move_file
   fi
-elif [ "$MOVE_ACTION" = "restore" ] && [ -n "$STARTED_IMAGE_IDS" ]; then
+elif [ "$MOVE_ACTION" = "restore" ] && { [ -n "$STARTED_IMAGE_IDS" ] || [ -n "$LAST_UPGRADE_IMAGE_ID" ] || [ -n "$CELL_DB_ADDRS" ]; }; then
   STARTED_IMAGE_IDS=""
+  LAST_UPGRADE_IMAGE_ID=""
+  CELL_DB_ADDRS=""
   write_move_file
-elif [ "$MOVE_ACTION" = "reset_empty" ] && { [ -n "$PRIOR_IMAGE_IDS" ] || [ -n "$STARTED_IMAGE_IDS" ]; }; then
+elif [ "$MOVE_ACTION" = "reset_empty" ] && { [ -n "$PRIOR_IMAGE_IDS" ] || [ -n "$STARTED_IMAGE_IDS" ] || [ -n "$LAST_UPGRADE_IMAGE_ID" ] || [ -n "$CELL_DB_ADDRS" ]; }; then
   PRIOR_IMAGE_IDS=""
   STARTED_IMAGE_IDS=""
+  LAST_UPGRADE_IMAGE_ID=""
+  CELL_DB_ADDRS=""
   write_move_file
 fi
 mv "$MOVE_FILE" "$DONE_FILE" || fail_stop "finish_move" "Could not rename move file to done file."

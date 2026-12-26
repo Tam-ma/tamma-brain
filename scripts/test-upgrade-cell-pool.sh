@@ -587,13 +587,45 @@ case "$cmd" in
       printf '%s\n' "${STUB_REPO_DIGEST:-}"
     fi
     exit 0 ;;
+  network)
+    if [ "${1:-}" = "inspect" ]; then
+      if [ "${STUB_NET_INSPECT_FAILS:-0}" = "1" ]; then exit 1; fi
+      if [ -n "${STUB_REUSED_DB_NET_ADDR:-}" ]; then
+        printf '{"foreign-reused-cid":{"Name":"manual-container","IPv4Address":"%s/16","IPv6Address":""}}\n' "$STUB_REUSED_DB_NET_ADDR"
+      else
+        printf '{"cid-elsa-desktop-db":{"Name":"elsa-desktop-db","IPv4Address":"172.18.0.2/16","IPv6Address":""}}\n'
+      fi
+      exit 0
+    fi
+    exit 0 ;;
   inspect)
     if [ "${STUB_HANG_CMD:-}" = "inspect" ]; then exec sleep 6 9>&-; fi
-    fmt="" target=""
+    fmt="" targets=()
     while [ "$#" -gt 0 ]; do
-      case "$1" in --format|-f) fmt="$2"; shift 2 ;; *) target="$1"; shift ;; esac
+      case "$1" in --format|-f) fmt="$2"; shift 2 ;; *) targets+=("$1"); shift ;; esac
     done
+    target="${targets[0]:-}"
     case "$fmt" in
+      "{{json .NetworkSettings.Networks}}")
+        if [ "${STUB_NET_INSPECT_FAILS:-0}" = "1" ]; then exit 1; fi
+        for t in "${targets[@]}"; do
+          case "$t" in
+            cid-elsa-desktop-db)
+              printf '{"tamma-cells_db-desktop":{"IPAddress":"172.18.0.2","GlobalIPv6Address":""}}\n' ;;
+            cid-elsa-saas-db)
+              printf '{"tamma-cells_db-saas":{"IPAddress":"172.19.0.2","GlobalIPv6Address":""}}\n' ;;
+            cid-desktop-cell-1)
+              printf '{"tamma-cells_cells-desktop":{"IPAddress":"172.28.0.5","GlobalIPv6Address":""},"tamma-cells_db-desktop":{"IPAddress":"172.18.0.5","GlobalIPv6Address":""},"tamma-cells_store-desktop":{"IPAddress":"172.29.0.5","GlobalIPv6Address":""}}\n' ;;
+            cid-desktop-cell-2)
+              printf '{"tamma-cells_cells-desktop":{"IPAddress":"172.28.0.6","GlobalIPv6Address":""},"tamma-cells_db-desktop":{"IPAddress":"172.18.0.6","GlobalIPv6Address":""},"tamma-cells_store-desktop":{"IPAddress":"172.29.0.6","GlobalIPv6Address":""}}\n' ;;
+            cid-saas-cell-1)
+              printf '{"tamma-cells_cells-saas":{"IPAddress":"172.28.1.5","GlobalIPv6Address":""},"tamma-cells_db-saas":{"IPAddress":"172.19.0.5","GlobalIPv6Address":""}}\n' ;;
+            cid-saas-cell-2)
+              printf '{"tamma-cells_cells-saas":{"IPAddress":"172.28.1.6","GlobalIPv6Address":""},"tamma-cells_db-saas":{"IPAddress":"172.19.0.6","GlobalIPv6Address":""}}\n' ;;
+            *)
+              printf '{"tamma-cells_db-desktop":{"IPAddress":"172.18.0.55","GlobalIPv6Address":""}}\n' ;;
+          esac
+        done ;;
       "{{.Config.Image}} {{.Image}}")
         pool_key="DESKTOP"
         if [[ "$target" == *saas* ]]; then pool_key="SAAS"; fi
@@ -675,23 +707,33 @@ case "$cmd" in
         printf 'db_sh\n' >> "$STUB_LOG"
         if grep -q 'PGAPPNAME' <<<"$*"; then printf 'db_pgappname\n' >> "$STUB_LOG"; fi
         sql="$(cat || true)"
+        cell_addrs_arg=""
+        for a in "$@"; do
+          case "$a" in cell_addrs=*) cell_addrs_arg="${a#cell_addrs=}" ;; esac
+        done
         if grep -q "pg_terminate_backend" <<<"$sql"; then
           printf 'db_terminate_sessions\n' >> "$STUB_LOG"
+          printf 'db_clear_cell_addrs %s\n' "$cell_addrs_arg" >> "$STUB_LOG"
           if grep -q "application_name" <<<"$sql"; then printf 'db_terminate_app_name\n' >> "$STUB_LOG"; fi
-          if grep -q "datname IN ('elsa', 'postgres')" <<<"$sql" && grep -q "client_addr IS NULL" <<<"$sql" && grep -q "application_name = :'app'" <<<"$sql"; then
+          if grep -q "datname IN ('elsa', 'postgres')" <<<"$sql" && grep -q "client_addr IS NULL" <<<"$sql" && grep -q "application_name = :'app'" <<<"$sql" && grep -q "NOT EXISTS (SELECT 1 FROM foreign_sessions)" <<<"$sql"; then
             printf 'db_terminate_scoped_pred\n' >> "$STUB_LOG"
           fi
+          if [ "${STUB_FOREIGN_IN_CLEAR:-0}" = "1" ]; then
+            echo "1|0"
+            exit 0
+          fi
           if [ "${STUB_STUCK_DB_SESSIONS:-0}" = "1" ]; then
-            echo "1"
+            echo "0|0"
             exit 0
           fi
           rm -f "$STUB_DIR/leftover_sessions"
           if grep -q "datname IN ('elsa', 'postgres')" <<<"$sql" && grep -q "application_name" <<<"$sql"; then
             rm -f "$STUB_DIR/leftover_postgres_app_session"
           fi
-          if grep -q "COUNT" <<<"$sql"; then echo "0"; fi
+          echo "0|0"
         elif grep -q "pg_stat_activity" <<<"$sql" && grep -q "COUNT" <<<"$sql"; then
           if grep -q "AND NOT (" <<<"$sql"; then
+            printf 'db_foreign_check_addrs %s\n' "$cell_addrs_arg" >> "$STUB_LOG"
             if [ "${STUB_FOREIGN_DB_LOOKUP_FAILS:-0}" = "1" ]; then
               exit 1
             elif [ "${STUB_FOREIGN_PG_DUMP:-0}" = "1" ] \
@@ -796,6 +838,11 @@ case "$cmd" in
         fi
         if [ -n "${STUB_MISSING_CONTAINER:-}" ] && [ "$ps_svc" = "$STUB_MISSING_CONTAINER" ] && [ -f "$STUB_DIR/state/move-desktop.env" ]; then
           if ! grep -q '^compose up --pull never -d --no-recreate' "$STUB_LOG" 2>/dev/null; then
+            exit 0
+          fi
+        fi
+        if [ "$ps_only_running" -eq 1 ] && [ "${STUB_NO_RUNNING_CELLS:-0}" = "1" ] && [[ "$ps_svc" == *-cell-* ]]; then
+          if ! grep -q '^compose up ' "$STUB_LOG" 2>/dev/null; then
             exit 0
           fi
         fi
@@ -2167,7 +2214,7 @@ print(p.pid)
   grep -q 'TOTAL_WORST_CASE_BUDGET=' "$upgrade" || fail "P7: upgrade-cell-pool.sh missing TOTAL_WORST_CASE_BUDGET calculation"
   job_move_min="$(sed -nE 's/^    timeout-minutes: \$\{\{ inputs\.pool_upgrade_action != '\'''\'' && ([0-9]+) \|\| [0-9]+ \}\}$/\1/p' "$wf" | head -n1)"
   job_norm_min="$(sed -nE 's/^    timeout-minutes: \$\{\{ inputs\.pool_upgrade_action != '\'''\'' && [0-9]+ \|\| ([0-9]+) \}\}$/\1/p' "$wf" | head -n1)"
-  [ -n "$job_norm_min" ] && [ "$job_norm_min" -ge 95 ] || fail "M6/R9: normal deploy job timeout (${job_norm_min:-unset}m) must be >= 95m to cover 15m lock wait + bounded up+roll+pull"
+  [ -n "$job_norm_min" ] && [ "$job_norm_min" -ge 120 ] || fail "Q5/M6: normal deploy job timeout (${job_norm_min:-unset}m) must be >= 120m to cover 15m lock wait + 712s cell health/manifest polling + bounded steps"
   p7_calc="$(bash -c '
     CMD_TIMEOUT=30 STOP_TIMEOUT=60 WAIT_TIMEOUT=240 DRAIN_WAIT=10 DUMP_TIMEOUT=300 PULL_TIMEOUT=900
     STOP_LIMIT=$((STOP_TIMEOUT + 60)) UP_LIMIT=$((WAIT_TIMEOUT + 60)) DUMP_LIMIT=$((DUMP_TIMEOUT + 30)) PULL_LIMIT="$PULL_TIMEOUT"
@@ -2690,54 +2737,82 @@ BKDK
     )
     [ ! -f "$stub/u/bk3.err" ] || fail "R3b (timeout): $(cat "$stub/u/bk3.err")"
   fi
-  # R3c / M3 / M10: positive-identity session SQL evaluation for BOTH has_foreign_db_session
-  #                 and clear_elsa_sessions across cells, own move, pg_dump (default & custom PGAPPNAME),
-  #                 other app names (psql, dbeaver), loopback/socket empty app, other DBs, and PG workers!
+  # R3c / M3 / Q2 / Q3: positive-identity session SQL evaluation with exact cell DB-network
+  #                     address match AND single-SQL conditional termination (if ANY foreign
+  #                     session exists, NOTHING is terminated — not even cell sessions!).
   : > "$stub/u/leftover_postgres_app_session"
   : > "$stub/u/log"
   out_r3="$(run_u op-r3-pred upgrade TARGET_IMAGE="ghcr.io/tam-ma/tamma-elsa:sha-r3new01" 2>&1)" || fail "R3c/M3: upgrade failed: $out_r3"
-  grep -q '^db_terminate_scoped_pred$' "$stub/u/log" || fail "R3c/M3: clear_elsa_sessions missing positive-identity predicate"
-  python3 - "$upgrade" <<'PY' || fail "R3c/M3/M10: SQL predicate evaluation failed"
+  grep -q '^db_terminate_scoped_pred$' "$stub/u/log" || fail "R3c/M3: clear_elsa_sessions missing atomic positive-identity predicate"
+  grep -q '^db_clear_cell_addrs 172\.18\.0\.5,172\.18\.0\.6$' "$stub/u/log" \
+    || fail "Q2: clear_elsa_sessions did not pass ONLY DB-network cell IPs (ignoring cells/store networks)! log=$(grep '^db_' "$stub/u/log")"
+  python3 - "$upgrade" <<'PY' || fail "R3c/Q2/Q3: SQL predicate & atomic termination evaluation failed"
 import ipaddress, re, sqlite3, sys
 src = open(sys.argv[1]).read()
 
-def extract_wheres(fn_name):
-    m = re.search(rf"{fn_name}\(\)\s*\{{(.*?)\n\}}", src, re.S)
+def extract_sql_blocks(fn_name, want_count):
+    m = re.search(rf"^{fn_name}\(\)\s*\{{(.*?)^\}}", src, re.S | re.M)
     assert m, f"{fn_name} not found"
-    return re.findall(r"WHERE\s+([^;]+);", m.group(1))
+    raw_blocks = re.findall(r"<<'SQL'\n(.*?)\nSQL", m.group(1), re.S)
+    assert len(raw_blocks) == want_count, f"{fn_name}: expected {want_count} SQL blocks, extracted {len(raw_blocks)}"
+    stmts = []
+    for i, blk in enumerate(raw_blocks):
+        blk = blk.strip()
+        assert blk.endswith(";"), f"{fn_name} SQL block {i} missing trailing semicolon"
+        semi_pos = blk.rfind(";")
+        stmt = blk[:semi_pos].strip()
+        assert stmt, f"{fn_name} SQL block {i} empty"
+        assert stmt.count("'") % 2 == 0, f"{fn_name} SQL block {i} has unbalanced quotes (truncated!)"
+        stmts.append(stmt)
+    return stmts
 
-def pg_to_sqlite(where):
-    expr = where.replace(":'app'", "'tamma-pool-move-desktop'").replace("pg_backend_pid()", "99")
-    expr = re.sub(r"client_addr\s*<<=\s*inet\s*'([^']+)'", r"in_cidr(client_addr, '\1')", expr)
-    return expr
+def pg_to_sqlite(stmt, cell_addrs):
+    s = re.sub(
+        r"client_addr\s*=\s*ANY\(string_to_array\(:'cell_addrs',\s*','\)::inet\[\]\)",
+        "in_inet_list(client_addr, :'cell_addrs')",
+        stmt,
+    )
+    s = s.replace(":'app'", "'tamma-pool-move-desktop'").replace(":'cell_addrs'", f"'{cell_addrs}'")
+    s = s.replace("pg_backend_pid()", "99")
+    s = re.sub(r"client_addr\s*<<=\s*inet\s*'([^']+)'", r"in_cidr(client_addr, '\1')", s)
+    return s
 
-con = sqlite3.connect(":memory:")
-def in_cidr(addr, cidr):
-    if addr is None:
-        return 0
-    try:
-        return 1 if ipaddress.ip_address(addr) in ipaddress.ip_network(cidr) else 0
-    except ValueError:
-        return 0
-con.create_function("in_cidr", 2, in_cidr)
-con.execute("CREATE TABLE t (backend_type TEXT, datname TEXT, client_addr TEXT, application_name TEXT, pid INT)")
-rows = [
-    # Positively known cell TCP connections on db-<pool>
+def make_db(rows):
+    terminated = []
+    con = sqlite3.connect(":memory:")
+    def in_cidr(addr, cidr):
+        if addr is None:
+            return 0
+        try:
+            return 1 if ipaddress.ip_address(addr) in ipaddress.ip_network(cidr) else 0
+        except ValueError:
+            return 0
+    def in_inet_list(addr, csv):
+        if addr is None or not csv:
+            return 0
+        try:
+            got = ipaddress.ip_address(addr)
+        except ValueError:
+            return 0
+        return 1 if any(got == ipaddress.ip_address(x) for x in csv.split(",") if x) else 0
+    def pg_terminate_backend(pid):
+        terminated.append(pid)
+        return 1
+    con.create_function("in_cidr", 2, in_cidr)
+    con.create_function("in_inet_list", 2, in_inet_list)
+    con.create_function("pg_terminate_backend", 1, pg_terminate_backend)
+    con.execute("CREATE TABLE pg_stat_activity (backend_type TEXT, datname TEXT, client_addr TEXT, application_name TEXT, pid INT)")
+    con.executemany("INSERT INTO pg_stat_activity VALUES (?, ?, ?, ?, ?)", rows)
+    return con, terminated
+
+known_rows = [
+    # Positively known cell TCP connections matching recorded DB-network IPs
     ("client backend", "elsa", "172.18.0.5", "", 10),
     ("client backend", "elsa", "172.18.0.6", "tamma-api;tenant=1", 11),
     ("client backend", "elsa", "172.18.0.6", "tamma-tenant;db=x", 12),
     # Positively known move own local Unix socket sessions
     ("client backend", "elsa", None, "tamma-pool-move-desktop", 13),
     ("client backend", "postgres", None, "tamma-pool-move-desktop", 14),
-    # Foreign sessions on elsa: pg_dump default, pg_dump with custom PGAPPNAME (local & TCP),
-    # other app names (psql, dbeaver), loopback empty app, Unix socket empty app
-    ("client backend", "elsa", None, "pg_dump", 20),
-    ("client backend", "elsa", None, "nightly-custom-backup", 21),
-    ("client backend", "elsa", "172.18.0.9", "custom-pg-dump", 22),
-    ("client backend", "elsa", None, "psql", 23),
-    ("client backend", "elsa", None, "dbeaver", 24),
-    ("client backend", "elsa", "127.0.0.1", "", 25),
-    ("client backend", "elsa", None, "", 26),
     # Harmless other DBs, PG internal workers, and self
     ("client backend", "postgres", None, "psql", 30),
     ("client backend", "otherdb", None, "tamma-pool-move-desktop", 31),
@@ -2745,24 +2820,52 @@ rows = [
     ("background writer", None, None, "", 33),
     ("client backend", "elsa", None, "tamma-pool-move-desktop", 99),
 ]
-con.executemany("INSERT INTO t VALUES (?, ?, ?, ?, ?)", rows)
+foreign_cases = [
+    # Unnamed TCP client at ANOTHER address (not a cell IP!)
+    ("unnamed_other_tcp", ("client backend", "elsa", "172.18.0.99", "", 27)),
+    # Named cell app_name from ANOTHER address (not a cell IP!)
+    ("spoofed_app_other_tcp", ("client backend", "elsa", "172.18.0.99", "tamma-api;tenant=1", 28)),
+    # pg_dump default, pg_dump with custom PGAPPNAME (local & TCP)
+    ("pg_dump_default", ("client backend", "elsa", None, "pg_dump", 20)),
+    ("pg_dump_custom_local", ("client backend", "elsa", None, "nightly-custom-backup", 21)),
+    ("pg_dump_custom_tcp", ("client backend", "elsa", "172.18.0.5", "custom-pg-dump", 22)),
+    # Other clients, loopback, local Unix socket empty app
+    ("psql_local", ("client backend", "elsa", None, "psql", 23)),
+    ("dbeaver_local", ("client backend", "elsa", None, "dbeaver", 24)),
+    ("loopback_empty", ("client backend", "elsa", "127.0.0.1", "", 25)),
+    ("socket_empty", ("client backend", "elsa", None, "", 26)),
+]
 
-# 1. has_foreign_db_session: MUST flag ONLY [20..26] (NEVER cells, move, other DBs, PG workers, self)
-fw = extract_wheres("has_foreign_db_session")
-assert len(fw) == 1, f"expected 1 WHERE in has_foreign_db_session, got {len(fw)}"
-got_f = [r[0] for r in con.execute(f"SELECT pid FROM t WHERE {pg_to_sqlite(fw[0])} ORDER BY pid")]
-assert got_f == [20, 21, 22, 23, 24, 25, 26], f"foreign WHERE matched {got_f}, want [20..26]"
+f_stmts = extract_sql_blocks("has_foreign_db_session", 1)
+c_stmts = extract_sql_blocks("clear_elsa_sessions", 2)
+cell_addrs = "172.18.0.5,172.18.0.6"
 
-# 2. clear_elsa_sessions terminate: MUST terminate ONLY positively known [10..14] (NEVER [20..26], [30..33], 99)
-cw = extract_wheres("clear_elsa_sessions")
-assert len(cw) == 2, f"expected 2 WHEREs in clear_elsa_sessions, got {len(cw)}"
-got_term = [r[0] for r in con.execute(f"SELECT pid FROM t WHERE {pg_to_sqlite(cw[0])} ORDER BY pid")]
-assert got_term == [10, 11, 12, 13, 14], f"terminate WHERE matched {got_term}, want [10..14]"
+# 1. With ONLY known rows + harmless rows: foreign_count == 0 and ONLY [10..14] terminated.
+con, term = make_db(known_rows)
+assert con.execute(pg_to_sqlite(f_stmts[0], cell_addrs)).fetchone()[0] == 0
+f_cnt, t_cnt = con.execute(pg_to_sqlite(c_stmts[0], cell_addrs)).fetchone()
+assert (f_cnt, t_cnt) == (0, 5), f"expected (0, 5), got {(f_cnt, t_cnt)}"
+assert sorted(term) == [10, 11, 12, 13, 14], f"wrong terminated pids: {term}"
 
-# 3. clear_elsa_sessions count: MUST still count ALL foreign client backends on elsa [20..26] + known [10..14],
-#    while ignoring PG internal workers [32, 33], other DBs [30, 31], and self [99]!
-got_cnt = [r[0] for r in con.execute(f"SELECT pid FROM t WHERE {pg_to_sqlite(cw[1])} ORDER BY pid")]
-assert got_cnt == [10, 11, 12, 13, 14, 20, 21, 22, 23, 24, 25, 26], f"count WHERE matched {got_cnt}"
+# 2. With ANY single foreign session alongside known cell sessions:
+#    has_foreign_db_session == 1 AND clear_elsa_sessions terminates NOTHING (not even [10..14]!).
+for label, frow in foreign_cases:
+    con, term = make_db(known_rows + [frow])
+    assert con.execute(pg_to_sqlite(f_stmts[0], cell_addrs)).fetchone()[0] == 1, f"{label}: foreign not flagged"
+    f_cnt, t_cnt = con.execute(pg_to_sqlite(c_stmts[0], cell_addrs)).fetchone()
+    assert f_cnt == 1 and t_cnt == 0 and term == [], f"{label}: terminated {term} despite foreign session! ({f_cnt}, {t_cnt})"
+
+# 3. With empty cell_addrs (unknown cell addresses):
+#    - If TCP cell sessions remain -> foreign_count == 3, ZERO sessions terminated!
+#    - If only own move Unix socket sessions remain -> foreign_count == 0, ONLY [13, 14] terminated!
+con, term = make_db(known_rows)
+assert con.execute(pg_to_sqlite(f_stmts[0], "")).fetchone()[0] == 3
+f_cnt, t_cnt = con.execute(pg_to_sqlite(c_stmts[0], "")).fetchone()
+assert f_cnt == 3 and t_cnt == 0 and term == [], f"empty cell_addrs terminated {term}!"
+only_move = [r for r in known_rows if r[4] not in (10, 11, 12)]
+con, term = make_db(only_move)
+f_cnt, t_cnt = con.execute(pg_to_sqlite(c_stmts[0], "")).fetchone()
+assert f_cnt == 0 and sorted(term) == [13, 14], f"empty cell_addrs with only move sessions got {(f_cnt, term)}"
 PY
   rm -f "$stub/u/leftover_postgres_app_session" "$stub/u/state/move-desktop.env" "$stub/u/state/done-desktop.env" "$stub/u/running_img."* "$stub/u/cell_state."*
   printf 'TAMMA_ELSA_DESKTOP_IMAGE=ghcr.io/tam-ma/tamma-elsa:sha-c9dc5e4\n' > "$stub/u/.env"
@@ -3103,8 +3206,10 @@ BADID
     rm -f "$stub/u/state/done-desktop.env"
   done
 
-  # M5: backup-restore-test.yml picks the newest COMPLETE backup (manifest.json) before downloading dumps.
-  python3 - .github/workflows/backup-restore-test.yml <<'PY' || fail "M5: backup-restore-test.yml does not select day by manifest.json"
+  # M5 / Q4: backup-restore-test.yml picks the newest COMPLETE backup (manifest.json), verifies
+  #          all three downloaded object hashes against manifest.json with retries, and fails clearly
+  #          without stepping silently back to an older day.
+  python3 - .github/workflows/backup-restore-test.yml <<'PY' || fail "M5/Q4: backup-restore-test.yml manifest/hash check failed"
 import sys
 src = open(sys.argv[1]).read()
 m_pos = src.find('for d in "${days[@]}"; do')
@@ -3112,14 +3217,135 @@ assert m_pos != -1, "days loop not found"
 loop_chunk = src[m_pos:m_pos + 600]
 assert 'get "$d" manifest.json' in loop_chunk, "days loop does not check manifest.json first"
 assert 'elsa-desktop.pgdump.gz.age' not in loop_chunk.split("done", 1)[0], "days loop still picks day by elsa-desktop dump"
+assert 'for attempt in 1 2 3; do' in src, "missing retry loop for manifest hash verification"
+assert 'for obj in elsa-desktop.pgdump.gz.age elsa-saas.pgdump.gz.age redis.rdb.gz.age; do' in src, "missing all 3 objects in hash loop"
+assert 'sha256sum "enc/$obj"' in src, "missing sha256sum verification of downloaded objects"
+assert 'refusing to fall back to an older day' in src, "missing clear failure refusing fallback to older day"
 PY
 
-  # M6: deploy-hetzner.yml normal deploy waits bounded up to 15m (900s) with true backup/move message;
-  #     upgrade-cell-pool.sh keeps non-blocking flock -n 9.
-  grep -q 'flock -w 900 9' "$wf" || fail "M6: deploy-hetzner.yml missing 15m bounded flock -w 900"
+  # M6 / Q5: deploy-hetzner.yml normal deploy waits bounded up to 15m (900s) with distinct exit code 75
+  #          for held lock vs SSH error, true backup/move message, and 120m timeout covering 712s cell polling;
+  #          upgrade-cell-pool.sh keeps non-blocking flock -n 9.
+  grep -q 'flock -w 900 9 || exit 75' "$wf" || fail "Q5/M6: deploy-hetzner.yml missing distinct exit 75 for held deploy.lock"
   grep -q 'flock -w "\$DEPLOY_LOCK_REM" 9' "$wf" || fail "M6: deploy-hetzner.yml REMOTE_DEPLOY missing bounded wait"
   grep -q 'Another deploy, backup, or cell move is still running' "$wf" || fail "M6: deploy-hetzner.yml missing true backup/move lock message"
+  grep -q 'title=Deploy lock SSH failed' "$wf" || fail "Q5: deploy-hetzner.yml missing distinct SSH failure message for lock check"
+  grep -q 'title=Deploy SSH failed' "$wf" || fail "Q5: deploy-hetzner.yml missing distinct SSH failure message for REMOTE_DEPLOY"
+  grep -q '712s' "$wf" || fail "Q5: deploy-hetzner.yml timeout comment missing 712s cell health/manifest polling sum"
   grep -q '^flock -n 9 ' "$upgrade" || fail "M6: upgrade-cell-pool.sh must keep non-blocking flock -n 9"
+
+  # Q1 (M2): A->B starts & fails -> C starts & fails -> restore writes MOVE_ACTION=restore and
+  #          aborts BEFORE DB reload -> upgrade B (and alias of B) MUST be refused, while retry C
+  #          and repeat restore remain allowed; after COMPLETED restore, A->B is allowed again!
+  rm -f "$stub/u/tag."* "$stub/u/running_img."* "$stub/u/cell_state."* "$stub/u/state/move-desktop.env" "$stub/u/state/done-desktop.env"
+  printf 'TAMMA_ELSA_DESKTOP_IMAGE=ghcr.io/tam-ma/tamma-elsa:sha-q1a0001\n' > "$stub/u/.env"
+  echo "active" > "$stub/u/status.desktop-cell-1"; echo "active" > "$stub/u/status.desktop-cell-2"
+  rc=0; run_u op-q1-ab upgrade TARGET_IMAGE="ghcr.io/tam-ma/tamma-elsa:sha-q1b0002" STUB_UNHEALTHY=1 >/dev/null 2>&1 || rc=$?
+  [ "$rc" -ne 0 ] || fail "Q1 setup: A->B should fail unhealthy"
+  rc=0; run_u op-q1-c upgrade TARGET_IMAGE="ghcr.io/tam-ma/tamma-elsa:sha-q1c0003" STUB_UNHEALTHY=1 >/dev/null 2>&1 || rc=$?
+  [ "$rc" -ne 0 ] || fail "Q1 setup: ->C should fail unhealthy"
+  # Restore starts, writes MOVE_ACTION=restore + NEW_IMAGE_ID=A, and aborts BEFORE DB reload (unclean_stop).
+  rc=0; run_u op-q1-rest-abort restore RESTORE_MOVE_ID="op-q1-ab" STUB_UNCLEAN=1 >/dev/null 2>&1 || rc=$?
+  [ "$rc" -ne 0 ] || fail "Q1 setup: aborted restore should exit non-zero"
+  grep -q '^MOVE_ACTION=restore$' "$stub/u/state/move-desktop.env" || fail "Q1 setup: expected MOVE_ACTION=restore"
+  grep -q '^LAST_UPGRADE_IMAGE_ID=sha256:stub-sha-q1c0003$' "$stub/u/state/move-desktop.env" || fail "Q1: LAST_UPGRADE_IMAGE_ID not preserved across aborted restore"
+  # Upgrade back to B MUST be refused before stop!
+  : > "$stub/u/log"
+  rc=0; out_q1b="$(run_u op-q1-try-b upgrade TARGET_IMAGE="ghcr.io/tam-ma/tamma-elsa:sha-q1b0002" 2>&1)" || rc=$?
+  if [ "$rc" -eq 0 ] || ! grep -q "upgrade_to_prior_image" <<<"$out_q1b" || grep -q '^compose stop ' "$stub/u/log"; then
+    fail "Q1: B was allowed on C's DB after aborted restore! rc=$rc out=$out_q1b"
+  fi
+  # Alias of B MUST also be refused before stop!
+  : > "$stub/u/log"
+  rc=0; out_q1ba="$(run_u op-q1-try-ba upgrade TARGET_IMAGE="ghcr.io/tam-ma/tamma-elsa:sha-q1b-alias" \
+    STUB_ALIAS_TAG="sha-q1b-alias" STUB_ALIAS_TARGET_ID="sha256:stub-sha-q1b0002" 2>&1)" || rc=$?
+  if [ "$rc" -eq 0 ] || ! grep -q "upgrade_to_prior_image" <<<"$out_q1ba" || grep -q '^compose stop ' "$stub/u/log"; then
+    fail "Q1: alias of B was allowed on C's DB after aborted restore! rc=$rc out=$out_q1ba"
+  fi
+  # Retry of last started upgrade C MUST still be allowed (fails only on STUB_UNHEALTHY=1, NOT refused)!
+  : > "$stub/u/log"
+  rc=0; out_q1c="$(run_u op-q1-retry-c upgrade TARGET_IMAGE="ghcr.io/tam-ma/tamma-elsa:sha-q1c0003" STUB_UNHEALTHY=1 2>&1)" || rc=$?
+  if grep -q "upgrade_to_prior_image" <<<"$out_q1c" || ! grep -q '^compose up ' "$stub/u/log"; then
+    fail "Q1: retry of last started upgrade C was wrongly refused after aborted restore! rc=$rc out=$out_q1c"
+  fi
+  # Repeat restore MUST still be allowed and complete cleanly; afterwards fresh A->B MUST succeed!
+  out_q1rf="$(run_u op-q1-rest-fin restore RESTORE_MOVE_ID="op-q1-ab" 2>&1)" || fail "Q1: repeat restore failed: $out_q1rf"
+  grep -q '^POOL_MOVE_DONE action=restore pool=desktop tag=sha-q1a0001$' <<<"$out_q1rf" || fail "Q1: missing restore POOL_MOVE_DONE"
+  out_q1b_ok="$(run_u op-q1-b-after-rest upgrade TARGET_IMAGE="ghcr.io/tam-ma/tamma-elsa:sha-q1b0002" 2>&1)" || fail "Q1: A->B after COMPLETED restore failed: $out_q1b_ok"
+  grep -q '^POOL_MOVE_DONE action=upgrade pool=desktop tag=sha-q1b0002$' <<<"$out_q1b_ok" || fail "Q1: missing B POOL_MOVE_DONE after completed restore"
+  rm -f "$stub/u/state/move-desktop.env" "$stub/u/state/done-desktop.env" "$stub/u/running_img."* "$stub/u/cell_state."*
+  printf 'TAMMA_ELSA_DESKTOP_IMAGE=ghcr.io/tam-ma/tamma-elsa:sha-c9dc5e4\n' > "$stub/u/.env"
+
+  # Q2 (M3): runtime checks for cell DB-network address persistence across aborted moves,
+  #          IP reuse exclusion, empty saved addresses, and foreign session refusal in clear_elsa_sessions.
+  # Q2a: foreign session detected inside clear_elsa_sessions -> refuses with "terminated nothing", no backup/drop!
+  : > "$stub/u/log"
+  rc=0; out_q2f="$(run_u op-q2-fclear upgrade TARGET_IMAGE="ghcr.io/tam-ma/tamma-elsa:sha-q2new01" STUB_FOREIGN_IN_CLEAR=1 2>&1)" || rc=$?
+  q2f_after_stop="$(awk '/^compose stop /{f=1;next} f{print}' "$stub/u/log")"
+  if [ "$rc" -eq 0 ] || ! grep -q "db_sessions_active" <<<"$out_q2f" || ! grep -q "terminated nothing" <<<"$out_q2f" || grep -q '^db_dump$' <<<"$q2f_after_stop"; then
+    fail "Q2a: foreign session in clear_elsa_sessions did not fail with 'terminated nothing'! rc=$rc out=$out_q2f"
+  fi
+  rm -f "$stub/u/state/move-desktop.env" "$stub/u/cell_state."* "$stub/u/running_img."*
+  echo "active" > "$stub/u/status.desktop-cell-1"; echo "active" > "$stub/u/status.desktop-cell-2"
+  # Q2b: IP reused by a foreign container on DB network -> stripped from cell_addrs passed to SQL!
+  : > "$stub/u/log"
+  out_q2r="$(run_u op-q2-reuse upgrade TARGET_IMAGE="ghcr.io/tam-ma/tamma-elsa:sha-q2new02" STUB_REUSED_DB_NET_ADDR="172.18.0.5" 2>&1)" \
+    || fail "Q2b: upgrade with reused-IP filter failed: $out_q2r"
+  grep -q '^db_clear_cell_addrs 172\.18\.0\.6$' "$stub/u/log" \
+    || fail "Q2b: reused IP 172.18.0.5 was NOT stripped from cell_addrs! log=$(grep '^db_clear_cell_addrs' "$stub/u/log")"
+  rm -f "$stub/u/state/move-desktop.env" "$stub/u/state/done-desktop.env" "$stub/u/cell_state."* "$stub/u/running_img."*
+  printf 'TAMMA_ELSA_DESKTOP_IMAGE=ghcr.io/tam-ma/tamma-elsa:sha-c9dc5e4\n' > "$stub/u/.env"
+  # Q2c: retry after abort while BOTH cells are already stopped -> saved CELL_DB_ADDRS from MOVE_FILE is used!
+  rm -f "$stub/u/q2c.marker"
+  ( run_u op-q2c-abort upgrade TARGET_IMAGE="ghcr.io/tam-ma/tamma-elsa:sha-q2new03" \
+      TEST_KILL_AT=after_stop TEST_KILL_MARKER="$stub/u/q2c.marker" >/dev/null 2>&1 ) &
+  q2c_job=$!
+  for _ in $(seq 1 100); do [ -f "$stub/u/q2c.marker" ] && break; sleep 0.1; done
+  q2c_pid="$(pgrep -f "upgrade-cell-pool.sh upgrade $stub/u/docker-compose.cells.yml" | head -n1 || true)"
+  if [ -n "$q2c_pid" ]; then pkill -9 -P "$q2c_pid" 2>/dev/null || true; kill -9 "$q2c_pid" 2>/dev/null || true; fi
+  wait "$q2c_job" 2>/dev/null || true
+  grep -q '^CELL_DB_ADDRS=172\.18\.0\.5\\,172\.18\.0\.6$' "$stub/u/state/move-desktop.env" \
+    || fail "Q2c: CELL_DB_ADDRS was not saved in move-desktop.env before stop! got: $(grep '^CELL_DB_ADDRS=' "$stub/u/state/move-desktop.env" || true)"
+  : > "$stub/u/log"
+  out_q2c="$(STUB_RUN_ATTEMPT=2 run_u op-q2c-abort upgrade TARGET_IMAGE="ghcr.io/tam-ma/tamma-elsa:sha-q2new03" \
+    STUB_NO_RUNNING_CELLS=1 2>&1)" || fail "Q2c: retry after abort failed: $out_q2c"
+  grep -q '^db_clear_cell_addrs 172\.18\.0\.5,172\.18\.0\.6$' "$stub/u/log" \
+    || fail "Q2c: retry after abort lost saved CELL_DB_ADDRS! log=$(grep '^db_clear_cell_addrs' "$stub/u/log")"
+  # Q2d: main-era move file without STARTED_IMAGE_IDS / LAST_UPGRADE_IMAGE_ID / CELL_DB_ADDRS stays readable:
+  #      refuses with clear message if any session remains while addresses are unknown; succeeds if none remain!
+  rm -f "$stub/u/state/move-desktop.env" "$stub/u/state/done-desktop.env"
+  cat > "$stub/u/state/move-desktop.env" <<'MAINMV'
+OP_ID=op-q2d-main
+MOVE_ID=op-q2d-main
+MOVE_ACTION=upgrade
+OLD_IMAGE=ghcr.io/tam-ma/tamma-elsa:sha-c9dc5e4
+OLD_IMAGE_ID=sha256:stub-image-id
+OLD_IMAGE_DIGEST=''
+NEW_IMAGE=ghcr.io/tam-ma/tamma-elsa:sha-q2new04
+NEW_IMAGE_ID=sha256:stub-sha-q2new04
+OLD_RESUME=''
+NEW_RESUME=true
+BACKUP_FILE=''
+BACKUP_SHA256=''
+PHASE=''
+DB_STATE=''
+CLOSED_AT=1700000000
+CELLS_STARTED=no
+MAINMV
+  : > "$stub/u/log"
+  rc=0; out_q2d_ref="$(STUB_RUN_ATTEMPT=2 run_u op-q2d-main upgrade TARGET_IMAGE="ghcr.io/tam-ma/tamma-elsa:sha-q2new04" \
+    STUB_NO_RUNNING_CELLS=1 STUB_FOREIGN_PG_DUMP=1 2>&1)" || rc=$?
+  if [ "$rc" -eq 0 ] || ! grep -q "no cell addresses recorded" <<<"$out_q2d_ref" || grep -q '^compose up ' "$stub/u/log"; then
+    fail "Q2d (unknown addrs + active session): did not refuse clearly without restarting cells! rc=$rc out=$out_q2d_ref"
+  fi
+  : > "$stub/u/log"
+  out_q2d="$(STUB_RUN_ATTEMPT=2 run_u op-q2d-main upgrade TARGET_IMAGE="ghcr.io/tam-ma/tamma-elsa:sha-q2new04" \
+    STUB_NO_RUNNING_CELLS=1 2>&1)" || fail "Q2d: main-era move file without new fields failed: $out_q2d"
+  grep -q '^db_clear_cell_addrs $' "$stub/u/log" \
+    || fail "Q2d: expected empty cell_addrs when no addresses are known! log=$(grep '^db_clear_cell_addrs' "$stub/u/log")"
+  rm -f "$stub/u/state/move-desktop.env" "$stub/u/state/done-desktop.env" "$stub/u/cell_state."* "$stub/u/running_img."*
+  printf 'TAMMA_ELSA_DESKTOP_IMAGE=ghcr.io/tam-ma/tamma-elsa:sha-c9dc5e4\n' > "$stub/u/.env"
+  echo "active" > "$stub/u/status.desktop-cell-1"; echo "active" > "$stub/u/status.desktop-cell-2"
 
   # M7: detect_cells_state checks every container ID and names mixed states as "mixed".
   : > "$stub/u/log"
