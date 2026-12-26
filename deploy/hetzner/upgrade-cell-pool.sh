@@ -849,11 +849,60 @@ print(",".join(kept), end="")
 ' 2>>"$DETAIL_LOG"
 }
 
+FOREIGN_SESSION_COUNT="0"
+
+# Append foreign session diagnostics (count, application_name, whether address is a cell's)
+# ONLY to the root-only detail log (0600), never to public CI output.
+log_foreign_db_sessions() {
+  local cid="$1" eff_addrs="${2:-}" cnt="${3:-0}" rows=""
+  {
+    printf '>>> [foreign_db_sessions] pool=%s count=%s known_cell_addrs=%s\n' "$POOL" "$cnt" "${eff_addrs:-none}"
+    rows="$(run_psql "$cid" postgres -t -A -F '|' -v app="$DB_APP_NAME" -v cell_addrs="$eff_addrs" <<'SQL'
+SELECT
+  COALESCE(application_name, ''),
+  CASE
+    WHEN client_addr IS NOT NULL
+      AND NULLIF(:'cell_addrs', '') IS NOT NULL
+      AND client_addr = ANY(string_to_array(:'cell_addrs', ',')::inet[])
+      AND NOT (client_addr <<= inet '127.0.0.0/8' OR client_addr <<= inet '::1/128')
+    THEN 'yes'
+    ELSE 'no'
+  END,
+  CASE
+    WHEN client_addr IS NULL THEN 'local'
+    WHEN client_addr <<= inet '127.0.0.0/8' OR client_addr <<= inet '::1/128' THEN 'loopback'
+    ELSE 'tcp'
+  END
+FROM pg_stat_activity
+WHERE backend_type = 'client backend'
+  AND datname = 'elsa'
+  AND pid <> pg_backend_pid()
+  AND NOT (client_addr IS NULL AND application_name = :'app')
+  AND NOT (
+    client_addr IS NOT NULL
+    AND NULLIF(:'cell_addrs', '') IS NOT NULL
+    AND client_addr = ANY(string_to_array(:'cell_addrs', ',')::inet[])
+    AND NOT (client_addr <<= inet '127.0.0.0/8' OR client_addr <<= inet '::1/128')
+  )
+ORDER BY pid;
+SQL
+)" || true
+    if [ -n "$rows" ]; then
+      local app_n is_cell tr_kind
+      while IFS='|' read -r app_n is_cell tr_kind; do
+        printf '  app=%s cell_addr=%s transport=%s\n' "$app_n" "$is_cell" "$tr_kind"
+      done <<<"$rows"
+    fi
+  } >>"$DETAIL_LOG" 2>/dev/null || true
+}
+
 # Check whether any foreign client backend (not positively known as this move's own
-# local client or a pool cell's IP on the DB network) is connected to 'elsa'.
-# PostgreSQL internal workers (backend_type <> 'client backend') are ignored.
+# local Unix-socket client or a pool cell's non-loopback TCP IP on the DB network)
+# is connected to 'elsa'. PostgreSQL internal workers (backend_type <> 'client backend')
+# are ignored. Sets FOREIGN_SESSION_COUNT.
 has_foreign_db_session() {
   local cid="$1" eff_addrs="${2:-}" cnt=""
+  FOREIGN_SESSION_COUNT="0"
   cnt="$(run_psql "$cid" postgres -t -A -v app="$DB_APP_NAME" -v cell_addrs="$eff_addrs" <<'SQL'
 SELECT COUNT(*)
 FROM pg_stat_activity
@@ -866,12 +915,12 @@ WHERE backend_type = 'client backend'
     AND NULLIF(:'cell_addrs', '') IS NOT NULL
     AND client_addr = ANY(string_to_array(:'cell_addrs', ',')::inet[])
     AND NOT (client_addr <<= inet '127.0.0.0/8' OR client_addr <<= inet '::1/128')
-    AND (COALESCE(application_name, '') = '' OR application_name LIKE 'tamma-api;%' OR application_name LIKE 'tamma-tenant;%')
   );
 SQL
 )" || return 2
   cnt="$(tr -d '[:space:]' <<<"$cnt")"
   [[ "$cnt" =~ ^[0-9]+$ ]] || return 2
+  FOREIGN_SESSION_COUNT="$cnt"
   if [ "$cnt" != "0" ]; then return 0; fi
   return 1
 }
@@ -897,10 +946,11 @@ refuse_if_foreign_session() {
   has_foreign_db_session "$db_cid" "$eff_addrs" || rc=$?
   if [ "$rc" -eq 0 ]; then
     CAN_GO_BACK=0
+    log_foreign_db_sessions "$db_cid" "$eff_addrs" "$FOREIGN_SESSION_COUNT"
     if [ -z "$eff_addrs" ]; then
-      fail_preflight "backup_in_progress" "Active database session on ${POOL} cannot be matched to known cell addresses (no cell addresses recorded); refusing without ending any session or changing the pool."
+      fail_preflight "backup_in_progress" "Active database session(s) on ${POOL} (count=${FOREIGN_SESSION_COUNT}) cannot be matched to known cell addresses (no cell addresses recorded); refusing without ending any session or changing the pool."
     fi
-    fail_preflight "backup_in_progress" "Another database session or backup is active on ${POOL}; refusing without ending any session or changing the pool. Retry after it finishes."
+    fail_preflight "backup_in_progress" "Another database session or backup is active on ${POOL} (count=${FOREIGN_SESSION_COUNT}); refusing without ending any session or changing the pool. Retry after it finishes."
   elif [ "$rc" -eq 2 ]; then
     CAN_GO_BACK=0
     fail_preflight "backup_check_failed" "Could not check for active database sessions on ${POOL}; refusing without changing the pool."
@@ -908,12 +958,13 @@ refuse_if_foreign_session() {
 }
 
 # Conditionally terminate ONLY client sessions positively known as this move's own (local Unix
-# socket with PGAPPNAME) or lingering pool-cell TCP connections matching recorded non-reused
-# DB-network addresses, ONLY when zero foreign sessions exist — checked and executed atomically
-# in the SAME SQL statement. If any foreign or unidentified session exists, NOTHING is terminated
-# (not even cell sessions) and the call returns immediately.
+# socket with PGAPPNAME) or lingering pool-cell non-loopback TCP connections matching recorded
+# non-reused DB-network addresses, ONLY when zero foreign sessions exist — checked and executed
+# atomically in the SAME SQL statement. If any foreign or unidentified session exists, NOTHING
+# is terminated (not even cell sessions) and the call returns immediately.
 clear_elsa_sessions() {
   local cid="$1" eff_addrs="" res="" f_cnt="" t_cnt="" cnt="" try
+  FOREIGN_SESSION_COUNT="0"
   eff_addrs="$(filter_reused_cell_db_addrs "$cid")" || return 1
   for try in 1 2 3 4 5; do
     res="$(run_psql "$cid" postgres -t -A -F '|' -v app="$DB_APP_NAME" -v cell_addrs="$eff_addrs" <<'SQL'
@@ -929,7 +980,6 @@ WITH foreign_sessions AS (
       AND NULLIF(:'cell_addrs', '') IS NOT NULL
       AND client_addr = ANY(string_to_array(:'cell_addrs', ',')::inet[])
       AND NOT (client_addr <<= inet '127.0.0.0/8' OR client_addr <<= inet '::1/128')
-      AND (COALESCE(application_name, '') = '' OR application_name LIKE 'tamma-api;%' OR application_name LIKE 'tamma-tenant;%')
     )
 )
 SELECT
@@ -948,7 +998,6 @@ SELECT
           AND NULLIF(:'cell_addrs', '') IS NOT NULL
           AND client_addr = ANY(string_to_array(:'cell_addrs', ',')::inet[])
           AND NOT (client_addr <<= inet '127.0.0.0/8' OR client_addr <<= inet '::1/128')
-          AND (COALESCE(application_name, '') = '' OR application_name LIKE 'tamma-api;%' OR application_name LIKE 'tamma-tenant;%')
         )
       )
   ) AS terminated_count;
@@ -957,7 +1006,11 @@ SQL
     res="$(tr -d '[:space:]' <<<"$res")"
     IFS='|' read -r f_cnt t_cnt <<<"$res"
     if [[ ! "$f_cnt" =~ ^[0-9]+$ ]] || [[ ! "$t_cnt" =~ ^[0-9]+$ ]]; then return 1; fi
-    if [ "$f_cnt" != "0" ]; then return 2; fi
+    if [ "$f_cnt" != "0" ]; then
+      FOREIGN_SESSION_COUNT="$f_cnt"
+      log_foreign_db_sessions "$cid" "$eff_addrs" "$f_cnt"
+      return 2
+    fi
     cnt="$(run_psql "$cid" postgres -t -A -v app="$DB_APP_NAME" <<'SQL'
 SELECT COUNT(*)
 FROM pg_stat_activity
@@ -980,7 +1033,7 @@ require_clear_elsa_sessions() {
   local cid="$1" what="$2" rc=0
   clear_elsa_sessions "$cid" || rc=$?
   if [ "$rc" -eq 2 ]; then
-    fail_stop "db_sessions_active" "Foreign or unidentified database session on 'elsa' is active; terminated nothing and refusing to ${what}."
+    fail_stop "db_sessions_active" "Foreign or unidentified database session(s) on 'elsa' active (count=${FOREIGN_SESSION_COUNT}); terminated nothing and refusing to ${what}."
   elif [ "$rc" -ne 0 ]; then
     fail_stop "db_sessions_active" "Previous database sessions on 'elsa' are still active; refusing to ${what}."
   fi
@@ -1204,9 +1257,11 @@ if [ -e "$MOVE_FILE" ] || [ -L "$MOVE_FILE" ]; then
   OP_ID="$IN_OP_ID"
   if [ "$CELLS_STARTED" = "yes" ]; then
     CELL_START_TRIED=1
-    if [ "$MOVE_ACTION" = "upgrade" ] && [ -n "$NEW_IMAGE_ID" ]; then
+    # Fallback only for older move files written before LAST_UPGRADE_IMAGE_ID existed;
+    # the only place that marks a new target as started is Step 6 right before compose up.
+    if [ -z "$LAST_UPGRADE_IMAGE_ID" ] && [ "$MOVE_ACTION" = "upgrade" ] && [ -n "$NEW_IMAGE_ID" ]; then
       STARTED_IMAGE_IDS="$(add_prior_id "$STARTED_IMAGE_IDS" "$NEW_IMAGE_ID")"
-      if [ -z "$LAST_UPGRADE_IMAGE_ID" ]; then LAST_UPGRADE_IMAGE_ID="$NEW_IMAGE_ID"; fi
+      LAST_UPGRADE_IMAGE_ID="$NEW_IMAGE_ID"
     fi
   fi
   if [ -n "$CLOSED_AT" ] && [ "$CELLS_STARTED" = "no" ]; then STOP_STARTED=1; fi
@@ -1305,12 +1360,8 @@ if [ "$FRESH_MOVE" = "0" ]; then
   fi
 
   # Keep interrupted target image IDs in STARTED_IMAGE_IDS and LAST_UPGRADE_IMAGE_ID across
-  # fix-forward and aborted restores; they are promoted into PRIOR_IMAGE_IDS when an upgrade
-  # finishes, or cleared only when a restore really completes.
-  if [ "$CELLS_STARTED" = "yes" ] && [ "$MOVE_ACTION" = "upgrade" ] && [ -n "$NEW_IMAGE_ID" ]; then
-    STARTED_IMAGE_IDS="$(add_prior_id "$STARTED_IMAGE_IDS" "$NEW_IMAGE_ID")"
-    if [ -z "$LAST_UPGRADE_IMAGE_ID" ]; then LAST_UPGRADE_IMAGE_ID="$NEW_IMAGE_ID"; fi
-  fi
+  # fix-forward and aborted restores; Step 6 right before compose up is the only place that
+  # marks a newly started target as started.
 
   if [ "$PHASE" = "reopening" ] || [ "$PHASE" = "fix_forward" ]; then
     if [ "$PHASE" = "reopening" ] && [ "$ACTION" = "$MOVE_ACTION" ] \

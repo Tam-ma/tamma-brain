@@ -731,6 +731,8 @@ case "$cmd" in
             rm -f "$STUB_DIR/leftover_postgres_app_session"
           fi
           echo "0|0"
+        elif grep -q "pg_stat_activity" <<<"$sql" && grep -q "ORDER BY pid" <<<"$sql"; then
+          printf '%s|no|tcp\n' "${STUB_FOREIGN_APP_NAME:-pg_dump}"
         elif grep -q "pg_stat_activity" <<<"$sql" && grep -q "COUNT" <<<"$sql"; then
           if grep -q "AND NOT (" <<<"$sql"; then
             printf 'db_foreign_check_addrs %s\n' "$cell_addrs_arg" >> "$STUB_LOG"
@@ -2806,13 +2808,16 @@ def make_db(rows):
     return con, terminated
 
 known_rows = [
-    # Positively known cell TCP connections matching recorded DB-network IPs
+    # Positively known cell TCP connections matching recorded DB-network IPs:
+    # ANY application_name at a cell's DB-network IP counts as a cell (no name allowlist!).
     ("client backend", "elsa", "172.18.0.5", "", 10),
-    ("client backend", "elsa", "172.18.0.6", "tamma-api;tenant=1", 11),
-    ("client backend", "elsa", "172.18.0.6", "tamma-tenant;db=x", 12),
+    ("client backend", "elsa", "172.18.0.5", "tamma-locks", 11),
+    ("client backend", "elsa", "172.18.0.5", "x-locks", 12),
+    ("client backend", "elsa", "172.18.0.6", "tamma-api;tenant=1", 13),
+    ("client backend", "elsa", "172.18.0.6", "anything", 14),
     # Positively known move own local Unix socket sessions
-    ("client backend", "elsa", None, "tamma-pool-move-desktop", 13),
-    ("client backend", "postgres", None, "tamma-pool-move-desktop", 14),
+    ("client backend", "elsa", None, "tamma-pool-move-desktop", 15),
+    ("client backend", "postgres", None, "tamma-pool-move-desktop", 16),
     # Harmless other DBs, PG internal workers, and self
     ("client backend", "postgres", None, "psql", 30),
     ("client backend", "otherdb", None, "tamma-pool-move-desktop", 31),
@@ -2821,34 +2826,40 @@ known_rows = [
     ("client backend", "elsa", None, "tamma-pool-move-desktop", 99),
 ]
 foreign_cases = [
-    # Unnamed TCP client at ANOTHER address (not a cell IP!)
-    ("unnamed_other_tcp", ("client backend", "elsa", "172.18.0.99", "", 27)),
-    # Named cell app_name from ANOTHER address (not a cell IP!)
-    ("spoofed_app_other_tcp", ("client backend", "elsa", "172.18.0.99", "tamma-api;tenant=1", 28)),
-    # pg_dump default, pg_dump with custom PGAPPNAME (local & TCP)
-    ("pg_dump_default", ("client backend", "elsa", None, "pg_dump", 20)),
-    ("pg_dump_custom_local", ("client backend", "elsa", None, "nightly-custom-backup", 21)),
-    ("pg_dump_custom_tcp", ("client backend", "elsa", "172.18.0.5", "custom-pg-dump", 22)),
-    # Other clients, loopback, local Unix socket empty app
-    ("psql_local", ("client backend", "elsa", None, "psql", 23)),
-    ("dbeaver_local", ("client backend", "elsa", None, "dbeaver", 24)),
-    ("loopback_empty", ("client backend", "elsa", "127.0.0.1", "", 25)),
-    ("socket_empty", ("client backend", "elsa", None, "", 26)),
+    # Same names at ANOTHER address (not a cell IP!) MUST ALL count as foreign!
+    ("other_tcp_empty", ("client backend", "elsa", "172.18.0.99", "", 20)),
+    ("other_tcp_tamma_locks", ("client backend", "elsa", "172.18.0.99", "tamma-locks", 21)),
+    ("other_tcp_x_locks", ("client backend", "elsa", "172.18.0.99", "x-locks", 22)),
+    ("other_tcp_tamma_api", ("client backend", "elsa", "172.18.0.99", "tamma-api;tenant=1", 23)),
+    ("other_tcp_anything", ("client backend", "elsa", "172.18.0.99", "anything", 24)),
+    # Local pg_dump (default & custom PGAPPNAME), other local clients, loopback, local Unix socket empty app
+    ("pg_dump_default", ("client backend", "elsa", None, "pg_dump", 25)),
+    ("pg_dump_custom_local", ("client backend", "elsa", None, "nightly-custom-backup", 26)),
+    ("psql_local", ("client backend", "elsa", None, "psql", 27)),
+    ("dbeaver_local", ("client backend", "elsa", None, "dbeaver", 28)),
+    ("loopback_empty", ("client backend", "elsa", "127.0.0.1", "", 29)),
+    ("socket_empty", ("client backend", "elsa", None, "", 34)),
 ]
 
 f_stmts = extract_sql_blocks("has_foreign_db_session", 1)
 c_stmts = extract_sql_blocks("clear_elsa_sessions", 2)
+l_stmts = extract_sql_blocks("log_foreign_db_sessions", 1)
 cell_addrs = "172.18.0.5,172.18.0.6"
 
-# 1. With ONLY known rows + harmless rows: foreign_count == 0 and ONLY [10..14] terminated.
+# R1: no cell application_name allowlist remains in any SQL statement.
+for blk in f_stmts + c_stmts + l_stmts:
+    for banned in ("tamma-api;", "tamma-tenant;", "tamma-locks"):
+        assert banned not in blk, f"R1: cell application_name '{banned}' must not remain in SQL"
+
+# 1. With ONLY known rows + harmless rows: foreign_count == 0 and ONLY [10..16] terminated.
 con, term = make_db(known_rows)
 assert con.execute(pg_to_sqlite(f_stmts[0], cell_addrs)).fetchone()[0] == 0
 f_cnt, t_cnt = con.execute(pg_to_sqlite(c_stmts[0], cell_addrs)).fetchone()
-assert (f_cnt, t_cnt) == (0, 5), f"expected (0, 5), got {(f_cnt, t_cnt)}"
-assert sorted(term) == [10, 11, 12, 13, 14], f"wrong terminated pids: {term}"
+assert (f_cnt, t_cnt) == (0, 7), f"expected (0, 7), got {(f_cnt, t_cnt)}"
+assert sorted(term) == [10, 11, 12, 13, 14, 15, 16], f"wrong terminated pids: {term}"
 
 # 2. With ANY single foreign session alongside known cell sessions:
-#    has_foreign_db_session == 1 AND clear_elsa_sessions terminates NOTHING (not even [10..14]!).
+#    has_foreign_db_session == 1 AND clear_elsa_sessions terminates NOTHING (not even [10..16]!).
 for label, frow in foreign_cases:
     con, term = make_db(known_rows + [frow])
     assert con.execute(pg_to_sqlite(f_stmts[0], cell_addrs)).fetchone()[0] == 1, f"{label}: foreign not flagged"
@@ -2856,16 +2867,16 @@ for label, frow in foreign_cases:
     assert f_cnt == 1 and t_cnt == 0 and term == [], f"{label}: terminated {term} despite foreign session! ({f_cnt}, {t_cnt})"
 
 # 3. With empty cell_addrs (unknown cell addresses):
-#    - If TCP cell sessions remain -> foreign_count == 3, ZERO sessions terminated!
-#    - If only own move Unix socket sessions remain -> foreign_count == 0, ONLY [13, 14] terminated!
+#    - If TCP cell sessions remain -> foreign_count == 5, ZERO sessions terminated!
+#    - If only own move Unix socket sessions remain -> foreign_count == 0, ONLY [15, 16] terminated!
 con, term = make_db(known_rows)
-assert con.execute(pg_to_sqlite(f_stmts[0], "")).fetchone()[0] == 3
+assert con.execute(pg_to_sqlite(f_stmts[0], "")).fetchone()[0] == 5
 f_cnt, t_cnt = con.execute(pg_to_sqlite(c_stmts[0], "")).fetchone()
-assert f_cnt == 3 and t_cnt == 0 and term == [], f"empty cell_addrs terminated {term}!"
-only_move = [r for r in known_rows if r[4] not in (10, 11, 12)]
+assert f_cnt == 5 and t_cnt == 0 and term == [], f"empty cell_addrs terminated {term}!"
+only_move = [r for r in known_rows if r[4] not in (10, 11, 12, 13, 14)]
 con, term = make_db(only_move)
 f_cnt, t_cnt = con.execute(pg_to_sqlite(c_stmts[0], "")).fetchone()
-assert f_cnt == 0 and sorted(term) == [13, 14], f"empty cell_addrs with only move sessions got {(f_cnt, term)}"
+assert f_cnt == 0 and sorted(term) == [15, 16], f"empty cell_addrs with only move sessions got {(f_cnt, term)}"
 PY
   rm -f "$stub/u/leftover_postgres_app_session" "$stub/u/state/move-desktop.env" "$stub/u/state/done-desktop.env" "$stub/u/running_img."* "$stub/u/cell_state."*
   printf 'TAMMA_ELSA_DESKTOP_IMAGE=ghcr.io/tam-ma/tamma-elsa:sha-c9dc5e4\n' > "$stub/u/.env"
@@ -3276,17 +3287,137 @@ PY
   rm -f "$stub/u/state/move-desktop.env" "$stub/u/state/done-desktop.env" "$stub/u/running_img."* "$stub/u/cell_state."*
   printf 'TAMMA_ELSA_DESKTOP_IMAGE=ghcr.io/tam-ma/tamma-elsa:sha-c9dc5e4\n' > "$stub/u/.env"
 
+  # R3: Unstarted fix-forward (stopped at unclean_stop before compose up) must NOT mark its
+  #     NEW_IMAGE_ID as started; only Step 6 right before compose up marks an image as started.
+  # (a) 443 started & failed -> 444 started & failed (LAST=444) -> fix-forward 446 stops at unclean_stop
+  #     BEFORE starting 446 -> 443 refused, 444 allowed (last started), 446 retry allowed!
+  # (b) After 446 starts & fails unhealthy (LAST=446) -> 444 is now refused, 446 finishes!
+  rc=0; run_u op-r3-443 upgrade TARGET_IMAGE="ghcr.io/tam-ma/tamma-elsa:sha-r344301" STUB_UNHEALTHY=1 >/dev/null 2>&1 || rc=$?
+  [ "$rc" -ne 0 ] || fail "R3 setup: 443 should fail unhealthy"
+  rc=0; run_u op-r3-444 upgrade TARGET_IMAGE="ghcr.io/tam-ma/tamma-elsa:sha-r344402" STUB_UNHEALTHY=1 >/dev/null 2>&1 || rc=$?
+  [ "$rc" -ne 0 ] || fail "R3 setup: 444 should fail unhealthy"
+  rc=0; run_u op-r3-446-unc upgrade TARGET_IMAGE="ghcr.io/tam-ma/tamma-elsa:sha-r344603" STUB_UNCLEAN=1 >/dev/null 2>&1 || rc=$?
+  [ "$rc" -ne 0 ] || fail "R3 setup: 446 unclean stop should fail before starting 446"
+  grep -q '^LAST_UPGRADE_IMAGE_ID=sha256:stub-sha-r344402$' "$stub/u/state/move-desktop.env" || fail "R3a: LAST should stay 444 before 446 starts"
+  # 443 (older started) MUST be refused!
+  : > "$stub/u/log"
+  rc=0; out_r3_443="$(run_u op-r3-try443 upgrade TARGET_IMAGE="ghcr.io/tam-ma/tamma-elsa:sha-r344301" 2>&1)" || rc=$?
+  if [ "$rc" -eq 0 ] || ! grep -q "upgrade_to_prior_image" <<<"$out_r3_443" || grep -q '^compose stop ' "$stub/u/log"; then
+    fail "R3a: older started 443 was not refused! rc=$rc out=$out_r3_443"
+  fi
+  # 444 (last started) MUST be allowed (fails only on STUB_UNCLEAN=1, NOT refused)!
+  : > "$stub/u/log"
+  rc=0; out_r3_444="$(run_u op-r3-try444 upgrade TARGET_IMAGE="ghcr.io/tam-ma/tamma-elsa:sha-r344402" STUB_UNCLEAN=1 2>&1)" || rc=$?
+  if grep -q "upgrade_to_prior_image" <<<"$out_r3_444" || ! grep -q '^compose stop ' "$stub/u/log"; then
+    fail "R3a: last started 444 was wrongly refused! rc=$rc out=$out_r3_444"
+  fi
+  # Re-create the exact unstarted-446 state and verify 446 retry IS allowed and starts (then fails unhealthy -> LAST=446)!
+  rc=0; run_u op-r3-446-unc2 upgrade TARGET_IMAGE="ghcr.io/tam-ma/tamma-elsa:sha-r344603" STUB_UNCLEAN=1 >/dev/null 2>&1 || rc=$?
+  : > "$stub/u/log"
+  rc=0; out_r3_446s="$(run_u op-r3-446-start upgrade TARGET_IMAGE="ghcr.io/tam-ma/tamma-elsa:sha-r344603" STUB_UNHEALTHY=1 2>&1)" || rc=$?
+  if grep -q "upgrade_to_prior_image" <<<"$out_r3_446s" || ! grep -q '^compose up ' "$stub/u/log"; then
+    fail "R3a: unstarted fix-forward 446 retry was wrongly refused! rc=$rc out=$out_r3_446s"
+  fi
+  grep -q '^LAST_UPGRADE_IMAGE_ID=sha256:stub-sha-r344603$' "$stub/u/state/move-desktop.env" || fail "R3b: LAST did not update to 446 after 446 started"
+  # (b) Now that 446 started, 444 MUST be refused and 446 finishes cleanly!
+  : > "$stub/u/log"
+  rc=0; out_r3_444b="$(run_u op-r3-try444b upgrade TARGET_IMAGE="ghcr.io/tam-ma/tamma-elsa:sha-r344402" 2>&1)" || rc=$?
+  if [ "$rc" -eq 0 ] || ! grep -q "upgrade_to_prior_image" <<<"$out_r3_444b" || grep -q '^compose stop ' "$stub/u/log"; then
+    fail "R3b: 444 was not refused after 446 started! rc=$rc out=$out_r3_444b"
+  fi
+  out_r3_fin="$(run_u op-r3-446-fin upgrade TARGET_IMAGE="ghcr.io/tam-ma/tamma-elsa:sha-r344603" 2>&1)" || fail "R3b: 446 finish failed: $out_r3_fin"
+  grep -q '^POOL_MOVE_DONE action=upgrade pool=desktop tag=sha-r344603$' <<<"$out_r3_fin" || fail "R3b: missing POOL_MOVE_DONE"
+  # (d) Main-era move file with CELLS_STARTED=yes (no LAST_UPGRADE_IMAGE_ID):
+  #     both WITH and WITHOUT STARTED_IMAGE_IDS!
+  rm -f "$stub/u/state/move-desktop.env" "$stub/u/state/done-desktop.env" "$stub/u/running_img."* "$stub/u/cell_state."*
+  cat > "$stub/u/state/move-desktop.env" <<'MAINCS1'
+OP_ID=op-r3d-1
+MOVE_ID=op-r3d-1
+MOVE_ACTION=upgrade
+OLD_IMAGE=ghcr.io/tam-ma/tamma-elsa:sha-c9dc5e4
+OLD_IMAGE_ID=sha256:stub-image-id
+OLD_IMAGE_DIGEST=''
+NEW_IMAGE=ghcr.io/tam-ma/tamma-elsa:sha-r3d0001
+NEW_IMAGE_ID=sha256:stub-sha-r3d0001
+OLD_RESUME=''
+NEW_RESUME=true
+BACKUP_FILE=''
+BACKUP_SHA256=''
+PHASE=fix_forward
+DB_STATE=''
+CLOSED_AT=1700000000
+CELLS_STARTED=yes
+MAINCS1
+  out_r3d1="$(STUB_RUN_ATTEMPT=2 run_u op-r3d-1 upgrade TARGET_IMAGE="ghcr.io/tam-ma/tamma-elsa:sha-r3d0001" 2>&1)" \
+    || fail "R3d (main-era CELLS_STARTED=yes without STARTED_IMAGE_IDS): failed: $out_r3d1"
+  grep -q '^POOL_MOVE_DONE action=upgrade pool=desktop tag=sha-r3d0001$' <<<"$out_r3d1" || fail "R3d-1: missing POOL_MOVE_DONE"
+  rm -f "$stub/u/state/move-desktop.env" "$stub/u/state/done-desktop.env" "$stub/u/running_img."* "$stub/u/cell_state."*
+  cat > "$stub/u/state/move-desktop.env" <<'MAINCS2'
+OP_ID=op-r3d-2
+MOVE_ID=op-r3d-2
+MOVE_ACTION=upgrade
+OLD_IMAGE=ghcr.io/tam-ma/tamma-elsa:sha-c9dc5e4
+OLD_IMAGE_ID=sha256:stub-image-id
+OLD_IMAGE_DIGEST=''
+NEW_IMAGE=ghcr.io/tam-ma/tamma-elsa:sha-r3d0002
+NEW_IMAGE_ID=sha256:stub-sha-r3d0002
+STARTED_IMAGE_IDS=sha256:stub-sha-r3d0001
+OLD_RESUME=''
+NEW_RESUME=true
+BACKUP_FILE=''
+BACKUP_SHA256=''
+PHASE=fix_forward
+DB_STATE=''
+CLOSED_AT=1700000000
+CELLS_STARTED=yes
+MAINCS2
+  : > "$stub/u/log"
+  rc=0; out_r3d2_ref="$(run_u op-r3d-2-back upgrade TARGET_IMAGE="ghcr.io/tam-ma/tamma-elsa:sha-r3d0001" 2>&1)" || rc=$?
+  if [ "$rc" -eq 0 ] || ! grep -q "upgrade_to_prior_image" <<<"$out_r3d2_ref" || grep -q '^compose stop ' "$stub/u/log"; then
+    fail "R3d (main-era with STARTED_IMAGE_IDS, no LAST): older started image was not refused! rc=$rc out=$out_r3d2_ref"
+  fi
+  out_r3d2_ok="$(STUB_RUN_ATTEMPT=2 run_u op-r3d-2 upgrade TARGET_IMAGE="ghcr.io/tam-ma/tamma-elsa:sha-r3d0002" 2>&1)" \
+    || fail "R3d (main-era with STARTED_IMAGE_IDS, no LAST): retrying NEW_IMAGE_ID failed: $out_r3d2_ok"
+  grep -q '^POOL_MOVE_DONE action=upgrade pool=desktop tag=sha-r3d0002$' <<<"$out_r3d2_ok" || fail "R3d-2: missing POOL_MOVE_DONE"
+  rm -f "$stub/u/state/move-desktop.env" "$stub/u/state/done-desktop.env" "$stub/u/running_img."* "$stub/u/cell_state."*
+  printf 'TAMMA_ELSA_DESKTOP_IMAGE=ghcr.io/tam-ma/tamma-elsa:sha-c9dc5e4\n' > "$stub/u/.env"
+
   # Q2 (M3): runtime checks for cell DB-network address persistence across aborted moves,
   #          IP reuse exclusion, empty saved addresses, and foreign session refusal in clear_elsa_sessions.
-  # Q2a: foreign session detected inside clear_elsa_sessions -> refuses with "terminated nothing", no backup/drop!
+  # Q2a / R2: foreign session detected inside clear_elsa_sessions -> public output gets ONLY count
+  #           + "terminated nothing", NEVER application_name; root-only detail log gets count, app, cell_addr!
   : > "$stub/u/log"
-  rc=0; out_q2f="$(run_u op-q2-fclear upgrade TARGET_IMAGE="ghcr.io/tam-ma/tamma-elsa:sha-q2new01" STUB_FOREIGN_IN_CLEAR=1 2>&1)" || rc=$?
+  : > "$stub/u/state/detail-desktop.log"
+  rc=0; out_q2f="$(run_u op-q2-fclear upgrade TARGET_IMAGE="ghcr.io/tam-ma/tamma-elsa:sha-q2new01" \
+    STUB_FOREIGN_IN_CLEAR=1 STUB_FOREIGN_APP_NAME="SECRET_FOREIGN_APP_R2_CLEAR" 2>&1)" || rc=$?
   q2f_after_stop="$(awk '/^compose stop /{f=1;next} f{print}' "$stub/u/log")"
-  if [ "$rc" -eq 0 ] || ! grep -q "db_sessions_active" <<<"$out_q2f" || ! grep -q "terminated nothing" <<<"$out_q2f" || grep -q '^db_dump$' <<<"$q2f_after_stop"; then
-    fail "Q2a: foreign session in clear_elsa_sessions did not fail with 'terminated nothing'! rc=$rc out=$out_q2f"
+  if [ "$rc" -eq 0 ] || ! grep -q "db_sessions_active" <<<"$out_q2f" || ! grep -q "count=1" <<<"$out_q2f" \
+     || ! grep -q "terminated nothing" <<<"$out_q2f" || grep -q '^db_dump$' <<<"$q2f_after_stop"; then
+    fail "Q2a/R2: foreign session in clear_elsa_sessions did not fail with count + 'terminated nothing'! rc=$rc out=$out_q2f"
+  fi
+  if grep -q "SECRET_FOREIGN_APP_R2_CLEAR" <<<"$out_q2f"; then
+    fail "R2: public output leaked foreign session application_name in clear_elsa_sessions!"
+  fi
+  if ! grep -q 'app=SECRET_FOREIGN_APP_R2_CLEAR cell_addr=no' "$stub/u/state/detail-desktop.log" \
+     || ! grep -q 'count=1' "$stub/u/state/detail-desktop.log"; then
+    fail "R2: root-only detail log missing foreign session details in clear_elsa_sessions! detail=$(cat "$stub/u/state/detail-desktop.log")"
   fi
   rm -f "$stub/u/state/move-desktop.env" "$stub/u/cell_state."* "$stub/u/running_img."*
   echo "active" > "$stub/u/status.desktop-cell-1"; echo "active" > "$stub/u/status.desktop-cell-2"
+  # R2 preflight: foreign session at preflight -> public output gets ONLY count, detail log gets app & cell_addr!
+  : > "$stub/u/log"
+  : > "$stub/u/state/detail-desktop.log"
+  rc=0; out_r2_pf="$(run_u op-r2-pf upgrade TARGET_IMAGE="ghcr.io/tam-ma/tamma-elsa:sha-q2new01" \
+    STUB_FOREIGN_PG_DUMP=1 STUB_FOREIGN_APP_NAME="SECRET_FOREIGN_APP_R2_PF" 2>&1)" || rc=$?
+  if [ "$rc" -eq 0 ] || ! grep -q "backup_in_progress" <<<"$out_r2_pf" || ! grep -q "count=1" <<<"$out_r2_pf"; then
+    fail "R2 (preflight): did not report count=1! rc=$rc out=$out_r2_pf"
+  fi
+  if grep -q "SECRET_FOREIGN_APP_R2_PF" <<<"$out_r2_pf"; then
+    fail "R2 (preflight): public output leaked foreign session application_name!"
+  fi
+  if ! grep -q 'app=SECRET_FOREIGN_APP_R2_PF cell_addr=no' "$stub/u/state/detail-desktop.log"; then
+    fail "R2 (preflight): detail log missing foreign session details! detail=$(cat "$stub/u/state/detail-desktop.log")"
+  fi
   # Q2b: IP reused by a foreign container on DB network -> stripped from cell_addrs passed to SQL!
   : > "$stub/u/log"
   out_q2r="$(run_u op-q2-reuse upgrade TARGET_IMAGE="ghcr.io/tam-ma/tamma-elsa:sha-q2new02" STUB_REUSED_DB_NET_ADDR="172.18.0.5" 2>&1)" \
