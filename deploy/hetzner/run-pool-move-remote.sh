@@ -9,13 +9,14 @@
 set -euo pipefail
 umask 077
 
-[ "$#" -eq 5 ] || [ "$#" -eq 6 ] || { echo "usage: run-pool-move-remote.sh <op_id> <action> <pool> <image_tag_or_empty> <accept_unclean_stop> [accept_unexpected_runs]" >&2; exit 2; }
+[ "$#" -ge 5 ] && [ "$#" -le 7 ] || { echo "usage: run-pool-move-remote.sh <op_id> <action> <pool> <image_tag_or_empty> <accept_unclean_stop> [accept_unexpected_runs] [run_attempt]" >&2; exit 2; }
 OP_ID="$1"
 ACTION="$2"
 POOL="$3"
 IMAGE_TAG="$4"
 ACCEPT_UNCLEAN="$5"
 ACCEPT_UNEXPECTED="${6:-0}"
+RUN_ATTEMPT="${7:-}"
 
 [[ "$OP_ID" =~ ^[A-Za-z0-9._-]+$ ]] || { echo "invalid op_id" >&2; exit 2; }
 [[ "$ACTION" =~ ^(upgrade|restore|reset_empty)$ ]] || { echo "invalid action" >&2; exit 2; }
@@ -50,7 +51,7 @@ if [ "$ACTION" = "restore" ]; then
   for f in "${STATE_DIR}/move-${POOL}.env" "${STATE_DIR}/done-${POOL}.env"; do
     if [ -f "$f" ]; then
       # shellcheck disable=SC1090
-      pull_img="$(. "$f" && printf '%s' "${OLD_IMAGE:-}")"
+      pull_img="$(. "$f" 2>/dev/null && printf '%s' "${OLD_IMAGE:-}" || true)"
       [ -n "$pull_img" ] && break
     fi
   done
@@ -70,6 +71,7 @@ fi
 # takes deploy.lock, installs staged shared files, and cleans up STAGE_DIR on exit.
 exec env \
   OP_ID="$OP_ID" \
+  RUN_ATTEMPT="$RUN_ATTEMPT" \
   STAGE_DIR="$STAGE_DIR" \
   TARGET_IMAGE="$TARGET_IMAGE" \
   STATE_DIR="$STATE_DIR" \

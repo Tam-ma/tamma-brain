@@ -20,14 +20,15 @@ SSH_PORT="$7"
 SSH_DIR="$8"
 
 : "${ADMIN_TOKEN:?ADMIN_TOKEN is required}"
-RUN_ATTEMPT="${RUN_ATTEMPT:-${GITHUB_RUN_ATTEMPT:-1}}"
+RUN_ATTEMPT="${RUN_ATTEMPT-${GITHUB_RUN_ATTEMPT-}}"
 ACCEPT_UNEXPECTED_RUNS="${ACCEPT_UNEXPECTED_RUNS:-0}"
 SSH_BIN="${SSH_BIN:-ssh}"
 SCP_BIN="${SCP_BIN:-scp}"
 REMOTE_DEPLOY_DIR="${REMOTE_DEPLOY_DIR:-/opt/tamma-brain/deploy}"
 
 [[ "$OP_ID" =~ ^[A-Za-z0-9._-]+$ ]] || { echo "::error::Invalid operation id." >&2; exit 2; }
-[[ "$RUN_ATTEMPT" =~ ^[A-Za-z0-9._-]+$ ]] || { echo "::error::Invalid run attempt." >&2; exit 2; }
+STAGE_ATTEMPT="$RUN_ATTEMPT"
+if ! [[ "$STAGE_ATTEMPT" =~ ^[A-Za-z0-9._-]+$ ]]; then STAGE_ATTEMPT="retry"; RUN_ATTEMPT="invalid"; fi
 [[ "$ACTION" =~ ^(upgrade|restore|reset_empty)$ ]] || { echo "::error::Invalid pool_upgrade_action." >&2; exit 2; }
 [[ "$POOL" =~ ^(desktop|saas)$ ]] || { echo "::error::Invalid pool_upgrade_pool." >&2; exit 2; }
 [[ "$ACCEPT_UNCLEAN" =~ ^(0|1)$ ]] || { echo "::error::Invalid accept_unclean_stop." >&2; exit 2; }
@@ -49,7 +50,7 @@ COMMON_SSH_OPTS=(
   -o UserKnownHostsFile="$SSH_DIR/known_hosts"
 )
 
-STAGE_DIR="${REMOTE_DEPLOY_DIR}/.stage-${OP_ID}-${RUN_ATTEMPT}"
+STAGE_DIR="${REMOTE_DEPLOY_DIR}/.stage-${OP_ID}-${STAGE_ATTEMPT}"
 out_file="$(mktemp)"
 cleanup_invoke() {
   rm -f "$out_file"
@@ -66,7 +67,7 @@ done
 
 rc=0
 printf '%s' "$ADMIN_TOKEN" | "$SSH_BIN" -p "$SSH_PORT" "${COMMON_SSH_OPTS[@]}" -o ConnectTimeout=15 "$TARGET" \
-  "bash '${STAGE_DIR}/run-pool-move-remote.sh' '${OP_ID}' '${ACTION}' '${POOL}' '${IMAGE_TAG}' '${ACCEPT_UNCLEAN}' '${ACCEPT_UNEXPECTED_RUNS}'" \
+  "bash '${STAGE_DIR}/run-pool-move-remote.sh' '${OP_ID}' '${ACTION}' '${POOL}' '${IMAGE_TAG}' '${ACCEPT_UNCLEAN}' '${ACCEPT_UNEXPECTED_RUNS}' '${RUN_ATTEMPT}'" \
   | tee "$out_file" || rc=$?
 
 if [ "$rc" -ne 0 ]; then

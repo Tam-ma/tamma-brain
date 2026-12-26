@@ -343,7 +343,7 @@ jobs:
           # pipes ONLY the admin token on stdin, and requires POOL_MOVE_DONE last.
           if [ -n "$POOL_UPGRADE_ACTION" ]; then
             UPGRADE_STATUS=0
-            ADMIN_TOKEN="$ADMIN_TOKEN" RUN_ATTEMPT="${GITHUB_RUN_ATTEMPT:-1}" ACCEPT_UNEXPECTED_RUNS="$POOL_UPGRADE_ACCEPT_UNEXPECTED" bash deploy/hetzner/invoke-pool-move.sh \
+            ADMIN_TOKEN="$ADMIN_TOKEN" RUN_ATTEMPT="${GITHUB_RUN_ATTEMPT:-}" ACCEPT_UNEXPECTED_RUNS="$POOL_UPGRADE_ACCEPT_UNEXPECTED" bash deploy/hetzner/invoke-pool-move.sh \
               "${GITHUB_RUN_ID}" "$POOL_UPGRADE_ACTION" "$POOL_UPGRADE_POOL" "$POOL_UPGRADE_IMAGE_TAG" \
               "$POOL_UPGRADE_ACCEPT_UNCLEAN" "$TARGET" "$SSH_PORT" "$SSH_DIR" || UPGRADE_STATUS=$?
             for n in 1 2; do
