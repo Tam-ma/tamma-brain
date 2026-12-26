@@ -213,14 +213,92 @@ pub fn build_cell_http_client(
         .map_err(|_| "failed to build the Elsa cell HTTP client".to_string())
 }
 
+/// Maximum time a concurrent cancel of the same root waits to acquire the
+/// in-process per-root cancel lock before returning a retryable `503`.
+const CANCEL_LOCK_WAIT_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Backoff delays between bounded store-write retries after a cell confirms a
+/// cancellation (3 attempts total within ~350 ms).
+const CANCEL_WRITE_RETRY_DELAYS: [Duration; 2] =
+    [Duration::from_millis(100), Duration::from_millis(250)];
+
+/// In-process per-root async lock serialising cancels of the same root run.
+///
+/// Production runs a single gateway process; running multiple replicas would
+/// require a shared distributed lock in Redis. Entries are held as `Weak`
+/// pointers and removed as soon as no holder or waiter remains.
+#[derive(Default)]
+struct RootCancelLocks {
+    map: std::sync::Mutex<
+        std::collections::HashMap<[u8; 16], std::sync::Weak<tokio::sync::Mutex<()>>>,
+    >,
+}
+
+struct RootLockEntry {
+    locks: Arc<RootCancelLocks>,
+    root: [u8; 16],
+    mutex: Option<Arc<tokio::sync::Mutex<()>>>,
+}
+
+impl Drop for RootLockEntry {
+    fn drop(&mut self) {
+        // Drop our strong reference before checking whether any holder or
+        // waiter still references this root's mutex.
+        self.mutex.take();
+        let mut g = self.locks.map.lock().unwrap_or_else(|p| p.into_inner());
+        if g.get(&self.root).is_some_and(|w| w.strong_count() == 0) {
+            g.remove(&self.root);
+        }
+    }
+}
+
+struct RootCancelGuard {
+    // Field drop order matters: `_guard` releases the mutex and its Arc ref
+    // before `_entry` checks `strong_count() == 0` and prunes the map.
+    _guard: tokio::sync::OwnedMutexGuard<()>,
+    _entry: RootLockEntry,
+}
+
+impl RootCancelLocks {
+    async fn lock(self: &Arc<Self>, root: [u8; 16]) -> RootCancelGuard {
+        let mutex = {
+            let mut g = self.map.lock().unwrap_or_else(|p| p.into_inner());
+            if let Some(existing) = g.get(&root).and_then(std::sync::Weak::upgrade) {
+                existing
+            } else {
+                let m = Arc::new(tokio::sync::Mutex::new(()));
+                g.insert(root, Arc::downgrade(&m));
+                m
+            }
+        };
+        let entry = RootLockEntry {
+            locks: self.clone(),
+            root,
+            mutex: Some(mutex.clone()),
+        };
+        let guard = mutex.lock_owned().await;
+        RootCancelGuard {
+            _guard: guard,
+            _entry: entry,
+        }
+    }
+
+    fn len(&self) -> usize {
+        self.map.lock().unwrap_or_else(|p| p.into_inner()).len()
+    }
+}
+
 /// Forwards verified requests to the tenant's pinned Elsa cell.
+#[derive(Clone)]
 pub struct ElsaCellBackend {
     engine: Arc<Engine>,
     cells: Arc<CellDirectory>,
-    s: ElsaCellSettings,
+    s: Arc<ElsaCellSettings>,
     /// The shared idempotency store: where each child run stands
     /// ([`IdempotencyStore::run_mark`]), to mint its token again.
     positions: Arc<dyn IdempotencyStore>,
+    /// Per-root async lock serialising cancels of the same root run.
+    cancel_locks: Arc<RootCancelLocks>,
 }
 
 /// How long a client waits before asking again when the store cannot say
@@ -447,12 +525,12 @@ fn cancel_outcome_from_public_decision(
             None,
             h.open_actions.clone(),
         ),
-        // For non-v2 records, a stored `PolicyViolation` halt may have come
+        // For v1 records only, a stored `PolicyViolation` halt may have come
         // from a v1 cancellation mapping (`apply_inner`), so leave `ended` and
         // `ended_code` out when no `cancel_meta` summary exists.
         Decision::Halt(h)
             if h.code == HaltCode::PolicyViolation
-                && ended_resp.protocol_version != PROTOCOL_VERSION_V2 =>
+                && ended_resp.protocol_version == PROTOCOL_VERSION =>
         {
             (
                 CancelOpenRunOutcome::AlreadyEnded,
@@ -2528,8 +2606,14 @@ impl ElsaCellBackend {
             engine,
             cells,
             positions,
-            s: settings,
+            s: Arc::new(settings),
+            cancel_locks: Arc::new(RootCancelLocks::default()),
         }
+    }
+
+    /// Number of active or waiting entries in the per-root cancel lock map.
+    pub fn cancel_lock_count(&self) -> usize {
+        self.cancel_locks.len()
     }
 
     fn key(&self, pool: CellPool) -> CoreResult<&CellServiceKey> {
@@ -4909,6 +4993,29 @@ impl ElsaCellBackend {
         now_ms: u64,
     ) -> CoreResult<CancelOpenRunResponse> {
         let scope = *run_id.as_bytes();
+        let guard = tokio::time::timeout(CANCEL_LOCK_WAIT_TIMEOUT, self.cancel_locks.lock(scope))
+            .await
+            .map_err(|_| unavailable())?;
+        // Run the locked cancel in its own task so that once the cell request
+        // is in flight, a caller disconnect still completes the save and
+        // releases the lock for any waiting retry.
+        let backend = self.clone();
+        let ctx = ctx.clone();
+        tokio::spawn(async move {
+            let _guard = guard;
+            backend.cancel_open_run_locked(&ctx, run_id, now_ms).await
+        })
+        .await
+        .map_err(|_| CoreError::Internal("cancel task panicked".into()))?
+    }
+
+    async fn cancel_open_run_locked(
+        &self,
+        ctx: &AuthContext,
+        run_id: Uuid,
+        now_ms: u64,
+    ) -> CoreResult<CancelOpenRunResponse> {
+        let scope = *run_id.as_bytes();
         let (stored_head, stored_term) = self
             .positions
             .head_and_terminal(&scope)
@@ -5056,48 +5163,68 @@ impl ElsaCellBackend {
                 .map_err(|e| CoreError::Internal(e.to_string()))?
                 .into();
             // Write proof, close, and cancel_meta in ONE atomic script when we
-            // have the run's head and a real cell ending. Never swallow storage
-            // errors; only fall back to close_root_with_cancel_meta when
-            // own_ending did not run or returned a non-storage fallback error.
-            let mut committed = false;
-            if let (Some(r), Some(h)) = (cell_resp, stored_head.as_ref()) {
-                if cell_ended(&r)? {
-                    if let Ok(claims) = self.engine.open_for_seat(ctx, &h.token) {
-                        match self.own_ending_with_cancel_meta(
-                            claims,
-                            r,
-                            now_ms,
-                            true,
-                            Some(meta_bytes.clone()),
-                        ) {
-                            Ok(_) => committed = true,
-                            Err(
-                                CoreError::InstanceFinished
-                                | CoreError::Conflict(_)
-                                | CoreError::CellUpstream(_),
-                            ) => {}
-                            Err(e) => return Err(e),
+            // have the run's head and a real cell ending. Retry transient
+            // storage failures briefly so a single store blip after the cell
+            // confirmed cancellation does not lose action lists.
+            let mut write_attempt = 0usize;
+            loop {
+                let mut committed = false;
+                let mut write_err: Option<CoreError> = None;
+                if let (Some(r), Some(h)) = (cell_resp.clone(), stored_head.as_ref()) {
+                    if cell_ended(&r)? {
+                        if let Ok(claims) = self.engine.open_for_seat(ctx, &h.token) {
+                            match self.own_ending_with_cancel_meta(
+                                claims,
+                                r,
+                                now_ms,
+                                true,
+                                Some(meta_bytes.clone()),
+                            ) {
+                                Ok(_) => committed = true,
+                                Err(
+                                    CoreError::InstanceFinished
+                                    | CoreError::Conflict(_)
+                                    | CoreError::CellUpstream(_),
+                                ) => {}
+                                Err(e) => write_err = Some(e),
+                            }
                         }
                     }
                 }
-            }
-            if !committed {
-                self.positions
-                    .close_root_with_cancel_meta(
-                        tamma_brain_core::store::RunOwner {
-                            tenant: &ctx.tenant_id,
-                            seat: &ctx.seat_id,
-                            root_scope: scope,
-                            is_root: true,
-                        },
-                        meta_bytes,
-                        now_ms,
-                    )
-                    .map_err(|_| store_retry())?;
+                if write_err.is_none()
+                    && !committed
+                    && self
+                        .positions
+                        .close_root_with_cancel_meta(
+                            tamma_brain_core::store::RunOwner {
+                                tenant: &ctx.tenant_id,
+                                seat: &ctx.seat_id,
+                                root_scope: scope,
+                                is_root: true,
+                            },
+                            meta_bytes.clone(),
+                            now_ms,
+                        )
+                        .is_err()
+                {
+                    write_err = Some(store_retry());
+                }
+                match write_err {
+                    None => break,
+                    Some(e)
+                        if matches!(e, CoreError::StoreUnavailable { .. })
+                            && write_attempt < CANCEL_WRITE_RETRY_DELAYS.len() =>
+                    {
+                        tokio::time::sleep(CANCEL_WRITE_RETRY_DELAYS[write_attempt]).await;
+                        write_attempt += 1;
+                    }
+                    Some(e) => return Err(e),
+                }
             }
             // Re-read the saved cancel_meta so the stored summary is always the
-            // single source of truth (if a concurrent token cancel won first,
-            // the first answer matches every repeat).
+            // single source of truth. If the write saved nothing because the
+            // root index was already missing/expired or the seat was erased,
+            // falling through to return this response directly is intended.
             if let Some(saved_bytes) = self
                 .positions
                 .cancel_meta(&scope)
@@ -5125,28 +5252,11 @@ impl ElsaCellBackend {
                 open_actions: open,
             });
         }
-        // Only fall back to the stored summary or public terminal record when
-        // every cell cleanly answered UnknownInstance (no cell failure or
-        // refusal). If a cell could not be asked, return 503 — never guess.
+        // Only fall back to the stored public terminal record when every cell
+        // cleanly answered UnknownInstance (no cell failure or refusal). If a
+        // cell could not be asked, return 503 — never guess.
         if failed.is_none() && refused.is_none() {
             if let Some(ended_resp) = stored_fallback {
-                if let Some(saved_bytes) = self
-                    .positions
-                    .cancel_meta(&scope)
-                    .map_err(|_| store_retry())?
-                {
-                    if let Ok(saved) = serde_json::from_slice::<StoredCancelMeta>(&saved_bytes) {
-                        return Ok(CancelOpenRunResponse {
-                            protocol_version: PROTOCOL_VERSION_V2.into(),
-                            run_id: run_id.to_string(),
-                            outcome: saved.outcome,
-                            ended: saved.ended,
-                            ended_code: saved.ended_code,
-                            done_actions: saved.done_actions,
-                            open_actions: saved.open_actions,
-                        });
-                    }
-                }
                 let (outcome, ended, ended_code, open_actions) =
                     cancel_outcome_from_public_decision(&ended_resp);
                 return Ok(CancelOpenRunResponse {
@@ -5582,6 +5692,27 @@ impl ElsaCellBackend {
         claims: RunClaims,
         now_ms: u64,
     ) -> CoreResult<Advanced> {
+        let root_scope = *claims.root_run_id().as_bytes();
+        let guard =
+            tokio::time::timeout(CANCEL_LOCK_WAIT_TIMEOUT, self.cancel_locks.lock(root_scope))
+                .await
+                .map_err(|_| unavailable())?;
+        let backend = self.clone();
+        let ctx = ctx.clone();
+        tokio::spawn(async move {
+            let _guard = guard;
+            backend.cancel_locked(&ctx, claims, now_ms).await
+        })
+        .await
+        .map_err(|_| CoreError::Internal("cancel task panicked".into()))?
+    }
+
+    async fn cancel_locked(
+        &self,
+        ctx: &AuthContext,
+        claims: RunClaims,
+        now_ms: u64,
+    ) -> CoreResult<Advanced> {
         if claims.is_terminal() {
             return Err(CoreError::InstanceFinished);
         }
@@ -5670,7 +5801,26 @@ impl ElsaCellBackend {
             } else {
                 None
             };
-            return self.own_ending_with_cancel_meta(claims, resp, now_ms, true, cancel_meta);
+            let mut write_attempt = 0usize;
+            loop {
+                match self.own_ending_with_cancel_meta(
+                    claims.clone(),
+                    resp.clone(),
+                    now_ms,
+                    true,
+                    cancel_meta.clone(),
+                ) {
+                    Ok(adv) => return Ok(adv),
+                    Err(e)
+                        if matches!(e, CoreError::StoreUnavailable { .. })
+                            && write_attempt < CANCEL_WRITE_RETRY_DELAYS.len() =>
+                    {
+                        tokio::time::sleep(CANCEL_WRITE_RETRY_DELAYS[write_attempt]).await;
+                        write_attempt += 1;
+                    }
+                    Err(e) => return Err(e),
+                }
+            }
         }
         self.recorded_ending(&claims, now_ms)
     }

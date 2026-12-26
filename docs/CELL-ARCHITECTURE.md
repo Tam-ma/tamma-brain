@@ -1365,7 +1365,10 @@ On the gateway it:
   reject those tokens. Continuing by run ID also requires a gateway that can
   read the stored head. After going back to an older gateway, repeating a start
   with a request ID first sent to this version is refused as a conflict until
-  its cached entry expires (15 minutes). Closing a root whose `root_keys` index
+  its cached entry expires (at most 15 minutes). If all storage write retries
+  fail or the gateway restarts immediately after the cell confirms a
+  cancellation, a subsequent cancel-by-ID may only report `already_ended`.
+  Closing a root whose `root_keys` index
   is absent or already expired is a no-op (it never creates an index). If a root
   index ever contains an unexpected member, a key whose scope does not belong to
   that root, or a wrong key type, root close and seat erasure fail closed (`503`);

@@ -2417,16 +2417,68 @@ async fn start_request_id_reuse_after_expiry_creates_one_new_run_and_erases_clea
 
 struct RunMarkPause {
     scope: [u8; 16],
-    enter: Arc<Barrier>,
-    release: Arc<Barrier>,
+    enter: std::sync::mpsc::SyncSender<()>,
+    release: std::sync::Mutex<std::sync::mpsc::Receiver<()>>,
 }
 
-/// Wrapper that pauses a single `run_mark` or `cancel_meta` call for a target
-/// scope so a test can deterministically interleave racing cancel requests.
+struct PauseHandle {
+    enter: std::sync::Mutex<std::sync::mpsc::Receiver<()>>,
+    release: std::sync::mpsc::SyncSender<()>,
+}
+
+impl PauseHandle {
+    fn wait_enter(&self, label: &str) {
+        self.enter
+            .lock()
+            .expect("lock")
+            .recv_timeout(Duration::from_secs(5))
+            .unwrap_or_else(|e| panic!("timed out waiting for pause enter ({label}): {e}"));
+    }
+
+    fn release(&self) {
+        let _ = self.release.send(());
+    }
+}
+
+fn new_pause(scope: [u8; 16]) -> (RunMarkPause, PauseHandle) {
+    let (enter_tx, enter_rx) = std::sync::mpsc::sync_channel(1);
+    let (release_tx, release_rx) = std::sync::mpsc::sync_channel(1);
+    (
+        RunMarkPause {
+            scope,
+            enter: enter_tx,
+            release: std::sync::Mutex::new(release_rx),
+        },
+        PauseHandle {
+            enter: std::sync::Mutex::new(enter_rx),
+            release: release_tx,
+        },
+    )
+}
+
+impl RunMarkPause {
+    fn hit(&self) {
+        tokio::task::block_in_place(|| {
+            let _ = self.enter.send(());
+            let _ = self
+                .release
+                .lock()
+                .expect("lock")
+                .recv_timeout(Duration::from_secs(10));
+        });
+    }
+}
+
+/// Wrapper that pauses a single `run_mark`, `cancel_meta`, or
+/// `claim_terminal_with_cancel_meta` call for a target scope, and can inject
+/// transient `claim_terminal_with_cancel_meta` failures, so tests can
+/// deterministically exercise concurrency and write-retry paths.
 struct PausedRunMarkStore {
     inner: Arc<dyn IdempotencyStore>,
     pause: std::sync::Mutex<Option<RunMarkPause>>,
     cancel_meta_pause: std::sync::Mutex<Option<RunMarkPause>>,
+    claim_terminal_pause: std::sync::Mutex<Option<RunMarkPause>>,
+    fail_claim_terminal: std::sync::atomic::AtomicUsize,
 }
 
 impl PausedRunMarkStore {
@@ -2435,29 +2487,32 @@ impl PausedRunMarkStore {
             inner,
             pause: std::sync::Mutex::new(None),
             cancel_meta_pause: std::sync::Mutex::new(None),
+            claim_terminal_pause: std::sync::Mutex::new(None),
+            fail_claim_terminal: std::sync::atomic::AtomicUsize::new(0),
         }
     }
 
-    fn arm(&self, scope: [u8; 16]) -> (Arc<Barrier>, Arc<Barrier>) {
-        let enter = Arc::new(Barrier::new(2));
-        let release = Arc::new(Barrier::new(2));
-        *self.pause.lock().expect("lock") = Some(RunMarkPause {
-            scope,
-            enter: enter.clone(),
-            release: release.clone(),
-        });
-        (enter, release)
+    fn arm(&self, scope: [u8; 16]) -> PauseHandle {
+        let (p, h) = new_pause(scope);
+        *self.pause.lock().expect("lock") = Some(p);
+        h
     }
 
-    fn arm_cancel_meta(&self, scope: [u8; 16]) -> (Arc<Barrier>, Arc<Barrier>) {
-        let enter = Arc::new(Barrier::new(2));
-        let release = Arc::new(Barrier::new(2));
-        *self.cancel_meta_pause.lock().expect("lock") = Some(RunMarkPause {
-            scope,
-            enter: enter.clone(),
-            release: release.clone(),
-        });
-        (enter, release)
+    fn arm_cancel_meta(&self, scope: [u8; 16]) -> PauseHandle {
+        let (p, h) = new_pause(scope);
+        *self.cancel_meta_pause.lock().expect("lock") = Some(p);
+        h
+    }
+
+    fn arm_claim_terminal(&self, scope: [u8; 16]) -> PauseHandle {
+        let (p, h) = new_pause(scope);
+        *self.claim_terminal_pause.lock().expect("lock") = Some(p);
+        h
+    }
+
+    fn fail_next_claim_terminal(&self, count: usize) {
+        self.fail_claim_terminal
+            .store(count, std::sync::atomic::Ordering::SeqCst);
     }
 }
 
@@ -2513,8 +2568,7 @@ impl IdempotencyStore for PausedRunMarkStore {
             }
         };
         if let Some(p) = maybe {
-            p.enter.wait();
-            p.release.wait();
+            p.hit();
         }
         self.inner.run_mark(scope, now_ms)
     }
@@ -2643,6 +2697,33 @@ impl IdempotencyStore for PausedRunMarkStore {
         owner: RunOwner<'_>,
         now_ms: u64,
     ) -> Result<Option<Arc<[u8]>>, tamma_brain_core::store::StoreUnavailable> {
+        let maybe = {
+            let mut g = self.claim_terminal_pause.lock().expect("lock");
+            if g.as_ref().is_some_and(|p| p.scope == *scope) {
+                g.take()
+            } else {
+                None
+            }
+        };
+        if let Some(p) = maybe {
+            p.hit();
+        }
+        let rem = self
+            .fail_claim_terminal
+            .load(std::sync::atomic::Ordering::SeqCst);
+        if rem > 0
+            && self
+                .fail_claim_terminal
+                .compare_exchange(
+                    rem,
+                    rem - 1,
+                    std::sync::atomic::Ordering::SeqCst,
+                    std::sync::atomic::Ordering::SeqCst,
+                )
+                .is_ok()
+        {
+            return Err(tamma_brain_core::store::StoreUnavailable);
+        }
         self.inner
             .claim_terminal_with_cancel_meta(scope, record, cancel_meta, owner, now_ms)
     }
@@ -2677,8 +2758,7 @@ impl IdempotencyStore for PausedRunMarkStore {
             }
         };
         if let Some(p) = maybe {
-            p.enter.wait();
-            p.release.wait();
+            p.hit();
         }
         out
     }
@@ -2793,7 +2873,7 @@ async fn cancel_by_id_race_paused_at_run_mark_saves_cancel_meta_in_both_stores()
             }),
         );
 
-        let (enter, release) = paused.arm(scope);
+        let gate = Arc::new(paused.arm(scope));
         let req_body = json!({"run_id": rid});
         let cancel_task = tokio::spawn({
             let h = h.clone();
@@ -2813,9 +2893,12 @@ async fn cancel_by_id_race_paused_at_run_mark_saves_cancel_meta_in_both_stores()
 
         // Wait until cancel-by-id has read `head_and_terminal` (seeing no term)
         // and paused right inside `run_mark`.
-        tokio::task::spawn_blocking(move || enter.wait())
-            .await
-            .expect("enter");
+        {
+            let gate = gate.clone();
+            tokio::task::spawn_blocking(move || gate.wait_enter("run_mark"))
+                .await
+                .expect("enter");
+        }
 
         // While paused, simulate a racing terminal proof claim that writes `term`
         // and deletes `pos` without writing `cancel_meta`.
@@ -2852,9 +2935,7 @@ async fn cancel_by_id_race_paused_at_run_mark_saves_cancel_meta_in_both_stores()
 
         // Release `run_mark` -> returns (None, None) -> !newest -> reads winning
         // proof and MUST save `cancel_meta` before returning.
-        tokio::task::spawn_blocking(move || release.wait())
-            .await
-            .expect("release");
+        gate.release();
 
         let first = cancel_task.await.expect("cancel_task");
         assert_eq!(
@@ -3017,11 +3098,10 @@ async fn cancel_by_id_first_answer_matches_repeat_when_racing_token_cancel_in_bo
         }));
         let c = h.client("tenant-r1", "seat-r1").await;
 
-        // Order 1: cancel-by-id A pauses in `cancel_meta()` after seeing no
-        // recorded ending; token cancel B runs through with done_actions and
-        // saves proof + cancel_meta + closes root; A gets 409 instance_finished
-        // and MUST return the exact saved summary on its first answer as well as
-        // on repeat.
+        // Order 1: token cancel B acquires the per-root lock and pauses right
+        // after the cell's answer (before saving); cancel-by-id A starts while
+        // B holds the lock and waits; once B saves and releases the lock, A
+        // reads B's saved summary without calling the cell again.
         let s1 = c.start_v2("sample-main").await;
         assert_eq!(s1.status, StatusCode::OK, "{}", s1.body);
         let rid1 = run_id_of(&s1);
@@ -3040,29 +3120,6 @@ async fn cancel_by_id_first_answer_matches_repeat_when_racing_token_cancel_in_bo
             .elsa_instance_id
             .clone();
 
-        let (enter, release) = paused.arm_cancel_meta(scope1);
-        let req_a = json!({"run_id": rid1});
-        let task_a = tokio::spawn({
-            let h = h.clone();
-            let dev_id = c.device_id.clone();
-            let device = c.device.clone();
-            let bearer = c.bearer.clone();
-            async move {
-                let c2 = Client {
-                    h: &h,
-                    device_id: dev_id,
-                    device,
-                    bearer,
-                };
-                c2.post("/v1/workflows/open/cancel", req_a).await
-            }
-        });
-
-        tokio::task::spawn_blocking(move || enter.wait())
-            .await
-            .expect("enter");
-
-        // Token cancel B completes with action lists and saves cancel_meta.
         pools.desktop.fail_next_with_body(
             200,
             json!({
@@ -3082,24 +3139,61 @@ async fn cancel_by_id_first_answer_matches_repeat_when_racing_token_cancel_in_bo
                 "done_actions": ["push"]
             }),
         );
-        let resp_b = c
-            .post("/v1/workflows/cancel", json!({"run_token": tok1}))
-            .await;
+
+        let gate = Arc::new(paused.arm_claim_terminal(scope1));
+        let task_b = tokio::spawn({
+            let h = h.clone();
+            let dev_id = c.device_id.clone();
+            let device = c.device.clone();
+            let bearer = c.bearer.clone();
+            let tok1 = tok1.clone();
+            async move {
+                let c2 = Client {
+                    h: &h,
+                    device_id: dev_id,
+                    device,
+                    bearer,
+                };
+                c2.post("/v1/workflows/cancel", json!({"run_token": tok1}))
+                    .await
+            }
+        });
+
+        {
+            let gate = gate.clone();
+            tokio::task::spawn_blocking(move || gate.wait_enter("token_cancel_claim"))
+                .await
+                .expect("enter");
+        }
+
+        // Spawn cancel-by-id A while B holds the lock, then release B.
+        let task_a = tokio::spawn({
+            let h = h.clone();
+            let dev_id = c.device_id.clone();
+            let device = c.device.clone();
+            let bearer = c.bearer.clone();
+            let rid1 = rid1.clone();
+            async move {
+                let c2 = Client {
+                    h: &h,
+                    device_id: dev_id,
+                    device,
+                    bearer,
+                };
+                c2.post("/v1/workflows/open/cancel", json!({"run_id": rid1}))
+                    .await
+            }
+        });
+        tokio::time::sleep(Duration::from_millis(25)).await;
+        gate.release();
+
+        let resp_b = task_b.await.expect("task_b");
         assert_eq!(
             resp_b.status,
             StatusCode::OK,
             "use_redis={use_redis}: {}",
             resp_b.body
         );
-
-        // Queue 409 instance_finished for A, then release A.
-        pools.desktop.fail_next_with_body(
-            409,
-            json!({"code": "instance_finished", "message": "already finished"}),
-        );
-        tokio::task::spawn_blocking(move || release.wait())
-            .await
-            .expect("release");
 
         let first_a = task_a.await.expect("task_a");
         assert_eq!(
@@ -3186,7 +3280,428 @@ async fn cancel_by_id_first_answer_matches_repeat_when_racing_token_cancel_in_bo
             a2_first.body["open_actions"],
             a2_repeat.body["open_actions"]
         );
+        assert_eq!(h.state.backend.cancel_lock_count(), 0);
     }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn concurrent_cancels_by_id_serialize_survive_disconnect_retry_write_and_clean_locks() {
+    for use_redis in [false, true] {
+        let mock = use_redis.then(|| MockRedis::start().expect("mock"));
+        let inner: Arc<dyn IdempotencyStore> = match mock.as_ref() {
+            Some(m) => redis_stores(&m.url(), DEFAULT_TERMINAL_TTL_MS).idempotency,
+            None => Arc::new(InMemoryIdempotencyStore::new(60_000)),
+        };
+        let paused = Arc::new(PausedRunMarkStore::new(inner.clone()));
+        let pools = cell::Pools::start();
+        let h = Arc::new(Harness::with(Options {
+            idempotency: Some(paused.clone()),
+            pools: Some(pools.clone()),
+            ..Options::default()
+        }));
+        let c = h.client("tenant-ser", "seat-ser").await;
+
+        let make_cancel_body = |rid: &str, inst: &str, wv: &str, pv: &str| {
+            json!({
+                "elsa_instance_id": inst,
+                "bookmark_token": format!("done-{rid}"),
+                "workflow_version": wv,
+                "pack_version": pv,
+                "decision": {
+                    "kind": "halt",
+                    "body": {
+                        "code": "cancelled",
+                        "message": "cancelled by user",
+                        "open_actions": ["merge_pull_request"]
+                    }
+                },
+                "ended_by_cell": true,
+                "done_actions": ["push"]
+            })
+        };
+
+        // 1. Two cancels by id at once: A1 pauses after cell answer, A2 starts
+        //    (with a 409 trap queued on the cell if A2 ever bypassed the lock),
+        //    then A1 is released -> A1, A2, and repeat all return cancelled with
+        //    both action lists and the cell was asked ONLY ONCE.
+        let s1 = c.start_v2("sample-main").await;
+        assert_eq!(s1.status, StatusCode::OK, "{}", s1.body);
+        let rid1 = run_id_of(&s1);
+        let scope1 = scope_of(&rid1);
+        let tok1 = s1.body["run_token"].as_str().expect("token");
+        let claims1 = h
+            .state
+            .engine
+            .tokens()
+            .open_unchecked_expiry(tok1)
+            .expect("open");
+        let inst1 = claims1
+            .cell
+            .as_ref()
+            .expect("cursor")
+            .elsa_instance_id
+            .clone();
+
+        let hits_before_1 = pools.desktop.hit_count();
+        pools.desktop.fail_next_with_body(
+            200,
+            make_cancel_body(
+                &rid1,
+                &inst1,
+                &claims1.workflow_version,
+                &claims1.pack_version,
+            ),
+        );
+        let gate1 = Arc::new(paused.arm_claim_terminal(scope1));
+        let task_a1 = tokio::spawn({
+            let h = h.clone();
+            let dev_id = c.device_id.clone();
+            let device = c.device.clone();
+            let bearer = c.bearer.clone();
+            let rid1 = rid1.clone();
+            async move {
+                let c2 = Client {
+                    h: &h,
+                    device_id: dev_id,
+                    device,
+                    bearer,
+                };
+                c2.post("/v1/workflows/open/cancel", json!({"run_id": rid1}))
+                    .await
+            }
+        });
+        {
+            let gate1 = gate1.clone();
+            tokio::task::spawn_blocking(move || gate1.wait_enter("concurrent_cancel_a1"))
+                .await
+                .expect("enter1");
+        }
+
+        // Queue a real 409 instance_finished on the cell: without the per-root
+        // lock, A2 would hit the cell, get 409, and save bare already_ended.
+        pools.desktop.fail_next_with_body(
+            409,
+            json!({"code": "instance_finished", "message": "already finished"}),
+        );
+        let task_a2 = tokio::spawn({
+            let h = h.clone();
+            let dev_id = c.device_id.clone();
+            let device = c.device.clone();
+            let bearer = c.bearer.clone();
+            let rid1 = rid1.clone();
+            async move {
+                let c2 = Client {
+                    h: &h,
+                    device_id: dev_id,
+                    device,
+                    bearer,
+                };
+                c2.post("/v1/workflows/open/cancel", json!({"run_id": rid1}))
+                    .await
+            }
+        });
+        tokio::time::sleep(Duration::from_millis(25)).await;
+        gate1.release();
+
+        let r1 = task_a1.await.expect("a1");
+        let r2 = task_a2.await.expect("a2");
+        let r3 = c
+            .post("/v1/workflows/open/cancel", json!({"run_id": rid1}))
+            .await;
+        for (label, r) in [("a1", &r1), ("a2", &r2), ("repeat", &r3)] {
+            assert_eq!(
+                r.status,
+                StatusCode::OK,
+                "use_redis={use_redis} {label}: {}",
+                r.body
+            );
+            assert_eq!(
+                r.body["outcome"], "cancelled",
+                "use_redis={use_redis} {label}: {}",
+                r.body
+            );
+            assert_eq!(r.body["done_actions"], json!(["push"]), "{label}");
+            assert_eq!(
+                r.body["open_actions"],
+                json!(["merge_pull_request"]),
+                "{label}"
+            );
+        }
+        assert_eq!(
+            pools.desktop.hit_count() - hits_before_1,
+            1,
+            "use_redis={use_redis}: cell must be asked only once"
+        );
+        drop(pools);
+
+        // 2. A1's caller disconnects after the cell call was sent: A1's detached
+        //    task still finishes saving, and waiting A2 answers with both lists.
+        let pools2 = cell::Pools::start();
+        let h2 = Arc::new(Harness::with(Options {
+            idempotency: Some(paused.clone()),
+            pools: Some(pools2.clone()),
+            ..Options::default()
+        }));
+        let c2 = h2.client("tenant-ser2", "seat-ser2").await;
+        let s2 = c2.start_v2("sample-main").await;
+        assert_eq!(s2.status, StatusCode::OK, "{}", s2.body);
+        let rid2 = run_id_of(&s2);
+        let scope2 = scope_of(&rid2);
+        let tok2 = s2.body["run_token"].as_str().expect("token");
+        let claims2 = h2
+            .state
+            .engine
+            .tokens()
+            .open_unchecked_expiry(tok2)
+            .expect("open2");
+        let inst2 = claims2
+            .cell
+            .as_ref()
+            .expect("cursor")
+            .elsa_instance_id
+            .clone();
+
+        pools2.desktop.fail_next_with_body(
+            200,
+            make_cancel_body(
+                &rid2,
+                &inst2,
+                &claims2.workflow_version,
+                &claims2.pack_version,
+            ),
+        );
+        let gate2 = Arc::new(paused.arm_claim_terminal(scope2));
+        let task_disc = tokio::spawn({
+            let h2 = h2.clone();
+            let dev_id = c2.device_id.clone();
+            let device = c2.device.clone();
+            let bearer = c2.bearer.clone();
+            let rid2 = rid2.clone();
+            async move {
+                let cli = Client {
+                    h: &h2,
+                    device_id: dev_id,
+                    device,
+                    bearer,
+                };
+                cli.post("/v1/workflows/open/cancel", json!({"run_id": rid2}))
+                    .await
+            }
+        });
+        {
+            let gate2 = gate2.clone();
+            tokio::task::spawn_blocking(move || gate2.wait_enter("disconnect_cancel_a1"))
+                .await
+                .expect("enter2");
+        }
+        let task_waiter = tokio::spawn({
+            let h2 = h2.clone();
+            let dev_id = c2.device_id.clone();
+            let device = c2.device.clone();
+            let bearer = c2.bearer.clone();
+            let rid2 = rid2.clone();
+            async move {
+                let cli = Client {
+                    h: &h2,
+                    device_id: dev_id,
+                    device,
+                    bearer,
+                };
+                cli.post("/v1/workflows/open/cancel", json!({"run_id": rid2}))
+                    .await
+            }
+        });
+        tokio::time::sleep(Duration::from_millis(25)).await;
+        task_disc.abort();
+        let _ = task_disc.await;
+        gate2.release();
+
+        let waiter_resp = task_waiter.await.expect("waiter");
+        assert_eq!(waiter_resp.status, StatusCode::OK, "{}", waiter_resp.body);
+        assert_eq!(waiter_resp.body["outcome"], "cancelled");
+        assert_eq!(waiter_resp.body["done_actions"], json!(["push"]));
+        assert_eq!(
+            waiter_resp.body["open_actions"],
+            json!(["merge_pull_request"])
+        );
+
+        // 3. One failing store write, then success on retry.
+        let s3 = c2.start_v2("sample-main").await;
+        assert_eq!(s3.status, StatusCode::OK, "{}", s3.body);
+        let rid3 = run_id_of(&s3);
+        let tok3 = s3.body["run_token"].as_str().expect("token");
+        let claims3 = h2
+            .state
+            .engine
+            .tokens()
+            .open_unchecked_expiry(tok3)
+            .expect("open3");
+        let inst3 = claims3
+            .cell
+            .as_ref()
+            .expect("cursor")
+            .elsa_instance_id
+            .clone();
+        pools2.desktop.fail_next_with_body(
+            200,
+            make_cancel_body(
+                &rid3,
+                &inst3,
+                &claims3.workflow_version,
+                &claims3.pack_version,
+            ),
+        );
+        paused.fail_next_claim_terminal(1);
+        let r_retry = c2
+            .post("/v1/workflows/open/cancel", json!({"run_id": rid3}))
+            .await;
+        assert_eq!(r_retry.status, StatusCode::OK, "{}", r_retry.body);
+        assert_eq!(r_retry.body["outcome"], "cancelled");
+        assert_eq!(r_retry.body["done_actions"], json!(["push"]));
+        assert_eq!(r_retry.body["open_actions"], json!(["merge_pull_request"]));
+
+        // 4. Cancels of two different roots do not wait for each other.
+        let s4a = c2.start_v2("sample-main").await;
+        let s4b = c2.start_v2("sample-main").await;
+        assert_eq!(s4a.status, StatusCode::OK, "{}", s4a.body);
+        assert_eq!(s4b.status, StatusCode::OK, "{}", s4b.body);
+        let rid4a = run_id_of(&s4a);
+        let rid4b = run_id_of(&s4b);
+        let scope4a = scope_of(&rid4a);
+        let tok4a = s4a.body["run_token"].as_str().expect("token");
+        let claims4a = h2
+            .state
+            .engine
+            .tokens()
+            .open_unchecked_expiry(tok4a)
+            .expect("open4a");
+        let inst4a = claims4a
+            .cell
+            .as_ref()
+            .expect("cursor")
+            .elsa_instance_id
+            .clone();
+        pools2.desktop.fail_next_with_body(
+            200,
+            make_cancel_body(
+                &rid4a,
+                &inst4a,
+                &claims4a.workflow_version,
+                &claims4a.pack_version,
+            ),
+        );
+        let gate4 = Arc::new(paused.arm_claim_terminal(scope4a));
+        let task_4a = tokio::spawn({
+            let h2 = h2.clone();
+            let dev_id = c2.device_id.clone();
+            let device = c2.device.clone();
+            let bearer = c2.bearer.clone();
+            let rid4a = rid4a.clone();
+            async move {
+                let cli = Client {
+                    h: &h2,
+                    device_id: dev_id,
+                    device,
+                    bearer,
+                };
+                cli.post("/v1/workflows/open/cancel", json!({"run_id": rid4a}))
+                    .await
+            }
+        });
+        {
+            let gate4 = gate4.clone();
+            tokio::task::spawn_blocking(move || gate4.wait_enter("distinct_root_a"))
+                .await
+                .expect("enter4");
+        }
+        let resp_4b = tokio::time::timeout(
+            Duration::from_secs(5),
+            c2.post("/v1/workflows/open/cancel", json!({"run_id": rid4b})),
+        )
+        .await
+        .expect("different root must not wait for paused root");
+        assert_eq!(resp_4b.status, StatusCode::OK, "{}", resp_4b.body);
+        gate4.release();
+        let resp_4a = task_4a.await.expect("4a");
+        assert_eq!(resp_4a.status, StatusCode::OK, "{}", resp_4a.body);
+
+        // 5. Lock map is empty afterwards.
+        assert_eq!(h.state.backend.cancel_lock_count(), 0);
+        assert_eq!(h2.state.backend.cancel_lock_count(), 0);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn cancel_by_id_409_rereads_terminal_recorded_by_concurrent_receipt() {
+    let mock = MockRedis::start().expect("mock");
+    let inner: Arc<dyn IdempotencyStore> =
+        redis_stores(&mock.url(), DEFAULT_TERMINAL_TTL_MS).idempotency;
+    let paused = Arc::new(PausedRunMarkStore::new(inner));
+    let pools = cell::Pools::start();
+    let h = Arc::new(Harness::with(Options {
+        idempotency: Some(paused.clone()),
+        pools: Some(pools.clone()),
+        ..Options::default()
+    }));
+    let c = h.client("tenant-reread", "seat-reread").await;
+
+    let s = c.start_v2("sample-main").await;
+    assert_eq!(s.status, StatusCode::OK, "{}", s.body);
+    let rid = run_id_of(&s);
+    let scope = scope_of(&rid);
+    let mut cur = Cursor::from_start(&s);
+    let (d1, _) = cur.step(&c, receipt(&["plan"])).await;
+    assert_eq!(d1, "execute");
+
+    // Pause cancel-by-id after its initial `cancel_meta` read (which sees None
+    // and no stored terminal yet).
+    let gate = Arc::new(paused.arm_cancel_meta(scope));
+    let task_cancel = tokio::spawn({
+        let h = h.clone();
+        let dev_id = c.device_id.clone();
+        let device = c.device.clone();
+        let bearer = c.bearer.clone();
+        let rid = rid.clone();
+        async move {
+            let cli = Client {
+                h: &h,
+                device_id: dev_id,
+                device,
+                bearer,
+            };
+            cli.post("/v1/workflows/open/cancel", json!({"run_id": rid}))
+                .await
+        }
+    });
+    {
+        let gate = gate.clone();
+        tokio::task::spawn_blocking(move || gate.wait_enter("receipt_reread_cancel_meta"))
+            .await
+            .expect("enter");
+    }
+
+    // While cancel-by-id is paused, a normal receipt completes the run (writes
+    // `term` with `Decision::Complete` and no `cancel_meta`).
+    let (d2, _) = cur.step(&c, receipt(&["patch"])).await;
+    assert_eq!(d2, "complete");
+    assert_eq!(h.state.idem.cancel_meta(&scope), Ok(None));
+
+    // Cell answers 409 instance_finished to cancel-by-id; re-reading terminal
+    // must populate `ended: "complete"`.
+    pools.desktop.fail_next_with_body(
+        409,
+        json!({"code": "instance_finished", "message": "already finished"}),
+    );
+    gate.release();
+
+    let resp = task_cancel.await.expect("cancel");
+    assert_eq!(resp.status, StatusCode::OK, "{}", resp.body);
+    assert_eq!(resp.body["outcome"], "already_ended");
+    assert_eq!(
+        resp.body["ended"], "complete",
+        "409 arm must re-read terminal recorded by concurrent receipt: {}",
+        resp.body
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -3200,14 +3715,28 @@ async fn v1_policy_violation_stored_proof_without_cancel_meta_omits_ended_fields
     });
     let c = h.client("tenant-r3", "seat-r3").await;
 
-    for (idx, cell_status, cell_body) in [
+    for (idx, proto, cell_status, cell_body) in [
         (
             1,
+            "v1",
             409u16,
             json!({"code": "instance_finished", "message": "already finished"}),
         ),
         (
             2,
+            "v1",
+            404u16,
+            json!({"code": "unknown_instance", "message": "not found"}),
+        ),
+        (
+            3,
+            "v3",
+            409u16,
+            json!({"code": "instance_finished", "message": "already finished"}),
+        ),
+        (
+            4,
+            "v3",
             404u16,
             json!({"code": "unknown_instance", "message": "not found"}),
         ),
@@ -3224,10 +3753,8 @@ async fn v1_policy_violation_stored_proof_without_cancel_meta_omits_ended_fields
             .open_unchecked_expiry(&tok)
             .expect("open");
 
-        // Store a v1 terminal proof with `policy_violation` and NO cancel_meta
-        // (ambiguous between policy_violation and a v1 cancellation).
-        let v1_term = serde_json::to_vec(&json!({
-            "protocol_version": "v1",
+        let stored_term = serde_json::to_vec(&json!({
+            "protocol_version": proto,
             "run_id": rid,
             "run_token": tok,
             "workflow_version": claims.workflow_version,
@@ -3236,7 +3763,7 @@ async fn v1_policy_violation_stored_proof_without_cancel_meta_omits_ended_fields
                 "kind": "halt",
                 "body": {
                     "code": "policy_violation",
-                    "message": "cancelled by user"
+                    "message": "halted"
                 }
             }
         }))
@@ -3245,7 +3772,7 @@ async fn v1_policy_violation_stored_proof_without_cancel_meta_omits_ended_fields
             .idem
             .claim_terminal_for_seat(
                 &scope,
-                Arc::from(v1_term),
+                Arc::from(stored_term),
                 RunOwner {
                     tenant: "tenant-r3",
                     seat: "seat-r3",
@@ -3254,7 +3781,7 @@ async fn v1_policy_violation_stored_proof_without_cancel_meta_omits_ended_fields
                 },
                 h.now(),
             )
-            .expect("claim v1 term");
+            .expect("claim term");
         assert_eq!(h.state.idem.cancel_meta(&scope), Ok(None));
 
         pools.desktop.fail_next_with_body(cell_status, cell_body);
@@ -3263,15 +3790,28 @@ async fn v1_policy_violation_stored_proof_without_cancel_meta_omits_ended_fields
             .await;
         assert_eq!(res.status, StatusCode::OK, "case {idx}: {}", res.body);
         assert_eq!(res.body["outcome"], "already_ended", "case {idx}");
-        assert!(
-            res.body.get("ended").is_none(),
-            "case {idx}: v1 policy_violation without cancel_meta must omit ended: {}",
-            res.body
-        );
-        assert!(
-            res.body.get("ended_code").is_none(),
-            "case {idx}: v1 policy_violation without cancel_meta must omit ended_code: {}",
-            res.body
-        );
+        if proto == "v1" {
+            assert!(
+                res.body.get("ended").is_none(),
+                "case {idx}: v1 policy_violation without cancel_meta must omit ended: {}",
+                res.body
+            );
+            assert!(
+                res.body.get("ended_code").is_none(),
+                "case {idx}: v1 policy_violation without cancel_meta must omit ended_code: {}",
+                res.body
+            );
+        } else {
+            assert_eq!(
+                res.body["ended"], "halt",
+                "case {idx}: v3 policy_violation must keep ended=halt: {}",
+                res.body
+            );
+            assert_eq!(
+                res.body["ended_code"], "policy_violation",
+                "case {idx}: v3 policy_violation must keep ended_code: {}",
+                res.body
+            );
+        }
     }
 }

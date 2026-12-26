@@ -4358,10 +4358,32 @@ fn erase_seat_runs_chunking_boundaries_and_mixed_owners() {
             .with_conn(|c| redis::cmd("SCARD").arg(&rk).query(c))
             .expect("scard");
         assert_eq!(rem, 503, "500 members deleted in chunk 1, 503 remaining");
+        // Now stop right before `erase_root` so the second Phase 1 chunk runs
+        // (leaving 1..=500 reserved members in root_keys, never 0).
+        let erase_root_sha = stores.shared.erase_root_script_hash().to_string();
+        let hits = mock.fail_matching(Some(&erase_root_sha));
+        assert!(stores
+            .idempotency
+            .erase_seat_runs("t-1001", "s-1001")
+            .is_err());
+        mock.fail_matching(None);
+        assert!(
+            hits.load(std::sync::atomic::Ordering::SeqCst) >= 1,
+            "erase_root must be reached after second Phase 1 chunk"
+        );
+        let rem_before_root: usize = stores
+            .shared
+            .pool()
+            .with_conn(|c| redis::cmd("SCARD").arg(&rk).query(c))
+            .expect("scard before erase_root");
+        assert!(
+            (1..=500).contains(&rem_before_root),
+            "root_keys must keep 1..=500 reserved members before erase_root, got {rem_before_root}"
+        );
         stores
             .idempotency
             .erase_seat_runs("t-1001", "s-1001")
-            .expect("retry after mid-Phase-1 stop");
+            .expect("retry after stop before erase_root");
         assert!(mock.key_names().is_empty());
     }
 
