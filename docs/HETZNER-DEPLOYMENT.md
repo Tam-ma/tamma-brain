@@ -95,7 +95,7 @@ The production deploy alone makes, sets and rotates the key (`deploy/hetzner/flo
 
 `scripts/test-flow-relay-keys.sh` fails a rotation at every step in turn and checks both rules.
 
-A move to `sha-7b9904a` does not use the steps in this paragraph: it goes Desktop first, by a whole-pool move ("Moving the cells to `sha-7b9904a`" below). To move to another newer image, set the SaaS variable, run the deploy and check that pool. Then do the same for Desktop. To go back, set the tag that ran before and deploy again. A pool answers `503` with a retry for the seconds its cells take to restart.
+A move to `sha-7b9904a` does not use the steps in this paragraph: it is a whole-pool move, SaaS first ("Moving the cells to `sha-7b9904a`" below). To move to another newer image, set the SaaS variable, run the deploy and check that pool. Then do the same for Desktop. To go back, set the tag that ran before and deploy again. A pool answers `503` with a retry for the seconds its cells take to restart.
 
 While a pool is closed on purpose for a cell move (every cell in the pool marked `offline`, or `draining`/`offline` for new `start` calls), or whenever a pinned run's own cell is marked `offline` (whatever the other cells in the pool are doing), the gateway holds `start`, `next-step`, `respond`, `continue`, `cancel`, `/active`, and `/open` requests for up to `TAMMA_BRAIN_CLOSED_POOL_WAIT_SECS` (default `45`, `0` disables, values above `45` are clamped to `45`) until a usable cell is back, instead of answering `503` immediately so released Desktops (whose short retry loop gives up after ~10 s) do not fail in-flight cycles. Concurrent held requests are capped per pool by `TAMMA_BRAIN_CLOSED_POOL_MAX_WAITERS` (default `256` per pool, plus a small per-seat cap of `8`); requests above either cap, waits that reach the deadline, unhealthy or crashed cells (still `active`), and waits interrupted by gateway shutdown receive the usual `503 CELL.UNAVAILABLE` (`Retry-After: 5`), and the other pool is unaffected.
 
@@ -285,7 +285,7 @@ Both pools run `sha-6ddd6c0`. CI's cell contract job "live sha-6ddd6c0" checks `
 
 Both pools run `sha-6ddd6c0`. CI's cell contract job "engine 27, 7b9904a1" checks `sha-7b9904a` on real cells (including engine 26 `approval_changes`, `#908` waiting-parent `continue`, unchanged old-client behaviour while the gateway does not declare `temporary_error_retry`, upgrade from `6ddd6c0f` with paused runs, and rollback to `6ddd6c0f`). The whole-pool move rehearsal (`tests/cell-upgrade/rehearse.sh`) moves `sha-6ddd6c0` -> `sha-7b9904a` -> restore `sha-6ddd6c0` end-to-end.
 
-Use a **whole-pool move** (Desktop first, then SaaS) so `TAMMA_BRAIN_CELL_RESUME_UNCLAIMED=true` is enabled cleanly with no old cell running beside a new one:
+Use a **whole-pool move** (SaaS first, then Desktop) so `TAMMA_BRAIN_CELL_RESUME_UNCLAIMED=true` is enabled cleanly with no old cell running beside a new one:
 
 Choose a quiet time. In the rehearsal, with very small databases, a pool was closed for 45 s by a move, and for about 80 s by an interrupted move and the restore after it. The gateway holds requests for at most 45 s, so clients can get `503` with a retry even when the move goes well. A real database takes longer to back up. To go back is also longer than the hold.
 
@@ -296,19 +296,18 @@ Choose a quiet time. In the rehearsal, with very small databases, a pool was clo
   - Confirm no unfinished move (`move-desktop.env` or `move-saas.env`) exists on the host before rolling out this script version; if an unfinished move was written by an older script version (without `MOVE_ID` and image identity), finish it with the script version that started it first (this version refuses legacy move files and changes nothing).
   - Read both normal-deploy reports (`paused runs` / `running runs` / `runs needing a newer engine`, `stuck runs`, and `unexpected runs` for `desktop` and `saas`) and confirm no `unknown` and no unexpected `some`.
   - Write down the digest of the target image, `docker buildx imagetools inspect ghcr.io/tam-ma/tamma-elsa:sha-7b9904a`, to compare it with the running cells afterwards. Write down the digest that both pools run now too (the deploy log's `digest=sha256:…`).
-  - Start test runs of your own on each pool: one at a step, one at a question or approval, and one issue cycle that waits for its subtasks. Without them the checks after the move have nothing to look at.
+  - Start test runs of your own on Desktop (SaaS has no seats yet): one at a step, one at a question or approval, and one issue cycle that waits for its subtasks. Without them the checks after the move have nothing to look at.
   - Check free disk space on **both** filesystems: the backup/state directory (`/opt/tamma-brain/upgrade-state`) AND the PostgreSQL data volume (`/var/lib/postgresql/data`) each need at least **3× the `elsa` database size** (or 3× the backup size) **and at least 512 MiB** free (the script refuses to start below that).
   - Confirm there are no open timers or unfinished claims that surprise us.
-2. **Move Desktop:** dispatch "Deploy Hetzner Docker Compose" with `pool_upgrade_action=upgrade`, `pool_upgrade_pool=desktop` and `pool_upgrade_image_tag=sha-7b9904a`. Write down the Move ID it prints: a restore needs it.
-3. **After Desktop and before SaaS:**
-  - Confirm both Desktop cells run the digest written down in step 1, and are registered active in `/v1/admin/cells`.
-  - Confirm the flow store index loaded cleanly on both Desktop cells.
-  - Confirm `stuck runs: desktop none` and no new errors in cell log summaries.
+2. **Move SaaS:** dispatch "Deploy Hetzner Docker Compose" with `pool_upgrade_action=upgrade`, `pool_upgrade_pool=saas` and `pool_upgrade_image_tag=sha-7b9904a`. Write down the Move ID it prints: a restore needs it.
+3. **After SaaS and before Desktop:**
+  - Confirm both SaaS cells run the digest written down in step 1, and are registered active in `/v1/admin/cells`.
+  - Confirm the flow store index loaded cleanly on both SaaS cells.
+  - Confirm `stuck runs: saas none` and no new errors in cell log summaries.
   - Check the measured closed time (`pool closed duration (upgrade)`).
-  - Verify one saved step, one pending approval, and one waiting parent (`continue`) go on cleanly on Desktop before starting SaaS (the test runs of step 1).
-  - Set the environment variable `TAMMA_ELSA_TAG_DESKTOP` to `sha-7b9904a`.
-4. **Move SaaS:** the same dispatch with `pool_upgrade_pool=saas`.
-5. **After SaaS:** the same checks for the SaaS cells (digest, registration, flow store index, `stuck runs: saas none`, cell log summary, closed time, its test runs). Then set `TAMMA_ELSA_TAG_SAAS` to `sha-7b9904a`.
+  - Set the environment variable `TAMMA_ELSA_TAG_SAAS` to `sha-7b9904a`.
+4. **Move Desktop:** the same dispatch with `pool_upgrade_pool=desktop`.
+5. **After Desktop:** the same checks for the Desktop cells (digest, registration, flow store index, `stuck runs: desktop none`, cell log summary, closed time). Then verify that the saved step, the question and the waiting parent (`continue`) of step 1 go on, and that a new run finishes. Set `TAMMA_ELSA_TAG_DESKTOP` to `sha-7b9904a`.
 6. **Run one normal deploy** and confirm that it keeps both pools on `sha-7b9904a` and clears both pins. Then cancel the test runs.
 
 **In this move no run may be lost.** Do not use `reset_empty`, and do not reload a backup by hand after a pool has reopened, whatever the recovery table below allows in general. If neither `upgrade` nor `restore` helps, leave the pool closed and ask first.
