@@ -285,6 +285,11 @@ Both pools run `sha-c9dc5e4`. CI's cell contract job "engine 25, 6ddd6c0f" check
 
 Just before it recreates the cells, the deploy log shows `paused runs: <pool> <N>`, `running runs: <pool> <N>` and `runs needing a newer engine: <pool> <N>` for each pool (`deploy/hetzner/paused-runs.sh`). These are root runs that are still open in the pool's database: those that wait at a bookmark, and those that do not. Only counts are printed, read in a read-only session over the database container's own socket. The third count is how many of them need a newer engine than the image being deployed has. The new cells answer those with `409 needs_newer_cell` and leave them as they are, until a newer image is back; expect 0 except on a rollback. If a database cannot be read, the count is `unknown` and the deploy goes on. The third count is also `unknown` when one open run's state cannot be read, or when the script does not know the image's engine (an image not in its list, or a tag that is not `sha-` and a commit): add each new cell image to `engine_of` in the script. A 0 does not mean that a rollback is safe for every run: a run on an older flow can have a step or wait that a newer cell stored in a form the older cell cannot read. The count leaves such a run out, and the active list marks it `decision_unreadable` on cells that can say so. After the rollout, each cell's line shows its image and `digest=sha256:…`, the digest of the image the container runs, or `digest=unknown`.
 
+Rolling cell deploys (`deploy/hetzner/roll-cells.sh`) and the post-deploy stuck-run check (`deploy/hetzner/stuck-runs.sh`) have three operational notes to keep in mind:
+- A cell stopped on purpose is started again by the next deploy.
+- The rollout budget (`CELL_ROLL_BUDGET`, 15 minutes) limits waiting for health, not the whole operation.
+- A run locked at both samples can be missed by the stuck-run check.
+
 The cells' networks have no internet access, and that stays so. A pool that reads the store gets a forwarder (`flow-store-desktop` or `flow-store-saas`) that passes TLS connections to the relay's host (`brain.tamma.dev`) and refuses any other. It shares a network with that pool's cells alone, and cannot read the traffic. It needs outbound TCP 443, and UDP 53 to `1.1.1.1` and `9.9.9.9`.
 
 `scripts/test-flow-store-env.sh --network` checks all of this with made-up values.
