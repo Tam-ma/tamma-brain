@@ -148,6 +148,7 @@ jobs:
           MIN_DESKTOP_VERSION: ${{ vars.TAMMA_BRAIN_MIN_DESKTOP_VERSION || '' }}
           MIN_DESKTOP_VERSION_START: ${{ vars.TAMMA_BRAIN_MIN_DESKTOP_VERSION_START || '' }}
           DESKTOP_PAUSE_VERSION: ${{ vars.TAMMA_BRAIN_DESKTOP_PAUSE_VERSION || '' }}
+          STABLE_STARTS: ${{ vars.TAMMA_BRAIN_STABLE_STARTS || '' }}
           DEPLOY_ENV: ${{ inputs.environment || 'production' }}
           HETZNER_HOST: ${{ secrets.HETZNER_HOST }}
           HETZNER_SSH_USER: ${{ secrets.HETZNER_SSH_USER }}
@@ -276,6 +277,26 @@ jobs:
               echo "::error::${vname} must be x.y.z (1-9 digits per part, or empty)."; exit 1
             fi
           done
+          if [ -n "$STABLE_STARTS" ]; then
+            if [[ "$STABLE_STARTS" == *$'\n'* || "$STABLE_STARTS" == *$'\r'* ]]; then
+              echo "::error::TAMMA_BRAIN_STABLE_STARTS must not contain newlines."; exit 1
+            fi
+            seen_pools=""
+            IFS=',' read -r -a ss_parts <<< "$STABLE_STARTS"
+            for raw_part in "${ss_parts[@]}"; do
+              part="${raw_part#"${raw_part%%[![:space:]]*}"}"
+              part="${part%"${part##*[![:space:]]}"}"
+              [ -z "$part" ] && continue
+              if [[ ! "$part" =~ ^(desktop|saas)=(off|on)$ ]]; then
+                echo "::error::TAMMA_BRAIN_STABLE_STARTS entries must be desktop|saas=off|on (got '$part')."; exit 1
+              fi
+              pool="${part%%=*}"
+              if [[ ",$seen_pools," == *",$pool,"* ]]; then
+                echo "::error::TAMMA_BRAIN_STABLE_STARTS names pool '$pool' more than once."; exit 1
+              fi
+              seen_pools="${seen_pools:+$seen_pools,}$pool"
+            done
+          fi
           b64_or_empty() { if [ -n "$1" ]; then printf 'base64:%s' "$(printf '%s' "$1" | base64 -w0)"; fi; }
 
           # Whole-pool move / restore / reset_empty (workflow_dispatch only,
@@ -535,6 +556,7 @@ jobs:
             printf 'TAMMA_BRAIN_MIN_DESKTOP_VERSION=%s\n' "$MIN_DESKTOP_VERSION"
             printf 'TAMMA_BRAIN_MIN_DESKTOP_VERSION_START=%s\n' "$MIN_DESKTOP_VERSION_START"
             printf 'TAMMA_BRAIN_DESKTOP_PAUSE_VERSION=%s\n' "$DESKTOP_PAUSE_VERSION"
+            printf 'TAMMA_BRAIN_STABLE_STARTS=%s\n' "$STABLE_STARTS"
             printf 'TAMMA_BRAIN_SEAT_ISSUER=%s\n' "$SEAT_ISSUER"
             printf 'TAMMA_BRAIN_SEAT_AUDIENCE=%s\n' "$SEAT_AUDIENCE"
             printf 'TAMMA_BRAIN_SEAT_PUBKEYS=%s\n' "$TAMMA_BRAIN_SEAT_PUBKEYS"

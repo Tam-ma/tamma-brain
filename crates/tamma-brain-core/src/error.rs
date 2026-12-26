@@ -87,6 +87,15 @@ pub enum CoreError {
     TokenReplaced,
     #[error("the run has already finished")]
     InstanceFinished,
+    /// Repeated `start` with the same `client_request_id` and a different body.
+    #[error("client_request_id reused with a different request")]
+    StartRequestMismatch,
+    /// Repeated `start` from another device of the same seat with matching body.
+    #[error("run was started on another device; call /v1/workflows/continue with run_id")]
+    RunOwnedByOtherDevice { run_id: String },
+    /// Repeated `start` for a run that has already moved past its first step.
+    #[error("run has already moved past its first step; call /v1/workflows/continue with run_id")]
+    RunAlreadyAdvanced { run_id: String },
     #[error("not a root run")]
     NotARoot,
     #[error("rate limited")]
@@ -190,6 +199,9 @@ impl CoreError {
             | CoreError::NeedsNewerCell
             | CoreError::TokenReplaced => ErrorCode::Conflict,
             CoreError::InstanceFinished => ErrorCode::InstanceFinished,
+            CoreError::StartRequestMismatch => ErrorCode::StartRequestMismatch,
+            CoreError::RunOwnedByOtherDevice { .. } => ErrorCode::RunOwnedByOtherDevice,
+            CoreError::RunAlreadyAdvanced { .. } => ErrorCode::RunAlreadyAdvanced,
             CoreError::NotARoot => ErrorCode::NotARoot,
             CoreError::RateLimited { .. } => ErrorCode::RateLimited,
             CoreError::UnsupportedInPool => ErrorCode::CellUnsupportedInPool,
@@ -230,6 +242,9 @@ impl CoreError {
             | CoreError::NeedsNewerCell
             | CoreError::TokenReplaced
             | CoreError::InstanceFinished
+            | CoreError::StartRequestMismatch
+            | CoreError::RunOwnedByOtherDevice { .. }
+            | CoreError::RunAlreadyAdvanced { .. }
             | CoreError::NotARoot => 409,
             CoreError::UnsupportedInPool
             | CoreError::CellClientUpdateRequired
@@ -276,6 +291,11 @@ impl CoreError {
                 CoreError::SubflowUnavailable { reason, .. } => reason.map(str::to_string),
                 CoreError::RunUnreadable { reason } => reason.map(|r| r.as_str().to_string()),
                 CoreError::TokenReplaced => Some(TOKEN_REPLACED.to_string()),
+                _ => None,
+            },
+            run_id: match self {
+                CoreError::RunOwnedByOtherDevice { run_id }
+                | CoreError::RunAlreadyAdvanced { run_id } => Some(run_id.clone()),
                 _ => None,
             },
         }

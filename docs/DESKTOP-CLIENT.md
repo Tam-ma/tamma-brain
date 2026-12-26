@@ -315,10 +315,15 @@ All are `POST` with a JSON body.
    the run's next event. It may look like an empty history; the run is not affected.
 5. `start`, `next-step` and `respond` return a new `run_token`; always send the latest one.
    The exception is a resume at a wait on Lite (see 3), which returns the token you sent.
-   `events` returns none, so keep the current token. Repeating one of those three calls,
+   `events` returns none, so keep the current token. Repeating `next-step` or `respond`,
    with a fresh proof and the same `client_request_id` or the same `next-step` receipt,
    replays the original answer and sets `x-tamma-idempotent-replay: true` (except a
-   resume on the cells and a resume at a wait on Lite, see 3). A replayed answer to a wait is the answer as it was, child tokens
+   resume on the cells and a resume at a wait on Lite, see 3). Repeating `start` with the
+   same `client_request_id` replays the original answer with `x-tamma-idempotent-replay: true`
+   when `TAMMA_BRAIN_STABLE_STARTS` is `off`; when `on`, a repeated `start` asks the cell
+   and returns `200` (step 1, no replay header) or `409` (`start_request_mismatch`,
+   `run_owned_by_other_device`, `run_already_advanced`, or `instance_finished`; see
+   "Repeating `POST /v1/workflows/start`" below). A replayed answer to a wait is the answer as it was, child tokens
    included; keep any newer tokens you have. The same
    receipt for the same step, sent again within the replay window (15 min), is answered
    even if its token has expired since (`next-step` has no request id: the step and the
@@ -851,3 +856,17 @@ so a client that sends none of them works as before.
   than 32 UTF-16 code units, with `400` before it reaches the cell, as the cell would.
 - **Events:** `run.finished` of a Desktop issue cycle may carry `acceptance`: `judged`,
   `accepted_by_person` or `not_judged`.
+
+### Repeating `POST /v1/workflows/start` with `client_request_id`
+
+When `TAMMA_BRAIN_STABLE_STARTS` is `on` for the pool and `START` carries `client_request_id`, the gateway derives a deterministic `run_id` from `(pool, tenant_id, seat_id, client_request_id)` and asks the cell, which records it alongside the request hash (ignoring `capabilities`, `protocol_version`, and `run_context.device_id`).
+
+| Response | Meaning | What the client does |
+|---|---|---|
+| **`200 OK`** | Run started or still at its first step (`step_seq: 1`, same `run_id`, `delivers_changes` preserved). | Persist `run_id` and `run_token` and execute step 1 normally. |
+| **`409 start_request_mismatch`** (no `run_id`) | `client_request_id` was already used for a different start request. | Stop retrying; do not reuse this `client_request_id` for a different request. |
+| **`409 run_owned_by_other_device`** (carries `run_id`) | Matching start request for this seat belongs to another `device_id`. | Stop retrying `START`; call `POST /v1/workflows/continue` with `run_id` to take over the run under the current device. |
+| **`409 run_already_advanced`** (carries `run_id`) | Run already moved past step 1, or its first directive is a human wait or child spawn. | Stop retrying `START`; call `POST /v1/workflows/continue` with `run_id` to fetch the current step, wait, or children. |
+| **`409 instance_finished`** (no `run_id`) | Run already ended, was cancelled, or was pruned on the cell. | Stop retrying `START`; mark this start as finished. |
+| **`422 PROTOCOL.UPDATE_REQUIRED`** | Caller lacks a capability the run requires. | Prompt the user to update Tamma Desktop; do not retry until updated. |
+| **`503`** (`CELL.UNAVAILABLE`, with `retry_after_ms`) | Request timed out, pool is closed, store is unavailable, or cell start is not ready yet. | Keep the same `client_request_id` and body and retry after `retry_after_ms`. |

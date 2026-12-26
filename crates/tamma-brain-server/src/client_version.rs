@@ -246,34 +246,49 @@ pub async fn enforce(State(st): State<AppState>, req: Request, next: Next) -> Re
     }
 }
 
-/// Enforces `TAMMA_BRAIN_MIN_DESKTOP_VERSION_START` on a new
-/// `POST /v1/workflows/start` (called after the idempotency cache check so a
-/// retry of an already-started `client_request_id` still replays, and before
-/// any pool wait or cell work).
-pub fn check_start(st: &AppState, headers: &HeaderMap) -> Result<(), ApiError> {
+/// Checks whether `TAMMA_BRAIN_MIN_DESKTOP_VERSION_START` requires an existing
+/// start on `POST /v1/workflows/start` (without recording a refusal metric yet,
+/// so a repeat that succeeds via `only_existing: true` is never counted as
+/// refused). Call [`record_start_refused`] when a `426` is actually returned.
+pub fn start_requires_existing(st: &AppState, headers: &HeaderMap) -> bool {
     let Some(min_start) = st.min_desktop_version_start else {
-        return Ok(());
+        return false;
     };
     let already_observed = st.min_desktop_version.is_some();
     match parse_user_agent(headers) {
-        AgentVersion::Desktop(v) if v < min_start => {
-            st.metrics.client_version(ClientVersionOutcome::Refused);
-            Err(protocol_update_required())
-        }
-        AgentVersion::Desktop(_) | AgentVersion::OtherProduct => Ok(()),
+        AgentVersion::Desktop(v) if v < min_start => true,
+        AgentVersion::Desktop(_) | AgentVersion::OtherProduct => false,
         AgentVersion::NoVersion => {
             if !already_observed {
                 st.metrics.client_version(ClientVersionOutcome::NoVersion);
             }
-            Ok(())
+            false
         }
         AgentVersion::Unreadable => {
             if !already_observed {
                 st.metrics.client_version(ClientVersionOutcome::Unreadable);
             }
-            Ok(())
+            false
         }
     }
+}
+
+/// Records a `Refused` metric and returns the `426 PROTOCOL.UPDATE_REQUIRED`
+/// response for a refused `POST /v1/workflows/start`.
+pub fn record_start_refused(st: &AppState) -> ApiError {
+    st.metrics.client_version(ClientVersionOutcome::Refused);
+    protocol_update_required()
+}
+
+/// Enforces `TAMMA_BRAIN_MIN_DESKTOP_VERSION_START` on a new
+/// `POST /v1/workflows/start` (called after the idempotency cache check so a
+/// retry of an already-started `client_request_id` still replays, and before
+/// any pool wait or cell work).
+pub fn check_start(st: &AppState, headers: &HeaderMap) -> Result<(), ApiError> {
+    if start_requires_existing(st, headers) {
+        return Err(record_start_refused(st));
+    }
+    Ok(())
 }
 
 /// Enforces `TAMMA_BRAIN_DESKTOP_PAUSE_VERSION` on `next-step`, `respond`, and

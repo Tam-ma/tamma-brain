@@ -273,9 +273,12 @@ never leave the gateway.
   when the gateway sees the run end; for a run it does not see end (a part of a cancelled parent, or a
   run the cell ended by itself) it stays, and the terminal record or the cell answers instead.
 * **One terminal record per run.** A terminal token is a fan-in proof, so a run's ending is
-  sealed once and kept: `<p>:term:{scope}`, in the position's hash slot, with no TTL (about a
-  response's size; kept also when positions go, so a run can never end twice). It holds the
-  answer that carried the ending, as sent.
+  sealed once and kept: `<p>:term:{scope}` (about a response's size; kept also when positions go,
+  so a run can never end twice). While a root run is open, a finished child's terminal record
+  stays without a TTL so the parent can still collect its proof; once the root run ends, the
+  root's and its children's persistent entries expire after 7 days. Once both the head and the
+  terminal record are gone, the gateway treats the run as ended and never seals a fresh ending.
+  It holds the answer that carried the ending, as sent.
   * An ending a receipt or an answer produced (`complete`, `not_delivered`, `escalate`, any
     other `halt`): only the request whose step write commits seals it, and the record is
     claimed in that same write (the Lua script). If the run already has a record, that
@@ -1317,20 +1320,30 @@ On the gateway it:
   no service key), the erase **fails closed**: `503`, nothing reported
   erased, `tamma_brain_seat_erases_failed_total` counts it, and the caller
   retries the whole erase (every step is idempotent);
+* deletes the seat's run entries (heads, terminal records, positions,
+  high-water marks, cached idempotency responses, and ownership index entries)
+  across all pools using the per-seat / per-root Redis index (standalone Redis
+  is the supported deployment; Redis Cluster is not supported). No global key
+  scan or token decoding is performed; any Redis error fails closed (`503`) so
+  the caller retries. Writes check the seat's erased marker atomically in the
+  same script (including GitHub queue pushes) so an in-flight response cannot
+  recreate entries after erasure. The release that enables this index removes
+  pre-existing run entries once (`tamma-brain-server clear-run-keys --delete`)
+  with a single gateway; backup-restore replay (`tamma-brain-server
+  erase-seats`) uses the same indexed cleanup;
 * deletes the tenant's cell pins in both pools (Redis `pin` keys, with the
   per-cell counts). Pins are placement only: other seats' runs keep their
   cell, and the tenant's next new run is placed again;
-* drops the seat's rate-limit bucket, anomaly counters and watermark-ledger
-  entries on the replica that served the call (these are per-replica memory and
-  expire on their own elsewhere: buckets and counters within minutes, ledger
-  entries after 7 days);
+* evicts the seat's cached JWT claims and drops its rate-limit buckets,
+  anomaly counters and watermark-ledger entries on the replica that served the
+  call (these are per-replica memory and expire on their own elsewhere:
+  buckets and counters within minutes, ledger entries after 7 days);
 * writes a `seat_erased` audit event with **no tenant or seat id** (it
   records that an erase happened, not whose) and counts
   `tamma_brain_seats_erased_total`.
 
-It does not reach: idempotent answers and per-run high-water marks (keyed by run,
-not seat; they expire after 15 minutes and 48 hours by default)
-and audit events already written.
+It does not reach: short-lived GitHub install/link markers (expire within 10
+minutes) and audit events already written.
 
 The router (`tamma-brain-router`) never sends an erase to one backend alone: any
 router error answers `503`, so a `2xx` always means both engines erased. It also

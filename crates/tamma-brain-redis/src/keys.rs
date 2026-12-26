@@ -1,17 +1,21 @@
-//! Redis key namespace.
+//! Redis key namespace (standalone Redis).
 //!
 //! Every key starts with the configured prefix (default `tamma:brain:v1`).
-//! Keys that a single Lua script touches together share a Redis Cluster hash
-//! tag (`{...}`), so the scripts stay valid on a sharded deployment:
+//! Standalone Redis is the supported deployment; Lua scripts may touch keys
+//! across different namespaces (for example a run's key, its ownership index,
+//! and the seat's erasure marker):
 //!
 //! | Key | Type | Purpose |
 //! |---|---|---|
 //! | `<p>:dpop:<hex proof id>` | string | single-use DPoP proof id (`PX` TTL) |
 //! | `<p>:idem:{<hex scope>}:<op>:<step_seq>` | string | `fingerprint(32) ‖ response body` (`PX` TTL) |
 //! | `<p>:hwm:{<hex scope>}` | string | per-run high-water step (`PX` TTL) |
-//! | `<p>:pos:{<hex scope>}` | string | a child run's position (`RunPosition`), no TTL: deleted when the run ends |
+//! | `<p>:pos:{<hex scope>}` | string | a child run's position (`RunPosition`), deleted when the run ends |
+//! | `<p>:term:{<hex scope>}` | string | terminal response record, kept until root ends + 7 days |
+//! | `<p>:head:{<hex scope>}` | string | `<since ms>|<newest sealed token>` of a run (`RunHead`), deleted when the run ends |
+//! | `<p>:seat_runs:<hex seat hash>` | set | root run scopes belonging to a seat (opaque SHA-256 of tenant + seat) |
+//! | `<p>:root_keys:<hex root scope>` | set | exact Redis key names belonging to a root run and its children |
 //! | `<p>:dev:{<tenant>/<seat>}:active` | hash | `device_id → 32-byte public key` |
-//! | `<p>:head:{<hex scope>}` | string | `<since ms>|<newest sealed token>` of a run (`RunHead`), no TTL: deleted when the run ends |
 //! | `<p>:dev:{<tenant>/<seat>}:revoked` | set | revoked device-id tombstones (`PX` TTL once the seat is erased) |
 //! | `<p>:pin:{<pool>}:<tenant>` | string | tenant → pinned cell id |
 //! | `<p>:cell_cnt:{<pool>}` | hash | `cell_id → pinned tenant count` |
@@ -82,8 +86,8 @@ impl KeySpace {
         )
     }
 
-    /// A run's terminal record: its ending and proof as first sealed. No
-    /// TTL; it outlives the position and the mark, so a run ends once.
+    /// A run's terminal record: its ending and proof as first sealed.
+    /// Kept until its root run ends plus the terminal TTL (7 days by default).
     pub fn term(&self, scope: &[u8; 16]) -> String {
         format!("{}:term:{{{}}}", self.prefix, hex::encode(scope))
     }
@@ -92,7 +96,7 @@ impl KeySpace {
         format!("{}:hwm:{{{}}}", self.prefix, hex::encode(scope))
     }
 
-    /// A run's position, kept with its high-water mark (same hash slot).
+    /// A run's position, kept while the child is open and deleted when it ends.
     pub fn pos(&self, scope: &[u8; 16]) -> String {
         format!("{}:pos:{{{}}}", self.prefix, hex::encode(scope))
     }
@@ -101,6 +105,30 @@ impl KeySpace {
     /// (`RunHead`), no TTL: deleted when the run ends.
     pub fn head(&self, scope: &[u8; 16]) -> String {
         format!("{}:head:{{{}}}", self.prefix, hex::encode(scope))
+    }
+
+    /// Per-seat index of open and kept root run scopes (opaque SHA-256 of
+    /// tenant + seat, across all pools).
+    pub fn seat_runs(&self, tenant: &str, seat: &str) -> String {
+        let digest = tamma_brain_core::util::sha256(&[
+            b"tamma-brain-seat-runs:v1\0",
+            tenant.as_bytes(),
+            b"\0",
+            seat.as_bytes(),
+        ]);
+        format!("{}:seat_runs:{}", self.prefix, hex::encode(digest))
+    }
+
+    /// Per-root index of exact Redis key names belonging to a root run and all
+    /// of its children.
+    pub fn root_keys(&self, root_scope: &[u8; 16]) -> String {
+        format!("{}:root_keys:{}", self.prefix, hex::encode(root_scope))
+    }
+
+    /// Prefix for all `root_keys` set keys (used inside Lua scripts to bound
+    /// `seat_runs` TTL by its longest live root).
+    pub fn root_keys_prefix(&self) -> String {
+        format!("{}:root_keys:", self.prefix)
     }
 
     /// `(active, revoked)` keys of a seat; `None` for ids that fail

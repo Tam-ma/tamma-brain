@@ -43,7 +43,9 @@ use tower_http::{
 use tamma_brain_protocol::github as gh;
 
 use crate::{
-    admin, client_version,
+    admin,
+    backend::{derive_start_run_id, StartOutcome},
+    client_version,
     error::ApiError,
     extract::{Admin, Authed, RevokeCaller, SeatGate, WaitAuthed, WireJson},
     github, metrics,
@@ -685,6 +687,21 @@ async fn erase_seat(
             return Err(e.into());
         }
     };
+    // Run entries (heads, terminal records, positions, marks, cached responses,
+    // and ownership index entries) in the gateway's store. Any error fails
+    // closed (503) so the caller retries.
+    let run_keys = {
+        let st_bg = st.clone();
+        let (t, s) = (tenant.clone(), seat.clone());
+        tokio::task::spawn_blocking(move || st_bg.idem.erase_seat_runs(&t, &s))
+            .await
+            .map_err(|_| CoreError::Internal("seat erasure aborted".into()))?
+            .map_err(|_| {
+                st.metrics.seat_erase_failed();
+                tracing::warn!("seat erase incomplete: run-key cleanup failed");
+                store_unavailable()
+            })?
+    };
     // The tenant's cell pins (Redis with a shared store). Pins are placement
     // only: other seats' runs keep their cell, and the next new run is
     // placed again.
@@ -696,8 +713,10 @@ async fn erase_seat(
             .map_err(|_| CoreError::Internal("seat erasure aborted".into()))??
     };
     let key = seat_key(&tenant, &seat);
+    st.auth.seats.forget_seat(&tenant, &seat);
     st.limiter.forget(&key);
     st.test_seat_limiter.forget(&key);
+    st.continue_limiter.forget(&key);
     st.anomaly.forget(&key);
     st.engine.watermarker().forget_seat(&tenant, &seat);
     st.metrics.seat_erased();
@@ -705,6 +724,8 @@ async fn erase_seat(
         devices,
         cells = cells.cells,
         cell_instances = cells.deleted,
+        roots = run_keys.roots_deleted,
+        run_keys = run_keys.keys_deleted,
         pins,
         "seat erased"
     );
@@ -951,12 +972,62 @@ async fn workflow_catalog(
     Ok(out)
 }
 
-async fn start_run(
-    State(st): State<AppState>,
+/// Hashes a `StartRunRequest` as sent, stripping negotiated fields
+/// (`capabilities` and `protocol_version`) and `run_context.device_id`
+/// (covered by the opaque `start_device` tag).
+fn start_request_hash(req: &StartRunRequest) -> Result<[u8; 32], ApiError> {
+    let mut canonical = req.clone();
+    canonical.capabilities = None;
+    canonical.protocol_version = None;
+    if let Some(rc) = &mut canonical.run_context {
+        rc.device_id.clear();
+    }
+    Ok(sha256(&[&encode(&canonical)?]))
+}
+
+fn record_run_started(
+    st: &AppState,
+    ctx: &tamma_brain_core::auth::AuthContext,
+    run_id: &str,
+    step_seq: Option<u32>,
+    stage_id: Option<String>,
+    watermark_id: Option<String>,
+    now: u64,
+) {
+    st.metrics.run_started(ctx.test_seat);
+    st.audit(AuditEvent {
+        test_seat: ctx.test_seat,
+        run_id: Some(run_id.to_string()),
+        step_seq,
+        stage_id,
+        watermark_id,
+        ..event(
+            AuditKind::RunStarted,
+            &ctx.tenant_id,
+            &ctx.seat_id,
+            now,
+            "run_started",
+        )
+    });
+}
+
+fn check_start_limit(st: &AppState, seat: &str, now: u64) -> Result<(), ApiError> {
+    st.anomaly
+        .check_signal(seat, Signal::RunStarted, now)
+        .map_err(|ms| {
+            st.metrics.anomaly_blocked();
+            ApiError::rate_limited(ms)
+        })
+}
+
+/// Legacy `start_run` path used when `TAMMA_BRAIN_STABLE_STARTS` is `off` for
+/// `ctx.pool` or when `client_request_id` is absent: exact `main` behaviour.
+async fn start_run_legacy(
+    st: AppState,
     auth: WaitAuthed,
     deadline: Option<Extension<WaitDeadline>>,
     headers: HeaderMap,
-    WireJson(mut req): WireJson<StartRunRequest>,
+    mut req: StartRunRequest,
 ) -> Result<Response, ApiError> {
     let ctx = &auth.ctx;
     let mut now = st.now();
@@ -990,6 +1061,9 @@ async fn start_run(
                     return Ok(json_bytes(body, true));
                 }
                 IdemOutcome::Unavailable => return Err(store_unavailable().into()),
+                IdemOutcome::SeatErased => {
+                    return Err(CoreError::Unauthorized("device has been revoked").into())
+                }
                 IdemOutcome::Conflict => {
                     return Err(CoreError::Conflict(
                         "client_request_id reused with a different request",
@@ -1001,9 +1075,6 @@ async fn start_run(
         }
         None => None,
     };
-    // Refuse a start with no stored answer from a client below
-    // `TAMMA_BRAIN_MIN_DESKTOP_VERSION_START` (stored answers were already
-    // replayed above; a start whose stored answer is gone counts as new).
     client_version::check_start(&st, &headers)?;
     let waited = wait_pool(
         &st,
@@ -1013,12 +1084,6 @@ async fn start_run(
         deadline.as_ref().map(|Extension(d)| d),
     )
     .await?;
-    // Serialize concurrent callers with the same client_request_id within one
-    // gateway (e.g. a retry sent while the first waited for a closed pool) and
-    // always re-check the idempotency store under the lock so a peer that
-    // finished and freed the lock beforehand still replays. A contended
-    // duplicate re-checks auth and returns retryable 503 on cache miss rather
-    // than starting a second run on the cell.
     let (_inflight, contended) = match idem {
         Some((key, _)) => {
             let (g, c) =
@@ -1038,6 +1103,9 @@ async fn start_run(
                 return Ok(json_bytes(body, true));
             }
             IdemOutcome::Unavailable => return Err(store_unavailable().into()),
+            IdemOutcome::SeatErased => {
+                return Err(CoreError::Unauthorized("device has been revoked").into())
+            }
             IdemOutcome::Conflict => {
                 return Err(CoreError::Conflict(
                     "client_request_id reused with a different request",
@@ -1051,20 +1119,46 @@ async fn start_run(
             }
         }
     }
-    // Dummy-run harvesting detection.
     signal(&st, &seat, Signal::RunStarted, now)?;
     let resp = st
         .backend
         .start(ctx, &req, now)
         .await
         .inspect_err(|e| cell_failure(&st, e))?;
-    st.backend.note_heads(&resp.run_token, &[])?;
+    if !st.backend.note_heads(&resp.run_token, &[])? {
+        st.engine
+            .watermarker()
+            .forget_seat(&ctx.tenant_id, &ctx.seat_id);
+        return Err(CoreError::Unauthorized("device has been revoked").into());
+    }
     let body = encode(&resp)?;
     if let Some((key, fp)) = idem {
-        match st.idem.store(key, fp, body.clone(), now) {
+        let root_scope = *uuid::Uuid::parse_str(&resp.run_id)
+            .map_err(|e| CoreError::Internal(format!("invalid run_id: {e}")))?
+            .as_bytes();
+        let owner = tamma_brain_core::store::RunOwner {
+            tenant: &ctx.tenant_id,
+            seat: &ctx.seat_id,
+            root_scope,
+            is_root: true,
+        };
+        match st.idem.store_at_for_seat(
+            key,
+            fp,
+            body.clone(),
+            tamma_brain_core::store::PositionWrite::Keep,
+            owner,
+            now,
+        ) {
             IdemOutcome::Miss => {}
             IdemOutcome::Hit(existing) => return Ok(json_bytes(existing, true)),
             IdemOutcome::Unavailable => return Err(store_unavailable().into()),
+            IdemOutcome::SeatErased => {
+                st.engine
+                    .watermarker()
+                    .forget_seat(&ctx.tenant_id, &ctx.seat_id);
+                return Err(CoreError::Unauthorized("device has been revoked").into());
+            }
             IdemOutcome::Conflict => {
                 return Err(CoreError::Conflict(
                     "client_request_id reused with a different request",
@@ -1073,22 +1167,132 @@ async fn start_run(
             }
         }
     }
-    st.metrics.run_started(ctx.test_seat);
-    st.audit(AuditEvent {
-        test_seat: ctx.test_seat,
-        run_id: Some(resp.run_id.clone()),
-        step_seq: Some(resp.directive.step_seq),
-        stage_id: Some(resp.directive.stage_id.clone()),
-        watermark_id: Some(resp.directive.watermark_id.clone()),
-        ..event(
-            AuditKind::RunStarted,
-            &ctx.tenant_id,
-            &ctx.seat_id,
-            now,
-            "run_started",
-        )
-    });
+    record_run_started(
+        &st,
+        ctx,
+        &resp.run_id,
+        Some(resp.directive.step_seq),
+        Some(resp.directive.stage_id.clone()),
+        Some(resp.directive.watermark_id.clone()),
+        now,
+    );
     Ok(json_bytes(body, false))
+}
+
+async fn start_run(
+    State(st): State<AppState>,
+    auth: WaitAuthed,
+    deadline: Option<Extension<WaitDeadline>>,
+    headers: HeaderMap,
+    WireJson(mut req): WireJson<StartRunRequest>,
+) -> Result<Response, ApiError> {
+    // When `TAMMA_BRAIN_STABLE_STARTS` is off for this pool (or no
+    // `client_request_id` is supplied), run the legacy start path unchanged.
+    if !st.stable_starts_on(auth.ctx.pool) || req.client_request_id.is_none() {
+        return start_run_legacy(st, auth, deadline, headers, req).await;
+    }
+
+    let ctx = &auth.ctx;
+    let mut now = st.now();
+    let seat = ctx.seat_key();
+    let start_fp = start_request_hash(&req)?;
+    negotiate(&headers, &mut req)?;
+    // Before any replay, limit or count.
+    tamma_brain_core::engine::require_current_client(&req)?;
+    let merged_caps: Vec<String> = req.capabilities.clone().unwrap_or_default();
+    let cid = req.client_request_id.clone().expect("checked above");
+    if cid.is_empty() || cid.len() > 128 {
+        return Err(CoreError::BadRequest("invalid client_request_id".into()).into());
+    }
+    let run_id = derive_start_run_id(ctx.pool, &ctx.tenant_id, &ctx.seat_id, &cid);
+
+    // Below start minimum -> send `only_existing: true` to the cell without
+    // recording a refusal metric yet; count and return 426 only if the cell
+    // answers `404 unknown_start`.
+    let only_existing = client_version::start_requires_existing(&st, &headers);
+
+    // Validate once before pool wait and cell call, keeping the compacted issue.
+    let issue = st.backend.validate_start_request(&req)?;
+
+    let waited = wait_pool(
+        &st,
+        ctx.pool,
+        PoolNeed::Active,
+        &seat,
+        deadline.as_ref().map(|Extension(d)| d),
+    )
+    .await?;
+    if waited {
+        now = st.now();
+        check_after_wait(&st, &auth, WaitTokenCheck::None, now)?;
+    }
+
+    // Check start limit before calling the cell; record only on `repeated: false`.
+    check_start_limit(&st, &seat, now)?;
+
+    let start_fut = st.backend.start_with_id(
+        ctx,
+        &req,
+        issue,
+        run_id,
+        start_fp,
+        only_existing,
+        &merged_caps,
+        now,
+    );
+    let outcome = match deadline.as_ref() {
+        Some(Extension(d)) => {
+            // Fire slightly before the outer 10 s route timeout so an uncertain
+            // cell/store wait returns retryable 503 rather than 408 (while a
+            // slow request body still hits the outer 408 before reaching here).
+            let inner = d
+                .current_deadline()
+                .checked_sub(std::time::Duration::from_millis(100))
+                .unwrap_or_else(|| d.current_deadline());
+            match tokio::time::timeout_at(inner, start_fut).await {
+                Ok(res) => res,
+                Err(_) => Err(CoreError::CellUnavailable {
+                    retry_after_ms: tamma_brain_core::cells::DEFAULT_CELL_RETRY_AFTER_MS,
+                }),
+            }
+        }
+        None => start_fut.await,
+    }
+    .inspect_err(|e| cell_failure(&st, e))?;
+    match outcome {
+        StartOutcome::UnknownStart => Err(client_version::record_start_refused(&st)),
+        StartOutcome::Ended => Err(CoreError::InstanceFinished.into()),
+        StartOutcome::OtherDevice { run_id, is_new } => {
+            if is_new {
+                let _ = st.anomaly.record(&seat, Signal::RunStarted, now);
+                record_run_started(&st, ctx, &run_id, None, None, None, now);
+            }
+            Err(CoreError::RunOwnedByOtherDevice { run_id }.into())
+        }
+        StartOutcome::AlreadyAdvanced { run_id, is_new } => {
+            if is_new {
+                let _ = st.anomaly.record(&seat, Signal::RunStarted, now);
+                record_run_started(&st, ctx, &run_id, None, None, None, now);
+            }
+            Err(CoreError::RunAlreadyAdvanced { run_id }.into())
+        }
+        StartOutcome::Started { response, is_new } => {
+            let body = encode(&response)?;
+            if is_new {
+                let _ = st.anomaly.record(&seat, Signal::RunStarted, now);
+                record_run_started(
+                    &st,
+                    ctx,
+                    &response.run_id,
+                    Some(response.directive.step_seq),
+                    Some(response.directive.stage_id.clone()),
+                    Some(response.directive.watermark_id.clone()),
+                    now,
+                );
+            }
+            Ok(json_bytes(body, false))
+        }
+    }
 }
 
 /// What a cell run's answered step does to its position.
@@ -1295,6 +1499,9 @@ async fn next_step(
     match cached {
         IdemOutcome::Hit(_) | IdemOutcome::Miss => {}
         IdemOutcome::Unavailable => return Err(store_unavailable().into()),
+        IdemOutcome::SeatErased => {
+            return Err(CoreError::Unauthorized("device has been revoked").into())
+        }
         IdemOutcome::Conflict => {
             signal(&st, &seat, Signal::OutOfOrder, now)?;
             return Err(CoreError::Conflict(tamma_brain_core::error::DIFFERENT_RECEIPT).into());
@@ -1346,6 +1553,9 @@ async fn next_step(
             return deliver(body, true, &workflow_id, &declared, opted_in);
         }
         IdemOutcome::Unavailable => return Err(store_unavailable().into()),
+        IdemOutcome::SeatErased => {
+            return Err(CoreError::Unauthorized("device has been revoked").into())
+        }
         IdemOutcome::Conflict => {
             signal(&st, &seat, Signal::OutOfOrder, now)?;
             return Err(CoreError::Conflict(tamma_brain_core::error::DIFFERENT_RECEIPT).into());
@@ -1377,9 +1587,16 @@ async fn next_step(
     if contended {
         return Err(inflight_retry_shortly());
     }
+    let root_scope = *claims.root_run_id().as_bytes();
+    let is_root = claims.parent_run_id.is_none();
     let run_id = claims.run_id.to_string();
     let is_cell = claims.cell.is_some();
-    let advanced = match st.backend.advance(ctx, claims, &req, &declared, now).await {
+    let stable_on = st.stable_starts_on(claims.pool);
+    let advanced = match st
+        .backend
+        .advance(ctx, claims, &req, &declared, now, stable_on)
+        .await
+    {
         Ok(a) => a,
         Err(e) => {
             cell_failure(&st, &e);
@@ -1396,9 +1613,21 @@ async fn next_step(
     let scope = key.scope;
     let own = !is_cell || advanced.stored.is_some() || note_heads(&st, &advanced.response)?;
     let position = child_position(&st, is_cell, &advanced, req.step_seq);
+    let owner = tamma_brain_core::store::RunOwner {
+        tenant: &ctx.tenant_id,
+        seat: &ctx.seat_id,
+        root_scope,
+        is_root,
+    };
     let written = st
         .idem
-        .store_at(key, fp, body.clone(), position.as_write(), now);
+        .store_at_for_seat(key, fp, body.clone(), position.as_write(), owner, now);
+    if matches!(written, IdemOutcome::SeatErased) {
+        st.engine
+            .watermarker()
+            .forget_seat(&ctx.tenant_id, &ctx.seat_id);
+        return Err(CoreError::Unauthorized("device has been revoked").into());
+    }
     if !own {
         // The run went on elsewhere while the cell had this receipt.
         return Err(CoreError::TokenReplaced.into());
@@ -1409,6 +1638,9 @@ async fn next_step(
             return deliver(existing, true, &workflow_id, &declared, opted_in)
         }
         IdemOutcome::Unavailable => return Err(store_unavailable().into()),
+        IdemOutcome::SeatErased => {
+            return Err(CoreError::Unauthorized("device has been revoked").into())
+        }
         IdemOutcome::Conflict => {
             return Err(CoreError::Conflict(tamma_brain_core::error::DIFFERENT_RECEIPT).into())
         }
@@ -1510,6 +1742,9 @@ async fn respond(
                     return deliver(body, true, &workflow_id, &declared, opted_in);
                 }
                 IdemOutcome::Unavailable => return Err(store_unavailable().into()),
+                IdemOutcome::SeatErased => {
+                    return Err(CoreError::Unauthorized("device has been revoked").into())
+                }
                 IdemOutcome::Conflict => {
                     cid_conflict = true;
                     None
@@ -1532,6 +1767,9 @@ async fn respond(
             return deliver(body, true, &workflow_id, &declared, opted_in);
         }
         IdemOutcome::Unavailable => return Err(store_unavailable().into()),
+        IdemOutcome::SeatErased => {
+            return Err(CoreError::Unauthorized("device has been revoked").into())
+        }
         IdemOutcome::Conflict => {
             wait_conflict = true;
         }
@@ -1613,6 +1851,9 @@ async fn respond(
                     return deliver(body, true, &workflow_id, &declared, opted_in);
                 }
                 IdemOutcome::Unavailable => return Err(store_unavailable().into()),
+                IdemOutcome::SeatErased => {
+                    return Err(CoreError::Unauthorized("device has been revoked").into())
+                }
                 IdemOutcome::Conflict => {
                     cid_conflict = true;
                 }
@@ -1625,6 +1866,9 @@ async fn respond(
                 return deliver(body, true, &workflow_id, &declared, opted_in);
             }
             IdemOutcome::Unavailable => return Err(store_unavailable().into()),
+            IdemOutcome::SeatErased => {
+                return Err(CoreError::Unauthorized("device has been revoked").into())
+            }
             IdemOutcome::Conflict => {
                 wait_conflict = true;
             }
@@ -1669,9 +1913,16 @@ async fn respond(
     if contended {
         return Err(inflight_retry_shortly());
     }
+    let root_scope = *claims.root_run_id().as_bytes();
+    let is_root = claims.parent_run_id.is_none();
     let run_id = claims.run_id.to_string();
     let is_cell = claims.cell.is_some();
-    let advanced = match st.backend.respond(ctx, claims, &req, &declared, now).await {
+    let stable_on = st.stable_starts_on(claims.pool);
+    let advanced = match st
+        .backend
+        .respond(ctx, claims, &req, &declared, now, stable_on)
+        .await
+    {
         Ok(a) => a,
         Err(e) => {
             cell_failure(&st, &e);
@@ -1703,9 +1954,21 @@ async fn respond(
             let scope = key.scope;
             let own = !is_cell || note_heads(&st, &advanced.response)?;
             let position = child_position(&st, is_cell, &advanced, step_seq);
-            let written = st
-                .idem
-                .store_at(key, fp, body.clone(), position.as_write(), now);
+            let owner = tamma_brain_core::store::RunOwner {
+                tenant: &ctx.tenant_id,
+                seat: &ctx.seat_id,
+                root_scope,
+                is_root,
+            };
+            let written =
+                st.idem
+                    .store_at_for_seat(key, fp, body.clone(), position.as_write(), owner, now);
+            if matches!(written, IdemOutcome::SeatErased) {
+                st.engine
+                    .watermarker()
+                    .forget_seat(&ctx.tenant_id, &ctx.seat_id);
+                return Err(CoreError::Unauthorized("device has been revoked").into());
+            }
             if !own {
                 return Err(CoreError::TokenReplaced.into());
             }
@@ -1715,6 +1978,9 @@ async fn respond(
                     return deliver(existing, true, &workflow_id, &declared, opted_in)
                 }
                 IdemOutcome::Unavailable => return Err(store_unavailable().into()),
+                IdemOutcome::SeatErased => {
+                    return Err(CoreError::Unauthorized("device has been revoked").into())
+                }
                 IdemOutcome::Conflict => {
                     return Err(CoreError::Conflict(
                         "a different response was already submitted for this wait",
@@ -1741,7 +2007,20 @@ async fn respond(
         // Two requests with one request id can both miss the cache: the
         // one whose write loses answers with what was stored.
         if let Some(cid_key) = cid_idem.filter(|_| !same_wait_handover) {
-            match st.idem.store(cid_key, fp, body.clone(), now) {
+            let owner = tamma_brain_core::store::RunOwner {
+                tenant: &ctx.tenant_id,
+                seat: &ctx.seat_id,
+                root_scope,
+                is_root,
+            };
+            match st.idem.store_at_for_seat(
+                cid_key,
+                fp,
+                body.clone(),
+                tamma_brain_core::store::PositionWrite::Keep,
+                owner,
+                now,
+            ) {
                 IdemOutcome::Miss => {}
                 IdemOutcome::Hit(stored) => {
                     st.metrics.idempotent_replay();
@@ -1754,6 +2033,9 @@ async fn respond(
                     .into())
                 }
                 IdemOutcome::Unavailable => return Err(store_unavailable().into()),
+                IdemOutcome::SeatErased => {
+                    return Err(CoreError::Unauthorized("device has been revoked").into())
+                }
             }
         }
     }
@@ -1982,9 +2264,10 @@ async fn continue_run(
         st.metrics.rate_limited();
         return Err(ApiError::rate_limited(ms));
     }
+    let stable_on = st.stable_starts_on(ctx.pool);
     let resp = st
         .backend
-        .continue_run(ctx, run_id, &declared, now)
+        .continue_run(ctx, run_id, &declared, now, stable_on)
         .await
         .inspect_err(|e| cell_failure(&st, e))?;
     if resp.outcome == ContinueRunOutcome::Continued {
@@ -2050,9 +2333,10 @@ async fn cancel_run(
     }
     let run_id = claims.run_id.to_string();
     let step_seq = claims.step_seq;
+    let stable_on = st.stable_starts_on(claims.pool);
     let advanced = st
         .backend
-        .cancel(ctx, claims, now)
+        .cancel(ctx, claims, now, stable_on)
         .await
         .inspect_err(|e| cell_failure(&st, e))?;
     // The run's position went with its terminal record (or stays until a

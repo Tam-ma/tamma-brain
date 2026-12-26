@@ -56,6 +56,9 @@ const PLAINTEXT_VERSION_V6: u8 = 6;
 /// v7 refuse it; no Full flow runs children until every replica reads v7,
 /// so a rolling deploy never meets one on an old pod.
 const PLAINTEXT_VERSION_V7: u8 = 7;
+/// v7 plus an optional 16-byte `root_run_id` trailer when `depth >= 2`
+/// (so grandchildren and deeper runs always know their root run id).
+const PLAINTEXT_VERSION_V8: u8 = 8;
 /// Trailing flags byte in v5 plaintext: bit 0 = `optional_max_turns`, bit 1 = `protocol_v3`.
 const V5_FLAG_OPTIONAL_MAX_TURNS: u8 = 0x01;
 const V5_FLAG_PROTOCOL_V3: u8 = 0x02;
@@ -183,6 +186,9 @@ pub struct RunClaims {
     pub prev_receipt_hash: [u8; 32],
     /// Parent run for sub-workflow children.
     pub parent_run_id: Option<Uuid>,
+    /// Root run id for nested children (`depth >= 2`), so every run in a tree
+    /// maps to its root without extra lookups. `None` for depth 0 and 1.
+    pub root_run_id: Option<Uuid>,
     /// 0 for root runs; bounded by `MAX_WORKFLOW_DEPTH`.
     pub depth: u8,
     /// Children awaiting fan-in at the current (fan-out) stage.
@@ -279,6 +285,14 @@ impl RunClaims {
 
     pub fn is_v3(&self) -> bool {
         self.protocol_v3
+    }
+
+    /// The root run id for this run (self for roots, `parent_run_id` for
+    /// depth-1 children, or the explicit `root_run_id` for deeper children).
+    pub fn root_run_id(&self) -> Uuid {
+        self.root_run_id
+            .or(self.parent_run_id)
+            .unwrap_or(self.run_id)
     }
 
     /// True when this non-terminal run opted into `approval_changes`.
@@ -588,17 +602,19 @@ fn encode_claims(c: &RunClaims) -> Vec<u8> {
     let needs_v4 = c.total_steps > u16::MAX as u32;
     // Only a full, matching list: anything else would pair a child with
     // another child's instance.
+    let needs_v8 = c.root_run_id.is_some();
     let needs_v7 = !c.pending_child_instances.is_empty()
         && c.pending_child_instances.len() == c.pending_children.len()
         && c.pending_child_spawns.len() == c.pending_children.len()
         && c.pending_children.len() <= MAX_PENDING_CHILDREN;
-    let needs_v6 = c.tracks_ran && !needs_v7;
+    let needs_v6 = c.tracks_ran && !needs_v7 && !needs_v8;
     let sealed = (c.sealed_capabilities << V5_SEALED_SHIFT) & V5_SEALED_MASK;
     let needs_v5 = c.optional_max_turns
         || c.protocol_v3
         || sealed != 0
         || needs_v6
         || needs_v7
+        || needs_v8
         || c.continued_at_ms != 0;
     if !needs_v4 && !needs_v5 && c.pending_wait.is_none() && c.user_decisions.is_empty() {
         w.0[0] = PLAINTEXT_VERSION_V2;
@@ -637,7 +653,9 @@ fn encode_claims(c: &RunClaims) -> Vec<u8> {
         w.str(d);
     }
     if needs_v4 || needs_v5 {
-        w.0[0] = if needs_v7 {
+        w.0[0] = if needs_v8 {
+            PLAINTEXT_VERSION_V8
+        } else if needs_v7 {
             PLAINTEXT_VERSION_V7
         } else if needs_v6 {
             PLAINTEXT_VERSION_V6
@@ -658,25 +676,33 @@ fn encode_claims(c: &RunClaims) -> Vec<u8> {
             if c.protocol_v3 {
                 v5 |= V5_FLAG_PROTOCOL_V3;
             }
-            if needs_v7 && c.tracks_ran {
+            if (needs_v7 || needs_v8) && c.tracks_ran {
                 v5 |= V5_FLAG_TRACKS_RAN;
             }
             w.u8(v5);
         }
-        if needs_v6 || (needs_v7 && c.tracks_ran) {
+        if needs_v6 || ((needs_v7 || needs_v8) && c.tracks_ran) {
             w.u64(c.ran_stages);
         }
-        if needs_v7 {
-            w.u8(c.pending_child_instances.len() as u8);
-            for i in &c.pending_child_instances {
+        if needs_v7 || needs_v8 {
+            let n = if needs_v7 {
+                c.pending_child_instances.len()
+            } else {
+                0
+            };
+            w.u8(n as u8);
+            for i in c.pending_child_instances.iter().take(n) {
                 w.str(i);
             }
-            for t in &c.pending_child_spawns {
+            for t in c.pending_child_spawns.iter().take(n) {
                 w.0.extend_from_slice(t);
             }
         }
         if c.continued_at_ms != 0 {
             w.u64(c.continued_at_ms);
+        }
+        if let Some(root) = c.root_run_id {
+            w.0.extend_from_slice(root.as_bytes());
         }
     }
     w.0
@@ -687,7 +713,8 @@ fn decode_claims(b: &[u8]) -> Option<RunClaims> {
     let version = r.u8()?;
     if !matches!(
         version,
-        PLAINTEXT_VERSION_V7
+        PLAINTEXT_VERSION_V8
+            | PLAINTEXT_VERSION_V7
             | PLAINTEXT_VERSION_V6
             | PLAINTEXT_VERSION_V5
             | PLAINTEXT_VERSION_V4
@@ -828,7 +855,7 @@ fn decode_claims(b: &[u8]) -> Option<RunClaims> {
         protocol_v3 = v5 & V5_FLAG_PROTOCOL_V3 != 0;
         sealed_capabilities = (v5 & V5_SEALED_MASK) >> V5_SEALED_SHIFT;
         continued = v5 & V5_FLAG_CONTINUED != 0;
-        if version == PLAINTEXT_VERSION_V7 {
+        if version >= PLAINTEXT_VERSION_V7 {
             tracks_ran = v5 & V5_FLAG_TRACKS_RAN != 0;
         }
     }
@@ -838,9 +865,9 @@ fn decode_claims(b: &[u8]) -> Option<RunClaims> {
     }
     let mut pending_child_instances = Vec::new();
     let mut pending_child_spawns = Vec::new();
-    if version == PLAINTEXT_VERSION_V7 {
+    if version >= PLAINTEXT_VERSION_V7 {
         let n = r.u8()? as usize;
-        if n == 0 || n != pending_children.len() {
+        if (version == PLAINTEXT_VERSION_V7 && n == 0) || (n > 0 && n != pending_children.len()) {
             return None;
         }
         for _ in 0..n {
@@ -854,6 +881,11 @@ fn decode_claims(b: &[u8]) -> Option<RunClaims> {
     if continued {
         continued_at_ms = r.u64()?;
     }
+    let root_run_id = if version >= PLAINTEXT_VERSION_V8 {
+        Some(Uuid::from_slice(r.take(16)?).ok()?)
+    } else {
+        None
+    };
     if !r.0.is_empty() {
         return None;
     }
@@ -873,6 +905,7 @@ fn decode_claims(b: &[u8]) -> Option<RunClaims> {
         flags,
         prev_receipt_hash,
         parent_run_id,
+        root_run_id,
         depth,
         pending_children,
         pending_child_instances,
@@ -921,6 +954,7 @@ mod tests {
             flags: 0,
             prev_receipt_hash: crate::util::sha256(&[b"genesis"]),
             parent_run_id: Some(Uuid::new_v4()),
+            root_run_id: None,
             depth: 1,
             pending_children: vec![Uuid::new_v4(), Uuid::new_v4()],
             pending_child_instances: Vec::new(),

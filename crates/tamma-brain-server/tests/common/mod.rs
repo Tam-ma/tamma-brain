@@ -77,6 +77,8 @@ pub struct Options {
     pub min_desktop_version_start: Option<PlainVersion>,
     /// First Tamma Desktop version that can pause a run for an update (`None` = off).
     pub desktop_pause_version: Option<PlainVersion>,
+    /// Cell pools with `TAMMA_BRAIN_STABLE_STARTS` enabled (`on`; default empty = all `off`).
+    pub stable_starts: std::collections::BTreeSet<tamma_brain_protocol::CellPool>,
     /// Closed-pool wait policy (off by default in the test harness so existing
     /// offline-cell tests return `503` immediately).
     pub closed_pool_wait: ClosedPoolWaitConfig,
@@ -128,6 +130,7 @@ impl Default for Options {
             min_desktop_version: None,
             min_desktop_version_start: None,
             desktop_pause_version: None,
+            stable_starts: std::collections::BTreeSet::new(),
             closed_pool_wait: ClosedPoolWaitConfig {
                 max_wait: std::time::Duration::ZERO,
                 ..ClosedPoolWaitConfig::default()
@@ -214,7 +217,9 @@ impl Harness {
         let idempotency: Arc<dyn IdempotencyStore> = match (&opts.idempotency, &opts.redis) {
             (Some(i), _) => i.clone(),
             (None, Some(r)) => r.idempotency.clone(),
-            (None, None) => Arc::new(InMemoryIdempotencyStore::new(15 * 60_000)),
+            (None, None) => {
+                Arc::new(InMemoryIdempotencyStore::new(15 * 60_000).with_devices(devices.clone()))
+            }
         };
         let (cell_settings, pools) = match opts.cell_settings {
             Some(s) => (s, None),
@@ -253,6 +258,7 @@ impl Harness {
             min_desktop_version: opts.min_desktop_version,
             min_desktop_version_start: opts.min_desktop_version_start,
             desktop_pause_version: opts.desktop_pause_version,
+            stable_starts: opts.stable_starts,
             closed_pool_wait: opts.closed_pool_wait,
         });
         let h = Self {

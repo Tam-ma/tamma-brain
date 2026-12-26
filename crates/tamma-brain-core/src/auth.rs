@@ -197,6 +197,12 @@ impl SeatVerifier {
         Ok(claims)
     }
 
+    /// Evicts any cached seat claims for `(tenant, seat)` on this replica.
+    pub fn forget_seat(&self, tenant: &str, seat: &str) {
+        self.cache
+            .retain(|_, c| !(c.tid == tenant && c.sub == seat));
+    }
+
     fn verify_uncached(&self, jwt: &str, now_ms: u64) -> CoreResult<SeatClaims> {
         const BAD: CoreError = CoreError::Unauthorized("invalid bearer");
         let mut parts = jwt.split('.');
@@ -280,6 +286,10 @@ pub trait DeviceRegistry: Send + Sync {
     /// [`SEAT_ERASE_GRACE_MS`] ago. Stores that expire them natively return 0.
     fn purge_erased(&self, _now_ms: u64) -> usize {
         0
+    }
+    /// Whether the seat currently has an active erasure marker.
+    fn seat_erased(&self, _tenant: &str, _seat: &str) -> bool {
+        false
     }
 }
 
@@ -462,6 +472,11 @@ impl DeviceRegistry for InMemoryDeviceRegistry {
             self.erased.remove(skey);
         }
         due.len()
+    }
+
+    fn seat_erased(&self, tenant: &str, seat: &str) -> bool {
+        self.revoked
+            .contains_key(&Self::key(tenant, seat, ERASED_SEAT_MARKER))
     }
 }
 

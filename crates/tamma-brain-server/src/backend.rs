@@ -45,7 +45,7 @@ use tamma_brain_protocol::{
         InternalStep, ERROR_SEAT_BUSY, HEADER_CELL_ID, HEADER_POOL, HEADER_SIG, HEADER_TENANT_ID,
         HEADER_TS, PATH_ACTIVE, PATH_CANCEL, PATH_CONTINUE, PATH_ERASE_SEAT, PATH_EVALUATE,
         PATH_EVENTS, PATH_NEXT_STEP, PATH_OPEN, PATH_ORC_DECIDE, PATH_RESPOND, PATH_START,
-        PATH_WORKFLOW_CATALOG,
+        PATH_START_ONCE, PATH_WORKFLOW_CATALOG,
     },
     is_sha256_hex, limits as L, receipt_result_ok,
     triage::{
@@ -923,6 +923,33 @@ struct CellErrorCodeBody {
     reason: Option<serde_json::Value>,
 }
 
+/// Reads a bounded error body for `PATH_START_ONCE` in `StableStartMode::On`,
+/// returning `Err(())` if the response stream is cut off or unreadable so the
+/// caller maps it to retryable `503`.
+async fn read_start_error_body(
+    resp: &mut reqwest::Response,
+) -> Result<Option<CellErrorCodeBody>, ()> {
+    let mut err_buf = Vec::new();
+    loop {
+        match resp.chunk().await {
+            Ok(Some(chunk)) => {
+                if err_buf.len() + chunk.len() > 4096 {
+                    return Err(());
+                }
+                err_buf.extend_from_slice(&chunk);
+            }
+            Ok(None) => break,
+            Err(_) => return Err(()),
+        }
+    }
+    if err_buf.is_empty() {
+        return Ok(None);
+    }
+    serde_json::from_slice::<CellErrorCodeBody>(&err_buf)
+        .map(Some)
+        .map_err(|_| ())
+}
+
 impl CellErrorCodeBody {
     /// Returns whichever of `code` or `error` is a valid identifier, preferring `code` so
     /// free-text `error` messages never mask a structured `code`.
@@ -1003,7 +1030,8 @@ fn workflow_not_available() -> CoreError {
 fn cell_conflict(body: Option<&CellErrorCodeBody>) -> CoreError {
     use tamma_brain_protocol::{
         CELL_CONFLICT_CODES, CELL_CONFLICT_INSTANCE_FINISHED, CELL_CONFLICT_NEEDS_NEWER_CELL,
-        CELL_CONFLICT_RUN_UNREADABLE, CELL_CONFLICT_WORKFLOW_NOT_AVAILABLE,
+        CELL_CONFLICT_RUN_REPLACED, CELL_CONFLICT_RUN_UNREADABLE,
+        CELL_CONFLICT_WORKFLOW_NOT_AVAILABLE,
     };
     let Some(code) = body.and_then(|b| CELL_CONFLICT_CODES.iter().find(|c| b.has_code(c)).copied())
     else {
@@ -1012,6 +1040,7 @@ fn cell_conflict(body: Option<&CellErrorCodeBody>) -> CoreError {
     match code {
         CELL_CONFLICT_WORKFLOW_NOT_AVAILABLE => workflow_not_available(),
         CELL_CONFLICT_INSTANCE_FINISHED => CoreError::InstanceFinished,
+        CELL_CONFLICT_RUN_REPLACED => CoreError::TokenReplaced,
         CELL_CONFLICT_RUN_UNREADABLE => CoreError::RunUnreadable {
             reason: body.and_then(CellErrorCodeBody::unreadable_reason),
         },
@@ -2447,6 +2476,86 @@ fn public_catalog(
     })
 }
 
+/// Domain-separated deterministic `run_id` for a `START` carrying a
+/// `client_request_id`.
+///
+/// Joins `(pool, tenant_id, seat_id, client_request_id)` with 4-byte big-endian
+/// length prefixes under a fixed domain label, hashes with SHA-256, and formats
+/// the first 16 bytes as a valid RFC 9562 v5 UUID. `device_id` is deliberately
+/// excluded so a repeated start from another device of the same seat resolves
+/// to the same run id and is refused with `409 run_owned_by_other_device`.
+pub fn derive_start_run_id(
+    pool: CellPool,
+    tenant_id: &str,
+    seat_id: &str,
+    client_request_id: &str,
+) -> Uuid {
+    let mut parts: Vec<&[u8]> = Vec::with_capacity(9);
+    let pool_s = pool.as_str();
+    let l0 = (pool_s.len() as u32).to_be_bytes();
+    let l1 = (tenant_id.len() as u32).to_be_bytes();
+    let l2 = (seat_id.len() as u32).to_be_bytes();
+    let l3 = (client_request_id.len() as u32).to_be_bytes();
+    parts.push(b"tamma-brain:start-run-id:v1");
+    parts.push(&l0);
+    parts.push(pool_s.as_bytes());
+    parts.push(&l1);
+    parts.push(tenant_id.as_bytes());
+    parts.push(&l2);
+    parts.push(seat_id.as_bytes());
+    parts.push(&l3);
+    parts.push(client_request_id.as_bytes());
+    let digest = sha256(&parts);
+    let mut bytes = [0u8; 16];
+    bytes.copy_from_slice(&digest[..16]);
+    bytes[6] = (bytes[6] & 0x0f) | 0x50;
+    bytes[8] = (bytes[8] & 0x3f) | 0x80;
+    Uuid::from_bytes(bytes)
+}
+
+/// Opaque tag for a `device_id` sent to the cell's start ledger (never the raw
+/// `device_id`).
+pub fn start_device_tag(device_id: &str) -> String {
+    hex::encode(sha256(&[
+        b"tamma-brain:start-device:v1\0",
+        device_id.as_bytes(),
+    ]))
+}
+
+fn map_uncertain_start_err(e: CoreError) -> CoreError {
+    match e {
+        CoreError::CellUpstream(_) | CoreError::UnknownCallType(_) => unavailable(),
+        other => other,
+    }
+}
+
+/// Outcome of calling `ElsaCellBackend::start_with_id` on `PATH_START_ONCE`.
+pub enum StartOutcome {
+    /// Step 1 `Execute` directive ready for this device.
+    Started {
+        response: Box<StartRunResponse>,
+        is_new: bool,
+    },
+    /// Run already moved past its first directive, or its first directive is
+    /// `AwaitHuman` / `SpawnSubWorkflows`.
+    AlreadyAdvanced { run_id: String, is_new: bool },
+    /// Run belongs to another device of the same seat.
+    OtherDevice { run_id: String, is_new: bool },
+    /// Run ended, was cancelled, or was pruned on the cell.
+    Ended,
+    /// Sent `only_existing: true` and the cell reported `404 unknown_start`.
+    UnknownStart,
+}
+
+enum CellStartReply {
+    Directive(Box<InternalCellDirectiveResponse>),
+    AlreadyAdvanced,
+    OtherDevice,
+    UnknownStart,
+    Mismatch,
+    Ended,
+}
+
 impl ElsaCellBackend {
     /// Total run TTL (ms) enforced for client-suspended resumes and completion proofs.
     pub fn run_ttl_ms(&self) -> u64 {
@@ -2475,7 +2584,185 @@ impl ElsaCellBackend {
         .ok_or_else(|| CoreError::Internal("no service key configured for cell pool".into()))
     }
 
-    /// Signed POST to a cell, with bounded body read and clean error mapping.
+    /// Signed POST to `PATH_START_ONCE` when `TAMMA_BRAIN_STABLE_STARTS` is
+    /// enabled for this pool. Uses the shared logging and decode path; maps
+    /// uncertain outcomes (5xx, timeout, cut-off, undecodable) to retryable
+    /// `503` while keeping `429` as `429`.
+    async fn call_start(
+        &self,
+        cell: &CellInfo,
+        expected_pool: CellPool,
+        tenant_id: &str,
+        body: &InternalCellStartRequest,
+        now_ms: u64,
+    ) -> CoreResult<CellStartReply> {
+        if cell.pool != expected_pool {
+            return Err(CoreError::PoolMismatch);
+        }
+        let bytes = serde_json::to_vec(body).map_err(|e| CoreError::Internal(e.to_string()))?;
+        let mut resp = match self
+            .send(cell, PATH_START_ONCE, tenant_id, bytes, now_ms, None)
+            .await
+        {
+            Ok(r) => r,
+            Err(CoreError::CellUpstream(_)) | Err(CoreError::UnknownCallType(_)) => {
+                return Err(unavailable());
+            }
+            Err(e) => return Err(e),
+        };
+        let status = resp.status().as_u16();
+        match status {
+            200..=299 => {
+                let buf = match self
+                    .read_body_max(resp, self.s.max_response_bytes)
+                    .await
+                    .inspect_err(|e| log_unread_body(cell, PATH_START_ONCE, status, e))
+                {
+                    Ok(b) => b,
+                    Err(_) => return Err(unavailable()),
+                };
+                if tamma_brain_protocol::refuse_duplicate_keys(&buf)
+                    == Err(tamma_brain_protocol::ERROR_DUPLICATE_KEY)
+                {
+                    tracing::warn!(
+                        cell_id = %cell.cell_id,
+                        endpoint = PATH_START_ONCE,
+                        status,
+                        body_bytes = buf.len(),
+                        decode_kind = "duplicate_key",
+                        "elsa cell response did not decode"
+                    );
+                    return Err(unavailable());
+                }
+                let directive = match decode_body::<InternalCellDirectiveResponse>(
+                    cell,
+                    PATH_START_ONCE,
+                    status,
+                    &buf,
+                ) {
+                    Ok(d) => d,
+                    Err(_) => return Err(unavailable()),
+                };
+                Ok(CellStartReply::Directive(Box::new(directive)))
+            }
+            400 => {
+                let detail = read_start_error_body(&mut resp)
+                    .await
+                    .map_err(|_| unavailable())?
+                    .and_then(CellErrorCodeBody::valid_code)
+                    .unwrap_or_else(|| "rejected by workflow cell".into());
+                Err(CoreError::BadRequest(detail))
+            }
+            404 => {
+                let err_body = read_start_error_body(&mut resp)
+                    .await
+                    .map_err(|_| unavailable())?;
+                if body.only_existing == Some(true)
+                    && err_body
+                        .as_ref()
+                        .is_some_and(|b| b.has_code("unknown_start"))
+                {
+                    return Ok(CellStartReply::UnknownStart);
+                }
+                if err_body
+                    .as_ref()
+                    .is_some_and(|b| b.has_code("workflow_not_found"))
+                {
+                    return Err(CoreError::NotFound("workflow".into()));
+                }
+                // Route missing on an older cell (or unrecognized 404): nothing
+                // was created, answer retryable 503.
+                tracing::warn!(
+                    cell_id = %cell.cell_id,
+                    endpoint = PATH_START_ONCE,
+                    status,
+                    "elsa cell unavailable"
+                );
+                Err(unavailable())
+            }
+            409 => {
+                let err_body = read_start_error_body(&mut resp)
+                    .await
+                    .map_err(|_| unavailable())?;
+                if let Some(ref b) = err_body {
+                    if b.has_code("start_request_mismatch") {
+                        return Ok(CellStartReply::Mismatch);
+                    }
+                    if b.has_code("instance_finished") {
+                        return Ok(CellStartReply::Ended);
+                    }
+                    if b.has_code("run_owned_by_other_device") {
+                        return Ok(CellStartReply::OtherDevice);
+                    }
+                    if b.has_code("run_already_advanced") {
+                        return Ok(CellStartReply::AlreadyAdvanced);
+                    }
+                    return Err(cell_conflict(Some(b)));
+                }
+                Err(cell_conflict(None))
+            }
+            410 => Err(CoreError::VersionRetired),
+            422 => {
+                if read_start_error_body(&mut resp)
+                    .await
+                    .map_err(|_| unavailable())?
+                    .is_some_and(|b| b.has_code(CELL_ERROR_CLIENT_UPDATE_REQUIRED))
+                {
+                    return Err(CoreError::CellClientUpdateRequired);
+                }
+                Err(CoreError::UnsupportedInPool)
+            }
+            429 => {
+                let retry_after_ms = resp
+                    .headers()
+                    .get(reqwest::header::RETRY_AFTER)
+                    .and_then(|v| v.to_str().ok())
+                    .and_then(|s| s.parse::<u64>().ok())
+                    .map(|s| s.saturating_mul(1_000))
+                    .unwrap_or(tamma_brain_core::cells::DEFAULT_CELL_RETRY_AFTER_MS);
+                Err(CoreError::RateLimited { retry_after_ms })
+            }
+            503 => {
+                let err_body = read_start_error_body(&mut resp).await.ok().flatten();
+                let subflow = err_body
+                    .as_ref()
+                    .is_some_and(|b| b.has_code(CELL_ERROR_SUBFLOW_UNAVAILABLE));
+                let known = err_body
+                    .as_ref()
+                    .filter(|b| subflow || b.has_code(CELL_ERROR_FLOW_UNAVAILABLE))
+                    .map(CellErrorCodeBody::flow_reason);
+                let reason = known.map(|r| r.unwrap_or("other"));
+                if let Some(reason) = reason.filter(|r| CELL_FLOW_REASONS_NOT_AVAILABLE.contains(r))
+                {
+                    tracing::warn!(
+                        cell_id = %cell.cell_id,
+                        endpoint = PATH_START_ONCE,
+                        status,
+                        reason,
+                        "elsa cell has no version of the flow"
+                    );
+                } else {
+                    tracing::warn!(cell_id = %cell.cell_id, status, reason, "elsa cell unavailable");
+                }
+                Err(unavailable())
+            }
+            502 | 504 => {
+                tracing::warn!(cell_id = %cell.cell_id, status, "elsa cell unavailable");
+                Err(unavailable())
+            }
+            _ => {
+                tracing::warn!(
+                    cell_id = %cell.cell_id,
+                    endpoint = PATH_START_ONCE,
+                    status,
+                    body_bytes = resp.content_length(),
+                    "elsa cell error status"
+                );
+                Err(unavailable())
+            }
+        }
+    }
+
     async fn call<Req: Serialize, Resp: DeserializeOwned + schemars::JsonSchema>(
         &self,
         cell: &CellInfo,
@@ -2917,6 +3204,17 @@ impl ElsaCellBackend {
         if let Some(record) = self.positions.terminal(&scope).map_err(|_| store_retry())? {
             return stored_answer(record);
         }
+        // Only fill in a missing terminal record while the run still has an
+        // open head; once both head and terminal are gone (for example after
+        // the 7-day retention), the run is already over for the gateway.
+        if self
+            .positions
+            .head(&scope)
+            .map_err(|_| store_retry())?
+            .is_none()
+        {
+            return Err(CoreError::InstanceFinished);
+        }
         let mark = self
             .positions
             .run_mark(&scope, now_ms)
@@ -2951,14 +3249,29 @@ impl ElsaCellBackend {
             .ok_or(CoreError::Conflict("step sequence limit reached"))?;
         next.issued_at_ms = now_ms;
         next.flags &= !FLAG_AWAITING_HUMAN;
-        let adv = self.apply_inner(next, resp, now_ms, allow_budget_halt, false)?;
+        let (tenant, seat, root_scope, is_root) = (
+            next.tenant_id.clone(),
+            next.seat_id.clone(),
+            *next.root_run_id().as_bytes(),
+            next.parent_run_id.is_none(),
+        );
+        let adv = self.apply_inner(next, resp, now_ms, allow_budget_halt, false, true)?;
         let body: Arc<[u8]> = serde_json::to_vec(&adv.response)
             .map_err(|e| CoreError::Internal(e.to_string()))?
             .into();
-        let won = self
+        let owner = tamma_brain_core::store::RunOwner {
+            tenant: &tenant,
+            seat: &seat,
+            root_scope,
+            is_root,
+        };
+        let Some(won) = self
             .positions
-            .claim_terminal(&scope, body.clone())
-            .map_err(|_| store_retry())?;
+            .claim_terminal_for_seat(&scope, body.clone(), owner, now_ms)
+            .map_err(|_| store_retry())?
+        else {
+            return Err(CoreError::Unauthorized("device has been revoked"));
+        };
         // Only a run that is not over can go on; the record says that anyway.
         let _ = self.positions.head_drop(&scope);
         if won == body {
@@ -3008,6 +3321,7 @@ impl ElsaCellBackend {
         ctx: &AuthContext,
         claims: &RunClaims,
         now_ms: u64,
+        stable_on: bool,
     ) -> CoreResult<Advanced> {
         match self.recorded_ending(claims) {
             Err(CoreError::InstanceFinished) => {}
@@ -3029,6 +3343,7 @@ impl ElsaCellBackend {
             expired: false,
             capabilities: None,
             approval_changes: None,
+            owner_since: stable_on.then_some(claims.continued_at_ms),
         };
         let resp: InternalCellDirectiveResponse = self
             .call(
@@ -3087,6 +3402,43 @@ impl ElsaCellBackend {
         })
     }
 
+    /// Validates a step without registering a watermark attribution; used only
+    /// when sealing heads for a non-execute start response that returns
+    /// `409 run_already_advanced` and discards the step directive.
+    fn directive_unattributed(
+        &self,
+        claims: &RunClaims,
+        step: &InternalStep,
+    ) -> CoreResult<StepDirective> {
+        validate_step(step)?;
+        let checks: Vec<String> = step
+            .acceptance_checks
+            .iter()
+            .map(|c| sanitize_line(c, MAX_CHECK_CHARS))
+            .collect();
+        Ok(StepDirective {
+            step_id: derive_step_id(claims, &step.stage_id),
+            step_seq: claims.step_seq,
+            stage_id: step.stage_id.clone(),
+            role: step.role,
+            recommended_tier: step.recommended_tier,
+            compiled_brief: sanitize_text(&step.brief, MAX_BRIEF_CHARS),
+            acceptance_checks: checks,
+            exact_calls: step.exact_calls.clone(),
+            max_retries: step.max_retries,
+            expires_at_ms: claims.expires_at_ms,
+            pack_version: claims.pack_version.clone(),
+            workflow_version: claims.workflow_version.clone(),
+            watermark_id: String::new(),
+            directive_hash: String::new(),
+            output_schema: step.output_schema.clone(),
+            review_vote: step.review_vote,
+            labels: step.labels.clone(),
+            reads_stages: step.reads_stages.clone(),
+            extras: step.extras.clone(),
+        })
+    }
+
     /// Turn a cell decision into a client decision + sealed cursor, echoing
     /// the run's `run_context`.
     fn apply(
@@ -3095,7 +3447,7 @@ impl ElsaCellBackend {
         resp: InternalCellDirectiveResponse,
         now_ms: u64,
     ) -> CoreResult<Advanced> {
-        self.apply_inner(next, resp, now_ms, false, false)
+        self.apply_inner(next, resp, now_ms, false, false, true)
     }
 
     fn apply_inner(
@@ -3105,11 +3457,19 @@ impl ElsaCellBackend {
         now_ms: u64,
         allow_budget_halt: bool,
         goes_on: bool,
+        record_watermark: bool,
     ) -> CoreResult<Advanced> {
         // run_context is a v2 field: a v1 client never sees it.
         let run_context = bounded_context(resp.run_context.take()).filter(|_| next.is_v2());
         let accepted = accepted_open_findings(&mut resp);
-        let mut adv = self.apply_decision(next, resp, now_ms, allow_budget_halt, goes_on)?;
+        let mut adv = self.apply_decision(
+            next,
+            resp,
+            now_ms,
+            allow_budget_halt,
+            goes_on,
+            record_watermark,
+        )?;
         adv.response.run_context = run_context;
         adv.response.accepted_open_findings = accepted;
         Ok(adv)
@@ -3122,6 +3482,7 @@ impl ElsaCellBackend {
         now_ms: u64,
         allow_budget_halt: bool,
         goes_on: bool,
+        record_watermark: bool,
     ) -> CoreResult<Advanced> {
         validate_envelope(&resp)?;
         // The run stays pinned to its original versions.
@@ -3154,7 +3515,11 @@ impl ElsaCellBackend {
                     stage_id: step.stage_id.clone(),
                 });
                 next.expires_at_ms = self.expiry(&next, now_ms);
-                let directive = self.directive(&next, &step, now_ms)?;
+                let directive = if record_watermark {
+                    self.directive(&next, &step, now_ms)?
+                } else {
+                    self.directive_unattributed(&next, &step)?
+                };
                 let wm = directive.watermark_id.clone();
                 let stage = directive.stage_id.clone();
                 Ok(Advanced {
@@ -3166,7 +3531,11 @@ impl ElsaCellBackend {
                         decision: Decision::Execute(directive),
                     },
                     next_stage_id: Some(stage),
-                    watermark_ids: vec![wm],
+                    watermark_ids: if record_watermark {
+                        vec![wm]
+                    } else {
+                        Vec::new()
+                    },
                     stored: None,
                 })
             }
@@ -3381,6 +3750,7 @@ impl ElsaCellBackend {
                 },
                 now_ms,
                 goes_on,
+                record_watermark,
             ),
         }
     }
@@ -3401,6 +3771,7 @@ impl ElsaCellBackend {
         each: PerTarget,
         now_ms: u64,
         goes_on: bool,
+        record_watermark: bool,
     ) -> CoreResult<Advanced> {
         if !is_valid_id(&stage_id)
             || children.len() > MAX_PENDING_CHILDREN
@@ -3508,6 +3879,7 @@ impl ElsaCellBackend {
                     },
                 prev_receipt_hash: genesis_hash(&child_id),
                 parent_run_id: Some(parent.run_id),
+                root_run_id: (depth >= 2).then(|| parent.root_run_id()),
                 depth,
                 pending_children: Vec::new(),
                 pending_child_instances: Vec::new(),
@@ -3554,8 +3926,14 @@ impl ElsaCellBackend {
                 new_spawns.push((child_id, here));
             }
             child.expires_at_ms = self.expiry(&child, now_ms);
-            let directive = self.directive(&child, &ch.step, now_ms)?;
-            watermark_ids.push(directive.watermark_id.clone());
+            let directive = if record_watermark {
+                self.directive(&child, &ch.step, now_ms)?
+            } else {
+                self.directive_unattributed(&child, &ch.step)?
+            };
+            if record_watermark {
+                watermark_ids.push(directive.watermark_id.clone());
+            }
             out.push(SubWorkflowSpawn {
                 child_run_id: child_id.to_string(),
                 child_run_token: self.engine.tokens().seal(&child)?,
@@ -3675,20 +4053,16 @@ impl ElsaCellBackend {
         }
     }
 
-    pub async fn start(
-        &self,
-        ctx: &AuthContext,
-        req: &StartRunRequest,
-        now_ms: u64,
-    ) -> CoreResult<StartRunResponse> {
+    /// Validates a `StartRunRequest` before any cell is called and returns the
+    /// compacted issue context so the caller does not compact it twice.
+    pub fn validate_start_request(&self, req: &StartRunRequest) -> CoreResult<CompactIssue> {
         if !is_valid_id(&req.workflow_id) {
             return Err(CoreError::BadRequest("invalid workflow_id".into()));
         }
         require_current_client(req)?;
-        let (is_v2, is_v3, negotiated) = match req.protocol_version.as_deref() {
-            None | Some(PROTOCOL_VERSION) => (false, false, PROTOCOL_VERSION),
-            Some(PROTOCOL_VERSION_V2) => (true, false, PROTOCOL_VERSION_V2),
-            Some(PROTOCOL_VERSION_V3) => (true, true, PROTOCOL_VERSION_V3),
+        let is_v2 = match req.protocol_version.as_deref() {
+            None | Some(PROTOCOL_VERSION) => false,
+            Some(PROTOCOL_VERSION_V2 | PROTOCOL_VERSION_V3) => true,
             Some(_) => {
                 return Err(CoreError::BadRequest(
                     "protocol_version must be 'v1', 'v2', or 'v3'".into(),
@@ -3697,13 +4071,9 @@ impl ElsaCellBackend {
         };
         let issue = compact_issue(&req.issue)?;
         check_capabilities(req).map_err(|m| CoreError::BadRequest(m.into()))?;
-        // The cell's own bounds (`AreWellFormedInputs`); whether the flow
-        // declares them is the cell's to say (`missing_inputs`, …).
         if req.inputs.as_ref().is_some_and(|i| !inputs_ok(i)) {
             return Err(CoreError::BadRequest("invalid_inputs".into()));
         }
-        // Engine 22: a measured failure in the cell's shape. Whether the
-        // flow takes one, and whether something failed, is the cell's to say.
         if req.measured_failure.as_ref().is_some_and(|f| !f.is_valid()) {
             return Err(CoreError::BadRequest(
                 if req.workflow_id == DESKTOP_DEBUG_WORKFLOW_ID {
@@ -3729,12 +4099,32 @@ impl ElsaCellBackend {
                 return Err(CoreError::BadRequest("invalid run_context".into()));
             }
         }
-        // Strict pool isolation: placement only ever looks at ctx.pool.
+        Ok(issue)
+    }
+
+    /// Legacy `start` path used when `TAMMA_BRAIN_STABLE_STARTS` is off for
+    /// `ctx.pool` or when `client_request_id` is absent. Sends no new fields
+    /// and uses the shared `call` logging and decoding path directly.
+    pub async fn start(
+        &self,
+        ctx: &AuthContext,
+        req: &StartRunRequest,
+        now_ms: u64,
+    ) -> CoreResult<StartRunResponse> {
+        let issue = self.validate_start_request(req)?;
+        let (is_v2, is_v3, negotiated) = match req.protocol_version.as_deref() {
+            None | Some(PROTOCOL_VERSION) => (false, false, PROTOCOL_VERSION),
+            Some(PROTOCOL_VERSION_V2) => (true, false, PROTOCOL_VERSION_V2),
+            Some(PROTOCOL_VERSION_V3) => (true, true, PROTOCOL_VERSION_V3),
+            Some(_) => {
+                return Err(CoreError::BadRequest(
+                    "protocol_version must be 'v1', 'v2', or 'v3'".into(),
+                ))
+            }
+        };
         let cell = self.cells.assign_tenant(ctx.pool, &ctx.tenant_id)?;
         let run_id = Uuid::new_v4();
         let body = InternalCellStartRequest {
-            // Only the capabilities this gateway knows: one it does not
-            // may cover fields it would drop.
             capabilities: tamma_brain_protocol::known_capabilities(req.capabilities.as_deref()),
             run_context: req.run_context.clone(),
             run_id: run_id.to_string(),
@@ -3750,6 +4140,9 @@ impl ElsaCellBackend {
             protocol_version: Some(negotiated.into()),
             inputs: req.inputs.clone(),
             measured_failure: req.measured_failure.clone(),
+            start_hash: None,
+            start_device: None,
+            only_existing: None,
         };
         let resp: InternalCellDirectiveResponse = self
             .call(&cell, ctx.pool, PATH_START, &ctx.tenant_id, &body, now_ms)
@@ -3788,6 +4181,7 @@ impl ElsaCellBackend {
             },
             prev_receipt_hash: genesis_hash(&run_id),
             parent_run_id: None,
+            root_run_id: None,
             depth: 0,
             pending_children: Vec::new(),
             pending_child_instances: Vec::new(),
@@ -3811,8 +4205,6 @@ impl ElsaCellBackend {
             protocol_v3: is_v3,
             ran_stages: 0,
             tracks_ran: false,
-            // Only what reached the cell: a capability the start declared
-            // (body or header) that the gateway knows.
             continued_at_ms: 0,
             sealed_capabilities: tamma_brain_core::token::seal_capabilities(
                 req.capabilities.as_deref(),
@@ -3828,9 +4220,340 @@ impl ElsaCellBackend {
             workflow_version: claims.workflow_version.clone(),
             run_token: self.engine.tokens().seal(&claims)?,
             directive,
-            // As the cell says; left out when it does not.
             delivers_changes: resp.delivers_changes,
         })
+    }
+
+    /// Start path when `TAMMA_BRAIN_STABLE_STARTS` is `on` for `ctx.pool`:
+    /// calls `PATH_START_ONCE` with a derived `run_id`, translates the cell's
+    /// answer, and commits heads atomically via [`IdempotencyStore::head_commit_batch`].
+    #[allow(clippy::too_many_arguments)]
+    pub async fn start_with_id(
+        &self,
+        ctx: &AuthContext,
+        req: &StartRunRequest,
+        issue: CompactIssue,
+        run_id: Uuid,
+        start_hash: [u8; 32],
+        only_existing: bool,
+        merged_caps: &[String],
+        now_ms: u64,
+    ) -> CoreResult<StartOutcome> {
+        let req_negotiated = match req.protocol_version.as_deref() {
+            None | Some(PROTOCOL_VERSION) => PROTOCOL_VERSION,
+            Some(PROTOCOL_VERSION_V2) => PROTOCOL_VERSION_V2,
+            Some(PROTOCOL_VERSION_V3) => PROTOCOL_VERSION_V3,
+            Some(_) => {
+                return Err(CoreError::BadRequest(
+                    "protocol_version must be 'v1', 'v2', or 'v3'".into(),
+                ))
+            }
+        };
+        let scope = *run_id.as_bytes();
+        let cell = self.cells.assign_tenant(ctx.pool, &ctx.tenant_id)?;
+        let body = InternalCellStartRequest {
+            capabilities: tamma_brain_protocol::known_capabilities(req.capabilities.as_deref()),
+            run_context: req.run_context.clone(),
+            run_id: run_id.to_string(),
+            caller: caller(ctx),
+            workflow_id: req.workflow_id.clone(),
+            issue: IssueContext {
+                assumptions: client_assumptions(req.issue.assumptions.as_ref(), "start"),
+                title: issue.title.clone(),
+                summary: issue.summary.clone(),
+                labels: issue.labels.clone(),
+                language: issue.language.clone(),
+            },
+            protocol_version: Some(req_negotiated.into()),
+            inputs: req.inputs.clone(),
+            measured_failure: req.measured_failure.clone(),
+            start_hash: Some(hex::encode(start_hash)),
+            start_device: Some(start_device_tag(&ctx.device_id)),
+            only_existing: only_existing.then_some(true),
+        };
+        let reply = self
+            .call_start(&cell, ctx.pool, &ctx.tenant_id, &body, now_ms)
+            .await?;
+        match reply {
+            CellStartReply::UnknownStart => Ok(StartOutcome::UnknownStart),
+            CellStartReply::Mismatch => Err(CoreError::StartRequestMismatch),
+            CellStartReply::Ended => Ok(StartOutcome::Ended),
+            CellStartReply::OtherDevice => Ok(StartOutcome::OtherDevice {
+                run_id: run_id.to_string(),
+                is_new: false,
+            }),
+            CellStartReply::AlreadyAdvanced => Ok(StartOutcome::AlreadyAdvanced {
+                run_id: run_id.to_string(),
+                is_new: false,
+            }),
+            CellStartReply::Directive(resp) => {
+                validate_envelope(&resp).map_err(|_| unavailable())?;
+                let (Some(repeated), Some(capabilities), Some(protocol_version), Some(owner_since)) = (
+                    resp.repeated,
+                    resp.capabilities.as_ref(),
+                    resp.protocol_version.as_deref(),
+                    resp.owner_since,
+                ) else {
+                    tracing::warn!(
+                        cell_id = %cell.cell_id,
+                        endpoint = PATH_START_ONCE,
+                        "elsa cell start-once response missing required metadata fields"
+                    );
+                    return Err(unavailable());
+                };
+                let is_new = !repeated;
+                if is_ending(&resp.decision) {
+                    return Ok(StartOutcome::Ended);
+                }
+                let (is_v2, is_v3, negotiated) = match protocol_version {
+                    PROTOCOL_VERSION => (false, false, PROTOCOL_VERSION),
+                    PROTOCOL_VERSION_V2 => (true, false, PROTOCOL_VERSION_V2),
+                    PROTOCOL_VERSION_V3 => (true, true, PROTOCOL_VERSION_V3),
+                    _ => return Err(unavailable()),
+                };
+                let eff_caps = Some(capabilities.as_slice());
+                let base_flags = if is_v2 {
+                    FLAG_PROTOCOL_V2
+                        | if resp.approval_changes == Some(true) {
+                            FLAG_APPROVAL_CHANGES
+                        } else {
+                            0
+                        }
+                } else {
+                    0
+                };
+                let opt_max_turns =
+                    tamma_brain_protocol::client_accepts_optional_max_turns(eff_caps);
+                let sealed_caps = tamma_brain_core::token::seal_capabilities(eff_caps);
+                let owner = tamma_brain_core::store::RunOwner {
+                    tenant: &ctx.tenant_id,
+                    seat: &ctx.seat_id,
+                    root_scope: scope,
+                    is_root: true,
+                };
+
+                match &resp.decision {
+                    InternalCellDecision::Execute(step) => {
+                        let mut claims = RunClaims {
+                            run_id,
+                            tenant_id: ctx.tenant_id.clone(),
+                            seat_id: ctx.seat_id.clone(),
+                            device_id: ctx.device_id.clone(),
+                            workflow_id: req.workflow_id.clone(),
+                            workflow_version: resp.workflow_version.clone(),
+                            pack_version: resp.pack_version.clone(),
+                            stage_idx: 0,
+                            step_seq: 1,
+                            retry_count: 0,
+                            loop_count: 0,
+                            total_steps: 0,
+                            flags: base_flags
+                                | if is_v2 && step.extras.rework.is_some() {
+                                    FLAG_REWORK_STEP
+                                } else {
+                                    0
+                                },
+                            prev_receipt_hash: genesis_hash(&run_id),
+                            parent_run_id: None,
+                            root_run_id: None,
+                            depth: 0,
+                            pending_children: Vec::new(),
+                            pending_child_instances: Vec::new(),
+                            pending_child_spawns: Vec::new(),
+                            run_started_ms: now_ms,
+                            issued_at_ms: now_ms,
+                            expires_at_ms: 0,
+                            issue,
+                            pool: ctx.pool,
+                            cell_id: Some(cell.cell_id.clone()),
+                            cell: Some(CellCursor {
+                                elsa_instance_id: resp.elsa_instance_id.clone(),
+                                bookmark_token: resp.bookmark_token.clone(),
+                                stage_id: step.stage_id.clone(),
+                            }),
+                            pending_wait: None,
+                            user_decisions: Vec::new(),
+                            optional_max_turns: opt_max_turns,
+                            protocol_v3: is_v3,
+                            ran_stages: 0,
+                            tracks_ran: false,
+                            continued_at_ms: owner_since,
+                            sealed_capabilities: sealed_caps,
+                        };
+                        claims.expires_at_ms = self.expiry(&claims, now_ms);
+                        tamma_brain_core::engine::require_current_run(&claims)?;
+                        tamma_brain_core::engine::require_sealed_capabilities(
+                            &claims,
+                            merged_caps,
+                        )?;
+                        validate_step(step).map_err(map_uncertain_start_err)?;
+                        if let Some(lack) = tamma_brain_protocol::step_lacks(
+                            &step.extras,
+                            &step.exact_calls,
+                            Some(merged_caps),
+                        ) {
+                            return Err(CoreError::StepNeedsClientUpdate(match lack {
+                                tamma_brain_protocol::StepLack::Capability(c) => Some(c),
+                                tamma_brain_protocol::StepLack::UnknownParam { .. }
+                                | tamma_brain_protocol::StepLack::UnknownCall { .. } => None,
+                            }));
+                        }
+                        let head_token = self.kept(claims.clone())?;
+                        match self
+                            .positions
+                            .head_commit_batch(owner, owner_since, &[(scope, head_token.as_str())])
+                            .map_err(|_| unavailable())?
+                        {
+                            tamma_brain_core::store::HeadCommit::SeatErased => {
+                                return Err(CoreError::Unauthorized("device has been revoked"));
+                            }
+                            tamma_brain_core::store::HeadCommit::Committed => {}
+                            tamma_brain_core::store::HeadCommit::NewerExists(existing) => {
+                                let existing_claims = self
+                                    .engine
+                                    .tokens()
+                                    .open_unchecked_expiry(&existing.token)
+                                    .map_err(|_| unavailable())?;
+                                if existing_claims.device_id != ctx.device_id {
+                                    return Ok(StartOutcome::OtherDevice {
+                                        run_id: run_id.to_string(),
+                                        is_new,
+                                    });
+                                }
+                                return Err(CoreError::TokenReplaced);
+                            }
+                        }
+                        let directive = self
+                            .directive(&claims, step, now_ms)
+                            .map_err(map_uncertain_start_err)?;
+                        let run_token = self.engine.tokens().seal(&claims)?;
+                        Ok(StartOutcome::Started {
+                            response: Box::new(StartRunResponse {
+                                run_context: bounded_context(resp.run_context.clone())
+                                    .filter(|_| is_v2),
+                                protocol_version: negotiated.into(),
+                                run_id: run_id.to_string(),
+                                pack_version: claims.pack_version.clone(),
+                                workflow_version: claims.workflow_version.clone(),
+                                run_token,
+                                directive,
+                                delivers_changes: resp.delivers_changes,
+                            }),
+                            is_new,
+                        })
+                    }
+                    InternalCellDecision::AwaitHuman(_)
+                    | InternalCellDecision::SpawnSubWorkflows { .. } => {
+                        if !is_v2 {
+                            return Err(CoreError::BadRequest(
+                                "workflow requires protocol_version v2".into(),
+                            ));
+                        }
+                        let claims = RunClaims {
+                            run_id,
+                            tenant_id: ctx.tenant_id.clone(),
+                            seat_id: ctx.seat_id.clone(),
+                            device_id: ctx.device_id.clone(),
+                            workflow_id: req.workflow_id.clone(),
+                            workflow_version: resp.workflow_version.clone(),
+                            pack_version: resp.pack_version.clone(),
+                            stage_idx: 0,
+                            step_seq: 1,
+                            retry_count: 0,
+                            loop_count: 0,
+                            total_steps: 0,
+                            flags: base_flags,
+                            prev_receipt_hash: genesis_hash(&run_id),
+                            parent_run_id: None,
+                            root_run_id: None,
+                            depth: 0,
+                            pending_children: Vec::new(),
+                            pending_child_instances: Vec::new(),
+                            pending_child_spawns: Vec::new(),
+                            run_started_ms: now_ms,
+                            issued_at_ms: now_ms,
+                            expires_at_ms: 0,
+                            issue,
+                            pool: ctx.pool,
+                            cell_id: Some(cell.cell_id.clone()),
+                            cell: Some(CellCursor {
+                                elsa_instance_id: resp.elsa_instance_id.clone(),
+                                bookmark_token: resp.bookmark_token.clone(),
+                                stage_id: "start".to_string(),
+                            }),
+                            pending_wait: None,
+                            user_decisions: Vec::new(),
+                            optional_max_turns: opt_max_turns,
+                            protocol_v3: is_v3,
+                            ran_stages: 0,
+                            tracks_ran: false,
+                            continued_at_ms: owner_since,
+                            sealed_capabilities: sealed_caps,
+                        };
+                        tamma_brain_core::engine::require_current_run(&claims)?;
+                        tamma_brain_core::engine::require_sealed_capabilities(
+                            &claims,
+                            merged_caps,
+                        )?;
+                        let adv = self
+                            .apply_inner(claims, *resp, now_ms, false, false, false)
+                            .map_err(map_uncertain_start_err)?;
+                        crate::routes::refuse_lacking(
+                            &adv.response,
+                            &req.workflow_id,
+                            merged_caps,
+                        )?;
+                        let adv_claims = self
+                            .engine
+                            .tokens()
+                            .open_unchecked_expiry(&adv.response.run_token)?;
+                        let mut batch_owned: Vec<([u8; 16], String)> = Vec::new();
+                        batch_owned.push((scope, self.kept(adv_claims)?));
+                        if let Decision::SpawnSubWorkflows(s) = &adv.response.decision {
+                            for child in &s.children {
+                                let child_claims = self
+                                    .engine
+                                    .tokens()
+                                    .open_unchecked_expiry(&child.child_run_token)?;
+                                let cscope = *child_claims.run_id.as_bytes();
+                                batch_owned.push((cscope, self.kept(child_claims)?));
+                            }
+                        }
+                        let batch_refs: Vec<([u8; 16], &str)> =
+                            batch_owned.iter().map(|(s, t)| (*s, t.as_str())).collect();
+                        match self
+                            .positions
+                            .head_commit_batch(owner, owner_since, &batch_refs)
+                            .map_err(|_| unavailable())?
+                        {
+                            tamma_brain_core::store::HeadCommit::SeatErased => {
+                                return Err(CoreError::Unauthorized("device has been revoked"));
+                            }
+                            tamma_brain_core::store::HeadCommit::Committed => {}
+                            tamma_brain_core::store::HeadCommit::NewerExists(existing) => {
+                                let existing_claims = self
+                                    .engine
+                                    .tokens()
+                                    .open_unchecked_expiry(&existing.token)
+                                    .map_err(|_| unavailable())?;
+                                if existing_claims.device_id != ctx.device_id {
+                                    return Ok(StartOutcome::OtherDevice {
+                                        run_id: run_id.to_string(),
+                                        is_new,
+                                    });
+                                }
+                                return Err(CoreError::TokenReplaced);
+                            }
+                        }
+                        Ok(StartOutcome::AlreadyAdvanced {
+                            run_id: run_id.to_string(),
+                            is_new,
+                        })
+                    }
+                    _ => Ok(StartOutcome::Ended),
+                }
+            }
+        }
     }
 
     /// The workflows a start from this client could pin, from the cell a
@@ -3892,6 +4615,7 @@ impl ElsaCellBackend {
         req: &NextStepRequest,
         declared: &[String],
         now_ms: u64,
+        stable_on: bool,
     ) -> CoreResult<Advanced> {
         if claims.is_terminal() {
             return Err(CoreError::Conflict("run already finished"));
@@ -3970,6 +4694,7 @@ impl ElsaCellBackend {
             children,
             capabilities: capabilities_for_cell(&claims, declared),
             approval_changes: says_approval_changes(declared),
+            owner_since: stable_on.then_some(claims.continued_at_ms),
         };
         let resp: CoreResult<InternalCellDirectiveResponse> = self
             .call(
@@ -3984,7 +4709,9 @@ impl ElsaCellBackend {
         // The run had already ended (`409 instance_finished`): the receipt
         // gets that ending, never a proof built on it.
         let resp = match resp {
-            Err(CoreError::InstanceFinished) => return self.ended(ctx, &claims, now_ms).await,
+            Err(CoreError::InstanceFinished) => {
+                return self.ended(ctx, &claims, now_ms, stable_on).await
+            }
             // It may have ended too: the run's recorded ending, if it has one.
             Err(e) if left_for_another_cell(&e) => return self.recorded_ending_or(&claims, e),
             r => r?,
@@ -4013,6 +4740,7 @@ impl ElsaCellBackend {
         req: &RespondRequest,
         declared: &[String],
         now_ms: u64,
+        stable_on: bool,
     ) -> CoreResult<Advanced> {
         if claims.is_terminal() {
             return Err(CoreError::Conflict("run already finished"));
@@ -4049,7 +4777,7 @@ impl ElsaCellBackend {
             }
             if claims.is_awaiting_human() {
                 return self
-                    .resume_at_wait(ctx, claims, req, declared, now_ms)
+                    .resume_at_wait(ctx, claims, req, declared, now_ms, stable_on)
                     .await;
             }
             // Never expire a suspended or interrupted run (e.g. while all
@@ -4130,6 +4858,7 @@ impl ElsaCellBackend {
             expired,
             capabilities: sent.clone(),
             approval_changes: says_approval_changes(declared),
+            owner_since: stable_on.then_some(claims.continued_at_ms),
         };
         let resp: CoreResult<InternalCellDirectiveResponse> = self
             .call(
@@ -4242,13 +4971,14 @@ impl ElsaCellBackend {
         req: &RespondRequest,
         declared: &[String],
         now_ms: u64,
+        stable_on: bool,
     ) -> CoreResult<Advanced> {
         match self.recorded_ending(&claims) {
             Err(CoreError::InstanceFinished) => {}
             r => return r,
         }
         match self
-            .left_the_wait(ctx, &claims, req, declared, now_ms)
+            .left_the_wait(ctx, &claims, req, declared, now_ms, stable_on)
             .await
         {
             Ok(Some(ended)) => return Ok(ended),
@@ -4294,6 +5024,7 @@ impl ElsaCellBackend {
         req: &RespondRequest,
         declared: &[String],
         now_ms: u64,
+        stable_on: bool,
     ) -> CoreResult<Option<Advanced>> {
         let (cell, cursor) = self.pinned_cell(claims)?;
         let sent = capabilities_for_cell(claims, declared);
@@ -4312,6 +5043,7 @@ impl ElsaCellBackend {
             expired: false,
             capabilities: sent.clone(),
             approval_changes: says_approval_changes(declared),
+            owner_since: stable_on.then_some(claims.continued_at_ms),
         };
         let resp: CoreResult<InternalCellDirectiveResponse> = self
             .call(
@@ -4644,6 +5376,7 @@ impl ElsaCellBackend {
             run_id: run_id.to_string(),
             caller: caller(ctx),
             elsa_instance_id: None,
+            owner_since: None,
         };
         let cells = self.cells_of(ctx.pool);
         if cells.is_empty() {
@@ -4730,9 +5463,21 @@ impl ElsaCellBackend {
             let claims = self.engine.tokens().open_unchecked_expiry(sealed)?;
             if !claims.is_terminal() {
                 let (scope, since_ms) = (*claims.run_id.as_bytes(), claims.continued_at_ms);
+                let (tenant, seat, root_scope, is_root) = (
+                    claims.tenant_id.clone(),
+                    claims.seat_id.clone(),
+                    *claims.root_run_id().as_bytes(),
+                    claims.parent_run_id.is_none(),
+                );
+                let owner = tamma_brain_core::store::RunOwner {
+                    tenant: &tenant,
+                    seat: &seat,
+                    root_scope,
+                    is_root,
+                };
                 let noted = self
                     .positions
-                    .head_note(&scope, &self.kept(claims)?, since_ms)
+                    .head_note_for_seat(&scope, &self.kept(claims)?, since_ms, owner)
                     .map_err(|_| store_retry())?;
                 own &= noted || i > 0;
             }
@@ -4756,8 +5501,14 @@ impl ElsaCellBackend {
                 continue;
             };
             let since_ms = since_ms.max(head.since_ms.saturating_add(1));
+            let owner = tamma_brain_core::store::RunOwner {
+                tenant: &claims.tenant_id,
+                seat: &claims.seat_id,
+                root_scope: *claims.root_run_id().as_bytes(),
+                is_root: false,
+            };
             self.positions
-                .head_raise(scope, since_ms)
+                .head_raise_for_seat(scope, since_ms, owner)
                 .map_err(|_| store_retry())?;
             if depth < L::MAX_WORKFLOW_DEPTH {
                 let child = self.engine.tokens().open_unchecked_expiry(&head.token)?;
@@ -4805,6 +5556,7 @@ impl ElsaCellBackend {
         run_id: Uuid,
         declared: &[String],
         now_ms: u64,
+        stable_on: bool,
     ) -> CoreResult<ContinueRunResponse> {
         let scope = *run_id.as_bytes();
         if let Some(record) = self.positions.terminal(&scope).map_err(|_| store_retry())? {
@@ -4816,21 +5568,232 @@ impl ElsaCellBackend {
             ));
         }
         let head = self.positions.head(&scope).map_err(|_| store_retry())?;
-        let head = head.ok_or(CoreError::UnknownInstance)?;
-        let mut claims = self.engine.open_for_seat(ctx, &head.token)?;
-        tamma_brain_core::engine::require_current_run(&claims)?;
-        tamma_brain_core::engine::require_sealed_capabilities(&claims, declared)?;
-        let (cell, cursor) = self.pinned_cell(&claims)?;
+        if !stable_on {
+            let head = head.ok_or(CoreError::UnknownInstance)?;
+            let mut claims = self.engine.open_for_seat(ctx, &head.token)?;
+            tamma_brain_core::engine::require_current_run(&claims)?;
+            tamma_brain_core::engine::require_sealed_capabilities(&claims, declared)?;
+            let (cell, cursor) = self.pinned_cell(&claims)?;
+            let body = InternalCellContinueRequest {
+                run_id: run_id.to_string(),
+                caller: caller(ctx),
+                elsa_instance_id: Some(cursor.elsa_instance_id.clone()),
+                approval_changes: says_approval_changes(declared),
+                start_device: None,
+                owner_since: None,
+            };
+            let resp: CoreResult<InternalCellDirectiveResponse> = self
+                .call(
+                    &cell,
+                    claims.pool,
+                    PATH_CONTINUE,
+                    &ctx.tenant_id,
+                    &body,
+                    now_ms,
+                )
+                .await;
+            let resp = match resp {
+                Err(CoreError::NotFound(_)) => return Err(unavailable()),
+                Err(CoreError::InstanceFinished) => return Ok(already_ended(run_id, (None, None))),
+                Err(CoreError::UnknownInstance) => {
+                    let _ = self.positions.head_drop(&scope);
+                    return Err(CoreError::UnknownInstance);
+                }
+                r => r?,
+            };
+            if is_ending(&resp.decision) {
+                return Ok(already_ended(run_id, how_it_ended(&resp.decision)));
+            }
+            let here = bookmark_tag(&resp.bookmark_token);
+            let mark = self
+                .positions
+                .run_mark(&scope, now_ms)
+                .map_err(|_| store_retry())?;
+            let mut unrecorded = None;
+            match (mark.position, mark.high_water) {
+                (Some(p), _) => {
+                    claims.step_seq = p.step_seq;
+                    claims.prev_receipt_hash = p.prev_receipt_hash;
+                    claims.total_steps = p.total_steps;
+                    claims.run_started_ms = p.run_started_ms;
+                    if p.bookmark != here {
+                        unrecorded = Some(p.step_seq);
+                    }
+                }
+                (None, None) => {
+                    if bookmark_tag(&cursor.bookmark_token) != here {
+                        unrecorded = Some(claims.step_seq);
+                    }
+                }
+                (None, Some(_)) => return Err(store_retry()),
+            }
+            if unrecorded.is_some() {
+                claims.prev_receipt_hash =
+                    sha256(&[&claims.prev_receipt_hash, b"\0continued\0", &here]);
+                claims.total_steps = claims.total_steps.saturating_add(1);
+                claims.step_seq = claims
+                    .step_seq
+                    .checked_add(1)
+                    .ok_or(CoreError::Conflict("step sequence limit reached"))?;
+                claims.clear_pending_children();
+            }
+            claims.device_id = ctx.device_id.clone();
+            claims.flags &= !FLAG_AWAITING_HUMAN;
+            let workflow_id = claims.workflow_id.clone();
+            let mut since_ms = now_ms
+                .max(head.since_ms.saturating_add(1))
+                .max(claims.continued_at_ms.saturating_add(1));
+            claims.issued_at_ms = now_ms;
+            claims.continued_at_ms = since_ms;
+            let at = |claims| self.apply_inner(claims, resp.clone(), now_ms, false, true, true);
+            let mut next = at(claims.clone())?.response;
+            if let Decision::SpawnSubWorkflows(s) = &next.decision {
+                let mut newest = 0;
+                for c in &s.children {
+                    let id = Uuid::parse_str(&c.child_run_id)
+                        .map_err(|e| CoreError::Internal(format!("child run id: {e}")))?;
+                    let head = self.positions.head(id.as_bytes());
+                    newest = newest.max(head.map_err(|_| store_retry())?.map_or(0, |h| h.since_ms));
+                }
+                if newest >= since_ms {
+                    since_ms = newest.saturating_add(1);
+                    claims.continued_at_ms = since_ms;
+                    next = at(claims)?.response;
+                }
+            }
+            crate::routes::refuse_lacking(&next, &workflow_id, declared)?;
+            let now_at = self
+                .engine
+                .tokens()
+                .open_unchecked_expiry(&next.run_token)?;
+            if let Some(step_seq) = unrecorded {
+                let position = RunPosition {
+                    answered: step_seq,
+                    step_seq: now_at.step_seq,
+                    prev_receipt_hash: now_at.prev_receipt_hash,
+                    total_steps: now_at.total_steps,
+                    run_started_ms: now_at.run_started_ms,
+                    bookmark: here,
+                };
+                let key = IdemKey {
+                    scope,
+                    step_seq,
+                    op: Op::Respond,
+                };
+                let fingerprint = sha256(&[b"continued\0", &here]);
+                let write = PositionWrite::Set(&position);
+                let owner = tamma_brain_core::store::RunOwner {
+                    tenant: &ctx.tenant_id,
+                    seat: &ctx.seat_id,
+                    root_scope: *now_at.root_run_id().as_bytes(),
+                    is_root: now_at.parent_run_id.is_none(),
+                };
+                match self.positions.store_at_for_seat(
+                    key,
+                    fingerprint,
+                    Arc::from(&b"{}"[..]),
+                    write,
+                    owner,
+                    now_ms,
+                ) {
+                    IdemOutcome::Miss => {}
+                    IdemOutcome::SeatErased => {
+                        return Err(CoreError::Unauthorized("device has been revoked"))
+                    }
+                    _ => return Err(store_retry()),
+                }
+            }
+            let renew = |claims: RunClaims| {
+                let scope = *claims.run_id.as_bytes();
+                let (tenant, seat, root_scope, is_root) = (
+                    claims.tenant_id.clone(),
+                    claims.seat_id.clone(),
+                    *claims.root_run_id().as_bytes(),
+                    claims.parent_run_id.is_none(),
+                );
+                let owner = tamma_brain_core::store::RunOwner {
+                    tenant: &tenant,
+                    seat: &seat,
+                    root_scope,
+                    is_root,
+                };
+                let token = self.kept(claims)?;
+                match self
+                    .positions
+                    .head_renew_for_seat(&scope, &token, since_ms, owner)
+                {
+                    Ok(true) => Ok(()),
+                    Ok(false) => Err(CoreError::TokenReplaced),
+                    Err(_) => Err(store_retry()),
+                }
+            };
+            let parent = now_at.clone();
+            renew(now_at)?;
+            let mut given = Vec::new();
+            if let Decision::SpawnSubWorkflows(s) = &next.decision {
+                for child in &s.children {
+                    let child = self
+                        .engine
+                        .tokens()
+                        .open_unchecked_expiry(&child.child_run_token)?;
+                    given.push(child.run_id);
+                    renew(child)?;
+                }
+            }
+            self.replace_below(&parent, &given, since_ms, parent.depth)?;
+            if let Decision::SpawnSubWorkflows(s) = &mut next.decision {
+                self.give_proofs(&parent, s)?;
+            }
+            return Ok(ContinueRunResponse {
+                protocol_version: PROTOCOL_VERSION_V2.into(),
+                run_id: run_id.to_string(),
+                outcome: ContinueRunOutcome::Continued,
+                next: Some(Box::new(next)),
+                ended: None,
+                ended_code: None,
+            });
+        }
+
+        // Stable-starts mode: cell enforces ownership (`start_device`, `owner_since`)
+        // and supports continuing by `run_id` even when Redis has no head.
+        let (cell, existing_claims, existing_cursor, req_owner_since) = match head {
+            Some(h) => {
+                // An unreadable/corrupt stored head is a transient store/key error (503),
+                // never a false 404 unknown_instance.
+                let claims = self
+                    .engine
+                    .tokens()
+                    .open_unchecked_expiry(&h.token)
+                    .map_err(|_| store_retry())?;
+                if claims.pool != ctx.pool
+                    || claims.tenant_id != ctx.tenant_id
+                    || claims.seat_id != ctx.seat_id
+                {
+                    return Err(CoreError::UnknownInstance);
+                }
+                tamma_brain_core::engine::require_current_run(&claims)?;
+                tamma_brain_core::engine::require_sealed_capabilities(&claims, declared)?;
+                let (cell, cursor) = self.pinned_cell(&claims)?;
+                let req_since = h.since_ms.max(claims.continued_at_ms);
+                (cell, Some(claims), Some(cursor), Some(req_since))
+            }
+            None => {
+                let cell = self.cells.assign_tenant(ctx.pool, &ctx.tenant_id)?;
+                (cell, None, None, None)
+            }
+        };
         let body = InternalCellContinueRequest {
             run_id: run_id.to_string(),
             caller: caller(ctx),
-            elsa_instance_id: cursor.elsa_instance_id.clone(),
+            elsa_instance_id: existing_cursor.as_ref().map(|c| c.elsa_instance_id.clone()),
             approval_changes: says_approval_changes(declared),
+            start_device: Some(start_device_tag(&ctx.device_id)),
+            owner_since: req_owner_since,
         };
         let resp: CoreResult<InternalCellDirectiveResponse> = self
             .call(
                 &cell,
-                claims.pool,
+                ctx.pool,
                 PATH_CONTINUE,
                 &ctx.tenant_id,
                 &body,
@@ -4838,11 +5801,9 @@ impl ElsaCellBackend {
             )
             .await;
         let resp = match resp {
-            // A cell from before the call.
             Err(CoreError::NotFound(_)) => return Err(unavailable()),
             Err(CoreError::InstanceFinished) => return Ok(already_ended(run_id, (None, None))),
             Err(CoreError::UnknownInstance) => {
-                // The cell deleted it.
                 let _ = self.positions.head_drop(&scope);
                 return Err(CoreError::UnknownInstance);
             }
@@ -4851,72 +5812,139 @@ impl ElsaCellBackend {
         if is_ending(&resp.decision) {
             return Ok(already_ended(run_id, how_it_ended(&resp.decision)));
         }
+        validate_envelope(&resp)?;
+        let (Some(since_ms), Some(capabilities), Some(protocol_version)) = (
+            resp.owner_since,
+            resp.capabilities.as_ref(),
+            resp.protocol_version.as_deref(),
+        ) else {
+            tracing::warn!(
+                cell_id = %cell.cell_id,
+                endpoint = PATH_CONTINUE,
+                "elsa cell continue response missing required ownership metadata"
+            );
+            return Err(unavailable());
+        };
 
-        // The step the run is at. Its position says, while the cell is at the
-        // bookmark that was recorded with it.
         let here = bookmark_tag(&resp.bookmark_token);
-        let mark = self
-            .positions
-            .run_mark(&scope, now_ms)
-            .map_err(|_| store_retry())?;
         let mut unrecorded = None;
-        match (mark.position, mark.high_water) {
-            (Some(p), _) => {
-                claims.step_seq = p.step_seq;
-                claims.prev_receipt_hash = p.prev_receipt_hash;
-                claims.total_steps = p.total_steps;
-                claims.run_started_ms = p.run_started_ms;
-                if p.bookmark != here {
-                    unrecorded = Some(p.step_seq);
+        let claims = match (existing_claims, existing_cursor) {
+            (Some(mut claims), Some(cursor)) => {
+                let mark = self
+                    .positions
+                    .run_mark(&scope, now_ms)
+                    .map_err(|_| store_retry())?;
+                match (mark.position, mark.high_water) {
+                    (Some(p), _) => {
+                        claims.step_seq = p.step_seq;
+                        claims.prev_receipt_hash = p.prev_receipt_hash;
+                        claims.total_steps = p.total_steps;
+                        claims.run_started_ms = p.run_started_ms;
+                        if p.bookmark != here {
+                            unrecorded = Some(p.step_seq);
+                        }
+                    }
+                    (None, None) => {
+                        if bookmark_tag(&cursor.bookmark_token) != here {
+                            unrecorded = Some(claims.step_seq);
+                        }
+                    }
+                    (None, Some(_)) => return Err(store_retry()),
                 }
-            }
-            (None, None) => {
-                if bookmark_tag(&cursor.bookmark_token) != here {
-                    unrecorded = Some(claims.step_seq);
+                if unrecorded.is_some() {
+                    claims.prev_receipt_hash =
+                        sha256(&[&claims.prev_receipt_hash, b"\0continued\0", &here]);
+                    claims.total_steps = claims.total_steps.saturating_add(1);
+                    claims.step_seq = claims
+                        .step_seq
+                        .checked_add(1)
+                        .ok_or(CoreError::Conflict("step sequence limit reached"))?;
+                    claims.clear_pending_children();
                 }
-            }
-            (None, Some(_)) => return Err(store_retry()),
-        }
-        if unrecorded.is_some() {
-            // The cell took the answer to that step and this gateway never
-            // recorded it (it stopped in between), so nobody has a token for
-            // where the run is. The step is claimed below, as its answer
-            // would have, and its receipt can no longer be sent.
-            claims.prev_receipt_hash =
-                sha256(&[&claims.prev_receipt_hash, b"\0continued\0", &here]);
-            claims.total_steps = claims.total_steps.saturating_add(1);
-            claims.step_seq = claims
-                .step_seq
-                .checked_add(1)
-                .ok_or(CoreError::Conflict("step sequence limit reached"))?;
-            claims.clear_pending_children();
-        }
-        claims.device_id = ctx.device_id.clone();
-        claims.flags &= !FLAG_AWAITING_HUMAN;
-        let workflow_id = claims.workflow_id.clone();
-        // One millisecond is enough to tell the new token from every older,
-        // the children's too: one of them may have gone on by its own id.
-        let mut since_ms = now_ms
-            .max(head.since_ms.saturating_add(1))
-            .max(claims.continued_at_ms.saturating_add(1));
-        claims.issued_at_ms = now_ms;
-        claims.continued_at_ms = since_ms;
-        let at = |claims| self.apply_inner(claims, resp.clone(), now_ms, false, true);
-        let mut next = at(claims.clone())?.response;
-        if let Decision::SpawnSubWorkflows(s) = &next.decision {
-            let mut newest = 0;
-            for c in &s.children {
-                let id = Uuid::parse_str(&c.child_run_id)
-                    .map_err(|e| CoreError::Internal(format!("child run id: {e}")))?;
-                let head = self.positions.head(id.as_bytes());
-                newest = newest.max(head.map_err(|_| store_retry())?.map_or(0, |h| h.since_ms));
-            }
-            if newest >= since_ms {
-                since_ms = newest.saturating_add(1);
+                claims.device_id = ctx.device_id.clone();
+                claims.flags &= !FLAG_AWAITING_HUMAN;
+                claims.issued_at_ms = now_ms;
                 claims.continued_at_ms = since_ms;
-                next = at(claims)?.response;
+                claims
             }
-        }
+            _ => {
+                // Headless continue (e.g. after Redis flush): reconstruct claims
+                // from the cell's authoritative directive and ownership metadata.
+                let (is_v2, is_v3) = match protocol_version {
+                    PROTOCOL_VERSION => (false, false),
+                    PROTOCOL_VERSION_V2 => (true, false),
+                    PROTOCOL_VERSION_V3 => (true, true),
+                    _ => return Err(unavailable()),
+                };
+                let eff_caps = Some(capabilities.as_slice());
+                let workflow_id = resp
+                    .workflow_version
+                    .split('@')
+                    .next()
+                    .filter(|s| !s.is_empty() && is_valid_id(s))
+                    .unwrap_or("continued")
+                    .to_string();
+                let rebuilt = RunClaims {
+                    run_id,
+                    tenant_id: ctx.tenant_id.clone(),
+                    seat_id: ctx.seat_id.clone(),
+                    device_id: ctx.device_id.clone(),
+                    workflow_id,
+                    workflow_version: resp.workflow_version.clone(),
+                    pack_version: resp.pack_version.clone(),
+                    stage_idx: 0,
+                    step_seq: 1,
+                    retry_count: 0,
+                    loop_count: 0,
+                    total_steps: 0,
+                    flags: if is_v2 {
+                        FLAG_PROTOCOL_V2
+                            | if resp.approval_changes == Some(true) {
+                                FLAG_APPROVAL_CHANGES
+                            } else {
+                                0
+                            }
+                    } else {
+                        0
+                    },
+                    prev_receipt_hash: genesis_hash(&run_id),
+                    parent_run_id: None,
+                    root_run_id: None,
+                    depth: 0,
+                    pending_children: Vec::new(),
+                    pending_child_instances: Vec::new(),
+                    pending_child_spawns: Vec::new(),
+                    run_started_ms: now_ms,
+                    issued_at_ms: now_ms,
+                    expires_at_ms: 0,
+                    issue: CompactIssue::default(),
+                    pool: ctx.pool,
+                    cell_id: Some(cell.cell_id.clone()),
+                    cell: Some(CellCursor {
+                        elsa_instance_id: resp.elsa_instance_id.clone(),
+                        bookmark_token: resp.bookmark_token.clone(),
+                        stage_id: "continued".to_string(),
+                    }),
+                    pending_wait: None,
+                    user_decisions: Vec::new(),
+                    optional_max_turns: tamma_brain_protocol::client_accepts_optional_max_turns(
+                        eff_caps,
+                    ),
+                    protocol_v3: is_v3,
+                    ran_stages: 0,
+                    tracks_ran: false,
+                    continued_at_ms: since_ms,
+                    sealed_capabilities: tamma_brain_core::token::seal_capabilities(eff_caps),
+                };
+                tamma_brain_core::engine::require_current_run(&rebuilt)?;
+                tamma_brain_core::engine::require_sealed_capabilities(&rebuilt, declared)?;
+                rebuilt
+            }
+        };
+        let workflow_id = claims.workflow_id.clone();
+        let mut next = self
+            .apply_inner(claims, resp, now_ms, false, true, true)?
+            .response;
         crate::routes::refuse_lacking(&next, &workflow_id, declared)?;
 
         let now_at = self
@@ -4937,30 +5965,38 @@ impl ElsaCellBackend {
                 step_seq,
                 op: Op::Respond,
             };
-            // No client sends this fingerprint, so no answer is replayed.
             let fingerprint = sha256(&[b"continued\0", &here]);
             let write = PositionWrite::Set(&position);
-            match self
-                .positions
-                .store_at(key, fingerprint, Arc::from(&b"{}"[..]), write, now_ms)
-            {
+            let owner = tamma_brain_core::store::RunOwner {
+                tenant: &ctx.tenant_id,
+                seat: &ctx.seat_id,
+                root_scope: *now_at.root_run_id().as_bytes(),
+                is_root: now_at.parent_run_id.is_none(),
+            };
+            match self.positions.store_at_for_seat(
+                key,
+                fingerprint,
+                Arc::from(&b"{}"[..]),
+                write,
+                owner,
+                now_ms,
+            ) {
                 IdemOutcome::Miss => {}
-                // The answer landed after all, or another call was first.
+                IdemOutcome::SeatErased => {
+                    return Err(CoreError::Unauthorized("device has been revoked"))
+                }
                 _ => return Err(store_retry()),
             }
         }
-        let renew = |claims: RunClaims| {
-            let scope = *claims.run_id.as_bytes();
-            let token = self.kept(claims)?;
-            match self.positions.head_renew(&scope, &token, since_ms) {
-                Ok(true) => Ok(()),
-                // Another computer asked at the same moment and has the run.
-                Ok(false) => Err(CoreError::TokenReplaced),
-                Err(_) => Err(store_retry()),
-            }
-        };
         let parent = now_at.clone();
-        renew(now_at)?;
+        let owner = tamma_brain_core::store::RunOwner {
+            tenant: &ctx.tenant_id,
+            seat: &ctx.seat_id,
+            root_scope: *parent.root_run_id().as_bytes(),
+            is_root: parent.parent_run_id.is_none(),
+        };
+        let mut batch_owned: Vec<([u8; 16], String)> = Vec::new();
+        batch_owned.push((*parent.run_id.as_bytes(), self.kept(now_at)?));
         let mut given = Vec::new();
         if let Decision::SpawnSubWorkflows(s) = &next.decision {
             for child in &s.children {
@@ -4969,7 +6005,22 @@ impl ElsaCellBackend {
                     .tokens()
                     .open_unchecked_expiry(&child.child_run_token)?;
                 given.push(child.run_id);
-                renew(child)?;
+                batch_owned.push((*child.run_id.as_bytes(), self.kept(child)?));
+            }
+        }
+        let batch_refs: Vec<([u8; 16], &str)> =
+            batch_owned.iter().map(|(s, t)| (*s, t.as_str())).collect();
+        match self
+            .positions
+            .head_commit_batch(owner, since_ms, &batch_refs)
+            .map_err(|_| store_retry())?
+        {
+            tamma_brain_core::store::HeadCommit::Committed => {}
+            tamma_brain_core::store::HeadCommit::NewerExists(_) => {
+                return Err(CoreError::TokenReplaced);
+            }
+            tamma_brain_core::store::HeadCommit::SeatErased => {
+                return Err(CoreError::Unauthorized("device has been revoked"));
             }
         }
         self.replace_below(&parent, &given, since_ms, parent.depth)?;
@@ -5028,6 +6079,7 @@ impl ElsaCellBackend {
         ctx: &AuthContext,
         claims: RunClaims,
         now_ms: u64,
+        stable_on: bool,
     ) -> CoreResult<Advanced> {
         if claims.is_terminal() {
             return Err(CoreError::InstanceFinished);
@@ -5044,6 +6096,7 @@ impl ElsaCellBackend {
             run_id: claims.run_id.to_string(),
             caller: caller(ctx),
             elsa_instance_id: Some(cursor.elsa_instance_id),
+            owner_since: stable_on.then_some(claims.continued_at_ms),
         };
         let resp: CoreResult<InternalCellDirectiveResponse> = self
             .call(

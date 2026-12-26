@@ -48,6 +48,13 @@
       ],
       "format": "uint64",
       "minimum": 0.0
+    },
+    "run_id": {
+      "description": "Set with `run_owned_by_other_device` and `run_already_advanced` (HTTP 409): the existing run's id for the same seat, tenant, pool, and matching start request so the client may call `/v1/workflows/continue`. Never set on `start_request_mismatch` or cross-seat/tenant errors.",
+      "type": [
+        "string",
+        "null"
+      ]
     }
   },
   "definitions": {
@@ -136,10 +143,31 @@
           ]
         },
         {
-          "description": "`cancel`: the run has already finished. HTTP 409.",
+          "description": "`cancel` or repeated `start`: the run has already finished (or was cancelled / swept). HTTP 409.",
           "type": "string",
           "enum": [
             "instance_finished"
+          ]
+        },
+        {
+          "description": "Repeated `start`: `client_request_id` was already used for a different start request. HTTP 409.",
+          "type": "string",
+          "enum": [
+            "start_request_mismatch"
+          ]
+        },
+        {
+          "description": "Repeated `start`: the run for this `client_request_id` was started by another device of the same seat. `BrainError.run_id` names the run so the caller may resume it via `/v1/workflows/continue`. HTTP 409.",
+          "type": "string",
+          "enum": [
+            "run_owned_by_other_device"
+          ]
+        },
+        {
+          "description": "Repeated `start`: the run for this `client_request_id` has already moved past its first step (or waits for a person or child runs). `BrainError.run_id` names the run so the caller may resume it via `/v1/workflows/continue`. HTTP 409.",
+          "type": "string",
+          "enum": [
+            "run_already_advanced"
           ]
         },
         {

@@ -255,6 +255,32 @@ impl AnomalyDetector {
 
     /// Record a signal; blocks the seat once its sliding-window rate exceeds
     /// the configured maximum.
+    /// Read-only check before calling the cell: returns `Err(retry_after_ms)`
+    /// if the seat is already blocked or one more `signal` would exceed its
+    /// threshold, without incrementing any counter.
+    pub fn check_signal(&self, seat: &str, signal: Signal, now_ms: u64) -> Result<(), u64> {
+        let window = self.cfg.window_ms.max(1);
+        let Some(mut w) = self.seats.get_mut(seat) else {
+            return if 1 > self.limit(signal) {
+                Err(self.cfg.block_ms)
+            } else {
+                Ok(())
+            };
+        };
+        if w.blocked_until > now_ms {
+            return Err(Self::clamp_block(&mut w, now_ms, self.cfg.block_ms, window));
+        }
+        Self::roll(&mut w, window, now_ms);
+        let i = signal.idx();
+        let into = now_ms.saturating_sub(w.window_start) as f64 / window as f64;
+        let estimate =
+            w.prev[i] as f64 * (1.0 - into).max(0.0) + (w.curr[i].saturating_add(1)) as f64;
+        if estimate > self.limit(signal) as f64 {
+            return Err(self.cfg.block_ms);
+        }
+        Ok(())
+    }
+
     pub fn record(&self, seat: &str, signal: Signal, now_ms: u64) -> Result<(), u64> {
         let window = self.cfg.window_ms.max(1);
         let mut w = self.seats.entry(seat.to_owned()).or_insert(SeatWindow {

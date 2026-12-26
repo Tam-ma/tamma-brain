@@ -4,7 +4,6 @@
   "type": "object",
   "required": [
     "caller",
-    "elsa_instance_id",
     "run_id"
   ],
   "properties": {
@@ -19,10 +18,30 @@
       "$ref": "#/definitions/InternalCaller"
     },
     "elsa_instance_id": {
-      "type": "string"
+      "description": "The run's instance id when known from the gateway's head; omitted when continuing by `run_id` alone.",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "owner_since": {
+      "description": "Current ownership epoch known to the gateway; the cell raises `owner_since` strictly above it.",
+      "type": [
+        "integer",
+        "null"
+      ],
+      "format": "uint64",
+      "minimum": 0.0
     },
     "run_id": {
       "type": "string"
+    },
+    "start_device": {
+      "description": "Opaque device tag of the continuing caller when stable starts are on for the pool; the cell updates the start record's current device tag.",
+      "type": [
+        "string",
+        "null"
+      ]
     }
   },
   "definitions": {

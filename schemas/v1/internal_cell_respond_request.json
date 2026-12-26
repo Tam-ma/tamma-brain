@@ -62,6 +62,15 @@
       "description": "True when the gateway determined the client's bounded suspension window expired; instructs the cell to terminate the parked instance cleanly (`wait_expired` / `run_expired`) and record `run.finished`.",
       "type": "boolean"
     },
+    "owner_since": {
+      "description": "Optional ownership epoch from the caller's token; smaller than the run's current `owner_since` returns `409 run_replaced`.",
+      "type": [
+        "integer",
+        "null"
+      ],
+      "format": "uint64",
+      "minimum": 0.0
+    },
     "reason_code": {
       "description": "The respond's `reason_code` (Tamma #803), instead of `choice`.",
       "anyOf": [

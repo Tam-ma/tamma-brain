@@ -47,6 +47,13 @@
         }
       ]
     },
+    "only_existing": {
+      "description": "When `true`, the cell answers only for an already-known start (including an interrupted `creating` start) and returns `404 {\"error\": \"unknown_start\"}` without writing anything otherwise.",
+      "type": [
+        "boolean",
+        "null"
+      ]
+    },
     "protocol_version": {
       "description": "Negotiated wire protocol version (`\"v1\"` or `\"v2\"`, omitted = `\"v1\"`).",
       "type": [
@@ -67,6 +74,20 @@
     "run_id": {
       "description": "Gateway run id (opaque to the cell; for correlation only).",
       "type": "string"
+    },
+    "start_device": {
+      "description": "Opaque tag (hash) of the starting device, never the raw `device_id`. Stored on the cell's start record so the cell enforces device ownership on repeated starts.",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "start_hash": {
+      "description": "SHA-256 hex digest of the start request as sent, without `capabilities` and `protocol_version`. Stored in the cell's permanent start ledger so repeated starts verify request identity.",
+      "type": [
+        "string",
+        "null"
+      ]
     },
     "workflow_id": {
       "type": "string"
