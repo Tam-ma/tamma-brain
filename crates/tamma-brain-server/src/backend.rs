@@ -21,8 +21,9 @@ use tamma_brain_core::{
     },
     store::{bookmark_tag, IdemKey, IdemOutcome, IdempotencyStore, Op, PositionWrite, RunPosition},
     token::{
-        CellCursor, CompactIssue, PendingWait, RunClaims, FLAG_AWAITING_HUMAN, FLAG_COMPLETED,
-        FLAG_ESCALATED, FLAG_HALTED, FLAG_PROTOCOL_V2, FLAG_TERMINAL, MAX_PENDING_CHILDREN,
+        CellCursor, CompactIssue, PendingWait, RunClaims, FLAG_APPROVAL_CHANGES,
+        FLAG_AWAITING_HUMAN, FLAG_COMPLETED, FLAG_ESCALATED, FLAG_HALTED, FLAG_PROTOCOL_V2,
+        FLAG_REWORK_STEP, FLAG_TERMINAL, MAX_PENDING_CHILDREN,
     },
     util::{ct_eq, is_hex_sha256, is_valid_id, sanitize_line, sanitize_text, sha256},
     CoreError, CoreResult,
@@ -45,8 +46,8 @@ use tamma_brain_protocol::{
     },
     is_sha256_hex, limits as L, receipt_result_ok,
     triage::{
-        answers_stay_local, check_receipt_fields, is_allowed_tamma_label,
-        is_closed_vocabulary_workflow, needs_run_context,
+        answers_stay_local, check_receipt_fields, check_receipt_fields_for_rework,
+        is_allowed_tamma_label, is_closed_vocabulary_workflow, needs_run_context,
     },
     trim_assumption_extras, ActiveRun, ActiveRunsRequest, ActiveRunsResponse, ActiveWait,
     AnsweredBy, Assumption, AwaitHumanDirective, CancelOpenRunOutcome, CancelOpenRunResponse,
@@ -3133,7 +3134,10 @@ impl ElsaCellBackend {
                 if !is_v2 && V2_ONLY_STAGES.contains(&step.stage_id.as_str()) {
                     return Err(upstream("cell returned a v2-only stage for a v1 run"));
                 }
-                next.flags &= !FLAG_AWAITING_HUMAN;
+                next.flags &= !(FLAG_AWAITING_HUMAN | FLAG_REWORK_STEP);
+                if step.extras.rework.is_some() {
+                    next.flags |= FLAG_REWORK_STEP;
+                }
                 next.cell = Some(CellCursor {
                     elsa_instance_id: instance,
                     bookmark_token: bookmark,
@@ -3173,7 +3177,8 @@ impl ElsaCellBackend {
                     });
                     return self.terminal(next, FLAG_ESCALATED, d, now_ms);
                 }
-                next.flags = FLAG_PROTOCOL_V2 | FLAG_AWAITING_HUMAN;
+                next.flags =
+                    (next.flags & FLAG_APPROVAL_CHANGES) | FLAG_PROTOCOL_V2 | FLAG_AWAITING_HUMAN;
                 next.cell = Some(CellCursor {
                     elsa_instance_id: instance,
                     bookmark_token: bookmark,
@@ -3485,7 +3490,12 @@ impl ElsaCellBackend {
                 retry_count: 0,
                 loop_count: 0,
                 total_steps: 0,
-                flags: parent.flags & FLAG_PROTOCOL_V2,
+                flags: (parent.flags & (FLAG_PROTOCOL_V2 | FLAG_APPROVAL_CHANGES))
+                    | if ch.step.extras.rework.is_some() {
+                        FLAG_REWORK_STEP
+                    } else {
+                        0
+                    },
                 prev_receipt_hash: genesis_hash(&child_id),
                 parent_run_id: Some(parent.run_id),
                 depth,
@@ -3569,7 +3579,7 @@ impl ElsaCellBackend {
             .map(|(inst, _)| inst)
             .collect::<Option<Vec<_>>>()
             .unwrap_or_default();
-        parent.flags &= !FLAG_AWAITING_HUMAN;
+        parent.flags &= !(FLAG_AWAITING_HUMAN | FLAG_REWORK_STEP);
         parent.cell = Some(CellCursor {
             elsa_instance_id: instance,
             bookmark_token: bookmark,
@@ -3751,7 +3761,21 @@ impl ElsaCellBackend {
             retry_count: 0,
             loop_count: 0,
             total_steps: 0,
-            flags: if is_v2 { FLAG_PROTOCOL_V2 } else { 0 },
+            flags: if is_v2 {
+                FLAG_PROTOCOL_V2
+                    | if client_declares(req.capabilities.as_deref(), CAPABILITY_APPROVAL_CHANGES) {
+                        FLAG_APPROVAL_CHANGES
+                    } else {
+                        0
+                    }
+                    | if step.extras.rework.is_some() {
+                        FLAG_REWORK_STEP
+                    } else {
+                        0
+                    }
+            } else {
+                0
+            },
             prev_receipt_hash: genesis_hash(&run_id),
             parent_run_id: None,
             depth: 0,
@@ -3880,8 +3904,15 @@ impl ElsaCellBackend {
             .checked_add(1)
             .ok_or(CoreError::Conflict("step sequence limit reached"))?;
         validate_receipt(&req.receipt)?;
-        check_receipt_fields(&claims.workflow_id, &req.stage_id, &req.receipt)
-            .map_err(|m| CoreError::BadRequest(m.into()))?;
+        let allow_rework_changed = claims.has_approval_changes()
+            && claims.is_rework_step()
+            && client_declares(Some(declared), CAPABILITY_APPROVAL_CHANGES);
+        if allow_rework_changed {
+            check_receipt_fields_for_rework(&claims.workflow_id, &req.stage_id, &req.receipt)
+        } else {
+            check_receipt_fields(&claims.workflow_id, &req.stage_id, &req.receipt)
+        }
+        .map_err(|m| CoreError::BadRequest(m.into()))?;
         // Fan-in: the gateway authenticates completion proofs itself and
         // forwards only verified child instance ids.
         let children = if req.receipt.child_summaries.is_empty() {
@@ -4274,6 +4305,7 @@ impl ElsaCellBackend {
             .await;
         let resp = match resp {
             Err(e) if left_for_another_cell(&e) => return Err(e),
+            Err(e @ CoreError::CellClientUpdateRequired) => return Err(e),
             Err(e) if e.http_status() < 500 && !matches!(e, CoreError::PoolMismatch) => {
                 return Ok(None)
             }

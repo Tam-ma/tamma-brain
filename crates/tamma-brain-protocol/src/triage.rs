@@ -318,6 +318,15 @@ pub fn check_step_receipt(
     stage_id: &str,
     r: &StepReceipt,
 ) -> Result<(), &'static str> {
+    check_step_receipt_with(workflow_id, stage_id, r, false)
+}
+
+fn check_step_receipt_with(
+    workflow_id: &str,
+    stage_id: &str,
+    r: &StepReceipt,
+    allow_work_changed: bool,
+) -> Result<(), &'static str> {
     if workflow_id == DESKTOP_TRIAGE_WORKFLOW_ID {
         if !DESKTOP_TRIAGE_STAGES.contains(&stage_id) {
             return Err("stage is not a desktop-triage stage");
@@ -349,11 +358,13 @@ pub fn check_step_receipt(
     } else if r.triage.is_some() {
         return Err("triage receipt fields are only valid for desktop-triage or lite-triage");
     }
-    if r.changed.is_some()
-        && stage_id != SYNC_STAGE_ID
-        && (is_closed_vocabulary_workflow(workflow_id) || !WORK_STAGES.contains(&stage_id))
-    {
-        return Err("changed is only valid on the sync stage and the stages that do the work");
+    if r.changed.is_some() && stage_id != SYNC_STAGE_ID {
+        if !allow_work_changed
+            || is_closed_vocabulary_workflow(workflow_id)
+            || !WORK_STAGES.contains(&stage_id)
+        {
+            return Err("changed is only valid on the sync stage");
+        }
     }
     Ok(())
 }
@@ -485,8 +496,27 @@ pub fn check_receipt_fields(
     stage_id: &str,
     r: &StepReceipt,
 ) -> Result<(), &'static str> {
+    check_receipt_fields_with(workflow_id, stage_id, r, false)
+}
+
+/// As [`check_receipt_fields`], allowing `changed` on [`WORK_STAGES`] for a
+/// rework step of a run that opted into `approval_changes`.
+pub fn check_receipt_fields_for_rework(
+    workflow_id: &str,
+    stage_id: &str,
+    r: &StepReceipt,
+) -> Result<(), &'static str> {
+    check_receipt_fields_with(workflow_id, stage_id, r, true)
+}
+
+fn check_receipt_fields_with(
+    workflow_id: &str,
+    stage_id: &str,
+    r: &StepReceipt,
+    allow_work_changed: bool,
+) -> Result<(), &'static str> {
     crate::repo_hygiene::check_step_receipt(workflow_id, stage_id, r)?;
-    check_step_receipt(workflow_id, stage_id, r)?;
+    check_step_receipt_with(workflow_id, stage_id, r, allow_work_changed)?;
     check_requirements(workflow_id, r)?;
     check_debug(workflow_id, stage_id, r)?;
     check_coding(workflow_id, r)?;
