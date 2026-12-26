@@ -26,6 +26,7 @@ fn settings() -> StoreSettings {
         idempotency_ttl_ms: 60_000,
         high_water_ttl_ms: 120_000,
         max_devices_per_seat: 3,
+        ..StoreSettings::default()
     }
 }
 
@@ -1359,7 +1360,11 @@ fn a_terminal_record_is_claimed_once_across_replicas() {
     assert_eq!(b.idempotency.high_water(&scope, 0), Ok(Some(1)));
     a.idempotency.clear_positions(&[scope]).expect("clear");
     let keys = tamma_brain_redis::KeySpace::new(tamma_brain_redis::DEFAULT_PREFIX).expect("keys");
-    assert_eq!(m.pttl(&keys.term(&scope)), None, "no TTL");
+    let term_ttl = m.pttl(&keys.term(&scope)).expect("7-day TTL");
+    assert!(
+        term_ttl > 0 && term_ttl <= tamma_brain_core::store::DEFAULT_TERMINAL_TTL_MS,
+        "unexpected terminal TTL: {term_ttl}"
+    );
     assert_eq!(b.idempotency.terminal(&scope), Ok(Some(first)));
 
     // An answer's ending first: claimed with its step, once.
@@ -1422,4 +1427,219 @@ fn a_head_is_shared_across_replicas() {
 fn live_head() {
     let Some((a, b)) = live() else { return };
     head_conformance(&a, &b);
+}
+
+#[test]
+fn erase_seat_runs_scans_ten_thousand_keys_and_backfills_term_ttl() {
+    let m = MockRedis::start().expect("mock");
+    let prefix = unique_prefix();
+    let stores = replica(&m.url(), &prefix);
+
+    let total = 10_000usize;
+    let erased_count = 37usize;
+    let mut erased_heads = Vec::new();
+    let mut erased_terms = Vec::new();
+    let mut other_head = [0u8; 16];
+    let mut other_pre_ttl_term = [0u8; 16];
+
+    let keys = tamma_brain_redis::KeySpace::new(&prefix).expect("keys");
+    for i in 0..total {
+        let mut scope = [0u8; 16];
+        scope[..8].copy_from_slice(&(i as u64).to_be_bytes());
+        let is_erased = i < erased_count;
+        let seat = if is_erased { "seat-gone" } else { "seat-keep" };
+        if i % 2 == 0 {
+            let tok = format!("tok:{seat}:{i}");
+            let raw = format!("0|{tok}");
+            let key = keys.head(&scope);
+            m.set_raw_no_ttl(&key, raw.into_bytes());
+            if is_erased {
+                erased_heads.push(scope);
+            } else if other_head == [0u8; 16] {
+                other_head = scope;
+            }
+        } else {
+            let tok = format!("tok:{seat}:{i}");
+            let body = format!(r#"{{"run_token":"{tok}"}}"#);
+            let key = keys.term(&scope);
+            m.set_raw_no_ttl(&key, body.into_bytes());
+            if is_erased {
+                erased_terms.push(scope);
+            } else if other_pre_ttl_term == [0u8; 16] {
+                other_pre_ttl_term = scope;
+            }
+        }
+    }
+
+    let classify = |tok: &str| -> Result<(String, String), ()> {
+        let mut parts = tok.split(':');
+        if parts.next() != Some("tok") {
+            return Err(());
+        }
+        let seat = parts.next().ok_or(())?;
+        Ok(("tenant-a".to_string(), seat.to_string()))
+    };
+
+    let report = stores
+        .idempotency
+        .erase_seat_runs("tenant-a", "seat-gone", 1_000, &classify)
+        .expect("erase_seat_runs");
+    assert_eq!(report.heads_deleted, erased_heads.len());
+    assert_eq!(report.terminals_deleted, erased_terms.len());
+    assert!(
+        report.terminals_ttl_set > 0,
+        "pre-TTL term keys of other seats must be backfilled"
+    );
+
+    for scope in &erased_heads {
+        assert_eq!(stores.idempotency.head(scope), Ok(None));
+    }
+    for scope in &erased_terms {
+        assert_eq!(stores.idempotency.terminal(scope), Ok(None));
+    }
+    assert!(stores
+        .idempotency
+        .head(&other_head)
+        .expect("head")
+        .is_some());
+    assert!(stores
+        .idempotency
+        .terminal(&other_pre_ttl_term)
+        .expect("term")
+        .is_some());
+
+    // Verify PTTL directly: other seat's pre-TTL term now has a TTL; other seat's head still has none (-1).
+    let mut conn = redis::Client::open(m.url())
+        .expect("client")
+        .get_connection()
+        .expect("conn");
+    let term_pttl: i64 = redis::cmd("PTTL")
+        .arg(keys.term(&other_pre_ttl_term))
+        .query(&mut conn)
+        .expect("pttl");
+    assert!(
+        term_pttl > 0,
+        "expected positive PTTL on backfilled term, got {term_pttl}"
+    );
+    let head_pttl: i64 = redis::cmd("PTTL")
+        .arg(keys.head(&other_head))
+        .query(&mut conn)
+        .expect("pttl");
+    assert_eq!(head_pttl, -1, "heads of open runs must keep no TTL");
+}
+
+#[test]
+fn erase_seat_runs_fails_closed_on_unreadable_key_and_retries_after_redis_failure() {
+    let m = MockRedis::start().expect("mock");
+    let prefix = unique_prefix();
+    let stores = replica(&m.url(), &prefix);
+
+    let s1: [u8; 16] = [1; 16];
+    let s2: [u8; 16] = [2; 16];
+    let bad: [u8; 16] = [3; 16];
+
+    stores
+        .idempotency
+        .head_note(&s1, "tok:gone:1", 10)
+        .expect("head 1");
+    stores
+        .idempotency
+        .claim_terminal(&s2, Arc::from(&br#"{"run_token":"tok:gone:2"}"#[..]))
+        .expect("term 2");
+    stores
+        .idempotency
+        .head_note(&bad, "corrupt-token", 10)
+        .expect("head bad");
+
+    let classify = |tok: &str| -> Result<(String, String), ()> {
+        let mut parts = tok.split(':');
+        if parts.next() != Some("tok") {
+            return Err(());
+        }
+        let seat = parts.next().ok_or(())?;
+        Ok(("tenant-a".to_string(), seat.to_string()))
+    };
+
+    // Unreadable token: must fail closed and never delete the unreadable key.
+    assert!(stores
+        .idempotency
+        .erase_seat_runs("tenant-a", "gone", 1_000, &classify)
+        .is_err());
+    assert!(stores.idempotency.head(&bad).expect("head").is_some());
+
+    // Remove the corrupt key, then simulate Redis failing halfway through the erase.
+    stores.idempotency.head_drop(&bad).expect("drop bad");
+    m.fail_after_commands(2);
+    assert!(stores
+        .idempotency
+        .erase_seat_runs("tenant-a", "gone", 1_000, &classify)
+        .is_err());
+
+    // Recover and retry: remaining keys are deleted cleanly.
+    m.set_failing(false);
+    let report = stores
+        .idempotency
+        .erase_seat_runs("tenant-a", "gone", 1_000, &classify)
+        .expect("retry succeeds");
+    assert_eq!(stores.idempotency.head(&s1), Ok(None));
+    assert_eq!(stores.idempotency.terminal(&s2), Ok(None));
+    assert!(report.heads_deleted + report.terminals_deleted >= 1);
+}
+
+#[test]
+fn late_writes_after_seat_erase_are_refused_in_redis() {
+    let m = MockRedis::start().expect("mock");
+    let prefix = unique_prefix();
+    let stores = replica(&m.url(), &prefix);
+
+    let scope: [u8; 16] = rand::random();
+    let fp: [u8; 32] = rand::random();
+    stores
+        .devices
+        .erase_seat("tenant-a", "seat-gone", 1_000)
+        .expect("erase seat");
+
+    assert_eq!(
+        stores
+            .idempotency
+            .head_note_for_seat(&scope, "tok", 0, ("tenant-a", "seat-gone")),
+        Ok(false)
+    );
+    assert_eq!(stores.idempotency.head(&scope), Ok(None));
+
+    assert_eq!(
+        stores
+            .idempotency
+            .head_renew_for_seat(&scope, "tok", 10, ("tenant-a", "seat-gone")),
+        Ok(false)
+    );
+    assert_eq!(stores.idempotency.head(&scope), Ok(None));
+
+    assert_eq!(
+        stores.idempotency.claim_terminal_for_seat(
+            &scope,
+            Arc::from(&br#"{"run_token":"tok"}"#[..]),
+            ("tenant-a", "seat-gone"),
+            1_000,
+        ),
+        Ok(None)
+    );
+    assert_eq!(stores.idempotency.terminal(&scope), Ok(None));
+
+    assert_eq!(
+        stores.idempotency.store_at_for_seat(
+            IdemKey {
+                scope,
+                step_seq: 1,
+                op: Op::NextStep,
+            },
+            fp,
+            Arc::from(&br#"{"ok":true}"#[..]),
+            PositionWrite::Keep,
+            ("tenant-a", "seat-gone"),
+            1_000,
+        ),
+        IdemOutcome::SeatErased
+    );
+    assert_eq!(stores.idempotency.high_water(&scope, 1_000), Ok(None));
 }

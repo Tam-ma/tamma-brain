@@ -2951,14 +2951,18 @@ impl ElsaCellBackend {
             .ok_or(CoreError::Conflict("step sequence limit reached"))?;
         next.issued_at_ms = now_ms;
         next.flags &= !FLAG_AWAITING_HUMAN;
+        let (tenant, seat) = (next.tenant_id.clone(), next.seat_id.clone());
         let adv = self.apply_inner(next, resp, now_ms, allow_budget_halt, false)?;
         let body: Arc<[u8]> = serde_json::to_vec(&adv.response)
             .map_err(|e| CoreError::Internal(e.to_string()))?
             .into();
-        let won = self
+        let Some(won) = self
             .positions
-            .claim_terminal(&scope, body.clone())
-            .map_err(|_| store_retry())?;
+            .claim_terminal_for_seat(&scope, body.clone(), (&tenant, &seat), now_ms)
+            .map_err(|_| store_retry())?
+        else {
+            return Err(CoreError::Unauthorized("device has been revoked"));
+        };
         // Only a run that is not over can go on; the record says that anyway.
         let _ = self.positions.head_drop(&scope);
         if won == body {
@@ -4730,9 +4734,10 @@ impl ElsaCellBackend {
             let claims = self.engine.tokens().open_unchecked_expiry(sealed)?;
             if !claims.is_terminal() {
                 let (scope, since_ms) = (*claims.run_id.as_bytes(), claims.continued_at_ms);
+                let (tenant, seat) = (claims.tenant_id.clone(), claims.seat_id.clone());
                 let noted = self
                     .positions
-                    .head_note(&scope, &self.kept(claims)?, since_ms)
+                    .head_note_for_seat(&scope, &self.kept(claims)?, since_ms, (&tenant, &seat))
                     .map_err(|_| store_retry())?;
                 own &= noted || i > 0;
             }
@@ -4757,7 +4762,7 @@ impl ElsaCellBackend {
             };
             let since_ms = since_ms.max(head.since_ms.saturating_add(1));
             self.positions
-                .head_raise(scope, since_ms)
+                .head_raise_for_seat(scope, since_ms, (&claims.tenant_id, &claims.seat_id))
                 .map_err(|_| store_retry())?;
             if depth < L::MAX_WORKFLOW_DEPTH {
                 let child = self.engine.tokens().open_unchecked_expiry(&head.token)?;
@@ -4940,19 +4945,30 @@ impl ElsaCellBackend {
             // No client sends this fingerprint, so no answer is replayed.
             let fingerprint = sha256(&[b"continued\0", &here]);
             let write = PositionWrite::Set(&position);
-            match self
-                .positions
-                .store_at(key, fingerprint, Arc::from(&b"{}"[..]), write, now_ms)
-            {
+            match self.positions.store_at_for_seat(
+                key,
+                fingerprint,
+                Arc::from(&b"{}"[..]),
+                write,
+                (&ctx.tenant_id, &ctx.seat_id),
+                now_ms,
+            ) {
                 IdemOutcome::Miss => {}
+                IdemOutcome::SeatErased => {
+                    return Err(CoreError::Unauthorized("device has been revoked"))
+                }
                 // The answer landed after all, or another call was first.
                 _ => return Err(store_retry()),
             }
         }
         let renew = |claims: RunClaims| {
             let scope = *claims.run_id.as_bytes();
+            let (tenant, seat) = (claims.tenant_id.clone(), claims.seat_id.clone());
             let token = self.kept(claims)?;
-            match self.positions.head_renew(&scope, &token, since_ms) {
+            match self
+                .positions
+                .head_renew_for_seat(&scope, &token, since_ms, (&tenant, &seat))
+            {
                 Ok(true) => Ok(()),
                 // Another computer asked at the same moment and has the run.
                 Ok(false) => Err(CoreError::TokenReplaced),

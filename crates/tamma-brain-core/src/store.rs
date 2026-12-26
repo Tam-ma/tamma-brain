@@ -49,6 +49,34 @@ pub enum IdemOutcome {
     /// The store could not be read or written (Redis down or slow): nothing
     /// is known to be recorded, so the answer is not sent. Retry later.
     Unavailable,
+    /// The seat has an active erasure marker; nothing was written.
+    SeatErased,
+}
+
+/// Opens a sealed `run_token` and returns `(tenant_id, seat_id)`, or `Err(())`
+/// if unreadable (corrupt or sealed with a retired key).
+pub type RunTokenClassifier<'a> = &'a (dyn Fn(&str) -> Result<(String, String), ()> + Send + Sync);
+
+/// Counts returned by [`IdempotencyStore::erase_seat_runs`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct SeatRunEraseReport {
+    pub heads_deleted: usize,
+    pub terminals_deleted: usize,
+    pub terminals_ttl_set: usize,
+}
+
+/// Default retention for a run's terminal record (`term`): 7 days.
+pub const DEFAULT_TERMINAL_TTL_MS: u64 = 7 * 24 * 3_600_000;
+
+/// Extracts `run_token` from a JSON-encoded `NextStepResponse` stored in `term`.
+pub fn terminal_run_token(record: &[u8]) -> Option<String> {
+    #[derive(serde::Deserialize)]
+    struct OnlyToken {
+        run_token: String,
+    }
+    serde_json::from_slice::<OnlyToken>(record)
+        .ok()
+        .map(|o| o.run_token)
 }
 
 /// Where a child run stands once a step of it was answered: what a token
@@ -237,6 +265,74 @@ pub trait IdempotencyStore: Send + Sync {
     ) -> Result<Arc<[u8]>, StoreUnavailable> {
         Err(StoreUnavailable)
     }
+    /// [`Self::store_at`] guarded against writing after the seat was erased.
+    fn store_at_for_seat(
+        &self,
+        key: IdemKey,
+        fingerprint: [u8; 32],
+        body: Arc<[u8]>,
+        position: PositionWrite<'_>,
+        _seat: (&str, &str),
+        now_ms: u64,
+    ) -> IdemOutcome {
+        self.store_at(key, fingerprint, body, position, now_ms)
+    }
+    /// [`Self::head_note`] guarded against writing after the seat was erased.
+    fn head_note_for_seat(
+        &self,
+        scope: &[u8; 16],
+        token: &str,
+        since_ms: u64,
+        _seat: (&str, &str),
+    ) -> Result<bool, StoreUnavailable> {
+        self.head_note(scope, token, since_ms)
+    }
+    /// [`Self::head_renew`] guarded against writing after the seat was erased.
+    fn head_renew_for_seat(
+        &self,
+        scope: &[u8; 16],
+        token: &str,
+        since_ms: u64,
+        _seat: (&str, &str),
+    ) -> Result<bool, StoreUnavailable> {
+        self.head_renew(scope, token, since_ms)
+    }
+    /// [`Self::head_raise`] guarded against writing after the seat was erased.
+    fn head_raise_for_seat(
+        &self,
+        scope: &[u8; 16],
+        since_ms: u64,
+        _seat: (&str, &str),
+    ) -> Result<(), StoreUnavailable> {
+        self.head_raise(scope, since_ms)
+    }
+    /// [`Self::claim_terminal`] guarded against writing after the seat was erased.
+    /// Returns `Ok(None)` when the seat is erased (nothing is written).
+    fn claim_terminal_for_seat(
+        &self,
+        scope: &[u8; 16],
+        record: Arc<[u8]>,
+        _seat: (&str, &str),
+        _now_ms: u64,
+    ) -> Result<Option<Arc<[u8]>>, StoreUnavailable> {
+        self.claim_terminal(scope, record).map(Some)
+    }
+    /// Deletes every run head and terminal record (and companion position/mark
+    /// keys) belonging to `(tenant, seat)` across all pools. `classify` opens a
+    /// sealed `run_token` and returns `(tenant_id, seat_id)` or `Err(())` if
+    /// unreadable. Fails closed (`Err(StoreUnavailable)`) if any entry cannot
+    /// be read or classified; never deletes or skips silently. Also sets the
+    /// terminal TTL on any existing pre-TTL `term` key encountered for another
+    /// seat.
+    fn erase_seat_runs(
+        &self,
+        _tenant: &str,
+        _seat: &str,
+        _now_ms: u64,
+        _classify: RunTokenClassifier<'_>,
+    ) -> Result<SeatRunEraseReport, StoreUnavailable> {
+        Ok(SeatRunEraseReport::default())
+    }
 }
 
 struct Cached {
@@ -251,8 +347,9 @@ struct Cached {
 struct RunEntry {
     hwm: Option<(u32, u64)>,
     position: Option<RunPosition>,
-    /// The run's terminal record, once claimed (no TTL).
-    terminal: Option<Arc<[u8]>>,
+    /// The run's terminal record and optional `stored_at_ms` (`None` for
+    /// pre-TTL records until backfilled).
+    terminal: Option<(Arc<[u8]>, Option<u64>)>,
     head: Option<RunHead>,
 }
 
@@ -261,6 +358,8 @@ pub struct InMemoryIdempotencyStore {
     runs: DashMap<[u8; 16], RunEntry>,
     ttl_ms: u64,
     hwm_ttl_ms: u64,
+    terminal_ttl_ms: u64,
+    devices: Option<Arc<dyn crate::auth::DeviceRegistry>>,
 }
 
 /// Default high-water retention: longer than any run token can live
@@ -295,7 +394,25 @@ impl InMemoryIdempotencyStore {
             runs: DashMap::new(),
             ttl_ms,
             hwm_ttl_ms: high_water_ttl_ms.max(ttl_ms),
+            terminal_ttl_ms: DEFAULT_TERMINAL_TTL_MS,
+            devices: None,
         }
+    }
+
+    pub fn with_terminal_ttl(mut self, terminal_ttl_ms: u64) -> Self {
+        self.terminal_ttl_ms = terminal_ttl_ms;
+        self
+    }
+
+    pub fn with_devices(mut self, devices: Arc<dyn crate::auth::DeviceRegistry>) -> Self {
+        self.devices = Some(devices);
+        self
+    }
+
+    fn is_seat_erased(&self, seat: (&str, &str)) -> bool {
+        self.devices
+            .as_ref()
+            .is_some_and(|d| d.seat_erased(seat.0, seat.1))
     }
 
     pub fn len(&self) -> usize {
@@ -380,7 +497,9 @@ impl IdempotencyStore for InMemoryIdempotencyStore {
         }
         // A run that already has its ending answers with it: an ending, or
         // a step write that lands late, never brings back a position.
-        if let (PositionWrite::End | PositionWrite::Set(_), Some(t)) = (position, &run.terminal) {
+        if let (PositionWrite::End | PositionWrite::Set(_), Some((t, _))) =
+            (position, &run.terminal)
+        {
             return IdemOutcome::Hit(t.clone());
         }
         // The kept position's step is a floor even once the mark expires:
@@ -408,7 +527,7 @@ impl IdempotencyStore for InMemoryIdempotencyStore {
             PositionWrite::Clear => run.position = None,
             PositionWrite::End => {
                 run.position = None;
-                run.terminal = Some(body);
+                run.terminal = Some((body, Some(now_ms)));
             }
         }
         IdemOutcome::Miss
@@ -513,9 +632,17 @@ impl IdempotencyStore for InMemoryIdempotencyStore {
         // stay rejected after their cached response has been evicted.
         // Positions have no TTL: they go when their run ends.
         let hwm_ttl = self.hwm_ttl_ms;
+        let term_ttl = self.terminal_ttl_ms;
         self.runs.retain(|_, r| {
             if r.hwm.is_some_and(|h| now_ms.saturating_sub(h.1) >= hwm_ttl) {
                 r.hwm = None;
+            }
+            if r.terminal
+                .as_ref()
+                .and_then(|(_, at)| *at)
+                .is_some_and(|at| now_ms.saturating_sub(at) >= term_ttl)
+            {
+                r.terminal = None;
             }
             r.hwm.is_some() || r.position.is_some() || r.terminal.is_some() || r.head.is_some()
         });
@@ -523,7 +650,10 @@ impl IdempotencyStore for InMemoryIdempotencyStore {
     }
 
     fn terminal(&self, scope: &[u8; 16]) -> Result<Option<Arc<[u8]>>, StoreUnavailable> {
-        Ok(self.runs.get(scope).and_then(|r| r.terminal.clone()))
+        Ok(self
+            .runs
+            .get(scope)
+            .and_then(|r| r.terminal.as_ref().map(|(b, _)| b.clone())))
     }
 
     fn claim_terminal(
@@ -532,12 +662,139 @@ impl IdempotencyStore for InMemoryIdempotencyStore {
         record: Arc<[u8]>,
     ) -> Result<Arc<[u8]>, StoreUnavailable> {
         let mut run = self.runs.entry(*scope).or_default();
-        if let Some(t) = &run.terminal {
+        if let Some((t, _)) = &run.terminal {
             return Ok(t.clone());
         }
         run.position = None;
-        run.terminal = Some(record.clone());
+        run.terminal = Some((record.clone(), None));
         Ok(record)
+    }
+
+    fn store_at_for_seat(
+        &self,
+        key: IdemKey,
+        fingerprint: [u8; 32],
+        body: Arc<[u8]>,
+        position: PositionWrite<'_>,
+        seat: (&str, &str),
+        now_ms: u64,
+    ) -> IdemOutcome {
+        if self.is_seat_erased(seat) {
+            return IdemOutcome::SeatErased;
+        }
+        self.store_at(key, fingerprint, body, position, now_ms)
+    }
+
+    fn head_note_for_seat(
+        &self,
+        scope: &[u8; 16],
+        token: &str,
+        since_ms: u64,
+        seat: (&str, &str),
+    ) -> Result<bool, StoreUnavailable> {
+        if self.is_seat_erased(seat) {
+            return Ok(false);
+        }
+        self.head_note(scope, token, since_ms)
+    }
+
+    fn head_renew_for_seat(
+        &self,
+        scope: &[u8; 16],
+        token: &str,
+        since_ms: u64,
+        seat: (&str, &str),
+    ) -> Result<bool, StoreUnavailable> {
+        if self.is_seat_erased(seat) {
+            return Ok(false);
+        }
+        self.head_renew(scope, token, since_ms)
+    }
+
+    fn head_raise_for_seat(
+        &self,
+        scope: &[u8; 16],
+        since_ms: u64,
+        seat: (&str, &str),
+    ) -> Result<(), StoreUnavailable> {
+        if self.is_seat_erased(seat) {
+            return Ok(());
+        }
+        self.head_raise(scope, since_ms)
+    }
+
+    fn claim_terminal_for_seat(
+        &self,
+        scope: &[u8; 16],
+        record: Arc<[u8]>,
+        seat: (&str, &str),
+        now_ms: u64,
+    ) -> Result<Option<Arc<[u8]>>, StoreUnavailable> {
+        if self.is_seat_erased(seat) {
+            return Ok(None);
+        }
+        let mut run = self.runs.entry(*scope).or_default();
+        if let Some((t, _)) = &run.terminal {
+            return Ok(Some(t.clone()));
+        }
+        run.position = None;
+        run.terminal = Some((record.clone(), Some(now_ms)));
+        Ok(Some(record))
+    }
+
+    fn erase_seat_runs(
+        &self,
+        tenant: &str,
+        seat: &str,
+        now_ms: u64,
+        classify: RunTokenClassifier<'_>,
+    ) -> Result<SeatRunEraseReport, StoreUnavailable> {
+        let mut to_remove: Vec<([u8; 16], bool, bool)> = Vec::new();
+        let mut ttl_backfill: Vec<[u8; 16]> = Vec::new();
+        for entry in self.runs.iter() {
+            let scope = *entry.key();
+            let run = entry.value();
+            let mut matched_head = false;
+            let mut matched_term = false;
+            if let Some(head) = &run.head {
+                let (t, s) = classify(&head.token).map_err(|_| StoreUnavailable)?;
+                if t == tenant && s == seat {
+                    matched_head = true;
+                }
+            }
+            if let Some((term, stored_at)) = &run.terminal {
+                let tok = terminal_run_token(term).ok_or(StoreUnavailable)?;
+                let (t, s) = classify(&tok).map_err(|_| StoreUnavailable)?;
+                if t == tenant && s == seat {
+                    matched_term = true;
+                } else if stored_at.is_none() {
+                    ttl_backfill.push(scope);
+                }
+            }
+            if matched_head || matched_term {
+                to_remove.push((scope, matched_head, matched_term));
+            }
+        }
+        let mut report = SeatRunEraseReport::default();
+        for (scope, had_head, had_term) in to_remove {
+            self.runs.remove(&scope);
+            self.entries.retain(|k, _| k.scope != scope);
+            if had_head {
+                report.heads_deleted += 1;
+            }
+            if had_term {
+                report.terminals_deleted += 1;
+            }
+        }
+        for scope in ttl_backfill {
+            if let Some(mut r) = self.runs.get_mut(&scope) {
+                if let Some((_, stored_at @ None)) = &mut r.terminal {
+                    *stored_at = Some(now_ms);
+                    report.terminals_ttl_set += 1;
+                }
+            }
+        }
+        Ok(report)
     }
 }
 

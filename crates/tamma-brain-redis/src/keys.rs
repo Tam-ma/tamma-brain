@@ -103,6 +103,31 @@ impl KeySpace {
         format!("{}:head:{{{}}}", self.prefix, hex::encode(scope))
     }
 
+    pub fn head_pattern(&self) -> String {
+        format!("{}:head:*", self.prefix)
+    }
+
+    pub fn term_pattern(&self) -> String {
+        format!("{}:term:*", self.prefix)
+    }
+
+    /// Extracts the 16-byte run scope from `<prefix>:(head|term):{<32-hex>}`.
+    pub fn parse_run_scope(key: &str) -> Option<[u8; 16]> {
+        let start = key.rfind('{')?;
+        let end = key.rfind('}')?;
+        if end <= start + 1 {
+            return None;
+        }
+        let hex_str = &key[start + 1..end];
+        if hex_str.len() != 32 {
+            return None;
+        }
+        let bytes = hex::decode(hex_str).ok()?;
+        let mut scope = [0u8; 16];
+        scope.copy_from_slice(&bytes);
+        Some(scope)
+    }
+
     /// `(active, revoked)` keys of a seat; `None` for ids that fail
     /// validation.
     pub fn devices(&self, tenant: &str, seat: &str) -> Option<(String, String)> {

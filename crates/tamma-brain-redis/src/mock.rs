@@ -27,7 +27,7 @@ use std::{
 use crate::scripts;
 
 const MAX_LINE: usize = 64;
-const MAX_ARGS: usize = 64;
+const MAX_ARGS: usize = 2048;
 const MAX_BULK: usize = 1 << 20;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -115,6 +115,8 @@ struct Shared {
     db: Mutex<Db>,
     scripts: HashMap<String, ScriptKind>,
     fail: AtomicBool,
+    /// If > 0, decremented on each command; when it hits 0, flips `fail` to true.
+    fail_after: AtomicU64,
     stop: AtomicBool,
     commands: AtomicU64,
 }
@@ -160,6 +162,7 @@ impl MockRedis {
             db: Mutex::new(Db::default()),
             scripts,
             fail: AtomicBool::new(false),
+            fail_after: AtomicU64::new(0),
             stop: AtomicBool::new(false),
             commands: AtomicU64::new(0),
         });
@@ -185,7 +188,20 @@ impl MockRedis {
 
     /// While `true`, every command gets an `-ERR` reply (outage injection).
     pub fn set_failing(&self, fail: bool) {
+        self.shared.fail_after.store(0, Ordering::SeqCst);
         self.shared.fail.store(fail, Ordering::SeqCst);
+    }
+
+    /// Allow `n` commands to succeed, then fail every subsequent command until
+    /// `set_failing(false)`.
+    pub fn fail_after_commands(&self, n: u64) {
+        self.shared.fail.store(false, Ordering::SeqCst);
+        self.shared.fail_after.store(n, Ordering::SeqCst);
+    }
+
+    /// Insert a persistent string key (no TTL) directly into the mock DB.
+    pub fn set_raw_no_ttl(&self, key: &str, value: Vec<u8>) {
+        self.shared.db().set_str(key.as_bytes(), value, None);
     }
 
     /// Forget loaded scripts so the next `EVALSHA` gets `NOSCRIPT`
@@ -310,6 +326,16 @@ fn serve(stream: TcpStream, sh: Arc<Shared>) {
             return;
         }
         sh.commands.fetch_add(1, Ordering::Relaxed);
+        let countdown = sh.fail_after.load(Ordering::SeqCst);
+        if countdown > 0
+            && sh
+                .fail_after
+                .compare_exchange(countdown, countdown - 1, Ordering::SeqCst, Ordering::SeqCst)
+                .is_ok()
+            && countdown == 1
+        {
+            sh.fail.store(true, Ordering::SeqCst);
+        }
         let reply = if sh.fail.load(Ordering::SeqCst) {
             Reply::Err("ERR injected failure".into())
         } else {
@@ -576,10 +602,105 @@ impl Db {
                 self.set(&a[0])?.is_some_and(|s| s.contains(&a[1])),
             ))),
             "SCARD" if arity(1) => Ok(Reply::Int(self.set(&a[0])?.map_or(0, |s| s.len() as i64))),
+            "PTTL" if arity(1) => match self.map.get(&a[0]) {
+                None => Ok(Reply::Int(-2)),
+                Some(e) => match e.expires {
+                    None => Ok(Reply::Int(-1)),
+                    Some(exp) => Ok(Reply::Int(
+                        exp.saturating_duration_since(Instant::now()).as_millis() as i64,
+                    )),
+                },
+            },
+            "PEXPIRE" if arity(2) => {
+                let ms = int_arg(&a[1])
+                    .filter(|v| *v > 0)
+                    .ok_or_else(|| Reply::Err("ERR invalid expire time".into()))?
+                    as u64;
+                if let Some(e) = self.map.get_mut(&a[0]) {
+                    e.expires = Some(Instant::now() + Duration::from_millis(ms));
+                    Ok(Reply::Int(1))
+                } else {
+                    Ok(Reply::Int(0))
+                }
+            }
+            "SCAN" if !a.is_empty() => {
+                let cursor = int_arg(&a[0])
+                    .filter(|v| *v >= 0)
+                    .ok_or_else(|| Reply::Err("ERR invalid cursor".into()))?
+                    as usize;
+                let mut pattern: Option<&[u8]> = None;
+                let mut count: usize = 10;
+                let mut i = 1;
+                while i < a.len() {
+                    match upper(&a[i]).as_str() {
+                        "MATCH" => {
+                            pattern = a.get(i + 1).map(Vec::as_slice);
+                            i += 2;
+                        }
+                        "COUNT" => {
+                            count = a
+                                .get(i + 1)
+                                .and_then(|v| int_arg(v))
+                                .filter(|v| *v > 0)
+                                .ok_or_else(|| Reply::Err("ERR syntax error".into()))?
+                                as usize;
+                            i += 2;
+                        }
+                        _ => return Err(Reply::Err("ERR syntax error".into())),
+                    }
+                }
+                let now = Instant::now();
+                let mut matched: Vec<Vec<u8>> = self
+                    .map
+                    .iter()
+                    .filter(|(_, e)| e.expires.is_none_or(|exp| exp > now))
+                    .map(|(k, _)| k.clone())
+                    .filter(|k| pattern.is_none_or(|p| glob_match(p, k)))
+                    .collect();
+                matched.sort();
+                let start = cursor.min(matched.len());
+                let end = (start + count).min(matched.len());
+                let next_cursor = if end >= matched.len() { 0 } else { end };
+                let batch = matched[start..end]
+                    .iter()
+                    .cloned()
+                    .map(Reply::Bulk)
+                    .collect();
+                Ok(Reply::Array(vec![
+                    Reply::Bulk(next_cursor.to_string().into_bytes()),
+                    Reply::Array(batch),
+                ]))
+            }
             _ => Err(Reply::Err(format!("ERR mock: unsupported command '{cmd}'"))),
         })();
         res.unwrap_or_else(|e| e)
     }
+}
+
+/// Simple Redis `SCAN MATCH` glob matcher supporting `*` and `?`.
+fn glob_match(pat: &[u8], text: &[u8]) -> bool {
+    let (mut pi, mut ti) = (0usize, 0usize);
+    let (mut star_p, mut star_t) = (None, 0usize);
+    while ti < text.len() {
+        if pi < pat.len() && (pat[pi] == b'?' || pat[pi] == text[ti]) {
+            pi += 1;
+            ti += 1;
+        } else if pi < pat.len() && pat[pi] == b'*' {
+            star_p = Some(pi);
+            pi += 1;
+            star_t = ti;
+        } else if let Some(sp) = star_p {
+            pi = sp + 1;
+            star_t += 1;
+            ti = star_t;
+        } else {
+            return false;
+        }
+    }
+    while pi < pat.len() && pat[pi] == b'*' {
+        pi += 1;
+    }
+    pi == pat.len()
 }
 
 /// `pool` of a stored cell entry, mirroring `pcall(cjson.decode, cur).pool`.
@@ -598,6 +719,11 @@ fn run_script(db: &mut Db, kind: ScriptKind, keys: &[Vec<u8>], argv: &[Vec<u8>])
             |i: usize| -> Result<i64, Reply> { a(i).and_then(|v| int_arg(v).ok_or_else(bad)) };
         match kind {
             ScriptKind::IdemStore => {
+                if let (Some(rev), Some(marker)) = (keys.get(4), argv.get(10)) {
+                    if !marker.is_empty() && db.set(rev)?.is_some_and(|s| s.contains(marker)) {
+                        return Ok(Reply::Array(vec![Reply::Int(4)]));
+                    }
+                }
                 if let Some(cur) = db.get_str(k(0)?)? {
                     return Ok(Reply::Array(vec![Reply::Int(1), Reply::Bulk(cur)]));
                 }
@@ -634,7 +760,8 @@ fn run_script(db: &mut Db, kind: ScriptKind, keys: &[Vec<u8>], argv: &[Vec<u8>])
                         db.set_str(k(2)?, position.clone(), None);
                     }
                     if ends {
-                        db.set_str(k(3)?, a(1)?.clone(), None);
+                        let term_ttl = num(9)? as u64;
+                        db.set_str(k(3)?, a(1)?.clone(), Some(term_ttl));
                     }
                     return Ok(Reply::Array(vec![Reply::Int(0)]));
                 }
@@ -644,14 +771,25 @@ fn run_script(db: &mut Db, kind: ScriptKind, keys: &[Vec<u8>], argv: &[Vec<u8>])
                 Ok(Reply::Array(vec![Reply::Int(0)]))
             }
             ScriptKind::TerminalClaim => {
+                if let (Some(rev), Some(marker)) = (keys.get(2), argv.get(2)) {
+                    if !marker.is_empty() && db.set(rev)?.is_some_and(|s| s.contains(marker)) {
+                        return Ok(Reply::Nil);
+                    }
+                }
                 if let Some(cur) = db.get_str(k(0)?)? {
                     return Ok(Reply::Bulk(cur));
                 }
-                db.set_str(k(0)?, a(0)?.clone(), None);
+                let term_ttl = num(1)? as u64;
+                db.set_str(k(0)?, a(0)?.clone(), Some(term_ttl));
                 db.map.remove(k(1)?);
                 Ok(Reply::Bulk(a(0)?.clone()))
             }
             ScriptKind::HeadWrite => {
+                if let (Some(rev), Some(marker)) = (keys.get(1), argv.get(3)) {
+                    if !marker.is_empty() && db.set(rev)?.is_some_and(|s| s.contains(marker)) {
+                        return Ok(Reply::Int(0));
+                    }
+                }
                 let cur = db.get_str(k(0)?)?;
                 let mut since = cur
                     .as_deref()

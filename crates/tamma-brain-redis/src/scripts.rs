@@ -31,6 +31,9 @@
 /// already exists (`stored` = `fingerprint ‖ body`), or `{2}` when another
 /// operation already claimed `(run_id, step_seq)` (or a higher step).
 pub const IDEM_STORE: &str = r#"
+if KEYS[5] and ARGV[11] and ARGV[11] ~= '' and redis.call('SISMEMBER', KEYS[5], ARGV[11]) == 1 then
+  return {4}
+end
 local cur = redis.call('GET', KEYS[1])
 if cur then
   return {1, cur}
@@ -65,7 +68,7 @@ if ARGV[5] == '1' then
     redis.call('SET', KEYS[3], ARGV[8])
   end
   if ARGV[9] == '1' then
-    redis.call('SET', KEYS[4], ARGV[2])
+    redis.call('SET', KEYS[4], ARGV[2], 'PX', ARGV[10])
   end
   return {0}
 end
@@ -81,11 +84,14 @@ return {0}
 /// Returns the run's record: the one it had, or `ARGV[1]`, written with no
 /// TTL while the position (the run has ended) is deleted.
 pub const TERMINAL_CLAIM: &str = r#"
+if KEYS[3] and ARGV[3] and ARGV[3] ~= '' and redis.call('SISMEMBER', KEYS[3], ARGV[3]) == 1 then
+  return false
+end
 local cur = redis.call('GET', KEYS[1])
 if cur then
   return cur
 end
-redis.call('SET', KEYS[1], ARGV[1])
+redis.call('SET', KEYS[1], ARGV[1], 'PX', ARGV[2])
 redis.call('DEL', KEYS[2])
 return ARGV[1]
 "#;
@@ -101,6 +107,9 @@ return ARGV[1]
 /// Returns `1` when written, `0` when not: the run went on later than that
 /// (`note`), or at that time or later.
 pub const HEAD_WRITE: &str = r#"
+if KEYS[2] and ARGV[4] and ARGV[4] ~= '' and redis.call('SISMEMBER', KEYS[2], ARGV[4]) == 1 then
+  return 0
+end
 local cur = redis.call('GET', KEYS[1])
 local since = cur and string.match(cur, '^(%d+)|') or '0'
 local token = ARGV[2]

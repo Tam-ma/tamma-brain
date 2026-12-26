@@ -1309,10 +1309,18 @@ On the gateway it:
   no service key), the erase **fails closed**: `503`, nothing reported
   erased, `tamma_brain_seat_erases_failed_total` counts it, and the caller
   retries the whole erase (every step is idempotent);
+* deletes the seat's run heads and terminal records (and their companion
+  position and high-water mark keys) across all pools, scanning Redis in
+  batches and failing closed (`503`) if any entry cannot be read or
+  classified. Terminal records also carry a 7-day TTL, which is backfilled on
+  pre-existing records during the scan; heads of open runs keep no TTL.
+  In-flight writes check the seat's erased marker atomically so a late
+  response cannot re-create a head, terminal record, or idempotent entry
+  after erasure;
 * deletes the tenant's cell pins in both pools (Redis `pin` keys, with the
   per-cell counts). Pins are placement only: other seats' runs keep their
   cell, and the tenant's next new run is placed again;
-* drops the seat's rate-limit bucket, anomaly counters and watermark-ledger
+* drops the seat's rate-limit buckets, anomaly counters and watermark-ledger
   entries on the replica that served the call (these are per-replica memory and
   expire on their own elsewhere: buckets and counters within minutes, ledger
   entries after 7 days);
@@ -1320,8 +1328,8 @@ On the gateway it:
   records that an erase happened, not whose) and counts
   `tamma_brain_seats_erased_total`.
 
-It does not reach: idempotent answers and per-run high-water marks (keyed by run,
-not seat; they expire after 15 minutes and 48 hours by default)
+It does not reach: short-lived idempotent answer entries for runs whose head
+and terminal record are already gone (they expire after 15 minutes by default)
 and audit events already written.
 
 The router (`tamma-brain-router`) never sends an erase to one backend alone: any
