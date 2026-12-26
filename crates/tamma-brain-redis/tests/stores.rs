@@ -1756,6 +1756,46 @@ fn live_seat_erase_run_keys() {
 }
 
 #[test]
+#[ignore = "requires TEST_REDIS_URL"]
+fn live_github_push_refused_after_seat_erase() {
+    use tamma_brain_core::github::{GitHubStore, QueueLimits, SeatRef};
+    use tamma_brain_redis::RedisGitHubStore;
+
+    let Ok(url) = std::env::var("TEST_REDIS_URL") else {
+        return;
+    };
+    let prefix = unique_prefix();
+    let stores = replica(&url, &prefix);
+    let gh = RedisGitHubStore::new(stores.shared.clone(), QueueLimits::default());
+    let now = 1_800_000_000_000;
+
+    let erased = SeatRef::new("tenant-gh", "seat-gone").expect("seat");
+    let active = SeatRef::new("tenant-gh", "seat-keep").expect("seat");
+
+    stores
+        .devices
+        .erase_seat("tenant-gh", "seat-gone", now)
+        .expect("erase seat");
+
+    let seq_erased = gh
+        .push(&erased, r#"{"delivery_id":"d-erased"}"#, now)
+        .expect("push erased");
+    assert_eq!(seq_erased, 0, "push for an erased seat must be refused");
+    let read_erased = gh.read(&erased, 0, 10, now).expect("read erased");
+    assert!(
+        read_erased.events.is_empty(),
+        "no queue entry may be created for an erased seat"
+    );
+
+    let seq_active = gh
+        .push(&active, r#"{"delivery_id":"d-active"}"#, now)
+        .expect("push active");
+    assert!(seq_active > 0, "push for another seat must still work");
+    let read_active = gh.read(&active, 0, 10, now).expect("read active");
+    assert_eq!(read_active.events.len(), 1);
+}
+
+#[test]
 fn erase_seat_runs_with_100k_other_keys_is_fast() {
     use std::time::Instant;
     use tamma_brain_core::store::RunOwner;

@@ -47,7 +47,7 @@ jobs:
         run: |
           live=(cargo test -p tamma-brain-redis --test stores -- --ignored live_github live_pins_and_placement live_seat_erase_run_keys)
           found="$("${live[@]}" --list | grep -c ': test$' || true)"
-          if [ "$found" -lt 4 ]; then echo "::error::$found live Redis tests, expected 4 or more"; exit 1; fi
+          if [ "$found" -lt 5 ]; then echo "::error::$found live Redis tests, expected 5 or more"; exit 1; fi
           "${live[@]}"
       - name: JSON Schemas are up to date
         run: |
