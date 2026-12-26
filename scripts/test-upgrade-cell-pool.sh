@@ -711,6 +711,9 @@ STUB
     fail "a failed way back is not reported as closed: $out"
   fi
   [ -f "$stub/u/state/move-desktop.env" ] || fail "a failed way back removed the move file"
+  # The old cells may have written again: the backup from before must not be used any more.
+  grep -q "^BACKUP_FILE=''$" "$stub/u/state/move-desktop.env" || fail "the way back kept a backup that is out of date"
+  if compgen -G "$stub/u/state/elsa-desktop-op-back-*.pgdump.gz" >/dev/null; then fail "a way back left its backup behind"; fi
   # The next dispatch may still go back, also when it fails before it does anything itself.
   : > "$stub/u/log"
   rc=0; out="$(run_u op-back-next upgrade TARGET_IMAGE="ghcr.io/tam-ma/tamma-elsa:sha-next340" STUB_SAAS_STATUS=offline 2>&1)" || rc=$?
@@ -726,6 +729,19 @@ STUB
   # shellcheck disable=SC1091
   bak_unexp="$(. "$stub/u/state/move-desktop.env" && printf '%s' "$BACKUP_FILE")"
   [ -n "$bak_unexp" ] && [ -f "$bak_unexp" ] || fail "the backup was not kept"
+  # Not even when .env names the old image again, or the move file is from before the marker.
+  cp -p "$stub/u/.env" "$stub/u/env.keep"; cp -p "$stub/u/state/move-desktop.env" "$stub/u/move.keep"
+  grep -q '^CELLS_STARTED=yes$' "$stub/u/move.keep" || fail "the move file does not say that new cells were started"
+  for marker in yes missing; do
+    sed "s#^TAMMA_ELSA_DESKTOP_IMAGE=.*#TAMMA_ELSA_DESKTOP_IMAGE=${img_now}#" "$stub/u/env.keep" > "$stub/u/.env"
+    if [ "$marker" = "missing" ]; then grep -v '^CELLS_STARTED=' "$stub/u/move.keep" > "$stub/u/state/move-desktop.env"; fi
+    : > "$stub/u/log"
+    rc=0; out="$(run_u "op-drift-$marker" upgrade TARGET_IMAGE="ghcr.io/tam-ma/tamma-elsa:sha-next340" STUB_UNEXP_DB=some 2>&1)" || rc=$?
+    if [ "$rc" -eq 0 ] || ! grep -q '^unexpected runs (disabled-brain): desktop some$' <<<"$out" || grep -q "is OPEN again" <<<"$out" || grep -q '^compose up ' "$stub/u/log"; then
+      fail "marker $marker: went back although new cells may have started: $out"
+    fi
+  done
+  mv "$stub/u/env.keep" "$stub/u/.env"; mv "$stub/u/move.keep" "$stub/u/state/move-desktop.env"
   : > "$stub/u/log"
   rc=0; out="$(run_u op-noback-b upgrade TARGET_IMAGE="ghcr.io/tam-ma/tamma-elsa:sha-next340" STUB_UNEXP_DB=some STUB_UNEXP_DB_DEFS="research" 2>&1)" || rc=$?
   if [ "$rc" -eq 0 ] || ! grep -q '^unexpected runs (disabled-brain): desktop some$' <<<"$out" \

@@ -107,11 +107,12 @@ fail_stop() {
 fail_preflight() { detect_pool_state; fail_stop "$1" "$2"; }
 
 # An upgrade changes nothing that lasts until the first new cell starts: until then the old
-# cells, their image and their database are as they were. The pool's image in .env tells
-# whether an interrupted move got that far, because it is written before the new cells start.
+# cells, their image and their database are as they were. CELLS_STARTED in the move file says
+# so for an interrupted move: "yes" is written before anything of the new cells, and stays.
+# Anything but "no" (an older move file has no such line) means: do not go back.
 arm_go_back() {
   local cur
-  if [ "$MOVE_ACTION" != "upgrade" ] || [ -n "$PHASE" ] || [ -n "$DB_STATE" ] || [ ! -f "$CELLS_FILE" ]; then return 0; fi
+  if [ "$CELLS_STARTED" != "no" ] || [ "$MOVE_ACTION" != "upgrade" ] || [ -n "$PHASE" ] || [ -n "$DB_STATE" ] || [ ! -f "$CELLS_FILE" ]; then return 0; fi
   cur="$(get_kv "$ENV_FILE" "TAMMA_ELSA_${POOL_UPPER}_IMAGE")"
   if [ -z "$cur" ]; then cur="$(get_kv "$ENV_FILE" "TAMMA_ELSA_SERVER_IMAGE")"; fi
   if [ "$cur" != "$OLD_IMAGE" ]; then return 0; fi
@@ -140,9 +141,15 @@ try_go_back() {
 }
 
 go_back() {
+  local old_bak
   echo ">>> [${POOL}] No new cell was started yet: starting the old cells and opening the pool again" || true
   if [ -n "$stop_pid" ]; then wait "$stop_pid" 2>/dev/null || true; fi
   write_pool_settings "$OLD_IMAGE" "$OLD_RESUME" || return 1
+  # The old cells go on writing from here, so this move's backup is out of date: a later
+  # attempt must make its own, and never restore this one.
+  old_bak="$BACKUP_FILE"; BACKUP_FILE="" BACKUP_SHA256="" CLOSED_AT=""
+  ( write_move_file ) || return 1
+  if [ -n "$old_bak" ]; then rm -f "$old_bak"; fi
   "${DC[@]}" up -d --no-recreate --wait --wait-timeout "$WAIT_TIMEOUT" "$CELL1" "$CELL2" </dev/null >>"$DETAIL_LOG" 2>&1 9>&- || return 1
   WANT_IMG_ID="$OLD_IMAGE_ID"
   wait_cell_ready "$CELL1" && wait_cell_ready "$CELL2" || return 1
@@ -244,7 +251,7 @@ sys.exit(0 if ok else 1)
 
 load_state_file() {
   local f="$1"
-  OP_ID="" MOVE_ID="" MOVE_ACTION="" OLD_IMAGE="" OLD_IMAGE_ID="" OLD_IMAGE_DIGEST="" NEW_IMAGE="" OLD_RESUME="" NEW_RESUME="" BACKUP_FILE="" BACKUP_SHA256="" PHASE="" DB_STATE="" CLOSED_AT=""
+  OP_ID="" MOVE_ID="" MOVE_ACTION="" OLD_IMAGE="" OLD_IMAGE_ID="" OLD_IMAGE_DIGEST="" NEW_IMAGE="" OLD_RESUME="" NEW_RESUME="" BACKUP_FILE="" BACKUP_SHA256="" PHASE="" DB_STATE="" CLOSED_AT="" CELLS_STARTED=""
   [ -r "$f" ] && bash -n "$f" 2>/dev/null || return 1
   python3 -c '
 import re, sys
@@ -256,10 +263,12 @@ want = {
     "OLD_IMAGE": word, "OLD_IMAGE_ID": word, "OLD_IMAGE_DIGEST": word, "NEW_IMAGE": word,
     "OLD_RESUME": flag, "NEW_RESUME": flag, "BACKUP_FILE": word, "BACKUP_SHA256": word,
     "PHASE": sq + "|db_done|reopening|fix_forward", "DB_STATE": sq + "|restore|reset_empty", "CLOSED_AT": sq + "|[0-9]+",
+    "CELLS_STARTED": sq + "|yes|no",
 }
 with open(sys.argv[1], encoding="utf-8") as fh:
     lines = [ln.partition("=") for ln in fh.read().split("\n") if ln]
-ok = sorted(k for k, _, _ in lines) == sorted(want) and all(re.fullmatch(want[k], v, re.ASCII) for k, _, v in lines)
+keys = sorted(k for k, _, _ in lines)
+ok = keys in (sorted(want), sorted(set(want) - {"CELLS_STARTED"})) and all(re.fullmatch(want[k], v, re.ASCII) for k, _, v in lines)
 sys.exit(0 if ok else 1)
 ' "$f" 2>>"$DETAIL_LOG" || return 1
   # shellcheck disable=SC1090
@@ -269,8 +278,8 @@ sys.exit(0 if ok else 1)
 
 write_move_file() {
   local c
-  c="$(printf 'OP_ID=%q\nMOVE_ID=%q\nMOVE_ACTION=%q\nOLD_IMAGE=%q\nOLD_IMAGE_ID=%q\nOLD_IMAGE_DIGEST=%q\nNEW_IMAGE=%q\nOLD_RESUME=%q\nNEW_RESUME=%q\nBACKUP_FILE=%q\nBACKUP_SHA256=%q\nPHASE=%q\nDB_STATE=%q\nCLOSED_AT=%q\n' \
-    "$OP_ID" "$MOVE_ID" "$MOVE_ACTION" "$OLD_IMAGE" "$OLD_IMAGE_ID" "$OLD_IMAGE_DIGEST" "$NEW_IMAGE" "$OLD_RESUME" "$NEW_RESUME" "$BACKUP_FILE" "$BACKUP_SHA256" "$PHASE" "$DB_STATE" "$CLOSED_AT")"
+  c="$(printf 'OP_ID=%q\nMOVE_ID=%q\nMOVE_ACTION=%q\nOLD_IMAGE=%q\nOLD_IMAGE_ID=%q\nOLD_IMAGE_DIGEST=%q\nNEW_IMAGE=%q\nOLD_RESUME=%q\nNEW_RESUME=%q\nBACKUP_FILE=%q\nBACKUP_SHA256=%q\nPHASE=%q\nDB_STATE=%q\nCLOSED_AT=%q\nCELLS_STARTED=%q\n' \
+    "$OP_ID" "$MOVE_ID" "$MOVE_ACTION" "$OLD_IMAGE" "$OLD_IMAGE_ID" "$OLD_IMAGE_DIGEST" "$NEW_IMAGE" "$OLD_RESUME" "$NEW_RESUME" "$BACKUP_FILE" "$BACKUP_SHA256" "$PHASE" "$DB_STATE" "$CLOSED_AT" "$CELLS_STARTED")"
   atomic_write "$MOVE_FILE" "$c" || fail_stop "write_move_file" "Could not write the pool move file on disk."
 }
 
@@ -492,7 +501,7 @@ if [ -n "$STAGE_DIR" ] && [ -d "$STAGE_DIR" ]; then
   done
 fi
 FRESH_MOVE=0
-OP_ID="$IN_OP_ID" MOVE_ID="" MOVE_ACTION="" OLD_IMAGE="" OLD_IMAGE_ID="" OLD_IMAGE_DIGEST="" NEW_IMAGE="" OLD_RESUME="" NEW_RESUME="" BACKUP_FILE="" BACKUP_SHA256="" PHASE="" DB_STATE="" CLOSED_AT=""
+OP_ID="$IN_OP_ID" MOVE_ID="" MOVE_ACTION="" OLD_IMAGE="" OLD_IMAGE_ID="" OLD_IMAGE_DIGEST="" NEW_IMAGE="" OLD_RESUME="" NEW_RESUME="" BACKUP_FILE="" BACKUP_SHA256="" PHASE="" DB_STATE="" CLOSED_AT="" CELLS_STARTED=""
 if [ -f "$MOVE_FILE" ]; then
   POOL_STATE="unknown"
   if ! load_state_file "$MOVE_FILE"; then
@@ -543,7 +552,7 @@ else
   if [ "$ACTION" = "restore" ]; then
     fail_preflight "restore_no_unfinished_move" "No unfinished move file found for ${POOL}; restore is only allowed for an unfinished move before reopening (a finished move cannot be restored by workflow dispatch; fix forward with upgrade instead)."
   else
-    MOVE_ID="$IN_OP_ID"
+    MOVE_ID="$IN_OP_ID"; CELLS_STARTED="no"
     MOVE_ACTION="$ACTION"; NEW_IMAGE="$TARGET_IMAGE"; NEW_RESUME="true"
     OLD_IMAGE="$(get_kv "$ENV_FILE" "TAMMA_ELSA_${POOL_UPPER}_IMAGE")"
     if [ -z "$OLD_IMAGE" ]; then OLD_IMAGE="$(get_kv "$ENV_FILE" "TAMMA_ELSA_SERVER_IMAGE")"; fi
@@ -752,6 +761,7 @@ if [ "$MOVE_ACTION" = "restore" ]; then
       || fail_stop "start_cells" "Local tag ${START_IMAGE} does not point to recorded immutable image ID."
   fi
 fi
+if [ "$CELLS_STARTED" != "yes" ]; then CELLS_STARTED="yes"; write_move_file; fi
 write_pool_settings "$START_IMAGE" "$NEW_RESUME" || fail_stop "update_env" "Could not write the pool's image and resume switch."
 # From here on the new cells may write to the database: the way back is restore.
 CAN_GO_BACK=0
