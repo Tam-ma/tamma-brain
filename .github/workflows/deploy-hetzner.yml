@@ -60,7 +60,9 @@ jobs:
       contents: read
       packages: read
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    # 15m overall cell-rollout budget (CELL_ROLL_BUDGET=900) plus setup, pull,
+    # and post-rollout health/log/stuck-run checks.
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
@@ -241,7 +243,25 @@ jobs:
             echo "::endgroup::"
           fi
 
-          # Ensure target directory exists and upload tracked compose file.
+          # Preflight: require Docker Compose >= 2.20.0 (so `up -t 60` applies
+          # to replaced containers) BEFORE modifying any file, .env, tunnel,
+          # database, or service on the host.
+          ssh "${SSH_OPTS[@]}" "$TARGET" 'bash -s' <<'REMOTE_PREFLIGHT'
+          set -euo pipefail
+          if ! raw="$(docker compose version --short 2>/dev/null)"; then
+            echo "::error title=Docker Compose version::Could not read Docker Compose version on the host (need >= 2.20.0)."
+            exit 1
+          fi
+          ver="${raw#v}"
+          if [[ "$ver" =~ ^([0-9]+)\.([0-9]+) ]] && { [ "${BASH_REMATCH[1]}" -gt 2 ] || { [ "${BASH_REMATCH[1]}" -eq 2 ] && [ "${BASH_REMATCH[2]}" -ge 20 ]; }; }; then
+            echo "Docker Compose version: $raw"
+          else
+            echo "::error title=Docker Compose version::Docker Compose $raw on the host is unsupported; need >= 2.20.0 so 'up -t' applies to replaced containers."
+            exit 1
+          fi
+          REMOTE_PREFLIGHT
+
+          # Ensure target directory exists and upload tracked compose file and cell rollout script.
           ssh "${SSH_OPTS[@]}" "$TARGET" "mkdir -p /opt/tamma-brain/deploy/build-info && chmod 700 /opt/tamma-brain/deploy"
           scp -P "$SSH_PORT" \
             -i "$SSH_DIR/id" \
@@ -249,6 +269,12 @@ jobs:
             -o StrictHostKeyChecking=yes \
             -o UserKnownHostsFile="$SSH_DIR/known_hosts" \
             deploy/docker-compose.cells.yml "${TARGET}:/opt/tamma-brain/deploy/docker-compose.cells.yml"
+          scp -P "$SSH_PORT" \
+            -i "$SSH_DIR/id" \
+            -o BatchMode=yes \
+            -o StrictHostKeyChecking=yes \
+            -o UserKnownHostsFile="$SSH_DIR/known_hosts" \
+            deploy/hetzner/roll-cells.sh "${TARGET}:/opt/tamma-brain/deploy/roll-cells.sh"
           # The paused-run count (a diagnostic) is copied on its own: if this
           # fails the deploy goes on, and the host says the count is unknown.
           PAUSED_RUNS_UPLOADED=""
@@ -261,6 +287,19 @@ jobs:
             PAUSED_RUNS_UPLOADED=1
           else
             echo "::warning::Could not upload paused-runs.sh; the deploy goes on without the paused-run count."
+          fi
+          # The post-deploy stuck-run check (a diagnostic) is copied on its own:
+          # if this fails the deploy goes on and prints unknown.
+          STUCK_RUNS_UPLOADED=""
+          if scp -P "$SSH_PORT" \
+            -i "$SSH_DIR/id" \
+            -o BatchMode=yes \
+            -o StrictHostKeyChecking=yes \
+            -o UserKnownHostsFile="$SSH_DIR/known_hosts" \
+            deploy/hetzner/stuck-runs.sh "${TARGET}:/opt/tamma-brain/deploy/stuck-runs.sh"; then
+            STUCK_RUNS_UPLOADED=1
+          else
+            echo "::warning::Could not upload stuck-runs.sh; the deploy goes on without the stuck-run check."
           fi
 
           # 30-day log retention on the host (journald, Docker logs, wtmp/btmp,
@@ -500,14 +539,25 @@ jobs:
             echo "paused runs: unknown (script not uploaded)"
           fi
 
-          # A cell that reads the store is unhealthy until it has flows. If its
-          # first read fails it asks again every minute, so keep waiting.
-          SECONDS=0
-          until docker compose -f docker-compose.cells.yml "${PROFILES[@]}" up -d --remove-orphans --wait --wait-timeout 240; do
-            if [ "${#FLOWS_ON[@]}" -gt 0 ] && [ "$SECONDS" -lt 240 ]; then
-              sleep 10
-              continue
-            fi
+          # Bring up shared stores, databases, and the gateway first, without
+          # touching the cells or removing orphans yet.
+          docker compose -f docker-compose.cells.yml "${PROFILES[@]}" up -d --wait --wait-timeout 60 \
+            redis redis-aof-compactor elsa-desktop-db elsa-saas-db gateway
+
+          # Roll cells one by one within each pool using `up -d -t 60 --wait`
+          # (no `--no-deps`, so Compose < 2.29.3 keeps the same config hash):
+          # unchanged cells are left untouched; changed cells get SIGTERM + 60s
+          # grace and must be healthy before the next cell in that pool is
+          # touched. Any down cell is repaired before touching a healthy
+          # neighbour. Bounded by one 15-minute overall budget so post-rollout
+          # checks still fit inside the 30-minute job timeout.
+          #
+          # NOTE: This rolling order is for normal releases with an unchanged
+          # database schema. The later Elsa upgrade (e.g. 3.5.3 -> 3.11.x)
+          # cannot use it, because old and new cells cannot share the migrated
+          # database.
+          FLOWS_ON_STR="${FLOWS_ON[*]:-}"
+          if ! CELL_FLOWS_ON="$FLOWS_ON_STR" CELL_ROLL_BUDGET=900 bash roll-cells.sh docker-compose.cells.yml "${PROFILES[@]}" -- $CELLS </dev/null; then
             docker compose -f docker-compose.cells.yml "${PROFILES[@]}" ps
             # A cell without flows answers 503 and says why: the runner prints
             # each cell's known fields (collect_cell, above).
@@ -515,9 +565,13 @@ jobs:
             for entry in $CELLS; do
               collect_cell "$entry" 1
             done
-            echo "::error::Not every service became healthy. To go back, set the pool's previous image tag and deploy."
             exit 1
-          done
+          fi
+
+          # Remove any orphaned containers without recreating or starting any cell
+          # (gateway has no depends_on, so omitting --no-deps never pulls cells in
+          # and keeps gateway's config hash identical across Compose versions).
+          docker compose -f docker-compose.cells.yml "${PROFILES[@]}" up -d --remove-orphans --wait --wait-timeout 60 gateway
 
           for pool in "${FLOWS_OFF[@]}"; do
             docker compose -f docker-compose.cells.yml --profile "flows-$pool" rm -sf "flow-store-$pool"
@@ -594,6 +648,20 @@ jobs:
           printf '%s\n' "$ROWS" > "$SSH_DIR/cell-health.tsv"
           bash deploy/hetzner/cell-health-wait.sh "$SSH_DIR/cell-health.tsv" deploy/hetzner/cell-collect-again.sh "${CELL_LIST[@]}" -- \
             ssh "${SSH_OPTS[@]}" "$TARGET" "CELLS='$CELLS' timeout --kill-after=5s 30s bash -s"
+
+          # Read-only check per pool for stuck runs (saved state waits on a
+          # client bookmark whose row in Elsa.Bookmarks is missing and nothing
+          # is executing). Prints only none|some|unknown to public CI logs;
+          # exact counts are kept in a 0600 file on the server. Never fails
+          # the deploy.
+          if [ "$STUCK_RUNS_UPLOADED" = 1 ]; then
+            timeout --kill-after=5s 90s ssh "${SSH_OPTS[@]}" "$TARGET" \
+              "cd /opt/tamma-brain/deploy && bash stuck-runs.sh docker-compose.cells.yml desktop saas </dev/null" \
+              || { echo "stuck runs: desktop unknown"; echo "stuck runs: saas unknown"; }
+          else
+            echo "stuck runs: desktop unknown"
+            echo "stuck runs: saas unknown"
+          fi
 
           # Every cell is healthy with the key: make it current and drop the old.
           if [ -n "$RELAY_DIR" ] && [ -z "${RELAY_SKIPPED:-}" ]; then
