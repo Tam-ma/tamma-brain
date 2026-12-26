@@ -379,10 +379,11 @@ fn only_known_capabilities_are_forwarded() {
         "refusal_dispute",
         "refusal_flows",
         "requirements_settled_by",
+        "approval_changes",
     ] {
         assert!(KNOWN_CAPABILITIES.contains(&c), "{c}");
     }
-    assert_eq!(KNOWN_CAPABILITIES.len(), 24);
+    assert_eq!(KNOWN_CAPABILITIES.len(), 25);
     let caps = |v: &[&str]| v.iter().map(|c| c.to_string()).collect::<Vec<_>>();
     assert_eq!(known_capabilities(None), None);
     assert_eq!(known_capabilities(Some(&[])), Some(vec![]));
@@ -448,6 +449,7 @@ fn a_step_needs_the_capabilities_its_features_name() {
             ),
             (StepFeature::Refusal, "refusal_dispute"),
             (StepFeature::VerifyRefusal, "refusal_dispute"),
+            (StepFeature::Rework, "approval_changes"),
         ]
     );
     let turn = ExactCall::ProviderTurn {

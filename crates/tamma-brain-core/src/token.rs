@@ -96,6 +96,14 @@ pub const FLAG_PROTOCOL_V2: u8 = 0b0010_0000;
 pub const FLAG_NOT_DELIVERED: u8 = 0b0100_0000;
 /// Set with `FLAG_HALTED` when a human wait or suspension expired.
 pub const FLAG_WAIT_EXPIRED: u8 = 0b1000_0000;
+/// Non-terminal only (`FLAG_TERMINAL` unset): the run opted into
+/// `approval_changes` (inherited by children). Shares bit 6 with
+/// terminal-only `FLAG_NOT_DELIVERED`.
+pub const FLAG_APPROVAL_CHANGES: u8 = 0b0100_0000;
+/// Non-terminal only (`FLAG_TERMINAL` unset): the current step carries
+/// `rework` metadata and may report `changed` on a work stage. Shares bit 7
+/// with terminal-only `FLAG_WAIT_EXPIRED`.
+pub const FLAG_REWORK_STEP: u8 = 0b1000_0000;
 /// Maximum children a single fan-out may spawn.
 pub const MAX_PENDING_CHILDREN: usize = 8;
 /// Maximum human decisions retained in the compact run token.
@@ -271,6 +279,16 @@ impl RunClaims {
 
     pub fn is_v3(&self) -> bool {
         self.protocol_v3
+    }
+
+    /// True when this non-terminal run opted into `approval_changes`.
+    pub fn has_approval_changes(&self) -> bool {
+        !self.is_terminal() && self.flags & FLAG_APPROVAL_CHANGES != 0
+    }
+
+    /// True when this non-terminal step carries `rework` metadata.
+    pub fn is_rework_step(&self) -> bool {
+        !self.is_terminal() && !self.is_awaiting_human() && self.flags & FLAG_REWORK_STEP != 0
     }
 
     pub fn protocol_version(&self) -> &'static str {
