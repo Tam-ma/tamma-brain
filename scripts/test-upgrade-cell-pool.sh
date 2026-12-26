@@ -266,6 +266,10 @@ echo "stuck runs: $2 ${STUB_STUCK:-none}"
 STUB
 cat > "$stub/u/unexpected-runs.sh" <<'STUB'
 #!/usr/bin/env bash
+# With STUB_UNEXP_LATE=1 it is found only once the move has begun (its move file exists).
+if [ "${STUB_UNEXP_LATE:-0}" = "1" ] && [ ! -f "$(dirname "$1")/state/move-$2.env" ]; then
+  STUB_UNEXP_NB=none STUB_UNEXP_DB=none STUB_UNEXP_REASON=""
+fi
 nb="${STUB_UNEXP_NB:-none}"
 db="${STUB_UNEXP_DB:-none}"
 if [ -n "${STUB_UNEXP_REASON:-}" ]; then echo "unexpected runs reason: ${STUB_UNEXP_REASON}" >&2; fi
@@ -622,8 +626,20 @@ STUB
   #     - some of (b) disabled-brain stops move; explicit ACCEPT_UNEXPECTED_RUNS=1 continues with same backup
   #     - unknown (missing script) stops move; ACCEPT_UNEXPECTED_RUNS=1 continues
   #     - reset_empty skips the check even when unexpected runs exist
+  # Found before the move begins: refused with nothing closed, stopped or written.
   : > "$stub/u/log"
-  rc=0; out="$(run_u op-unexp-a upgrade TARGET_IMAGE="ghcr.io/tam-ma/tamma-elsa:sha-next340" STUB_UNEXP_NB=some STUB_UNEXP_NB_DEFS="create-issues" 2>&1)" || rc=$?
+  for verdict in some unknown; do
+    rc=0; out="$(run_u "op-unexp-early-$verdict" upgrade TARGET_IMAGE="ghcr.io/tam-ma/tamma-elsa:sha-next340" STUB_UNEXP_NB="$verdict" 2>&1)" || rc=$?
+    if [ "$rc" -eq 0 ] || ! grep -q "was not closed" <<<"$out" || ! grep -q "pool_upgrade_accept_unexpected_runs=true" <<<"$out"; then
+      fail "unexpected runs ($verdict) found before the move did not refuse it: $out"
+    fi
+    if grep -qE '^compose (stop|up) ' "$stub/u/log" || [ -f "$stub/u/state/move-desktop.env" ]; then
+      fail "a move refused for unexpected runs ($verdict) changed something"
+    fi
+  done
+  # Found only once the pool is stopped.
+  : > "$stub/u/log"
+  rc=0; out="$(run_u op-unexp-a upgrade TARGET_IMAGE="ghcr.io/tam-ma/tamma-elsa:sha-next340" STUB_UNEXP_LATE=1 STUB_UNEXP_NB=some STUB_UNEXP_NB_DEFS="create-issues" 2>&1)" || rc=$?
   if [ "$rc" -eq 0 ] || ! grep -q "unexpected_runs" <<<"$out" || ! grep -q "pool_upgrade_accept_unexpected_runs=true" <<<"$out"; then
     fail "unexpected non-brain runs did not stop with clear decision message: $out"
   fi

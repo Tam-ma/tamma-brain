@@ -95,6 +95,29 @@ fail_stop() {
 
 fail_preflight() { detect_pool_state; fail_stop "$1" "$2"; }
 
+# Prints the fixed verdict lines for unfinished runs that are not of the expected kind and
+# sets nb_v and db_v (none, some or unknown). Read-only: works on a running and a stopped pool.
+check_unexpected_runs() {
+  nb_v="unknown" db_v="unknown" unexp_reason="" nb_defs="" db_defs=""
+  if [ -f "$UNEXPECTED_RUNS_SCRIPT" ]; then
+    unexp_err="${STATE_DIR}/.unexp-err.$$"; : > "$unexp_err"
+    if [ -n "${COMPOSE_PROJECT:-}" ]; then unexp_out="$(COMPOSE_PROJECT_NAME="$COMPOSE_PROJECT" bash "$UNEXPECTED_RUNS_SCRIPT" "$COMPOSE_FILE" "$POOL" 2>"$unexp_err" 9>&-)" || true
+    else unexp_out="$(bash "$UNEXPECTED_RUNS_SCRIPT" "$COMPOSE_FILE" "$POOL" 2>"$unexp_err" 9>&-)" || true; fi
+    cat "$unexp_err" >> "$DETAIL_LOG" 2>/dev/null || true
+    unexp_reason="$(grep -m1 -E '^unexpected runs reason: (relay|database|flow list missing|flow list unreadable|runs query)$' "$unexp_err" || true)"
+    rm -f "$unexp_err"
+    nb_v="$(sed -nE "s/^unexpected runs \(non-brain\): ${POOL} (none|some|unknown)$/\1/p" <<<"$unexp_out" | head -n1)"; [ -n "$nb_v" ] || nb_v="unknown"
+    db_v="$(sed -nE "s/^unexpected runs \(disabled-brain\): ${POOL} (none|some|unknown)$/\1/p" <<<"$unexp_out" | head -n1)"; [ -n "$db_v" ] || db_v="unknown"
+    nb_defs="$(sed -nE "s/^unexpected runs \(non-brain\) definitions: ${POOL} ([a-z0-9._,<>-]+)$/\1/p" <<<"$unexp_out" | head -n1)"
+    db_defs="$(sed -nE "s/^unexpected runs \(disabled-brain\) definitions: ${POOL} ([a-z0-9._,<>-]+)$/\1/p" <<<"$unexp_out" | head -n1)"
+  fi
+  echo "unexpected runs (non-brain): ${POOL} ${nb_v}"
+  if [ "$nb_v" = "some" ] && [ -n "$nb_defs" ]; then echo "unexpected runs (non-brain) definitions: ${POOL} ${nb_defs}"; fi
+  echo "unexpected runs (disabled-brain): ${POOL} ${db_v}"
+  if [ "$db_v" = "some" ] && [ -n "$db_defs" ]; then echo "unexpected runs (disabled-brain) definitions: ${POOL} ${db_defs}"; fi
+  if [ -n "$unexp_reason" ] && { [ "$nb_v" = "unknown" ] || [ "$db_v" = "unknown" ]; }; then echo "$unexp_reason"; fi
+}
+
 test_hook() {
   if [ "${TEST_KILL_AT:-}" != "$1" ]; then return 0; fi
   if is_prod_path "$COMPOSE_DIR" || is_prod_path "$STATE_DIR"; then return 0; fi
@@ -487,6 +510,15 @@ if [ "$MOVE_ACTION" = "upgrade" ]; then
   run_psql "$DB_CID" elsa -c 'SELECT 1' >/dev/null || fail_preflight "preflight_db" "Database 'elsa' on ${DB_SVC} did not answer SELECT 1."
 fi
 
+# The same check runs again below once the pool is stopped. Asking before closing means that
+# an answer which would stop the move there refuses it here, with nothing changed.
+if [ "$MOVE_ACTION" = "upgrade" ] && [ "$FRESH_MOVE" = "1" ]; then
+  check_unexpected_runs
+  if { [ "$nb_v" != "none" ] || [ "$db_v" != "none" ]; } && [ "$ACCEPT_UNEXPECTED_RUNS" != "1" ]; then
+    fail_preflight "unexpected_runs" "Unexpected unfinished runs in ${POOL}, or they could not be read (non-brain=${nb_v}, disabled-brain=${db_v}). Nothing was changed. Clear them up, or run upgrade with pool_upgrade_accept_unexpected_runs=true."
+  fi
+fi
+
 if [ "$PHASE" != "reopening" ]; then
   gateway_cells "check_open" "$FRESH_MOVE" || fail_preflight "preflight_gateway" "Gateway check failed: ensure both ${POOL} cells exist and ${OTHER_POOL} is open."
   if [ -z "$PHASE" ]; then
@@ -583,24 +615,8 @@ fi
 
 # Before starting new cells on upgrade (pool stopped, backup kept): check for non-Brain or disabled-Brain unfinished runs.
 if [ "$MOVE_ACTION" = "upgrade" ] && [ "$PHASE" != "reopening" ]; then
-  t0=$SECONDS; nb_v="unknown" db_v="unknown" unexp_reason="" nb_defs="" db_defs=""
-  if [ -f "$UNEXPECTED_RUNS_SCRIPT" ]; then
-    unexp_err="${STATE_DIR}/.unexp-err.$$"; : > "$unexp_err"
-    if [ -n "${COMPOSE_PROJECT:-}" ]; then unexp_out="$(COMPOSE_PROJECT_NAME="$COMPOSE_PROJECT" bash "$UNEXPECTED_RUNS_SCRIPT" "$COMPOSE_FILE" "$POOL" 2>"$unexp_err" 9>&-)" || true
-    else unexp_out="$(bash "$UNEXPECTED_RUNS_SCRIPT" "$COMPOSE_FILE" "$POOL" 2>"$unexp_err" 9>&-)" || true; fi
-    cat "$unexp_err" >> "$DETAIL_LOG" 2>/dev/null || true
-    unexp_reason="$(grep -m1 -E '^unexpected runs reason: (relay|database|flow list missing|flow list unreadable|runs query)$' "$unexp_err" || true)"
-    rm -f "$unexp_err"
-    nb_v="$(sed -nE "s/^unexpected runs \(non-brain\): ${POOL} (none|some|unknown)$/\1/p" <<<"$unexp_out" | head -n1)"; [ -n "$nb_v" ] || nb_v="unknown"
-    db_v="$(sed -nE "s/^unexpected runs \(disabled-brain\): ${POOL} (none|some|unknown)$/\1/p" <<<"$unexp_out" | head -n1)"; [ -n "$db_v" ] || db_v="unknown"
-    nb_defs="$(sed -nE "s/^unexpected runs \(non-brain\) definitions: ${POOL} ([a-z0-9._,<>-]+)$/\1/p" <<<"$unexp_out" | head -n1)"
-    db_defs="$(sed -nE "s/^unexpected runs \(disabled-brain\) definitions: ${POOL} ([a-z0-9._,<>-]+)$/\1/p" <<<"$unexp_out" | head -n1)"
-  fi
-  echo "unexpected runs (non-brain): ${POOL} ${nb_v}"
-  if [ "$nb_v" = "some" ] && [ -n "$nb_defs" ]; then echo "unexpected runs (non-brain) definitions: ${POOL} ${nb_defs}"; fi
-  echo "unexpected runs (disabled-brain): ${POOL} ${db_v}"
-  if [ "$db_v" = "some" ] && [ -n "$db_defs" ]; then echo "unexpected runs (disabled-brain) definitions: ${POOL} ${db_defs}"; fi
-  if [ -n "$unexp_reason" ] && { [ "$nb_v" = "unknown" ] || [ "$db_v" = "unknown" ]; }; then echo "$unexp_reason"; fi
+  t0=$SECONDS
+  check_unexpected_runs
   t_check=$((SECONDS - t0))
   if [ "$nb_v" != "none" ] || [ "$db_v" != "none" ]; then
     if [ "$ACCEPT_UNEXPECTED_RUNS" = "1" ]; then
