@@ -609,8 +609,41 @@ if [ "$rc" -eq 0 ] || ! grep -q "unclean_stop" <<<"$unc_out"; then
   tail -n 25 <<<"$unc_out" >&2
   exit 1
 fi
+extract_timing() {
+  local pool="$1" action="$2" out="$3" line
+  line="$(grep -m1 -E "^>>> \[${pool}\] pool closed duration \(${action}\): [0-9]+s \(drain=[0-9]+s stop=[0-9]+s backup=[0-9]+s check=[0-9]+s db=[0-9]+s start_health=[0-9]+s stuck=[0-9]+s reopen=[0-9]+s\); the gateway holds requests up to 45s while closed unless waiter limits are reached$" <<<"$out" || true)"
+  [ -n "$line" ] || { echo "::error::missing per-phase closed duration line for ${pool} ${action}" >&2; exit 1; }
+  echo "$line"
+}
+total_of() { sed -nE 's/^>>> \[[^]]+\] pool closed duration \([^)]+\): ([0-9]+)s .*/\1/p' <<<"$1"; }
+
 assert_went_back "unclean stop (OLD->NEW)" "$unc_out" "$old_img_id"
 section_done "3e. OLD->NEW failure before new cells start went back to OLD image (verified by image ID)"
+
+# 3f. Production move order (SaaS first, then Desktop):
+#     clean SaaS OLD->NEW move -> read back (gateway + full-table clone verification) ->
+#     one normal deploy with the SaaS pin protecting SaaS while Desktop stays on OLD_IMAGE.
+saas_first_out="$(MOVE_POOL=saas run_wrapper "rehearsal-saas-first-upg" upgrade "$NEW_TAG" 0 2>&1)"
+grep -q "^POOL_MOVE_DONE action=upgrade pool=saas tag=${NEW_TAG}$" <<<"$saas_first_out" \
+  || { echo "::error::SaaS-first upgrade did not finish with POOL_MOVE_DONE" >&2; exit 1; }
+saas_first_line="$(extract_timing saas upgrade "$saas_first_out")"
+echo "$saas_first_line"
+check_resume_env saas-cell-1 "true"
+check_resume_env saas-cell-2 "true"
+python3 tests/cell-upgrade/driver.py check-saas "$GATEWAY_URL" "$KEY_DIR" "$RUNS_JSON"
+python3 tests/cell-upgrade/seed.py verify-after-move saas "$PROJ" "$WORK_DIR" "$REPO_ROOT" "$GATEWAY_URL" "$KEY_DIR" "$RUNS_JSON" "$SEED_STATE_JSON"
+
+[ -f "${STATE_DIR}/pin-saas.env" ] || { echo "::error::pin-saas.env missing after SaaS-first move" >&2; exit 1; }
+cp "${WORK_DIR}/.env" "${WORK_DIR}/saas-pin-old-gh.env"
+sed -i "s|^TAMMA_ELSA_SAAS_IMAGE=.*|TAMMA_ELSA_SAAS_IMAGE=${OLD_IMAGE}|" "${WORK_DIR}/saas-pin-old-gh.env"
+COMPOSE_PROJECT="$PROJ" SAVED_ELSA_TAG_DESKTOP="$OLD_TAG" SAVED_ELSA_TAG_SAAS="$OLD_TAG" \
+  bash deploy/hetzner/apply-pool-pins.sh "${WORK_DIR}/.env" "${WORK_DIR}/saas-pin-old-gh.env" "$STATE_DIR" "desktop-cell-1=desktop desktop-cell-2=desktop saas-cell-1=saas saas-cell-2=saas" >/dev/null
+grep -q "^TAMMA_ELSA_SAAS_IMAGE=${NEW_IMAGE}$" "${WORK_DIR}/saas-pin-old-gh.env" \
+  || { echo "::error::SaaS pin did not protect against old tag during normal deploy" >&2; exit 1; }
+grep -q "^TAMMA_ELSA_DESKTOP_IMAGE=${OLD_IMAGE}$" "${WORK_DIR}/saas-pin-old-gh.env" \
+  || { echo "::error::normal deploy changed Desktop image while only SaaS had moved" >&2; exit 1; }
+[ -f "${STATE_DIR}/pin-saas.env" ] || { echo "::error::SaaS pin cleared prematurely while saved var was old" >&2; exit 1; }
+section_done "3f. SaaS-first move (OLD->NEW), read back, and normal deploy with SaaS pin"
 
 # 4. Full upgrade kill drills (OLD -> NEW) + Point 7 overdue timer + Point 8 finished-run cell read:
 #    Use a generous rehearsal-only deadline (default 135s) covering 3 kill drills, 2x 10s drain,
@@ -706,8 +739,8 @@ fi
 
 check_resume_env desktop-cell-1 "true"
 check_resume_env desktop-cell-2 "true"
-check_resume_env saas-cell-1    ""
-check_resume_env saas-cell-2    ""
+check_resume_env saas-cell-1    "true"
+check_resume_env saas-cell-2    "true"
 
 # Point 7 (part 2): read /v1/workflows/events FIRST (WITHOUT /continue!) and verify DB state.
 python3 tests/cell-upgrade/driver.py verify-timer "$GATEWAY_URL" "$KEY_DIR" "$RUNS_JSON" "$stop_confirmed_ms"
@@ -779,21 +812,15 @@ grep -q "^TAMMA_ELSA_DESKTOP_IMAGE=${NEW_IMAGE}$" "${WORK_DIR}/old-gh.env" || { 
 [ -f "${STATE_DIR}/pin-desktop.env" ] || { echo "::error::pin cleared prematurely" >&2; exit 1; }
 
 cp "${WORK_DIR}/.env" "${WORK_DIR}/new-gh.env"
-COMPOSE_PROJECT="$PROJ" SAVED_ELSA_TAG_DESKTOP="$NEW_TAG" SAVED_ELSA_TAG_SAAS="$OLD_TAG" \
+COMPOSE_PROJECT="$PROJ" SAVED_ELSA_TAG_DESKTOP="$NEW_TAG" SAVED_ELSA_TAG_SAAS="$NEW_TAG" \
   bash deploy/hetzner/apply-pool-pins.sh "${WORK_DIR}/.env" "${WORK_DIR}/new-gh.env" "$STATE_DIR" "desktop-cell-1=desktop saas-cell-1=saas" >/dev/null
-[ ! -f "${STATE_DIR}/pin-desktop.env" ] || { echo "::error::pin not cleared when saved var matched" >&2; exit 1; }
+[ ! -f "${STATE_DIR}/pin-desktop.env" ] || { echo "::error::pin-desktop not cleared when saved var matched" >&2; exit 1; }
+[ ! -f "${STATE_DIR}/pin-saas.env" ] || { echo "::error::pin-saas not cleared when saved var matched" >&2; exit 1; }
 [ -f "${WORK_DIR}/pool-desktop.env" ] || { echo "::error::pool-desktop.env disappeared" >&2; exit 1; }
-section_done "5. pin kept on one-off tag, protected old tag & cleared when saved var matched"
+[ -f "${WORK_DIR}/pool-saas.env" ] || { echo "::error::pool-saas.env disappeared" >&2; exit 1; }
+section_done "5. pin kept on one-off tag, protected old tag & cleared when saved var matched (desktop & saas)"
 
 # 6. Clean uninterrupted Desktop upgrade timing & unfinished-move restore timing (10s drain).
-extract_timing() {
-  local pool="$1" action="$2" out="$3" line
-  line="$(grep -m1 -E "^>>> \[${pool}\] pool closed duration \(${action}\): [0-9]+s \(drain=[0-9]+s stop=[0-9]+s backup=[0-9]+s check=[0-9]+s db=[0-9]+s start_health=[0-9]+s stuck=[0-9]+s reopen=[0-9]+s\); the gateway holds requests up to 45s while closed unless waiter limits are reached$" <<<"$out" || true)"
-  [ -n "$line" ] || { echo "::error::missing per-phase closed duration line for ${pool} ${action}" >&2; exit 1; }
-  echo "$line"
-}
-total_of() { sed -nE 's/^>>> \[[^]]+\] pool closed duration \([^)]+\): ([0-9]+)s .*/\1/p' <<<"$1"; }
-
 desk_upg_out="$(run_wrapper "rehearsal-time-desk-upg" upgrade "$NEW_TAG" 0 2>&1)"
 desk_upg_line="$(extract_timing desktop upgrade "$desk_upg_out")"
 echo "$desk_upg_line"
@@ -897,7 +924,7 @@ dc exec -T elsa-desktop-db psql -X -q -v ON_ERROR_STOP=1 -U elsa -d elsa \
   -c "DELETE FROM \"Elsa\".\"WorkflowInstances\" WHERE \"Id\" = 'drill-disabled-child-1';" >/dev/null
 section_done "7b. desktop unexpected runs: (a) non-brain & (b) switched-off child: refused before closing, went back after closing, explicit accept continued"
 
-# 7c. SaaS pool: clean SaaS upgrade (OLD->NEW) & unfinished-move restore timings FIRST (on a clean DB),
+# 7c. SaaS pool: clean SaaS upgrade & unfinished-move restore timings FIRST (on a clean DB),
 #     then (a) hourly-analytics-rollup drill so the drill row is never restored from an earlier backup!
 saas_upg_out="$(MOVE_POOL=saas run_wrapper "rehearsal-time-saas-upg" upgrade "$NEW_TAG" 0 2>&1)"
 saas_upg_line="$(extract_timing saas upgrade "$saas_upg_out")"
@@ -932,7 +959,6 @@ section_done "7c. clean saas upgrade & restore timings printed, hourly-analytics
 #    A starts reset_empty and is killed after one cell started -> fresh dispatch B finishes it ->
 #    fresh post-reset run starts -> stale "Re-run failed jobs" on A is REFUSED as superseded ->
 #    fresh post-B run is STILL THERE (DB was not dropped again)!
-python3 tests/cell-upgrade/seed.py verify-after-move saas "$PROJ" "$WORK_DIR" "$REPO_ROOT" "$GATEWAY_URL" "$KEY_DIR" "$RUNS_JSON" "$SEED_STATE_JSON"
 rm -f "${WORK_DIR}/pool-desktop.env"
 OP_EMPTY_A="rehearsal-empty-A"
 OP_EMPTY_B="rehearsal-empty-B"

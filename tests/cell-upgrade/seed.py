@@ -1,7 +1,6 @@
 #!/usr/bin/env python3
 """
-Production-size flow store and bulk run seeding/verification for
-tests/cell-upgrade/rehearse.sh.
+Generated flow-store and bulk-run fixtures for the pool-move rehearsal.
 
 1. build-store: builds a signed flow store at run time from the existing
    contract flows/prompts plus generated made-up flows (most switched off)
@@ -13,13 +12,13 @@ tests/cell-upgrade/rehearse.sh.
    cell readiness (ready == true), stuck runs = none, unexpected runs = none,
    and saves a full-table pre-move snapshot.
 3. verify-after-move: runs once per pool after the pool's moves and restores
-   (desktop after section 4e, saas at the start of section 8); checks cell
-   readiness (ready == true), stuck runs = none, unexpected runs = none,
-   compares every row of every cloned run across all four Elsa tables against
-   the pre-move snapshot, pages through /v1/workflows/open to verify the exact
-   set of cloned plus original open run IDs (refusing incomplete answers),
-   cancels 5 sampled cloned open runs end to end through /v1/workflows/open/cancel,
-   and verifies directive-to-bookmark integrity for every remaining open clone.
+   (saas after section 3f, desktop after section 4e); checks cell readiness
+   (ready == true), stuck runs = none, unexpected runs = none, compares every
+   row of every cloned run across all four Elsa tables against the pre-move
+   snapshot, pages through /v1/workflows/open to verify the exact set of
+   cloned plus original open run IDs (refusing incomplete answers), cancels 5
+   sampled cloned open runs end to end through /v1/workflows/open/cancel, and
+   verifies directive-to-bookmark integrity for every remaining open clone.
    (SQL-cloned runs do not have gateway-sealed run tokens or Redis heads, which
    only /v1/workflows/start creates, so /next-step, /respond, /continue, and
    /events cannot be called for them without forging gateway state; /open and
@@ -124,7 +123,7 @@ def decode_b64u(text: str) -> bytes:
 
 
 # ---------------------------------------------------------------------------
-# 1. Production-size flow store builder & verifier
+# 1. Generated flow-store builder and verifier.
 # ---------------------------------------------------------------------------
 
 
@@ -347,9 +346,15 @@ def extract_template_ids(
     corr_id = wi.get("CorrelationId")
     # Elsa ids are hex without leading zeros, so some have fewer than 16 characters.
     if not isinstance(wi_id, str) or len(wi_id) < MIN_ID_LEN:
-        raise RuntimeError(f"unexpected template WorkflowInstance Id: {wi_id!r}")
+        wi_len = len(wi_id) if isinstance(wi_id, str) else 0
+        raise RuntimeError(
+            f"extract_template_ids: WorkflowInstance Id length {wi_len} below minimum {MIN_ID_LEN}"
+        )
     if not isinstance(corr_id, str) or len(corr_id) < MIN_ID_LEN:
-        raise RuntimeError(f"unexpected template CorrelationId: {corr_id!r}")
+        corr_len = len(corr_id) if isinstance(corr_id, str) else 0
+        raise RuntimeError(
+            f"extract_template_ids: CorrelationId length {corr_len} below minimum {MIN_ID_LEN}"
+        )
     if wi.get("ParentWorkflowInstanceId"):
         raise RuntimeError("template run must be a root run (ParentWorkflowInstanceId IS NULL)")
 
@@ -401,7 +406,7 @@ def extract_template_ids(
     if expected_open:
         if not directive_bm_id or directive_bm_id not in {b.get("Id") for b in bookmarks}:
             raise RuntimeError(
-                f"open template directive bookmarkId {directive_bm_id!r} not in Elsa.Bookmarks"
+                f"extract_template_ids: open template directive bookmark missing from Elsa.Bookmarks (bookmark_count={len(bookmarks)})"
             )
 
     act_ids: list[str] = []
@@ -433,10 +438,14 @@ def extract_template_ids(
         raise RuntimeError("template IDs are not distinct across wi/corr/bm/act")
     for idx_a, a in enumerate(all_ids):
         if len(a) < MIN_ID_LEN:
-            raise RuntimeError(f"template ID unexpectedly short: {a!r}")
+            raise RuntimeError(
+                f"extract_template_ids: template ID length {len(a)} below minimum {MIN_ID_LEN} (id_count={len(all_ids)})"
+            )
         for idx_b, b in enumerate(all_ids):
             if idx_a != idx_b and a in b:
-                raise RuntimeError(f"template ID collision/substring overlap: {a!r} in {b!r}")
+                raise RuntimeError(
+                    f"extract_template_ids: template ID substring overlap detected (id_count={len(all_ids)})"
+                )
 
     return {
         "wi_id": wi_id,
@@ -1088,7 +1097,7 @@ def fetch_template_bundle(
     """
     bundle = json.loads(run_psql(proj, work_dir, repo_root, pool, sql))
     if not bundle.get("wi"):
-        raise RuntimeError(f"template run not found in {pool} DB for correlation {corr_id!r}")
+        raise RuntimeError(f"fetch_template_bundle: template run not found in {pool} DB (count=0)")
     return bundle
 
 
@@ -1782,6 +1791,120 @@ def cmd_self_test(repo_root: Path, relay_bin: str | None = None) -> None:
             assert "SECRET_UNEXP_OUT_777" not in msg and "SECRET_UNEXP_ERR_777" not in msg, (
                 f"unexpected-runs error leaked raw output: {msg!r}"
             )
+
+    # 6b) Template extraction & lookup error redaction (P11): counts and step names only, never IDs.
+    try:
+        extract_template_ids(
+            {"Id": "SEC_WI", "CorrelationId": "11111111-2222-4333-8444-555555555555"},
+            [], [], [], expected_open=False,
+        )
+        raise AssertionError("expected short wi_id to fail")
+    except RuntimeError as exc:
+        assert "SEC_WI" not in str(exc), f"wi_id leaked in error: {exc!r}"
+
+    try:
+        extract_template_ids(
+            {"Id": "a1b2c3d4e5f60708", "CorrelationId": "SEC_CORR"},
+            [], [], [], expected_open=False,
+        )
+        raise AssertionError("expected short corr_id to fail")
+    except RuntimeError as exc:
+        assert "SEC_CORR" not in str(exc), f"corr_id leaked in error: {exc!r}"
+
+    bad_dir_state = json.dumps(
+        {
+            "id": "a1b2c3d4e5f60708",
+            "bookmarks": [{"id": "bm-present-11111", "activityInstanceId": "act-present-1111"}],
+            "activityExecutionContexts": [{"id": "act-present-1111"}],
+            "properties": {
+                "Tamma:BrainCell:Directive": json.dumps({"kind": "execute", "bookmarkId": "SECRET_BM_MISSING_99"})
+            },
+        }
+    )
+    try:
+        extract_template_ids(
+            {
+                "Id": "a1b2c3d4e5f60708",
+                "CorrelationId": "11111111-2222-4333-8444-555555555555",
+                "Status": "Running",
+                "SubStatus": "Suspended",
+                "DataCompressionAlgorithm": "None",
+                "Data": bad_dir_state,
+            },
+            [{"Id": "bm-present-11111", "ActivityInstanceId": "act-present-1111"}],
+            [{"Id": "act-present-1111"}],
+            [{"ActivityInstanceId": "act-present-1111"}],
+            expected_open=True,
+        )
+        raise AssertionError("expected missing directive bookmarkId to fail")
+    except RuntimeError as exc:
+        assert "SECRET_BM_MISSING_99" not in str(exc), f"bookmarkId leaked in error: {exc!r}"
+
+    short_act_state = json.dumps(
+        {
+            "id": "a1b2c3d4e5f60708",
+            "bookmarks": [{"id": "bm-present-22222", "activityInstanceId": "SEC_ACT"}],
+            "activityExecutionContexts": [{"id": "SEC_ACT"}],
+            "properties": {
+                "Tamma:BrainCell:Directive": json.dumps({"kind": "execute", "bookmarkId": "bm-present-22222"})
+            },
+        }
+    )
+    try:
+        extract_template_ids(
+            {
+                "Id": "a1b2c3d4e5f60708",
+                "CorrelationId": "11111111-2222-4333-8444-555555555555",
+                "Status": "Running",
+                "SubStatus": "Suspended",
+                "DataCompressionAlgorithm": "None",
+                "Data": short_act_state,
+            },
+            [{"Id": "bm-present-22222", "ActivityInstanceId": "SEC_ACT"}],
+            [{"Id": "SEC_ACT"}],
+            [{"ActivityInstanceId": "SEC_ACT"}],
+            expected_open=True,
+        )
+        raise AssertionError("expected short activity ID to fail")
+    except RuntimeError as exc:
+        assert "SEC_ACT" not in str(exc), f"short activity ID leaked in error: {exc!r}"
+
+    overlap_state = json.dumps(
+        {
+            "id": "a1b2c3d4e5f60708",
+            "bookmarks": [{"id": "bm-present-33333", "activityInstanceId": "SECRET_OVERLAP_1"}],
+            "activityExecutionContexts": [{"id": "SECRET_OVERLAP_1"}, {"id": "SECRET_OVERLAP_1_EXTRA"}],
+            "properties": {
+                "Tamma:BrainCell:Directive": json.dumps({"kind": "execute", "bookmarkId": "bm-present-33333"})
+            },
+        }
+    )
+    try:
+        extract_template_ids(
+            {
+                "Id": "a1b2c3d4e5f60708",
+                "CorrelationId": "11111111-2222-4333-8444-555555555555",
+                "Status": "Running",
+                "SubStatus": "Suspended",
+                "DataCompressionAlgorithm": "None",
+                "Data": overlap_state,
+            },
+            [{"Id": "bm-present-33333", "ActivityInstanceId": "SECRET_OVERLAP_1"}],
+            [{"Id": "SECRET_OVERLAP_1"}, {"Id": "SECRET_OVERLAP_1_EXTRA"}],
+            [{"ActivityInstanceId": "SECRET_OVERLAP_1"}],
+            expected_open=True,
+        )
+        raise AssertionError("expected overlapping template IDs to fail")
+    except RuntimeError as exc:
+        assert "SECRET_OVERLAP_1" not in str(exc), f"overlapping ID leaked in error: {exc!r}"
+
+    empty_bundle = subprocess.CompletedProcess(["psql"], 0, stdout='{"wi":null,"bookmarks":[],"activities":[],"logs":[]}', stderr="")
+    with mock.patch.object(subprocess, "run", return_value=empty_bundle):
+        try:
+            fetch_template_bundle("proj", Path("/tmp"), repo_root, "desktop", "SECRET_CORR_LOOKUP_99")
+            raise AssertionError("expected missing template bundle to fail")
+        except RuntimeError as exc:
+            assert "SECRET_CORR_LOOKUP_99" not in str(exc), f"correlation ID leaked in error: {exc!r}"
 
     # 7) /v1/workflows/active validation (Point 11): no duplicates, no id outside originals|clones,
     #    respecting the 50-run limit.
