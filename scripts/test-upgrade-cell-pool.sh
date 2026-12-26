@@ -188,12 +188,21 @@ run_login 1 '::error title=Registry login::' 1 ''
 
 # 3. apply-pool-pins.sh: unfinished move, one-off tag keeps pin, saved var clears pin
 mkdir -p "$stub/pins/state" "$stub/pins/bin"
+# Volumes of the project: PINS_VOLUMES="<name> ...". PINS_PROJECT is the only project there is.
 # Containers: PINS_CELLS="<service>=<image id> ...". Local images: PINS_IMAGES="<tag>=<image id> ...".
 cat > "$stub/pins/bin/docker" <<'STUB'
 #!/usr/bin/env bash
+if [[ "${1:-}" =~ ^(ps|volume)$ ]]; then
+  if [ "${PINS_DOCKER_DOWN:-0}" = "1" ]; then exit 1; fi
+  if [[ "$*" != *"label=com.docker.compose.project=${PINS_PROJECT:-tamma-cells} "* ]]; then exit 0; fi
+fi
 case "${1:-}" in
+  volume)
+    [ "${PINS_VOLUMES_DOWN:-0}" = "0" ] || exit 1
+    for v in ${PINS_VOLUMES:-}; do
+      if [[ "$*" == *"label=com.docker.compose.volume=${v}" ]]; then echo "$v"; fi
+    done ;;
   ps)
-    [ "${PINS_DOCKER_DOWN:-0}" = "0" ] || exit 1
     for c in ${PINS_CELLS:-}; do
       if [[ "$*" == *"label=com.docker.compose.service=${c%%=*}"* ]]; then echo "cid-${c%%=*}"; fi
     done ;;
@@ -279,7 +288,15 @@ same="desktop-cell-1=sha256:c desktop-cell-2=sha256:c saas-cell-1=sha256:a saas-
 local_imgs="sha-ccccccc=sha256:c sha-aaaaaaa=sha256:a"
 run_pins 0 "same image" "$stub/pins/old.env" PINS_CELLS="$same" PINS_IMAGES="$local_imgs"
 run_pins 0 "same image, no recorded .env" "$stub/pins/none.env" PINS_CELLS="$same" PINS_IMAGES="$local_imgs"
-run_pins 0 "recorded image, no containers" "$stub/pins/old.env" PINS_CELLS="" PINS_IMAGES=""
+run_pins 0 "recorded image, neither containers nor a database" "$stub/pins/old.env" PINS_CELLS="" PINS_IMAGES=""
+# A database without cells: nothing shows which engine wrote it.
+for e in old none; do
+  run_pins 3 "a database but no containers ($e.env)" "$stub/pins/$e.env" PINS_VOLUMES="elsa-saas-pg" PINS_IMAGES="$local_imgs"
+done
+run_pins 3 "volumes can't be read" "$stub/pins/none.env" PINS_VOLUMES_DOWN=1
+# Another Compose project on this host does not count, and the project can be named.
+run_pins 0 "cells and database of another project" "$stub/pins/old.env" PINS_PROJECT=other PINS_CELLS="${same//sha256:c/sha256:x}" PINS_VOLUMES="elsa-saas-pg" PINS_IMAGES="$local_imgs"
+run_pins 3 "a project of another name" "$stub/pins/old.env" PINS_PROJECT=other COMPOSE_PROJECT=other PINS_CELLS="${same//sha256:c/sha256:x}" PINS_IMAGES="$local_imgs"
 run_pins 3 "tag points to another image" "$stub/pins/old.env" PINS_CELLS="$same" PINS_IMAGES="sha-ccccccc=sha256:new sha-aaaaaaa=sha256:a"
 run_pins 3 "other image, no recorded .env" "$stub/pins/none.env" PINS_CELLS="$same" PINS_IMAGES="sha-ccccccc=sha256:new sha-aaaaaaa=sha256:a"
 run_pins 3 "image not on the host" "$stub/pins/none.env" PINS_CELLS="$same" PINS_IMAGES="sha-aaaaaaa=sha256:a"
@@ -365,6 +382,15 @@ exit 1
 STUB
 chmod +x "$stub/u/stuck-runs.sh" "$stub/u/unexpected-runs.sh"
 
+# Runs the command without a limit. STUB_LIMIT_HIT=<stop|up> cuts that compose command after 1 s.
+cat > "$stub/u/bin/timeout" <<'STUB'
+#!/usr/bin/env bash
+if [ "$1" = "-k" ]; then shift 2; fi
+shift
+if [ -n "${STUB_LIMIT_HIT:-}" ] && [[ " $* " == *" compose "*" ${STUB_LIMIT_HIT} "* ]]; then exec perl -e 'alarm 1; exec @ARGV' "$@"; fi
+exec "$@"
+STUB
+chmod +x "$stub/u/bin/timeout"
 cat > "$stub/u/bin/curl" <<'STUB'
 #!/usr/bin/env bash
 set -euo pipefail
@@ -432,6 +458,10 @@ case "$cmd" in
     img_arg="${*: -1}"
     if [[ "$*" == *"{{.Id}}"* ]]; then
       tag_key="$(printf '%s' "$img_arg" | tr '/:@' '___')"
+      if [ -n "${STUB_TARGET_LATE:-}" ] && [[ "$img_arg" == *:sha-next* ]] && [ -f "$STUB_DIR/state/move-desktop.env" ]; then
+        if [ "$STUB_TARGET_LATE" = "gone" ]; then exit 1; fi
+        echo "sha256:published-again"; exit 0
+      fi
       if [ "${STUB_OLD_IMAGE_LATE_GONE:-0}" = "1" ] && [[ "$img_arg" == sha256:* ]] && [ -f "$STUB_DIR/state/move-desktop.env" ]; then exit 1; fi
       if [ -f "$STUB_DIR/tag.${tag_key}" ]; then
         cat "$STUB_DIR/tag.${tag_key}"
@@ -500,16 +530,21 @@ case "$cmd" in
     printf 'compose %s %s\n' "$sub" "$*" >> "$STUB_LOG"
     case "$sub" in
       stop)
+        if [ "${STUB_LIMIT_HIT:-}" = "stop" ]; then exec sleep 60; fi
         # A signal while cells are still stopping; the docker command goes on for a moment.
         if [ -n "${STUB_SIGNAL_IN_STOP:-}" ]; then kill -s "$STUB_SIGNAL_IN_STOP" "$PPID"; sleep 1; fi
         printf 'stop_ended\n' >> "$STUB_LOG"; exit 0 ;;
       up)
+        if [ "${STUB_LIMIT_HIT:-}" = "up" ]; then exec sleep 60; fi
         if [[ "$*" == *--no-recreate* ]]; then
           for s in ${STUB_SIGNALS_IN_BACK:-}; do kill -s "$s" "$PPID"; sleep 0.1; done
           if [ -n "${STUB_BACK_MARKER:-}" ]; then echo "$PPID" > "$STUB_BACK_MARKER.tmp"; mv "$STUB_BACK_MARKER.tmp" "$STUB_BACK_MARKER"; sleep 3; fi
         fi
         exit 0 ;;
-      config) exit 0 ;;
+      config)
+        printf 'config_image %s\n' "${TAMMA_ELSA_DESKTOP_IMAGE:-none}" >> "$STUB_LOG"
+        if [ "${STUB_CONFIG_LATE_FAILS:-0}" = "1" ] && [ -f "$STUB_DIR/state/move-desktop.env" ]; then exit 1; fi
+        exit 0 ;;
       ps)
         ps_svc="stub" ps_only_running=1
         for a in "$@"; do
@@ -556,6 +591,25 @@ run_u() {
     MIN_FREE_MIB=1 DRAIN_WAIT=0 WAIT_TIMEOUT=2 CLOSE_RETRY_WAIT=0 \
     "$@" bash "$upgrade" "$action" "$stub/u/docker-compose.cells.yml" -- "$pool"
 }
+
+# A second signal that arrives before the clean-up's first line does not skip the way back.
+{
+  awk '/^finish\(\) \{/{on=1} on{print} on && /^}$/{exit}' "$upgrade"
+  grep -E "^trap 'finish" "$upgrade" || true
+  grep -E "^  trap 'finish 129' HUP" "$upgrade" || true
+} > "$stub/finish.sh"
+for first in 'kill -TERM $$; sleep 1' 'exit 1'; do
+  out="$(bash -c '
+    set -euo pipefail
+    CAN_GO_BACK=1 trial_dump="" sent=0
+    cleanup_stage() { :; }
+    try_go_back() { CAN_GO_BACK=0; echo went-back; }
+    . "$1"
+    set -T
+    trap '\''if [ "${FUNCNAME[0]:-}" = finish ] && [ "$sent" = 0 ]; then sent=1; kill -HUP $$; fi'\'' DEBUG
+    eval "$2"' _ "$stub/finish.sh" "$first" 2>&1)" || true
+  [ "$out" = "went-back" ] || fail "a second signal at the start of the clean-up ($first) gave [$out], want one way back"
+done
 
 if ! command -v flock >/dev/null 2>&1; then
   echo "SKIP: flock not installed on this host (live flock & upgrade-cell-pool.sh stub checks run on Linux/CI)"
@@ -619,7 +673,7 @@ STUB
   : > "$stub/u/log"
   out="$(run_u op-1 upgrade TARGET_IMAGE="ghcr.io/tam-ma/tamma-elsa:sha-next111" 2>&1)" || fail "happy move failed: $out"
   if grep -q '/v1/admin/cells/drain' "$stub/u/log"; then fail "must NEVER call /drain"; fi
-  grep -q '^compose up -d --wait --wait-timeout 2 desktop-cell-1 desktop-cell-2$' "$stub/u/log" || fail "did not start both cells together"
+  grep -q '^compose up --pull never -d --wait --wait-timeout 2 desktop-cell-1 desktop-cell-2$' "$stub/u/log" || fail "did not start both cells together"
   # Stuck runs are read while the pool is open, again while it is stopped, and with the new cells.
   order="$(grep -oE '^(stuck_report|compose stop|compose up)' "$stub/u/log" | tr '\n' ',')"
   [ "$order" = "stuck_report,compose stop,stuck_report,compose up,stuck_report," ] || fail "stuck runs were read in the wrong places: $order"
@@ -714,7 +768,7 @@ STUB
   out="$(run_u op-ff-reopen upgrade TARGET_IMAGE="ghcr.io/tam-ma/tamma-elsa:sha-next446" 2>&1)" || fail "Point 1: fix-forward during reopening failed: $out"
   grep -q '/v1/admin/cells/offline' "$stub/u/log" || fail "Point 1: fix-forward during reopening did NOT close pool offline!"
   grep -q '^compose stop -t 60 desktop-cell-1 desktop-cell-2$' "$stub/u/log" || fail "Point 1: fix-forward during reopening did NOT run verified 60s clean stop!"
-  grep -q '^compose up -d --wait --wait-timeout 2 desktop-cell-1 desktop-cell-2$' "$stub/u/log" || fail "Point 1: fix-forward during reopening did not start cells"
+  grep -q '^compose up --pull never -d --wait --wait-timeout 2 desktop-cell-1 desktop-cell-2$' "$stub/u/log" || fail "Point 1: fix-forward during reopening did not start cells"
   grep -q '^POOL_MOVE_DONE action=upgrade pool=desktop tag=sha-next446$' <<<"$out" || fail "Point 1: missing POOL_MOVE_DONE"
   # shellcheck disable=SC1091
   bak_p1_after="$(. "$stub/u/state/done-desktop.env" && printf '%s' "$BACKUP_FILE")"
@@ -743,7 +797,7 @@ STUB
     [ "$(cat "$stub/u/status.desktop-cell-1" "$stub/u/status.desktop-cell-2" | sort -u)" = "active" ] || fail "$what: the pool is still closed"
     [ ! -f "$stub/u/state/move-desktop.env" ] || fail "$what: the move file is still there"
     grep -q "^TAMMA_ELSA_DESKTOP_IMAGE=${img}$" "$stub/u/.env" || fail "$what: .env does not have the old image"
-    grep -q '^compose up -d --no-recreate .*desktop-cell-1 desktop-cell-2$' "$stub/u/log" || fail "$what: the old cells were not started"
+    grep -q '^compose up --pull never -d --no-recreate .*desktop-cell-1 desktop-cell-2$' "$stub/u/log" || fail "$what: the old cells were not started"
     if grep '^compose up ' "$stub/u/log" | grep -qv -- '--no-recreate'; then fail "$what: new cells were started"; fi
     if grep -q '^POOL_MOVE_DONE' <<<"$out"; then fail "$what: reported as done"; fi
   }
@@ -782,6 +836,15 @@ STUB
   rc=0; out="$(run_u op-back-image upgrade TARGET_IMAGE="ghcr.io/tam-ma/tamma-elsa:sha-next340" STUB_OLD_IMAGE_LATE_GONE=1 2>&1)" || rc=$?
   if [ "$rc" -eq 0 ] || ! grep -q '/offline' "$stub/u/log"; then fail "an old image that went missing after closing did not fail the move: $out"; fi
   went_back "old image gone after closing" "$out" "$img_now"
+
+  for late in STUB_TARGET_LATE=gone STUB_TARGET_LATE=other STUB_CONFIG_LATE_FAILS=1 STUB_LIMIT_HIT=stop; do
+    : > "$stub/u/log"
+    rc=0; out="$(run_u op-back-late upgrade TARGET_IMAGE="ghcr.io/tam-ma/tamma-elsa:sha-next340" "$late" 2>&1)" || rc=$?
+    if [ "$rc" -eq 0 ] || ! grep -q '/offline' "$stub/u/log"; then fail "$late after closing did not fail the move: $out"; fi
+    went_back "$late after closing" "$out" "$img_now"
+    if ! flock -n "$stub/u/state/deploy.lock" true; then fail "$late: the deploy lock is still held"; fi
+  done
+  grep -q '^config_image ghcr.io/tam-ma/tamma-elsa:sha-next340$' "$stub/u/log" || fail "the compose file was not checked with the new image"
 
   # A signal while the cells are stopping: the old cells start only once that has ended.
   : > "$stub/u/log"
@@ -1256,6 +1319,20 @@ LEG
   [ "$rc" -ne 0 ] || fail "B4: should fail half reopen"
   out="$(run_u op-same-reopen upgrade TARGET_IMAGE="ghcr.io/tam-ma/tamma-elsa:sha-next612" RUN_ATTEMPT=2 2>&1)" || fail "B4: attempt 2 from reopening failed: $out"
   grep -q '^POOL_MOVE_DONE action=upgrade pool=desktop tag=sha-next612$' <<<"$out" || fail "B4: missing POOL_MOVE_DONE"
+  # B4b: the same tag names another image by now -> both cells are stopped before any starts
+  rc=0; run_u op-retag upgrade TARGET_IMAGE="ghcr.io/tam-ma/tamma-elsa:sha-next615" STUB_HALF_REOPEN=1 >/dev/null 2>&1 || rc=$?
+  [ "$rc" -ne 0 ] || fail "B4b: should fail half reopen"
+  : > "$stub/u/log"
+  run_u op-retag upgrade TARGET_IMAGE="ghcr.io/tam-ma/tamma-elsa:sha-next615" RUN_ATTEMPT=2 STUB_TAG_POINTS_OTHER=1 >/dev/null 2>&1 || true
+  [ "$(grep -oE '^compose (stop|up) ' "$stub/u/log" | head -n1)" = "compose stop " ] || fail "B4b: a tag that names another image did not stop the cells first: $(cat "$stub/u/log")"
+  run_u op-retag upgrade TARGET_IMAGE="ghcr.io/tam-ma/tamma-elsa:sha-next615" RUN_ATTEMPT=2 >/dev/null 2>&1 || fail "B4b: could not finish the move"
+  # B4c: the target is pulled only under the deploy lock
+  ( exec 9>"$stub/u/state/deploy.lock"; flock -n 9; : > "$stub/u/log"
+    run_remote_p1 op-pull upgrade sha-abcdef2 "" >/dev/null 2>&1 9>&- || true )
+  if grep -q '^docker_pull' "$stub/u/log"; then fail "B4c: an image was pulled while another deploy held the lock"; fi
+  : > "$stub/u/log"
+  rc=0; out="$(run_remote_p1 op-pull upgrade sha-abcdef2 "" STUB_REGISTRY_DOWN=1 2>&1)" || rc=$?
+  if [ "$rc" -eq 0 ] || ! grep -q '^docker_pull ' "$stub/u/log" || grep -qE '/offline|^compose (stop|up) ' "$stub/u/log"; then fail "B4c: a failed pull did not end the move before it began: $out"; fi
   # B5: PHASE=fix_forward -> attempt 2 finishes
   rc=0; run_u op-same-ff-seed upgrade TARGET_IMAGE="ghcr.io/tam-ma/tamma-elsa:sha-next613" STUB_HALF_REOPEN=1 >/dev/null 2>&1 || rc=$?
   rc=0; run_u op-same-ff upgrade TARGET_IMAGE="ghcr.io/tam-ma/tamma-elsa:sha-next614" STUB_UNCLEAN=1 >/dev/null 2>&1 || rc=$?

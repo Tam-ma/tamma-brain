@@ -266,7 +266,7 @@ roll_one_cell() {
     wt="$rem"
     [ "$wt" -le "$wait_timeout" ] || wt="$wait_timeout"
     if docker compose -f "$compose_file" "${profiles[@]+"${profiles[@]}"}" \
-         up -d -t "$stop_timeout" --wait --wait-timeout "$wt" "$cell" </dev/null; then
+         up --pull never -d -t "$stop_timeout" --wait --wait-timeout "$wt" "$cell" </dev/null; then
       # Exit 0 isn't proof: Compose 2.29.2 also returns it on one timeout path.
       health_rc=0
       check_cell_healthy "$cell" || health_rc=$?

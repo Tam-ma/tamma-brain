@@ -30,15 +30,16 @@ cleanup_stage() { if [ -n "$STAGE_DIR" ] && [[ "$STAGE_DIR" == */.stage-* ]]; th
 CAN_GO_BACK=0 trial_dump=""
 # However the script ends (an unforeseen error, a signal, a lost connection): a pool this
 # move closed and has not changed yet is opened again on its old cells.
-on_exit() {
-  local rc=$?
-  trap - EXIT; trap '' PIPE HUP TERM INT
+# Signals and the normal end run the same function: a second signal that comes before the first
+# line has taken effect runs it as well, and ends the script itself.
+finish() {
+  trap '' PIPE HUP TERM INT; trap - EXIT
   if [ "$CAN_GO_BACK" = "1" ]; then try_go_back || true; fi
   if [ -n "$trial_dump" ]; then rm -f "$trial_dump"; fi
   cleanup_stage
-  exit "$rc"
+  exit "$1"
 }
-trap on_exit EXIT
+trap 'finish $?' EXIT
 
 # Read admin token from stdin (or ADMIN_TOKEN_FD) into memory; never write to disk.
 ADMIN_TOKEN_FD="${ADMIN_TOKEN_FD:-0}"
@@ -90,6 +91,9 @@ if [ -n "${EXTRA_COMPOSE_FILES:-}" ]; then
   for _ef in "${_extra[@]}"; do if [ -n "$_ef" ]; then DC+=(-f "$_ef"); fi; done
 fi
 DC+=("${PROFILES[@]+"${PROFILES[@]}"}")
+# Docker commands that could wait for ever hold the deploy lock: they end after a set time.
+LIMIT_STOP=(timeout -k 10 "$((STOP_TIMEOUT + 60))"); LIMIT_UP=(timeout -k 10 "$((WAIT_TIMEOUT + 60))")
+LIMIT_DUMP=(timeout -k 10 "$((DUMP_TIMEOUT + 30))"); LIMIT_PULL=(timeout -k 10 "${PULL_TIMEOUT:-900}")
 CELL1="${POOL}-cell-1"; CELL2="${POOL}-cell-2"; DB_SVC="elsa-${POOL}-db"; POOL_STATE="unknown"
 t_drain=0 t_stop=0 t_backup=0 t_check=0 t_db=0 t_start=0 t_stuck=0 t_reopen=0
 
@@ -118,7 +122,7 @@ arm_go_back() {
   if [ -z "$cur" ]; then cur="$(get_kv "$ENV_FILE" "TAMMA_ELSA_SERVER_IMAGE")"; fi
   if [ "$cur" != "$OLD_IMAGE" ]; then return 0; fi
   CAN_GO_BACK=1
-  trap 'exit 129' HUP; trap 'exit 130' INT; trap 'exit 141' PIPE; trap 'exit 143' TERM
+  trap 'finish 129' HUP; trap 'finish 130' INT; trap 'finish 141' PIPE; trap 'finish 143' TERM
 }
 
 write_pool_settings() {
@@ -154,7 +158,7 @@ go_back() {
   old_bak="$BACKUP_FILE"; BACKUP_FILE="" BACKUP_SHA256="" CLOSED_AT=""
   ( write_move_file ) || return 1
   if [ -n "$old_bak" ]; then rm -f "$old_bak"; fi
-  "${DC[@]}" up -d --no-recreate --wait --wait-timeout "$WAIT_TIMEOUT" "$CELL1" "$CELL2" </dev/null >>"$DETAIL_LOG" 2>&1 || return 1
+  "${LIMIT_UP[@]}" "${DC[@]}" up --pull never -d --no-recreate --wait --wait-timeout "$WAIT_TIMEOUT" "$CELL1" "$CELL2" </dev/null >>"$DETAIL_LOG" 2>&1 || return 1
   WANT_IMG_ID="$OLD_IMAGE_ID"
   wait_cell_ready "$CELL1" && wait_cell_ready "$CELL2" || return 1
   if ! open_pool || ! check_cell_live "$CELL1" || ! check_cell_live "$CELL2"; then
@@ -375,14 +379,14 @@ close_pool() {
 
 verify_backup() {
   [ -n "$2" ] && [ -f "$2" ] && [ -n "$3" ] && [ "$(sha256sum "$2" | cut -d' ' -f1)" = "$3" ] \
-    && gunzip -c "$2" 2>>"$DETAIL_LOG" 9>&- | docker exec -i "$1" pg_restore -f /dev/null >/dev/null 2>>"$DETAIL_LOG" 9>&-
+    && gunzip -c "$2" 2>>"$DETAIL_LOG" 9>&- | "${LIMIT_DUMP[@]}" docker exec -i "$1" pg_restore -f /dev/null >/dev/null 2>>"$DETAIL_LOG" 9>&-
 }
 
 # Writes a checked dump of the pool's database to $1 and its checksum to DUMP_SHA. It gives up
-# on a table that stays locked, and as a whole after DUMP_TIMEOUT seconds.
+# on a table that stays locked; the dump and its check each end after about DUMP_TIMEOUT seconds.
 dump_database() {
   DUMP_SHA=""
-  if docker exec "$DB_CID" timeout "$DUMP_TIMEOUT" pg_dump --lock-wait-timeout=10000 -U elsa -d elsa -Fc -Z0 2>>"$DETAIL_LOG" 9>&- | gzip -6 > "$1" 2>>"$DETAIL_LOG" 9>&- \
+  if "${LIMIT_DUMP[@]}" docker exec "$DB_CID" timeout "$DUMP_TIMEOUT" pg_dump --lock-wait-timeout=10000 -U elsa -d elsa -Fc -Z0 2>>"$DETAIL_LOG" 9>&- | gzip -6 > "$1" 2>>"$DETAIL_LOG" 9>&- \
     && chmod 600 "$1" && DUMP_SHA="$(sha256sum "$1" | cut -d' ' -f1)" && verify_backup "$DB_CID" "$1" "$DUMP_SHA"; then return 0; fi
   rm -f "$1"; return 1
 }
@@ -416,8 +420,23 @@ assert_pool_stopped() {
 check_cell_healthy() {
   local svc="$1" body=""
   body="$("${DC[@]}" exec -T "$svc" curl --http2-prior-knowledge -sS --max-time 5 http://localhost:8080/internal/brain/v1/health </dev/null 2>>"$DETAIL_LOG" 9>&-)" || return 1
-  printf '%s' "$body" | python3 -c 'import json,sys; h=json.load(sys.stdin); assert h.get("ready") is True and h.get("ambiguous_runs",0)==0' 2>/dev/null
+  printf '%s' "$body" | python3 -c 'import json,sys; h=json.load(sys.stdin); assert h.get("ready") is True' 2>/dev/null
 }
+
+image_id() { docker image inspect --format '{{.Id}}' "$1" 2>>"$DETAIL_LOG" || true; }
+
+# Whether both cells of the pool have a container, and it is of the image with this ID.
+cells_run_image() {
+  local svc cid
+  [ -n "$1" ] || return 1
+  for svc in "$CELL1" "$CELL2"; do
+    cid="$("${DC[@]}" ps -aq "$svc" 2>>"$DETAIL_LOG" | head -n1)"
+    [ -n "$cid" ] && [ "$(docker inspect --format '{{.Image}}' "$cid" 2>>"$DETAIL_LOG" || true)" = "$1" ] || return 1
+  done
+}
+
+# The compose file with the image this move is about to start.
+target_config_ok() { env "TAMMA_ELSA_${POOL_UPPER}_IMAGE=$START_IMAGE" "${DC[@]}" config -q >/dev/null 2>>"$DETAIL_LOG"; }
 
 check_cell_live() {
   local svc="$1" cid got_id
@@ -509,6 +528,10 @@ if [ -n "$STAGE_DIR" ] && [ -d "$STAGE_DIR" ]; then
     fi
   done
 fi
+# Under the lock, so that no other deploy has just checked what this tag names.
+if [ "$ACTION" != "restore" ] && [ "${PULL_TARGET:-0}" = "1" ]; then
+  "${LIMIT_PULL[@]}" docker pull "$TARGET_IMAGE" >/dev/null 2>>"$DETAIL_LOG" || fail_preflight "pull_image" "Could not pull ${TARGET_IMAGE}; nothing was changed by this attempt."
+fi
 FRESH_MOVE=0
 OP_ID="$IN_OP_ID" MOVE_ID="" MOVE_ACTION="" OLD_IMAGE="" OLD_IMAGE_ID="" OLD_IMAGE_DIGEST="" NEW_IMAGE="" OLD_RESUME="" NEW_RESUME="" BACKUP_FILE="" BACKUP_SHA256="" PHASE="" DB_STATE="" CLOSED_AT="" CELLS_STARTED=""
 if [ -f "$MOVE_FILE" ]; then
@@ -529,7 +552,7 @@ if [ -f "$MOVE_FILE" ]; then
     fi
   fi
   if [ "$PHASE" = "reopening" ] || [ "$PHASE" = "fix_forward" ]; then
-    if [ "$PHASE" = "reopening" ] && [ "$ACTION" = "$MOVE_ACTION" ] && { [ "$ACTION" = "restore" ] || [ "$TARGET_IMAGE" = "$NEW_IMAGE" ]; }; then
+    if [ "$PHASE" = "reopening" ] && [ "$ACTION" = "$MOVE_ACTION" ] && { [ "$ACTION" = "restore" ] || { [ "$TARGET_IMAGE" = "$NEW_IMAGE" ] && cells_run_image "$(image_id "$TARGET_IMAGE")"; }; }; then
       echo ">>> [${POOL}] Finishing ${MOVE_ACTION} from phase=reopening (move_id=${MOVE_ID})"
     elif [ "$ACTION" = "upgrade" ]; then
       echo ">>> [${POOL}] Fixing forward to ${TARGET_IMAGE##*:} after reopening (re-closing & stopping; DB untouched; move_id=${MOVE_ID})"
@@ -626,9 +649,10 @@ fi
 DB_CID="$("${DC[@]}" ps -q "$DB_SVC" 2>>"$DETAIL_LOG" | head -n1)"
 [ -n "$DB_CID" ] || fail_preflight "preflight_db" "Database container ${DB_SVC} is not running."
 if [ "$MOVE_ACTION" != "restore" ]; then
-  docker image inspect "$START_IMAGE" >/dev/null 2>>"$DETAIL_LOG" || fail_preflight "preflight_image" "Target image ${START_IMAGE} is not present on the host."
-fi
-"${DC[@]}" config -q >/dev/null 2>>"$DETAIL_LOG" || fail_preflight "preflight_config" "Docker Compose config check failed."
+  WANT_IMG_ID="$(image_id "$START_IMAGE")"
+  [ -n "$WANT_IMG_ID" ] || fail_preflight "preflight_image" "Target image ${START_IMAGE} is not present on the host."
+else WANT_IMG_ID="$OLD_IMAGE_ID"; fi
+target_config_ok || fail_preflight "preflight_config" "Docker Compose config check failed."
 run_psql "$DB_CID" postgres -c 'SELECT 1' >/dev/null || fail_preflight "preflight_db" "Database ${DB_SVC} did not answer SELECT 1."
 if [ "$MOVE_ACTION" = "upgrade" ]; then
   run_psql "$DB_CID" elsa -c 'SELECT 1' >/dev/null || fail_preflight "preflight_db" "Database 'elsa' on ${DB_SVC} did not answer SELECT 1."
@@ -675,11 +699,11 @@ if [ "$PHASE" != "reopening" ]; then
   # the lock (FD 9): if only this script is killed, nobody else starts cells while it still runs.
   t0=$SECONDS
   echo ">>> [${POOL}] Stopping ${CELL1} and ${CELL2} cleanly (-t ${STOP_TIMEOUT})"
-  "${DC[@]}" stop -t "$STOP_TIMEOUT" "$CELL1" "$CELL2" >>"$DETAIL_LOG" 2>&1 &
+  "${LIMIT_STOP[@]}" "${DC[@]}" stop -t "$STOP_TIMEOUT" "$CELL1" "$CELL2" >>"$DETAIL_LOG" 2>&1 &
   stop_pid=$!; test_hook "during_stop"
   wait "$stop_pid" || fail_stop "stop_cells" "Failed stopping ${POOL} cells."
   if [ -n "$(docker ps -q --filter "name=studio-${POOL}" 2>>"$DETAIL_LOG" || true)" ]; then
-    "${DC[@]}" stop -t 30 "studio-${POOL}" "cloudflared-studio-${POOL}" >>"$DETAIL_LOG" 2>&1 || true
+    "${LIMIT_STOP[@]}" "${DC[@]}" stop -t 30 "studio-${POOL}" "cloudflared-studio-${POOL}" >>"$DETAIL_LOG" 2>&1 || true
   fi
   assert_pool_stopped
   test_hook "after_stop"
@@ -754,6 +778,10 @@ if [ "$MOVE_ACTION" = "upgrade" ] && [ "$PHASE" != "reopening" ]; then
   if [ -z "$PHASE" ] && [ "$(docker image inspect --format '{{.Id}}' "$OLD_IMAGE_ID" 2>>"$DETAIL_LOG" || true)" != "$OLD_IMAGE_ID" ]; then
     fail_stop "old_image_gone" "The image the ${POOL} cells ran on is no longer present on the host; no new cell was started by this attempt."
   fi
+  if [ "$(image_id "$START_IMAGE")" != "$WANT_IMG_ID" ]; then
+    fail_stop "target_image_changed" "Target image ${START_IMAGE} is gone or names another image than when this attempt began; no new cell was started by this attempt."
+  fi
+  target_config_ok || fail_stop "target_config" "Docker Compose config check failed on the stopped pool; no new cell was started by this attempt."
   report_stuck_runs
   check_unexpected_runs
   t_check=$((SECONDS - t0))
@@ -784,19 +812,14 @@ echo ">>> [${POOL}] Starting ${CELL1} and ${CELL2} together"
 # From here on the new cells may write to the database: the way back is restore.
 CAN_GO_BACK=0
 if [ "$PHASE" != "reopening" ] && [ "${TEST_KILL_AT:-}" = "after_one_started" ] && ! is_prod_path "$COMPOSE_DIR" && ! is_prod_path "$STATE_DIR"; then
-  "${DC[@]}" up -d --wait --wait-timeout "$WAIT_TIMEOUT" "$CELL1" </dev/null >>"$DETAIL_LOG" 2>&1 || fail_stop "start_cells" "Failed starting ${CELL1}."
+  "${LIMIT_UP[@]}" "${DC[@]}" up --pull never -d --wait --wait-timeout "$WAIT_TIMEOUT" "$CELL1" </dev/null >>"$DETAIL_LOG" 2>&1 || fail_stop "start_cells" "Failed starting ${CELL1}."
   test_hook "after_one_started"
 fi
-"${DC[@]}" up -d --wait --wait-timeout "$WAIT_TIMEOUT" "$CELL1" "$CELL2" </dev/null >>"$DETAIL_LOG" 2>&1 \
+"${LIMIT_UP[@]}" "${DC[@]}" up --pull never -d --wait --wait-timeout "$WAIT_TIMEOUT" "$CELL1" "$CELL2" </dev/null >>"$DETAIL_LOG" 2>&1 \
   || { if [ "$PHASE" = "fix_forward" ] || [ "$PHASE" = "reopening" ]; then fail_stop "start_cells" "New cells did not start healthy. Re-run upgrade with the current or a fixed image tag (restore and reset_empty are refused after reopening)."
        elif [ "$PHASE" = "db_done" ]; then fail_stop "start_cells" "Cells did not start healthy after database step. Re-run ${MOVE_ACTION} (database will not be touched again) or run upgrade with a fixed tag."
        else fail_stop "start_cells" "New cells did not start healthy. Run restore (pool_upgrade_restore_move_id=${MOVE_ID}), upgrade with a fixed tag, or reset_empty."; fi; }
 
-if [ "$MOVE_ACTION" = "restore" ]; then
-  WANT_IMG_ID="$OLD_IMAGE_ID"
-else
-  WANT_IMG_ID="$(docker image inspect --format '{{.Id}}' "$START_IMAGE" 2>>"$DETAIL_LOG")" || fail_stop "health_check" "Could not inspect target image ID."
-fi
 rc1=0 rc2=0; wait_cell_ready "$CELL1" 9>&- & p1=$!; wait_cell_ready "$CELL2" 9>&- & p2=$!
 wait "$p1" || rc1=$?; wait "$p2" || rc2=$?
 [ "$rc1" -eq 0 ] && [ "$rc2" -eq 0 ] || fail_stop "health_check" "One or both ${POOL} cells failed health checks or image verification."

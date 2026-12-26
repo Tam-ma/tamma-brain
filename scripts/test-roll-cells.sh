@@ -38,7 +38,7 @@ STUB
 # Stub docker supporting:
 #   compose version --short
 #   compose -f <file> [--profile ...] ps -a -q <svc>
-#   compose -f <file> [--profile ...] up -d -t <sec> --wait --wait-timeout <sec> <svc>
+#   compose -f <file> [--profile ...] up --pull never -d -t <sec> --wait --wait-timeout <sec> <svc>
 #   inspect --format <fmt> <cid>
 #   events --since ... --until ... --filter ... --format ...
 #
@@ -153,10 +153,11 @@ if [ "${1:-}" = "compose" ]; then
       fi
       ;;
     up)
-      svc="" wt="" st="" no_deps=0 wait_flag=0 detach=0
+      svc="" wt="" st="" no_deps=0 wait_flag=0 detach=0 pull_never=0
       while [ "$#" -gt 0 ]; do
         case "$1" in
           -d) detach=1; shift ;;
+          --pull) [ "$2" = "never" ] || exit 9; pull_never=1; shift 2 ;;
           --no-deps) no_deps=1; shift ;;
           --wait) wait_flag=1; shift ;;
           --wait-timeout) wt="$2"; shift 2 ;;
@@ -164,6 +165,7 @@ if [ "${1:-}" = "compose" ]; then
           *) svc="$1"; shift ;;
         esac
       done
+      [ "$pull_never" = 1 ] || { echo "up without --pull never" >&2; exit 9; }
       printf 'up d=%s no_deps=%s t=%s wait=%s wt=%s %s\n' "$detach" "$no_deps" "$st" "$wait_flag" "$wt" "$svc" >> "$STUB_DIR/events"
       if [ -f "$STUB_DIR/state/live-events.cid-$svc-v1" ]; then
         for _ in $(seq 1 100); do

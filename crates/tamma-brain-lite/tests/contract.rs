@@ -475,3 +475,22 @@ fn router_over_http() {
     assert_eq!(r.body, b"ok");
     println!("PASS via router: GET /healthz → Hetzner");
 }
+
+#[test]
+fn a_failed_check_prints_no_value_of_the_answer() {
+    let shown = |v: Value| {
+        let b = Body(v);
+        assert_eq!(format!("{b}"), format!("{b:?}"));
+        b.to_string()
+    };
+    let step = shown(json!({"run_token": "tok-1", "decision": {"body": "text"}}));
+    assert_eq!(step, r#"a body with ["decision", "run_token"]"#);
+    assert_eq!(
+        shown(json!({"code": "rate_limited", "message": "m"})),
+        "code rate_limited"
+    );
+    assert!(!shown(json!({"code": "two words"})).contains("words"));
+    assert!(!shown(json!("text")).contains("text"));
+    let edge: Value = serde_json::from_str(EDGE_LAG).expect("json");
+    assert_eq!(shown(edge), EDGE_LAG);
+}

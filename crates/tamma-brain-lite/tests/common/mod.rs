@@ -495,9 +495,59 @@ impl Transport for Http {
 // Seat client
 // ---------------------------------------------------------------------------
 
+/// An answer's body. The contract's output is public, and an answer can hold a
+/// run token or a step's text: printed, a body names only its error code (or
+/// the names of its fields), never a value. The one body printed in full is
+/// the refusal `deploy/lite/contract-retry.sh` waits out.
+#[derive(Clone, PartialEq)]
+pub struct Body(pub Value);
+
+pub const EDGE_LAG: &str = r#"{"code":"unauthorized","message":"unauthorized: invalid bearer"}"#;
+
+impl std::fmt::Display for Body {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let text = self.0.to_string();
+        if text == EDGE_LAG {
+            return f.write_str(&text);
+        }
+        let plain = |s: &str| {
+            s.len() <= 64
+                && s.chars()
+                    .all(|c| c.is_ascii_alphanumeric() || "._-".contains(c))
+        };
+        match (self.0["code"].as_str(), self.0.as_object()) {
+            (Some(code), _) if plain(code) => write!(f, "code {code}"),
+            (_, Some(o)) => {
+                let names: Vec<_> = o.keys().filter(|k| plain(k)).collect();
+                write!(f, "a body with {names:?}")
+            }
+            _ => f.write_str("a body that is not an object"),
+        }
+    }
+}
+
+impl std::fmt::Debug for Body {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        std::fmt::Display::fmt(self, f)
+    }
+}
+
+impl PartialEq<Value> for Body {
+    fn eq(&self, other: &Value) -> bool {
+        self.0 == *other
+    }
+}
+
+impl std::ops::Deref for Body {
+    type Target = Value;
+    fn deref(&self) -> &Value {
+        &self.0
+    }
+}
+
 pub struct Resp {
     pub status: u16,
-    pub body: Value,
+    pub body: Body,
     pub replay: bool,
 }
 
@@ -738,7 +788,7 @@ pub fn to_resp(r: LiteResponse) -> Resp {
         .any(|(k, v)| k.eq_ignore_ascii_case(IDEMPOTENT_REPLAY_HEADER) && v == "true");
     Resp {
         status: r.status,
-        body: serde_json::from_slice(&r.body).unwrap_or(Value::Null),
+        body: Body(serde_json::from_slice(&r.body).unwrap_or(Value::Null)),
         replay,
     }
 }
