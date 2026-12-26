@@ -78,8 +78,10 @@ fn assert_version_retired(r: &Resp, label: &str) {
 }
 
 fn assert_invalid_run_token(r: &Resp, label: &str) {
-    let expected_status = StatusCode::from_u16(CoreError::InvalidRunToken.http_status()).unwrap();
-    let expected_body = serde_json::to_value(CoreError::InvalidRunToken.to_wire(None)).unwrap();
+    let expected_status = StatusCode::from_u16(CoreError::InvalidRunToken.http_status())
+        .expect("valid HTTP status code");
+    let expected_body = serde_json::to_value(CoreError::InvalidRunToken.to_wire(None))
+        .expect("serialize invalid_run_token wire error");
     assert_eq!(
         r.status,
         expected_status,
@@ -399,14 +401,53 @@ async fn next_step_respond_start_and_other_refused_routes() {
 }
 
 #[tokio::test]
+async fn head_on_get_refused_routes_is_refused_before_auth() {
+    let h = harness_with_min(Some(PlainVersion::new(0, 1, 69)));
+    let old_ua = Some("tamma-desktop/0.1.68");
+    let auth_failures_before = metric_value(&h, "tamma_brain_auth_failures_total ").await;
+
+    let head_refused = [
+        WORKFLOW_CATALOG_PATH,
+        gh::PATH_INSTALL,
+        gh::PATH_INSTALLATIONS,
+        gh::PATH_EVENTS,
+    ];
+    for path in head_refused {
+        let r = h
+            .send(plain_req(Method::HEAD, path, old_ua, Body::empty()))
+            .await;
+        assert_eq!(
+            r.status,
+            StatusCode::UPGRADE_REQUIRED,
+            "HEAD {path}: got {}",
+            r.status
+        );
+        assert!(
+            !r.headers.contains_key(header::RETRY_AFTER),
+            "HEAD {path}: must not send Retry-After"
+        );
+        assert!(r.raw.is_empty(), "HEAD {path}: response body must be empty");
+    }
+
+    assert_eq!(
+        metric_value(&h, "tamma_brain_auth_failures_total ").await,
+        auth_failures_before
+    );
+    assert_eq!(
+        metric_value(&h, "tamma_brain_client_version_total{outcome=\"refused\"}").await,
+        head_refused.len() as u64
+    );
+}
+
+#[tokio::test]
 async fn every_allowed_route_works_with_old_version() {
     let h = harness_with_min(Some(PlainVersion::new(0, 1, 69)));
-    let old_ua = Some("tamma-desktop/0.1.0");
+    let old_ua = "tamma-desktop/0.1.0";
 
     // Ops / health / version / metrics: all 200.
     for path in ["/healthz", "/readyz", "/version", "/v1/metrics"] {
         let r = h
-            .send(plain_req(Method::GET, path, old_ua, Body::empty()))
+            .send(plain_req(Method::GET, path, Some(old_ua), Body::empty()))
             .await;
         assert_eq!(r.status, StatusCode::OK, "GET {path}: {}", shown(&r.body));
     }
@@ -420,7 +461,7 @@ async fn every_allowed_route_works_with_old_version() {
         let req = Request::builder()
             .method(method.clone())
             .uri(path)
-            .header(header::USER_AGENT, old_ua.unwrap())
+            .header(header::USER_AGENT, old_ua)
             .header(header::AUTHORIZATION, format!("Bearer {}", h.admin_bearer))
             .body(Body::empty())
             .expect("req");
@@ -438,7 +479,7 @@ async fn every_allowed_route_works_with_old_version() {
         "/v1/admin/cells/offline",
     ] {
         let r = h
-            .send(plain_req(Method::POST, path, old_ua, Body::empty()))
+            .send(plain_req(Method::POST, path, Some(old_ua), Body::empty()))
             .await;
         assert_eq!(r.status, StatusCode::UNAUTHORIZED, "POST {path}");
         assert_eq!(r.body["code"], "unauthorized");
@@ -452,7 +493,7 @@ async fn every_allowed_route_works_with_old_version() {
         "/v1/seats/erase",
     ] {
         let r = h
-            .send(plain_req(Method::POST, path, old_ua, Body::empty()))
+            .send(plain_req(Method::POST, path, Some(old_ua), Body::empty()))
             .await;
         assert_eq!(r.status, StatusCode::UNAUTHORIZED, "POST {path}");
         assert_eq!(r.body["code"], "unauthorized");
@@ -463,7 +504,7 @@ async fn every_allowed_route_works_with_old_version() {
         .send(plain_req(
             Method::POST,
             gh::PATH_WEBHOOK,
-            old_ua,
+            Some(old_ua),
             Body::empty(),
         ))
         .await;
@@ -473,7 +514,7 @@ async fn every_allowed_route_works_with_old_version() {
         .send(plain_req(
             Method::GET,
             gh::PATH_CALLBACK,
-            old_ua,
+            Some(old_ua),
             Body::empty(),
         ))
         .await;
@@ -481,7 +522,7 @@ async fn every_allowed_route_works_with_old_version() {
 
     for path in [gh::PATH_INSTALLATIONS, gh::PATH_BINDINGS] {
         let r = h
-            .send(plain_req(Method::DELETE, path, old_ua, Body::empty()))
+            .send(plain_req(Method::DELETE, path, Some(old_ua), Body::empty()))
             .await;
         assert_eq!(r.status, StatusCode::UNAUTHORIZED, "DELETE {path}");
         assert_eq!(r.body["code"], "unauthorized");

@@ -95,17 +95,17 @@ pub fn policy(method: &Method, path: &str) -> RoutePolicy {
         }
         (&Method::POST, "/v1/devices/register")
         | (&Method::POST, "/v1/workflows/start")
-        | (&Method::GET, WORKFLOW_CATALOG_PATH)
+        | (&Method::GET | &Method::HEAD, WORKFLOW_CATALOG_PATH)
         | (&Method::POST, "/v1/workflows/events")
         | (&Method::POST, "/v1/workflows/evaluate")
         | (&Method::POST, "/v1/workflows/active")
         | (&Method::POST, "/v1/workflows/open")
         | (&Method::POST, "/v1/workflows/continue")
         | (&Method::POST, "/v1/orc/decide")
-        | (&Method::GET, gh::PATH_INSTALL)
-        | (&Method::GET | &Method::POST, gh::PATH_INSTALLATIONS)
+        | (&Method::GET | &Method::HEAD, gh::PATH_INSTALL)
+        | (&Method::GET | &Method::HEAD | &Method::POST, gh::PATH_INSTALLATIONS)
         | (&Method::POST, gh::PATH_BINDINGS)
-        | (&Method::GET, gh::PATH_EVENTS) => RoutePolicy::RefuseVersionRetired,
+        | (&Method::GET | &Method::HEAD, gh::PATH_EVENTS) => RoutePolicy::RefuseVersionRetired,
         _ => RoutePolicy::Allow,
     }
 }
