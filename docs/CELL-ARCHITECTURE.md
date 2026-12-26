@@ -1105,12 +1105,24 @@ fields (`max_turns`, `timeout_ms`, `skill`, `checks`, `base_ref`,
 `allow_detached`). It also reads the optional step fields `reads_stages`,
 `labels`, `output_schema`, `review_vote`, `step_kind`, `narration`,
 `timeout_ms`, `poll_interval_ms`, `retry_policy`, `approval_policy`,
-`prompt` (engine 13) and `accepts_action_outcomes` (Tamma #893: the
+`prompt` (engine 13), `accepts_action_outcomes` (Tamma #893: the
 `action_outcome` values the cell takes for this step beyond the first three,
 at most 16 ids; names the gateway does not know pass, and an empty list is
-left out).
+left out) and `accepts_checks_absent` (engine 28: the names among `build`,
+`lint`, `typecheck` that this step's checks ask for and accept in a receipt's
+`checks_absent`, left out when empty).
 It checks their bounds and passes them to the client unchanged. Optional
 fields are in the directive hash only when they are set.
+
+A receipt may carry `checks_absent` (engine 28): a list of names from `build`,
+`lint`, `typecheck` (duplicates ignored) — each a check the project does not
+define. A check that is defined but whose command is missing or cannot run is
+failed, or a missing tool; it is not absent. Any other value, `tests` included,
+is refused with `400` (`invalid_checks_absent`). The gateway passes valid lists
+to the cell unchanged and omits the key when empty; older cells ignore unknown
+receipt fields. Lite applies the same rule on its verify stages that require
+`lint_passed`, announcing `accepts_checks_absent` and never reporting an absent
+check as passed.
 
 A call type the gateway does not read fails the step with
 **`502 CELL.UNKNOWN_CALL_TYPE`**. The message names the type, or says

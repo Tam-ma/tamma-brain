@@ -61,6 +61,7 @@ fn ok(kinds: &[DocumentKind]) -> StepReceipt {
         documents: kinds.iter().map(|k| doc(*k, "done")).collect(),
         tests_passed: Some(true),
         lint_passed: Some(true),
+        checks_absent: Vec::new(),
         review_approved: Some(true),
         notes: None,
         child_summaries: vec![],
@@ -111,6 +112,7 @@ fn failed() -> StepReceipt {
         )],
         tests_passed: Some(false),
         lint_passed: Some(true),
+        checks_absent: Vec::new(),
         review_approved: None,
         notes: None,
         child_summaries: vec![],
@@ -2536,6 +2538,7 @@ fn lite_triage_runs_end_to_end_with_canonical_roles_clarity_routing_and_labels()
         documents: vec![],
         tests_passed: None,
         lint_passed: None,
+        checks_absent: Vec::new(),
         review_approved: None,
         notes: None,
         child_summaries: vec![],
@@ -3925,4 +3928,47 @@ fn nothing_to_do_is_refused_and_never_a_delivery() {
         stage_of(&step(&e, &mut run, act("push", ActionOutcome::Done))),
         "propose"
     );
+}
+
+#[test]
+fn accepts_checks_absent_changes_directive_hash_only_when_non_empty() {
+    use tamma_brain_protocol::{AbsentCheck, StepExtras};
+    let e = engine();
+    let run = main_at_send(&e);
+    let claims = e.open_bound(&auth(), &run.sealed, NOW + 5).expect("open");
+    let wm = Watermarker::generate();
+    let make = |extras: &StepExtras| {
+        crate::engine::finalize_directive(
+            &wm,
+            &claims,
+            crate::engine::DirectiveParts {
+                step_id: "stp_fixed".into(),
+                stage_id: "verify",
+                role: Role::Tester,
+                tier: ModelTier::Balanced,
+                brief: "Verify.".into(),
+                acceptance_checks: &[],
+                exact_calls: &[],
+                max_retries: 1,
+                pack_version: "p@1",
+                workflow_version: "1.0.0",
+                output_schema: None,
+                review_vote: None,
+                labels: None,
+                reads_stages: &[],
+                extras,
+                prompt_head: vec![],
+            },
+            NOW,
+        )
+        .expect("directive")
+    };
+    let none = make(&crate::engine::NO_EXTRAS);
+    let empty = make(&StepExtras::default());
+    let with_lint = make(&StepExtras {
+        accepts_checks_absent: vec![AbsentCheck::Lint],
+        ..StepExtras::default()
+    });
+    assert_eq!(none.directive_hash, empty.directive_hash);
+    assert_ne!(none.directive_hash, with_lint.directive_hash);
 }

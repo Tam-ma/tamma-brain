@@ -80,6 +80,15 @@
     }
   },
   "definitions": {
+    "AbsentCheck": {
+      "description": "A check among `build`, `lint`, `typecheck` — a check the project does not define. A check that is defined but whose command is missing or cannot run is failed, or a missing tool; it is not absent.",
+      "type": "string",
+      "enum": [
+        "build",
+        "lint",
+        "typecheck"
+      ]
+    },
     "Assumption": {
       "description": "One thing Tamma chose where nobody stated a preference (Tamma engine 20, #862). Never one of the person's answers. It travels at the level of the issue, the receipt, the wait or the `complete` body: **never inside a question object** ([`WaitQuestion`] stays `id`, `text`, `options`). The gateway reads it typed only from the cell (a wait, `/active`, a `complete` body), and passes each item on unchanged within [`Assumption::is_bounded`], keys it does not know included as far as [`Assumption::trim_extra`] keeps them. From the client it passes the field on raw ([`IssueContext::assumptions`]). The text is work content: never logged.",
       "type": "object",
@@ -1379,6 +1388,13 @@
           "type": "array",
           "items": {
             "type": "string"
+          }
+        },
+        "accepts_checks_absent": {
+          "description": "Checks among `build`, `lint`, `typecheck` that this step's checks ask for and accept in [`StepReceipt::checks_absent`] for a check the project does not define. Left out when empty.",
+          "type": "array",
+          "items": {
+            "$ref": "#/definitions/AbsentCheck"
           }
         },
         "after_calls": {

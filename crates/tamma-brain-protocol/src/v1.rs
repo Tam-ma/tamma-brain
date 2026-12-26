@@ -1574,6 +1574,11 @@ pub struct StepExtras {
     /// know; left out (never sent empty) means it sends no other value.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub accepts_action_outcomes: Vec<String>,
+    /// Checks among `build`, `lint`, `typecheck` that this step's checks ask
+    /// for and accept in [`StepReceipt::checks_absent`] for a check the
+    /// project does not define. Left out when empty.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub accepts_checks_absent: Vec<AbsentCheck>,
 }
 
 impl StepExtras {
@@ -1598,6 +1603,7 @@ impl StepExtras {
         refusal: None,
         rework: None,
         accepts_action_outcomes: Vec::new(),
+        accepts_checks_absent: Vec::new(),
     };
 
     pub fn is_empty(&self) -> bool {
@@ -2059,6 +2065,67 @@ pub const CELL_ERROR_UNEXPECTED_ITEMS: &str = "unexpected_items";
 /// bounds ([`report_ok`], [`hashes_ok`]).
 pub const CELL_ERROR_INVALID_REPORT: &str = "invalid_report";
 pub const CELL_ERROR_INVALID_HASHES: &str = "invalid_hashes";
+/// Cell `400` code for a receipt's `checks_absent` naming anything outside
+/// `build`, `lint`, `typecheck` (or exceeding [`MAX_CHECKS_ABSENT`]).
+pub const CELL_ERROR_INVALID_CHECKS_ABSENT: &str = "invalid_checks_absent";
+/// Most entries accepted in `checks_absent` / `accepts_checks_absent` (duplicates ignored).
+pub const MAX_CHECKS_ABSENT: usize = 16;
+
+/// A check among `build`, `lint`, `typecheck` — a check the project does not
+/// define. A check that is defined but whose command is missing or cannot run
+/// is failed, or a missing tool; it is not absent.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum AbsentCheck {
+    Build,
+    Lint,
+    Typecheck,
+}
+
+impl AbsentCheck {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Build => "build",
+            Self::Lint => "lint",
+            Self::Typecheck => "typecheck",
+        }
+    }
+
+    pub fn from_check_name(name: &str) -> Option<Self> {
+        match name {
+            "build" => Some(Self::Build),
+            "lint" => Some(Self::Lint),
+            "typecheck" => Some(Self::Typecheck),
+            _ => None,
+        }
+    }
+}
+
+/// One plain sentence naming the absent checks for a review brief; `None` when empty.
+pub fn checks_absent_review_note(absent: &[AbsentCheck]) -> Option<String> {
+    let mut unique: Vec<&'static str> = Vec::new();
+    for check in absent {
+        let name = check.as_str();
+        if !unique.contains(&name) {
+            unique.push(name);
+        }
+    }
+    match unique.as_slice() {
+        [] => None,
+        [one] => Some(format!("This project has no {one} command.")),
+        [first, second] => Some(format!("This project has no {first} or {second} command.")),
+        [head @ .., last] => Some(format!(
+            "This project has no {}, or {last} command.",
+            head.join(", ")
+        )),
+    }
+}
+
+fn absent_checks_or_null<'de, D: serde::Deserializer<'de>>(
+    d: D,
+) -> Result<Vec<AbsentCheck>, D::Error> {
+    Ok(Option::<Vec<AbsentCheck>>::deserialize(d)?.unwrap_or_default())
+}
 
 /// The cell's code for a client body whose `receipt` the typed parse
 /// refused because of a value the cell would take as JSON and refuse as
@@ -2172,6 +2239,18 @@ pub fn malformed_receipt_code(body: &[u8]) -> Option<&'static str> {
         })
     {
         return Some(CELL_ERROR_INVALID_REPORT);
+    }
+    if let Some(absent) = receipt.get("checks_absent").and_then(Value::as_array) {
+        let readable = absent.iter().all(|v| v.is_string() || v.is_null());
+        if readable
+            && (absent.len() > MAX_CHECKS_ABSENT
+                || absent.iter().any(|v| {
+                    v.is_null()
+                        || not_one_of(v, |x| serde_json::from_value::<AbsentCheck>(x).is_ok())
+                }))
+        {
+            return Some(CELL_ERROR_INVALID_CHECKS_ABSENT);
+        }
     }
     // Tamma #875: a verification's `verdict`, and its facts' `kind` and
     // `tool_state`. Readable when it parses with a value of the closed sets
@@ -2791,6 +2870,17 @@ pub struct StepReceipt {
     pub tests_passed: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub lint_passed: Option<bool>,
+    /// Checks among `build`, `lint`, `typecheck` — each a check the project
+    /// does not define (duplicates ignored). A check that is defined but
+    /// whose command is missing or cannot run is failed, or a missing tool;
+    /// it is not absent.
+    #[serde(
+        default,
+        deserialize_with = "absent_checks_or_null",
+        skip_serializing_if = "Vec::is_empty"
+    )]
+    #[schemars(with = "Vec<AbsentCheck>")]
+    pub checks_absent: Vec<AbsentCheck>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub review_approved: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -4647,7 +4737,7 @@ pub mod internal {
         /// Every key the gateway reads on a step. The gateway logs any other
         /// key a cell sends; the contract fixture test keeps this list equal
         /// to the fields above.
-        pub const KEYS: [&'static str; 30] = [
+        pub const KEYS: [&'static str; 31] = [
             "stage_id",
             "role",
             "recommended_tier",
@@ -4678,6 +4768,7 @@ pub mod internal {
             "refusal",
             "rework",
             "accepts_action_outcomes",
+            "accepts_checks_absent",
         ];
     }
 

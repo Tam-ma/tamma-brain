@@ -220,12 +220,18 @@ fn write_prior_summary(out: &mut String, prior: Option<&StepReceipt>) {
         out.push_str("No prior step output.");
         return;
     };
-    let _ = write!(
-        out,
-        "Tests {}, lint {}.",
-        flag(p.tests_passed),
+    let lint_label = if p.lint_passed.is_none()
+        && p.checks_absent
+            .contains(&tamma_brain_protocol::AbsentCheck::Lint)
+    {
+        "absent"
+    } else {
         flag(p.lint_passed)
-    );
+    };
+    let _ = write!(out, "Tests {}, lint {}.", flag(p.tests_passed), lint_label);
+    if let Some(note) = tamma_brain_protocol::checks_absent_review_note(&p.checks_absent) {
+        let _ = write!(out, " {note}");
+    }
     if let Some(approved) = p.review_approved {
         out.push_str(if approved {
             " Review approved."

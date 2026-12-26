@@ -2042,6 +2042,8 @@ fn extras_in_bounds(x: &tamma_brain_protocol::StepExtras) -> bool {
         // cell's and the client's to know, so an unknown one passes.
         && x.accepts_action_outcomes.len() <= MAX_ACCEPTED_OUTCOMES
         && x.accepts_action_outcomes.iter().all(|n| is_valid_id(n))
+        // Absent-check names (`build`, `lint`, `typecheck`), bounded.
+        && x.accepts_checks_absent.len() <= tamma_brain_protocol::MAX_CHECKS_ABSENT
 }
 
 /// A `for_each` as the cell's checker takes it

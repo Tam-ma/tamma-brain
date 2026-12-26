@@ -66,6 +66,15 @@
     }
   },
   "definitions": {
+    "AbsentCheck": {
+      "description": "A check among `build`, `lint`, `typecheck` — a check the project does not define. A check that is defined but whose command is missing or cannot run is failed, or a missing tool; it is not absent.",
+      "type": "string",
+      "enum": [
+        "build",
+        "lint",
+        "typecheck"
+      ]
+    },
     "AcceptanceCounts": {
       "description": "Final acceptance counts on an `accept` receipt.",
       "type": "object",
@@ -812,6 +821,13 @@
             "boolean",
             "null"
           ]
+        },
+        "checks_absent": {
+          "description": "Checks among `build`, `lint`, `typecheck` — each a check the project does not define (duplicates ignored). A check that is defined but whose command is missing or cannot run is failed, or a missing tool; it is not absent.",
+          "type": "array",
+          "items": {
+            "$ref": "#/definitions/AbsentCheck"
+          }
         },
         "child_summaries": {
           "description": "Fan-in: verified completion receipts of child sub-workflows spawned by the previous `spawn_sub_workflows` decision.",

@@ -254,6 +254,9 @@ pub fn validate_receipt(r: &StepReceipt) -> CoreResult<()> {
     if !r.refusals().is_valid() {
         return Err(bad(tamma_brain_protocol::ERROR_INVALID_RECEIPT));
     }
+    if r.checks_absent.len() > tamma_brain_protocol::MAX_CHECKS_ABSENT {
+        return Err(bad(tamma_brain_protocol::CELL_ERROR_INVALID_CHECKS_ABSENT));
+    }
     Ok(())
 }
 
@@ -740,6 +743,33 @@ fn set_flags(c: &mut RunClaims, flags: u8) {
     c.flags = (c.flags & FLAG_PROTOCOL_V2) | flags;
 }
 
+/// Checks among `build`, `lint`, `typecheck` that `stage` asks for and accepts
+/// in `checks_absent` when a project does not define them.
+pub fn stage_accepts_checks_absent(
+    stage: &CompiledStage,
+) -> Vec<tamma_brain_protocol::AbsentCheck> {
+    use tamma_brain_protocol::{AbsentCheck, ExactCall};
+    let mut out = Vec::new();
+    for call in &stage.exact_calls {
+        if let ExactCall::VerifyGate {
+            required_checks, ..
+        } = call
+        {
+            for name in required_checks {
+                if let Some(check) = AbsentCheck::from_check_name(name) {
+                    if !out.contains(&check) {
+                        out.push(check);
+                    }
+                }
+            }
+        }
+    }
+    if stage.requires.lint_pass && !out.contains(&AbsentCheck::Lint) {
+        out.push(AbsentCheck::Lint);
+    }
+    out
+}
+
 /// Classify a receipt against a (non fan-out) stage's requirements.
 ///
 /// `v2` selects the v2 review rule: a missing `review_approved` pauses for an
@@ -761,10 +791,23 @@ pub fn classify(stage: &CompiledStage, r: &StepReceipt, v2: bool) -> Outcome {
         ReceiptStatus::NeedsRevision => revise_or_fail,
         ReceiptStatus::Succeeded => {
             let req = &stage.requires;
-            if (req.tests_pass && r.tests_passed != Some(true))
-                || (req.lint_pass && r.lint_passed != Some(true))
-            {
+            if req.tests_pass && r.tests_passed != Some(true) {
                 return Outcome::Fail;
+            }
+            if req.lint_pass {
+                let lint_absent = r
+                    .checks_absent
+                    .contains(&tamma_brain_protocol::AbsentCheck::Lint);
+                let accepts_lint = stage_accepts_checks_absent(stage)
+                    .contains(&tamma_brain_protocol::AbsentCheck::Lint);
+                let lint_ok = match r.lint_passed {
+                    Some(true) => !lint_absent,
+                    Some(false) => false,
+                    None => lint_absent && accepts_lint,
+                };
+                if !lint_ok {
+                    return Outcome::Fail;
+                }
             }
             if !req.documents.iter().all(|k| {
                 let aliases = req
@@ -2032,6 +2075,15 @@ impl Engine {
         } else {
             None
         };
+        let accepts_checks_absent = stage_accepts_checks_absent(stage);
+        let stage_extras = if accepts_checks_absent.is_empty() {
+            None
+        } else {
+            Some(tamma_brain_protocol::StepExtras {
+                accepts_checks_absent,
+                ..tamma_brain_protocol::StepExtras::NONE
+            })
+        };
         finalize_directive(
             &self.watermark,
             claims,
@@ -2050,7 +2102,7 @@ impl Engine {
                 review_vote: None,
                 labels: labels.as_deref(),
                 reads_stages: &reads_to_send(wf, claims),
-                extras: &NO_EXTRAS,
+                extras: stage_extras.as_ref().unwrap_or(&NO_EXTRAS),
                 prompt_head,
             },
             now_ms,
@@ -2841,9 +2893,17 @@ pub fn score_gate(r: &StepReceipt, v2: bool) -> (f32, Vec<Finding>) {
             "Test results were not reported.",
         )),
     }
+    let lint_absent = r
+        .checks_absent
+        .contains(&tamma_brain_protocol::AbsentCheck::Lint);
     match r.lint_passed {
-        Some(true) => s += 0.2,
+        Some(true) if !lint_absent => s += 0.2,
+        Some(true) => f.push(finding(
+            "lint_contradictory",
+            "Lint was reported both passed and absent.",
+        )),
         Some(false) => f.push(finding("lint_failing", "Lint is failing.")),
+        None if lint_absent => {}
         None => f.push(finding(
             "lint_not_reported",
             "Lint results were not reported.",
