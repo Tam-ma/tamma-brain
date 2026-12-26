@@ -146,9 +146,9 @@ struct JwtHeader {
 #[derive(Default)]
 struct SeatCache {
     entries: HashMap<[u8; 32], SeatClaims>,
-    /// `(tenant, seat) -> (erased_at_ms, until_ms)` matching the Redis
-    /// erased-seat marker lifetime.
-    erased: HashMap<(String, String), (u64, u64)>,
+    /// `(tenant, seat) -> until_ms` matching the Redis erased-seat marker
+    /// lifetime. During the grace period nothing is cached for that seat.
+    erased: HashMap<(String, String), u64>,
 }
 
 pub struct SeatVerifier {
@@ -205,15 +205,13 @@ impl SeatVerifier {
         let claims = self.verify_uncached(jwt, now_ms)?;
         let mut st = self.lock_cache();
         let seat_key = (claims.tid.clone(), claims.sub.clone());
-        if let Some(&(erased_at_ms, until_ms)) = st.erased.get(&seat_key) {
-            if now_ms < until_ms && claims.iat.saturating_mul(1000) <= erased_at_ms {
-                // Do not cache pre-erasure bearers during the grace period;
-                // downstream device/seat checks return the route's refusal.
+        if let Some(&until_ms) = st.erased.get(&seat_key) {
+            if now_ms < until_ms {
+                // During the grace period nothing is cached for an erased seat,
+                // whatever the token's issue time.
                 return Ok(claims);
             }
-            if now_ms >= until_ms {
-                st.erased.remove(&seat_key);
-            }
+            st.erased.remove(&seat_key);
         }
         if st.entries.len() >= SEAT_CACHE_MAX {
             st.entries
@@ -226,29 +224,33 @@ impl SeatVerifier {
         Ok(claims)
     }
 
-    /// Evicts any cached seat claims for `(tenant, seat)` on this replica.
-    pub fn forget_seat(&self, tenant: &str, seat: &str) {
+    /// Evicts cached claims for `(tenant, seat)` and records the seat as
+    /// erased until `until_ms` under the same lock so nothing is cached for it
+    /// during the grace period.
+    pub fn forget_seat_until(&self, tenant: &str, seat: &str, until_ms: u64) {
         let mut st = self.lock_cache();
         st.entries
             .retain(|_, c| !(c.tid == tenant && c.sub == seat));
+        st.erased
+            .insert((tenant.to_string(), seat.to_string()), until_ms);
     }
 
-    /// Evicts cached claims for `(tenant, seat)` and records the seat as
-    /// erased until `until_ms` under the same lock so pre-erasure bearers
-    /// cannot repopulate the cache during the grace period.
-    pub fn forget_seat_until(&self, tenant: &str, seat: &str, erased_at_ms: u64, until_ms: u64) {
+    /// Drops expired cached claims and expired erased-seat markers.
+    pub fn purge_expired(&self, now_ms: u64) {
         let mut st = self.lock_cache();
         st.entries
-            .retain(|_, c| !(c.tid == tenant && c.sub == seat));
-        st.erased.insert(
-            (tenant.to_string(), seat.to_string()),
-            (erased_at_ms, until_ms),
-        );
+            .retain(|_, c| c.exp.saturating_mul(1000) > now_ms);
+        st.erased.retain(|_, until| *until > now_ms);
     }
 
     /// Number of currently cached JWT claims (for testing).
     pub fn cached_len(&self) -> usize {
         self.lock_cache().entries.len()
+    }
+
+    /// Number of tracked erased-seat markers (for testing).
+    pub fn erased_len(&self) -> usize {
+        self.lock_cache().erased.len()
     }
 
     fn verify_uncached(&self, jwt: &str, now_ms: u64) -> CoreResult<SeatClaims> {

@@ -51,6 +51,8 @@ pub enum IdemOutcome {
     Unavailable,
     /// The seat has an active erasure marker; nothing was written.
     SeatErased,
+    /// The run's root index is closed or expired; nothing was written.
+    RootClosed,
 }
 
 /// Owner metadata passed on guarded store writes so entries are indexed under
@@ -246,10 +248,10 @@ pub trait IdempotencyStore: Send + Sync {
     /// The run is over.
     fn head_drop(&self, scope: &[u8; 16]) -> Result<(), StoreUnavailable>;
     fn purge_expired(&self, now_ms: u64) -> usize;
-    /// The run's terminal record (its ending and the proof as sealed, as
-    /// the answer that carried it), once one was claimed. Kept until its
-    /// root run ends plus [`DEFAULT_TERMINAL_TTL_MS`]. A store that keeps
-    /// none (Lite: no cell runs) cannot say.
+    /// The run's terminal record, once one was claimed. It holds the gateway's
+    /// terminal response and proof. Kept until its root run ends plus
+    /// [`DEFAULT_TERMINAL_TTL_MS`]. A store that keeps none (Lite: no cell
+    /// runs) cannot say.
     fn terminal(&self, _scope: &[u8; 16]) -> Result<Option<Arc<[u8]>>, StoreUnavailable> {
         Err(StoreUnavailable)
     }
@@ -276,8 +278,19 @@ pub trait IdempotencyStore: Send + Sync {
     ) -> IdemOutcome {
         self.store_at(key, fingerprint, body, position, now_ms)
     }
+    /// [`Self::head_note`] when starting a new root run: may create the root's
+    /// ownership index when it does not exist yet.
+    fn head_start_for_seat(
+        &self,
+        scope: &[u8; 16],
+        token: &str,
+        since_ms: u64,
+        owner: RunOwner<'_>,
+    ) -> Result<bool, StoreUnavailable> {
+        self.head_note_for_seat(scope, token, since_ms, owner)
+    }
     /// [`Self::head_note`] guarded against writing after the seat was erased
-    /// and indexed under `owner`.
+    /// and indexed under `owner`. Requires the root to already exist and be open.
     fn head_note_for_seat(
         &self,
         scope: &[u8; 16],
@@ -409,12 +422,9 @@ impl MemState {
     }
 
     /// Idempotently closes `root_scope` at `deadline_ms` (`now_ms + terminal_ttl_ms`).
-    /// Never extends an existing deadline. Clamps every indexed entry's expiry
-    /// to the closing deadline.
+    /// Never extends an existing deadline and keeps `head` until `deadline_ms`
+    /// so a token-bearing client can still obtain the terminal proof.
     fn close_root(&mut self, owner: RunOwner<'_>, deadline_ms: u64) {
-        if let Some(root_run) = self.runs.get_mut(&owner.root_scope) {
-            root_run.head = None;
-        }
         self.seat_runs
             .entry((owner.tenant.to_string(), owner.seat.to_string()))
             .or_default()
@@ -534,7 +544,19 @@ impl InMemoryIdempotencyStore {
         owner: Option<RunOwner<'_>>,
         now_ms: u64,
     ) -> IdemOutcome {
-        let closed_deadline = owner.and_then(|o| st.root_deadline(&o.root_scope));
+        let closed_deadline = if let Some(own) = owner {
+            let can_create = own.is_root && key.op == Op::Start;
+            match st.root_keys.get(&own.root_scope) {
+                None if !can_create => return IdemOutcome::RootClosed,
+                None => None,
+                Some(idx) => match idx.closes_at_ms {
+                    Some(d) if now_ms >= d => return IdemOutcome::RootClosed,
+                    d => d,
+                },
+            }
+        } else {
+            None
+        };
         let clamp_exp = |desired: u64| match closed_deadline {
             Some(d) => desired.min(d),
             None => desired,
@@ -593,7 +615,7 @@ impl InMemoryIdempotencyStore {
             {
                 return IdemOutcome::Hit(t);
             }
-            return IdemOutcome::Conflict;
+            return IdemOutcome::RootClosed;
         }
         let run = st.runs.entry(key.scope).or_default();
         if let (PositionWrite::End | PositionWrite::Set(_), Some((t, exp))) =
@@ -888,7 +910,7 @@ impl IdempotencyStore for InMemoryIdempotencyStore {
         )
     }
 
-    fn head_note_for_seat(
+    fn head_start_for_seat(
         &self,
         scope: &[u8; 16],
         token: &str,
@@ -897,8 +919,37 @@ impl IdempotencyStore for InMemoryIdempotencyStore {
     ) -> Result<bool, StoreUnavailable> {
         let mut st = self.lock_state();
         if self.is_seat_erased(owner.tenant, owner.seat)
+            || !owner.is_root
             || st.root_deadline(&owner.root_scope).is_some()
         {
+            return Ok(false);
+        }
+        let run = st.runs.entry(*scope).or_default();
+        let kept = run.head.as_ref().map_or(0, |h| h.since_ms);
+        if kept > since_ms {
+            return Ok(false);
+        }
+        run.head = Some(RunHead {
+            token: token.to_string(),
+            since_ms: kept,
+        });
+        st.index_run(owner, *scope);
+        Ok(true)
+    }
+
+    fn head_note_for_seat(
+        &self,
+        scope: &[u8; 16],
+        token: &str,
+        since_ms: u64,
+        owner: RunOwner<'_>,
+    ) -> Result<bool, StoreUnavailable> {
+        let mut st = self.lock_state();
+        let root_open = st
+            .root_keys
+            .get(&owner.root_scope)
+            .is_some_and(|idx| idx.closes_at_ms.is_none());
+        if self.is_seat_erased(owner.tenant, owner.seat) || !root_open {
             return Ok(false);
         }
         let run = st.runs.entry(*scope).or_default();
@@ -922,9 +973,11 @@ impl IdempotencyStore for InMemoryIdempotencyStore {
         owner: RunOwner<'_>,
     ) -> Result<bool, StoreUnavailable> {
         let mut st = self.lock_state();
-        if self.is_seat_erased(owner.tenant, owner.seat)
-            || st.root_deadline(&owner.root_scope).is_some()
-        {
+        let root_open = st
+            .root_keys
+            .get(&owner.root_scope)
+            .is_some_and(|idx| idx.closes_at_ms.is_none());
+        if self.is_seat_erased(owner.tenant, owner.seat) || !root_open {
             return Ok(false);
         }
         let run = st.runs.entry(*scope).or_default();
@@ -946,9 +999,11 @@ impl IdempotencyStore for InMemoryIdempotencyStore {
         owner: RunOwner<'_>,
     ) -> Result<(), StoreUnavailable> {
         let mut st = self.lock_state();
-        if self.is_seat_erased(owner.tenant, owner.seat)
-            || st.root_deadline(&owner.root_scope).is_some()
-        {
+        let root_open = st
+            .root_keys
+            .get(&owner.root_scope)
+            .is_some_and(|idx| idx.closes_at_ms.is_none());
+        if self.is_seat_erased(owner.tenant, owner.seat) || !root_open {
             return Ok(());
         }
         if let Some(h) = st.runs.get_mut(scope).and_then(|r| r.head.as_mut()) {
@@ -968,7 +1023,13 @@ impl IdempotencyStore for InMemoryIdempotencyStore {
         if self.is_seat_erased(owner.tenant, owner.seat) {
             return Ok(None);
         }
-        let closed_deadline = st.root_deadline(&owner.root_scope);
+        let Some(idx) = st.root_keys.get(&owner.root_scope) else {
+            return Ok(None);
+        };
+        if idx.closes_at_ms.is_some_and(|at| now_ms >= at) {
+            return Ok(None);
+        }
+        let closed_deadline = idx.closes_at_ms;
         let run = st.runs.entry(*scope).or_default();
         if let Some((t, exp)) = &run.terminal {
             if exp.map_or(true, |e| now_ms < e) {

@@ -371,7 +371,15 @@ impl RedisIdempotencyStore {
                 .arg(ends)
                 .arg(self.terminal_ttl_ms);
             if let Some((_, _, _, _, ref root_hex, is_root)) = owner_keys {
-                inv.arg(ERASED_SEAT_MARKER).arg(root_hex).arg(is_root);
+                let can_create = if is_root == "1" && key.op == Op::Start {
+                    "1"
+                } else {
+                    "0"
+                };
+                inv.arg(ERASED_SEAT_MARKER)
+                    .arg(root_hex)
+                    .arg(is_root)
+                    .arg(can_create);
             }
             inv.invoke::<Value>(c)
                 .and_then(|v| status_reply(v).ok_or_else(protocol_error))
@@ -382,6 +390,7 @@ impl RedisIdempotencyStore {
             Ok((2, _)) => IdemOutcome::Conflict,
             Ok((3, Some(record))) => IdemOutcome::Hit(Arc::from(record)),
             Ok((4, _)) => IdemOutcome::SeatErased,
+            Ok((5, _)) => IdemOutcome::RootClosed,
             Ok(_) => {
                 log_err("idempotency.store", &protocol_error());
                 IdemOutcome::Unavailable
@@ -436,22 +445,19 @@ impl RedisIdempotencyStore {
     }
 
     /// Returns `Ok(true)` if no other Redis client connections are visible via
-    /// `CLIENT LIST` (or if `CLIENT LIST` is unavailable on this server), and
-    /// `Ok(false)` if another connected client is present (e.g. a running gateway).
+    /// `CLIENT LIST`, `Ok(false)` if another connected client is present, and
+    /// `Err(StoreUnavailable)` if `CLIENT LIST` fails (fail closed).
     pub fn no_other_connected_clients(&self) -> Result<bool, StoreUnavailable> {
-        let res: Result<String, RedisError> = self
+        let list: String = self
             .shared
             .pool
-            .with_conn(|c| redis::cmd("CLIENT").arg("LIST").query(c));
-        match res {
-            Ok(list) => {
-                let count = list.lines().filter(|l| !l.trim().is_empty()).count();
-                Ok(count <= 1)
-            }
-            // Servers without CLIENT LIST support (e.g. restricted ACL or mock):
-            // cannot detect other clients reliably; caller documents offline use.
-            Err(_) => Ok(true),
-        }
+            .with_conn(|c| redis::cmd("CLIENT").arg("LIST").query(c))
+            .map_err(|e| {
+                log_err("idempotency.client_list", &e);
+                StoreUnavailable
+            })?;
+        let count = list.lines().filter(|l| !l.trim().is_empty()).count();
+        Ok(count <= 1)
     }
 
     /// One-time offline maintenance pass over all gateway run entries under this
@@ -719,6 +725,19 @@ impl IdempotencyStore for RedisIdempotencyStore {
         self.head_write(scope, "note", token, since_ms, None)
     }
 
+    fn head_start_for_seat(
+        &self,
+        scope: &[u8; 16],
+        token: &str,
+        since_ms: u64,
+        owner: tamma_brain_core::store::RunOwner<'_>,
+    ) -> Result<bool, StoreUnavailable> {
+        if !owner.is_root {
+            return Ok(false);
+        }
+        self.head_write(scope, "create", token, since_ms, Some(owner))
+    }
+
     fn head_note_for_seat(
         &self,
         scope: &[u8; 16],
@@ -879,19 +898,41 @@ impl IdempotencyStore for RedisIdempotencyStore {
         const ROOT_BATCH: usize = 100;
         const DEL_BATCH: usize = 500;
         let sh = &self.shared;
+        let prefix = sh.keys.prefix();
         let seat_runs_key = sh.keys.seat_runs(tenant, seat);
         let seat_open_key = sh.keys.seat_open(tenant, seat);
-        let roots: Vec<String> = sh
+        let (runs_members, open_members): (Vec<String>, Vec<String>) = sh
             .pool
-            .with_conn(|c| redis::cmd("SMEMBERS").arg(&seat_runs_key).query(c))
+            .with_conn(|c| {
+                redis::pipe()
+                    .cmd("SMEMBERS")
+                    .arg(&seat_runs_key)
+                    .cmd("SMEMBERS")
+                    .arg(&seat_open_key)
+                    .query(c)
+            })
             .map_err(|e| {
                 log_err("idempotency.erase_seat_runs.smembers_seat", &e);
                 StoreUnavailable
             })?;
+        let roots: Vec<String> = runs_members
+            .into_iter()
+            .chain(open_members)
+            .collect::<std::collections::BTreeSet<_>>()
+            .into_iter()
+            .collect();
         if roots.is_empty() {
-            let _ = sh
-                .pool
-                .with_conn(|c| redis::cmd("DEL").arg(&seat_open_key).query::<i64>(c));
+            sh.pool
+                .with_conn(|c| {
+                    redis::cmd("DEL")
+                        .arg(&seat_runs_key)
+                        .arg(&seat_open_key)
+                        .query::<i64>(c)
+                })
+                .map_err(|e| {
+                    log_err("idempotency.erase_seat_runs.del_empty_seat", &e);
+                    StoreUnavailable
+                })?;
             return Ok(tamma_brain_core::store::SeatRunEraseReport::default());
         }
         let rk_prefix = sh.keys.root_keys_prefix();
@@ -914,7 +955,19 @@ impl IdempotencyStore for RedisIdempotencyStore {
                 })?;
             let mut to_del: Vec<String> = Vec::new();
             for (rk, members) in root_keys_names.into_iter().zip(member_lists) {
-                to_del.extend(members);
+                for m in members {
+                    if m == "__closed" {
+                        continue;
+                    }
+                    if !is_valid_run_member(prefix, &m) {
+                        log_err(
+                            "idempotency.erase_seat_runs.invalid_member",
+                            &protocol_error(),
+                        );
+                        return Err(StoreUnavailable);
+                    }
+                    to_del.push(m);
+                }
                 to_del.push(rk);
             }
             for del_chunk in to_del.chunks(DEL_BATCH) {
@@ -965,6 +1018,10 @@ fn is_braced_hex(s: &str, hex_len: usize) -> bool {
         .is_some_and(|inner| is_hex_len(inner, hex_len))
 }
 
+fn is_canonical_u32(s: &str) -> bool {
+    s.parse::<u32>().ok().is_some_and(|n| n.to_string() == s)
+}
+
 fn is_exact_idem_suffix(s: &str) -> bool {
     let Some((scope_part, rest)) = s.split_once(':') else {
         return false;
@@ -975,9 +1032,29 @@ fn is_exact_idem_suffix(s: &str) -> bool {
     let Some((op, seq)) = rest.split_once(':') else {
         return false;
     };
-    matches!(op, "start" | "next" | "respond" | "cancel")
-        && !seq.is_empty()
-        && seq.bytes().all(|b| b.is_ascii_digit())
+    matches!(op, "start" | "next" | "respond" | "cancel") && is_canonical_u32(seq)
+}
+
+fn is_valid_run_member(prefix: &str, key: &str) -> bool {
+    let Some(rest) = key.strip_prefix(prefix).and_then(|r| r.strip_prefix(':')) else {
+        return false;
+    };
+    if let Some(s) = rest.strip_prefix("head:") {
+        return is_braced_hex(s, 32);
+    }
+    if let Some(s) = rest.strip_prefix("term:") {
+        return is_braced_hex(s, 32);
+    }
+    if let Some(s) = rest.strip_prefix("pos:") {
+        return is_braced_hex(s, 32);
+    }
+    if let Some(s) = rest.strip_prefix("hwm:") {
+        return is_braced_hex(s, 32);
+    }
+    if let Some(s) = rest.strip_prefix("idem:") {
+        return is_exact_idem_suffix(s);
+    }
+    false
 }
 
 /// Counts returned by [`RedisIdempotencyStore::clear_run_keys`].

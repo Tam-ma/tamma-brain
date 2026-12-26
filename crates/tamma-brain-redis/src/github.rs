@@ -208,16 +208,72 @@ return 1
 "#;
 
 /// Take a seat (or, with an empty one, nobody) and every expired binding off
-/// a repo; forget the repo's number once nobody is bound to it.
+/// a repo, removing the seat's reverse binding in the same script when given;
+/// forget the repo's number once nobody is bound to it.
 ///
-/// * `KEYS[1]` the repo's seats, `KEYS[2]` repos with bindings
-/// * `ARGV[1]` seat key or empty, `ARGV[2]` now ms, `ARGV[3]` repo id
+/// * `KEYS[1]` the repo's seats, `KEYS[2]` repos with bindings,
+///   optional `KEYS[3]` seat reverse binds zset
+/// * `ARGV[1]` seat key or empty, `ARGV[2]` now ms, `ARGV[3]` repo id,
+///   optional `ARGV[4]` `<inst>:<repo>`
 pub const UNBIND: &str = r#"
 local n = 0
 if ARGV[1] ~= '' then n = redis.call('ZREM', KEYS[1], ARGV[1]) end
+if KEYS[3] and ARGV[4] and ARGV[4] ~= '' then
+  redis.call('ZREM', KEYS[3], ARGV[4])
+end
 redis.call('ZREMRANGEBYSCORE', KEYS[1], '-inf', ARGV[2])
 if redis.call('EXISTS', KEYS[1]) == 0 then redis.call('SREM', KEYS[2], ARGV[3]) end
 return n
+"#;
+
+/// Remove a seat's reverse link entry only if the installation's forward link
+/// for `tenant` no longer points to `prev_seat_id`.
+///
+/// * `KEYS[1]` installation links hash, `KEYS[2]` previous seat links set
+/// * `ARGV[1]` tenant, `ARGV[2]` previous seat id, `ARGV[3]` installation id
+pub const CLEAN_PREV_LINK: &str = r#"
+local v = redis.call('HGET', KEYS[1], ARGV[1])
+if v then
+  local cur_seat = string.match(v, '^([^|]*)|')
+  if cur_seat == ARGV[2] then
+    return 0
+  end
+end
+return redis.call('SREM', KEYS[2], ARGV[3])
+"#;
+
+/// Atomically remove a tenant's installation link and the seat's reverse entry
+/// when the forward link still belongs to `seat_id` (and `linked_at <= at_ms`
+/// when `at_ms > 0`). If the forward link is absent or belongs to another seat,
+/// only the stale reverse entry is removed.
+///
+/// * `KEYS[1]` inst links hash, `KEYS[2]` inst seen hash, `KEYS[3]` inst allow
+///   set, `KEYS[4]` tenant insts set, `KEYS[5]` seat links set
+/// * `ARGV[1]` tenant, `ARGV[2]` seat id, `ARGV[3]` inst id, `ARGV[4]` at_ms
+///
+/// Returns `1` removed forward+reverse, `0` removed stale reverse only, `-1`
+/// kept (re-linked after `at_ms`).
+pub const UNLINK_SEAT_LINK: &str = r#"
+local v = redis.call('HGET', KEYS[1], ARGV[1])
+if not v then
+  redis.call('SREM', KEYS[5], ARGV[3])
+  return 0
+end
+local cur_seat, _, at_s = string.match(v, '^([^|]*)|([^|]*)|(%d+)')
+if cur_seat ~= ARGV[2] then
+  redis.call('SREM', KEYS[5], ARGV[3])
+  return 0
+end
+local at_ms = tonumber(ARGV[4])
+if at_ms > 0 and at_s and tonumber(at_s) > at_ms then
+  return -1
+end
+redis.call('HDEL', KEYS[1], ARGV[1])
+redis.call('HDEL', KEYS[2], ARGV[1])
+redis.call('DEL', KEYS[3])
+redis.call('SREM', KEYS[4], ARGV[3])
+redis.call('SREM', KEYS[5], ARGV[3])
+return 1
 "#;
 
 /// Remove a link unless it was made again or used since it was read.
@@ -645,10 +701,17 @@ impl GitHubStore for RedisGitHubStore {
             .filter(|r| !link.own_account && repo_ids.binary_search(r).is_err())
             .collect();
         self.run("github.link_installation", |c| {
-            // The tenant's earlier link by another seat no longer exists.
+            // The tenant's earlier link by another seat no longer exists: remove
+            // its reverse entry only if the forward link still doesn't point to it.
             if let Some(prev) = prev.as_deref().and_then(|p| parse_link(p, tenant)) {
                 if prev != link.seat {
-                    let _: i64 = c.srem(self.seat(&prev).links, installation_id)?;
+                    let _: i64 = Script::new(CLEAN_PREV_LINK)
+                        .key(self.inst_links(installation_id))
+                        .key(self.seat(&prev).links)
+                        .arg(tenant)
+                        .arg(&prev.seat_id)
+                        .arg(installation_id)
+                        .invoke(c)?;
                 }
             }
             // Repos the new link does not allow: unbind the tenant's seats.
@@ -775,8 +838,15 @@ impl GitHubStore for RedisGitHubStore {
     fn unbind_repo(&self, installation_id: u64, repo_id: u64, seat: &SeatRef) -> CoreResult<bool> {
         let binds = self.seat(seat).binds;
         self.run("github.unbind_repo", |c| {
-            let n = self.unbind_one(c, installation_id, repo_id, &seat.key(), 0)?;
-            let _: i64 = c.zrem(&binds, format!("{installation_id}:{repo_id}"))?;
+            let n: i64 = Script::new(UNBIND)
+                .key(self.inst_repo(installation_id, repo_id))
+                .key(self.inst_repos(installation_id))
+                .key(&binds)
+                .arg(seat.key())
+                .arg(0u64)
+                .arg(repo_id)
+                .arg(format!("{installation_id}:{repo_id}"))
+                .invoke(c)?;
             Ok(n > 0)
         })
     }
@@ -950,23 +1020,42 @@ impl GitHubStore for RedisGitHubStore {
             for inst in insts {
                 let links = self.inst_links(inst);
                 let cur: Option<String> = c.hget(&links, tenant)?;
-                let Some(v) = cur else { continue };
-                if linked_at(&v).is_some_and(|at| at > at_ms) {
+                if let Some(v) = cur.as_deref() {
+                    if linked_at(v).is_some_and(|at| at > at_ms) {
+                        kept.insert(inst);
+                        continue;
+                    }
+                    if parse_link(v, tenant).as_ref() == Some(seat) {
+                        // The bindings first: a retry after a failure part-way
+                        // finds them only through the link.
+                        self.unbind_tenant(c, inst, tenant)?;
+                    }
+                }
+                let res: i64 = Script::new(UNLINK_SEAT_LINK)
+                    .key(&links)
+                    .key(self.inst_seen(inst))
+                    .key(self.inst_allow(inst, tenant))
+                    .key(self.tenant_insts(tenant))
+                    .key(&k.links)
+                    .arg(tenant)
+                    .arg(&seat.seat_id)
+                    .arg(inst)
+                    .arg(at_ms)
+                    .invoke(c)?;
+                if res < 0 {
                     kept.insert(inst);
-                } else if parse_link(&v, tenant).as_ref() == Some(seat) {
-                    // The bindings first: a retry after a failure part-way
-                    // finds them only through the link.
-                    self.unbind_tenant(c, inst, tenant)?;
-                    let _: i64 = c.hdel(&links, tenant)?;
-                    let _: i64 = c.hdel(self.inst_seen(inst), tenant)?;
-                    let _: i64 = c.del(self.inst_allow(inst, tenant))?;
-                    let _: i64 = c.srem(self.tenant_insts(tenant), inst)?;
-                    let _: i64 = c.srem(&k.links, inst)?;
                 }
             }
             for (inst, repo) in binds.iter().filter(|b| !kept.contains(&b.0)) {
-                self.unbind_one(c, *inst, *repo, &seat.key(), 0)?;
-                let _: i64 = c.zrem(&k.binds, format!("{inst}:{repo}"))?;
+                let _: i64 = Script::new(UNBIND)
+                    .key(self.inst_repo(*inst, *repo))
+                    .key(self.inst_repos(*inst))
+                    .key(&k.binds)
+                    .arg(seat.key())
+                    .arg(0u64)
+                    .arg(*repo)
+                    .arg(format!("{inst}:{repo}"))
+                    .invoke(c)?;
             }
             if kept.is_empty() {
                 let _: i64 = c.del(&[&k.q, &k.seq, &k.gap, &k.binds, &k.links])?;

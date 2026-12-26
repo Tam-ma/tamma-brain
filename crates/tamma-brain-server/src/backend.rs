@@ -2996,25 +2996,74 @@ impl ElsaCellBackend {
         }
     }
 
+    /// Confirms that a root run has ended and starts its closing retention
+    /// deadline in the gateway store. Fails closed (`503`) if the store cannot
+    /// be updated.
+    fn confirm_root_ended(
+        &self,
+        tenant: &str,
+        seat: &str,
+        root_scope: [u8; 16],
+        is_root: bool,
+        now_ms: u64,
+    ) -> CoreResult<()> {
+        if !is_root {
+            return Ok(());
+        }
+        self.positions
+            .close_root(
+                tamma_brain_core::store::RunOwner {
+                    tenant,
+                    seat,
+                    root_scope,
+                    is_root: true,
+                },
+                now_ms,
+            )
+            .map_err(|_| store_retry())
+    }
+
     /// The run's recorded ending (its terminal record, claimed once), or,
-    /// while none has landed, `409 instance_finished` with no token.
-    fn recorded_ending(&self, claims: &RunClaims) -> CoreResult<Advanced> {
+    /// while none has landed, closes the root (if root) and returns
+    /// `409 instance_finished` with no token.
+    fn recorded_ending(&self, claims: &RunClaims, now_ms: u64) -> CoreResult<Advanced> {
         match self
             .positions
             .terminal(claims.run_id.as_bytes())
             .map_err(|_| store_retry())?
         {
             Some(record) => stored_answer(record),
-            None => Err(CoreError::InstanceFinished),
+            None => {
+                self.confirm_root_ended(
+                    &claims.tenant_id,
+                    &claims.seat_id,
+                    *claims.root_run_id().as_bytes(),
+                    claims.parent_run_id.is_none(),
+                    now_ms,
+                )?;
+                Err(CoreError::InstanceFinished)
+            }
         }
     }
 
     /// The run's recorded ending, or the cell's refusal `e` while it has
-    /// none.
-    fn recorded_ending_or(&self, claims: &RunClaims, e: CoreError) -> CoreResult<Advanced> {
-        match self.recorded_ending(claims) {
-            Err(CoreError::InstanceFinished) => Err(e),
-            r => r,
+    /// none. Only closes the root when `e` confirms the run has finished.
+    fn recorded_ending_or(
+        &self,
+        claims: &RunClaims,
+        e: CoreError,
+        now_ms: u64,
+    ) -> CoreResult<Advanced> {
+        if matches!(e, CoreError::InstanceFinished) {
+            return self.recorded_ending(claims, now_ms);
+        }
+        match self
+            .positions
+            .terminal(claims.run_id.as_bytes())
+            .map_err(|_| store_retry())?
+        {
+            Some(record) => stored_answer(record),
+            None => Err(e),
         }
     }
 
@@ -3034,9 +3083,12 @@ impl ElsaCellBackend {
         claims: &RunClaims,
         now_ms: u64,
     ) -> CoreResult<Advanced> {
-        match self.recorded_ending(claims) {
-            Err(CoreError::InstanceFinished) => {}
-            r => return r,
+        if let Some(record) = self
+            .positions
+            .terminal(claims.run_id.as_bytes())
+            .map_err(|_| store_retry())?
+        {
+            return stored_answer(record);
         }
         let (cell, cursor) = self.pinned_cell(claims)?;
         let body = InternalCellRespondRequest {
@@ -3074,7 +3126,7 @@ impl ElsaCellBackend {
         if cell_ended(&resp)? {
             return self.own_ending(claims.clone(), resp, now_ms, false);
         }
-        self.recorded_ending(claims)
+        self.recorded_ending(claims, now_ms)
     }
 
     fn pinned_cell(&self, claims: &RunClaims) -> CoreResult<(CellInfo, CellCursor)> {
@@ -4013,7 +4065,9 @@ impl ElsaCellBackend {
         let resp = match resp {
             Err(CoreError::InstanceFinished) => return self.ended(ctx, &claims, now_ms).await,
             // It may have ended too: the run's recorded ending, if it has one.
-            Err(e) if left_for_another_cell(&e) => return self.recorded_ending_or(&claims, e),
+            Err(e) if left_for_another_cell(&e) => {
+                return self.recorded_ending_or(&claims, e, now_ms)
+            }
             r => r?,
         };
         // An ending the cell made on its own: the run's one record, never
@@ -4175,9 +4229,11 @@ impl ElsaCellBackend {
         // ending, if it has one.
         let resp = match resp {
             Err(e @ (CoreError::InstanceFinished | CoreError::Conflict(_))) => {
-                return self.recorded_ending_or(&claims, e)
+                return self.recorded_ending_or(&claims, e, now_ms)
             }
-            Err(e) if left_for_another_cell(&e) => return self.recorded_ending_or(&claims, e),
+            Err(e) if left_for_another_cell(&e) => {
+                return self.recorded_ending_or(&claims, e, now_ms)
+            }
             r => r?,
         };
         // A resume the cell answers with the step it was at, under the same
@@ -4209,7 +4265,7 @@ impl ElsaCellBackend {
                 return self.own_ending(claims, resp, now_ms, false);
             }
             if is_ending(&resp.decision) {
-                return self.recorded_ending(&claims);
+                return self.recorded_ending(&claims, now_ms);
             }
             if may_end_a_dispute(&claims, sent.as_deref()) {
                 return self.moved_by_resume(claims, resp, now_ms);
@@ -4270,9 +4326,12 @@ impl ElsaCellBackend {
         declared: &[String],
         now_ms: u64,
     ) -> CoreResult<Advanced> {
-        match self.recorded_ending(&claims) {
-            Err(CoreError::InstanceFinished) => {}
-            r => return r,
+        if let Some(record) = self
+            .positions
+            .terminal(claims.run_id.as_bytes())
+            .map_err(|_| store_retry())?
+        {
+            return stored_answer(record);
         }
         match self
             .left_the_wait(ctx, &claims, req, declared, now_ms)
@@ -4283,36 +4342,23 @@ impl ElsaCellBackend {
             // Confirmed missing or finished run: propagate directly instead of
             // reporting an open human wait.
             Err(CoreError::UnknownInstance) => {
-                if claims.parent_run_id.is_none() {
-                    let _ = self.positions.close_root(
-                        tamma_brain_core::store::RunOwner {
-                            tenant: &ctx.tenant_id,
-                            seat: &ctx.seat_id,
-                            root_scope: *claims.run_id.as_bytes(),
-                            is_root: true,
-                        },
-                        now_ms,
-                    );
-                }
+                self.confirm_root_ended(
+                    &ctx.tenant_id,
+                    &ctx.seat_id,
+                    *claims.root_run_id().as_bytes(),
+                    claims.parent_run_id.is_none(),
+                    now_ms,
+                )?;
                 return Err(CoreError::UnknownInstance);
             }
             Err(CoreError::InstanceFinished) => {
-                if claims.parent_run_id.is_none() {
-                    let _ = self.positions.close_root(
-                        tamma_brain_core::store::RunOwner {
-                            tenant: &ctx.tenant_id,
-                            seat: &ctx.seat_id,
-                            root_scope: *claims.run_id.as_bytes(),
-                            is_root: true,
-                        },
-                        now_ms,
-                    );
-                }
-                return self.recorded_ending(&claims);
+                return self.recorded_ending(&claims, now_ms);
             }
             // The cell cannot read the run, or is too old for it (after a
             // rollback): no answer could go through either.
-            Err(e) if left_for_another_cell(&e) => return self.recorded_ending_or(&claims, e),
+            Err(e) if left_for_another_cell(&e) => {
+                return self.recorded_ending_or(&claims, e, now_ms)
+            }
             // Out of service, down, or an answer that cannot be read.
             Err(
                 e @ (CoreError::CellUnavailable { .. }
@@ -4328,11 +4374,13 @@ impl ElsaCellBackend {
             Err(e) => return Err(e),
         }
         // Another request may have recorded the ending meanwhile.
-        match self.recorded_ending(&claims) {
-            Err(CoreError::InstanceFinished) => {
-                Err(CoreError::Conflict(tamma_brain_core::error::AWAITING_HUMAN))
-            }
-            r => r,
+        match self
+            .positions
+            .terminal(claims.run_id.as_bytes())
+            .map_err(|_| store_retry())?
+        {
+            Some(record) => stored_answer(record),
+            None => Err(CoreError::Conflict(tamma_brain_core::error::AWAITING_HUMAN)),
         }
     }
 
@@ -4394,9 +4442,6 @@ impl ElsaCellBackend {
         };
         if !is_ending(&resp.decision) && may_end_a_dispute(claims, sent.as_deref()) {
             return self.moved_by_resume(claims.clone(), resp, now_ms).map(Some);
-        }
-        if is_ending(&resp.decision) && resp.ended_by_cell.is_none() {
-            return Err(CoreError::InstanceFinished);
         }
         if resp.ended_by_cell.is_none() || !cell_ended(&resp)? {
             return Ok(None);
@@ -4759,15 +4804,13 @@ impl ElsaCellBackend {
                     continue;
                 }
             };
-            let _ = self.positions.close_root(
-                tamma_brain_core::store::RunOwner {
-                    tenant: &ctx.tenant_id,
-                    seat: &ctx.seat_id,
-                    root_scope: *run_id.as_bytes(),
-                    is_root: true,
-                },
+            self.confirm_root_ended(
+                &ctx.tenant_id,
+                &ctx.seat_id,
+                *run_id.as_bytes(),
+                true,
                 now_ms,
-            );
+            )?;
             return Ok(CancelOpenRunResponse {
                 protocol_version: PROTOCOL_VERSION_V2.into(),
                 run_id: run_id.to_string(),
@@ -4796,7 +4839,12 @@ impl ElsaCellBackend {
     /// recorded or sent. `false` when the run went on under a new token while
     /// this call was with the cell: the answer is recorded, since the run is
     /// there now, but it is not this client's any more.
-    pub fn note_heads(&self, run_token: &str, children: &[SubWorkflowSpawn]) -> CoreResult<bool> {
+    pub fn note_heads(
+        &self,
+        run_token: &str,
+        children: &[SubWorkflowSpawn],
+        is_start: bool,
+    ) -> CoreResult<bool> {
         let mut own = true;
         let children = children.iter().map(|c| c.child_run_token.as_str());
         for (i, sealed) in std::iter::once(run_token).chain(children).enumerate() {
@@ -4815,10 +4863,15 @@ impl ElsaCellBackend {
                     root_scope,
                     is_root,
                 };
-                let noted = self
-                    .positions
-                    .head_note_for_seat(&scope, &self.kept(claims)?, since_ms, owner)
-                    .map_err(|_| store_retry())?;
+                let kept = self.kept(claims)?;
+                let noted = if is_start && i == 0 && is_root {
+                    self.positions
+                        .head_start_for_seat(&scope, &kept, since_ms, owner)
+                } else {
+                    self.positions
+                        .head_note_for_seat(&scope, &kept, since_ms, owner)
+                }
+                .map_err(|_| store_retry())?;
                 own &= noted || i > 0;
             }
         }
@@ -4852,6 +4905,7 @@ impl ElsaCellBackend {
                 .map_err(|_| store_retry())?;
             if depth < L::MAX_WORKFLOW_DEPTH {
                 let child = self.engine.tokens().open_unchecked_expiry(&head.token)?;
+                child.require_known_root()?;
                 self.replace_below(&child, given, since_ms, depth + 1)?;
             }
         }
@@ -4898,7 +4952,11 @@ impl ElsaCellBackend {
         now_ms: u64,
     ) -> CoreResult<ContinueRunResponse> {
         let scope = *run_id.as_bytes();
-        if let Some(record) = self.positions.terminal(&scope).map_err(|_| store_retry())? {
+        let (head, term) = self
+            .positions
+            .head_and_terminal(&scope)
+            .map_err(|_| store_retry())?;
+        if let Some(record) = term {
             let ended = stored_answer(record)?.response;
             self.engine.open_for_seat(ctx, &ended.run_token)?;
             return Ok(already_ended(
@@ -4906,7 +4964,6 @@ impl ElsaCellBackend {
                 tamma_brain_core::run_events::how_it_ended(&ended.decision),
             ));
         }
-        let head = self.positions.head(&scope).map_err(|_| store_retry())?;
         let head = head.ok_or(CoreError::UnknownInstance)?;
         let mut claims = self.engine.open_for_seat(ctx, &head.token)?;
         tamma_brain_core::engine::require_current_run(&claims)?;
@@ -4928,36 +4985,24 @@ impl ElsaCellBackend {
                 now_ms,
             )
             .await;
-        let close_if_root = || {
-            if claims.parent_run_id.is_none() {
-                let _ = self.positions.close_root(
-                    tamma_brain_core::store::RunOwner {
-                        tenant: &ctx.tenant_id,
-                        seat: &ctx.seat_id,
-                        root_scope: scope,
-                        is_root: true,
-                    },
-                    now_ms,
-                );
-            }
-        };
+        let is_root = claims.parent_run_id.is_none();
+        let root_scope = *claims.root_run_id().as_bytes();
         let resp = match resp {
             // A cell from before the call.
             Err(CoreError::NotFound(_)) => return Err(unavailable()),
             Err(CoreError::InstanceFinished) => {
-                close_if_root();
+                self.confirm_root_ended(&ctx.tenant_id, &ctx.seat_id, root_scope, is_root, now_ms)?;
                 return Ok(already_ended(run_id, (None, None)));
             }
             Err(CoreError::UnknownInstance) => {
                 // The cell deleted it.
-                let _ = self.positions.head_drop(&scope);
-                close_if_root();
+                self.confirm_root_ended(&ctx.tenant_id, &ctx.seat_id, root_scope, is_root, now_ms)?;
                 return Err(CoreError::UnknownInstance);
             }
             r => r?,
         };
         if is_ending(&resp.decision) {
-            close_if_root();
+            self.confirm_root_ended(&ctx.tenant_id, &ctx.seat_id, root_scope, is_root, now_ms)?;
             return Ok(already_ended(run_id, how_it_ended(&resp.decision)));
         }
 
@@ -5067,6 +5112,7 @@ impl ElsaCellBackend {
                 IdemOutcome::SeatErased => {
                     return Err(CoreError::Unauthorized("device has been revoked"))
                 }
+                IdemOutcome::RootClosed => return Err(CoreError::InstanceFinished),
                 // The answer landed after all, or another call was first.
                 _ => return Err(store_retry()),
             }
@@ -5091,8 +5137,18 @@ impl ElsaCellBackend {
                 .head_renew_for_seat(&scope, &token, since_ms, owner)
             {
                 Ok(true) => Ok(()),
-                // Another computer asked at the same moment and has the run.
-                Ok(false) => Err(CoreError::TokenReplaced),
+                Ok(false) => {
+                    // Distinguish a concurrent continue (head.since_ms >= since_ms)
+                    // from a closed gateway root (head stayed at an earlier since_ms).
+                    match self.positions.head_and_terminal(&scope) {
+                        Ok((_, Some(_))) => Err(CoreError::InstanceFinished),
+                        Ok((Some(h), None)) if h.since_ms >= since_ms => {
+                            Err(CoreError::TokenReplaced)
+                        }
+                        Ok(_) => Err(CoreError::InstanceFinished),
+                        Err(_) => Err(store_retry()),
+                    }
+                }
                 Err(_) => Err(store_retry()),
             }
         };
@@ -5202,9 +5258,11 @@ impl ElsaCellBackend {
             // finished run with its ending. Tamma #888's cancels a run it
             // cannot read.
             Err(e @ (CoreError::Conflict(_) | CoreError::NotAvailable(_))) => {
-                return self.recorded_ending_or(&claims, e)
+                return self.recorded_ending_or(&claims, e, now_ms)
             }
-            Err(e) if left_for_another_cell(&e) => return self.recorded_ending_or(&claims, e),
+            Err(e) if left_for_another_cell(&e) => {
+                return self.recorded_ending_or(&claims, e, now_ms)
+            }
             r => r?,
         };
         // The cell answers with how the run ended: `halt (cancelled)` when this
@@ -5221,7 +5279,7 @@ impl ElsaCellBackend {
         if cell_ended(&resp)? {
             return self.own_ending(claims, resp, now_ms, true);
         }
-        self.recorded_ending(&claims)
+        self.recorded_ending(&claims, now_ms)
     }
 
     pub async fn orc_decide(

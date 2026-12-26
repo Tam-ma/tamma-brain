@@ -18,11 +18,27 @@
 ///   members to `ttl`, removes the root from `seat_open`, and expires
 ///   `seat_runs` in O(1) when no open root remains for the seat.
 const LUA_ROOT_POLICY: &str = r#"
-local function root_closed_rem(root_keys)
+local function assert_set_type(k)
+  if not k or k == '' then return end
+  local t = redis.call('TYPE', k).ok
+  if t ~= 'none' and t ~= 'set' then
+    error('ERR wrong index type for ' .. k)
+  end
+end
+
+local function check_index_types(seat_runs, seat_open, root_keys)
+  assert_set_type(seat_runs)
+  assert_set_type(seat_open)
+  assert_set_type(root_keys)
+end
+
+-- Returns -2 when root_keys is missing or expired (PTTL == -2 or 0),
+-- -1 when open (persistent), or > 0 (remaining ms) when closed.
+local function root_state(root_keys)
   if not root_keys or root_keys == '' then return -1 end
   local p = redis.call('PTTL', root_keys)
-  if p > 0 then return p end
-  return -1
+  if p == -2 or p == 0 then return -2 end
+  return p
 end
 
 local function clamp_ttl(desired_ttl, rem)
@@ -59,7 +75,7 @@ local function close_root_index(seat_runs, seat_open, root_keys, root_hex, ttl)
   local members = redis.call('SMEMBERS', root_keys)
   for _, mk in ipairs(members) do
     local p = redis.call('PTTL', mk)
-    if p == -2 then
+    if p == -2 or p == 0 then
       redis.call('SREM', root_keys, mk)
     elseif p == -1 or p > ttl then
       redis.call('PEXPIRE', mk, ttl)
@@ -128,11 +144,16 @@ pub fn idem_store_script() -> String {
 if KEYS[5] and ARGV[11] and ARGV[11] ~= '' and redis.call('SISMEMBER', KEYS[5], ARGV[11]) == 1 then
   return {4}
 end
+check_index_types(KEYS[6], KEYS[8], KEYS[7])
 local cur = redis.call('GET', KEYS[1])
 if cur then
   return {1, cur}
 end
-local rem = root_closed_rem(KEYS[7])
+local can_create = (ARGV[14] == '1')
+local rem = root_state(KEYS[7])
+if KEYS[7] and KEYS[7] ~= '' and rem == -2 and not can_create then
+  return {5}
+end
 -- An ending, or a step write that lands late, never brings back a position.
 if ARGV[9] == '1' or (ARGV[5] == '1' and ARGV[8] ~= '' and ARGV[8] ~= '-') then
   local ended = redis.call('GET', KEYS[4])
@@ -142,7 +163,7 @@ if ARGV[9] == '1' or (ARGV[5] == '1' and ARGV[8] ~= '' and ARGV[8] ~= '-') then
 end
 -- Closed root: never create a position again.
 if rem > 0 and ARGV[5] == '1' and ARGV[8] ~= '' and ARGV[8] ~= '-' then
-  return {2}
+  return {5}
 end
 local entry_ttl = clamp_ttl(tonumber(ARGV[3]), rem)
 if ARGV[5] == '1' then
@@ -220,11 +241,15 @@ pub fn terminal_claim_script() -> String {
 if KEYS[3] and ARGV[3] and ARGV[3] ~= '' and redis.call('SISMEMBER', KEYS[3], ARGV[3]) == 1 then
   return false
 end
+check_index_types(KEYS[4], KEYS[6], KEYS[5])
 local cur = redis.call('GET', KEYS[1])
 if cur then
   return cur
 end
-local rem = root_closed_rem(KEYS[5])
+local rem = root_state(KEYS[5])
+if KEYS[5] and KEYS[5] ~= '' and rem == -2 then
+  return false
+end
 local is_root = not ARGV[5] or ARGV[5] == '' or ARGV[5] == '1'
 local term_ttl = is_root and clamp_ttl(tonumber(ARGV[2]), rem) or clamp_ttl(0, rem)
 if term_ttl > 0 then
@@ -266,14 +291,18 @@ pub fn head_write_script() -> String {
 if KEYS[2] and ARGV[4] and ARGV[4] ~= '' and redis.call('SISMEMBER', KEYS[2], ARGV[4]) == 1 then
   return 0
 end
-local rem = root_closed_rem(KEYS[4])
+check_index_types(KEYS[3], KEYS[5], KEYS[4])
+local rem = root_state(KEYS[4])
 if rem > 0 then
+  return 0
+end
+if KEYS[4] and KEYS[4] ~= '' and rem == -2 and ARGV[1] ~= 'create' then
   return 0
 end
 local cur = redis.call('GET', KEYS[1])
 local since = cur and string.match(cur, '^(%d+)|') or '0'
 local token = ARGV[2]
-if ARGV[1] == 'note' then
+if ARGV[1] == 'create' or ARGV[1] == 'note' then
   if tonumber(since) > tonumber(ARGV[3]) then
     return 0
   end
@@ -303,7 +332,7 @@ pub fn root_close_script() -> String {
 if KEYS[2] and ARGV[1] and ARGV[1] ~= '' and redis.call('SISMEMBER', KEYS[2], ARGV[1]) == 1 then
   return 0
 end
-redis.call('DEL', KEYS[1])
+check_index_types(KEYS[3], KEYS[5], KEYS[4])
 close_root_index(KEYS[3], KEYS[5], KEYS[4], ARGV[2], tonumber(ARGV[3]))
 return 1
 "#

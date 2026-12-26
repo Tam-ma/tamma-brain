@@ -318,6 +318,16 @@ impl Watermarker {
             !v.is_empty()
         });
     }
+
+    /// Drop expired erased-seat markers.
+    pub fn purge_erased(&self, now_ms: u64) {
+        self.lock_state().erased.retain(|_, until| *until > now_ms);
+    }
+
+    /// Number of tracked erased-seat markers (for testing).
+    pub fn erased_len(&self) -> usize {
+        self.lock_state().erased.len()
+    }
 }
 
 /// The length in bytes of the shortest block [`render`] can give, for any

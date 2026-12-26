@@ -144,6 +144,10 @@ impl RateLimiter {
     pub fn is_empty(&self) -> bool {
         self.lock_state().buckets.is_empty()
     }
+
+    pub fn erased_len(&self) -> usize {
+        self.lock_state().erased.len()
+    }
 }
 
 /// Behaviour signals that indicate scraping or probing.
@@ -342,6 +346,10 @@ impl AnomalyDetector {
 
     pub fn is_empty(&self) -> bool {
         self.lock_state().seats.is_empty()
+    }
+
+    pub fn erased_len(&self) -> usize {
+        self.lock_state().erased.len()
     }
 
     pub fn purge_idle(&self, now_ms: u64) {

@@ -255,9 +255,8 @@ never leave the gateway.
   48 h TTL; a position outlives it, and still binds to the bookmark. A run that ends where no
   request ever asks for it (retention or a cascaded child nobody asks about) keeps its position
   until its root closes or the seat is erased; seat erasure removes all indexed run keys (heads,
-  positions, marks, cached responses, and terminal records) for the seat. A child that advanced
-  before this was deployed has no position, so a re-ask for it answers 503 until its next step is
-  answered.
+  positions, marks, cached responses, and terminal records) for the seat. A child without a
+  recorded position requires its current token.
 * **A head per run**, to go on after a lost answer (`/v1/workflows/continue`): `<p>:head:{scope}`,
   in the position's hash slot, with no TTL, holding `<since>|<token>`. The token is the newest one
   the gateway gave for the run, without the request, and is noted before the answer is recorded or
@@ -279,7 +278,7 @@ never leave the gateway.
   stays without a TTL so the parent can still collect its proof; once the root run ends, the
   root's and its children's persistent entries expire after 7 days. Once both the head and the
   terminal record are gone, the gateway treats the run as ended and never seals a fresh ending.
-  It holds the answer that carried the ending, as sent.
+  It holds the gateway's terminal response and proof.
   * An ending a receipt or an answer produced (`complete`, `not_delivered`, `escalate`, any
     other `halt`): only the request whose step write commits seals it, and the record is
     claimed in that same write (the Lua script). If the run already has a record, that
@@ -1332,7 +1331,9 @@ On the gateway it:
   one-time cutover uses the offline `tamma-brain-server clear-run-keys --delete`
   command: stop the gateway first, run `clear-run-keys --delete` (which refuses
   if another Redis client is connected and exits non-zero unless the remaining
-  count is zero), verify the count is zero, then start the gateway. Backup-restore
+  count is zero), verify the count is zero, then start the gateway. Running old
+  and new gateway versions side by side is not supported; the release starts
+  with `clear-run-keys`. Backup-restore
   replay (`tamma-brain-server erase-seats`) uses the same indexed cleanup;
 * deletes the tenant's cell pins in both pools (Redis `pin` keys, with the
   per-cell counts). Pins are placement only: other seats' runs keep their

@@ -33,11 +33,7 @@ struct Topology {
 impl Topology {
     /// Another gateway replica in front of the same cells, with `replica`'s
     /// keys (a run-token key rotation, say).
-    fn replica(&self, replica: ReplicaIdentity) -> Harness {
-        self.replica_with(replica, None)
-    }
-
-    /// [`Topology::replica`], sharing `idempotency` (as Redis is shared).
+    /// Second replica sharing `idempotency` (as Redis is shared).
     fn replica_with(
         &self,
         replica: ReplicaIdentity,
@@ -13520,11 +13516,14 @@ async fn a_token_key_rotation_never_renames_a_child() {
             .expect("cursor")
             .elsa_instance_id;
 
-    let rotated = t.replica(ReplicaIdentity {
-        run_token_material: rand::random::<[u8; 32]>().to_vec(),
-        previous_run_token_material: Some(id.run_token_material.clone()),
-        ..id.clone()
-    });
+    let rotated = t.replica_with(
+        ReplicaIdentity {
+            run_token_material: rand::random::<[u8; 32]>().to_vec(),
+            previous_run_token_material: Some(id.run_token_material.clone()),
+            ..id.clone()
+        },
+        Some(t.h.state.idem.clone()),
+    );
     for m in t.desktop.iter().chain(t.saas.iter()) {
         m.set_clock(rotated.clock());
     }

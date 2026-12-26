@@ -756,13 +756,16 @@ async fn an_older_cell_keeps_the_old_refusal_of_a_resume_at_a_wait() {
     // not know (also when it could not load it), and a replayed ending.
     let wait = at_a_wait(&t, &owner).await;
     is_the_wait_refusal(&owner.respond(resume_of(&wait)).await, "open");
-    for (status, error) in [
-        (409, "not_resumable"),
-        (409, "instance_finished"),
-        (404, "unknown_instance"),
+    t.desktop[0].fail_next_with_error(409, "not_resumable");
+    is_the_wait_refusal(&owner.respond(resume_of(&wait)).await, "not_resumable");
+    for (status, error, expected_status) in [
+        (409, "instance_finished", StatusCode::CONFLICT),
+        (404, "unknown_instance", StatusCode::NOT_FOUND),
     ] {
         t.desktop[0].fail_next_with_error(status, error);
-        is_the_wait_refusal(&owner.respond(resume_of(&wait)).await, error);
+        let r = owner.respond(resume_of(&wait)).await;
+        assert_eq!(r.status, expected_status, "{error}: {}", shown(&r.body));
+        assert_eq!(r.body["code"], error, "{error}: {}", shown(&r.body));
     }
     t.desktop[0].fail_next_with_error(409, "needs_newer_cell");
     let too_old = owner.respond(resume_of(&wait)).await;

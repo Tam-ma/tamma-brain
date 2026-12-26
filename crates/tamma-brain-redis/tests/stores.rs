@@ -1475,7 +1475,7 @@ fn seat_erase_run_keys_conformance(url: &str, prefix: &str, a: &RedisStores, b: 
     // Open root + child + request-id START/RESPOND idem entries for tenant-a/seat-1.
     assert_eq!(
         a.idempotency
-            .head_note_for_seat(&root_a, "tok-a-root", 0, own_a_root),
+            .head_start_for_seat(&root_a, "tok-a-root", 0, own_a_root),
         Ok(true)
     );
     assert_eq!(
@@ -1573,7 +1573,7 @@ fn seat_erase_run_keys_conformance(url: &str, prefix: &str, a: &RedisStores, b: 
     };
     assert_eq!(
         b.idempotency
-            .head_note_for_seat(&root_b, "tok-b-root", 0, own_b_root),
+            .head_start_for_seat(&root_b, "tok-b-root", 0, own_b_root),
         Ok(true)
     );
     assert_eq!(
@@ -1824,7 +1824,7 @@ fn erase_seat_runs_with_100k_other_keys_is_fast() {
         };
         stores
             .idempotency
-            .head_note_for_seat(&root, "tok-fast", 0, owner)
+            .head_start_for_seat(&root, "tok-fast", 0, owner)
             .expect("note");
         target_roots.push(root);
     }
@@ -1864,7 +1864,7 @@ fn erase_seat_runs_mid_failure_retries_cleanly() {
         };
         stores
             .idempotency
-            .head_note_for_seat(&r, "tok", 0, owner)
+            .head_start_for_seat(&r, "tok", 0, owner)
             .expect("note");
     }
 
@@ -1905,7 +1905,7 @@ fn guarded_writes_add_zero_redis_round_trips() {
     };
     let _ = stores
         .idempotency
-        .head_note_for_seat(&warm, "t", 0, warm_own);
+        .head_start_for_seat(&warm, "t", 0, warm_own);
     let _ = stores.idempotency.store_at_for_seat(
         IdemKey {
             scope: warm,
@@ -1932,7 +1932,7 @@ fn guarded_writes_add_zero_redis_round_trips() {
     };
     let c0 = m.command_count();
     assert_eq!(
-        stores.idempotency.head_note_for_seat(&s1, "t1", 0, own),
+        stores.idempotency.head_start_for_seat(&s1, "t1", 0, own),
         Ok(true)
     );
     let c1 = m.command_count();
@@ -1984,7 +1984,7 @@ fn clear_run_keys_escapes_glob_and_matches_exact_shapes() {
     };
     stores
         .idempotency
-        .head_note_for_seat(&sc, "tok", 0, owner)
+        .head_start_for_seat(&sc, "tok", 0, owner)
         .expect("note");
     // Unrelated key with matching prefix + non-run shape must NOT be touched.
     let bad_shape = format!("{prefix}:head:not-a-valid-hex-scope");
@@ -2111,7 +2111,7 @@ fn live_completion_latency_with_many_ended_roots() {
                 root_scope: sc,
                 is_root: true,
             };
-            let _ = stores.idempotency.head_note_for_seat(&sc, "t", 0, own);
+            let _ = stores.idempotency.head_start_for_seat(&sc, "t", 0, own);
             let _ = stores
                 .idempotency
                 .claim_terminal_for_seat(&sc, body.clone(), own, 1_000);
@@ -2127,7 +2127,7 @@ fn live_completion_latency_with_many_ended_roots() {
         };
         stores
             .idempotency
-            .head_note_for_seat(&sc, "t", 0, own)
+            .head_start_for_seat(&sc, "t", 0, own)
             .expect("note");
         let t0 = Instant::now();
         stores
@@ -2170,7 +2170,7 @@ fn completion_latency_with_many_ended_roots_mock() {
                 root_scope: sc,
                 is_root: true,
             };
-            let _ = stores.idempotency.head_note_for_seat(&sc, "t", 0, own);
+            let _ = stores.idempotency.head_start_for_seat(&sc, "t", 0, own);
             let _ = stores
                 .idempotency
                 .claim_terminal_for_seat(&sc, body.clone(), own, 1_000);
@@ -2185,7 +2185,7 @@ fn completion_latency_with_many_ended_roots_mock() {
         };
         stores
             .idempotency
-            .head_note_for_seat(&sc, "t", 0, own)
+            .head_start_for_seat(&sc, "t", 0, own)
             .expect("note");
         let t0 = Instant::now();
         stores
@@ -2203,4 +2203,364 @@ fn completion_latency_with_many_ended_roots_mock() {
         );
         total += 1;
     }
+}
+
+#[test]
+fn erase_seat_runs_unions_seat_open_and_fails_on_unreadable_root_index() {
+    let m = MockRedis::start().expect("mock");
+    let prefix = "tamma:test:g1";
+    let stores = replica(&m.url(), prefix);
+    let keys = tamma_brain_redis::KeySpace::new(prefix).expect("keys");
+    let client = redis::Client::open(m.url()).expect("client");
+    let mut conn = client.get_connection().expect("conn");
+
+    // Root present ONLY in seat_open (missing from seat_runs) must still be erased.
+    let sc_open: [u8; 16] = rand::random();
+    let head_open = keys.head(&sc_open);
+    let rk_open = keys.root_keys(&sc_open);
+    let seat_open = keys.seat_open("t-union", "s-union");
+    let _: () = redis::cmd("SET")
+        .arg(&head_open)
+        .arg("0|tok")
+        .query(&mut conn)
+        .expect("ok");
+    let _: () = redis::cmd("SADD")
+        .arg(&rk_open)
+        .arg(&head_open)
+        .query(&mut conn)
+        .expect("ok");
+    let _: () = redis::cmd("SADD")
+        .arg(&seat_open)
+        .arg(hex::encode(sc_open))
+        .query(&mut conn)
+        .expect("ok");
+
+    let rep = stores
+        .idempotency
+        .erase_seat_runs("t-union", "s-union")
+        .expect("erase union");
+    assert_eq!(
+        rep.roots_deleted, 1,
+        "root only in seat_open must be erased"
+    );
+    assert_eq!(stores.idempotency.head(&sc_open), Ok(None));
+
+    // Unreadable (wrong-type) root_keys named by seat_runs must fail with StoreUnavailable.
+    let sc_bad: [u8; 16] = rand::random();
+    let rk_bad = keys.root_keys(&sc_bad);
+    let seat_runs_bad = keys.seat_runs("t-badidx", "s-badidx");
+    let _: () = redis::cmd("SET")
+        .arg(&rk_bad)
+        .arg("not-a-set")
+        .query(&mut conn)
+        .expect("ok");
+    let _: () = redis::cmd("SADD")
+        .arg(&seat_runs_bad)
+        .arg(hex::encode(sc_bad))
+        .query(&mut conn)
+        .expect("ok");
+    assert!(
+        stores
+            .idempotency
+            .erase_seat_runs("t-badidx", "s-badidx")
+            .is_err(),
+        "unreadable root_keys must fail closed"
+    );
+}
+
+#[test]
+fn child_write_crossing_root_deadline_is_refused_redis() {
+    let m = MockRedis::start().expect("mock");
+    let prefix = "tamma:test:g4";
+    let mut cfg = RedisConfig::new(m.url());
+    cfg.prefix = prefix.to_string();
+    let stores = RedisStores::connect(
+        &cfg,
+        tamma_brain_redis::StoreSettings {
+            terminal_ttl_ms: 150,
+            ..Default::default()
+        },
+    )
+    .expect("stores");
+    let root: [u8; 16] = rand::random();
+    let child: [u8; 16] = rand::random();
+    let root_owner = tamma_brain_core::store::RunOwner {
+        tenant: "t-g4",
+        seat: "s-g4",
+        root_scope: root,
+        is_root: true,
+    };
+    let child_owner = tamma_brain_core::store::RunOwner {
+        tenant: "t-g4",
+        seat: "s-g4",
+        root_scope: root,
+        is_root: false,
+    };
+    assert_eq!(
+        stores
+            .idempotency
+            .head_start_for_seat(&root, "tok-root", 0, root_owner),
+        Ok(true)
+    );
+    stores
+        .idempotency
+        .close_root(root_owner, 1_000)
+        .expect("close");
+    std::thread::sleep(Duration::from_millis(220));
+
+    // After the root's closing deadline has expired, a late child write must
+    // be refused and must NOT recreate root_keys/seat_runs/seat_open.
+    assert_eq!(
+        stores
+            .idempotency
+            .head_note_for_seat(&child, "tok-child", 0, child_owner),
+        Ok(false),
+        "child head write after expired root must be refused"
+    );
+    let k = tamma_brain_core::store::IdemKey {
+        scope: child,
+        step_seq: 1,
+        op: tamma_brain_core::store::Op::NextStep,
+    };
+    let res = stores.idempotency.store_at_for_seat(
+        k,
+        [1u8; 32],
+        Arc::from(&b"{}"[..]),
+        tamma_brain_core::store::PositionWrite::Keep,
+        child_owner,
+        2_000,
+    );
+    assert!(
+        !matches!(res, tamma_brain_core::store::IdemOutcome::Miss),
+        "child store write after expired root must be refused, got {res:?}"
+    );
+    assert!(
+        m.key_names()
+            .into_iter()
+            .all(|n| !n.contains(":root_keys:") && !n.contains(":seat_runs:")),
+        "expired root index must not be recreated by a late child write: {:?}",
+        m.key_names()
+    );
+}
+
+#[test]
+fn github_link_cleanup_preserves_relinked_seat_and_unbind_is_atomic() {
+    use tamma_brain_core::github::{GitHubStore, InstallationLink, SeatRef};
+    let m = MockRedis::start().expect("mock");
+    let prefix = "tamma:test:g5";
+    let stores = replica(&m.url(), prefix);
+    let keys = tamma_brain_redis::KeySpace::new(prefix).expect("keys");
+    let client = redis::Client::open(m.url()).expect("client");
+    let mut conn = client.get_connection().expect("conn");
+
+    let seat_a = SeatRef::new("t-gh", "seat-a").expect("ok");
+    let seat_b = SeatRef::new("t-gh", "seat-b").expect("ok");
+
+    // B links installation 42.
+    stores
+        .github
+        .link_installation(
+            42,
+            &InstallationLink {
+                seat: seat_b.clone(),
+                github_user_id: 100,
+                linked_at_ms: 1_000,
+                repo_ids: vec![],
+                own_account: true,
+            },
+        )
+        .expect("B links");
+
+    // Simulate: A replaces B's link, and BEFORE A's cleanup runs, B re-links.
+    // Specifically, B's link is currently active in inst:42:links, and A calls
+    // erase_seat / cleanup; B's reverse index seat:B:links must NOT be removed.
+    stores
+        .github
+        .link_installation(
+            42,
+            &InstallationLink {
+                seat: seat_a.clone(),
+                github_user_id: 200,
+                linked_at_ms: 2_000,
+                repo_ids: vec![],
+                own_account: true,
+            },
+        )
+        .expect("A replaces B");
+    // B links again; inst:42:links now points to B.
+    stores
+        .github
+        .link_installation(
+            42,
+            &InstallationLink {
+                seat: seat_b.clone(),
+                github_user_id: 100,
+                linked_at_ms: 3_000,
+                repo_ids: vec![],
+                own_account: true,
+            },
+        )
+        .expect("B re-links");
+    // A's stale reverse entry or erase_seat must NOT drop B's link.
+    let seat_b_links = format!("{prefix}:gh:seat:{{t-gh/seat-b}}:links");
+    let _: () = redis::cmd("SADD")
+        .arg(format!("{prefix}:gh:seat:{{t-gh/seat-a}}:links"))
+        .arg(42)
+        .query(&mut conn)
+        .expect("ok");
+    stores.github.erase_seat(&seat_a).expect("erase A");
+    let b_members: Vec<u64> = redis::cmd("SMEMBERS")
+        .arg(&seat_b_links)
+        .query(&mut conn)
+        .expect("ok");
+    assert_eq!(
+        b_members,
+        vec![42],
+        "B's reverse link must survive A's erase"
+    );
+
+    // Atomic unbind_repo: bind then unbind removes both forward and reverse.
+    stores
+        .github
+        .bind_repo(42, 77, &seat_b, 4_000)
+        .expect("bind");
+    assert!(stores.github.unbind_repo(42, 77, &seat_b).expect("unbind"));
+    let seat_b_binds = format!("{prefix}:gh:seat:{{t-gh/seat-b}}:binds");
+    let fwd: Vec<String> = redis::cmd("ZRANGE")
+        .arg(format!("{prefix}:gh:inst:{{42}}:repo:77"))
+        .arg(0)
+        .arg(-1)
+        .query(&mut conn)
+        .expect("ok");
+    let rev: Vec<String> = redis::cmd("ZRANGE")
+        .arg(&seat_b_binds)
+        .arg(0)
+        .arg(-1)
+        .query(&mut conn)
+        .expect("ok");
+    assert!(
+        fwd.is_empty() && rev.is_empty(),
+        "forward and reverse must both be empty"
+    );
+
+    // Retry after failure at each deletion step in erase_seat_until.
+    stores
+        .github
+        .bind_repo(42, 78, &seat_b, 5_000)
+        .expect("bind2");
+    for fail_at in 1..=6u64 {
+        m.set_failing(false);
+        m.fail_after_commands(fail_at);
+        let _ = stores.github.erase_seat(&seat_b);
+    }
+    m.set_failing(false);
+    stores.github.erase_seat(&seat_b).expect("final retry");
+    let _ = keys;
+}
+
+#[test]
+fn clear_run_keys_refuses_when_client_list_fails_and_rejects_noncanonical_seq() {
+    let m = MockRedis::start().expect("mock");
+    let prefix = "tamma:test:g6";
+    let stores = replica(&m.url(), prefix);
+    let client = redis::Client::open(m.url()).expect("client");
+    let mut conn = client.get_connection().expect("conn");
+
+    // Non-canonical u32 sequence numbers (leading zero, leading plus) must not
+    // be treated as valid gateway idem keys.
+    let scope_hex = hex::encode([0xabu8; 16]);
+    let bad_zero = format!("{prefix}:idem:{{{scope_hex}}}:next:01");
+    let bad_plus = format!("{prefix}:idem:{{{scope_hex}}}:next:+1");
+    let good = format!("{prefix}:idem:{{{scope_hex}}}:next:1");
+    for k in [&bad_zero, &bad_plus, &good] {
+        let _: () = redis::cmd("SET")
+            .arg(k)
+            .arg("v")
+            .query(&mut conn)
+            .expect("ok");
+    }
+    let rep = stores.idempotency.clear_run_keys(true).expect("clear");
+    assert_eq!(rep.idem, 1, "only canonical u32 sequence key should match");
+    let remaining = m.key_names();
+    assert!(remaining.contains(&bad_zero), "leading-zero key must stay");
+    assert!(remaining.contains(&bad_plus), "plus-prefixed key must stay");
+    assert!(!remaining.contains(&good), "canonical key must be deleted");
+
+    // When CLIENT LIST fails (Redis error / unsupported), no_other_connected_clients
+    // must fail closed (Err), never Ok(true).
+    m.set_failing(true);
+    assert!(
+        stores.idempotency.no_other_connected_clients().is_err(),
+        "CLIENT LIST error must refuse --delete (Err, not Ok(true))"
+    );
+    m.set_failing(false);
+}
+
+#[test]
+fn erase_seat_runs_rejects_foreign_member_in_root_keys_and_checks_index_types() {
+    let m = MockRedis::start().expect("mock");
+    let prefix = "tamma:test:g9";
+    let stores = replica(&m.url(), prefix);
+    let keys = tamma_brain_redis::KeySpace::new(prefix).expect("keys");
+    let client = redis::Client::open(m.url()).expect("client");
+    let mut conn = client.get_connection().expect("conn");
+
+    // Inject a foreign key (not a run key shape) into root_keys.
+    let sc: [u8; 16] = rand::random();
+    let rk = keys.root_keys(&sc);
+    let sr = keys.seat_runs("t-g9", "s-g9");
+    let foreign = "other:prefix:important";
+    let _: () = redis::cmd("SET")
+        .arg(foreign)
+        .arg("keep-me")
+        .query(&mut conn)
+        .expect("ok");
+    let _: () = redis::cmd("SADD")
+        .arg(&rk)
+        .arg(foreign)
+        .query(&mut conn)
+        .expect("ok");
+    let _: () = redis::cmd("SADD")
+        .arg(&sr)
+        .arg(hex::encode(sc))
+        .query(&mut conn)
+        .expect("ok");
+
+    assert!(
+        stores.idempotency.erase_seat_runs("t-g9", "s-g9").is_err(),
+        "foreign member in root_keys must fail closed (503)"
+    );
+    let still: Option<String> = redis::cmd("GET").arg(foreign).query(&mut conn).expect("ok");
+    assert_eq!(
+        still.as_deref(),
+        Some("keep-me"),
+        "foreign key must not be deleted"
+    );
+
+    // Wrong-type seat_runs index must fail BEFORE the script writes head.
+    let sc2: [u8; 16] = rand::random();
+    let bad_sr = keys.seat_runs("t-g9-type", "s-g9-type");
+    let _: () = redis::cmd("SET")
+        .arg(&bad_sr)
+        .arg("string-not-set")
+        .query(&mut conn)
+        .expect("ok");
+    let own2 = tamma_brain_core::store::RunOwner {
+        tenant: "t-g9-type",
+        seat: "s-g9-type",
+        root_scope: sc2,
+        is_root: true,
+    };
+    assert!(
+        stores
+            .idempotency
+            .head_start_for_seat(&sc2, "tok", 0, own2)
+            .is_err(),
+        "wrong-type index must fail script"
+    );
+    assert_eq!(
+        stores.idempotency.head(&sc2),
+        Ok(None),
+        "head must not be written when index type check fails"
+    );
 }

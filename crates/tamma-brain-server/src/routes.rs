@@ -675,10 +675,8 @@ async fn erase_seat(
             .map_err(|_| erase_store_err("devices"))?
     };
     // Record the erased seat in local caches immediately so in-flight requests
-    // cannot repopulate claims, limiters, or watermarks while erase finishes.
-    st.auth
-        .seats
-        .forget_seat_until(&tenant, &seat, now, until_ms);
+    // cannot repopulate claims, limiters, or watermarks during the grace window.
+    st.auth.seats.forget_seat_until(&tenant, &seat, until_ms);
     st.limiter.forget_until(&key, until_ms);
     st.test_seat_limiter.forget_until(&key, until_ms);
     st.continue_limiter.forget_until(&key, until_ms);
@@ -728,16 +726,6 @@ async fn erase_seat(
             .map_err(|_| erase_store_err("pins"))?
             .map_err(|_| erase_store_err("pins"))?
     };
-    st.auth
-        .seats
-        .forget_seat_until(&tenant, &seat, now, until_ms);
-    st.limiter.forget_until(&key, until_ms);
-    st.test_seat_limiter.forget_until(&key, until_ms);
-    st.continue_limiter.forget_until(&key, until_ms);
-    st.anomaly.forget_until(&key, until_ms);
-    st.engine
-        .watermarker()
-        .forget_seat_until(&tenant, &seat, until_ms);
     st.metrics.seat_erased();
     tracing::info!(
         devices,
@@ -1033,6 +1021,7 @@ async fn start_run(
                 IdemOutcome::SeatErased => {
                     return Err(CoreError::Unauthorized("device has been revoked").into())
                 }
+                IdemOutcome::RootClosed => return Err(CoreError::InstanceFinished.into()),
                 IdemOutcome::Conflict => {
                     return Err(CoreError::Conflict(
                         "client_request_id reused with a different request",
@@ -1084,6 +1073,7 @@ async fn start_run(
             IdemOutcome::SeatErased => {
                 return Err(CoreError::Unauthorized("device has been revoked").into())
             }
+            IdemOutcome::RootClosed => return Err(CoreError::InstanceFinished.into()),
             IdemOutcome::Conflict => {
                 return Err(CoreError::Conflict(
                     "client_request_id reused with a different request",
@@ -1104,7 +1094,7 @@ async fn start_run(
         .start(ctx, &req, now)
         .await
         .inspect_err(|e| cell_failure(&st, e))?;
-    if !st.backend.note_heads(&resp.run_token, &[])? {
+    if !st.backend.note_heads(&resp.run_token, &[], true)? {
         st.engine
             .watermarker()
             .forget_seat(&ctx.tenant_id, &ctx.seat_id);
@@ -1138,6 +1128,7 @@ async fn start_run(
                     .forget_seat(&ctx.tenant_id, &ctx.seat_id);
                 return Err(CoreError::Unauthorized("device has been revoked").into());
             }
+            IdemOutcome::RootClosed => return Err(CoreError::InstanceFinished.into()),
             IdemOutcome::Conflict => {
                 return Err(CoreError::Conflict(
                     "client_request_id reused with a different request",
@@ -1308,7 +1299,7 @@ fn note_heads(
         Decision::SpawnSubWorkflows(s) => s.children.as_slice(),
         _ => &[],
     };
-    Ok(st.backend.note_heads(&resp.run_token, children)?)
+    Ok(st.backend.note_heads(&resp.run_token, children, false)?)
 }
 
 async fn next_step(
@@ -1371,6 +1362,7 @@ async fn next_step(
         IdemOutcome::SeatErased => {
             return Err(CoreError::Unauthorized("device has been revoked").into())
         }
+        IdemOutcome::RootClosed => return Err(CoreError::InstanceFinished.into()),
         IdemOutcome::Conflict => {
             signal(&st, &seat, Signal::OutOfOrder, now)?;
             return Err(CoreError::Conflict(tamma_brain_core::error::DIFFERENT_RECEIPT).into());
@@ -1425,6 +1417,7 @@ async fn next_step(
         IdemOutcome::SeatErased => {
             return Err(CoreError::Unauthorized("device has been revoked").into())
         }
+        IdemOutcome::RootClosed => return Err(CoreError::InstanceFinished.into()),
         IdemOutcome::Conflict => {
             signal(&st, &seat, Signal::OutOfOrder, now)?;
             return Err(CoreError::Conflict(tamma_brain_core::error::DIFFERENT_RECEIPT).into());
@@ -1486,25 +1479,23 @@ async fn next_step(
     let written = st
         .idem
         .store_at_for_seat(key, fp, body.clone(), position.as_write(), owner, now);
-    if matches!(written, IdemOutcome::SeatErased) {
-        st.engine
-            .watermarker()
-            .forget_seat(&ctx.tenant_id, &ctx.seat_id);
-        return Err(CoreError::Unauthorized("device has been revoked").into());
-    }
-    if !own {
-        // The run went on elsewhere while the cell had this receipt.
-        return Err(CoreError::TokenReplaced.into());
-    }
     match written {
+        IdemOutcome::SeatErased => {
+            st.engine
+                .watermarker()
+                .forget_seat(&ctx.tenant_id, &ctx.seat_id);
+            return Err(CoreError::Unauthorized("device has been revoked").into());
+        }
+        IdemOutcome::RootClosed => return Err(CoreError::InstanceFinished.into()),
+        _ if !own => {
+            // The run went on elsewhere while the cell had this receipt.
+            return Err(CoreError::TokenReplaced.into());
+        }
         IdemOutcome::Miss => over(&st, &scope, &position),
         IdemOutcome::Hit(existing) => {
             return deliver(existing, true, &workflow_id, &declared, opted_in)
         }
         IdemOutcome::Unavailable => return Err(store_unavailable().into()),
-        IdemOutcome::SeatErased => {
-            return Err(CoreError::Unauthorized("device has been revoked").into())
-        }
         IdemOutcome::Conflict => {
             return Err(CoreError::Conflict(tamma_brain_core::error::DIFFERENT_RECEIPT).into())
         }
@@ -1609,6 +1600,7 @@ async fn respond(
                 IdemOutcome::SeatErased => {
                     return Err(CoreError::Unauthorized("device has been revoked").into())
                 }
+                IdemOutcome::RootClosed => return Err(CoreError::InstanceFinished.into()),
                 IdemOutcome::Conflict => {
                     cid_conflict = true;
                     None
@@ -1634,6 +1626,7 @@ async fn respond(
         IdemOutcome::SeatErased => {
             return Err(CoreError::Unauthorized("device has been revoked").into())
         }
+        IdemOutcome::RootClosed => return Err(CoreError::InstanceFinished.into()),
         IdemOutcome::Conflict => {
             wait_conflict = true;
         }
@@ -1718,6 +1711,7 @@ async fn respond(
                 IdemOutcome::SeatErased => {
                     return Err(CoreError::Unauthorized("device has been revoked").into())
                 }
+                IdemOutcome::RootClosed => return Err(CoreError::InstanceFinished.into()),
                 IdemOutcome::Conflict => {
                     cid_conflict = true;
                 }
@@ -1733,6 +1727,7 @@ async fn respond(
             IdemOutcome::SeatErased => {
                 return Err(CoreError::Unauthorized("device has been revoked").into())
             }
+            IdemOutcome::RootClosed => return Err(CoreError::InstanceFinished.into()),
             IdemOutcome::Conflict => {
                 wait_conflict = true;
             }
@@ -1822,24 +1817,20 @@ async fn respond(
             let written =
                 st.idem
                     .store_at_for_seat(key, fp, body.clone(), position.as_write(), owner, now);
-            if matches!(written, IdemOutcome::SeatErased) {
-                st.engine
-                    .watermarker()
-                    .forget_seat(&ctx.tenant_id, &ctx.seat_id);
-                return Err(CoreError::Unauthorized("device has been revoked").into());
-            }
-            if !own {
-                return Err(CoreError::TokenReplaced.into());
-            }
             match written {
+                IdemOutcome::SeatErased => {
+                    st.engine
+                        .watermarker()
+                        .forget_seat(&ctx.tenant_id, &ctx.seat_id);
+                    return Err(CoreError::Unauthorized("device has been revoked").into());
+                }
+                IdemOutcome::RootClosed => return Err(CoreError::InstanceFinished.into()),
+                _ if !own => return Err(CoreError::TokenReplaced.into()),
                 IdemOutcome::Miss => over(&st, &scope, &position),
                 IdemOutcome::Hit(existing) => {
                     return deliver(existing, true, &workflow_id, &declared, opted_in)
                 }
                 IdemOutcome::Unavailable => return Err(store_unavailable().into()),
-                IdemOutcome::SeatErased => {
-                    return Err(CoreError::Unauthorized("device has been revoked").into())
-                }
                 IdemOutcome::Conflict => {
                     return Err(CoreError::Conflict(
                         "a different response was already submitted for this wait",
@@ -1895,6 +1886,7 @@ async fn respond(
                 IdemOutcome::SeatErased => {
                     return Err(CoreError::Unauthorized("device has been revoked").into())
                 }
+                IdemOutcome::RootClosed => return Err(CoreError::InstanceFinished.into()),
             }
         }
     }

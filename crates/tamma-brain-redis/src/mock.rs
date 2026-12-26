@@ -24,7 +24,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use crate::scripts;
+use crate::{github, scripts};
 
 const MAX_LINE: usize = 64;
 const MAX_ARGS: usize = 2048;
@@ -45,6 +45,11 @@ enum ScriptKind {
     CellUpsert,
     CellSeed,
     CellSetStatus,
+    GithubBind,
+    GithubLinkInstallation,
+    GithubUnbind,
+    GithubCleanPrevLink,
+    GithubUnlinkSeatLink,
 }
 
 type Fields = HashMap<Vec<u8>, Vec<u8>>;
@@ -54,6 +59,7 @@ enum Data {
     Str(Vec<u8>),
     Hash(Fields),
     Set(HashSet<Vec<u8>>),
+    ZSet(HashMap<Vec<u8>, i64>),
 }
 
 #[derive(Debug, Clone)]
@@ -162,6 +168,14 @@ impl MockRedis {
             (scripts::CELL_UPSERT, ScriptKind::CellUpsert),
             (scripts::CELL_SEED, ScriptKind::CellSeed),
             (scripts::CELL_SET_STATUS, ScriptKind::CellSetStatus),
+            (github::BIND, ScriptKind::GithubBind),
+            (
+                github::LINK_INSTALLATION,
+                ScriptKind::GithubLinkInstallation,
+            ),
+            (github::UNBIND, ScriptKind::GithubUnbind),
+            (github::CLEAN_PREV_LINK, ScriptKind::GithubCleanPrevLink),
+            (github::UNLINK_SEAT_LINK, ScriptKind::GithubUnlinkSeatLink),
         ]
         .into_iter()
         .map(|(src, k)| (script_hash(src), k))
@@ -635,6 +649,41 @@ impl Db {
                 }
                 Ok(Reply::Int(removed))
             }
+            "CLIENT" if arity(1) && upper(&a[0]) == "LIST" => {
+                Ok(Reply::Bulk(b"id=1 addr=127.0.0.1:1\n".to_vec()))
+            }
+            "ZRANGE" if arity(3) => {
+                let mut members: Vec<(i64, Vec<u8>)> = match self.map.get(&a[0]) {
+                    None => Vec::new(),
+                    Some(e) => match &e.data {
+                        Data::ZSet(z) => z.iter().map(|(m, s)| (*s, m.clone())).collect(),
+                        _ => return Err(wrong_type()),
+                    },
+                };
+                members.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+                Ok(Reply::Array(
+                    members.into_iter().map(|(_, m)| Reply::Bulk(m)).collect(),
+                ))
+            }
+            "ZREM" if a.len() >= 2 => {
+                let mut removed = 0i64;
+                if let Some(e) = self.map.get_mut(&a[0]) {
+                    match &mut e.data {
+                        Data::ZSet(z) => {
+                            for m in &a[1..] {
+                                if z.remove(m).is_some() {
+                                    removed += 1;
+                                }
+                            }
+                            if z.is_empty() {
+                                self.map.remove(&a[0]);
+                            }
+                        }
+                        _ => return Err(wrong_type()),
+                    }
+                }
+                Ok(Reply::Int(removed))
+            }
             "PERSIST" if arity(1) => {
                 if let Some(e) = self.map.get_mut(&a[0]) {
                     let had = e.expires.take().is_some();
@@ -778,10 +827,20 @@ fn run_script(db: &mut Db, kind: ScriptKind, keys: &[Vec<u8>], argv: &[Vec<u8>])
                         return Ok(Reply::Array(vec![Reply::Int(4)]));
                     }
                 }
+                check_index_types_mock(db, keys.get(5), keys.get(7), keys.get(6))?;
                 if let Some(cur) = db.get_str(k(0)?)? {
                     return Ok(Reply::Array(vec![Reply::Int(1), Reply::Bulk(cur)]));
                 }
-                let rem = keys.get(6).and_then(|rk| root_closed_rem_mock(db, rk));
+                let can_create = argv.get(13).is_some_and(|v| v.as_slice() == b"1");
+                let rstate = keys.get(6).map_or(-1, |rk| root_state_mock(db, rk));
+                if keys.get(6).is_some_and(|rk| !rk.is_empty()) && rstate == -2 && !can_create {
+                    return Ok(Reply::Array(vec![Reply::Int(5)]));
+                }
+                let rem = if rstate > 0 {
+                    Some(rstate as u64)
+                } else {
+                    None
+                };
                 let ends = a(8)?.as_slice() == b"1";
                 let sets =
                     a(4)?.as_slice() == b"1" && !a(7)?.is_empty() && a(7)?.as_slice() != b"-";
@@ -791,7 +850,7 @@ fn run_script(db: &mut Db, kind: ScriptKind, keys: &[Vec<u8>], argv: &[Vec<u8>])
                     }
                 }
                 if rem.is_some() && sets {
-                    return Ok(Reply::Array(vec![Reply::Int(2)]));
+                    return Ok(Reply::Array(vec![Reply::Int(5)]));
                 }
                 let entry_ttl = clamp_ttl_mock(Some(num(2)? as u64), rem);
                 if a(4)?.as_slice() == b"1" {
@@ -865,10 +924,19 @@ fn run_script(db: &mut Db, kind: ScriptKind, keys: &[Vec<u8>], argv: &[Vec<u8>])
                         return Ok(Reply::Nil);
                     }
                 }
+                check_index_types_mock(db, keys.get(3), keys.get(5), keys.get(4))?;
                 if let Some(cur) = db.get_str(k(0)?)? {
                     return Ok(Reply::Bulk(cur));
                 }
-                let rem = keys.get(4).and_then(|rk| root_closed_rem_mock(db, rk));
+                let rstate = keys.get(4).map_or(-1, |rk| root_state_mock(db, rk));
+                if keys.get(4).is_some_and(|rk| !rk.is_empty()) && rstate == -2 {
+                    return Ok(Reply::Nil);
+                }
+                let rem = if rstate > 0 {
+                    Some(rstate as u64)
+                } else {
+                    None
+                };
                 let is_root = argv
                     .get(4)
                     .is_none_or(|v| v.is_empty() || v.as_slice() == b"1");
@@ -897,19 +965,25 @@ fn run_script(db: &mut Db, kind: ScriptKind, keys: &[Vec<u8>], argv: &[Vec<u8>])
                         return Ok(Reply::Int(0));
                     }
                 }
-                let rem = keys.get(3).and_then(|rk| root_closed_rem_mock(db, rk));
-                if rem.is_some() {
+                check_index_types_mock(db, keys.get(2), keys.get(4), keys.get(3))?;
+                let rstate = keys.get(3).map_or(-1, |rk| root_state_mock(db, rk));
+                if rstate > 0 {
                     return Ok(Reply::Int(0));
                 }
+                let how = a(0)?.as_slice();
+                if keys.get(3).is_some_and(|rk| !rk.is_empty()) && rstate == -2 && how != b"create"
+                {
+                    return Ok(Reply::Int(0));
+                }
+                let rem = None;
                 let cur = db.get_str(k(0)?)?;
                 let mut since = cur
                     .as_deref()
                     .and_then(|v| v.split(|b| *b == b'|').next())
                     .map_or(b"0".to_vec(), <[u8]>::to_vec);
-                let how = a(0)?.as_slice();
                 let mut token = a(1)?.clone();
                 let kept = int_arg(&since).ok_or_else(bad)?;
-                if how == b"note" {
+                if how == b"create" || how == b"note" {
                     if kept > num(2)? {
                         return Ok(Reply::Int(0));
                     }
@@ -954,7 +1028,7 @@ fn run_script(db: &mut Db, kind: ScriptKind, keys: &[Vec<u8>], argv: &[Vec<u8>])
                         return Ok(Reply::Int(0));
                     }
                 }
-                db.map.remove(k(0)?);
+                check_index_types_mock(db, keys.get(2), keys.get(4), keys.get(3))?;
                 if let (Some(sr), Some(rk), Some(root_hex)) =
                     (keys.get(2), keys.get(3), argv.get(1))
                 {
@@ -964,6 +1038,120 @@ fn run_script(db: &mut Db, kind: ScriptKind, keys: &[Vec<u8>], argv: &[Vec<u8>])
                         close_root_index_mock(db, sr, so, rk, root_hex, ttl)?;
                     }
                 }
+                Ok(Reply::Int(1))
+            }
+            ScriptKind::GithubBind => {
+                if let (Some(rev), Some(marker)) = (keys.get(5), argv.get(7)) {
+                    if !marker.is_empty() && db.set(rev)?.is_some_and(|s| s.contains(marker)) {
+                        return Ok(Reply::Int(0));
+                    }
+                }
+                let exp = num(1)?;
+                let ttl = num(2)? as u64;
+                let now_score = num(5)?;
+                zadd_mock(db, k(4)?, exp, a(6)?, ttl)?;
+                zremrange_le_mock(db, k(4)?, now_score)?;
+                db.sadd(k(1)?, a(3)?)?;
+                if let Some(e) = db.map.get_mut(k(1)?) {
+                    e.expires = Some(Instant::now() + Duration::from_millis(ttl));
+                }
+                zadd_mock(db, k(0)?, exp, a(0)?, ttl)?;
+                if db.hget(k(2)?, a(4)?)?.is_some() {
+                    db.hash_mut(k(3)?)?.insert(a(4)?.clone(), a(5)?.clone());
+                }
+                Ok(Reply::Int(1))
+            }
+            ScriptKind::GithubLinkInstallation => {
+                if let (Some(rev), Some(marker)) = (keys.first(), argv.first()) {
+                    if !marker.is_empty() && db.set(rev)?.is_some_and(|s| s.contains(marker)) {
+                        return Ok(Reply::Int(0));
+                    }
+                }
+                db.sadd(k(1)?, a(1)?)?;
+                db.sadd(k(2)?, a(1)?)?;
+                db.map.remove(k(3)?);
+                for repo in argv.iter().skip(4) {
+                    db.sadd(k(3)?, repo)?;
+                }
+                db.hash_mut(k(4)?)?.insert(a(2)?.clone(), a(3)?.clone());
+                Ok(Reply::Int(1))
+            }
+            ScriptKind::GithubUnbind => {
+                let mut n = 0i64;
+                if !a(0)?.is_empty() {
+                    n = zrem_mock(db, k(0)?, a(0)?)?;
+                }
+                if let (Some(binds), Some(member)) = (keys.get(2), argv.get(3)) {
+                    if !member.is_empty() {
+                        let _ = zrem_mock(db, binds, member)?;
+                    }
+                }
+                zremrange_le_mock(db, k(0)?, num(1)?)?;
+                if !db.map.contains_key(k(0)?) {
+                    if let Some(e) = db.map.get_mut(k(1)?) {
+                        if let Data::Set(s) = &mut e.data {
+                            s.remove(a(2)?);
+                        }
+                    }
+                }
+                Ok(Reply::Int(n))
+            }
+            ScriptKind::GithubCleanPrevLink => {
+                if let Some(v) = db.hget(k(0)?, a(0)?)? {
+                    if let Some(cur_seat) = v.split(|b| *b == b'|').next() {
+                        if cur_seat == a(1)?.as_slice() {
+                            return Ok(Reply::Int(0));
+                        }
+                    }
+                }
+                let mut removed = 0i64;
+                if let Some(e) = db.map.get_mut(k(1)?) {
+                    if let Data::Set(s) = &mut e.data {
+                        if s.remove(a(2)?) {
+                            removed = 1;
+                        }
+                    }
+                }
+                Ok(Reply::Int(removed))
+            }
+            ScriptKind::GithubUnlinkSeatLink => {
+                let cur = db.hget(k(0)?, a(0)?)?;
+                let srem = |db: &mut Db, key: &[u8], member: &[u8]| {
+                    if let Some(e) = db.map.get_mut(key) {
+                        if let Data::Set(s) = &mut e.data {
+                            s.remove(member);
+                        }
+                    }
+                };
+                let Some(v) = cur else {
+                    srem(db, k(4)?, a(2)?);
+                    return Ok(Reply::Int(0));
+                };
+                let parts: Vec<&[u8]> = v.split(|b| *b == b'|').collect();
+                if parts.first().copied() != Some(a(1)?.as_slice()) {
+                    srem(db, k(4)?, a(2)?);
+                    return Ok(Reply::Int(0));
+                }
+                let at_ms = std::str::from_utf8(a(3)?)
+                    .ok()
+                    .and_then(|s| s.parse::<u64>().ok())
+                    .ok_or_else(bad)?;
+                if at_ms > 0 {
+                    if let Some(at_v) = parts
+                        .get(2)
+                        .and_then(|p| std::str::from_utf8(p).ok())
+                        .and_then(|s| s.parse::<u64>().ok())
+                    {
+                        if at_v > at_ms {
+                            return Ok(Reply::Int(-1));
+                        }
+                    }
+                }
+                db.hdel(k(0)?, a(0)?)?;
+                db.hdel(k(1)?, a(0)?)?;
+                db.map.remove(k(2)?);
+                srem(db, k(3)?, a(2)?);
+                srem(db, k(4)?, a(2)?);
                 Ok(Reply::Int(1))
             }
             ScriptKind::DeviceRegister => {
@@ -1104,12 +1292,93 @@ fn run_script(db: &mut Db, kind: ScriptKind, keys: &[Vec<u8>], argv: &[Vec<u8>])
     res.unwrap_or_else(|e| e)
 }
 
-fn root_closed_rem_mock(db: &Db, root_keys: &[u8]) -> Option<u64> {
+fn check_index_types_mock(
+    db: &Db,
+    seat_runs: Option<&Vec<u8>>,
+    seat_open: Option<&Vec<u8>>,
+    root_keys: Option<&Vec<u8>>,
+) -> Result<(), Reply> {
+    for k in [seat_runs, seat_open, root_keys].into_iter().flatten() {
+        if k.is_empty() {
+            continue;
+        }
+        if let Some(e) = db.map.get(k) {
+            if !matches!(e.data, Data::Set(_)) {
+                return Err(wrong_type());
+            }
+        }
+    }
+    Ok(())
+}
+
+fn zadd_mock(db: &mut Db, key: &[u8], score: i64, member: &[u8], ttl_ms: u64) -> Result<(), Reply> {
+    let e = db.map.entry(key.to_vec()).or_insert_with(|| Entry {
+        data: Data::ZSet(HashMap::new()),
+        expires: None,
+    });
+    match &mut e.data {
+        Data::ZSet(z) => {
+            z.insert(member.to_vec(), score);
+            e.expires = Some(Instant::now() + Duration::from_millis(ttl_ms));
+            Ok(())
+        }
+        _ => Err(wrong_type()),
+    }
+}
+
+fn zrem_mock(db: &mut Db, key: &[u8], member: &[u8]) -> Result<i64, Reply> {
+    let Some(e) = db.map.get_mut(key) else {
+        return Ok(0);
+    };
+    let removed = match &mut e.data {
+        Data::ZSet(z) => {
+            let r = i64::from(z.remove(member).is_some());
+            if z.is_empty() {
+                db.map.remove(key);
+            }
+            r
+        }
+        _ => return Err(wrong_type()),
+    };
+    Ok(removed)
+}
+
+fn zremrange_le_mock(db: &mut Db, key: &[u8], max_score: i64) -> Result<(), Reply> {
+    let Some(e) = db.map.get_mut(key) else {
+        return Ok(());
+    };
+    match &mut e.data {
+        Data::ZSet(z) => {
+            z.retain(|_, s| *s > max_score);
+            if z.is_empty() {
+                db.map.remove(key);
+            }
+            Ok(())
+        }
+        _ => Err(wrong_type()),
+    }
+}
+
+/// Returns -2 when missing/expired, -1 when open (persistent), or > 0 when closed.
+fn root_state_mock(db: &Db, root_keys: &[u8]) -> i64 {
+    if root_keys.is_empty() {
+        return -1;
+    }
     let now = Instant::now();
-    let e = db.map.get(root_keys)?;
-    let exp = e.expires?;
-    if exp > now {
-        Some(exp.saturating_duration_since(now).as_millis().max(1) as u64)
+    let Some(e) = db.map.get(root_keys) else {
+        return -2;
+    };
+    match e.expires {
+        None => -1,
+        Some(exp) if exp <= now => -2,
+        Some(exp) => exp.saturating_duration_since(now).as_millis().max(1) as i64,
+    }
+}
+
+fn root_closed_rem_mock(db: &Db, root_keys: &[u8]) -> Option<u64> {
+    let s = root_state_mock(db, root_keys);
+    if s > 0 {
+        Some(s as u64)
     } else {
         None
     }

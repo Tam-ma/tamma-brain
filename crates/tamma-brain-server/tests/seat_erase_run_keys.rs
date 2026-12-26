@@ -211,7 +211,7 @@ fn in_memory_concurrent_write_and_erase_never_leaves_orphaned_key() {
                 is_root: true,
             };
             b_w.wait();
-            let _ = s_w.head_note_for_seat(&root, "tok", 0, owner);
+            let _ = s_w.head_start_for_seat(&root, "tok", 0, owner);
             let _ = s_w.store_at_for_seat(
                 IdemKey {
                     scope: root,
@@ -309,7 +309,7 @@ async fn two_gateways_on_one_redis_and_mid_erase_failure_retry() {
         is_root: true,
     };
     assert_eq!(
-        hb.state.idem.head_note_for_seat(&scope, tok, 0, owner),
+        hb.state.idem.head_start_for_seat(&scope, tok, 0, owner),
         Ok(false)
     );
     assert_eq!(hb.state.idem.head(&scope), Ok(None));
@@ -328,7 +328,7 @@ async fn backup_restore_replay_deletes_gateway_run_keys() {
     };
     stores
         .idempotency
-        .head_note_for_seat(&root, "tok-bak", 0, owner)
+        .head_start_for_seat(&root, "tok-bak", 0, owner)
         .expect("note");
     assert!(stores.idempotency.head(&root).expect("head").is_some());
 
@@ -632,20 +632,24 @@ async fn closed_root_clamps_late_writes_refuses_head_and_purges_child_together()
         root_scope: root,
         is_root: false,
     };
-    assert_eq!(store.head_note_for_seat(&root, "rt", 0, root_own), Ok(true));
+    assert_eq!(
+        store.head_start_for_seat(&root, "rt", 0, root_own),
+        Ok(true)
+    );
     assert_eq!(
         store.head_note_for_seat(&child, "ct", 0, child_own),
         Ok(true)
     );
     assert_eq!(store.close_root(root_own, 1_000), Ok(()));
-    // Closed root refuses recreating head.
+    // Closed root refuses updating head, and keeps the existing head until deadline.
     assert_eq!(
         store.head_note_for_seat(&root, "rt2", 0, root_own),
         Ok(false)
     );
-    assert_eq!(store.head(&root), Ok(None));
-    // After the closing deadline (1_000 + 10_000), purge removes child head too.
+    assert!(store.head(&root).expect("head").is_some());
+    // After the closing deadline (1_000 + 10_000), purge removes root and child heads together.
     store.purge_expired(11_000);
+    assert_eq!(store.head(&root), Ok(None));
     assert_eq!(store.head(&child), Ok(None));
 
     // 2. Redis: closing a root via cancel_open_run sets TTL; late request-id write does not PERSIST it.
@@ -661,12 +665,12 @@ async fn closed_root_clamps_late_writes_refuses_head_and_purges_child_together()
     let scope = scope_of(&rid);
     let rk_key = format!("tamma:brain:v1:root_keys:{}", hex::encode(scope));
 
-    // Cancel by run id closes the root without a proof.
+    // Cancel by run id closes the root while keeping head until the closing deadline.
     let can = c
         .post("/v1/workflows/open/cancel", json!({"run_id": rid}))
         .await;
     assert_eq!(can.status, StatusCode::OK, "{}", can.body);
-    assert_eq!(h.state.idem.head(&scope), Ok(None));
+    assert!(h.state.idem.head(&scope).expect("head").is_some());
 
     // Late request-id cache write for the closed root must not PERSIST root_keys.
     let owner = RunOwner {
@@ -788,10 +792,30 @@ async fn erased_seat_blocks_local_cache_repopulation_and_allows_new_signin() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn erase_seat_storage_failures_return_503_at_every_stage() {
+    use tamma_brain_core::github::{GitHubStore, InstallationLink, SeatRef};
     let mock = MockRedis::start().expect("mock");
     let pools = cell::Pools::start();
+    let stores = redis_stores(&mock.url(), DEFAULT_TERMINAL_TTL_MS);
+    let seat_ref = SeatRef::new("tenant-erase-fail", "seat-erase-fail").expect("seat_ref");
+    stores
+        .github
+        .link_installation(
+            99,
+            &InstallationLink {
+                seat: seat_ref.clone(),
+                github_user_id: 42,
+                linked_at_ms: 1_000,
+                repo_ids: vec![],
+                own_account: true,
+            },
+        )
+        .expect("link");
+    stores
+        .github
+        .bind_repo(99, 777, &seat_ref, 1_000)
+        .expect("bind");
     let h = Harness::with(Options {
-        redis: Some(redis_stores(&mock.url(), DEFAULT_TERMINAL_TTL_MS)),
+        redis: Some(stores),
         pools: Some(pools.clone()),
         ..Options::default()
     });
@@ -800,9 +824,10 @@ async fn erase_seat_storage_failures_return_503_at_every_stage() {
     assert_eq!(start.status, StatusCode::OK);
     let scope = scope_of(&run_id_of(&start));
 
-    // Fail at progressively later Redis commands (covering devices, github,
-    // run_keys after partial deletion, and tenant pins): every failure is 503.
-    for fail_at in [1u64, 2, 3, 5, 8] {
+    // Fail at progressively later Redis commands (devices, github, run_keys,
+    // pins): every injected failure must return 503 (never 200 or 500).
+    let mut saw_503 = 0usize;
+    for fail_at in [1u64, 2, 3, 4, 5] {
         mock.set_failing(false);
         mock.fail_after_commands(fail_at);
         let resp = h
@@ -812,21 +837,25 @@ async fn erase_seat_storage_failures_return_503_at_every_stage() {
                 Some(json!({"tenant_id": "tenant-erase-fail", "seat_id": "seat-erase-fail"})),
             )
             .await;
-        assert!(
-            resp.status == StatusCode::SERVICE_UNAVAILABLE || resp.status == StatusCode::OK,
-            "fail_at={fail_at}: expected 503 or 200 (never 500), got {} {}",
+        assert_eq!(
+            resp.status,
+            StatusCode::SERVICE_UNAVAILABLE,
+            "fail_at={fail_at}: expected 503, got {} {}",
             resp.status,
             resp.body
         );
+        saw_503 += 1;
     }
+    assert_eq!(saw_503, 5);
 
-    // Final retry with healthy Redis succeeds cleanly and leaves zero run keys.
+    // Final retry with healthy Redis succeeds cleanly for the SAME seat and
+    // leaves zero run keys behind.
     mock.set_failing(false);
     let ok = h
         .admin(
             Method::POST,
             "/v1/seats/erase",
-            Some(json!({"tenant_id": "tenant-e8", "seat_id": "seat-e8"})),
+            Some(json!({"tenant_id": "tenant-erase-fail", "seat_id": "seat-erase-fail"})),
         )
         .await;
     assert_eq!(ok.status, StatusCode::OK, "{}", ok.body);
@@ -867,4 +896,250 @@ async fn nested_token_without_known_root_refused_before_write_at_depth_2_and_3()
         assert_eq!(h.state.idem.head(&scope), Ok(None));
         assert_eq!(h.state.idem.high_water(&scope, h.now()), Ok(None));
     }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cancel_by_run_id_keeps_head_for_proof_expires_on_day_eight_and_erases_cleanly() {
+    let mock = MockRedis::start().expect("mock");
+    let pools = cell::Pools::start();
+    let short_ttl_ms = 250;
+    let h = Harness::with(Options {
+        redis: Some(redis_stores(&mock.url(), short_ttl_ms)),
+        pools: Some(pools.clone()),
+        ..Options::default()
+    });
+    let owner = h.client("tenant-cbyid", "seat-cbyid").await;
+    let s1 = owner.start_v2("sample-main").await;
+    assert_eq!(s1.status, StatusCode::OK);
+    let rid1 = run_id_of(&s1);
+    let tok1 = s1.body["run_token"].clone();
+
+    // Cancel by run_id keeps head until the closing deadline so the computer
+    // holding the token still receives the one cancelled proof.
+    let can1 = owner
+        .post("/v1/workflows/open/cancel", json!({"run_id": rid1}))
+        .await;
+    assert_eq!(can1.status, StatusCode::OK, "{}", can1.body);
+    // Continue by run_id after cancel-by-id must still find the head and
+    // answer 200 already_ended (cancelled), never 404 unknown_instance.
+    let cont1 = owner
+        .post("/v1/workflows/continue", json!({"run_id": rid1}))
+        .await;
+    assert_eq!(cont1.status, StatusCode::OK, "{}", cont1.body);
+    assert_eq!(cont1.body["outcome"], "already_ended", "{}", cont1.body);
+    assert_eq!(cont1.body["ended_code"], "cancelled", "{}", cont1.body);
+    let proof1 = owner
+        .post("/v1/workflows/cancel", json!({"run_token": tok1}))
+        .await;
+    assert_eq!(proof1.status, StatusCode::OK, "{}", proof1.body);
+    assert_eq!(proof1.body["decision"]["body"]["code"], "cancelled");
+    let proof1_again = owner
+        .post("/v1/workflows/cancel", json!({"run_token": tok1}))
+        .await;
+    assert_eq!(proof1_again.raw, proof1.raw, "same proof bytes");
+
+    // Day 8: after retention expires, cancel with the token gets 409 instance_finished.
+    let s2 = owner.start("sample-main").await;
+    assert_eq!(s2.status, StatusCode::OK);
+    let rid2 = run_id_of(&s2);
+    let tok2 = s2.body["run_token"].clone();
+    let can2 = owner
+        .post("/v1/workflows/open/cancel", json!({"run_id": rid2}))
+        .await;
+    assert_eq!(can2.status, StatusCode::OK, "{}", can2.body);
+    tokio::time::sleep(std::time::Duration::from_millis(short_ttl_ms + 100)).await;
+    let day8 = owner
+        .post("/v1/workflows/cancel", json!({"run_token": tok2}))
+        .await;
+    assert_eq!(day8.status, StatusCode::CONFLICT, "{}", day8.body);
+    assert_eq!(day8.body["code"], "instance_finished");
+
+    // Erase right after cancel-by-id leaves zero run keys behind.
+    let s3 = owner.start("sample-main").await;
+    assert_eq!(s3.status, StatusCode::OK);
+    let rid3 = run_id_of(&s3);
+    let can3 = owner
+        .post("/v1/workflows/open/cancel", json!({"run_id": rid3}))
+        .await;
+    assert_eq!(can3.status, StatusCode::OK, "{}", can3.body);
+    let erased = h
+        .admin(
+            Method::POST,
+            "/v1/seats/erase",
+            Some(json!({"tenant_id": "tenant-cbyid", "seat_id": "seat-cbyid"})),
+        )
+        .await;
+    assert_eq!(erased.status, StatusCode::OK, "{}", erased.body);
+    let leftover: Vec<String> = mock
+        .key_names()
+        .into_iter()
+        .filter(|k| {
+            k.contains(":head:")
+                || k.contains(":term:")
+                || k.contains(":pos:")
+                || k.contains(":hwm:")
+                || k.contains(":idem:")
+                || k.contains(":root_keys:")
+                || k.contains(":seat_runs:")
+                || k.contains(":seat_open:")
+        })
+        .collect();
+    assert!(
+        leftover.is_empty(),
+        "erase right after cancel-by-id must leave no run keys: {leftover:?}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn close_root_failure_returns_503_on_cancel_open_and_continue() {
+    let mock = MockRedis::start().expect("mock");
+    let pools = cell::Pools::start();
+    let h = Harness::with(Options {
+        redis: Some(redis_stores(&mock.url(), DEFAULT_TERMINAL_TTL_MS)),
+        pools: Some(pools.clone()),
+        ..Options::default()
+    });
+    let c = h.client("tenant-close503", "seat-close503").await;
+    let s = c.start("sample-main").await;
+    assert_eq!(s.status, StatusCode::OK);
+    let rid = run_id_of(&s);
+
+    // Fail Redis right when cancel_open_run calls close_root (after device lookup +
+    // dpop replay). The route must return 503 instead of swallowing close_root error.
+    mock.fail_after_commands(3);
+    let can = c
+        .post("/v1/workflows/open/cancel", json!({"run_id": rid}))
+        .await;
+    mock.set_failing(false);
+    assert_eq!(
+        can.status,
+        StatusCode::SERVICE_UNAVAILABLE,
+        "close_root failure on cancel_open_run must return 503: {}",
+        can.body
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn child_write_crossing_root_deadline_is_refused_in_memory() {
+    let store = InMemoryIdempotencyStore::new(60_000).with_terminal_ttl(5_000);
+    let root = *Uuid::new_v4().as_bytes();
+    let child = *Uuid::new_v4().as_bytes();
+    let root_owner = RunOwner {
+        tenant: "t-im4",
+        seat: "s-im4",
+        root_scope: root,
+        is_root: true,
+    };
+    let child_owner = RunOwner {
+        tenant: "t-im4",
+        seat: "s-im4",
+        root_scope: root,
+        is_root: false,
+    };
+    assert_eq!(
+        store.head_start_for_seat(&root, "tok-r", 0, root_owner),
+        Ok(true)
+    );
+    store.close_root(root_owner, 1_000).expect("close");
+    store.purge_expired(7_000);
+
+    assert_eq!(
+        store.head_note_for_seat(&child, "tok-c", 0, child_owner),
+        Ok(false),
+        "child head write after expired root must be refused in memory"
+    );
+    let k = IdemKey {
+        scope: child,
+        step_seq: 1,
+        op: Op::NextStep,
+    };
+    let res = store.store_at_for_seat(
+        k,
+        [2u8; 32],
+        Arc::from(&b"{}"[..]),
+        PositionWrite::Keep,
+        child_owner,
+        7_000,
+    );
+    assert!(
+        !matches!(res, IdemOutcome::Miss),
+        "child store write after expired root must be refused in memory, got {res:?}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn continue_run_on_closed_gateway_root_while_cell_is_open_returns_409_instance_finished() {
+    let mock = MockRedis::start().expect("mock");
+    let pools = cell::Pools::start();
+    let h = Harness::with(Options {
+        redis: Some(redis_stores(&mock.url(), DEFAULT_TERMINAL_TTL_MS)),
+        pools: Some(pools.clone()),
+        ..Options::default()
+    });
+    let c = h.client("tenant-g12", "seat-g12").await;
+    let s = c.start("sample-main").await;
+    assert_eq!(s.status, StatusCode::OK);
+    let rid = run_id_of(&s);
+    let scope = scope_of(&rid);
+
+    // Close the root in the gateway while the cell still thinks the run is open.
+    h.state
+        .idem
+        .close_root(
+            RunOwner {
+                tenant: "tenant-g12",
+                seat: "seat-g12",
+                root_scope: scope,
+                is_root: true,
+            },
+            h.now(),
+        )
+        .expect("close");
+
+    let cont = c
+        .post("/v1/workflows/continue", json!({"run_id": rid}))
+        .await;
+    assert_eq!(
+        cont.status,
+        StatusCode::CONFLICT,
+        "closed gateway root on continue must return 409 instance_finished, got {} {}",
+        cont.status,
+        cont.body
+    );
+    assert_eq!(cont.body["code"], "instance_finished", "{}", cont.body);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn erased_seat_maps_drain_after_grace_period_for_10k_seats() {
+    let h = Harness::new();
+    let now = h.now();
+    let until = now + tamma_brain_core::auth::SEAT_ERASE_GRACE_MS;
+    for i in 0..10_000usize {
+        let tenant = format!("t-10k-{}", i % 100);
+        let seat = format!("s-10k-{i}");
+        let key = format!("{tenant}:{seat}");
+        h.state.auth.seats.forget_seat_until(&tenant, &seat, until);
+        h.state.limiter.forget_until(&key, until);
+        h.state.anomaly.forget_until(&key, until);
+        h.state
+            .engine
+            .watermarker()
+            .forget_seat_until(&tenant, &seat, until);
+    }
+    assert_eq!(h.state.auth.seats.erased_len(), 10_000);
+    assert_eq!(h.state.limiter.erased_len(), 10_000);
+    assert_eq!(h.state.anomaly.erased_len(), 10_000);
+    assert_eq!(h.state.engine.watermarker().erased_len(), 10_000);
+
+    // Advance past the grace period and run the maintenance purges.
+    let after = until + 1;
+    h.state.auth.seats.purge_expired(after);
+    h.state.limiter.purge_idle(after);
+    h.state.anomaly.purge_idle(after);
+    h.state.engine.watermarker().purge_erased(after);
+
+    assert_eq!(h.state.auth.seats.erased_len(), 0);
+    assert_eq!(h.state.limiter.erased_len(), 0);
+    assert_eq!(h.state.anomaly.erased_len(), 0);
+    assert_eq!(h.state.engine.watermarker().erased_len(), 0);
 }
