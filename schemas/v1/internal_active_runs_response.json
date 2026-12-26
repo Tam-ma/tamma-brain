@@ -1647,6 +1647,17 @@
             "null"
           ]
         },
+        "rework": {
+          "description": "Tamma engine 26: the step does the work again because the person asked for a change at an approval ([`StepRework`]). Passed on unchanged, the same when the step is handed out again, and held back from a client without [`CAPABILITY_APPROVAL_CHANGES`].",
+          "anyOf": [
+            {
+              "$ref": "#/definitions/StepRework"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
         "role": {
           "$ref": "#/definitions/Role"
         },
@@ -2285,6 +2296,24 @@
         }
       },
       "additionalProperties": false
+    },
+    "StepRework": {
+      "description": "Why a step does the work again (Tamma engine 26). What the person wrote is on their computer: the client finds it by `wait_id`.",
+      "type": "object",
+      "required": [
+        "reason",
+        "wait_id"
+      ],
+      "properties": {
+        "reason": {
+          "description": "`changes_requested`. A client treats a reason it does not know the same.",
+          "type": "string"
+        },
+        "wait_id": {
+          "description": "The approval that was answered with [`CHOICE_REQUEST_CHANGES`].",
+          "type": "string"
+        }
+      }
     },
     "UnreadableReason": {
       "description": "Why a cell could not read what a listed run waits for (Tamma #888).",

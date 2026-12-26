@@ -10075,7 +10075,7 @@ async fn elsa_cell_calls_and_step_fields_reach_the_client_unchanged() {
                 &[(
                     tamma_brain_protocol::CLIENT_CAPABILITIES_HEADER,
                     "optional_max_turns, git_branch_delete_local, forge_pr_comment, \
-                     forge_pr_review_comment, refusal_dispute",
+                     forge_pr_review_comment, refusal_dispute, approval_changes",
                 )],
             )
             .await;
@@ -19722,6 +19722,14 @@ mod engine23;
 #[path = "elsa_cells/engine25.rs"]
 mod engine25;
 
+// Tamma engine 26: approval_changes, rework, changed.
+#[path = "elsa_cells/engine26.rs"]
+mod engine26;
+
+// Handover from the Orchestrator to the person keeping the same wait_id.
+#[path = "elsa_cells/handover_request_id.rs"]
+mod handover_request_id;
+
 // Open runs, listed and cancelled by the seat without a run token.
 #[path = "elsa_cells/continue_run.rs"]
 mod continue_run;
@@ -19756,3 +19764,11 @@ mod real_by_run_id;
 // A flow version taken back while its runs are open (real_cell_disputes).
 #[path = "elsa_cells/real_way_back.rs"]
 mod real_way_back;
+
+// desktop-debug `retry` passing an exact direction document hash (Tamma #918).
+#[path = "elsa_cells/direction_by_hash.rs"]
+mod direction_by_hash;
+
+// Waiting for an intentionally closed cell pool during a cell move.
+#[path = "elsa_cells/closed_pool_wait.rs"]
+mod closed_pool_wait;
