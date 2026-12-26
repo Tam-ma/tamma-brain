@@ -36,10 +36,11 @@ get_kv() {
 }
 
 set_kv() {
-  local f="$1" k="$2" v="$3" tmp="${1}.tmp.$$"
-  grep -v "^${k}=" "$f" > "$tmp" || true
-  printf '%s=%s\n' "$k" "$v" >> "$tmp"
-  chmod 600 "$tmp" && mv "$tmp" "$f"
+  local f="$1" k="$2" v="$3" tmp="${1}.tmp.$$" rc=0
+  [ -r "$f" ] || return 1
+  grep -v "^${k}=" "$f" > "$tmp" || rc=$?
+  if [ "$rc" -ne 0 ] && [ "$rc" -ne 1 ]; then rm -f "$tmp"; return 1; fi
+  if ! { printf '%s=%s\n' "$k" "$v" >> "$tmp" && chmod 600 "$tmp" && mv "$tmp" "$f"; }; then rm -f "$tmp"; return 1; fi
 }
 
 preserve_pool_env() {
