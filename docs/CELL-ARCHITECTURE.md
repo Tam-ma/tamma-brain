@@ -960,6 +960,11 @@ on it ask the person about a denied commit and send a failed verification back t
 also has the calls to list and cancel open runs, to report a step that waits for a person, and to go
 on after a lost answer; the gateway uses each from its own change on.
 
+**Tamma 6ddd6c0f (still engine 25: #905, #907).** Every wait of the built-in Desktop flows says
+`purpose`, and an option that stands for an action says its `action_key`; the gateway passes both on
+since #153. An automatic `escalate` no longer ends a run: the same question stays open and is the
+person's.
+
 **Tamma engine 26 ("Change something first").** The gateway takes this before the cells move; a cell
 of engine 25 ignores it and offers no such option. What a client does is in DESKTOP-CLIENT.md
 (`approval_changes`).

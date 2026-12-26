@@ -78,6 +78,7 @@ engine_of() {
   cc645aa) echo 25 ;;
   bf98df1) echo 25 ;;
   c9dc5e4) echo 25 ;;
+  6ddd6c0) echo 25 ;;
   esac
 }
 
