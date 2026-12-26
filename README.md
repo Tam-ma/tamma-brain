@@ -20,6 +20,7 @@ See [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) for the full design,
 covers deploying on Hetzner (recommended single-VPS Docker Compose + Cloudflare Tunnel
 in `deploy/docker-compose.cells.yml`, plus optional multi-node OpenTofu/K3s reference
 manifests in `deploy/hetzner/`).
+How flows are built and documented is described in https://github.com/Tam-ma/tamma/blob/main/docs/guides/flows.md.
 
 ## Workspace
 
