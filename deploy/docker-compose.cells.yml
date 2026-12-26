@@ -188,7 +188,7 @@ services:
       TAMMA_BRAIN_MIN_DESKTOP_VERSION: ${TAMMA_BRAIN_MIN_DESKTOP_VERSION:-}
       TAMMA_BRAIN_MIN_DESKTOP_VERSION_START: ${TAMMA_BRAIN_MIN_DESKTOP_VERSION_START:-}
       TAMMA_BRAIN_DESKTOP_PAUSE_VERSION: ${TAMMA_BRAIN_DESKTOP_PAUSE_VERSION:-}
-      # Comma-separated pools with stable start-id enabled (e.g. desktop,saas). Empty = off.
+      # Per-pool stable start ids (e.g. desktop=on,saas=off). Empty = off.
       TAMMA_BRAIN_STABLE_STARTS: ${TAMMA_BRAIN_STABLE_STARTS:-}
       # Empty = in-memory stores. See the shared-stores profile below.
       TAMMA_BRAIN_REDIS_URL: ${TAMMA_BRAIN_REDIS_URL:-}

@@ -77,11 +77,8 @@ pub struct Options {
     pub min_desktop_version_start: Option<PlainVersion>,
     /// First Tamma Desktop version that can pause a run for an update (`None` = off).
     pub desktop_pause_version: Option<PlainVersion>,
-    /// Cell pools' `TAMMA_BRAIN_STABLE_STARTS` mode (default empty = all `Off`).
-    pub stable_starts: std::collections::BTreeMap<
-        tamma_brain_protocol::CellPool,
-        tamma_brain_server::state::StableStartMode,
-    >,
+    /// Cell pools with `TAMMA_BRAIN_STABLE_STARTS` enabled (`on`; default empty = all `off`).
+    pub stable_starts: std::collections::BTreeSet<tamma_brain_protocol::CellPool>,
     /// Closed-pool wait policy (off by default in the test harness so existing
     /// offline-cell tests return `503` immediately).
     pub closed_pool_wait: ClosedPoolWaitConfig,
@@ -133,7 +130,7 @@ impl Default for Options {
             min_desktop_version: None,
             min_desktop_version_start: None,
             desktop_pause_version: None,
-            stable_starts: std::collections::BTreeMap::new(),
+            stable_starts: std::collections::BTreeSet::new(),
             closed_pool_wait: ClosedPoolWaitConfig {
                 max_wait: std::time::Duration::ZERO,
                 ..ClosedPoolWaitConfig::default()

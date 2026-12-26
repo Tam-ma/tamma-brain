@@ -152,22 +152,17 @@ pub struct RunHead {
     /// The run went on with a new token at this time: every token with an
     /// earlier `continued_at_ms` is refused. `0` when it never did.
     pub since_ms: u64,
-    /// Opaque `start_device` tag when the head was recorded from a cell start
-    /// owned by another device (`claims.device_id` is empty). `None` when
-    /// owned by `claims.device_id`.
-    pub owner_tag: Option<String>,
 }
 
-/// Snapshot of a run's per-scope store keys read before a cell `start` call,
-/// used as the expected state for [`IdempotencyStore::start_head_commit`].
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
-pub struct StartSnapshot {
-    pub head: Option<RunHead>,
-    pub head_raw: String,
-    pub pos_raw: Vec<u8>,
-    pub hwm_raw: String,
-    pub ended_gen: u64,
-    pub has_terminal: bool,
+/// Outcome of [`IdempotencyStore::head_init`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum HeadInit {
+    /// No head existed and the seat is not erased; wrote `0|<token>`.
+    Written,
+    /// A head already existed (left unchanged).
+    Existing(RunHead),
+    /// The seat is under erasure; nothing was written.
+    SeatErased,
 }
 
 /// The store could not answer (Redis down or slow): retry later.
@@ -253,26 +248,15 @@ pub trait IdempotencyStore: Send + Sync {
     ) -> Result<Arc<[u8]>, StoreUnavailable> {
         Err(StoreUnavailable)
     }
-    /// Reads a consistent snapshot of a run's head, position, high-water mark,
-    /// ending marker generation, and terminal presence before a cell `start`.
-    fn start_snapshot(&self, _scope: &[u8; 16]) -> Result<StartSnapshot, StoreUnavailable> {
-        Err(StoreUnavailable)
-    }
-    /// Atomically writes `head` (with optional `owner_tag`) and clears any
-    /// stale position, high-water mark, ending marker, and terminal record
-    /// iff all five keys still match `expected`. Returns `true` when written.
-    fn start_head_commit(
+    /// Atomically writes an initial head (`0|<token>`) iff no head exists yet
+    /// and the seat has no active erasure marker.
+    fn head_init(
         &self,
         _scope: &[u8; 16],
-        _expected: &StartSnapshot,
+        _tenant: &str,
+        _seat: &str,
         _token: &str,
-        _since_ms: u64,
-        _owner_tag: Option<&str>,
-    ) -> Result<bool, StoreUnavailable> {
-        Err(StoreUnavailable)
-    }
-    /// Atomically drops the run's head and increments its ending marker.
-    fn mark_ended(&self, _scope: &[u8; 16]) -> Result<(), StoreUnavailable> {
+    ) -> Result<HeadInit, StoreUnavailable> {
         Err(StoreUnavailable)
     }
 }
@@ -292,7 +276,6 @@ struct RunEntry {
     /// The run's terminal record, once claimed (no TTL).
     terminal: Option<Arc<[u8]>>,
     head: Option<RunHead>,
-    ended_gen: u64,
 }
 
 pub struct InMemoryIdempotencyStore {
@@ -300,6 +283,7 @@ pub struct InMemoryIdempotencyStore {
     runs: DashMap<[u8; 16], RunEntry>,
     ttl_ms: u64,
     hwm_ttl_ms: u64,
+    devices: Option<Arc<dyn crate::auth::DeviceRegistry>>,
 }
 
 /// Default high-water retention: longer than any run token can live
@@ -334,7 +318,13 @@ impl InMemoryIdempotencyStore {
             runs: DashMap::new(),
             ttl_ms,
             hwm_ttl_ms: high_water_ttl_ms.max(ttl_ms),
+            devices: None,
         }
+    }
+
+    pub fn with_devices(mut self, devices: Arc<dyn crate::auth::DeviceRegistry>) -> Self {
+        self.devices = Some(devices);
+        self
     }
 
     pub fn len(&self) -> usize {
@@ -503,7 +493,6 @@ impl IdempotencyStore for InMemoryIdempotencyStore {
         run.head = Some(RunHead {
             token: token.to_string(),
             since_ms: kept,
-            owner_tag: None,
         });
         Ok(true)
     }
@@ -521,7 +510,6 @@ impl IdempotencyStore for InMemoryIdempotencyStore {
         run.head = Some(RunHead {
             token: token.to_string(),
             since_ms,
-            owner_tag: None,
         });
         Ok(true)
     }
@@ -558,11 +546,7 @@ impl IdempotencyStore for InMemoryIdempotencyStore {
             if r.hwm.is_some_and(|h| now_ms.saturating_sub(h.1) >= hwm_ttl) {
                 r.hwm = None;
             }
-            r.hwm.is_some()
-                || r.position.is_some()
-                || r.terminal.is_some()
-                || r.head.is_some()
-                || r.ended_gen > 0
+            r.hwm.is_some() || r.position.is_some() || r.terminal.is_some() || r.head.is_some()
         });
         before - self.entries.len()
     }
@@ -585,80 +569,29 @@ impl IdempotencyStore for InMemoryIdempotencyStore {
         Ok(record)
     }
 
-    fn start_snapshot(&self, scope: &[u8; 16]) -> Result<StartSnapshot, StoreUnavailable> {
-        let Some(r) = self.runs.get(scope) else {
-            return Ok(StartSnapshot::default());
-        };
-        let head_raw = match &r.head {
-            Some(h) => match &h.owner_tag {
-                Some(tag) => format!("{}|{}|{}", h.since_ms, h.token, tag),
-                None => format!("{}|{}", h.since_ms, h.token),
-            },
-            None => String::new(),
-        };
-        let pos_raw = r
-            .position
-            .as_ref()
-            .map(RunPosition::encode)
-            .unwrap_or_default();
-        let hwm_raw = r.hwm.map(|(seq, _)| seq.to_string()).unwrap_or_default();
-        Ok(StartSnapshot {
-            head: r.head.clone(),
-            head_raw,
-            pos_raw,
-            hwm_raw,
-            ended_gen: r.ended_gen,
-            has_terminal: r.terminal.is_some(),
-        })
-    }
-
-    fn start_head_commit(
+    fn head_init(
         &self,
         scope: &[u8; 16],
-        expected: &StartSnapshot,
+        tenant: &str,
+        seat: &str,
         token: &str,
-        since_ms: u64,
-        owner_tag: Option<&str>,
-    ) -> Result<bool, StoreUnavailable> {
-        let mut run = self.runs.entry(*scope).or_default();
-        let cur_head = match &run.head {
-            Some(h) => match &h.owner_tag {
-                Some(tag) => format!("{}|{}|{}", h.since_ms, h.token, tag),
-                None => format!("{}|{}", h.since_ms, h.token),
-            },
-            None => String::new(),
-        };
-        let cur_pos = run
-            .position
+    ) -> Result<HeadInit, StoreUnavailable> {
+        if self
+            .devices
             .as_ref()
-            .map(RunPosition::encode)
-            .unwrap_or_default();
-        let cur_hwm = run.hwm.map(|(seq, _)| seq.to_string()).unwrap_or_default();
-        if cur_head != expected.head_raw
-            || cur_pos != expected.pos_raw
-            || cur_hwm != expected.hwm_raw
-            || run.ended_gen != expected.ended_gen
-            || run.terminal.is_some() != expected.has_terminal
+            .is_some_and(|d| d.seat_erased(tenant, seat))
         {
-            return Ok(false);
+            return Ok(HeadInit::SeatErased);
+        }
+        let mut run = self.runs.entry(*scope).or_default();
+        if let Some(existing) = &run.head {
+            return Ok(HeadInit::Existing(existing.clone()));
         }
         run.head = Some(RunHead {
             token: token.to_string(),
-            since_ms,
-            owner_tag: owner_tag.map(str::to_string),
+            since_ms: 0,
         });
-        run.position = None;
-        run.hwm = None;
-        run.ended_gen = 0;
-        run.terminal = None;
-        Ok(true)
-    }
-
-    fn mark_ended(&self, scope: &[u8; 16]) -> Result<(), StoreUnavailable> {
-        let mut run = self.runs.entry(*scope).or_default();
-        run.head = None;
-        run.ended_gen = run.ended_gen.saturating_add(1);
-        Ok(())
+        Ok(HeadInit::Written)
     }
 }
 

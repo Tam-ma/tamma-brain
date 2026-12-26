@@ -25,7 +25,7 @@
 //! | `TAMMA_BRAIN_MIN_DESKTOP_VERSION` | Hard minimum Tamma Desktop version `x.y.z` (empty or unset = off; raising it cuts off running runs and needs an explicit decision) |
 //! | `TAMMA_BRAIN_MIN_DESKTOP_VERSION_START` | Lowest Tamma Desktop version `x.y.z` allowed to start new runs (empty or unset = off; existing runs finish) |
 //! | `TAMMA_BRAIN_DESKTOP_PAUSE_VERSION` | First Tamma Desktop version `x.y.z` that can pause a run for an update (empty or unset = nobody refused mid-run) |
-//! | `TAMMA_BRAIN_STABLE_STARTS` | Comma-separated `pool=mode` (`desktop`/`saas` = `off`/`ids`/`on`) for stable start ids (empty = all `off`) |
+//! | `TAMMA_BRAIN_STABLE_STARTS` | Comma-separated `pool=mode` (`desktop`/`saas` = `off`/`on`, e.g. `desktop=on,saas=off`; empty = all `off`) |
 //! | `TAMMA_BRAIN_CLOSED_POOL_WAIT_SECS` | Hold requests while a pool or pinned cell is intentionally offline/closed (default 45, 0 = off, clamped to at most 45) |
 //! | `TAMMA_BRAIN_CLOSED_POOL_MAX_WAITERS` | Max concurrent requests waiting for a closed pool (default 256; above it, 503 at once) |
 //! | `GH_APP_*` | The Tamma Desktop GitHub App; see [`crate::github`] (each endpoint answers 503 until its secrets are set) |
@@ -473,18 +473,17 @@ impl ServerConfig {
     }
 }
 
-fn parse_stable_starts(
-) -> Result<std::collections::BTreeMap<CellPool, crate::state::StableStartMode>, String> {
+fn parse_stable_starts() -> Result<std::collections::BTreeSet<CellPool>, String> {
     parse_stable_starts_val(std::env::var("TAMMA_BRAIN_STABLE_STARTS").ok().as_deref())
 }
 
 fn parse_stable_starts_val(
     raw: Option<&str>,
-) -> Result<std::collections::BTreeMap<CellPool, crate::state::StableStartMode>, String> {
-    use crate::state::StableStartMode;
-    let mut pools = std::collections::BTreeMap::new();
+) -> Result<std::collections::BTreeSet<CellPool>, String> {
+    let mut seen = std::collections::BTreeSet::new();
+    let mut enabled = std::collections::BTreeSet::new();
     let Some(raw) = raw else {
-        return Ok(pools);
+        return Ok(enabled);
     };
     if raw.contains('\n') || raw.contains('\r') {
         return Err("TAMMA_BRAIN_STABLE_STARTS must not contain newlines".into());
@@ -508,24 +507,25 @@ fn parse_stable_starts_val(
                 ));
             }
         };
-        let mode = match mode_str.trim() {
-            "off" => StableStartMode::Off,
-            "ids" => StableStartMode::Ids,
-            "on" => StableStartMode::On,
-            other => {
-                return Err(format!(
-                    "TAMMA_BRAIN_STABLE_STARTS: unknown mode '{other}' (expected 'off', 'ids', or 'on')"
-                ));
-            }
-        };
-        if pools.insert(pool, mode).is_some() {
+        if !seen.insert(pool) {
             return Err(format!(
                 "TAMMA_BRAIN_STABLE_STARTS: pool '{}' listed more than once",
                 pool_str.trim()
             ));
         }
+        match mode_str.trim() {
+            "off" => {}
+            "on" => {
+                enabled.insert(pool);
+            }
+            other => {
+                return Err(format!(
+                    "TAMMA_BRAIN_STABLE_STARTS: unknown mode '{other}' (expected 'off' or 'on')"
+                ));
+            }
+        }
     }
-    Ok(pools)
+    Ok(enabled)
 }
 
 #[cfg(test)]
@@ -560,7 +560,6 @@ mod tests {
 
     #[test]
     fn stable_starts_parsing() {
-        use crate::state::StableStartMode;
         assert_eq!(parse_stable_starts_val(None), Ok(Default::default()));
         assert_eq!(parse_stable_starts_val(Some("")), Ok(Default::default()));
         assert_eq!(
@@ -568,24 +567,18 @@ mod tests {
             Ok(Default::default())
         );
         assert_eq!(
-            parse_stable_starts_val(Some("desktop=ids")),
-            Ok([(CellPool::Desktop, StableStartMode::Ids)]
-                .into_iter()
-                .collect())
+            parse_stable_starts_val(Some("desktop=on,saas=off")),
+            Ok([CellPool::Desktop].into_iter().collect())
         );
         assert_eq!(
-            parse_stable_starts_val(Some(" desktop=on , saas=off ")),
-            Ok([
-                (CellPool::Desktop, StableStartMode::On),
-                (CellPool::Saas, StableStartMode::Off),
-            ]
-            .into_iter()
-            .collect())
+            parse_stable_starts_val(Some(" desktop=on , saas=on ")),
+            Ok([CellPool::Desktop, CellPool::Saas].into_iter().collect())
         );
         assert!(parse_stable_starts_val(Some("desktop")).is_err());
+        assert!(parse_stable_starts_val(Some("desktop=ids")).is_err());
         assert!(parse_stable_starts_val(Some("unknown=on")).is_err());
         assert!(parse_stable_starts_val(Some("desktop=bogus")).is_err());
-        assert!(parse_stable_starts_val(Some("desktop=ids,desktop=on")).is_err());
+        assert!(parse_stable_starts_val(Some("desktop=off,desktop=on")).is_err());
         assert!(parse_stable_starts_val(Some("desktop=on\nsaas=on")).is_err());
     }
 }

@@ -1384,12 +1384,12 @@ fn a_terminal_record_is_claimed_once_across_replicas() {
 /// tokens are measured against only ever moves up, whichever replica asks.
 fn head_conformance(a: &RedisStores, b: &RedisStores) {
     let scope: [u8; 16] = rand::random();
+    let dev_a = &a.devices;
     let (a, b) = (&a.idempotency, &b.idempotency);
     let is = |token: &str, since_ms| {
         Ok(Some(tamma_brain_core::store::RunHead {
             token: token.to_string(),
             since_ms,
-            owner_tag: None,
         }))
     };
     assert_eq!(a.head(&scope), Ok(None));
@@ -1412,36 +1412,32 @@ fn head_conformance(a: &RedisStores, b: &RedisStores) {
     a.head_drop(&scope).expect("drop");
     assert_eq!(b.head(&scope), Ok(None));
 
-    // Atomic start_head_commit with owner_tag, mark_ended rejection, and
-    // clearing stale terminal/ended state when unchanged during the cell call.
+    // head_init: writes if absent, returns Existing without overwriting, and
+    // refuses with SeatErased when the seat has an erasure marker.
     let s2: [u8; 16] = rand::random();
-    let term_rec: Arc<[u8]> = Arc::from(&b"{\"ended\":true}"[..]);
-    let _ = a.claim_terminal(&s2, term_rec).expect("claim_terminal");
-    a.mark_ended(&s2).expect("mark_ended");
-    let snap = a.start_snapshot(&s2).expect("snapshot");
-    assert!(snap.has_terminal);
-    assert_eq!(snap.ended_gen, 1);
+    let tenant = format!("t-{}", hex::encode(rand::random::<[u8; 4]>()));
     assert_eq!(
-        b.start_head_commit(&s2, &snap, "tok-owner", 0, Some("dev-tag-1")),
-        Ok(true)
+        a.head_init(&s2, &tenant, "seat-1", "tok-1"),
+        Ok(tamma_brain_core::store::HeadInit::Written)
     );
     assert_eq!(
-        a.head(&s2),
-        Ok(Some(tamma_brain_core::store::RunHead {
-            token: "tok-owner".into(),
-            since_ms: 0,
-            owner_tag: Some("dev-tag-1".into()),
-        }))
+        b.head_init(&s2, &tenant, "seat-1", "tok-2"),
+        Ok(tamma_brain_core::store::HeadInit::Existing(
+            tamma_brain_core::store::RunHead {
+                token: "tok-1".into(),
+                since_ms: 0,
+            }
+        ))
     );
-    assert_eq!(a.terminal(&s2), Ok(None));
-    let snap2 = a.start_snapshot(&s2).expect("snapshot 2");
-    assert_eq!(snap2.ended_gen, 0);
-    b.mark_ended(&s2).expect("concurrent mark_ended");
+    assert_eq!(b.head(&s2), is("tok-1", 0));
+
+    let s3: [u8; 16] = rand::random();
+    dev_a.erase_seat(&tenant, "seat-1", at).expect("erase");
     assert_eq!(
-        a.start_head_commit(&s2, &snap2, "tok-late", 0, None),
-        Ok(false)
+        b.head_init(&s3, &tenant, "seat-1", "tok-erased"),
+        Ok(tamma_brain_core::store::HeadInit::SeatErased)
     );
-    assert_eq!(b.head(&s2), Ok(None));
+    assert_eq!(b.head(&s3), Ok(None));
 }
 
 #[test]

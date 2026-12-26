@@ -77,9 +77,7 @@ pub struct RedisShared {
     keys: KeySpace,
     idem_store: Script,
     terminal_claim: Script,
-    start_snapshot: Script,
-    start_head_commit: Script,
-    mark_ended: Script,
+    head_init: Script,
     dev_register: Script,
     dev_revoke: Script,
     head_write: Script,
@@ -107,9 +105,7 @@ impl RedisShared {
             keys: KeySpace::new(&cfg.prefix)?,
             idem_store: Script::new(scripts::IDEM_STORE),
             terminal_claim: Script::new(scripts::TERMINAL_CLAIM),
-            start_snapshot: Script::new(scripts::START_SNAPSHOT),
-            start_head_commit: Script::new(scripts::START_HEAD_COMMIT),
-            mark_ended: Script::new(scripts::MARK_ENDED),
+            head_init: Script::new(scripts::HEAD_INIT_IF_ABSENT),
             head_write: Script::new(scripts::HEAD_WRITE),
             dev_register: Script::new(scripts::DEVICE_REGISTER),
             dev_revoke: Script::new(scripts::DEVICE_REVOKE),
@@ -441,7 +437,15 @@ impl IdempotencyStore for RedisIdempotencyStore {
                 StoreUnavailable
             })?;
         // An unreadable value is never guessed at.
-        stored.map(|v| parse_head_value(&v)).transpose()
+        stored
+            .map(|v| {
+                let (since, token) = v.split_once('|').ok_or(StoreUnavailable)?;
+                Ok(RunHead {
+                    token: token.to_string(),
+                    since_ms: since.parse().map_err(|_| StoreUnavailable)?,
+                })
+            })
+            .transpose()
     }
 
     fn head_note(
@@ -517,124 +521,55 @@ impl IdempotencyStore for RedisIdempotencyStore {
             })
     }
 
-    fn start_snapshot(
+    fn head_init(
         &self,
         scope: &[u8; 16],
-    ) -> Result<tamma_brain_core::store::StartSnapshot, StoreUnavailable> {
-        let sh = &self.shared;
-        let (head, pos, hwm, ended, term) = (
-            sh.keys.head(scope),
-            sh.keys.pos(scope),
-            sh.keys.hwm(scope),
-            sh.keys.ended(scope),
-            sh.keys.term(scope),
-        );
-        let parts: Vec<Vec<u8>> = sh
-            .pool
-            .with_conn(|c| {
-                sh.start_snapshot
-                    .key(&head)
-                    .key(&pos)
-                    .key(&hwm)
-                    .key(&ended)
-                    .key(&term)
-                    .invoke(c)
-            })
-            .map_err(|e| {
-                log_err("idempotency.start_snapshot", &e);
-                StoreUnavailable
-            })?;
-        if parts.len() != 5 {
-            return Err(StoreUnavailable);
-        }
-        let head_raw = String::from_utf8(parts[0].clone()).map_err(|_| StoreUnavailable)?;
-        let parsed_head = if head_raw.is_empty() {
-            None
-        } else {
-            Some(parse_head_value(&head_raw)?)
-        };
-        let hwm_raw = String::from_utf8(parts[2].clone()).map_err(|_| StoreUnavailable)?;
-        let ended_str = String::from_utf8(parts[3].clone()).map_err(|_| StoreUnavailable)?;
-        let ended_gen = ended_str.parse::<u64>().map_err(|_| StoreUnavailable)?;
-        Ok(tamma_brain_core::store::StartSnapshot {
-            head: parsed_head,
-            head_raw,
-            pos_raw: parts[1].clone(),
-            hwm_raw,
-            ended_gen,
-            has_terminal: parts[4].as_slice() == b"1",
-        })
-    }
-
-    fn start_head_commit(
-        &self,
-        scope: &[u8; 16],
-        expected: &tamma_brain_core::store::StartSnapshot,
+        tenant: &str,
+        seat: &str,
         token: &str,
-        since_ms: u64,
-        owner_tag: Option<&str>,
-    ) -> Result<bool, StoreUnavailable> {
+    ) -> Result<tamma_brain_core::store::HeadInit, StoreUnavailable> {
         let sh = &self.shared;
-        let (head, pos, hwm, ended, term) = (
-            sh.keys.head(scope),
-            sh.keys.pos(scope),
-            sh.keys.hwm(scope),
-            sh.keys.ended(scope),
-            sh.keys.term(scope),
-        );
-        let new_head = match owner_tag {
-            Some(tag) => format!("{since_ms}|{token}|{tag}"),
-            None => format!("{since_ms}|{token}"),
-        };
-        let exp_term = if expected.has_terminal { "1" } else { "0" };
-        let written: i64 = sh
+        let head = sh.keys.head(scope);
+        let (_, revoked) = sh.keys.devices(tenant, seat).ok_or(StoreUnavailable)?;
+        let initial = format!("0|{token}");
+        let reply: redis::Value = sh
             .pool
             .with_conn(|c| {
-                sh.start_head_commit
+                sh.head_init
                     .key(&head)
-                    .key(&pos)
-                    .key(&hwm)
-                    .key(&ended)
-                    .key(&term)
-                    .arg(&expected.head_raw)
-                    .arg(&expected.pos_raw)
-                    .arg(&expected.hwm_raw)
-                    .arg(expected.ended_gen.to_string())
-                    .arg(exp_term)
-                    .arg(&new_head)
+                    .key(&revoked)
+                    .arg(&initial)
+                    .arg(ERASED_SEAT_MARKER)
                     .invoke(c)
             })
             .map_err(|e| {
-                log_err("idempotency.start_head_commit", &e);
+                log_err("idempotency.head_init", &e);
                 StoreUnavailable
             })?;
-        Ok(written == 1)
+        let redis::Value::Array(items) = reply else {
+            return Err(StoreUnavailable);
+        };
+        let code: i64 = items
+            .first()
+            .and_then(|v| redis::from_redis_value(v.clone()).ok())
+            .ok_or(StoreUnavailable)?;
+        match code {
+            0 => Ok(tamma_brain_core::store::HeadInit::Written),
+            1 => {
+                let raw: String = items
+                    .get(1)
+                    .and_then(|v| redis::from_redis_value(v.clone()).ok())
+                    .ok_or(StoreUnavailable)?;
+                let (since, tok) = raw.split_once('|').ok_or(StoreUnavailable)?;
+                Ok(tamma_brain_core::store::HeadInit::Existing(RunHead {
+                    token: tok.to_string(),
+                    since_ms: since.parse().map_err(|_| StoreUnavailable)?,
+                }))
+            }
+            2 => Ok(tamma_brain_core::store::HeadInit::SeatErased),
+            _ => Err(StoreUnavailable),
+        }
     }
-
-    fn mark_ended(&self, scope: &[u8; 16]) -> Result<(), StoreUnavailable> {
-        let sh = &self.shared;
-        let (head, ended) = (sh.keys.head(scope), sh.keys.ended(scope));
-        sh.pool
-            .with_conn(|c| sh.mark_ended.key(&head).key(&ended).invoke::<i64>(c))
-            .map(|_| ())
-            .map_err(|e| {
-                log_err("idempotency.mark_ended", &e);
-                StoreUnavailable
-            })
-    }
-}
-
-fn parse_head_value(v: &str) -> Result<RunHead, StoreUnavailable> {
-    let (since, rest) = v.split_once('|').ok_or(StoreUnavailable)?;
-    let (token, owner_tag) = match rest.split_once('|') {
-        Some((t, tag)) => (t, Some(tag.to_string())),
-        None => (rest, None),
-    };
-    Ok(RunHead {
-        token: token.to_string(),
-        since_ms: since.parse().map_err(|_| StoreUnavailable)?,
-        owner_tag,
-    })
 }
 
 // ---------------------------------------------------------------------------

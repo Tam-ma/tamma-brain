@@ -281,6 +281,10 @@ pub trait DeviceRegistry: Send + Sync {
     fn purge_erased(&self, _now_ms: u64) -> usize {
         0
     }
+    /// Whether the seat currently has an active erasure marker.
+    fn seat_erased(&self, _tenant: &str, _seat: &str) -> bool {
+        false
+    }
 }
 
 /// The longest a seat bearer may live (`exp - iat`), in seconds. The verifier
@@ -462,6 +466,11 @@ impl DeviceRegistry for InMemoryDeviceRegistry {
             self.erased.remove(skey);
         }
         due.len()
+    }
+
+    fn seat_erased(&self, tenant: &str, seat: &str) -> bool {
+        self.revoked
+            .contains_key(&Self::key(tenant, seat, ERASED_SEAT_MARKER))
     }
 }
 

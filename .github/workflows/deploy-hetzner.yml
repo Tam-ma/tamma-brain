@@ -257,8 +257,8 @@ jobs:
               part="${raw_part#"${raw_part%%[![:space:]]*}"}"
               part="${part%"${part##*[![:space:]]}"}"
               [ -z "$part" ] && continue
-              if [[ ! "$part" =~ ^(desktop|saas)=(off|ids|on)$ ]]; then
-                echo "::error::TAMMA_BRAIN_STABLE_STARTS entries must be desktop|saas=off|ids|on (got '$part')."; exit 1
+              if [[ ! "$part" =~ ^(desktop|saas)=(off|on)$ ]]; then
+                echo "::error::TAMMA_BRAIN_STABLE_STARTS entries must be desktop|saas=off|on (got '$part')."; exit 1
               fi
               pool="${part%%=*}"
               if [[ ",$seen_pools," == *",$pool,"* ]]; then

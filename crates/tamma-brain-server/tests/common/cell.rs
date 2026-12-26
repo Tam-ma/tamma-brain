@@ -60,7 +60,7 @@ use tamma_brain_protocol::{
         InternalStep, ERROR_SEAT_BUSY, HEADER_CELL_ID, HEADER_POOL, HEADER_SIG, HEADER_TENANT_ID,
         HEADER_TS, PATH_ACTIVE, PATH_CANCEL, PATH_CONTINUE, PATH_ERASE_SEAT, PATH_EVALUATE,
         PATH_EVENTS, PATH_NEXT_STEP, PATH_OPEN, PATH_ORC_DECIDE, PATH_RESPOND, PATH_START,
-        PATH_WORKFLOW_CATALOG,
+        PATH_START_ONCE, PATH_WORKFLOW_CATALOG,
     },
     ActionOutcome, CellPool, ChildOutcome, DocumentKind, DocumentSummary, EscalationDirective,
     EvaluateResponse, ExactCall, GateVerdict, HaltCode, HaltReason, HumanWaitKind, ModelTier,
@@ -148,8 +148,8 @@ struct Inner {
     start_first_directive: Mutex<Option<InternalCellDecision>>,
     /// If true, the next `start` omits `repeated` from its JSON response.
     omit_repeated_start: std::sync::atomic::AtomicBool,
-    /// If true, the next `start` omits `start_device` from its JSON response.
-    omit_start_device_start: std::sync::atomic::AtomicBool,
+    /// If true, `PATH_START_ONCE` answers 404 as an older cell without the route.
+    disable_start_once: std::sync::atomic::AtomicBool,
     /// Per instance: since when its step waits for a person, as reported.
     step_waits: Mutex<HashMap<String, u64>>,
     /// More runs for every `/workflows/open`.
@@ -272,6 +272,8 @@ struct MockStartLedger {
     first_bookmark: Option<String>,
     delivers_changes: Option<bool>,
     first_spawn: Option<InternalCellDecision>,
+    capabilities: Option<Vec<String>>,
+    protocol_version: Option<String>,
 }
 
 /// One stand-in cell in each pool, for tests of the gateway itself.
@@ -366,10 +368,11 @@ impl MockCell {
             start_ledger: Mutex::new(HashMap::new()),
             start_first_directive: Mutex::new(None),
             omit_repeated_start: std::sync::atomic::AtomicBool::new(false),
-            omit_start_device_start: std::sync::atomic::AtomicBool::new(false),
+            disable_start_once: std::sync::atomic::AtomicBool::new(false),
         });
         let app = Router::new()
             .route(PATH_START, post(start))
+            .route(PATH_START_ONCE, post(start_once))
             .route(PATH_NEXT_STEP, post(next))
             .route(PATH_RESPOND, post(respond_wait))
             .route(PATH_EVENTS, post(get_events))
@@ -452,11 +455,9 @@ impl MockCell {
             .store(true, Ordering::Relaxed);
     }
 
-    /// Omit `start_device` on the next `start` response.
-    pub fn omit_start_device_next_start(&self) {
-        self.inner
-            .omit_start_device_start
-            .store(true, Ordering::Relaxed);
+    /// Simulate an older cell that does not serve `PATH_START_ONCE` (404).
+    pub fn disable_start_once_route(&self) {
+        self.inner.disable_start_once.store(true, Ordering::Relaxed);
     }
 
     /// Seed an interrupted (`Creating`) start-ledger entry with no usable run
@@ -481,6 +482,8 @@ impl MockCell {
                 first_bookmark: None,
                 delivers_changes: None,
                 first_spawn: None,
+                capabilities: None,
+                protocol_version: None,
             },
         );
     }
@@ -1070,15 +1073,19 @@ fn directive(
 fn start_directive_json(
     dir: InternalCellDirectiveResponse,
     repeated: Option<bool>,
-    start_device: Option<String>,
+    capabilities: Option<Vec<String>>,
+    protocol_version: Option<String>,
 ) -> Response {
     let mut v = serde_json::to_value(dir).expect("directive json");
     if let Some(obj) = v.as_object_mut() {
         if let Some(rep) = repeated {
             obj.insert("repeated".into(), Value::Bool(rep));
         }
-        if let Some(dev) = start_device {
-            obj.insert("start_device".into(), Value::String(dev));
+        if let Some(caps) = capabilities {
+            obj.insert("capabilities".into(), serde_json::json!(caps));
+        }
+        if let Some(pv) = protocol_version {
+            obj.insert("protocol_version".into(), Value::String(pv));
         }
     }
     Json(v).into_response()
@@ -1103,29 +1110,58 @@ async fn start(
     Extension(VerifiedTenant(tenant)): Extension<VerifiedTenant>,
     Json(req): Json<InternalCellStartRequest>,
 ) -> Response {
-    if let Some(fail) = record(&inner, PATH_START, &tenant, &req) {
+    start_impl(inner, tenant, req, false).await
+}
+
+async fn start_once(
+    State(inner): State<Arc<Inner>>,
+    Extension(VerifiedTenant(tenant)): Extension<VerifiedTenant>,
+    Json(req): Json<InternalCellStartRequest>,
+) -> Response {
+    if inner.disable_start_once.load(Ordering::Relaxed) {
+        return StatusCode::NOT_FOUND.into_response();
+    }
+    start_impl(inner, tenant, req, true).await
+}
+
+async fn start_impl(
+    inner: Arc<Inner>,
+    tenant: String,
+    req: InternalCellStartRequest,
+    once: bool,
+) -> Response {
+    let path = if once { PATH_START_ONCE } else { PATH_START };
+    if let Some(fail) = record(&inner, path, &tenant, &req) {
         return fail;
     }
-    // Start ledger keyed by `(tenant_id, run_id)`. Hold the ledger lock across
-    // lookup and creation so concurrent starts for the same run_id serialize.
     let db = database_of(&inner);
     let inner = &*inner;
     if req.caller.tenant_id != tenant || req.caller.pool != inner.pool {
         return StatusCode::BAD_REQUEST.into_response();
     }
+    if once && (req.start_hash.is_none() || req.start_device.is_none()) {
+        return StatusCode::BAD_REQUEST.into_response();
+    }
     if req.workflow_id == "unknown-workflow" {
-        return StatusCode::NOT_FOUND.into_response();
+        return if once {
+            (
+                StatusCode::NOT_FOUND,
+                Json(serde_json::json!({"error": "workflow_not_found"})),
+            )
+                .into_response()
+        } else {
+            StatusCode::NOT_FOUND.into_response()
+        };
     }
     if req.workflow_id == "desktop-requirements" && req.run_context.is_none() {
         return StatusCode::BAD_REQUEST.into_response();
     }
 
     let omit_repeated = inner.omit_repeated_start.swap(false, Ordering::Relaxed);
-    let omit_start_device = inner.omit_start_device_start.swap(false, Ordering::Relaxed);
     let ledger_key = (req.caller.tenant_id.clone(), req.run_id.clone());
     let mut ledger = db.start_ledger.lock().expect("lock");
     if let Some(entry) = ledger.get(&ledger_key).cloned() {
-        // 1. Other seat of the same tenant -> 409 run_id_conflict.
+        // C4.1: seat
         if entry.seat_id != req.caller.seat_id {
             return (
                 StatusCode::CONFLICT,
@@ -1133,7 +1169,7 @@ async fn start(
             )
                 .into_response();
         }
-        // 2. start_hash differs -> 409 start_request_mismatch.
+        // C4.2: hash
         if let (Some(stored), Some(sent)) = (&entry.start_hash, &req.start_hash) {
             if stored != sent {
                 return (
@@ -1143,7 +1179,7 @@ async fn start(
                     .into_response();
             }
         }
-        // 3. ended, or created but instance is gone -> 409 instance_finished.
+        // C4.3: ended
         if entry.state == MockStartState::Ended {
             return (
                 StatusCode::CONFLICT,
@@ -1176,25 +1212,47 @@ async fn start(
                 )
                     .into_response();
             }
-            let iid = entry.instance_id.clone().expect("instance_id");
-            let (_, _, _, ctx) = inst.root.as_ref().expect("root");
-            // 6. Moved on past first directive -> 409 run_already_advanced.
-            if entry.first_bookmark.as_deref() != Some(inst.bookmark.as_str()) {
+            // C4.4 / C3: device
+            if once && entry.start_device != req.start_device {
                 return (
                     StatusCode::CONFLICT,
                     Json(serde_json::json!({
-                        "error": "run_already_advanced",
-                        "repeated": true,
-                        "start_device": entry.start_device,
+                        "error": "run_owned_by_other_device",
+                        "run_id": req.run_id,
                     })),
                 )
                     .into_response();
             }
-            // 5. Still at its first directive -> 200 with repeated: true.
-            let repeated = (!omit_repeated).then_some(true);
-            let start_device = (!omit_start_device)
-                .then(|| entry.start_device.clone())
-                .flatten();
+            let iid = entry.instance_id.clone().expect("instance_id");
+            let (_, _, _, ctx) = inst.root.as_ref().expect("root");
+            // C4.6: moved on past first directive -> 409 run_already_advanced.
+            if entry.first_bookmark.as_deref() != Some(inst.bookmark.as_str()) {
+                return (
+                    StatusCode::CONFLICT,
+                    Json(serde_json::json!({"error": "run_already_advanced"})),
+                )
+                    .into_response();
+            }
+            // C4.7 / C5: capability check before handing out directive.
+            if once {
+                let caller_caps = req.capabilities.as_deref().unwrap_or(&[]);
+                if let Some(req_caps) = entry.capabilities.as_deref() {
+                    if req_caps
+                        .iter()
+                        .any(|c| !caller_caps.iter().any(|cc| cc == c))
+                    {
+                        return (
+                            StatusCode::UNPROCESSABLE_ENTITY,
+                            Json(serde_json::json!({"error": "client_update_required"})),
+                        )
+                            .into_response();
+                    }
+                }
+            }
+            // C4.8: still at first directive -> 200 with repeated: true, capabilities, protocol_version.
+            let repeated = (!omit_repeated && once).then_some(true);
+            let ret_caps = once.then(|| entry.capabilities.clone()).flatten();
+            let ret_proto = once.then(|| entry.protocol_version.clone()).flatten();
             let decision = if inst.pending_wait.is_some() {
                 InternalCellDecision::AwaitHuman(inst.last_wait.expect("open wait"))
             } else if inst.stage == "fan" {
@@ -1207,7 +1265,8 @@ async fn start(
                             ..directive(iid, inst.bookmark, spawn_dec, ctx.clone())
                         },
                         repeated,
-                        start_device,
+                        ret_caps,
+                        ret_proto,
                     );
                 }
                 return if inst.each.is_some() {
@@ -1242,11 +1301,17 @@ async fn start(
                     ..directive(iid, inst.bookmark, decision, ctx.clone())
                 },
                 repeated,
-                start_device,
+                ret_caps,
+                ret_proto,
             );
         }
-        // 4. state == Creating without a usable run: fall through under the
-        //    same lock to finish/replace and answer repeated: false.
+        // C4.5 / C3 (decision 7): state == Creating without a finished instance:
+        // caller becomes the owner under the same lock and creates the run.
+        if let Some(e) = ledger.get_mut(&ledger_key) {
+            e.start_device = req.start_device.clone();
+            e.capabilities = req.capabilities.clone();
+            e.protocol_version = req.protocol_version.clone();
+        }
     } else {
         if req.only_existing == Some(true) {
             return (
@@ -1266,6 +1331,8 @@ async fn start(
                 first_bookmark: None,
                 delivers_changes: None,
                 first_spawn: None,
+                capabilities: req.capabilities.clone(),
+                protocol_version: req.protocol_version.clone(),
             },
         );
     }
@@ -1329,7 +1396,7 @@ async fn start(
         InternalCellDecision::Execute(first_step)
     };
     let delivers_changes = *inner.start_delivers_changes.lock().expect("lock");
-    let record_device = {
+    let (ret_caps, ret_proto) = {
         let e = ledger.get_mut(&ledger_key).expect("ledger entry");
         e.instance_id = Some(id.clone());
         e.state = MockStartState::Created;
@@ -1337,7 +1404,7 @@ async fn start(
         e.delivers_changes = delivers_changes;
         e.first_spawn = matches!(decision, InternalCellDecision::SpawnSubWorkflows { .. })
             .then(|| decision.clone());
-        e.start_device.clone()
+        (e.capabilities.clone(), e.protocol_version.clone())
     };
     drop(ledger);
     if let Some(status) = inner.fail_after_start_create.lock().expect("lock").take() {
@@ -1367,10 +1434,9 @@ async fn start(
             approval_changes,
             ..directive(id, bookmark, decision, req.run_context)
         },
-        (!omit_repeated)
-            .then_some(false)
-            .filter(|_| req.start_hash.is_some()),
-        (!omit_start_device).then_some(record_device).flatten(),
+        (!omit_repeated && once).then_some(false),
+        once.then_some(ret_caps).flatten(),
+        once.then_some(ret_proto).flatten(),
     )
 }
 
@@ -2785,9 +2851,14 @@ async fn continue_run(
         });
         (inst, of.flatten())
     };
-    let theirs = root.is_some_and(|(_, t, seat, _)| {
-        t == tenant && t == req.caller.tenant_id && seat == req.caller.seat_id
-    });
+    let Some((root_run_id, t, seat, _)) = root else {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(serde_json::json!({"error": "unknown_instance"})),
+        )
+            .into_response();
+    };
+    let theirs = t == tenant && t == req.caller.tenant_id && seat == req.caller.seat_id;
     let (Some(inst), true) = (inst, theirs) else {
         return (
             StatusCode::NOT_FOUND,
@@ -2800,6 +2871,13 @@ async fn continue_run(
             Some(ended) => ending(id, inst.bookmark, ended, false, None),
             None => bridge_conflict("instance_finished"),
         };
+    }
+    // C2: update the start record's current device tag when handing the run out.
+    if let Some(dev_tag) = req.start_device {
+        let mut ledger = inner.start_ledger.lock().expect("lock");
+        if let Some(entry) = ledger.get_mut(&(tenant.clone(), root_run_id)) {
+            entry.start_device = Some(dev_tag);
+        }
     }
     if inst.pending_wait.is_some() {
         let wait = inst.last_wait.expect("the open question");

@@ -23,6 +23,13 @@
     },
     "run_id": {
       "type": "string"
+    },
+    "start_device": {
+      "description": "Opaque device tag of the continuing caller when stable starts are on for the pool; the cell updates the start record's current device tag.",
+      "type": [
+        "string",
+        "null"
+      ]
     }
   },
   "definitions": {

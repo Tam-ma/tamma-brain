@@ -4453,6 +4453,7 @@ pub mod internal {
     /// Path prefix served by every Elsa cell.
     pub const PATH_PREFIX: &str = "/internal/brain/v1";
     pub const PATH_START: &str = "/internal/brain/v1/workflows/start";
+    pub const PATH_START_ONCE: &str = "/internal/brain/v1/workflows/start-once";
     pub const PATH_NEXT_STEP: &str = "/internal/brain/v1/workflows/next-step";
     pub const PATH_RESPOND: &str = "/internal/brain/v1/workflows/respond";
     pub const PATH_EVENTS: &str = "/internal/brain/v1/workflows/events";
@@ -5082,6 +5083,10 @@ pub mod internal {
         /// As [`InternalCellNextStepRequest::approval_changes`].
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pub approval_changes: Option<bool>,
+        /// Opaque device tag of the continuing caller when stable starts are on
+        /// for the pool; the cell updates the start record's current device tag.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub start_device: Option<String>,
     }
 
     #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]

@@ -195,13 +195,15 @@ async fn wait_aware_timeout(
 ) -> Response {
     let (deadline, rx) =
         WaitDeadline::new(tokio::time::Instant::now(), st.closed_pool_wait.max_wait());
+    let check_retryable = deadline.clone();
     req.extensions_mut().insert(deadline);
-    drive_wait_timeout(next.run(req), rx).await
+    drive_wait_timeout(next.run(req), rx, Some(check_retryable)).await
 }
 
 async fn drive_wait_timeout<F>(
     fut: F,
     mut rx: tokio::sync::watch::Receiver<tokio::time::Instant>,
+    deadline: Option<WaitDeadline>,
 ) -> Response
 where
     F: std::future::Future<Output = Response>,
@@ -225,6 +227,12 @@ where
                 if tokio::time::Instant::now() < latest {
                     sleep.as_mut().reset(latest);
                     continue;
+                }
+                if deadline.as_ref().is_some_and(WaitDeadline::is_retryable_timeout) {
+                    return ApiError::from(CoreError::CellUnavailable {
+                        retry_after_ms: tamma_brain_core::cells::DEFAULT_CELL_RETRY_AFTER_MS,
+                    })
+                    .into_response();
                 }
                 return StatusCode::REQUEST_TIMEOUT.into_response();
             }
@@ -1001,21 +1009,21 @@ fn check_start_limit(st: &AppState, seat: &str, now: u64) -> Result<(), ApiError
         })
 }
 
-/// Legacy `start_run` path used when `TAMMA_BRAIN_STABLE_STARTS` is `Off` or
-/// `Ids` for `ctx.pool`. In `Off`, behaviour is identical to `main` (random
-/// run_id, legacy short-lived store, no new fields). In `Ids`, the single
-/// difference is that `run_id` is derived when `client_request_id` is present.
+/// Legacy `start_run` path used when `TAMMA_BRAIN_STABLE_STARTS` is `off` for
+/// `ctx.pool` or when `client_request_id` is absent: exact `main` behaviour.
 async fn start_run_legacy(
     st: AppState,
     auth: WaitAuthed,
     deadline: Option<Extension<WaitDeadline>>,
     headers: HeaderMap,
-    req: StartRunRequest,
-    use_derived_id: bool,
+    mut req: StartRunRequest,
 ) -> Result<Response, ApiError> {
     let ctx = &auth.ctx;
     let mut now = st.now();
     let seat = ctx.seat_key();
+    negotiate(&headers, &mut req)?;
+    // Before any replay, limit or count.
+    tamma_brain_core::engine::require_current_client(&req)?;
     let idem = match &req.client_request_id {
         Some(cid) => {
             if cid.is_empty() || cid.len() > 128 {
@@ -1095,16 +1103,9 @@ async fn start_run_legacy(
         }
     }
     signal(&st, &seat, Signal::RunStarted, now)?;
-    let run_id_override = if use_derived_id {
-        req.client_request_id
-            .as_deref()
-            .map(|cid| derive_start_run_id(ctx.pool, &ctx.tenant_id, &ctx.seat_id, cid))
-    } else {
-        None
-    };
     let resp = st
         .backend
-        .start(ctx, &req, now, run_id_override)
+        .start(ctx, &req, now)
         .await
         .inspect_err(|e| cell_failure(&st, e))?;
     st.backend.note_heads(&resp.run_token, &[])?;
@@ -1141,6 +1142,15 @@ async fn start_run(
     headers: HeaderMap,
     WireJson(mut req): WireJson<StartRunRequest>,
 ) -> Result<Response, ApiError> {
+    // G1/G2: when `TAMMA_BRAIN_STABLE_STARTS` is off for this pool (or no
+    // `client_request_id` is supplied), run main's path with zero extra work.
+    if !st.stable_starts_on(auth.ctx.pool) || req.client_request_id.is_none() {
+        return start_run_legacy(st, auth, deadline, headers, req).await;
+    }
+    if let Some(Extension(ref d)) = deadline {
+        d.mark_retryable_timeout();
+    }
+
     let ctx = &auth.ctx;
     let mut now = st.now();
     let seat = ctx.seat_key();
@@ -1148,55 +1158,8 @@ async fn start_run(
     negotiate(&headers, &mut req)?;
     // Before any replay, limit or count.
     tamma_brain_core::engine::require_current_client(&req)?;
-
-    let mode = st.stable_start_mode(ctx.pool);
-    match mode {
-        crate::state::StableStartMode::Off => {
-            return start_run_legacy(st, auth, deadline, headers, req, false).await;
-        }
-        crate::state::StableStartMode::Ids => {
-            return start_run_legacy(st, auth, deadline, headers, req, true).await;
-        }
-        crate::state::StableStartMode::On => {}
-    }
-
     let merged_caps: Vec<String> = req.capabilities.clone().unwrap_or_default();
-    let Some(cid) = req.client_request_id.clone() else {
-        // No client_request_id: random run_id, unchanged.
-        client_version::check_start(&st, &headers)?;
-        st.backend.validate_start_request(&req)?;
-        let waited = wait_pool(
-            &st,
-            ctx.pool,
-            PoolNeed::Active,
-            &seat,
-            deadline.as_ref().map(|Extension(d)| d),
-        )
-        .await?;
-        if waited {
-            now = st.now();
-            check_after_wait(&st, &auth, WaitTokenCheck::None, now)?;
-        }
-        signal(&st, &seat, Signal::RunStarted, now)?;
-        let resp = st
-            .backend
-            .start(ctx, &req, now, None)
-            .await
-            .inspect_err(|e| cell_failure(&st, e))?;
-        st.backend.note_heads(&resp.run_token, &[])?;
-        let body = encode(&resp)?;
-        record_run_started(
-            &st,
-            ctx,
-            &resp.run_id,
-            Some(resp.directive.step_seq),
-            Some(resp.directive.stage_id.clone()),
-            Some(resp.directive.watermark_id.clone()),
-            now,
-        );
-        return Ok(json_bytes(body, false));
-    };
-
+    let cid = req.client_request_id.clone().expect("checked above");
     if cid.is_empty() || cid.len() > 128 {
         return Err(CoreError::BadRequest("invalid client_request_id".into()).into());
     }
@@ -1236,7 +1199,6 @@ async fn start_run(
     // Check start limit before calling the cell; record only on `repeated: false`.
     check_start_limit(&st, &seat, now)?;
 
-    // Always ask the cell when mode is `On`; no stored start answers read or written.
     let outcome = st
         .backend
         .start_with_id(
@@ -2126,14 +2088,6 @@ async fn cancel_open_run(
         .cancel_open_run(ctx, run_id, now)
         .await
         .inspect_err(|e| cell_failure(&st, e))?;
-    if st.stable_start_mode(ctx.pool) == crate::state::StableStartMode::On {
-        // Cell confirmed this run belongs to the caller; mark ended best-effort
-        // so a store failure never turns a finished cancel into an error or
-        // skips its audit.
-        if st.idem.mark_ended(run_id.as_bytes()).is_err() {
-            tracing::warn!(run_id = %run_id, "failed to record ended marker after open/cancel");
-        }
-    }
     if resp.outcome == CancelOpenRunOutcome::Cancelled {
         st.audit(AuditEvent {
             test_seat: ctx.test_seat,
@@ -2185,7 +2139,7 @@ async fn continue_run(
         st.metrics.rate_limited();
         return Err(ApiError::rate_limited(ms));
     }
-    let stable_on = st.stable_start_mode(ctx.pool) == crate::state::StableStartMode::On;
+    let stable_on = st.stable_starts_on(ctx.pool);
     let resp = st
         .backend
         .continue_run(ctx, run_id, &declared, now, stable_on)
@@ -2438,6 +2392,7 @@ mod timeout_tests {
                 StatusCode::OK.into_response()
             },
             rx,
+            None,
         )
         .await;
         assert_eq!(resp.status(), StatusCode::OK);
@@ -2454,6 +2409,7 @@ mod timeout_tests {
                 StatusCode::OK.into_response()
             },
             rx,
+            None,
         )
         .await;
         assert_eq!(resp.status(), StatusCode::REQUEST_TIMEOUT);
@@ -2473,11 +2429,34 @@ mod timeout_tests {
                 StatusCode::OK.into_response()
             },
             rx,
+            None,
         )
         .await;
         assert_eq!(resp.status(), StatusCode::REQUEST_TIMEOUT);
         assert!(started.elapsed() >= Duration::from_secs(40));
         assert!(started.elapsed() < Duration::from_secs(41));
+
+        // 4. When marked retryable (start-once), hitting the outer 10 s limit
+        //    answers 503 with retry_after_ms.
+        let started = tokio::time::Instant::now();
+        let (deadline, rx) = WaitDeadline::new(started, Duration::from_secs(45));
+        let check = deadline.clone();
+        let resp = drive_wait_timeout(
+            async move {
+                deadline.mark_retryable_timeout();
+                tokio::time::sleep(Duration::from_secs(15)).await;
+                StatusCode::OK.into_response()
+            },
+            rx,
+            Some(check),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+        let body_bytes = axum::body::to_bytes(resp.into_body(), 4096)
+            .await
+            .expect("body");
+        let v: serde_json::Value = serde_json::from_slice(&body_bytes).expect("json");
+        assert!(v["retry_after_ms"].as_u64().is_some());
 
         tokio::time::resume();
     }
