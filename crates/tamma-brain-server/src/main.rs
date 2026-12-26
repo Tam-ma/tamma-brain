@@ -59,11 +59,15 @@ async fn main() -> ExitCode {
         }
     };
     tracing::info!(%addr, "tamma-brain listening (HTTP/1.1 + h2c)");
+    let shutdown_state = state.clone();
     let served = axum::serve(
         listener,
         app.into_make_service_with_connect_info::<SocketAddr>(),
     )
-    .with_graceful_shutdown(shutdown_signal())
+    .with_graceful_shutdown(async move {
+        shutdown_signal().await;
+        shutdown_state.begin_shutdown();
+    })
     .await;
     maintenance.abort();
     github_cleanup.abort();
