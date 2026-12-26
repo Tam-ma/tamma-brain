@@ -561,8 +561,8 @@ filt_err="$(bash deploy/hetzner/apply-pool-pins.sh "${WORK_DIR}/.env" "${WORK_DI
 grep -q "unfinished whole-pool move" <<<"$filt_err" || { echo "::error::normal deploy did not skip unfinished move" >&2; exit 1; }
 section_done "3b. kill #2 during_stop: deploy.lock blocked normal deploy, 6-endpoint 503/Retry-After, unfinished skip"
 
-kill_pg_at "after_one_started" "$OP_UPG" upgrade "$NEW_TAG"
-section_done "3c. kill #3 after_one_started (half-started pool): PGID & lock gone, SaaS OK"
+kill_pg_at "after_one_started" "$OP_UPG" upgrade "$NEW_TAG" RUN_ATTEMPT=2
+section_done "3c. kill #3 after_one_started (attempt 2 continuation, half-started pool): PGID & lock gone, SaaS OK"
 
 kill_pg_at "after_pin" "$OP_UPG" upgrade "$NEW_TAG"
 [ -f "${STATE_DIR}/pin-desktop.env" ] || { echo "::error::pin file missing at after_pin" >&2; exit 1; }
@@ -580,8 +580,8 @@ kill_pg_at "before_final_line" "$OP_UPG" upgrade "$NEW_TAG"
 [ ! -f "${STATE_DIR}/move-desktop.env" ] && [ -f "${STATE_DIR}/done-desktop.env" ] \
   || { echo "::error::expected done-desktop.env after before_final_line kill" >&2; exit 1; }
 
-# Re-run with the SAME OP_ID: done file prints final line and does nothing!
-idem_out="$(run_wrapper "$OP_UPG" upgrade "$NEW_TAG" 0 2>&1)"
+# Re-run with the SAME OP_ID as attempt 2: done file prints final line and does nothing!
+idem_out="$(RUN_ATTEMPT=2 run_wrapper "$OP_UPG" upgrade "$NEW_TAG" 0 2>&1)"
 grep -q "^POOL_MOVE_DONE action=upgrade pool=desktop tag=${NEW_TAG}$" <<<"$idem_out" \
   || { echo "::error::same OP_ID retry did not print POOL_MOVE_DONE" >&2; exit 1; }
 if grep -q "Closing pool" <<<"$idem_out"; then
@@ -666,7 +666,7 @@ kill_pg_at "after_one_registered" "$OP_REST" restore ""
 rc=0; run_wrapper "rehearsal-reopen-refuse" reset_empty "$NEW_TAG" 0 >/dev/null 2>&1 || rc=$?
 [ "$rc" -ne 0 ] || { echo "::error::reset_empty was allowed once phase=reopening was set" >&2; exit 1; }
 dc stop -t 10 desktop-cell-2 >/dev/null
-rest_out="$(run_wrapper "$OP_REST" restore "" 0 2>&1)"
+rest_out="$(RUN_ATTEMPT=2 run_wrapper "$OP_REST" restore "" 0 2>&1)"
 grep -q "^POOL_MOVE_DONE action=restore pool=desktop tag=${OLD_TAG}$" <<<"$rest_out" \
   || { echo "::error::restore did not finish after after_one_registered kill" >&2; exit 1; }
 m2="$(dc exec -T elsa-desktop-db psql -X -q -t -A -U elsa -d elsa -c 'SELECT v FROM _restore_marker;')"

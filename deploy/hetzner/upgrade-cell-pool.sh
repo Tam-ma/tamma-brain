@@ -61,7 +61,7 @@ if [ -n "${EXTRA_COMPOSE_FILES:-}" ]; then
   for _ef in "${_extra[@]}"; do if [ -n "$_ef" ]; then DC+=(-f "$_ef"); fi; done
 fi
 DC+=("${PROFILES[@]+"${PROFILES[@]}"}")
-CELL1="${POOL}-cell-1"; CELL2="${POOL}-cell-2"; DB_SVC="elsa-${POOL}-db"; POOL_STATE="open"
+CELL1="${POOL}-cell-1"; CELL2="${POOL}-cell-2"; DB_SVC="elsa-${POOL}-db"; POOL_STATE="unknown"
 t_drain=0 t_stop=0 t_backup=0 t_check=0 t_db=0 t_start=0 t_stuck=0 t_reopen=0
 
 fail_stop() {
@@ -74,6 +74,8 @@ fail_stop() {
   esac
   echo "Next action: $2" >&2; exit 1
 }
+
+fail_preflight() { detect_pool_state; fail_stop "$1" "$2"; }
 
 test_hook() {
   if [ "${TEST_KILL_AT:-}" != "$1" ]; then return 0; fi
@@ -111,11 +113,27 @@ finally: os.close(dfd)
 load_state_file() {
   local f="$1"
   OP_ID="" MOVE_ACTION="" OLD_IMAGE="" NEW_IMAGE="" OLD_RESUME="" NEW_RESUME="" BACKUP_FILE="" BACKUP_SHA256="" PHASE="" DB_STATE="" CLOSED_AT=""
-  [ -r "$f" ] && bash -n "$f" 2>/dev/null && grep -q '^CLOSED_AT=' "$f" 2>/dev/null || return 1
+  [ -r "$f" ] && bash -n "$f" 2>/dev/null || return 1
+  python3 -c '
+import re, sys
+want = {"OP_ID","MOVE_ACTION","OLD_IMAGE","NEW_IMAGE","OLD_RESUME","NEW_RESUME","BACKUP_FILE","BACKUP_SHA256","PHASE","DB_STATE","CLOSED_AT"}
+seen = []
+with open(sys.argv[1], encoding="utf-8") as fh:
+    for line in fh:
+        s = line.rstrip("\r\n")
+        if not s: continue
+        m = re.match(r"^([A-Z0-9_]+)=", s)
+        if not m: sys.exit(1)
+        seen.append(m.group(1))
+sys.exit(0 if len(seen) == len(want) and set(seen) == want else 1)
+' "$f" 2>>"$DETAIL_LOG" || return 1
   # shellcheck disable=SC1090
   . "$f" 2>/dev/null || return 1
   [[ "${OP_ID:-}" =~ ^[A-Za-z0-9._-]+$ ]] && [[ "${MOVE_ACTION:-}" =~ ^(upgrade|restore|reset_empty)$ ]] \
-    && [ -n "${OLD_IMAGE:-}" ] && [ -n "${NEW_IMAGE:-}" ]
+    && [ -n "${OLD_IMAGE:-}" ] && [ -n "${NEW_IMAGE:-}" ] \
+    && [[ "${PHASE:-}" =~ ^(db_done|reopening|fix_forward)?$ ]] \
+    && [[ "${DB_STATE:-}" =~ ^(restore|reset_empty)?$ ]] \
+    && [[ "${OLD_RESUME:-}" =~ ^(true|false)?$ ]] && [[ "${NEW_RESUME:-}" =~ ^(true|false)?$ ]]
 }
 
 write_move_file() {
@@ -128,10 +146,14 @@ write_move_file() {
 get_kv() { if [ -f "$1" ]; then grep -m1 "^${2}=" "$1" 2>/dev/null | cut -d= -f2- || true; fi; }
 
 set_env_kv() {
-  local tmp="${ENV_FILE}.tmp.$$"
+  local tmp="${ENV_FILE}.tmp.$$" rc=0
   [[ "$1" =~ ^[A-Z0-9_]+$ && "$2" != *$'\n'* && "$2" != *$'\r'* ]] || return 1
-  if [ -f "$ENV_FILE" ]; then grep -v "^${1}=" "$ENV_FILE" > "$tmp" || true; else : > "$tmp"; fi
-  printf '%s=%s\n' "$1" "$2" >> "$tmp" && chmod 600 "$tmp" && mv "$tmp" "$ENV_FILE"
+  if [ -f "$ENV_FILE" ]; then
+    [ -r "$ENV_FILE" ] || return 1
+    grep -v "^${1}=" "$ENV_FILE" > "$tmp" 2>>"$DETAIL_LOG" || rc=$?
+    if [ "$rc" -ne 0 ] && [ "$rc" -ne 1 ]; then rm -f "$tmp"; return 1; fi
+  else : > "$tmp"; fi
+  if ! { printf '%s=%s\n' "$1" "$2" >> "$tmp" && chmod 600 "$tmp" && mv "$tmp" "$ENV_FILE"; }; then rm -f "$tmp"; return 1; fi
 }
 
 admin_req() {
@@ -294,7 +316,7 @@ if [ -f "$MOVE_FILE" ]; then
       echo ">>> [${POOL}] Fixing forward to ${TARGET_IMAGE##*:} after reopening (re-closing & stopping; DB untouched)"
       MOVE_ACTION="upgrade"; NEW_IMAGE="$TARGET_IMAGE"; NEW_RESUME="true"; PHASE="fix_forward"
     else
-      fail_stop "reopening_locked" "Pool ${POOL} already started reopening (database is locked; restore and reset_empty are refused). Re-run upgrade with the current or a fixed image tag."
+      fail_preflight "reopening_locked" "Pool ${POOL} already started reopening (database is locked; restore and reset_empty are refused). Re-run upgrade with the current or a fixed image tag."
     fi
   elif [ "$PHASE" = "db_done" ]; then
     if [ "$ACTION" = "$MOVE_ACTION" ] && { [ "$ACTION" = "restore" ] || [ "$TARGET_IMAGE" = "$NEW_IMAGE" ]; }; then
@@ -303,12 +325,12 @@ if [ -f "$MOVE_FILE" ]; then
       echo ">>> [${POOL}] Fixing forward to ${TARGET_IMAGE##*:} after database step (DB untouched)"
       MOVE_ACTION="upgrade"; NEW_IMAGE="$TARGET_IMAGE"; NEW_RESUME="true"; PHASE="fix_forward"
     else
-      fail_stop "db_done_locked" "Database ${MOVE_ACTION} for ${POOL} already finished and cells may have started. Re-run ${MOVE_ACTION} (DB untouched) or run upgrade with a fixed image tag."
+      fail_preflight "db_done_locked" "Database ${MOVE_ACTION} for ${POOL} already finished and cells may have started. Re-run ${MOVE_ACTION} (DB untouched) or run upgrade with a fixed image tag."
     fi
   elif [ -n "$DB_STATE" ] && [ "$ACTION" = "upgrade" ]; then
-    fail_stop "db_unfinished" "Database ${DB_STATE} for ${POOL} did not finish; finish '${DB_STATE}' or run 'reset_empty' before running 'upgrade'."
+    fail_preflight "db_unfinished" "Database ${DB_STATE} for ${POOL} did not finish; finish '${DB_STATE}' or run 'reset_empty' before running 'upgrade'."
   elif [ "$ACTION" = "restore" ]; then
-    [ -n "$BACKUP_FILE" ] && [ -n "$BACKUP_SHA256" ] && [ -n "$OLD_IMAGE" ] || fail_stop "restore_no_backup" "Unfinished ${MOVE_ACTION} has no checked backup yet."
+    [ -n "$BACKUP_FILE" ] && [ -n "$BACKUP_SHA256" ] && [ -n "$OLD_IMAGE" ] || fail_preflight "restore_no_backup" "Unfinished ${MOVE_ACTION} has no checked backup yet."
     echo ">>> [${POOL}] Restore taking over unfinished ${MOVE_ACTION}"
     MOVE_ACTION="restore"; NEW_IMAGE="$OLD_IMAGE"; NEW_RESUME="$OLD_RESUME"
   else
@@ -318,43 +340,43 @@ if [ -f "$MOVE_FILE" ]; then
 else
   FRESH_MOVE=1
   if [ "$ACTION" = "restore" ]; then
-    load_state_file "$DONE_FILE" || fail_stop "restore_no_backup" "No readable finished move file found for ${POOL}; cannot restore."
+    load_state_file "$DONE_FILE" || fail_preflight "restore_no_backup" "No readable finished move file found for ${POOL}; cannot restore."
     OP_ID="$IN_OP_ID"; PHASE=""; DB_STATE=""; CLOSED_AT=""
-    [ -n "$BACKUP_FILE" ] && [ -n "$BACKUP_SHA256" ] && [ -n "$OLD_IMAGE" ] || fail_stop "restore_no_backup" "Done file has no saved backup."
+    [ -n "$BACKUP_FILE" ] && [ -n "$BACKUP_SHA256" ] && [ -n "$OLD_IMAGE" ] || fail_preflight "restore_no_backup" "Done file has no saved backup."
     MOVE_ACTION="restore"; NEW_IMAGE="$OLD_IMAGE"; NEW_RESUME="$OLD_RESUME"
   else
     MOVE_ACTION="$ACTION"; NEW_IMAGE="$TARGET_IMAGE"; NEW_RESUME="true"
     OLD_IMAGE="$(get_kv "$ENV_FILE" "TAMMA_ELSA_${POOL_UPPER}_IMAGE")"
     if [ -z "$OLD_IMAGE" ]; then OLD_IMAGE="$(get_kv "$ENV_FILE" "TAMMA_ELSA_SERVER_IMAGE")"; fi
-    [ -n "$OLD_IMAGE" ] || fail_stop "preflight_env" "Could not read current image for ${POOL} from ${ENV_FILE}."
+    [ -n "$OLD_IMAGE" ] || fail_preflight "preflight_env" "Could not read current image for ${POOL} from ${ENV_FILE}."
     OLD_RESUME="$(get_kv "$POOL_ENV_FILE" "TAMMA_BRAIN_CELL_RESUME_UNCLAIMED")"
   fi
 fi
 
 if [ -f "${STATE_DIR}/move-${OTHER_POOL}.env" ]; then
-  fail_stop "other_pool_unfinished" "Pool ${OTHER_POOL} has an unfinished move; finish ${OTHER_POOL} before starting ${POOL}."
+  fail_preflight "other_pool_unfinished" "Pool ${OTHER_POOL} has an unfinished move; finish ${OTHER_POOL} before starting ${POOL}."
 fi
 if [ "$POOL" = "saas" ]; then
-  [ -f "${STATE_DIR}/done-desktop.env" ] || fail_stop "desktop_not_done" "Desktop pool move is not completed yet; finish desktop before starting saas."
+  [ -f "${STATE_DIR}/done-desktop.env" ] || fail_preflight "desktop_not_done" "Desktop pool move is not completed yet; finish desktop before starting saas."
   if ! check_cell_healthy desktop-cell-1 || ! check_cell_healthy desktop-cell-2; then
-    fail_stop "desktop_unhealthy" "Both desktop cells must pass live health checks before starting saas."
+    fail_preflight "desktop_unhealthy" "Both desktop cells must pass live health checks before starting saas."
   fi
 fi
 
 DB_CID="$("${DC[@]}" ps -q "$DB_SVC" 2>>"$DETAIL_LOG" | head -n1)"
-[ -n "$DB_CID" ] || fail_stop "preflight_db" "Database container ${DB_SVC} is not running."
-docker image inspect "$NEW_IMAGE" >/dev/null 2>>"$DETAIL_LOG" || fail_stop "preflight_image" "Target image ${NEW_IMAGE} is not present on the host."
-"${DC[@]}" config -q >/dev/null 2>>"$DETAIL_LOG" || fail_stop "preflight_config" "Docker Compose config check failed."
-run_psql "$DB_CID" postgres -c 'SELECT 1' >/dev/null || fail_stop "preflight_db" "Database ${DB_SVC} did not answer SELECT 1."
+[ -n "$DB_CID" ] || fail_preflight "preflight_db" "Database container ${DB_SVC} is not running."
+docker image inspect "$NEW_IMAGE" >/dev/null 2>>"$DETAIL_LOG" || fail_preflight "preflight_image" "Target image ${NEW_IMAGE} is not present on the host."
+"${DC[@]}" config -q >/dev/null 2>>"$DETAIL_LOG" || fail_preflight "preflight_config" "Docker Compose config check failed."
+run_psql "$DB_CID" postgres -c 'SELECT 1' >/dev/null || fail_preflight "preflight_db" "Database ${DB_SVC} did not answer SELECT 1."
 if [ "$MOVE_ACTION" = "upgrade" ]; then
-  run_psql "$DB_CID" elsa -c 'SELECT 1' >/dev/null || fail_stop "preflight_db" "Database 'elsa' on ${DB_SVC} did not answer SELECT 1."
+  run_psql "$DB_CID" elsa -c 'SELECT 1' >/dev/null || fail_preflight "preflight_db" "Database 'elsa' on ${DB_SVC} did not answer SELECT 1."
 fi
 
 if [ "$PHASE" != "reopening" ]; then
-  gateway_cells "check_open" "$FRESH_MOVE" || fail_stop "preflight_gateway" "Gateway check failed: ensure both ${POOL} cells exist and ${OTHER_POOL} is open."
+  gateway_cells "check_open" "$FRESH_MOVE" || fail_preflight "preflight_gateway" "Gateway check failed: ensure both ${POOL} cells exist and ${OTHER_POOL} is open."
   if [ -z "$PHASE" ]; then
-    check_space "$DB_CID" || fail_stop "preflight_disk" "Not enough free space (need >= 3x DB size and >= ${MIN_FREE_MIB} MiB at backup dir and DB volume)."
-    if [ -n "$BACKUP_FILE" ]; then verify_backup "$DB_CID" "$BACKUP_FILE" "$BACKUP_SHA256" || fail_stop "preflight_backup" "Saved backup failed verification."; fi
+    check_space "$DB_CID" || fail_preflight "preflight_disk" "Not enough free space (need >= 3x DB size and >= ${MIN_FREE_MIB} MiB at backup dir and DB volume)."
+    if [ -n "$BACKUP_FILE" ]; then verify_backup "$DB_CID" "$BACKUP_FILE" "$BACKUP_SHA256" || fail_preflight "preflight_backup" "Saved backup failed verification."; fi
   fi
   write_move_file
 
@@ -385,7 +407,8 @@ if [ "$PHASE" != "reopening" ]; then
     elif [ "$ACCEPT_UNCLEAN_STOP" = "1" ]; then echo "::warning title=Unclean cell stop accepted::${svc} exited with status=${st} exit=${ec} oom=${oom}."
     elif [ "$PHASE" = "fix_forward" ]; then fail_stop "unclean_stop" "${svc} did not stop cleanly (status=${st}, exit=${ec}, oom=${oom}). Re-run upgrade with pool_upgrade_accept_unclean_stop=true (restore and reset_empty are refused after reopening)."
     elif [ "$PHASE" = "db_done" ]; then fail_stop "unclean_stop" "${svc} did not stop cleanly (status=${st}, exit=${ec}, oom=${oom}). Re-run ${MOVE_ACTION} with pool_upgrade_accept_unclean_stop=true (database will not be touched again)."
-    else fail_stop "unclean_stop" "${svc} did not stop cleanly (status=${st}, exit=${ec}, oom=${oom}). Re-run with pool_upgrade_accept_unclean_stop=true or run restore."; fi
+    elif [ -n "$BACKUP_FILE" ] && [ -n "$BACKUP_SHA256" ]; then fail_stop "unclean_stop" "${svc} did not stop cleanly (status=${st}, exit=${ec}, oom=${oom}). Start a new dispatch with pool_upgrade_accept_unclean_stop=true or run restore."
+    else fail_stop "unclean_stop" "${svc} did not stop cleanly (status=${st}, exit=${ec}, oom=${oom}). Start a new dispatch with pool_upgrade_accept_unclean_stop=true (no checked backup exists yet, so restore is not available)."; fi
   done
   t_stop=$((SECONDS - t0))
 else
