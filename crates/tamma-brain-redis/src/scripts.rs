@@ -289,11 +289,11 @@ return {redis.call('GET', KEYS[1]), redis.call('GET', KEYS[2])}
 ///   hex, `ARGV[13]` `1` iff this run is a root (`0` for children)
 ///
 /// Returns `{0}` when claimed and inserted, `{1, stored}` when this exact entry
-/// already exists. Stored values contain a format tag, the fingerprint, the
-/// owning root hex for seat-indexed request IDs, and the response body.
-/// Returns `{2}` when another operation already claimed `(run_id, step_seq)`
-/// (or a higher step), `{3, record}` when the run already has a terminal
-/// record, or `{4}` when the seat is under erasure.
+/// already exists. Seat-indexed request-id values are
+/// `tag ‖ fingerprint ‖ root_hex ‖ body`; all other values are
+/// `fingerprint ‖ body`. Returns `{2}` when another operation already claimed
+/// `(run_id, step_seq)` (or a higher step), `{3, record}` when the run already
+/// has a terminal record, or `{4}` when the seat is under erasure.
 pub fn idem_store_script() -> String {
     format!(
         "{LUA_ROOT_POLICY}{}",

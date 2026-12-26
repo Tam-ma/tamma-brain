@@ -4186,8 +4186,9 @@ fn erase_seat_runs_with_501_non_owner_entries_and_no_owners_survives_stop_before
     let mock = MockRedis::start().expect("mock");
     let prefix = unique_prefix();
     let stores = replica(&mock.url(), &prefix);
-    let root1: [u8; 16] = rand::random();
-    let root2: [u8; 16] = rand::random();
+    // Fixed IDs so root1 always sorts before root2 in the BTreeSet.
+    let root1 = [0u8; 16];
+    let root2 = [0xffu8; 16];
     let own1 = RunOwner {
         tenant: "t-no-own",
         seat: "s-no-own",
@@ -4274,11 +4275,16 @@ fn erase_seat_runs_with_501_non_owner_entries_and_no_owners_survives_stop_before
         "erase_root must be reached after Phase 1 chunk"
     );
 
-    // `root_keys` for root1 must still exist (non-empty) so retry does not 503.
+    // `root_keys` for root1 must still have 1..=500 members so retry does not 503.
     let rk1 = format!("{prefix}:root_keys:{}", hex::encode(root1));
+    let rem_card: usize = stores
+        .shared
+        .pool()
+        .with_conn(|c| redis::cmd("SCARD").arg(&rk1).query(c))
+        .expect("scard rk1");
     assert!(
-        mock.key_names().contains(&rk1),
-        "root_keys must stay non-empty until erase_root runs"
+        (1..=500).contains(&rem_card),
+        "root_keys must keep 1..=500 reserved members until erase_root runs, got {rem_card}"
     );
 
     // Retry succeeds and erases BOTH root1 and root2.
@@ -4291,6 +4297,201 @@ fn erase_seat_runs_with_501_non_owner_entries_and_no_owners_survives_stop_before
         "both roots must be fully erased on retry: {:?}",
         mock.key_names()
     );
+}
+
+#[test]
+fn erase_seat_runs_chunking_boundaries_and_mixed_owners() {
+    use tamma_brain_core::store::RunOwner;
+
+    let fp: [u8; 32] = rand::random();
+    let body: Arc<[u8]> = Arc::from(&br#"{"ok":true}"#[..]);
+
+    // 1. >= 1001 non-owner entries (1,001 step entries + 1 head + 1 hwm = 1,003),
+    //    0 owners: stop between Phase 1 chunks (second erase_chunk fails), then retry.
+    {
+        let mock = MockRedis::start().expect("mock");
+        let prefix = unique_prefix();
+        let stores = replica(&mock.url(), &prefix);
+        let root = [0x11u8; 16];
+        let own = RunOwner {
+            tenant: "t-1001",
+            seat: "s-1001",
+            root_scope: root,
+            is_root: true,
+        };
+        assert_eq!(
+            stores
+                .idempotency
+                .head_start_for_seat(&root, "tok", 100, own),
+            Ok(true)
+        );
+        for seq in 1..=1001u32 {
+            assert_eq!(
+                stores.idempotency.store_at_for_seat(
+                    IdemKey {
+                        scope: root,
+                        step_seq: seq,
+                        op: Op::NextStep,
+                    },
+                    fp,
+                    body.clone(),
+                    PositionWrite::Keep,
+                    own,
+                    100,
+                ),
+                IdemOutcome::Miss
+            );
+        }
+        // SMEMBERS seat_runs, SMEMBERS seat_open, SMEMBERS root_keys, NOSCRIPT,
+        // SCRIPT LOAD, EVALSHA erase_chunk #1 (500 members) -> fail on 7th command
+        // (EVALSHA erase_chunk #2).
+        mock.fail_after_commands(7);
+        assert!(stores
+            .idempotency
+            .erase_seat_runs("t-1001", "s-1001")
+            .is_err());
+        mock.set_failing(false);
+        let rk = format!("{prefix}:root_keys:{}", hex::encode(root));
+        let rem: usize = stores
+            .shared
+            .pool()
+            .with_conn(|c| redis::cmd("SCARD").arg(&rk).query(c))
+            .expect("scard");
+        assert_eq!(rem, 503, "500 members deleted in chunk 1, 503 remaining");
+        stores
+            .idempotency
+            .erase_seat_runs("t-1001", "s-1001")
+            .expect("retry after mid-Phase-1 stop");
+        assert!(mock.key_names().is_empty());
+    }
+
+    // 2. Exactly 500 entries (498 step entries + 1 head + 1 hwm = 500), 0 owners.
+    {
+        let mock = MockRedis::start().expect("mock");
+        let prefix = unique_prefix();
+        let stores = replica(&mock.url(), &prefix);
+        let root = [0x22u8; 16];
+        let own = RunOwner {
+            tenant: "t-500",
+            seat: "s-500",
+            root_scope: root,
+            is_root: true,
+        };
+        assert_eq!(
+            stores
+                .idempotency
+                .head_start_for_seat(&root, "tok", 100, own),
+            Ok(true)
+        );
+        for seq in 1..=498u32 {
+            assert_eq!(
+                stores.idempotency.store_at_for_seat(
+                    IdemKey {
+                        scope: root,
+                        step_seq: seq,
+                        op: Op::NextStep,
+                    },
+                    fp,
+                    body.clone(),
+                    PositionWrite::Keep,
+                    own,
+                    100,
+                ),
+                IdemOutcome::Miss
+            );
+        }
+        let rk = format!("{prefix}:root_keys:{}", hex::encode(root));
+        let card: usize = stores
+            .shared
+            .pool()
+            .with_conn(|c| redis::cmd("SCARD").arg(&rk).query(c))
+            .expect("scard");
+        assert_eq!(card, 500);
+        stores
+            .idempotency
+            .erase_seat_runs("t-500", "s-500")
+            .expect("erase exactly 500");
+        assert!(mock.key_names().is_empty());
+    }
+
+    // 3. Mixed owners + non-owners (501 non-owner entries + 2 child scope_owner
+    //    keys): stop right after Phase 1 (before erase_root), then retry.
+    {
+        let mock = MockRedis::start().expect("mock");
+        let prefix = unique_prefix();
+        let stores = replica(&mock.url(), &prefix);
+        let root = [0x33u8; 16];
+        let own_root = RunOwner {
+            tenant: "t-mix",
+            seat: "s-mix",
+            root_scope: root,
+            is_root: true,
+        };
+        let own_child = RunOwner {
+            tenant: "t-mix",
+            seat: "s-mix",
+            root_scope: root,
+            is_root: false,
+        };
+        assert_eq!(
+            stores
+                .idempotency
+                .head_start_for_seat(&root, "tok", 100, own_root),
+            Ok(true)
+        );
+        for seq in 1..=499u32 {
+            assert_eq!(
+                stores.idempotency.store_at_for_seat(
+                    IdemKey {
+                        scope: root,
+                        step_seq: seq,
+                        op: Op::NextStep,
+                    },
+                    fp,
+                    body.clone(),
+                    PositionWrite::Keep,
+                    own_root,
+                    100,
+                ),
+                IdemOutcome::Miss
+            );
+        }
+        for i in 1..=2u8 {
+            let child = [0x40 + i; 16];
+            assert_eq!(
+                stores.idempotency.head_note_for_seat(
+                    &child,
+                    &format!("child-{i}"),
+                    100,
+                    own_child,
+                ),
+                Ok(true)
+            );
+        }
+        let erase_root_sha = stores.shared.erase_root_script_hash().to_string();
+        let hits = mock.fail_matching(Some(&erase_root_sha));
+        assert!(stores
+            .idempotency
+            .erase_seat_runs("t-mix", "s-mix")
+            .is_err());
+        mock.fail_matching(None);
+        assert!(hits.load(std::sync::atomic::Ordering::SeqCst) >= 1);
+        let rk = format!("{prefix}:root_keys:{}", hex::encode(root));
+        let rem: usize = stores
+            .shared
+            .pool()
+            .with_conn(|c| redis::cmd("SCARD").arg(&rk).query(c))
+            .expect("scard");
+        assert_eq!(
+            rem, 2,
+            "2 scope_owner keys remain in root_keys after Phase 1"
+        );
+        stores
+            .idempotency
+            .erase_seat_runs("t-mix", "s-mix")
+            .expect("retry mixed owners");
+        assert!(mock.key_names().is_empty());
+    }
 }
 
 #[test]

@@ -433,22 +433,36 @@ struct StoredCancelMeta {
 }
 
 fn cancel_outcome_from_public_decision(
-    decision: &Decision,
+    ended_resp: &NextStepResponse,
 ) -> (
     CancelOpenRunOutcome,
     Option<RunEnding>,
     Option<String>,
     Vec<String>,
 ) {
-    match decision {
+    match &ended_resp.decision {
         Decision::Halt(h) if h.code == HaltCode::Cancelled => (
             CancelOpenRunOutcome::Cancelled,
             None,
             None,
             h.open_actions.clone(),
         ),
+        // For non-v2 records, a stored `PolicyViolation` halt may have come
+        // from a v1 cancellation mapping (`apply_inner`), so leave `ended` and
+        // `ended_code` out when no `cancel_meta` summary exists.
+        Decision::Halt(h)
+            if h.code == HaltCode::PolicyViolation
+                && ended_resp.protocol_version != PROTOCOL_VERSION_V2 =>
+        {
+            (
+                CancelOpenRunOutcome::AlreadyEnded,
+                None,
+                None,
+                h.open_actions.clone(),
+            )
+        }
         Decision::Halt(h) => {
-            let (e, ec) = tamma_brain_core::run_events::how_it_ended(decision);
+            let (e, ec) = tamma_brain_core::run_events::how_it_ended(&ended_resp.decision);
             (
                 CancelOpenRunOutcome::AlreadyEnded,
                 e,
@@ -4991,9 +5005,22 @@ impl ElsaCellBackend {
                     out
                 }
                 Err(CoreError::InstanceFinished) => {
-                    if let Some(ref ended_resp) = stored_fallback {
-                        let (out, e, ec, o) =
-                            cancel_outcome_from_public_decision(&ended_resp.decision);
+                    let latest_fallback = if stored_fallback.is_some() {
+                        stored_fallback.clone()
+                    } else if let Some(record) =
+                        self.positions.terminal(&scope).map_err(|_| store_retry())?
+                    {
+                        let ended_resp = stored_answer(record)?.response;
+                        let claims = self.engine.open_for_seat(ctx, &ended_resp.run_token)?;
+                        if claims.parent_run_id.is_some() {
+                            return Err(CoreError::UnknownInstance);
+                        }
+                        Some(ended_resp)
+                    } else {
+                        None
+                    };
+                    if let Some(ref ended_resp) = latest_fallback {
+                        let (out, e, ec, o) = cancel_outcome_from_public_decision(ended_resp);
                         ended = e;
                         ended_code = ec;
                         open = o;
@@ -5068,6 +5095,26 @@ impl ElsaCellBackend {
                     )
                     .map_err(|_| store_retry())?;
             }
+            // Re-read the saved cancel_meta so the stored summary is always the
+            // single source of truth (if a concurrent token cancel won first,
+            // the first answer matches every repeat).
+            if let Some(saved_bytes) = self
+                .positions
+                .cancel_meta(&scope)
+                .map_err(|_| store_retry())?
+            {
+                if let Ok(saved) = serde_json::from_slice::<StoredCancelMeta>(&saved_bytes) {
+                    return Ok(CancelOpenRunResponse {
+                        protocol_version: PROTOCOL_VERSION_V2.into(),
+                        run_id: run_id.to_string(),
+                        outcome: saved.outcome,
+                        ended: saved.ended,
+                        ended_code: saved.ended_code,
+                        done_actions: saved.done_actions,
+                        open_actions: saved.open_actions,
+                    });
+                }
+            }
             return Ok(CancelOpenRunResponse {
                 protocol_version: PROTOCOL_VERSION_V2.into(),
                 run_id: run_id.to_string(),
@@ -5078,13 +5125,30 @@ impl ElsaCellBackend {
                 open_actions: open,
             });
         }
-        // Only fall back to the stored public terminal record when every cell
-        // cleanly answered UnknownInstance (no cell failure or refusal). If a
-        // cell could not be asked, return 503 — never guess from stored_term.
+        // Only fall back to the stored summary or public terminal record when
+        // every cell cleanly answered UnknownInstance (no cell failure or
+        // refusal). If a cell could not be asked, return 503 — never guess.
         if failed.is_none() && refused.is_none() {
             if let Some(ended_resp) = stored_fallback {
+                if let Some(saved_bytes) = self
+                    .positions
+                    .cancel_meta(&scope)
+                    .map_err(|_| store_retry())?
+                {
+                    if let Ok(saved) = serde_json::from_slice::<StoredCancelMeta>(&saved_bytes) {
+                        return Ok(CancelOpenRunResponse {
+                            protocol_version: PROTOCOL_VERSION_V2.into(),
+                            run_id: run_id.to_string(),
+                            outcome: saved.outcome,
+                            ended: saved.ended,
+                            ended_code: saved.ended_code,
+                            done_actions: saved.done_actions,
+                            open_actions: saved.open_actions,
+                        });
+                    }
+                }
                 let (outcome, ended, ended_code, open_actions) =
-                    cancel_outcome_from_public_decision(&ended_resp.decision);
+                    cancel_outcome_from_public_decision(&ended_resp);
                 return Ok(CancelOpenRunResponse {
                     protocol_version: PROTOCOL_VERSION_V2.into(),
                     run_id: run_id.to_string(),

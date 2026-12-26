@@ -1363,7 +1363,9 @@ On the gateway it:
   verify the count is zero, then start the gateway. Running old and new gateway
   versions side by side is not supported. Older gateways that cannot decode v9
   reject those tokens. Continuing by run ID also requires a gateway that can
-  read the stored head. Closing a root whose `root_keys` index
+  read the stored head. After going back to an older gateway, repeating a start
+  with a request ID first sent to this version is refused as a conflict until
+  its cached entry expires (15 minutes). Closing a root whose `root_keys` index
   is absent or already expired is a no-op (it never creates an index). If a root
   index ever contains an unexpected member, a key whose scope does not belong to
   that root, or a wrong key type, root close and seat erasure fail closed (`503`);
