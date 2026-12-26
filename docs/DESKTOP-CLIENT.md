@@ -539,7 +539,7 @@ Full Brain only (Desktop pool).
     run had reported as done, with either outcome. So a run whose merge just went through says so, also
     when the cancel still came before its last stage: "merged; the rest was stopped". Whether
     something was delivered is in `done_actions`, not in `ended`.
-  - A run that ended is kept for seven days. After that a cancel gets `404`.
+  - The gateway retains the recorded ending for seven days after it learns of the root's end. Later calls depend on the cell.
   - **An answer and a cancel at the same moment.** The cell takes them one after the other. A
     cancel that comes first: the answer gets `200` with the ending (`halt`, `cancelled`), and
     nothing it allowed is handed out. An answer that comes first: the run moves on and the cancel ends it at

@@ -81,6 +81,7 @@ pub struct RedisShared {
     head_write: Script,
     head_and_terminal: Script,
     root_close: Script,
+    erase_chunk: Script,
     erase_root: Script,
     continue_commit: Script,
     dev_register: Script,
@@ -112,6 +113,7 @@ impl RedisShared {
             head_write: Script::new(&scripts::head_write_script()),
             head_and_terminal: Script::new(scripts::HEAD_AND_TERMINAL),
             root_close: Script::new(&scripts::root_close_script()),
+            erase_chunk: Script::new(&scripts::erase_chunk_script()),
             erase_root: Script::new(&scripts::erase_root_script()),
             continue_commit: Script::new(&scripts::continue_commit_script()),
             dev_register: Script::new(scripts::DEVICE_REGISTER),
@@ -151,6 +153,11 @@ impl RedisShared {
     /// SHA-1 hash of the `terminal_claim` Lua script (for targeted failure injection in tests).
     pub fn terminal_claim_script_hash(&self) -> &str {
         self.terminal_claim.get_hash()
+    }
+
+    /// SHA-1 hash of the `root_close` Lua script (for targeted failure injection in tests).
+    pub fn root_close_script_hash(&self) -> &str {
+        self.root_close.get_hash()
     }
 }
 
@@ -419,6 +426,7 @@ impl RedisIdempotencyStore {
         &self,
         scope: &[u8; 16],
         record: Arc<[u8]>,
+        cancel_meta: Option<&[u8]>,
         owner: Option<tamma_brain_core::store::RunOwner<'_>>,
     ) -> Result<Option<Arc<[u8]>>, StoreUnavailable> {
         let sh = &self.shared;
@@ -431,6 +439,7 @@ impl RedisIdempotencyStore {
                     sh.keys.seat_runs(o.tenant, o.seat),
                     sh.keys.root_keys(&o.root_scope),
                     sh.keys.seat_open(o.tenant, o.seat),
+                    cancel_meta.map(|_| sh.keys.cancel_meta(&o.root_scope)),
                     hex::encode(o.root_scope),
                     if o.is_root { "1" } else { "0" },
                 ))
@@ -441,15 +450,21 @@ impl RedisIdempotencyStore {
             .with_conn(|c| {
                 let mut inv = sh.terminal_claim.prepare_invoke();
                 inv.key(&term).key(&pos);
-                if let Some((ref rev, ref sr, ref rk, ref so, _, _)) = owner_keys {
+                if let Some((ref rev, ref sr, ref rk, ref so, ref cmk, _, _)) = owner_keys {
                     inv.key(rev).key(sr).key(rk).key(so);
+                    if let Some(cmk) = cmk {
+                        inv.key(cmk);
+                    }
                 }
                 inv.arg(&record[..]).arg(self.terminal_ttl_ms);
-                if let Some((_, _, _, _, ref root_hex, is_root)) = owner_keys {
+                if let Some((_, _, _, _, _, ref root_hex, is_root)) = owner_keys {
                     inv.arg(ERASED_SEAT_MARKER)
                         .arg(root_hex)
                         .arg(is_root)
                         .arg(sh.keys.prefix());
+                    if let Some(cm) = cancel_meta {
+                        inv.arg(cm);
+                    }
                 }
                 inv.invoke::<Option<Vec<u8>>>(c)
             })
@@ -713,12 +728,23 @@ impl RedisIdempotencyStore {
         if stored.len() < FP_LEN {
             return IdemOutcome::Conflict;
         }
-        let (fp, body) = stored.split_at(FP_LEN);
-        if ct_eq(fp, fingerprint) {
-            IdemOutcome::Hit(Arc::from(body))
-        } else {
-            IdemOutcome::Conflict
+        let (fp, rest) = stored.split_at(FP_LEN);
+        if !ct_eq(fp, fingerprint) {
+            return IdemOutcome::Conflict;
         }
+        // Request-id cached entries (`step_seq == 0`) embed their 32-byte
+        // lowercase hex owning root scope immediately before the JSON body.
+        let body = if rest.len() >= 33
+            && rest[..32]
+                .iter()
+                .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+            && rest[32] == b'{'
+        {
+            &rest[32..]
+        } else {
+            rest
+        };
+        IdemOutcome::Hit(Arc::from(body))
     }
 }
 
@@ -938,7 +964,7 @@ impl IdempotencyStore for RedisIdempotencyStore {
         scope: &[u8; 16],
         record: Arc<[u8]>,
     ) -> Result<Arc<[u8]>, StoreUnavailable> {
-        self.claim_terminal_inner(scope, record, None)?
+        self.claim_terminal_inner(scope, record, None, None)?
             .ok_or(StoreUnavailable)
     }
 
@@ -949,7 +975,18 @@ impl IdempotencyStore for RedisIdempotencyStore {
         owner: tamma_brain_core::store::RunOwner<'_>,
         _now_ms: u64,
     ) -> Result<Option<Arc<[u8]>>, StoreUnavailable> {
-        self.claim_terminal_inner(scope, record, Some(owner))
+        self.claim_terminal_inner(scope, record, None, Some(owner))
+    }
+
+    fn claim_terminal_with_cancel_meta(
+        &self,
+        scope: &[u8; 16],
+        record: Arc<[u8]>,
+        cancel_meta: Option<Arc<[u8]>>,
+        owner: tamma_brain_core::store::RunOwner<'_>,
+        _now_ms: u64,
+    ) -> Result<Option<Arc<[u8]>>, StoreUnavailable> {
+        self.claim_terminal_inner(scope, record, cancel_meta.as_deref(), Some(owner))
     }
 
     fn head_and_terminal(
@@ -1091,73 +1128,84 @@ impl IdempotencyStore for RedisIdempotencyStore {
                     );
                     return Err(StoreUnavailable);
                 }
-                let mut valid_members: Vec<String> = Vec::with_capacity(members.len());
-                let mut scope_owners_to_check: Vec<String> = Vec::new();
+                let ow_prefix = format!("{prefix}:scope_owner:");
+                let mut non_owner_members: Vec<String> = Vec::with_capacity(members.len());
+                let mut owner_members: Vec<String> = Vec::new();
                 for m in members {
                     if m == "__closed" {
                         continue;
                     }
-                    let Some(inner) = valid_run_member_scope(prefix, &m) else {
+                    if valid_run_member_scope(prefix, &m).is_none() {
                         log_err(
                             "idempotency.erase_seat_runs.invalid_member",
                             &protocol_error(),
                         );
                         return Err(StoreUnavailable);
-                    };
-                    if inner != root_hex.as_str() {
-                        scope_owners_to_check.push(format!("{prefix}:scope_owner:{{{inner}}}"));
                     }
-                    valid_members.push(m);
+                    if m.starts_with(&ow_prefix) {
+                        owner_members.push(m);
+                    } else {
+                        non_owner_members.push(m);
+                    }
                 }
-                if valid_members.len() > DEL_BATCH {
-                    // Validate non-root scopes' owning root before any chunked DEL runs.
-                    if !scope_owners_to_check.is_empty() {
-                        let owners: Vec<Option<String>> = sh
-                            .pool
-                            .with_conn(|c| {
-                                let mut pipe = redis::pipe();
-                                for ow_key in &scope_owners_to_check {
-                                    pipe.cmd("GET").arg(ow_key);
-                                }
-                                pipe.query(c)
-                            })
-                            .map_err(|e| {
-                                log_err("idempotency.erase_seat_runs.check_member_owner", &e);
-                                StoreUnavailable
-                            })?;
-                        if owners
-                            .iter()
-                            .any(|o| o.as_deref() != Some(root_hex.as_str()))
-                        {
-                            log_err(
-                                "idempotency.erase_seat_runs.invalid_member",
-                                &protocol_error(),
-                            );
-                            return Err(StoreUnavailable);
-                        }
-                    }
-                    // Keep `scope_owner` keys in the final ERASE_ROOT call so retries
-                    // after a partial chunked DEL still verify ownership.
-                    let ow_prefix = format!("{prefix}:scope_owner:");
-                    valid_members.sort_by_key(|k| usize::from(!k.starts_with(&ow_prefix)));
-                    let tail = valid_members.split_off(DEL_BATCH);
-                    for extra in tail.chunks(DEL_BATCH) {
+                let final_members: Vec<String> = if non_owner_members.len() + owner_members.len()
+                    <= DEL_BATCH
+                {
+                    non_owner_members.extend(owner_members);
+                    non_owner_members
+                } else {
+                    // Phase 1: delete non-owner members in chunks, removing
+                    // each deleted member from `root_keys` in the same script
+                    // while every `scope_owner` key stays intact for retries.
+                    for part in non_owner_members.chunks(DEL_BATCH) {
                         let n: i64 = sh
                             .pool
-                            .with_conn(|c| redis::cmd("DEL").arg(extra).query(c))
+                            .with_conn(|c| {
+                                let mut inv = sh.erase_chunk.prepare_invoke();
+                                inv.key(&seat_runs_key).key(&rk);
+                                for m in part {
+                                    inv.key(m);
+                                }
+                                inv.arg(root_hex).arg(prefix).arg("members").invoke(c)
+                            })
                             .map_err(|e| {
-                                log_err("idempotency.erase_seat_runs.del", &e);
+                                log_err("idempotency.erase_seat_runs.erase_chunk_members", &e);
                                 StoreUnavailable
                             })?;
                         report.keys_deleted += usize::try_from(n).unwrap_or(0);
                     }
-                }
+                    // Phase 2: zero non-owner members remain in `root_keys`.
+                    // Delete excess `scope_owner` keys in chunks (also
+                    // removing them from `root_keys`), keeping the final
+                    // <= DEL_BATCH chunk for `erase_root`.
+                    while owner_members.len() > DEL_BATCH {
+                        let tail = owner_members.split_off(DEL_BATCH);
+                        for part in tail.chunks(DEL_BATCH) {
+                            let n: i64 = sh
+                                .pool
+                                .with_conn(|c| {
+                                    let mut inv = sh.erase_chunk.prepare_invoke();
+                                    inv.key(&seat_runs_key).key(&rk);
+                                    for m in part {
+                                        inv.key(m);
+                                    }
+                                    inv.arg(root_hex).arg(prefix).arg("owners").invoke(c)
+                                })
+                                .map_err(|e| {
+                                    log_err("idempotency.erase_seat_runs.erase_chunk_owners", &e);
+                                    StoreUnavailable
+                                })?;
+                            report.keys_deleted += usize::try_from(n).unwrap_or(0);
+                        }
+                    }
+                    owner_members
+                };
                 let n: i64 = sh
                     .pool
                     .with_conn(|c| {
                         let mut inv = sh.erase_root.prepare_invoke();
                         inv.key(&seat_runs_key).key(&seat_open_key).key(&rk);
-                        for m in &valid_members {
+                        for m in &final_members {
                             inv.key(m);
                         }
                         inv.arg(root_hex).arg(prefix).invoke(c)

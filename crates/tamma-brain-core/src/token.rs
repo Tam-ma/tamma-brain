@@ -1514,4 +1514,46 @@ mod tests {
         assert_eq!(encode_claims(&c)[0], PLAINTEXT_VERSION_V6);
         assert_eq!(decode_claims(&encode_claims(&c)), Some(c));
     }
+
+    #[test]
+    fn v9_round_trips_root_run_id_with_and_without_v7_v8_fields() {
+        use tamma_brain_protocol::AbsentCheck;
+        let codec = TokenCodec::generate(0);
+        let root = Uuid::new_v4();
+        let parent = Uuid::new_v4();
+
+        // 1. Minimal v9 (root_run_id only, no step_accepts_checks_absent, no pending children).
+        let mut c = fixed_claims();
+        c.parent_run_id = Some(parent);
+        c.root_run_id = Some(root);
+        c.depth = 2;
+        let bytes = encode_claims(&c);
+        assert_eq!(bytes[0], PLAINTEXT_VERSION_V9);
+        assert_eq!(decode_claims(&bytes), Some(c.clone()));
+        let sealed = codec.seal(&c).expect("seal");
+        assert_eq!(codec.open(&sealed, 2_000).expect("open"), c);
+
+        // 2. v9 combined with step_accepts_checks_absent, tracks_ran, continued_at_ms.
+        c.tracks_ran = true;
+        c.ran_stages = 0b101;
+        c.continued_at_ms = 9_999;
+        c.step_accepts_checks_absent = vec![AbsentCheck::Typecheck];
+        let bytes_full = encode_claims(&c);
+        assert_eq!(bytes_full[0], PLAINTEXT_VERSION_V9);
+        assert_eq!(decode_claims(&bytes_full), Some(c.clone()));
+
+        // 3. v9 with pending children (v7 fields + root_run_id).
+        c.step_accepts_checks_absent.clear();
+        let child = Uuid::new_v4();
+        c.pending_children = vec![child];
+        c.pending_child_instances = vec!["elsa-child-1".into()];
+        c.pending_child_spawns = vec![[0x42u8; 16]];
+        let bytes_children = encode_claims(&c);
+        assert_eq!(bytes_children[0], PLAINTEXT_VERSION_V9);
+        assert_eq!(decode_claims(&bytes_children), Some(c.clone()));
+
+        // 4. Truncated v9 trailer is rejected.
+        let truncated = &bytes[..bytes.len() - 1];
+        assert!(decode_claims(truncated).is_none());
+    }
 }

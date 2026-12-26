@@ -101,10 +101,45 @@ local function valid_run_member_scope_lua(prefix, key)
   return nil
 end
 
-local function assert_valid_member_for_root(prefix, root_hex, key)
+local function is_request_id_idem_lua(prefix, key)
+  if not prefix or prefix == '' then return false end
+  local pfx = prefix .. ':idem:'
+  if string.sub(key, 1, #pfx) ~= pfx then return false end
+  local tail = string.sub(key, #pfx + 1)
+  local inner, op, seq = string.match(tail, '^{([^}]+)}:([^:]+):([^:]+)$')
+  if not is_hex32(inner) then return false end
+  if op ~= 'start' and op ~= 'next' and op ~= 'respond' and op ~= 'cancel' then
+    return false
+  end
+  return seq == '0'
+end
+
+-- Returns 'own' (belongs to root_hex), 'skip' (request-id entry expired or
+-- reused by another root of the SAME seat), or raises an error (503).
+local function classify_member_for_root(seat_runs, prefix, root_hex, key)
   local inner = valid_run_member_scope_lua(prefix, key)
   if not inner then
     error('ERR foreign member in root_keys')
+  end
+  if is_request_id_idem_lua(prefix, key) then
+    local val = redis.call('GET', key)
+    if not val then
+      return 'skip'
+    end
+    if string.len(val) < 64 then
+      error('ERR unreadable idem entry')
+    end
+    local entry_root = string.sub(val, 33, 64)
+    if not is_hex32(entry_root) then
+      error('ERR unreadable idem entry owner')
+    end
+    if entry_root == root_hex then
+      return 'own'
+    end
+    if seat_runs and seat_runs ~= '' and redis.call('SISMEMBER', seat_runs, entry_root) == 1 then
+      return 'skip'
+    end
+    error('ERR idem entry belongs to another seat')
   end
   if prefix and prefix ~= '' and root_hex and root_hex ~= '' and inner ~= '' and inner ~= root_hex then
     local ow = redis.call('GET', prefix .. ':scope_owner:{' .. inner .. '}')
@@ -112,6 +147,7 @@ local function assert_valid_member_for_root(prefix, root_hex, key)
       error('ERR member does not belong to this root')
     end
   end
+  return 'own'
 end
 
 local function check_scope_owner_before_write(prefix, root_hex, key)
@@ -141,12 +177,12 @@ local function record_scope_owner(prefix, root_keys, root_hex, key, rem)
   end
 end
 
-local function validate_root_members(root_keys, prefix, root_hex)
+local function validate_root_members(seat_runs, root_keys, prefix, root_hex)
   if not root_keys or root_keys == '' then return end
   local members = redis.call('SMEMBERS', root_keys)
   for _, mk in ipairs(members) do
     if mk ~= '__closed' then
-      assert_valid_member_for_root(prefix, root_hex, mk)
+      classify_member_for_root(seat_runs, prefix, root_hex, mk)
     end
   end
 end
@@ -175,19 +211,24 @@ local function close_root_index(seat_runs, seat_open, root_keys, root_hex, ttl, 
     return
   end
   local members = redis.call('SMEMBERS', root_keys)
+  local actions = {}
   -- Validate every member before changing any expiry.
   for _, mk in ipairs(members) do
     if mk ~= '__closed' then
-      assert_valid_member_for_root(prefix, root_hex, mk)
+      actions[mk] = classify_member_for_root(seat_runs, prefix, root_hex, mk)
     end
   end
   for _, mk in ipairs(members) do
     if mk ~= '__closed' then
-      local p = redis.call('PTTL', mk)
-      if p == -2 or p == 0 then
+      if actions[mk] == 'skip' then
         redis.call('SREM', root_keys, mk)
-      elseif p == -1 or p > ttl then
-        redis.call('PEXPIRE', mk, ttl)
+      else
+        local p = redis.call('PTTL', mk)
+        if p == -2 or p == 0 then
+          redis.call('SREM', root_keys, mk)
+        elseif p == -1 or p > ttl then
+          redis.call('PEXPIRE', mk, ttl)
+        end
       end
     end
   end
@@ -299,7 +340,7 @@ if ARGV[5] == '1' then
     check_scope_owner_before_write(ARGV[15], ARGV[12], KEYS[1])
   end
   if ARGV[9] == '1' and is_root and KEYS[6] and KEYS[7] and ARGV[12] and ARGV[12] ~= '' and rem == -1 then
-    validate_root_members(KEYS[7], ARGV[15], ARGV[12])
+    validate_root_members(KEYS[6], KEYS[7], ARGV[15], ARGV[12])
   end
   redis.call('SET', KEYS[1], ARGV[1] .. ARGV[2], 'PX', entry_ttl)
   redis.call('SET', KEYS[2], tostring(next_hwm), 'PX', hwm_ttl)
@@ -333,28 +374,31 @@ if ARGV[5] == '1' then
   end
   return {0}
 end
+-- Request-id entry (step_seq == 0): embed owning root_hex inside the cached
+-- value so ownership expires with the 15-minute entry rather than living in a
+-- separate long-lived scope_owner key.
 if KEYS[6] and KEYS[7] and ARGV[12] and ARGV[12] ~= '' then
-  check_scope_owner_before_write(ARGV[15], ARGV[12], KEYS[1])
-end
-redis.call('SET', KEYS[1], ARGV[1] .. ARGV[2], 'PX', entry_ttl)
-if KEYS[6] and KEYS[7] and ARGV[12] and ARGV[12] ~= '' then
+  redis.call('SET', KEYS[1], ARGV[1] .. ARGV[12] .. ARGV[2], 'PX', entry_ttl)
   redis.call('SADD', KEYS[7], KEYS[1])
-  record_scope_owner(ARGV[15], KEYS[7], ARGV[12], KEYS[1], rem)
   index_root_open_or_closed(KEYS[6], KEYS[8], KEYS[7], ARGV[12], rem)
+else
+  redis.call('SET', KEYS[1], ARGV[1] .. ARGV[2], 'PX', entry_ttl)
 end
 return {0}
 "#
     )
 }
 
-/// A run's terminal record, claimed once (the cell's own endings).
+/// A run's terminal record, claimed once (the cell's own endings), optionally
+/// recording `cancel_meta` and closing the root in the same atomic script.
 ///
 /// * `KEYS[1]` terminal-record key, `KEYS[2]` position key
 /// * Optional owner keys: `KEYS[3]` revoked set, `KEYS[4]` `seat_runs`,
-///   `KEYS[5]` `root_keys`, `KEYS[6]` `seat_open`
+///   `KEYS[5]` `root_keys`, `KEYS[6]` `seat_open`, optional `KEYS[7]` `cancel_meta`
 /// * `ARGV[1]` the record, `ARGV[2]` terminal TTL ms
 /// * Optional owner args: `ARGV[3]` erased marker, `ARGV[4]` root scope hex,
-///   `ARGV[5]` `1` iff root (`0` for children)
+///   `ARGV[5]` `1` iff root (`0` for children), `ARGV[6]` prefix,
+///   optional `ARGV[7]` `cancel_meta` bytes
 ///
 /// Returns the run's record (or `false` if the seat is under erasure).
 pub fn terminal_claim_script() -> String {
@@ -365,21 +409,38 @@ if KEYS[3] and ARGV[3] and ARGV[3] ~= '' and redis.call('SISMEMBER', KEYS[3], AR
   return false
 end
 check_index_types(KEYS[4], KEYS[6], KEYS[5])
+local rem = root_state(KEYS[5])
+local is_root = not ARGV[5] or ARGV[5] == '' or ARGV[5] == '1'
 local cur = redis.call('GET', KEYS[1])
 if cur then
+  if KEYS[7] and KEYS[7] ~= '' and ARGV[7] and ARGV[7] ~= '' and rem ~= -2 then
+    if is_root and KEYS[4] and KEYS[5] and ARGV[4] and ARGV[4] ~= '' and rem == -1 then
+      validate_root_members(KEYS[4], KEYS[5], ARGV[6], ARGV[4])
+    end
+    if not redis.call('GET', KEYS[7]) then
+      local meta_ttl = clamp_ttl(tonumber(ARGV[2]), rem)
+      if meta_ttl > 0 then
+        redis.call('SET', KEYS[7], ARGV[7], 'PX', meta_ttl)
+        if KEYS[5] and KEYS[5] ~= '' then
+          redis.call('SADD', KEYS[5], KEYS[7])
+        end
+      end
+    end
+    if is_root and KEYS[4] and KEYS[5] and ARGV[4] and ARGV[4] ~= '' then
+      close_root_index(KEYS[4], KEYS[6], KEYS[5], ARGV[4], tonumber(ARGV[2]), ARGV[6])
+    end
+  end
   return cur
 end
-local rem = root_state(KEYS[5])
 if KEYS[5] and KEYS[5] ~= '' and rem == -2 then
   return false
 end
-local is_root = not ARGV[5] or ARGV[5] == '' or ARGV[5] == '1'
 -- Validate scope ownership and existing root_keys members BEFORE the first write.
 if KEYS[4] and KEYS[5] and ARGV[4] and ARGV[4] ~= '' then
   check_scope_owner_before_write(ARGV[6], ARGV[4], KEYS[1])
 end
 if is_root and KEYS[4] and KEYS[5] and ARGV[4] and ARGV[4] ~= '' and rem == -1 then
-  validate_root_members(KEYS[5], ARGV[6], ARGV[4])
+  validate_root_members(KEYS[4], KEYS[5], ARGV[6], ARGV[4])
 end
 local term_ttl = is_root and clamp_ttl(tonumber(ARGV[2]), rem) or clamp_ttl(0, rem)
 if term_ttl > 0 then
@@ -388,6 +449,17 @@ else
   redis.call('SET', KEYS[1], ARGV[1])
 end
 redis.call('DEL', KEYS[2])
+if KEYS[7] and KEYS[7] ~= '' and ARGV[7] and ARGV[7] ~= '' then
+  if not redis.call('GET', KEYS[7]) then
+    local meta_ttl = clamp_ttl(tonumber(ARGV[2]), rem)
+    if meta_ttl > 0 then
+      redis.call('SET', KEYS[7], ARGV[7], 'PX', meta_ttl)
+      if KEYS[5] and KEYS[5] ~= '' then
+        redis.call('SADD', KEYS[5], KEYS[7])
+      end
+    end
+  end
+end
 if KEYS[4] and KEYS[5] and ARGV[4] and ARGV[4] ~= '' then
   redis.call('SADD', KEYS[5], KEYS[1])
   record_scope_owner(ARGV[6], KEYS[5], ARGV[4], KEYS[1], rem)
@@ -484,7 +556,7 @@ if rem == -2 then
 end
 -- Validate existing root_keys members BEFORE any write (including cancel_meta).
 if rem == -1 then
-  validate_root_members(KEYS[4], ARGV[4], ARGV[2])
+  validate_root_members(KEYS[3], KEYS[4], ARGV[4], ARGV[2])
 end
 if KEYS[6] and KEYS[6] ~= '' and ARGV[5] and ARGV[5] ~= '' then
   local existing = redis.call('GET', KEYS[6])
@@ -502,6 +574,52 @@ return 1
     )
 }
 
+/// Atomically validate and delete one chunk of a large root's keys AND remove
+/// them from `root_keys` in the same script, so any retry after a partial erase
+/// can always finish cleanly.
+///
+/// * `KEYS[1]` `seat_runs`, `KEYS[2]` `root_keys`, `KEYS[3..]` keys in this chunk
+/// * `ARGV[1]` root hex id, `ARGV[2]` keyspace prefix, `ARGV[3]` `'members'` or `'owners'`
+///
+/// Returns the number of keys deleted.
+pub fn erase_chunk_script() -> String {
+    format!(
+        "{LUA_ROOT_POLICY}{}",
+        r#"
+local root_hex = ARGV[1]
+local prefix = ARGV[2]
+local mode = ARGV[3]
+local actions = {}
+if mode == 'owners' then
+  local ow_pfx = prefix .. ':scope_owner:'
+  for i = 3, #KEYS do
+    local k = KEYS[i]
+    if string.sub(k, 1, #ow_pfx) ~= ow_pfx or not valid_run_member_scope_lua(prefix, k) then
+      error('ERR invalid scope_owner key in owners chunk')
+    end
+    local ow = redis.call('GET', k)
+    if ow and ow ~= root_hex then
+      error('ERR scope_owner belongs to another root')
+    end
+    actions[i] = ow and 'own' or 'skip'
+  end
+else
+  for i = 3, #KEYS do
+    actions[i] = classify_member_for_root(KEYS[1], prefix, root_hex, KEYS[i])
+  end
+end
+local deleted = 0
+for i = 3, #KEYS do
+  if actions[i] == 'own' then
+    deleted = deleted + redis.call('DEL', KEYS[i])
+  end
+  redis.call('SREM', KEYS[2], KEYS[i])
+end
+return deleted
+"#
+    )
+}
+
 /// Atomically validate and delete one root's keys and remove its id from the
 /// seat's `seat_runs` and `seat_open` sets in one script.
 ///
@@ -509,20 +627,24 @@ return 1
 ///   `KEYS[4..]` member keys to delete
 /// * `ARGV[1]` root hex id, `ARGV[2]` keyspace prefix
 ///
-/// Validates every member key (prefix, known key shape, not another root's key)
-/// BEFORE deleting anything. Returns the number of keys deleted.
+/// Validates every member key BEFORE deleting anything. Skips request-id
+/// entries that expired or were reused by another root of the same seat.
+/// Returns the number of keys deleted.
 pub fn erase_root_script() -> String {
     format!(
         "{LUA_ROOT_POLICY}{}",
         r#"
 local root_hex = ARGV[1]
 local prefix = ARGV[2]
+local actions = {}
 for i = 4, #KEYS do
-  assert_valid_member_for_root(prefix, root_hex, KEYS[i])
+  actions[i] = classify_member_for_root(KEYS[1], prefix, root_hex, KEYS[i])
 end
-local deleted = 0
-for i = 3, #KEYS do
-  deleted = deleted + redis.call('DEL', KEYS[i])
+local deleted = redis.call('DEL', KEYS[3])
+for i = 4, #KEYS do
+  if actions[i] == 'own' then
+    deleted = deleted + redis.call('DEL', KEYS[i])
+  end
 end
 redis.call('SREM', KEYS[1], root_hex)
 redis.call('SREM', KEYS[2], root_hex)

@@ -1777,24 +1777,35 @@ async fn erased_seat_between_auth_and_placement_refuses_start_and_catalog_withou
 async fn cancel_by_id_race_with_step_and_token_cancel_preserves_actions_and_erases() {
     let mock = MockRedis::start().expect("mock");
     let pools = cell::Pools::start();
+    let stores = redis_stores(&mock.url(), DEFAULT_TERMINAL_TTL_MS);
+    let close_sha = stores.shared.root_close_script_hash().to_string();
     let h = Harness::with(Options {
-        redis: Some(redis_stores(&mock.url(), DEFAULT_TERMINAL_TTL_MS)),
+        redis: Some(stores),
         pools: Some(pools.clone()),
         ..Options::default()
     });
     let c = h.client("tenant-m34", "seat-m34").await;
 
-    // 1. Cancel-by-id finishes, then a racing next-step gets a valid 200 JSON
-    // answer (no 500 in deliver) because `term` stays pure JSON.
+    // 1. Cancel-by-id finishes in a single atomic script (no separate root_close
+    // call between proof and cancel_meta), and a racing next-step gets a valid
+    // 200 JSON answer (no 500 in deliver) because `term` stays pure JSON.
     let s1 = c.start_v2("sample-main").await;
     assert_eq!(s1.status, StatusCode::OK);
     let rid1 = run_id_of(&s1);
     let scope1 = scope_of(&rid1);
     let tok1 = s1.body["run_token"].clone();
+    let close_hits = mock.fail_matching(Some(&close_sha));
     let can1 = c
         .post("/v1/workflows/open/cancel", json!({"run_id": rid1}))
         .await;
+    mock.fail_matching(None);
     assert_eq!(can1.status, StatusCode::OK, "{}", can1.body);
+    assert_eq!(
+        close_hits.load(std::sync::atomic::Ordering::SeqCst),
+        0,
+        "cancel-by-id must commit proof, close, and cancel_meta in one script"
+    );
+    assert!(h.state.idem.cancel_meta(&scope1).expect("meta").is_some());
     let racing_step = c.next(&tok1, 1, "plan", receipt(&["plan"])).await;
     assert_eq!(
         racing_step.status,
@@ -1805,9 +1816,12 @@ async fn cancel_by_id_race_with_step_and_token_cancel_preserves_actions_and_eras
     assert_eq!(racing_step.body["decision"]["kind"], "halt");
     assert_eq!(racing_step.body["decision"]["body"]["code"], "cancelled");
 
-    // 2. Token cancel wins the proof while cancel-by-id gets the cell's action
-    // lists -> first AND repeated cancel-by-id both return done_actions and
-    // open_actions, and seat erase removes cancel_meta.
+    // 2. Token cancel wins the proof first (no cancel_meta yet) on BOTH v2 and v1:
+    //    - If the cell cannot be reached, cancel-by-id returns 503 (never guesses
+    //      from stored_term).
+    //    - When the cell answers, the real path stores cancel_meta and returns
+    //      outcome="cancelled" + done_actions + open_actions on first AND repeated
+    //      calls (even after the cell later returns 404).
     let s2 = c.start_v2("sample-main").await;
     assert_eq!(s2.status, StatusCode::OK);
     let rid2 = run_id_of(&s2);
@@ -1821,27 +1835,38 @@ async fn cancel_by_id_race_with_step_and_token_cancel_preserves_actions_and_eras
     assert!(h.state.idem.terminal(&scope2).expect("term").is_some());
     assert_eq!(h.state.idem.cancel_meta(&scope2), Ok(None));
 
-    // Persist cancel_meta onto the already-closed root (as when cancel-by-id
-    // returns from the cell after token cancel won the proof).
-    let meta = json!({
-        "outcome": "cancelled",
-        "done_actions": ["push"],
-        "open_actions": ["merge_pull_request"]
-    });
-    h.state
-        .idem
-        .close_root_with_cancel_meta(
-            RunOwner {
-                tenant: "tenant-m34",
-                seat: "seat-m34",
-                root_scope: scope2,
-                is_root: true,
-            },
-            Arc::from(serde_json::to_vec(&meta).expect("json")),
-            h.now(),
-        )
-        .expect("write cancel_meta after token cancel won");
+    // Cell unreachable while cancel_meta is absent -> must return 503, not guess.
+    pools.desktop.fail_next_with(503);
+    let unavail = c
+        .post("/v1/workflows/open/cancel", json!({"run_id": rid2}))
+        .await;
+    assert_eq!(
+        unavail.status,
+        StatusCode::SERVICE_UNAVAILABLE,
+        "missing cancel_meta with unreachable cell must return 503: {}",
+        unavail.body
+    );
 
+    // Cell answers with action lists -> real path persists cancel_meta.
+    pools.desktop.fail_next_with_body(
+        200,
+        json!({
+            "elsa_instance_id": format!("inst-{rid2}"),
+            "bookmark_token": format!("done-{rid2}"),
+            "workflow_version": "1",
+            "pack_version": "1",
+            "decision": {
+                "kind": "halt",
+                "body": {
+                    "code": "cancelled",
+                    "message": "cancelled by user",
+                    "open_actions": ["merge_pull_request"]
+                }
+            },
+            "ended_by_cell": true,
+            "done_actions": ["push"]
+        }),
+    );
     let rep1 = c
         .post("/v1/workflows/open/cancel", json!({"run_id": rid2}))
         .await;
@@ -1849,8 +1874,59 @@ async fn cancel_by_id_race_with_step_and_token_cancel_preserves_actions_and_eras
     assert_eq!(rep1.body["outcome"], "cancelled");
     assert_eq!(rep1.body["done_actions"], json!(["push"]));
     assert_eq!(rep1.body["open_actions"], json!(["merge_pull_request"]));
+    assert!(h.state.idem.cancel_meta(&scope2).expect("meta").is_some());
 
-    // Erase removes cancel_meta and scope_owner keys for both runs.
+    // Repeated cancel-by-id is served from stored cancel_meta without calling the cell.
+    let rep2 = c
+        .post("/v1/workflows/open/cancel", json!({"run_id": rid2}))
+        .await;
+    assert_eq!(rep2.status, StatusCode::OK, "{}", rep2.body);
+    assert_eq!(rep2.body["outcome"], "cancelled");
+    assert_eq!(rep2.body["done_actions"], json!(["push"]));
+    assert_eq!(rep2.body["open_actions"], json!(["merge_pull_request"]));
+
+    // 3. Same sequence for a v1 run: token cancel first, then cancel-by-id preserves
+    // outcome="cancelled" and action lists instead of returning "already_ended".
+    let s3 = c.start("sample-main").await;
+    assert_eq!(s3.status, StatusCode::OK);
+    let rid3 = run_id_of(&s3);
+    let scope3 = scope_of(&rid3);
+    let tok3 = s3.body["run_token"].as_str().expect("token").to_string();
+    let tok_can_v1 = c
+        .post("/v1/workflows/cancel", json!({"run_token": tok3}))
+        .await;
+    assert_eq!(tok_can_v1.status, StatusCode::OK, "{}", tok_can_v1.body);
+    assert!(h.state.idem.terminal(&scope3).expect("term").is_some());
+    assert_eq!(h.state.idem.cancel_meta(&scope3), Ok(None));
+
+    pools.desktop.fail_next_with_body(
+        200,
+        json!({
+            "elsa_instance_id": format!("inst-{rid3}"),
+            "bookmark_token": format!("done-{rid3}"),
+            "workflow_version": "1",
+            "pack_version": "1",
+            "decision": {
+                "kind": "halt",
+                "body": {
+                    "code": "cancelled",
+                    "message": "cancelled by user",
+                    "open_actions": ["open_pr"]
+                }
+            },
+            "ended_by_cell": true,
+            "done_actions": ["commit"]
+        }),
+    );
+    let rep_v1 = c
+        .post("/v1/workflows/open/cancel", json!({"run_id": rid3}))
+        .await;
+    assert_eq!(rep_v1.status, StatusCode::OK, "{}", rep_v1.body);
+    assert_eq!(rep_v1.body["outcome"], "cancelled");
+    assert_eq!(rep_v1.body["done_actions"], json!(["commit"]));
+    assert_eq!(rep_v1.body["open_actions"], json!(["open_pr"]));
+
+    // Erase removes cancel_meta and scope_owner keys for all runs.
     let erased = h
         .admin(
             Method::POST,
@@ -1861,6 +1937,7 @@ async fn cancel_by_id_race_with_step_and_token_cancel_preserves_actions_and_eras
     assert_eq!(erased.status, StatusCode::OK, "{}", erased.body);
     assert_eq!(h.state.idem.cancel_meta(&scope1), Ok(None));
     assert_eq!(h.state.idem.cancel_meta(&scope2), Ok(None));
+    assert_eq!(h.state.idem.cancel_meta(&scope3), Ok(None));
     assert!(
         !mock
             .key_names()
@@ -2254,4 +2331,75 @@ async fn in_memory_device_purge_keeps_renewed_erasure_deadline() {
         assert_eq!(reg.purge_erased(t1 + SEAT_ERASE_GRACE_MS), 1);
         assert!(!reg.seat_erased(&tenant, seat));
     }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn start_request_id_reuse_after_expiry_creates_one_new_run_and_erases_cleanly() {
+    let mock = MockRedis::start().expect("mock");
+    let pools = cell::Pools::start();
+    let h = Harness::with(Options {
+        redis: Some(redis_stores(&mock.url(), DEFAULT_TERMINAL_TTL_MS)),
+        pools: Some(pools.clone()),
+        ..Options::default()
+    });
+    let c = h.client("tenant-cid", "seat-cid").await;
+
+    let body = json!({
+        "workflow_id": "sample-main",
+        "issue": issue(),
+        "protocol_version": "v2",
+        "client_request_id": "cid-reuse-after-ttl",
+        "run_context": {
+            "device_id": c.device_id,
+            "thread_id": "thr-cid",
+            "project_id": "proj-cid",
+            "origin": "chat",
+        },
+    });
+
+    let s1 = c.post("/v1/workflows/start", body.clone()).await;
+    assert_eq!(s1.status, StatusCode::OK, "{}", s1.body);
+    let rid1 = run_id_of(&s1);
+
+    // Expire the 15-minute request-id cache entry while run 1 is still open.
+    let idem_key = mock
+        .key_names()
+        .into_iter()
+        .find(|k| k.contains(":idem:") && k.ends_with(":start:0"))
+        .expect("request-id idem key");
+    mock.expire_now(&idem_key);
+
+    // Reusing the same client_request_id after expiry starts one new run with no 503.
+    let s2 = c.post("/v1/workflows/start", body.clone()).await;
+    assert_eq!(s2.status, StatusCode::OK, "{}", s2.body);
+    let rid2 = run_id_of(&s2);
+    assert_ne!(rid1, rid2);
+
+    // Closing run 1 leaves run 2's cached start answer intact.
+    let can1 = c
+        .post("/v1/workflows/open/cancel", json!({"run_id": rid1}))
+        .await;
+    assert_eq!(can1.status, StatusCode::OK, "{}", can1.body);
+
+    let replay2 = c.post("/v1/workflows/start", body).await;
+    assert_eq!(replay2.status, StatusCode::OK, "{}", replay2.body);
+    assert_eq!(run_id_of(&replay2), rid2);
+
+    // Erasing the seat removes both runs and the cached start answer.
+    let erased = h
+        .admin(
+            Method::POST,
+            "/v1/seats/erase",
+            Some(json!({"tenant_id": "tenant-cid", "seat_id": "seat-cid"})),
+        )
+        .await;
+    assert_eq!(erased.status, StatusCode::OK, "{}", erased.body);
+    assert!(
+        !mock
+            .key_names()
+            .iter()
+            .any(|k| k.contains(":idem:") || k.contains(":head:") || k.contains(":root_keys:")),
+        "seat erase must remove both runs and the cached start answer: {:?}",
+        mock.key_names()
+    );
 }

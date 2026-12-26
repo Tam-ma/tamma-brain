@@ -3739,11 +3739,12 @@ fn live_root_lifecycle_and_erase_parity() {
         .erase_seat_runs("t-live-l6", "s-live-l6")
         .expect("cleanup");
 
-    // 6. Real Lua continue_commit_script: atomic position + renews + per-descendant
-    // raised since_ms, and wrong-type raised head refused before first write.
+    // 6. Real Redis commits head renewals and a separate descendant timestamp.
+    // Also covers ContinuePosition persistence and wrong-type raised head refusal.
     let r6: [u8; 16] = rand::random();
     let c6: [u8; 16] = rand::random();
     let g6: [u8; 16] = rand::random();
+    let bad_g6: [u8; 16] = rand::random();
     let own6 = tamma_brain_core::store::RunOwner {
         tenant: "t-live-cc",
         seat: "s-live-cc",
@@ -3768,12 +3769,32 @@ fn live_root_lifecycle_and_erase_parity() {
         stores.idempotency.head_note_for_seat(&g6, "g0", 0, own6_c),
         Ok(true)
     );
+    let pos6 = tamma_brain_core::store::RunPosition {
+        answered: 3,
+        step_seq: 4,
+        prev_receipt_hash: rand::random(),
+        total_steps: 3,
+        run_started_ms: 1_800_000_000_000,
+        bookmark: tamma_brain_core::store::bookmark_tag("live-bookmark-6"),
+    };
+    let pos6_key = IdemKey {
+        scope: r6,
+        step_seq: 3,
+        op: Op::NextStep,
+    };
+    let pos6_fp: [u8; 32] = rand::random();
+    let pos6_body: Arc<[u8]> = Arc::from(&br#"{"step":3}"#[..]);
     let out6 = stores
         .idempotency
         .commit_continue(
             own6,
             600,
-            None,
+            Some(tamma_brain_core::store::ContinuePosition {
+                key: pos6_key,
+                fingerprint: pos6_fp,
+                body: pos6_body,
+                position: &pos6,
+            }),
             &[
                 tamma_brain_core::store::ContinueHeadRenew {
                     scope: r6,
@@ -3804,8 +3825,317 @@ fn live_root_lifecycle_and_erase_parity() {
             .since_ms,
         900
     );
+    assert_eq!(
+        stores.idempotency.run_mark(&r6, 0),
+        Ok(tamma_brain_core::store::RunMark {
+            high_water: Some(3),
+            position: Some(pos6),
+        })
+    );
+    // Wrong-type raised head must be refused before any head renewal is written.
+    let bad_head_key = keys.head(&bad_g6);
+    let _: () = redis::cmd("SADD")
+        .arg(&bad_head_key)
+        .arg("not-a-head-string")
+        .query(&mut conn)
+        .expect("sadd wrong type");
+    assert!(
+        stores
+            .idempotency
+            .commit_continue(
+                own6,
+                700,
+                None,
+                &[tamma_brain_core::store::ContinueHeadRenew {
+                    scope: r6,
+                    token: "p700",
+                }],
+                &[tamma_brain_core::store::ContinueHeadRaise {
+                    scope: bad_g6,
+                    since_ms: 1_000,
+                }],
+                700,
+            )
+            .is_err(),
+        "wrong-type raised head must fail commit_continue"
+    );
+    assert_eq!(
+        stores
+            .idempotency
+            .head(&r6)
+            .expect("r6")
+            .expect("some")
+            .token,
+        "p600",
+        "parent head must be unchanged when wrong-type raised head fails"
+    );
+    let _: () = redis::cmd("DEL")
+        .arg(&bad_head_key)
+        .query(&mut conn)
+        .expect("del wrong type");
     stores
         .idempotency
         .erase_seat_runs("t-live-cc", "s-live-cc")
         .expect("cleanup");
+}
+
+#[test]
+fn request_id_reuse_after_expiry_keeps_new_root_answer_and_erases_cleanly_in_both_stores() {
+    use tamma_brain_core::store::{InMemoryIdempotencyStore, RunOwner};
+
+    let cid_scope: [u8; 16] = rand::random();
+    let root1: [u8; 16] = rand::random();
+    let root2: [u8; 16] = rand::random();
+    let fp1: [u8; 32] = rand::random();
+    let fp2: [u8; 32] = rand::random();
+    let body1: Arc<[u8]> = Arc::from(&br#"{"run":"first"}"#[..]);
+    let body2: Arc<[u8]> = Arc::from(&br#"{"run":"second"}"#[..]);
+
+    let own1 = RunOwner {
+        tenant: "t-reuse",
+        seat: "s-reuse",
+        root_scope: root1,
+        is_root: true,
+    };
+    let own2 = RunOwner {
+        tenant: "t-reuse",
+        seat: "s-reuse",
+        root_scope: root2,
+        is_root: true,
+    };
+    let key = IdemKey {
+        scope: cid_scope,
+        step_seq: 0,
+        op: Op::Start,
+    };
+
+    // 1. InMemoryIdempotencyStore
+    let mem = InMemoryIdempotencyStore::new(1_000);
+    assert_eq!(mem.head_start_for_seat(&root1, "tok1", 100, own1), Ok(true));
+    assert_eq!(
+        mem.store_at_for_seat(key, fp1, body1.clone(), PositionWrite::Keep, own1, 100),
+        IdemOutcome::Miss
+    );
+    assert_eq!(mem.lookup(&key, &fp1, 500), IdemOutcome::Hit(body1.clone()));
+
+    // After 15-minute (here 1000ms) expiry, reusing the same request-id for root2 succeeds.
+    assert_eq!(
+        mem.head_start_for_seat(&root2, "tok2", 2_000, own2),
+        Ok(true)
+    );
+    assert_eq!(
+        mem.store_at_for_seat(key, fp2, body2.clone(), PositionWrite::Keep, own2, 2_000),
+        IdemOutcome::Miss
+    );
+    assert_eq!(
+        mem.lookup(&key, &fp2, 2_100),
+        IdemOutcome::Hit(body2.clone())
+    );
+
+    // Closing and expiring root1 leaves root2's cached answer alone.
+    assert_eq!(mem.close_root(own1, 2_200), Ok(()));
+    assert_eq!(
+        mem.lookup(&key, &fp2, 2_300),
+        IdemOutcome::Hit(body2.clone())
+    );
+    mem.purge_expired(2_200 + tamma_brain_core::store::DEFAULT_TERMINAL_TTL_MS + 1);
+    // Re-check with fresh TTL window for root2: root2's head is still open.
+    assert!(mem.head(&root2).expect("r2").is_some());
+    assert_eq!(mem.head(&root1), Ok(None));
+
+    // Re-store root2's request-id and erase the seat: both roots and cached entry go away.
+    let t_re = 2_200 + tamma_brain_core::store::DEFAULT_TERMINAL_TTL_MS + 10;
+    assert_eq!(
+        mem.store_at_for_seat(key, fp2, body2.clone(), PositionWrite::Keep, own2, t_re),
+        IdemOutcome::Miss
+    );
+    mem.erase_seat_runs("t-reuse", "s-reuse")
+        .expect("erase mem");
+    assert_eq!(mem.head(&root2), Ok(None));
+    assert_eq!(mem.lookup(&key, &fp2, t_re + 1), IdemOutcome::Miss);
+
+    // 2. RedisIdempotencyStore (MockRedis)
+    let mock = MockRedis::start().expect("mock");
+    let prefix = unique_prefix();
+    let stores = replica(&mock.url(), &prefix);
+    assert_eq!(
+        stores
+            .idempotency
+            .head_start_for_seat(&root1, "tok1", 100, own1),
+        Ok(true)
+    );
+    assert_eq!(
+        stores.idempotency.store_at_for_seat(
+            key,
+            fp1,
+            body1.clone(),
+            PositionWrite::Keep,
+            own1,
+            100,
+        ),
+        IdemOutcome::Miss
+    );
+    assert_eq!(
+        stores.idempotency.lookup(&key, &fp1, 100),
+        IdemOutcome::Hit(body1.clone())
+    );
+    // Request-id entry must NOT create a separate scope_owner key.
+    let cid_owner_key = format!("{prefix}:scope_owner:{{{}}}", hex::encode(cid_scope));
+    assert!(
+        !mock.key_names().contains(&cid_owner_key),
+        "request-id entry must not create a long-lived scope_owner key"
+    );
+
+    // Simulate 15-minute expiry of the cached request-id entry.
+    let idem_key = format!("{prefix}:idem:{{{}}}:start:0", hex::encode(cid_scope));
+    mock.expire_now(&idem_key);
+
+    // Reusing the same request-id for root2 succeeds with no 503.
+    assert_eq!(
+        stores
+            .idempotency
+            .head_start_for_seat(&root2, "tok2", 200, own2),
+        Ok(true)
+    );
+    assert_eq!(
+        stores.idempotency.store_at_for_seat(
+            key,
+            fp2,
+            body2.clone(),
+            PositionWrite::Keep,
+            own2,
+            200,
+        ),
+        IdemOutcome::Miss
+    );
+    assert_eq!(
+        stores.idempotency.lookup(&key, &fp2, 200),
+        IdemOutcome::Hit(body2.clone())
+    );
+
+    // Closing root1 leaves root2's cached answer intact and does not alter its TTL.
+    assert_eq!(stores.idempotency.close_root(own1, 300), Ok(()));
+    assert_eq!(
+        stores.idempotency.lookup(&key, &fp2, 300),
+        IdemOutcome::Hit(body2.clone())
+    );
+
+    // Erasing the seat removes both roots and the cached request-id entry.
+    stores
+        .idempotency
+        .erase_seat_runs("t-reuse", "s-reuse")
+        .expect("erase redis");
+    assert_eq!(stores.idempotency.head(&root1), Ok(None));
+    assert_eq!(stores.idempotency.head(&root2), Ok(None));
+    assert_eq!(
+        stores.idempotency.lookup(&key, &fp2, 400),
+        IdemOutcome::Miss
+    );
+    assert!(
+        mock.key_names().is_empty(),
+        "seat erase must remove both roots and the cached request-id entry: {:?}",
+        mock.key_names()
+    );
+}
+
+#[test]
+fn erase_seat_runs_with_501_scope_owners_survives_failures_at_every_stage() {
+    use tamma_brain_core::store::RunOwner;
+
+    let mock = MockRedis::start().expect("mock");
+    let prefix = unique_prefix();
+    let stores = replica(&mock.url(), &prefix);
+    let root: [u8; 16] = rand::random();
+    let own_root = RunOwner {
+        tenant: "t-501",
+        seat: "s-501",
+        root_scope: root,
+        is_root: true,
+    };
+    let own_child = RunOwner {
+        tenant: "t-501",
+        seat: "s-501",
+        root_scope: root,
+        is_root: false,
+    };
+
+    assert_eq!(
+        stores
+            .idempotency
+            .head_start_for_seat(&root, "root-tok", 100, own_root),
+        Ok(true)
+    );
+    for i in 0..501u32 {
+        let mut child = [0u8; 16];
+        child[..4].copy_from_slice(&i.to_be_bytes());
+        child[4..].copy_from_slice(&root[4..]);
+        child[15] ^= 0x55;
+        assert_eq!(
+            stores
+                .idempotency
+                .head_note_for_seat(&child, &format!("child-{i}"), 100, own_child),
+            Ok(true)
+        );
+    }
+
+    let owner_count = || {
+        mock.key_names()
+            .iter()
+            .filter(|k| k.contains(":scope_owner:"))
+            .count()
+    };
+    let head_count = || {
+        mock.key_names()
+            .iter()
+            .filter(|k| k.contains(":head:"))
+            .count()
+    };
+    assert_eq!(owner_count(), 501);
+    assert_eq!(head_count(), 502);
+
+    // Stage 1 failure: after SMEMBERS seat_runs, SMEMBERS seat_open, SMEMBERS root_keys,
+    // initial NOSCRIPT + SCRIPT LOAD for erase_chunk, and the first Phase 1 chunk
+    // (500 non-owner keys), fail on the second Phase 1 chunk (7th command).
+    mock.fail_after_commands(7);
+    assert!(stores
+        .idempotency
+        .erase_seat_runs("t-501", "s-501")
+        .is_err());
+    mock.set_failing(false);
+    // 500 non-owner keys gone, 2 left; all 501 scope_owner keys still present.
+    assert_eq!(head_count(), 2);
+    assert_eq!(owner_count(), 501);
+
+    // Stage 2 failure: retry finishes remaining Phase 1 non-owner chunk, then fails
+    // before Phase 2 deletes any scope_owner keys (5th command).
+    mock.fail_after_commands(5);
+    assert!(stores
+        .idempotency
+        .erase_seat_runs("t-501", "s-501")
+        .is_err());
+    mock.set_failing(false);
+    assert_eq!(head_count(), 0);
+    assert_eq!(owner_count(), 501);
+
+    // Stage 3 failure: retry runs Phase 2 (deletes 1 excess scope_owner key, leaving
+    // 500 for erase_root), then fails on Phase 3 (erase_root, 5th command).
+    mock.fail_after_commands(5);
+    assert!(stores
+        .idempotency
+        .erase_seat_runs("t-501", "s-501")
+        .is_err());
+    mock.set_failing(false);
+    assert_eq!(head_count(), 0);
+    assert_eq!(owner_count(), 500);
+
+    // Final retry completes and leaves nothing behind.
+    stores
+        .idempotency
+        .erase_seat_runs("t-501", "s-501")
+        .expect("final erase retry");
+    assert!(
+        mock.key_names().is_empty(),
+        "all keys must be removed after final retry: {:?}",
+        mock.key_names()
+    );
 }

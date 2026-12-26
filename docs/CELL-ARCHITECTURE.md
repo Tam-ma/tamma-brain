@@ -339,9 +339,9 @@ never leave the gateway.
   `events` and does not retry. From engine 21 the cell says such an ending is its own
   (`ended_by_cell`), and the resume gets it. A resume with a wait's token gets the
   record when there is one. With none, the cell is asked: an ending it flags with
-  `ended_by_cell` is sealed and answered, and explicit `404 unknown_instance` or
-  `409 instance_finished` responses from the cell are propagated directly (closing the root,
-  with the 7-day retention counted from the moment the gateway learns of the end). Every other
+  `ended_by_cell` is sealed and answered. A 404 leaves the root open. A 409
+  instance_finished or a terminal directive for the root starts seven-day retention.
+  An unflagged ending creates no additional proof. Every other
   answer (`not_resumable` for an open wait, an unflagged ending of an older cell, but not
   `run_unreadable` or `needs_newer_cell`, which the client gets by name), and a cell that
   cannot be reached or whose answer cannot be read, keeps the `409` ("supply wait_id and
@@ -1361,7 +1361,8 @@ On the gateway it:
   via `CLIENT ID` and `CLIENT LIST` on the same connection that no other Redis
   client is connected and exits non-zero unless the remaining count is zero),
   verify the count is zero, then start the gateway. Running old and new gateway
-  versions side by side is not supported. Closing a root whose `root_keys` index
+  versions side by side is not supported. After going back to an older gateway,
+  v9 tokens are refused with 401; the app continues by run id. Closing a root whose `root_keys` index
   is absent or already expired is a no-op (it never creates an index). If a root
   index ever contains an unexpected member, a key whose scope does not belong to
   that root, or a wrong key type, root close and seat erasure fail closed (`503`);

@@ -333,6 +333,25 @@ pub trait IdempotencyStore: Send + Sync {
     ) -> Result<Option<Arc<[u8]>>, StoreUnavailable> {
         self.claim_terminal(scope, record).map(Some)
     }
+    /// Atomically claims the terminal record, closes the root (if root), and
+    /// optionally records `cancel_meta` in the same operation (even if another
+    /// request already won the terminal proof).
+    fn claim_terminal_with_cancel_meta(
+        &self,
+        scope: &[u8; 16],
+        record: Arc<[u8]>,
+        cancel_meta: Option<Arc<[u8]>>,
+        owner: RunOwner<'_>,
+        now_ms: u64,
+    ) -> Result<Option<Arc<[u8]>>, StoreUnavailable> {
+        let won = self.claim_terminal_for_seat(scope, record, owner, now_ms)?;
+        if won.is_some() {
+            if let Some(meta) = cancel_meta {
+                self.close_root_with_cancel_meta(owner, meta, now_ms)?;
+            }
+        }
+        Ok(won)
+    }
     /// Reads the run's head and terminal record together atomically.
     fn head_and_terminal(&self, scope: &[u8; 16]) -> Result<HeadAndTerminal, StoreUnavailable> {
         Ok((self.head(scope)?, self.terminal(scope).ok().flatten()))
@@ -467,6 +486,10 @@ struct Cached {
     fingerprint: [u8; 32],
     body: Arc<[u8]>,
     expires_at_ms: u64,
+    /// Owning root scope when written through a seat-indexed path, so reusing
+    /// a `client_request_id` after TTL expiry never lets an older root's close,
+    /// expiry, or erase remove the newer root's cached entry.
+    owner_root: Option<[u8; 16]>,
 }
 
 /// A run's high-water mark (with its expiry timestamp), position, terminal
@@ -563,7 +586,9 @@ impl MemState {
         }
         for k in keys {
             if let Some(c) = self.entries.get_mut(&k) {
-                c.expires_at_ms = c.expires_at_ms.min(deadline_ms);
+                if c.owner_root.map_or(true, |r| r == owner.root_scope) {
+                    c.expires_at_ms = c.expires_at_ms.min(deadline_ms);
+                }
             }
         }
     }
@@ -731,6 +756,7 @@ impl InMemoryIdempotencyStore {
                         fingerprint,
                         body,
                         expires_at_ms: exp,
+                        owner_root: owner.map(|o| o.root_scope),
                     },
                 );
                 if let Some(own) = owner {
@@ -792,6 +818,7 @@ impl InMemoryIdempotencyStore {
                     fingerprint,
                     body: body.clone(),
                     expires_at_ms: idem_exp,
+                    owner_root: owner.map(|o| o.root_scope),
                 },
             );
         }
@@ -982,7 +1009,13 @@ impl IdempotencyStore for InMemoryIdempotencyStore {
                     st.runs.remove(&sc);
                 }
                 for key in idx.idem_keys {
-                    st.entries.remove(&key);
+                    if st
+                        .entries
+                        .get(&key)
+                        .is_some_and(|c| c.owner_root.map_or(true, |r| r == *root))
+                    {
+                        st.entries.remove(&key);
+                    }
                 }
             }
         }
@@ -1251,6 +1284,17 @@ impl IdempotencyStore for InMemoryIdempotencyStore {
         owner: RunOwner<'_>,
         now_ms: u64,
     ) -> Result<Option<Arc<[u8]>>, StoreUnavailable> {
+        self.claim_terminal_with_cancel_meta(scope, record, None, owner, now_ms)
+    }
+
+    fn claim_terminal_with_cancel_meta(
+        &self,
+        scope: &[u8; 16],
+        record: Arc<[u8]>,
+        cancel_meta: Option<Arc<[u8]>>,
+        owner: RunOwner<'_>,
+        now_ms: u64,
+    ) -> Result<Option<Arc<[u8]>>, StoreUnavailable> {
         self.observe_now(now_ms);
         let mut st = self.lock_state();
         if self.is_seat_erased(owner.tenant, owner.seat) {
@@ -1263,26 +1307,45 @@ impl IdempotencyStore for InMemoryIdempotencyStore {
             return Ok(None);
         }
         let closed_deadline = idx.closes_at_ms;
-        let run = st.runs.entry(*scope).or_default();
-        if let Some((t, exp)) = &run.terminal {
-            if exp.map_or(true, |e| now_ms < e) {
-                return Ok(Some(t.clone()));
+        let deadline =
+            closed_deadline.unwrap_or_else(|| now_ms.saturating_add(self.terminal_ttl_ms));
+        let existing_term = st
+            .runs
+            .get(scope)
+            .and_then(|r| r.terminal.as_ref())
+            .filter(|(_, exp)| exp.map_or(true, |e| now_ms < e))
+            .map(|(t, _)| t.clone());
+        let won = if let Some(t) = existing_term {
+            t
+        } else {
+            let run = st.runs.entry(*scope).or_default();
+            run.position = None;
+            let term_exp = if owner.is_root {
+                Some(deadline)
+            } else {
+                closed_deadline
+            };
+            if term_exp.map_or(true, |e| e > now_ms) {
+                run.terminal = Some((record.clone(), term_exp));
+                st.index_run(owner, *scope);
+            }
+            record
+        };
+        if let Some(meta) = cancel_meta {
+            let root_run = st.runs.entry(owner.root_scope).or_default();
+            if root_run
+                .cancel_meta
+                .as_ref()
+                .map_or(true, |(_, exp)| exp.is_some_and(|e| now_ms >= e))
+            {
+                root_run.cancel_meta = Some((meta, Some(deadline)));
+                st.index_run(owner, owner.root_scope);
             }
         }
-        run.position = None;
-        let term_exp = if owner.is_root {
-            Some(closed_deadline.unwrap_or_else(|| now_ms.saturating_add(self.terminal_ttl_ms)))
-        } else {
-            closed_deadline
-        };
-        if term_exp.map_or(true, |e| e > now_ms) {
-            run.terminal = Some((record.clone(), term_exp));
-            st.index_run(owner, *scope);
-        }
         if owner.is_root {
-            st.close_root(owner, now_ms, now_ms.saturating_add(self.terminal_ttl_ms));
+            st.close_root(owner, now_ms, deadline);
         }
-        Ok(Some(record))
+        Ok(Some(won))
     }
 
     fn erase_seat_runs(
@@ -1304,7 +1367,12 @@ impl IdempotencyStore for InMemoryIdempotencyStore {
                     }
                 }
                 for key in idx.idem_keys {
-                    if st.entries.remove(&key).is_some() {
+                    if st
+                        .entries
+                        .get(&key)
+                        .is_some_and(|c| c.owner_root.map_or(true, |r| r == root))
+                        && st.entries.remove(&key).is_some()
+                    {
                         report.keys_deleted += 1;
                     }
                 }
@@ -1381,6 +1449,7 @@ impl IdempotencyStore for InMemoryIdempotencyStore {
                     fingerprint: pos.fingerprint,
                     body: pos.body,
                     expires_at_ms: idem_exp,
+                    owner_root: Some(owner.root_scope),
                 },
             );
             let run = st.runs.entry(pos.key.scope).or_default();
