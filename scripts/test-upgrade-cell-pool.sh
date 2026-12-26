@@ -3510,6 +3510,7 @@ CELLS_STARTED=yes
 M7MV
   echo "exited false" > "$stub/u/cell_state.desktop-cell-1"
   echo "exited false" > "$stub/u/cell_state.desktop-cell-2"
+  echo "sha256:stub-sha-m7new02" > "$stub/u/running_img.extra-desktop-cell-1"
   : > "$stub/u/log"
   rc=0; out_m7b="$(run_u op-m7-extra2 upgrade TARGET_IMAGE="ghcr.io/tam-ma/tamma-elsa:sha-m7new02" \
     STUB_UNHEALTHY=1 STUB_SECOND_CID_RUNNING=desktop-cell-1 STUB_SECOND_CID_LATE=1 2>&1)" || rc=$?
