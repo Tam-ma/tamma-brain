@@ -739,6 +739,14 @@ pub const CAPABILITY_APPROVAL_CHANGES: &str = "approval_changes";
 /// the approval is asked again for what comes out of it.
 pub const CHOICE_REQUEST_CHANGES: &str = "request_changes";
 
+/// Client capability declaring that the person can give every option the
+/// waits `review_settle_person`, `stuck` and `round_cap_reached` of
+/// `desktop-coding` and `desktop-debug` list, sent with `answered_by: user`.
+/// The cell reads it at start only; an older cell ignores it. So the gateway
+/// forwards it on a start and on the catalog and does not keep it in the
+/// run token.
+pub const CAPABILITY_SETTLE_CHOICES: &str = "settle_choices";
+
 /// Client capability declaring that the client runs the `accept` stage
 /// itself and reports `acceptance` on its receipt. Body only.
 pub const CAPABILITY_ACCEPTANCE: &str = "acceptance";
@@ -779,6 +787,7 @@ pub const KNOWN_CAPABILITIES: &[&str] = &[
     crate::refusal::CAPABILITY_REFUSAL_FLOWS,
     CAPABILITY_REQUIREMENTS_SETTLED_BY,
     CAPABILITY_APPROVAL_CHANGES,
+    CAPABILITY_SETTLE_CHOICES,
     CAPABILITY_ACCEPTANCE,
     CAPABILITY_FILE_ISSUE,
     CAPABILITY_FULL_V3,
@@ -1083,6 +1092,7 @@ const HEADER_NEGOTIABLE_CAPABILITIES: &[&str] = &[
     crate::refusal::CAPABILITY_REFUSAL_FLOWS,
     CAPABILITY_REQUIREMENTS_SETTLED_BY,
     CAPABILITY_APPROVAL_CHANGES,
+    CAPABILITY_SETTLE_CHOICES,
 ];
 
 /// Maximum raw byte length of [`CLIENT_CAPABILITIES_HEADER`] accepted before parsing.
