@@ -11,10 +11,11 @@ set -euo pipefail
 cd "$(dirname "$0")/../.."
 REPO_ROOT="$PWD"
 
-: "${ELSA_RELEASED_DIR:?ELSA_RELEASED_DIR is required}"
+: "${ELSA_LIVE_DIR:?ELSA_LIVE_DIR is required}"
+: "${ELSA_NEXT_DIR:?ELSA_NEXT_DIR is required}"
 
 OLD_TAG="sha-c9dc5e4"
-NEW_TAG="sha-c9dc5e40"
+NEW_TAG="sha-6ddd6c0"
 IMAGE_REPO="tamma-elsa"
 OLD_IMAGE="${IMAGE_REPO}:${OLD_TAG}"
 NEW_IMAGE="${IMAGE_REPO}:${NEW_TAG}"
@@ -98,9 +99,15 @@ chmod -R a+rX "$STORE_DIR"
 
 docker build -q -t "$OLD_IMAGE" \
   --build-arg "BRAIN_FLOWS_TEST_STORE_KEY=${store_key}" \
-  -f "${ELSA_RELEASED_DIR}/apps/tamma-elsa/src/Tamma.ElsaServer/Dockerfile" \
-  "${ELSA_RELEASED_DIR}/apps/tamma-elsa"
-docker tag "$OLD_IMAGE" "$NEW_IMAGE"
+  -f "${ELSA_LIVE_DIR}/apps/tamma-elsa/src/Tamma.ElsaServer/Dockerfile" \
+  "${ELSA_LIVE_DIR}/apps/tamma-elsa"
+docker build -q -t "$NEW_IMAGE" \
+  --build-arg "BRAIN_FLOWS_TEST_STORE_KEY=${store_key}" \
+  -f "${ELSA_NEXT_DIR}/apps/tamma-elsa/src/Tamma.ElsaServer/Dockerfile" \
+  "${ELSA_NEXT_DIR}/apps/tamma-elsa"
+old_img_id="$(docker image inspect --format '{{.Id}}' "$OLD_IMAGE")"
+new_img_id="$(docker image inspect --format '{{.Id}}' "$NEW_IMAGE")"
+[ "$old_img_id" != "$new_img_id" ] || { echo "::error::OLD_IMAGE and NEW_IMAGE must be distinct builds" >&2; exit 1; }
 
 git fetch -q --depth=1 origin main 2>/dev/null || true
 if git cat-file -e origin/main:deploy/docker-compose.cells.yml 2>/dev/null; then
@@ -230,7 +237,7 @@ run_wrapper() {
     EXTRA_COMPOSE_FILES="$EXTRA_FILES" \
     STUCK_RUNS_SCRIPT="${WORK_DIR}/stuck-runs.sh" \
     MIN_FREE_MIB=1 \
-    DRAIN_WAIT=2 \
+    DRAIN_WAIT="${DRAIN_WAIT:-10}" \
     WAIT_TIMEOUT=180 \
     "$@" \
     bash deploy/hetzner/invoke-pool-move.sh \
@@ -259,7 +266,7 @@ kill_pg_at() {
     EXTRA_COMPOSE_FILES="$EXTRA_FILES" \
     STUCK_RUNS_SCRIPT="${WORK_DIR}/stuck-runs.sh" \
     MIN_FREE_MIB=1 \
-    DRAIN_WAIT=2 \
+    DRAIN_WAIT="${DRAIN_WAIT:-10}" \
     WAIT_TIMEOUT=180 \
     TEST_KILL_AT="$point" \
     TEST_KILL_MARKER="$marker" \
@@ -278,6 +285,10 @@ kill_pg_at() {
   if [ "$reached" -ne 1 ]; then
     wait "$pgid" 2>/dev/null || true
     echo "::error::wrapper never reached kill point '${point}'" >&2
+    if [ -f "${WORK_DIR}/bg-${point}.log" ]; then
+      echo "--- last 40 lines of move output (${point}) ---" >&2
+      tail -n 40 "${WORK_DIR}/bg-${point}.log" >&2 || true
+    fi
     exit 1
   fi
 
@@ -359,16 +370,17 @@ kill_pg_at "after_pin" "$OP_UPG" upgrade "$NEW_TAG"
 [ -f "${STATE_DIR}/pin-desktop.env" ] || { echo "::error::pin file missing at after_pin" >&2; exit 1; }
 section_done "3d. kill #4 after_pin: PGID & lock gone, pin present, SaaS OK"
 
+kill_pg_at "after_one_registered" "$OP_UPG" upgrade "$NEW_TAG"
+# Round 6 Point 2: desktop killed after 1 cell registered -> saas MUST refuse!
+rc=0; saas_early="$(MOVE_POOL=saas run_wrapper "rehearsal-saas-early" upgrade "$NEW_TAG" 0 2>&1)" || rc=$?
+if [ "$rc" -eq 0 ] || ! grep -q "was not closed" <<<"$saas_early"; then
+  echo "::error::saas move started while desktop was unfinished (1 cell registered)!" >&2; exit 1
+fi
+section_done "3d2. kill after_one_registered on desktop: saas move refused while desktop unfinished"
+
 kill_pg_at "before_final_line" "$OP_UPG" upgrade "$NEW_TAG"
 [ ! -f "${STATE_DIR}/move-desktop.env" ] && [ -f "${STATE_DIR}/done-desktop.env" ] \
   || { echo "::error::expected done-desktop.env after before_final_line kill" >&2; exit 1; }
-
-# Save pre-move backup copy outside STATE_DIR so later drills don't prune it before restore.
-# shellcheck disable=SC1091
-FIRST_BACKUP="$(. "${STATE_DIR}/done-desktop.env" && printf '%s' "$BACKUP_FILE")"
-[ -f "$FIRST_BACKUP" ] || { echo "::error::backup missing in done-desktop.env" >&2; exit 1; }
-SAVED_PRE_MOVE_BACKUP="${WORK_DIR}/saved-pre-move.pgdump.gz"
-cp "$FIRST_BACKUP" "$SAVED_PRE_MOVE_BACKUP"
 
 # Re-run with the SAME OP_ID: done file prints final line and does nothing!
 idem_out="$(run_wrapper "$OP_UPG" upgrade "$NEW_TAG" 0 2>&1)"
@@ -411,7 +423,67 @@ SAVED_ELSA_TAG_DESKTOP="$NEW_TAG" SAVED_ELSA_TAG_SAAS="$OLD_TAG" \
 [ -f "${WORK_DIR}/pool-desktop.env" ] || { echo "::error::pool-desktop.env disappeared" >&2; exit 1; }
 section_done "4. pin kept on one-off tag, protected old tag & cleared when saved var matched"
 
-# 5. Failure drills: other-pool-closed refusal, unclean stop, stuck-runs reopen + missing script, backup retention.
+# 5. Restore kill drills using the REAL done-desktop.env created by Section 3 (NEVER hand-crafted!):
+#    between_drop_and_create -> during_load -> after_one_started (marker row!) ->
+#    after_pin (marker row!) -> after_one_registered (stop cell-2, verify marker survived!)
+OP_REST="rehearsal-rest-1"
+kill_pg_at "between_drop_and_create" "$OP_REST" restore ""
+section_done "5a. kill #6 between_drop_and_create: PGID & lock gone, SaaS OK"
+
+kill_pg_at "during_load" "$OP_REST" restore ""
+rc=0; bad_upg="$(run_wrapper "rehearsal-upg-mid-restore" upgrade "$NEW_TAG" 0 2>&1)" || rc=$?
+if [ "$rc" -eq 0 ] || ! grep -q "db_unfinished" <<<"$bad_upg"; then
+  echo "::error::upgrade was allowed after interrupted pg_restore!" >&2; exit 1
+fi
+section_done "5b. kill #7 during_load (live pg_restore killed): PGID & lock gone, upgrade refused, SaaS OK"
+
+# Round 6 Point 1: kill restore at after_one_started AND after_pin; plant a marker row in elsa
+# after_one_started and prove it SURVIVES both repeated restores (PHASE=db_done never re-drops DB!).
+kill_pg_at "after_one_started" "$OP_REST" restore ""
+dc exec -T elsa-desktop-db psql -X -q -v ON_ERROR_STOP=1 -U elsa -d elsa \
+  -c 'CREATE TABLE _restore_marker (v int); INSERT INTO _restore_marker VALUES (42);' >/dev/null
+kill_pg_at "after_pin" "$OP_REST" restore ""
+m1="$(dc exec -T elsa-desktop-db psql -X -q -t -A -U elsa -d elsa -c 'SELECT v FROM _restore_marker;')"
+[ "$m1" = "42" ] || { echo "::error::repeated restore after after_one_started dropped DB and lost marker!" >&2; exit 1; }
+section_done "5c. Round 6 Point 1 kills (after_one_started + after_pin): PHASE=db_done preserved marker row"
+
+kill_pg_at "after_one_registered" "$OP_REST" restore ""
+rc=0; run_wrapper "rehearsal-reopen-refuse" reset_empty "$NEW_TAG" 0 >/dev/null 2>&1 || rc=$?
+[ "$rc" -ne 0 ] || { echo "::error::reset_empty was allowed once phase=reopening was set" >&2; exit 1; }
+dc stop -t 10 desktop-cell-2 >/dev/null
+rest_out="$(run_wrapper "$OP_REST" restore "" 0 2>&1)"
+grep -q "^POOL_MOVE_DONE action=restore pool=desktop tag=${OLD_TAG}$" <<<"$rest_out" \
+  || { echo "::error::restore did not finish after after_one_registered kill" >&2; exit 1; }
+m2="$(dc exec -T elsa-desktop-db psql -X -q -t -A -U elsa -d elsa -c 'SELECT v FROM _restore_marker;')"
+[ "$m2" = "42" ] || { echo "::error::repeated restore after after_pin/after_one_registered wiped DB!" >&2; exit 1; }
+check_resume_env desktop-cell-1 ""
+check_resume_env desktop-cell-2 ""
+python3 tests/cell-upgrade/driver.py verify-reopened "$GATEWAY_URL" "$KEY_DIR" "$RUNS_JSON" after-restore
+python3 tests/cell-upgrade/driver.py check-saas      "$GATEWAY_URL" "$KEY_DIR" "$RUNS_JSON"
+section_done "5d. restore finished on real backup from done-desktop.env: marker survived, switch unset, saved runs advanced on ${OLD_TAG}"
+
+# 6. Clean uninterrupted Desktop upgrade (OLD -> NEW) and Desktop restore (NEW -> OLD),
+#    using the real 10s drain, measuring per-phase & total downtime on one line.
+extract_timing() {
+  local pool="$1" action="$2" out="$3" line
+  line="$(grep -m1 -E "^>>> \[${pool}\] pool closed duration \(${action}\): [0-9]+s \(drain=[0-9]+s stop=[0-9]+s backup=[0-9]+s check=[0-9]+s db=[0-9]+s start_health=[0-9]+s stuck=[0-9]+s reopen=[0-9]+s\)$" <<<"$out" || true)"
+  [ -n "$line" ] || { echo "::error::missing per-phase closed duration line for ${pool} ${action}" >&2; exit 1; }
+  echo "$line"
+}
+total_of() { sed -nE 's/^>>> \[[^]]+\] pool closed duration \([^)]+\): ([0-9]+)s .*/\1/p' <<<"$1"; }
+
+desk_upg_out="$(run_wrapper "rehearsal-time-desk-upg" upgrade "$NEW_TAG" 0 2>&1)"
+desk_upg_line="$(extract_timing desktop upgrade "$desk_upg_out")"
+echo "$desk_upg_line"
+desk_rest_out="$(run_wrapper "rehearsal-time-desk-rest" restore "" 0 2>&1)"
+desk_rest_line="$(extract_timing desktop restore "$desk_rest_out")"
+echo "$desk_rest_line"
+echo "DOWNTIME_SUMMARY pool=desktop upgrade=$(total_of "$desk_upg_line")s restore=$(total_of "$desk_rest_line")s"
+# Upgrade desktop back onto NEW_TAG so desktop is finished on NEW_TAG before SaaS drills.
+run_wrapper "rehearsal-desk-final-upg" upgrade "$NEW_TAG" 0 >/dev/null
+section_done "6. clean desktop upgrade (${OLD_TAG}->${NEW_TAG}) & restore timings with 10s drain"
+
+# 7. Failure drills + unexpected unfinished runs drills (Desktop & SaaS) + clean SaaS timings.
 for c in saas-cell-1 saas-cell-2; do
   printf 'header = "Authorization: Bearer %s"\n' "$ADMIN_TOK" \
     | curl -fsS -K - -X POST "${GATEWAY_URL}/v1/admin/cells/offline" -H 'content-type: application/json' --data-binary "{\"cell_id\":\"${c}\"}" >/dev/null
@@ -451,12 +523,9 @@ miss_out="$(run_wrapper "rehearsal-nostuck" upgrade "$NEW_TAG" 0 STUCK_RUNS_SCRI
 grep -q '^stuck runs: desktop unknown$' <<<"$miss_out" || { echo "::error::missing script did not report unknown" >&2; exit 1; }
 [ "$(find "$STATE_DIR" -maxdepth 1 -name 'elsa-desktop-*.pgdump.gz' | wc -l | tr -d ' ')" -le 2 ] \
   || { echo "::error::backup retention kept >2 backups" >&2; exit 1; }
-section_done "5. other-pool-closed refusal, unclean-stop, stuck-runs some/unknown, backup retention <=2"
+section_done "7a. other-pool-closed refusal, unclean-stop, stuck-runs some/unknown, backup retention <=2"
 
-# 5b. Unexpected unfinished runs drills while stopped:
-#     (a) non-Brain legacy workflow (create-issues) stops upgrade, keeps backup, no names/IDs leaked
-#     (b) switched-off Brain flow (research) as child under an unfinished enabled parent stops upgrade;
-#         re-running with ACCEPT_UNEXPECTED_RUNS=1 continues and reopens!
+# 7b. Unexpected unfinished runs on Desktop: (a) create-issues, (b) switched-off research child.
 dc exec -T elsa-desktop-db psql -X -q -v ON_ERROR_STOP=1 -U elsa -d elsa <<'SQL'
 CREATE TEMP TABLE _tpl AS SELECT * FROM "Elsa"."WorkflowInstances" WHERE "Status" = 'Running' LIMIT 1;
 UPDATE _tpl SET "Id" = 'drill-nonbrain-1', "DefinitionId" = 'create-issues', "Status" = 'Running', "SubStatus" = 'Suspended', "ParentWorkflowInstanceId" = NULL;
@@ -471,7 +540,6 @@ fi
 if grep -qE 'create-issues|drill-nonbrain-1' <<<"$unexp_a"; then
   echo "::error::public log leaked non-brain workflow name or run ID" >&2; exit 1
 fi
-# Replace non-brain row with switched-off child ('research') under an unfinished enabled parent!
 dc exec -T elsa-desktop-db psql -X -q -v ON_ERROR_STOP=1 -U elsa -d elsa <<'SQL'
 DELETE FROM "Elsa"."WorkflowInstances" WHERE "Id" = 'drill-nonbrain-1';
 CREATE TEMP TABLE _tpl AS SELECT * FROM "Elsa"."WorkflowInstances" WHERE "Status" = 'Running' AND "ParentWorkflowInstanceId" IS NULL LIMIT 1;
@@ -491,22 +559,9 @@ grep -q "^POOL_MOVE_DONE action=upgrade pool=desktop tag=${NEW_TAG}$" <<<"$unexp
   || { echo "::error::explicit ACCEPT_UNEXPECTED_RUNS=1 did not complete upgrade" >&2; exit 1; }
 dc exec -T elsa-desktop-db psql -X -q -v ON_ERROR_STOP=1 -U elsa -d elsa \
   -c "DELETE FROM \"Elsa\".\"WorkflowInstances\" WHERE \"Id\" = 'drill-disabled-child-1';" >/dev/null
-section_done "5b. unexpected unfinished runs: (a) non-brain & (b) switched-off child stopped move, explicit accept continued"
+section_done "7b. desktop unexpected runs: (a) non-brain & (b) switched-off child stopped move, explicit accept continued"
 
-# 5c. Clean uninterrupted timing measurements (upgrade + restore) for BOTH desktop and saas pools,
-#     plus saas pool (a) drill with an unfinished timer-started `hourly-analytics-rollup` workflow!
-check_timing_line() {
-  local pool="$1" action="$2" out="$3" line
-  line="$(grep -m1 -E "^>>> \[${pool}\] pool closed duration \(${action}\): [0-9]+s \(drain=[0-9]+s stop=[0-9]+s backup=[0-9]+s check=[0-9]+s db=[0-9]+s start_health=[0-9]+s reopen=[0-9]+s\)$" <<<"$out" || true)"
-  [ -n "$line" ] || { echo "::error::missing per-phase closed duration line for ${pool} ${action}" >&2; exit 1; }
-  echo "$line"
-}
-desk_upg_t="$(run_wrapper "rehearsal-time-desk-upg" upgrade "$NEW_TAG" 0 2>&1)"
-check_timing_line desktop upgrade "$desk_upg_t"
-desk_rest_t="$(run_wrapper "rehearsal-time-desk-rest" restore "" 0 2>&1)"
-check_timing_line desktop restore "$desk_rest_t"
-
-# SaaS pool: plant unfinished `hourly-analytics-rollup` -> must report non-brain=some & stop!
+# 7c. SaaS pool: (a) hourly-analytics-rollup blocked, then clean SaaS upgrade (OLD->NEW) & restore (NEW->OLD) with 10s drain!
 dc exec -T elsa-saas-db psql -X -q -v ON_ERROR_STOP=1 -U elsa -d elsa <<'SQL'
 CREATE TEMP TABLE _tpl AS SELECT * FROM "Elsa"."WorkflowInstances" LIMIT 1;
 UPDATE _tpl SET "Id" = 'drill-saas-analytics-1', "DefinitionId" = 'hourly-analytics-rollup', "Status" = 'Running', "SubStatus" = 'Suspended', "ParentWorkflowInstanceId" = NULL;
@@ -520,71 +575,28 @@ fi
 if grep -qE 'hourly-analytics-rollup|drill-saas-analytics-1' <<<"$saas_unexp"; then
   echo "::error::public log leaked saas analytics workflow name or run ID" >&2; exit 1
 fi
-# Clean up the synthetic row, finish saas upgrade & restore cleanly, and print per-phase timings for both!
 dc exec -T elsa-saas-db psql -X -q -v ON_ERROR_STOP=1 -U elsa -d elsa \
   -c "DELETE FROM \"Elsa\".\"WorkflowInstances\" WHERE \"Id\" = 'drill-saas-analytics-1';" >/dev/null
 MOVE_POOL=saas run_wrapper "rehearsal-saas-unexp" upgrade "$NEW_TAG" 0 >/dev/null
-saas_upg_t="$(MOVE_POOL=saas run_wrapper "rehearsal-time-saas-upg" upgrade "$NEW_TAG" 0 2>&1)"
-check_timing_line saas upgrade "$saas_upg_t"
-saas_rest_t="$(MOVE_POOL=saas run_wrapper "rehearsal-time-saas-rest" restore "" 0 2>&1)"
-check_timing_line saas restore "$saas_rest_t"
+# Restore back to OLD_TAG first so the timed SaaS upgrade runs cleanly from OLD_TAG -> NEW_TAG!
+MOVE_POOL=saas run_wrapper "rehearsal-saas-back-old" restore "" 0 >/dev/null
+saas_upg_out="$(MOVE_POOL=saas run_wrapper "rehearsal-time-saas-upg" upgrade "$NEW_TAG" 0 2>&1)"
+saas_upg_line="$(extract_timing saas upgrade "$saas_upg_out")"
+echo "$saas_upg_line"
+saas_rest_out="$(MOVE_POOL=saas run_wrapper "rehearsal-time-saas-rest" restore "" 0 2>&1)"
+saas_rest_line="$(extract_timing saas restore "$saas_rest_out")"
+echo "$saas_rest_line"
+echo "DOWNTIME_SUMMARY pool=saas upgrade=$(total_of "$saas_upg_line")s restore=$(total_of "$saas_rest_line")s"
 python3 tests/cell-upgrade/driver.py check-saas "$GATEWAY_URL" "$KEY_DIR" "$RUNS_JSON"
-section_done "5c. saas hourly-analytics-rollup blocked as (a), per-phase closed durations printed for desktop & saas (upgrade + restore)"
+section_done "7c. saas hourly-analytics-rollup blocked as (a), clean saas upgrade & restore timings printed"
 
-# 6. Restore kill drills 6..8 (NO image tag typed in!):
-#    between_drop_and_create -> during_load -> after_one_registered (prove PHASE=reopening skips step 5!)
-cat > "${STATE_DIR}/done-desktop.env" <<DONE
-OP_ID=rehearsal-pre-restore
-MOVE_ACTION=upgrade
-OLD_IMAGE=${OLD_IMAGE}
-NEW_IMAGE=${NEW_IMAGE}
-OLD_RESUME=''
-NEW_RESUME=true
-BACKUP_FILE=${SAVED_PRE_MOVE_BACKUP}
-BACKUP_SHA256=$(sha256sum "$SAVED_PRE_MOVE_BACKUP" | cut -d' ' -f1)
-PHASE=reopening
-CLOSED_AT=0
-DONE
-chmod 600 "${STATE_DIR}/done-desktop.env"
-
-OP_REST="rehearsal-rest-1"
-kill_pg_at "between_drop_and_create" "$OP_REST" restore ""
-section_done "6a. kill #6 between_drop_and_create: PGID & lock gone, SaaS OK"
-
-kill_pg_at "during_load" "$OP_REST" restore ""
-# Point 2 live test: pg_restore interrupted mid-stream leaves DB_STATE=restore;
-# upgrade MUST be refused so cells never reopen on incomplete data!
-rc=0; bad_upg="$(run_wrapper "rehearsal-upg-mid-restore" upgrade "$NEW_TAG" 0 2>&1)" || rc=$?
-if [ "$rc" -eq 0 ] || ! grep -q "db_unfinished" <<<"$bad_upg"; then
-  echo "::error::upgrade was allowed after interrupted pg_restore!" >&2; exit 1
-fi
-section_done "6b. kill #7 during_load (live pg_restore killed): PGID & lock gone, upgrade refused, SaaS OK"
-
-kill_pg_at "after_one_registered" "$OP_REST" restore ""
-# Point 2 & 3 proof during PHASE=reopening:
-# - reset_empty is REFUSED once PHASE=reopening is set
-# - stop desktop-cell-2 so it is missing during reopening (Step 6 MUST start it again!)
-# - plant a sentinel table in restored elsa (Step 5 MUST be skipped so sentinel survives!)
-rc=0; run_wrapper "rehearsal-reopen-refuse" reset_empty "$NEW_TAG" 0 >/dev/null 2>&1 || rc=$?
-[ "$rc" -ne 0 ] || { echo "::error::reset_empty was allowed once phase=reopening was set" >&2; exit 1; }
-dc stop -t 10 desktop-cell-2 >/dev/null
-dc exec -T elsa-desktop-db psql -X -q -v ON_ERROR_STOP=1 -U elsa -d elsa \
-  -c 'CREATE TABLE _reopening_sentinel (v int); INSERT INTO _reopening_sentinel VALUES (1);' >/dev/null
-rest_out="$(run_wrapper "$OP_REST" restore "" 0 2>&1)"
-grep -q "^POOL_MOVE_DONE action=restore pool=desktop tag=${OLD_TAG}$" <<<"$rest_out" \
-  || { echo "::error::restore did not finish after after_one_registered kill" >&2; exit 1; }
-sentinel="$(dc exec -T elsa-desktop-db psql -X -q -t -A -U elsa -d elsa -c 'SELECT v FROM _reopening_sentinel;')"
-[ "$sentinel" = "1" ] || { echo "::error::PHASE=reopening re-ran step 5 and wiped DB!" >&2; exit 1; }
-check_resume_env desktop-cell-1 ""
-check_resume_env desktop-cell-2 ""
-python3 tests/cell-upgrade/driver.py verify-reopened "$GATEWAY_URL" "$KEY_DIR" "$RUNS_JSON" after-restore
-python3 tests/cell-upgrade/driver.py check-saas      "$GATEWAY_URL" "$KEY_DIR" "$RUNS_JSON"
-section_done "6c. kill #8 after_one_registered: PHASE=reopening preserved DB, switch unset, saved runs advanced"
-
-# 7. reset_empty (backs up & verifies first, drops/recreates elsa, reopens) -> 404 old run, fresh run ok!
+# 8. reset_empty onto NEW_TAG (backs up & verifies first, drops/recreates elsa, turns resume switch ON, reopens)
+rm -f "${WORK_DIR}/pool-desktop.env"
 empty_out="$(run_wrapper "rehearsal-empty-1" reset_empty "$NEW_TAG" 0 2>&1)"
 grep -q "^POOL_MOVE_DONE action=reset_empty pool=desktop tag=${NEW_TAG}$" <<<"$empty_out" \
   || { echo "::error::reset_empty did not finish" >&2; exit 1; }
+check_resume_env desktop-cell-1 "true"
+check_resume_env desktop-cell-2 "true"
 python3 tests/cell-upgrade/driver.py verify-empty "$GATEWAY_URL" "$KEY_DIR" "$RUNS_JSON"
 python3 tests/cell-upgrade/driver.py check-saas   "$GATEWAY_URL" "$KEY_DIR" "$RUNS_JSON"
-section_done "7. reset_empty backed up, recreated elsa, 404 old run, fresh run ok, SaaS ok"
+section_done "8. reset_empty backed up, recreated elsa, switch=true, 404 old run, fresh run ok, SaaS ok"

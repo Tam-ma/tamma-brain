@@ -60,9 +60,11 @@ relay_kid="$(get_env "FLOWS_${pool_upper}_RELAY_KEY_ID")"
 relay_key="$(get_env "FLOWS_${pool_upper}_RELAY_KEY")"
 
 ask_db() {
+  local dc=(docker compose)
+  if [ -n "${COMPOSE_PROJECT_NAME:-}" ]; then dc+=(-p "$COMPOSE_PROJECT_NAME"); fi
   # shellcheck disable=SC2016 # container expands POSTGRES_USER and POSTGRES_DB
   printf '%s\n' "$1" | timeout --kill-after="$kill_after" "$limit" \
-    docker compose -f "$compose_file" exec -T \
+    "${dc[@]}" -f "$compose_file" exec -T \
     -e PGOPTIONS='-c default_transaction_read_only=on -c statement_timeout=15000' \
     "elsa-${pool}-db" sh -c 'exec psql -X -q -v ON_ERROR_STOP=1 -t -A -U "$POSTGRES_USER" -d "$POSTGRES_DB"' \
     2>/dev/null 9>&-

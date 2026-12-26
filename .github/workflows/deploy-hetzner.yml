@@ -831,20 +831,6 @@ jobs:
             echo "stuck runs: saas unknown"
           fi
 
-          # Read-only check per pool for stuck runs (saved state waits on a
-          # client bookmark whose row in Elsa.Bookmarks is missing and nothing
-          # is executing). Prints only none|some|unknown to public CI logs;
-          # exact counts are kept in a 0600 file on the server. Never fails
-          # the deploy.
-          if [ "$STUCK_RUNS_UPLOADED" = 1 ]; then
-            timeout --kill-after=5s 90s ssh "${SSH_OPTS[@]}" "$TARGET" \
-              "cd /opt/tamma-brain/deploy && bash stuck-runs.sh docker-compose.cells.yml desktop saas </dev/null" \
-              || { echo "stuck runs: desktop unknown"; echo "stuck runs: saas unknown"; }
-          else
-            echo "stuck runs: desktop unknown"
-            echo "stuck runs: saas unknown"
-          fi
-
           # Every cell is healthy with the key: make it current and drop the old.
           # Never retire a relay key while any pool was left out of this deploy.
           if [ -n "$RELAY_DIR" ] && [ -z "${RELAY_SKIPPED:-}" ] && [ -z "${POOLS_SKIPPED:-}" ]; then
