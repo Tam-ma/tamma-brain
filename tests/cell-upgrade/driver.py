@@ -701,12 +701,41 @@ def cmd_verify_empty(gateway_url: str, key_dir: Path, state_path: Path) -> None:
     assert_ok("[reset_empty] fresh step", st, body)
     if body["decision"]["kind"] != "execute":
         raise RuntimeError(f"[reset_empty] fresh run did not advance, got {err_code(body)}")
+    state["post_empty_run"] = {
+        "run_id": cur["run_id"],
+        "run_token": body["run_token"],
+        "step_seq": body["decision"]["body"]["step_seq"],
+        "stage_id": body["decision"]["body"]["stage_id"],
+    }
+    state_path.write_text(json.dumps(state), encoding="utf-8")
+    os.chmod(state_path, 0o600)
     print(f">>> [reset_empty] Fresh run started and advanced -> {body['decision']['body']['stage_id']}")
+
+
+def cmd_verify_post_empty_survived(gateway_url: str, key_dir: Path, state_path: Path) -> None:
+    """Verify the run started after reset_empty B is still alive after stale retry A was refused."""
+    state = json.loads(state_path.read_text(encoding="utf-8"))
+    pr = state["post_empty_run"]
+    d = build_clients(gateway_url, key_dir)["desktop"]
+    st, _, body = d.request("POST", "/v1/workflows/active", {}, caps=CAP_BY_RUN_ID, retries=3)
+    assert_ok("[stale-retry] /v1/workflows/active", st, body)
+    active_ids = {r.get("run_id") for r in body.get("runs", []) if isinstance(r, dict)}
+    if pr["run_id"] not in active_ids:
+        raise RuntimeError("[stale-retry] post-reset run disappeared after stale retry A!")
+    st, _, ev = d.request(
+        "POST",
+        "/v1/workflows/events",
+        {"run_token": pr["run_token"]},
+        caps=CAP_BY_RUN_ID,
+        retries=3,
+    )
+    assert_ok("[stale-retry] /v1/workflows/events", st, ev)
+    print(">>> [stale-retry] Post-reset run survived stale retry A intact (active + events HTTP 200)")
 
 
 def main() -> None:
     if len(sys.argv) < 3:
-        raise SystemExit("usage: driver.py <gen-keys|seed|check-saas|check-closed-pool|check-pool-offline|check-hold-succeeds|verify-reopened|verify-empty> ...")
+        raise SystemExit("usage: driver.py <gen-keys|seed|check-saas|check-closed-pool|check-pool-offline|check-hold-succeeds|verify-reopened|verify-empty|verify-post-empty-survived> ...")
     cmd = sys.argv[1]
     if cmd == "gen-keys":
         cmd_gen_keys(Path(sys.argv[2]))
@@ -724,6 +753,8 @@ def main() -> None:
         cmd_verify_reopened(sys.argv[2], Path(sys.argv[3]), Path(sys.argv[4]), sys.argv[5])
     elif cmd == "verify-empty":
         cmd_verify_empty(sys.argv[2], Path(sys.argv[3]), Path(sys.argv[4]))
+    elif cmd == "verify-post-empty-survived":
+        cmd_verify_post_empty_survived(sys.argv[2], Path(sys.argv[3]), Path(sys.argv[4]))
     else:
         raise SystemExit(f"unknown command: {cmd}")
 

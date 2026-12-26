@@ -47,6 +47,7 @@ UNEXPECTED_RUNS_SCRIPT="${UNEXPECTED_RUNS_SCRIPT:-${COMPOSE_DIR}/unexpected-runs
 mkdir -p "$STATE_DIR" && chmod 700 "$STATE_DIR"
 LOCK_FILE="${STATE_DIR}/deploy.lock"; MOVE_FILE="${STATE_DIR}/move-${POOL}.env"
 DONE_FILE="${STATE_DIR}/done-${POOL}.env"; PIN_FILE="${STATE_DIR}/pin-${POOL}.env"
+OPS_FILE="${STATE_DIR}/ops.log"
 CELLS_FILE="${STATE_DIR}/cells-${POOL}.json"; POOL_ENV_FILE="${COMPOSE_DIR}/pool-${POOL}.env"
 DETAIL_LOG="${STATE_DIR}/detail-${POOL}.log"; : >> "$DETAIL_LOG" && chmod 600 "$DETAIL_LOG"
 
@@ -79,9 +80,53 @@ test_hook() {
 }
 
 atomic_write() {
-  local tmp="${1}.tmp.$$"
-  if printf '%s' "$2" > "$tmp" && chmod 600 "$tmp" && mv "$tmp" "$1"; then return 0; fi
-  rm -f "$tmp"; return 1
+  python3 -c '
+import os, sys
+path, data = sys.argv[1], sys.argv[2].encode("utf-8")
+tmp = f"{path}.tmp.{os.getpid()}"
+fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+try:
+    os.write(fd, data)
+    os.fsync(fd)
+finally:
+    os.close(fd)
+os.replace(tmp, path)
+dfd = os.open(os.path.dirname(path) or ".", os.O_RDONLY)
+try:
+    os.fsync(dfd)
+finally:
+    os.close(dfd)
+' "$1" "$2" 2>>"$DETAIL_LOG"
+}
+
+lookup_op() {
+  if [ ! -f "$OPS_FILE" ]; then return 0; fi
+  awk -v id="$1" '$1 == id { print $2, $3, $4, $5; exit }' "$OPS_FILE" 2>/dev/null || true
+}
+
+record_op() {
+  local id="$1" st="$2" p="$3" act="$4" tag="${5:-unknown}" updated
+  updated="$(python3 -c '
+import os, sys
+path, oid, st, p, act, tag = sys.argv[1:7]
+lines = []
+if os.path.exists(path):
+    with open(path, encoding="utf-8") as fh:
+        lines = [ln.rstrip("\n") for ln in fh if ln.strip() and ln.split(" ", 1)[0] != oid]
+lines.append(f"{oid} {st} {p} {act} {tag}")
+sys.stdout.write("\n".join(lines) + "\n")
+' "$OPS_FILE" "$id" "$st" "$p" "$act" "$tag")" || fail_stop "write_ops_file" "Could not format operation ledger."
+  atomic_write "$OPS_FILE" "$updated" || fail_stop "write_ops_file" "Could not durably write operation ledger on disk."
+}
+
+OP_CLAIMED=0
+claim_op() {
+  if [ "$OP_CLAIMED" = "1" ]; then return 0; fi
+  if [ -n "${SUPERSEDED_OP:-}" ]; then
+    record_op "$SUPERSEDED_OP" "superseded" "$POOL" "${SUPERSEDED_ACTION:-unknown}" "${SUPERSEDED_TAG:-unknown}"
+  fi
+  record_op "$IN_OP_ID" "active" "$POOL" "$MOVE_ACTION" "${NEW_IMAGE##*:}"
+  OP_CLAIMED=1
 }
 
 write_move_file() {
@@ -177,12 +222,52 @@ check_cell_healthy() {
   printf '%s' "$body" | python3 -c 'import json,sys; h=json.load(sys.stdin); assert h.get("ready") is True and h.get("ambiguous_runs",0)==0' 2>/dev/null
 }
 
-# Step 1: take single server-wide deploy lock, validate args / idempotent done, install staged files.
+check_cell_live() {
+  local svc="$1" cid got_id
+  cid="$("${DC[@]}" ps -q "$svc" 2>>"$DETAIL_LOG" | head -n1)"
+  [ -n "$cid" ] || return 1
+  got_id="$(docker inspect --format '{{.Image}}' "$cid" 2>>"$DETAIL_LOG" || true)"
+  [ "$got_id" = "$WANT_IMG_ID" ] && check_cell_healthy "$svc"
+}
+
+# Step 1: take single server-wide deploy lock, validate args / op-id ledger / idempotent done, install staged files.
 if [ "$ACTION" = "restore" ] && [ -n "${TARGET_IMAGE:-}" ]; then echo "::error::Do not pass an image tag for restore." >&2; exit 2; fi
 if [ "$ACTION" != "restore" ] && [ -z "${TARGET_IMAGE:-}" ]; then echo "::error::TARGET_IMAGE is required for ${ACTION}." >&2; exit 2; fi
 exec 9>"$LOCK_FILE"
 flock -n 9 || { echo "::error title=Deploy locked::Another deploy or cell move is already running; try again afterwards." >&2; exit 1; }
-if [ ! -f "$MOVE_FILE" ] && [ -f "$DONE_FILE" ]; then
+
+fail_superseded() {
+  if [ -f "$MOVE_FILE" ]; then POOL_STATE="unknown"; fi
+  fail_stop "op_superseded" "Operation id ${IN_OP_ID} was superseded by a later operation; nothing done."
+}
+
+PREV_OP_STATE="" PREV_OP_POOL=""
+read -r PREV_OP_STATE PREV_OP_POOL _ _ <<<"$(lookup_op "$IN_OP_ID")"
+if [ -n "$PREV_OP_STATE" ]; then
+  if [ "$PREV_OP_STATE" = "done" ]; then
+    if [ ! -f "$MOVE_FILE" ] && [ -f "$DONE_FILE" ]; then
+      OP_ID="" MOVE_ACTION="" NEW_IMAGE=""
+      # shellcheck disable=SC1090
+      . "$DONE_FILE"
+      if [ "$OP_ID" = "$IN_OP_ID" ] && [ "$PREV_OP_POOL" = "$POOL" ]; then
+        [ "$MOVE_ACTION" = "$ACTION" ] || fail_stop "op_id_conflict" "Operation id already finished for ${MOVE_ACTION}."
+        printf 'POOL_MOVE_DONE action=%s pool=%s tag=%s\n' "$MOVE_ACTION" "$POOL" "${NEW_IMAGE##*:}"; exit 0
+      fi
+    fi
+    fail_superseded
+  elif [ "$PREV_OP_STATE" = "superseded" ]; then
+    fail_superseded
+  elif [ "$PREV_OP_STATE" = "active" ]; then
+    cur_owner=""
+    # shellcheck disable=SC1090
+    if [ -f "$MOVE_FILE" ]; then cur_owner="$(. "$MOVE_FILE" && printf '%s' "${OP_ID:-}")"; fi
+    if [ "$PREV_OP_POOL" != "$POOL" ] || [ "$cur_owner" != "$IN_OP_ID" ]; then
+      fail_superseded
+    fi
+  else
+    fail_superseded
+  fi
+elif [ ! -f "$MOVE_FILE" ] && [ -f "$DONE_FILE" ]; then
   OP_ID="" MOVE_ACTION="" NEW_IMAGE=""
   # shellcheck disable=SC1090
   . "$DONE_FILE"
@@ -198,12 +283,16 @@ if [ -n "$STAGE_DIR" ] && [ -d "$STAGE_DIR" ]; then
     fi
   done
 fi
-FRESH_MOVE=0
+FRESH_MOVE=0 SUPERSEDED_OP="" SUPERSEDED_ACTION="" SUPERSEDED_TAG=""
 OP_ID="$IN_OP_ID" MOVE_ACTION="" OLD_IMAGE="" NEW_IMAGE="" OLD_RESUME="" NEW_RESUME="" BACKUP_FILE="" BACKUP_SHA256="" PHASE="" DB_STATE="" CLOSED_AT=""
 if [ -f "$MOVE_FILE" ]; then
   POOL_STATE="unknown"
   # shellcheck disable=SC1090
-  . "$MOVE_FILE"; OP_ID="$IN_OP_ID"
+  . "$MOVE_FILE"
+  if [ -n "${OP_ID:-}" ] && [ "$OP_ID" != "$IN_OP_ID" ]; then
+    SUPERSEDED_OP="$OP_ID"; SUPERSEDED_ACTION="${MOVE_ACTION:-unknown}"; SUPERSEDED_TAG="${NEW_IMAGE##*:}"
+  fi
+  OP_ID="$IN_OP_ID"
   if [ "$PHASE" = "reopening" ] || [ "$PHASE" = "fix_forward" ]; then
     if [ "$PHASE" = "reopening" ] && [ "$ACTION" = "$MOVE_ACTION" ] && { [ "$ACTION" = "restore" ] || [ "$TARGET_IMAGE" = "$NEW_IMAGE" ]; }; then
       echo ">>> [${POOL}] Finishing ${MOVE_ACTION} from phase=reopening"
@@ -274,6 +363,7 @@ if [ "$PHASE" != "reopening" ]; then
     check_space "$DB_CID" || fail_stop "preflight_disk" "Not enough free space (need >= 3x DB size and >= ${MIN_FREE_MIB} MiB at backup dir and DB volume)."
     if [ -n "$BACKUP_FILE" ]; then verify_backup "$DB_CID" "$BACKUP_FILE" "$BACKUP_SHA256" || fail_stop "preflight_backup" "Saved backup failed verification."; fi
   fi
+  claim_op
   write_move_file
 
   # Step 2: set both cells offline directly and read back.
@@ -312,6 +402,7 @@ if [ "$PHASE" != "reopening" ]; then
   t_stop=$((SECONDS - t0))
 else
   [ -f "$CELLS_FILE" ] || fail_stop "preflight_gateway" "Saved registrations missing during reopening."
+  claim_op
   write_move_file
 fi
 
@@ -434,10 +525,13 @@ if [ -f "$STUCK_RUNS_SCRIPT" ]; then
 else echo "stuck runs: ${POOL} unknown"; fi
 t_stuck=$((SECONDS - t0))
 
-# Step 7: write pin, then phase=reopening, then reopen both cells and read back.
+# Step 7: write pin, re-check live health right before registering, reopen & read back, re-check live health right after reopening.
 TAG="${NEW_IMAGE##*:}"
 atomic_write "$PIN_FILE" "$(printf 'PIN_IMAGE=%q\nPIN_TAG=%q\n' "$NEW_IMAGE" "$TAG")" || fail_stop "write_pin" "Could not write pin file on disk."
 test_hook "after_pin"
+if ! check_cell_live "$CELL1" || ! check_cell_live "$CELL2"; then
+  fail_stop "pre_reopen_health" "One or both ${POOL} cells failed the live health check right before reopening; opened nothing. Re-run ${ACTION} or fix forward."
+fi
 if [ "$PHASE" != "reopening" ]; then PHASE="reopening"; write_move_file; fi
 
 t0=$SECONDS
@@ -455,13 +549,20 @@ if [ "$reopen_failed" -ne 0 ]; then
   if [ "$closed_back" -eq 1 ] && gateway_cells "offline"; then POOL_STATE="closed"; fail_stop "reopen" "Reopening ${POOL} failed; closed both cells again. Re-run ${ACTION}."; fi
   POOL_STATE="unknown"; fail_stop "reopen" "Reopening ${POOL} failed and closing back could not be confirmed. Inspect gateway and re-run ${ACTION}."
 fi
+if ! check_cell_live "$CELL1" || ! check_cell_live "$CELL2"; then
+  closed_back=1
+  for c in "$CELL1" "$CELL2"; do admin_req POST /v1/admin/cells/offline "{\"cell_id\":\"${c}\"}" >/dev/null || closed_back=0; done
+  if [ "$closed_back" -eq 1 ] && gateway_cells "offline"; then POOL_STATE="closed"; fail_stop "post_reopen_health" "One or both ${POOL} cells failed the live health check right after reopening; closed both cells again. Re-run ${ACTION} or fix forward."; fi
+  POOL_STATE="unknown"; fail_stop "post_reopen_health" "One or both ${POOL} cells failed the live health check right after reopening and closing back could not be confirmed. Inspect gateway and re-run ${ACTION}."
+fi
 t_reopen=$((SECONDS - t0))
 POOL_STATE="reopened"; closed_s=$(( $(date +%s) - ${CLOSED_AT:-$(date +%s)} )); if [ "$closed_s" -lt 0 ]; then closed_s=0; fi
-echo ">>> [${POOL}] pool closed duration (${MOVE_ACTION}): ${closed_s}s (drain=${t_drain}s stop=${t_stop}s backup=${t_backup}s check=${t_check}s db=${t_db}s start_health=${t_start}s stuck=${t_stuck}s reopen=${t_reopen}s); a Desktop is refused only when closed longer than 45s"
+echo ">>> [${POOL}] pool closed duration (${MOVE_ACTION}): ${closed_s}s (drain=${t_drain}s stop=${t_stop}s backup=${t_backup}s check=${t_check}s db=${t_db}s start_health=${t_start}s stuck=${t_stuck}s reopen=${t_reopen}s); the gateway holds requests up to 45s while closed unless waiter limits are reached"
 if [ "$closed_s" -gt "$CLOSED_WARN_SECONDS" ]; then echo "::warning title=Pool ${POOL} closed duration::Pool ${POOL} was closed for ${closed_s}s (threshold ${CLOSED_WARN_SECONDS}s)."; fi
 
-# Step 8: rename move file to done file in one step, prune old backups (keep 2), print final line.
+# Step 8: rename move file to done file in one step, record op done, prune old backups (keep 2), print final line.
 mv "$MOVE_FILE" "$DONE_FILE" || fail_stop "finish_move" "Could not rename move file to done file."
+record_op "$IN_OP_ID" "done" "$POOL" "$MOVE_ACTION" "$TAG"
 kept=0
 while IFS= read -r f; do
   if [ -z "$f" ]; then continue; fi

@@ -491,7 +491,7 @@ section_done "5d. restore finished on real backup from done-desktop.env: marker 
 #    using the real 10s drain, measuring per-phase & total downtime on one line.
 extract_timing() {
   local pool="$1" action="$2" out="$3" line
-  line="$(grep -m1 -E "^>>> \[${pool}\] pool closed duration \(${action}\): [0-9]+s \(drain=[0-9]+s stop=[0-9]+s backup=[0-9]+s check=[0-9]+s db=[0-9]+s start_health=[0-9]+s stuck=[0-9]+s reopen=[0-9]+s\); a Desktop is refused only when closed longer than 45s$" <<<"$out" || true)"
+  line="$(grep -m1 -E "^>>> \[${pool}\] pool closed duration \(${action}\): [0-9]+s \(drain=[0-9]+s stop=[0-9]+s backup=[0-9]+s check=[0-9]+s db=[0-9]+s start_health=[0-9]+s stuck=[0-9]+s reopen=[0-9]+s\); the gateway holds requests up to 45s while closed unless waiter limits are reached$" <<<"$out" || true)"
   [ -n "$line" ] || { echo "::error::missing per-phase closed duration line for ${pool} ${action}" >&2; exit 1; }
   echo "$line"
 }
@@ -503,7 +503,7 @@ echo "$desk_upg_line"
 desk_rest_out="$(run_wrapper "rehearsal-time-desk-rest" restore "" 0 2>&1)"
 desk_rest_line="$(extract_timing desktop restore "$desk_rest_out")"
 echo "$desk_rest_line"
-echo "DOWNTIME_SUMMARY pool=desktop upgrade=$(total_of "$desk_upg_line")s restore=$(total_of "$desk_rest_line")s (a Desktop is refused only when closed longer than 45s)"
+echo "DOWNTIME_SUMMARY pool=desktop upgrade=$(total_of "$desk_upg_line")s restore=$(total_of "$desk_rest_line")s (the gateway holds requests up to 45s while closed unless waiter limits are reached)"
 # Upgrade desktop back onto NEW_TAG so desktop is finished on NEW_TAG before SaaS drills.
 run_wrapper "rehearsal-desk-final-upg" upgrade "$NEW_TAG" 0 >/dev/null
 section_done "6. clean desktop upgrade (${OLD_TAG}->${NEW_TAG}) & restore timings with 10s drain"
@@ -596,7 +596,7 @@ echo "$saas_upg_line"
 saas_rest_out="$(MOVE_POOL=saas run_wrapper "rehearsal-time-saas-rest" restore "" 0 2>&1)"
 saas_rest_line="$(extract_timing saas restore "$saas_rest_out")"
 echo "$saas_rest_line"
-echo "DOWNTIME_SUMMARY pool=saas upgrade=$(total_of "$saas_upg_line")s restore=$(total_of "$saas_rest_line")s (a Desktop is refused only when closed longer than 45s)"
+echo "DOWNTIME_SUMMARY pool=saas upgrade=$(total_of "$saas_upg_line")s restore=$(total_of "$saas_rest_line")s (the gateway holds requests up to 45s while closed unless waiter limits are reached)"
 
 dc exec -T elsa-saas-db psql -X -q -v ON_ERROR_STOP=1 -U elsa -d elsa <<'SQL'
 CREATE TEMP TABLE _tpl AS SELECT * FROM "Elsa"."WorkflowInstances" LIMIT 1;
@@ -618,13 +618,24 @@ MOVE_POOL=saas run_wrapper "rehearsal-saas-unexp" upgrade "$NEW_TAG" 0 >/dev/nul
 python3 tests/cell-upgrade/driver.py check-saas "$GATEWAY_URL" "$KEY_DIR" "$RUNS_JSON"
 section_done "7c. clean saas upgrade & restore timings printed, hourly-analytics-rollup blocked as (a)"
 
-# 8. reset_empty onto NEW_TAG (backs up & verifies first, drops/recreates elsa, turns resume switch ON, reopens)
+# 8. reset_empty onto NEW_TAG with full stale-retry sequence (Final Review Point 1):
+#    A starts reset_empty and is killed after one cell started -> fresh dispatch B finishes it ->
+#    fresh post-reset run starts -> stale "Re-run failed jobs" on A is REFUSED as superseded ->
+#    fresh post-B run is STILL THERE (DB was not dropped again)!
 rm -f "${WORK_DIR}/pool-desktop.env"
-empty_out="$(run_wrapper "rehearsal-empty-1" reset_empty "$NEW_TAG" 0 2>&1)"
+OP_EMPTY_A="rehearsal-empty-A"
+OP_EMPTY_B="rehearsal-empty-B"
+kill_pg_at "after_one_started" "$OP_EMPTY_A" reset_empty "$NEW_TAG"
+empty_out="$(run_wrapper "$OP_EMPTY_B" reset_empty "$NEW_TAG" 0 2>&1)"
 grep -q "^POOL_MOVE_DONE action=reset_empty pool=desktop tag=${NEW_TAG}$" <<<"$empty_out" \
-  || { echo "::error::reset_empty did not finish" >&2; exit 1; }
+  || { echo "::error::reset_empty B did not finish after A was killed" >&2; exit 1; }
 check_resume_env desktop-cell-1 "true"
 check_resume_env desktop-cell-2 "true"
 python3 tests/cell-upgrade/driver.py verify-empty "$GATEWAY_URL" "$KEY_DIR" "$RUNS_JSON"
-python3 tests/cell-upgrade/driver.py check-saas   "$GATEWAY_URL" "$KEY_DIR" "$RUNS_JSON"
-section_done "8. reset_empty backed up, recreated elsa, switch=true, 404 old run, fresh run ok, SaaS ok"
+rc=0; stale_out="$(run_wrapper "$OP_EMPTY_A" reset_empty "$NEW_TAG" 0 2>&1)" || rc=$?
+if [ "$rc" -eq 0 ] || ! grep -q "superseded by a later operation; nothing done" <<<"$stale_out"; then
+  echo "::error::stale retry of reset_empty A was not refused as superseded!" >&2; exit 1
+fi
+python3 tests/cell-upgrade/driver.py verify-post-empty-survived "$GATEWAY_URL" "$KEY_DIR" "$RUNS_JSON"
+python3 tests/cell-upgrade/driver.py check-saas                 "$GATEWAY_URL" "$KEY_DIR" "$RUNS_JSON"
+section_done "8. reset_empty A killed -> B finished -> fresh run started -> stale retry A refused -> fresh run survived"
