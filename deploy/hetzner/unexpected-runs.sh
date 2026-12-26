@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
-# Checks one stopped Elsa cell pool for unfinished workflow instances that are
-# NOT of the expected kind before starting the pool's new cells on upgrade:
+# Checks one Elsa cell pool (stopped during a whole-pool move, or running
+# during a read-only normal-deploy report) for unfinished workflow instances
+# that are NOT of the expected kind:
 #
 #   a) non-brain:      unfinished instance whose DefinitionId is not a Brain flow
 #                      in the flow store the cells use (e.g. legacy Elsa workflows)
@@ -9,8 +10,9 @@
 #
 #   unexpected-runs.sh <compose file> <pool>
 #
-# Public stdout prints ONLY fixed verdict lines (plus sorted unique public
-# definition IDs when a verdict is "some" — never run IDs, counts, or raw
+# Public stdout prints ONLY fixed verdict lines (plus sorted unique definition
+# IDs from the fixed public allowlist below when a verdict is "some", mapping
+# every other ID to "<other>" — never private names, run IDs, counts, or raw
 # database/relay error text):
 #
 #   unexpected runs (non-brain): <pool> none|some|unknown
@@ -19,8 +21,9 @@
 #   unexpected runs (disabled-brain) definitions: <pool> <id1,id2>   (only when some)
 #
 # Exits 0 ONLY when both verdicts are "none"; exits 1 when either is "some" or
-# "unknown". Reuses paused-runs.sh / stuck-runs.sh database access: read-only
-# transaction, bounded timeouts (25s SIGTERM, 5s SIGKILL; 15s statement_timeout),
+# "unknown". Safe against a running pool: pure MVCC SELECT in a read-only
+# transaction, no row or advisory locks, bounded timeouts (25s SIGTERM / 5s
+# SIGKILL on both DB and relay calls, 15s statement_timeout, 5s lock_timeout),
 # local Postgres socket without passwords, and closes FD 9 (deploy.lock).
 set -uo pipefail
 
@@ -78,7 +81,7 @@ ask_db() {
   # shellcheck disable=SC2016 # container expands POSTGRES_USER and POSTGRES_DB
   printf '%s\n' "$1" | timeout --kill-after="$kill_after" "$limit" \
     "${dc[@]}" -f "$compose_file" exec -T \
-    -e PGOPTIONS='-c default_transaction_read_only=on -c statement_timeout=15000' \
+    -e PGOPTIONS='-c default_transaction_read_only=on -c statement_timeout=15000 -c lock_timeout=5000' \
     "elsa-${pool}-db" sh -c 'exec psql -X -q -v ON_ERROR_STOP=1 -t -A -U "$POSTGRES_USER" -d "$POSTGRES_DB"' \
     2>/dev/null 9>&-
 }
@@ -90,7 +93,8 @@ index_raw=""
 if [[ "$relay_url" =~ ^https://[a-z0-9.-]+(:[0-9]+)?/v1/lite/flow-store$ ]] \
    || [[ "$relay_url" =~ ^http://127\.0\.0\.1:[0-9]+/v1/lite/flow-store$ ]]; then
   [ -n "$relay_kid" ] && [ -n "$relay_key" ] || emit unknown unknown "relay"
-  index_raw="$(printf '%s:%s' "$relay_kid" "$relay_key" | RELAY_URL="$relay_url" CHANNEL="$channel" python3 -c '
+  index_raw="$(printf '%s:%s' "$relay_kid" "$relay_key" | RELAY_URL="$relay_url" CHANNEL="$channel" \
+    timeout --kill-after="$kill_after" "$limit" python3 -c '
 import base64, hashlib, hmac, os, re, sys, time, urllib.request
 m = re.match(r"^([a-z0-9-]{1,32}):([A-Za-z0-9_-]{43})$", sys.stdin.read().strip())
 if not m:
@@ -138,11 +142,144 @@ runs_raw="$(ask_db "$runs_sql")" || emit unknown unknown "runs query"
 # 3. Validate index + classify unfinished DefinitionIds strictly in Python.
 verdicts="$(
   INDEX_RAW="$index_raw" RUNS_RAW="$runs_raw" CHANNEL="$channel" python3 - <<'PY' 2>/dev/null
-import base64, json, os, re, sys
-SLUG_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{0,63}$")
+import base64, json, os, sys
+
+# Fixed allowlist of definition IDs that are already public:
+# - Built-in Elsa workflow DefinitionIds in Tam-ma/tamma (apps/tamma-elsa/src/, commit 7b9904a13)
+# - Coded Brain flow IDs in Tam-ma/tamma (BrainCellBridgeService.cs RootWorkflows + ChildWorkflows)
+# - Public Brain catalog / contract-test flow IDs in Tam-ma/tamma-brain (tests/cell-contract/flows*)
+# Every definition ID not in this set is printed as "<other>" so private flow
+# names can never leak into public deploy or pool-move logs.
+# BEGIN PUBLIC_DEFINITION_IDS
+PUBLIC_DEFINITION_IDS = frozenset({
+    # Built-in Elsa workflows (Tam-ma/tamma)
+    "acceptance-criteria-authoring",
+    "add-logging",
+    "adl-orchestrator",
+    "adr-authoring",
+    "ambiguity-scoring",
+    "assessment",
+    "backlog-prioritization",
+    "blocker-diagnosis",
+    "branch-cleanup",
+    "branch-creation",
+    "branch-sync",
+    "ci-health",
+    "ci-with-debug-retry",
+    "clarifying-questions",
+    "clean-up-failed-tenant",
+    "code-review",
+    "code-review-panel",
+    "context-gathering",
+    "create-issues",
+    "create-tenant",
+    "db",
+    "debug-by-environment",
+    "debug-diagnosis",
+    "debug-without-data",
+    "debugging",
+    "delete-tenant",
+    "dependency-updates",
+    "deployment-pipeline",
+    "design-proposal",
+    "design-proposal-delivery",
+    "diff-review",
+    "docs-task",
+    "document-lifecycle",
+    "document-review",
+    "emergency-rollback",
+    "exploratory-charter",
+    "final-acceptance",
+    "hosting",
+    "hourly-analytics-rollup",
+    "incident-diagnosis",
+    "incident-postmortem",
+    "incident-response",
+    "incident-response-plan",
+    "issue-decomposition",
+    "issue-triage",
+    "llm-call",
+    "mentorship",
+    "merge",
+    "merge-approval",
+    "plan-generation",
+    "plan-review",
+    "pr-review-feedback",
+    "prod-logging-setup",
+    "project-setup",
+    "pull-request",
+    "release",
+    "research",
+    "review-panel",
+    "review-single-reviewer",
+    "rotate-secret",
+    "security-scan",
+    "server-access",
+    "single-issue-cycle",
+    "split-parent-acceptance",
+    "standup-synthesis",
+    "status-answer",
+    "task-creation",
+    "task-review",
+    "tdd-cycle",
+    "tdd-with-debug-retry",
+    "tech-debt-item-triage",
+    "tech-debt-triage",
+    "test-case-creation",
+    "test-plan-authoring",
+    "testing-pipeline",
+    "threat-model",
+    "triage-ambiguity",
+    "triage-context-gathering",
+    "triage-item-cycle",
+    "triage-po-decision",
+    "triage-split",
+    "update-issue-status",
+    "user-data-access",
+    # Coded Brain flows (Tam-ma/tamma BrainCellBridgeService.cs)
+    "desktop-coding",
+    "desktop-debug",
+    "desktop-issue-cycle",
+    "desktop-requirements",
+    "desktop-subtask",
+    "desktop-triage",
+    "git-commit-push",
+    "repo-hygiene",
+    # Public catalog & contract-test Brain flows (Tam-ma/tamma-brain tests/cell-contract/flows*)
+    "accept-findings",
+    "answer-reviews",
+    "commit-notes",
+    "commit-plain",
+    "contract-part",
+    "drop-preview",
+    "file-issues",
+    "fix-and-check",
+    "hold-notes",
+    "hosted-notes",
+    "hosted-summary",
+    "local-notes",
+    "look-first",
+    "merge-when-green",
+    "plan",
+    "publish-release",
+    "release-part",
+    "requirement-question",
+    "review-changes",
+    "sample-repositories",
+    "sample-repository",
+    "ship-release",
+    "short-hold",
+    "sort-out",
+    "spec",
+    "spike",
+    "split-work",
+    "tidy-branches",
+    "tool-availability",
+})
+# END PUBLIC_DEFINITION_IDS
 
 def fmt_defs(items):
-    cleaned = sorted({d if SLUG_RE.match(d) else "<other>" for d in items})
+    cleaned = sorted({d if d in PUBLIC_DEFINITION_IDS else "<other>" for d in items})
     if len(cleaned) > 20:
         cleaned = cleaned[:20] + ["<more>"]
     return ",".join(cleaned)

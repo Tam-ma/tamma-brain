@@ -126,7 +126,7 @@ newer() {
     || fail "$name: got [$OUT], want $want"
 }
 image=ghcr.io/tam-ma/tamma-elsa
-live="TAMMA_ELSA_SAAS_IMAGE=$image:sha-c9dc5e4\n"
+live="TAMMA_ELSA_SAAS_IMAGE=$image:sha-6ddd6c0\n"
 # newer_sql <engine>
 newer_sql() {
   # shellcheck disable=SC1003 # the SQL has backslashes in quotes, and escapes no quote
@@ -136,8 +136,8 @@ newer "engine 25" '2|0\n' 2 "$live"
 [ "$(cat "$stub/stdin-newer")" = "$(newer_sql 25)" ] || fail "engine SQL sent: $(cat "$stub/stdin-newer")"
 [ "$(cat "$stub/argv-newer")" = "$want_argv" ] || fail "engine question asked another way: $(cat "$stub/argv-newer")"
 newer "none" ' 0 | 0 \r\n' 0 "$live"
-newer "the image for both pools" '1|0\n' 1 "TAMMA_ELSA_SAAS_IMAGE=\nTAMMA_ELSA_SERVER_IMAGE=$image:sha-6ddd6c0\n"
-[ "$(cat "$stub/stdin-newer")" = "$(newer_sql 25)" ] || fail "the shared image was not used"
+newer "the image for both pools" '1|0\n' 1 "TAMMA_ELSA_SAAS_IMAGE=\nTAMMA_ELSA_SERVER_IMAGE=$image:sha-7b9904a\n"
+[ "$(cat "$stub/stdin-newer")" = "$(newer_sql 27)" ] || fail "the shared image was not used"
 newer "a full commit in the tag" '1|0\n' 1 "TAMMA_ELSA_SAAS_IMAGE=$image:sha-bb8d481e5946790b64e170b0e479a75145fe9fc2\n"
 newer "a run whose state is not one" '1|1\n' unknown "$live"
 newer "a run that is not JSON" 'ERROR:  invalid input syntax for type json\n' unknown "$live"
