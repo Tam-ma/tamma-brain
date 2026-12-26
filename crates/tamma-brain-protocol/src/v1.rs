@@ -2921,6 +2921,49 @@ pub struct StepReceipt {
     /// Engine 22: what the client measured about the disputed refusal.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub verification: Option<Box<crate::RefusalVerification>>,
+    /// The issue reported by a completed `file_issue` action. An unusable
+    /// value counts as absent. The forwarded fields are `number`, `reused`
+    /// and `doc_location`.
+    #[serde(
+        default,
+        deserialize_with = "filed_issue_or_missing",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub filed_issue: Option<FiledIssue>,
+}
+
+/// The issue of a `file_issue` step ([`StepReceipt::filed_issue`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct FiledIssue {
+    #[schemars(range(min = 1))]
+    pub number: i32,
+    /// An open issue with the same title was used instead of a new one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reused: Option<bool>,
+    pub doc_location: IssueDocLocation,
+}
+
+/// Where the client noted the issue in the project.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum IssueDocLocation {
+    DevBugs,
+    Wiki,
+    CodeComment,
+    Changelog,
+    PrBody,
+    None,
+}
+
+fn filed_issue_or_missing<'de, D: serde::Deserializer<'de>>(
+    d: D,
+) -> Result<Option<FiledIssue>, D::Error> {
+    let v = serde_json::Value::deserialize(d)?;
+    // The derived reader also takes a list, and a place written as an object.
+    if !v.is_object() || !v["doc_location"].is_string() {
+        return Ok(None);
+    }
+    Ok(FiledIssue::deserialize(v).ok().filter(|f| f.number > 0))
 }
 
 impl StepReceipt {
