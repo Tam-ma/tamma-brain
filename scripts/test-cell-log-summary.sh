@@ -6,7 +6,7 @@
 # own summary block, with a stub ssh, to check it runs for every cell before
 # the health decision and survives a hung or failed fetch.
 #
-# Needs GNU timeout (CI's Ubuntu runner).
+# Runs on Linux (CI's Ubuntu runner) and macOS.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
@@ -15,18 +15,29 @@ fixtures="tests/cell-logs"
 failures=0
 fail() { echo "FAIL: $1"; failures=$((failures + 1)); }
 
+now_ms() {
+  local ns
+  ns="$(date +%s%N 2>/dev/null || true)"
+  if [[ "$ns" =~ ^[0-9]+$ ]]; then
+    echo $(( ns / 1000000 ))
+  elif command -v python3 >/dev/null 2>&1; then
+    python3 -c 'import time; print(int(time.time() * 1000))'
+  else
+    echo $(( $(date +%s) * 1000 ))
+  fi
+}
+
 # Every fixture must be committed (.txt: .gitignore ignores *.log).
-for f in skip platform-events secret-tail stack-trace empty inject categories http brain-cell poller exception-type restart exception-adversarial start-marker http-edge poller-restart; do
+for f in skip platform-events secret-tail stack-trace empty inject categories http brain-cell poller exception-type restart exception-adversarial start-marker http-edge poller-restart start-errors; do
   if [ ! -f "$fixtures/$f.txt" ]; then
     echo "fixture missing: $fixtures/$f.txt" >&2
     exit 1
   fi
 done
-command -v timeout >/dev/null || { echo "needs timeout (GNU coreutils)" >&2; exit 1; }
 
 # Never in any output: synthetic secrets, message text, workflow commands
 # taken from a log.
-FORBIDDEN=(FAKE Bearer @example hunter2 key= must-not-print '##[' '::warning::' Runner.cs /internal GET POST 'in 1' secret_value Fake.Secret TokenException MyTask platform_events/ 'listening on: http')
+FORBIDDEN=(FAKE Bearer @example hunter2 key= must-not-print '##[' '::warning::' Runner.cs /internal GET POST 'in 1' secret_value Fake.Secret TokenException MyTask platform_events/ 'listening on: http' 'Unknown startup hiccup')
 
 # run <name> <cell> <file> [env...]: prints and keeps the output in OUT.
 run() {
@@ -92,6 +103,23 @@ errors (since last start): c 1 x parked-run sweep
 errors (since last start): c 1 x retention sweep
 errors (since last start): c 1 x workflow seeding
 log summary: c skipped=0 errors=12 errors_since_start=12 last start not in window"
+
+# Start errors from background services and startup infrastructure: each gets
+# its own fixed label; an unknown message or non-anchored mention stays
+# "other (no type)" and never prints text from the log.
+run "cell start errors" saas-cell-1 "$fixtures/start-errors.txt"
+want "cell start errors" "errors (before last start): saas-cell-1 1 x analytics rollup missing data seam
+errors (before last start): saas-cell-1 1 x other (no type)
+errors (since last start): saas-cell-1 1 x ADL loop rearm failed
+errors (since last start): saas-cell-1 1 x ADL loop rearm skipped
+errors (since last start): saas-cell-1 1 x ADL loop stalled
+errors (since last start): saas-cell-1 1 x advisory lock connection string malformed
+errors (since last start): saas-cell-1 1 x advisory lock lost
+errors (since last start): saas-cell-1 1 x orphaned ADL cycle
+errors (since last start): saas-cell-1 1 x orphaned cycle terminate failed
+errors (since last start): saas-cell-1 1 x other (no type)
+errors (since last start): saas-cell-1 1 x scheduled task failed
+log summary: saas-cell-1 skipped=0 errors=11 errors_since_start=9"
 
 # platform_events 3 lines after the poller's error, and 4 after the DbCommand
 # one: known. Without it: their own labels.
@@ -192,9 +220,9 @@ grep -q '^errors (since last start): c 1 x HTTP 5xx other-route 514$' <<<"$OUT" 
 for i in $(seq 1 10000); do
   printf 'c  | [10:00:00 ERR] Distinct %s\nc  | System.Type%sException: x\n' "$i" "$i"
 done > "$tmp/distinct.txt"
-t0="$(date +%s%N)"
+t0="$(now_ms)"
 OUT="$(bash "$script" c < "$tmp/distinct.txt")"
-ms=$(( ($(date +%s%N) - t0) / 1000000 ))
+ms=$(( $(now_ms) - t0 ))
 printf -- '--- 10,000 labels (%sms)\n%s\n' "$ms" "$(tail -n 2 <<<"$OUT")"
 [ "$ms" -lt 2500 ] || fail "10,000 labels: ${ms}ms"
 [ "$(grep -c '^errors (since last start): ' <<<"$OUT")" -eq 15 ] || fail "10,000 labels: section not 15 lines"
