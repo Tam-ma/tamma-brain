@@ -659,6 +659,29 @@ async fn answered_step_and_ended_run_hold_after_48h_redis_expiry() {
     );
 }
 
+/// `evaluate` and `orc/decide` refuse the token of a run that has ended,
+/// without asking the cell.
+async fn assert_reads_refuse(t: &Topology, owner: &Client<'_>, token: &Value) {
+    let hits = t.desktop[0].hits().len();
+    for (path, body) in [
+        (
+            "/v1/workflows/evaluate",
+            json!({"run_token": token, "kind": "gate", "autonomy": "autonomous", "receipt": receipt(&["patch"])}),
+        ),
+        (
+            "/v1/orc/decide",
+            json!({"run_token": token, "providers": [
+                {"provider": "anthropic", "models": [{"model_id": "m-fast", "tier": "fast"}]}
+            ]}),
+        ),
+    ] {
+        let r = owner.post(path, body).await;
+        assert_eq!(r.status, StatusCode::CONFLICT, "{path}: {}", r.body);
+        assert_eq!(r.body["code"], "stale_step", "{path}: {}", r.body);
+    }
+    assert_eq!(t.desktop[0].hits().len(), hits, "the cell was asked");
+}
+
 /// With tokens older than an hour, every lifecycle refusal still holds:
 /// finished run, cancelled run, run deleted on the cell, and a run continued
 /// elsewhere (`require_not_replaced`).
@@ -708,6 +731,8 @@ async fn an_old_token_still_refuses_ended_cancelled_deleted_and_replaced_runs() 
         .await;
     assert_eq!(from_term.status, StatusCode::CONFLICT, "{}", from_term.body);
     assert_eq!(from_term.body["code"], "conflict", "{}", from_term.body);
+    assert_reads_refuse(&t, &owner, &cur_done.run_token).await;
+    assert_reads_refuse(&t, &owner, &term_token).await;
 
     // 2. Cancelled run: 3 days later, old step token gets the recorded cancelled ending.
     let cur_cancel = at_a_client_step(&owner).await;
@@ -734,6 +759,7 @@ async fn an_old_token_still_refuses_ended_cancelled_deleted_and_replaced_runs() 
     assert_eq!(after_cancel.status, StatusCode::OK, "{}", after_cancel.body);
     assert_eq!(after_cancel.raw, cancelled.raw);
     assert_eq!(t.desktop[0].hits_on(PATH_NEXT_STEP).len(), hits_before);
+    assert_reads_refuse(&t, &owner, &cur_cancel.run_token).await;
 
     // 3. Run continued elsewhere (`require_not_replaced`): old token gets 409 token_replaced.
     let cur_cont = at_a_client_step(&owner).await;
@@ -762,6 +788,29 @@ async fn an_old_token_still_refuses_ended_cancelled_deleted_and_replaced_runs() 
         replaced.body
     );
     assert_eq!(t.desktop[0].hits_on(PATH_NEXT_STEP).len(), hits_before);
+
+    // Once that run has ended, the replaced token hears how, and moves nothing.
+    let ended = owner
+        .post(
+            "/v1/workflows/cancel",
+            json!({"run_token": continued.body["next"]["run_token"]}),
+        )
+        .await;
+    assert_eq!(ended.status, StatusCode::OK, "{}", ended.body);
+    t.h.advance(3 * DAY_MS);
+    let owner = owner.refreshed();
+    let hears = owner
+        .next(
+            &cur_cont.run_token,
+            cur_cont.step_seq,
+            &cur_cont.stage,
+            receipt(&["patch"]),
+        )
+        .await;
+    assert_eq!(hears.status, StatusCode::OK, "{}", hears.body);
+    assert_eq!(hears.raw, ended.raw);
+    assert_eq!(t.desktop[0].hits_on(PATH_NEXT_STEP).len(), hits_before);
+    assert_reads_refuse(&t, &owner, &cur_cont.run_token).await;
 
     // 4. Run deleted on the cell: 2 hours later, old token gets 404 unknown_instance.
     let cur_del = at_a_client_step(&owner).await;

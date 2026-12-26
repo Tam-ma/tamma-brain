@@ -288,7 +288,8 @@ All are `POST` with a JSON body.
    read the run's `events`.
    A `next-step` receipt for a run that has ended gets the same ending, whatever the
    token's age on a full (cell) run. On a full run, an open step's token does not expire on
-   age (`next-step`, `evaluate`, and `orc/decide` accept it past `expires_at_ms`, and
+   age (`next-step`, `evaluate`, and `orc/decide` accept it past `expires_at_ms`;
+   the last two answer `409` `stale_step` once the run has ended; and
    `respond {run_token, resume_state}` still renews it for clients that ask). On Lite, a
    token past its expiry gets `401`. Another receipt for a step that was already answered is
    still `409` within the replay window, as before.
@@ -462,6 +463,7 @@ Full Brain only (Desktop pool).
     Stop working on it, say so, and don't retry or call `continue` on your own. Only the person can
     take it back. A receipt or an answer that was on its way when the other computer went on can
     still have counted; its computer gets this `409` all the same.
+    Once the run has ended, a `next-step` with an older token gets that ending instead.
   - `409` with `stale_step`, or "a different receipt was already submitted for this step", at your first call with
     the new token: a last call of the other computer got in just before. Call `continue` once more;
     the answer is the step after it.
