@@ -188,7 +188,7 @@ check_stopped_cleanly() {
 roll_one_cell() {
   local cell="$1" pool="$2"
   local old_cid="" old_st="" old_sa="" was_running=0
-  local since_ts reads_store=0 cell_start cell_deadline rem wt healthy=0
+  local since_ts reads_store=0 cell_start cell_deadline rem wt healthy=0 health_rc=0
   local new_cid="" new_sa=""
 
   if ! cell_cid "$cell"; then
@@ -233,8 +233,14 @@ roll_one_cell() {
     [ "$wt" -le "$wait_timeout" ] || wt="$wait_timeout"
     if docker compose -f "$compose_file" "${profiles[@]+"${profiles[@]}"}" \
          up -d -t "$stop_timeout" --wait --wait-timeout "$wt" "$cell" </dev/null; then
-      healthy=1
-      break
+      # Exit 0 isn't proof: Compose 2.29.2 also returns it on one timeout path.
+      health_rc=0
+      check_cell_healthy "$cell" || health_rc=$?
+      if [ "$health_rc" -eq 0 ]; then
+        healthy=1
+        break
+      fi
+      [ "$health_rc" -ne 2 ] || break
     fi
     if [ "$reads_store" -eq 1 ] && [ "$SECONDS" -lt "$cell_deadline" ]; then
       sleep "$retry_sleep"
@@ -258,6 +264,10 @@ roll_one_cell() {
     fi
   fi
 
+  if [ "$health_rc" -eq 2 ]; then
+    echo "::error title=Elsa cell rollout::$cell could not be checked after its start (Docker didn't answer); remaining cells were left running."
+    exit 1
+  fi
   if [ "$healthy" -ne 1 ]; then
     echo "::error title=Elsa cell rollout::$cell did not become healthy; remaining cells were left running. To go back, set the pool's previous image tag and deploy."
     exit 1

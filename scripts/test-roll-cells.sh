@@ -51,6 +51,8 @@ STUB
 #   inspect-fail.<svc>  ("daemon" => stderr daemon error + exit 1;
 #                        "missing" => stderr "Error: No such object" + exit 1)
 #   up-change.<svc>     ("0" => unchanged [default], "1" => replace with new cid/start)
+#   up-after.<svc>      (status after an `up` that exits 0; default "running healthy")
+#   up-breaks.<svc>     ("ps" or "inspect" => Docker stops answering after `up`)
 #   up-fail.<svc>       ("always", or count of failures before succeeding)
 #   die-events.<cid>    (events output; "__FAIL__" => exit 1; "__EMPTY__" => empty)
 cat > "$stub/bin/docker" <<'STUB'
@@ -169,11 +171,13 @@ if [ "${1:-}" = "compose" ]; then
       if [ "$cur_cid" = "missing" ] || [ -z "$cur_cid" ] || [ "$(read_state "up-change.$svc" "0")" = "1" ] || [ "$(read_state "inspect-fail.$svc" "0")" = "missing" ]; then
         printf 'cid-%s-v2' "$svc" > "$STUB_DIR/state/cid.$svc"
         printf '0' > "$STUB_DIR/state/inspect-fail.$svc"
-        printf 'running healthy' > "$STUB_DIR/state/status.$svc"
         printf '2026-12-25T20:05:00Z' > "$STUB_DIR/state/started.$svc"
-      else
-        printf 'running healthy' > "$STUB_DIR/state/status.$svc"
       fi
+      read_state "up-after.$svc" "running healthy" > "$STUB_DIR/state/status.$svc"
+      case "$(read_state "up-breaks.$svc" "")" in
+        ps) printf '1' > "$STUB_DIR/state/ps-fail.$svc" ;;
+        inspect) printf 'daemon' > "$STUB_DIR/state/inspect-fail.$svc" ;;
+      esac
       exit 0
       ;;
     *)
@@ -299,6 +303,31 @@ grep -q '^::error title=Elsa cell rollout::desktop-cell-1 did not become healthy
 if grep -q 'desktop-cell-2\|saas-cell-1\|saas-cell-2' "$stub/events"; then
   fail "remaining cells were touched after first cell failed: [$(cat "$stub/events")]"
 fi
+
+# 5b. `up --wait` exits 0 although the cell isn't healthy (Compose 2.29.2 does this on
+#     one timeout path), or Docker stops answering after it: never go on to the next cell.
+#     Checked on a replaced cell, a fresh install and a repair.
+for after in "running starting" "running unhealthy" "exited none" "ps" "inspect"; do
+  for start in replace fresh repair; do
+    reset_stub
+    first=desktop-cell-1 second=desktop-cell-2
+    case "$start" in
+      replace) printf '1' > "$stub/state/up-change.$first" ;;
+      fresh) printf 'missing' > "$stub/state/cid.$first"; printf 'missing' > "$stub/state/cid.$second" ;;
+      repair) first=desktop-cell-2 second=desktop-cell-1; printf 'exited none' > "$stub/state/status.$first" ;;
+    esac
+    case "$after" in
+      ps|inspect) printf '%s' "$after" > "$stub/state/up-breaks.$first"; want_err="could not be checked after its start" ;;
+      *) printf '%s' "$after" > "$stub/state/up-after.$first"; want_err="did not become healthy" ;;
+    esac
+    run_roll 1 "$stub/docker-compose.cells.yml" -- desktop-cell-1=desktop desktop-cell-2=desktop saas-cell-1=saas
+    grep -q "^::error title=Elsa cell rollout::$first $want_err" <<<"$OUT" \
+      || fail "up exits 0 but '$after' ($start): missing error: [$OUT]"
+    if grep -q "^up .* \($second\|saas-cell-1\)\$" "$stub/events"; then
+      fail "up exits 0 but '$after' ($start): next cell was touched: [$(cat "$stub/events")]"
+    fi
+  done
+done
 
 # 6. Interrupted deploy: neighbour (cell-2) is down while cell-1 is healthy -> repair cell-2 FIRST!
 reset_stub
