@@ -304,13 +304,23 @@ if [ "$ELSA_UPGRADE_MODE" -eq 1 ]; then
   bm_del="$(python3 tests/cell-upgrade/driver.py dump-kill-sql "$RUNS_JSON" "upgrade,repair916" \
     | dc exec -T elsa-desktop-db psql -X -q -t -A -v ON_ERROR_STOP=1 -U elsa -d elsa | wc -l | tr -d ' ')"
   [ "${bm_del:-0}" -ge 2 ] || { echo "::error::expected >= 2 bookmark rows deleted for kill targets, got ${bm_del:-0}" >&2; exit 1; }
-  # (b) marked 3.11 Pending initial-snapshot row (must be cleaned up automatically by 3.11.3 startup)
+  # (b) marked 3.11 Interrupted initial-snapshot row (exact shape written by
+  #     TammaWorkflowStartPersistence + TryMarkInterruptedAsync; must be deleted at 3.11.3 startup
+  #     by RecoverInterruptedWorkflowsStartupTask -> BrainCellWorkflowRestarter)
   dc exec -T elsa-desktop-db psql -X -q -v ON_ERROR_STOP=1 -U elsa -d elsa <<'SQL'
-CREATE TEMP TABLE _tpl AS SELECT * FROM "Elsa"."WorkflowInstances" LIMIT 1;
+CREATE TEMP TABLE _tpl AS SELECT * FROM "Elsa"."WorkflowInstances" WHERE "DefinitionId" = 'desktop-issue-cycle' LIMIT 1;
 UPDATE _tpl SET
-  "Id" = 'elsa311-marked-pending', "Status" = 'Running', "SubStatus" = 'Pending',
-  "IsExecuting" = FALSE, "FinishedAt" = NULL, "DataCompressionAlgorithm" = 'None',
-  "Data" = '{"id":"elsa311-marked-pending","executionLogSequence":0,"activityExecutionContexts":[],"bookmarks":[],"properties":{"Tamma:BrainCell:TenantId":"rehearsal-tenant","Tamma:BrainCell:Pool":"desktop","Tamma:BrainCell:InitialStartSnapshot":true}}';
+  "Id" = 'elsa311-marked-interrupted',
+  "CorrelationId" = 'elsa311-marked-interrupted',
+  "ParentWorkflowInstanceId" = NULL,
+  "Status" = 'Running',
+  "SubStatus" = 'Interrupted',
+  "IsExecuting" = FALSE,
+  "FinishedAt" = NULL,
+  "IncidentCount" = 0,
+  "UpdatedAt" = NOW() - INTERVAL '10 minutes',
+  "DataCompressionAlgorithm" = 'None',
+  "Data" = '{"id":"elsa311-marked-interrupted","executionLogSequence":0,"activityExecutionContexts":[],"bookmarks":[],"incidents":[],"completionCallbacks":[],"output":{},"properties":{"Tamma:BrainCell:TenantId":"rehearsal-tenant","Tamma:BrainCell:Pool":"desktop","Tamma:BrainCell:InitialStartSnapshot":"true"}}';
 INSERT INTO "Elsa"."WorkflowInstances" SELECT * FROM _tpl;
 SQL
   # Publish flow-store index 2 (desktop-requirements@1.1.0 active, 1.0.0 pinned) before 3.11.3 boots.
@@ -339,10 +349,22 @@ SQL
   done
   section_done "4. upgraded desktop 3.5.3 -> 3.11.3 via real wrapper + TAMMA_MIGRATE_ONLY=true (SaaS stayed on 3.5.3)"
 
-  # Verify 3.11.3 coded definitions, marked Pending cleanup, all 7 saved-run kinds, and #916 pre-check.
-  marked_left="$(dc exec -T elsa-desktop-db psql -X -q -t -A -U elsa -d elsa \
-    -c "SELECT count(*) FROM \"Elsa\".\"WorkflowInstances\" WHERE \"Id\" = 'elsa311-marked-pending';")"
-  [ "$marked_left" = "0" ] || { echo "::error::3.11.3 startup did not clean marked Pending initial snapshot" >&2; exit 1; }
+  # Verify 3.11.3 coded definitions, marked initial-snapshot cleanup (bounded wait), all 7 saved-run kinds, and #916 pre-check.
+  marked_left="1"
+  for _ in $(seq 1 15); do
+    marked_left="$(dc exec -T elsa-desktop-db psql -X -q -t -A -U elsa -d elsa \
+      -c "SELECT count(*) FROM \"Elsa\".\"WorkflowInstances\" WHERE \"Id\" = 'elsa311-marked-interrupted';")"
+    if [ "$marked_left" = "0" ]; then break; fi
+    sleep 2
+  done
+  if [ "$marked_left" != "0" ]; then
+    row_diag="$(dc exec -T elsa-desktop-db psql -X -q -t -A -U elsa -d elsa \
+      -c "SELECT \"Status\" || '/' || \"SubStatus\" || ' is_executing=' || \"IsExecuting\" FROM \"Elsa\".\"WorkflowInstances\" WHERE \"Id\" = 'elsa311-marked-interrupted';" || true)"
+    h1_amb="$(dc exec -T desktop-cell-1 curl --http2-prior-knowledge -sS --max-time 5 http://localhost:8080/internal/brain/v1/health </dev/null 2>/dev/null | python3 -c 'import json,sys; h=json.load(sys.stdin); r=h.get("ready"); a=h.get("ambiguous_runs"); print(f"ready={r} amb={a}")' 2>/dev/null || echo "unreadable")"
+    h2_amb="$(dc exec -T desktop-cell-2 curl --http2-prior-knowledge -sS --max-time 5 http://localhost:8080/internal/brain/v1/health </dev/null 2>/dev/null | python3 -c 'import json,sys; h=json.load(sys.stdin); r=h.get("ready"); a=h.get("ambiguous_runs"); print(f"ready={r} amb={a}")' 2>/dev/null || echo "unreadable")"
+    echo "::error::3.11.3 startup did not clean marked initial snapshot (count=${marked_left} state=${row_diag} cell1=[${h1_amb}] cell2=[${h2_amb}])" >&2
+    exit 1
+  fi
   for clr in desktop-issue-cycle desktop-coding desktop-requirements; do
     clr_ok="$(dc exec -T elsa-desktop-db psql -X -q -t -A -U elsa -d elsa \
       -c "SELECT count(*) FROM \"Elsa\".\"WorkflowDefinitions\" WHERE \"DefinitionId\" = '${clr}';")"
@@ -351,33 +373,48 @@ SQL
   python3 tests/cell-upgrade/driver.py verify-elsa-runs  "$GATEWAY_URL" "$KEY_DIR" "$RUNS_JSON" upgrade after-upgrade
   python3 tests/cell-upgrade/driver.py verify-916-repair "$GATEWAY_URL" "$KEY_DIR" "$RUNS_JSON" repair916 --expect-stuck
   python3 tests/cell-upgrade/driver.py check-saas        "$GATEWAY_URL" "$KEY_DIR" "$RUNS_JSON"
-  section_done "5. verified all 7 saved-run kinds + CLR defs + marked Pending cleanup + 1.0.0/1.1.0 on Elsa 3.11.3"
+  section_done "5. verified all 7 saved-run kinds + CLR defs + marked initial-snapshot cleanup + 1.0.0/1.1.0 on Elsa 3.11.3"
 
-  # Verify unmarked Pending kill row is kept untouched and reported as ambiguous_runs >= 1 on /health.
+  # Verify ambiguous initial-snapshot row (marked Interrupted but non-zero executionLogSequence, so
+  # IsProvenUnstartedFirstSnapshot is false) is kept untouched and reported as ambiguous_runs >= 1 on /health.
   dc exec -T elsa-desktop-db psql -X -q -v ON_ERROR_STOP=1 -U elsa -d elsa <<'SQL'
-CREATE TEMP TABLE _tpl AS SELECT * FROM "Elsa"."WorkflowInstances" LIMIT 1;
+CREATE TEMP TABLE _tpl AS SELECT * FROM "Elsa"."WorkflowInstances" WHERE "DefinitionId" = 'desktop-issue-cycle' LIMIT 1;
 UPDATE _tpl SET
-  "Id" = 'elsa311-unmarked-pending', "Status" = 'Running', "SubStatus" = 'Pending',
-  "IsExecuting" = FALSE, "FinishedAt" = NULL, "DataCompressionAlgorithm" = 'None',
-  "Data" = '{"id":"elsa311-unmarked-pending","executionLogSequence":0,"activityExecutionContexts":[],"bookmarks":[],"properties":{"Tamma:BrainCell:TenantId":"rehearsal-tenant","Tamma:BrainCell:Pool":"desktop"}}';
+  "Id" = 'elsa311-ambiguous-interrupted',
+  "CorrelationId" = 'elsa311-ambiguous-interrupted',
+  "ParentWorkflowInstanceId" = NULL,
+  "Status" = 'Running',
+  "SubStatus" = 'Interrupted',
+  "IsExecuting" = FALSE,
+  "FinishedAt" = NULL,
+  "IncidentCount" = 0,
+  "UpdatedAt" = NOW() - INTERVAL '10 minutes',
+  "DataCompressionAlgorithm" = 'None',
+  "Data" = '{"id":"elsa311-ambiguous-interrupted","executionLogSequence":1,"activityExecutionContexts":[],"bookmarks":[],"incidents":[],"completionCallbacks":[],"output":{},"properties":{"Tamma:BrainCell:TenantId":"rehearsal-tenant","Tamma:BrainCell:Pool":"desktop","Tamma:BrainCell:InitialStartSnapshot":"true"}}';
 INSERT INTO "Elsa"."WorkflowInstances" SELECT * FROM _tpl;
 SQL
   dc restart desktop-cell-1 >/dev/null
-  amb_ok=0
+  amb_ok=0 last_amb="unreadable"
   for _ in $(seq 1 45); do
     hb="$(dc exec -T desktop-cell-1 curl --http2-prior-knowledge -sS --max-time 5 http://localhost:8080/internal/brain/v1/health </dev/null 2>/dev/null || true)"
+    last_amb="$(printf '%s' "$hb" | python3 -c 'import json,sys; h=json.load(sys.stdin); r=h.get("ready"); a=h.get("ambiguous_runs"); print(f"ready={r} amb={a}")' 2>/dev/null || echo "unreadable")"
     if printf '%s' "$hb" | python3 -c 'import json,sys; h=json.load(sys.stdin); assert h.get("ambiguous_runs",0) >= 1' 2>/dev/null; then
       amb_ok=1; break
     fi
     sleep 2
   done
-  [ "$amb_ok" -eq 1 ] || { echo "::error::3.11.3 health did not report ambiguous_runs >= 1 for unmarked Pending row" >&2; exit 1; }
   unmarked_kept="$(dc exec -T elsa-desktop-db psql -X -q -t -A -U elsa -d elsa \
-    -c "SELECT count(*) FROM \"Elsa\".\"WorkflowInstances\" WHERE \"Id\" = 'elsa311-unmarked-pending';")"
-  [ "$unmarked_kept" = "1" ] || { echo "::error::3.11.3 deleted unmarked Pending row instead of keeping it" >&2; exit 1; }
+    -c "SELECT count(*) FROM \"Elsa\".\"WorkflowInstances\" WHERE \"Id\" = 'elsa311-ambiguous-interrupted';")"
+  if [ "$amb_ok" -ne 1 ]; then
+    row_diag="$(dc exec -T elsa-desktop-db psql -X -q -t -A -U elsa -d elsa \
+      -c "SELECT \"Status\" || '/' || \"SubStatus\" || ' is_executing=' || \"IsExecuting\" FROM \"Elsa\".\"WorkflowInstances\" WHERE \"Id\" = 'elsa311-ambiguous-interrupted';" || true)"
+    echo "::error::3.11.3 health did not report ambiguous_runs >= 1 (count=${unmarked_kept} state=${row_diag} cell1=[${last_amb}])" >&2
+    exit 1
+  fi
+  [ "$unmarked_kept" = "1" ] || { echo "::error::3.11.3 deleted ambiguous Interrupted row instead of keeping it (count=${unmarked_kept})" >&2; exit 1; }
   dc exec -T elsa-desktop-db psql -X -q -v ON_ERROR_STOP=1 -U elsa -d elsa \
-    -c "DELETE FROM \"Elsa\".\"WorkflowInstances\" WHERE \"Id\" = 'elsa311-unmarked-pending';" >/dev/null
-  section_done "6. verified unmarked Pending kill row kept untouched & reported via ambiguous_runs >= 1"
+    -c "DELETE FROM \"Elsa\".\"WorkflowInstances\" WHERE \"Id\" = 'elsa311-ambiguous-interrupted';" >/dev/null
+  section_done "6. verified ambiguous initial-snapshot row kept untouched & reported via ambiguous_runs >= 1"
 
   # Restore pre-upgrade 3.5.3 backup back onto 3.5.3 cells on PostgreSQL 16 + shared Redis through REAL wrapper!
   rest_out="$(run_wrapper "elsa311-rest-1" restore "" 0 RUN_MIGRATE_ONLY=0 2>&1)"
@@ -709,12 +746,13 @@ INSERT INTO "Elsa"."WorkflowInstances" SELECT * FROM _tpl;
 SQL
 rc=0; unexp_a="$(run_wrapper "rehearsal-unexp-a" upgrade "$NEW_TAG" 0 2>&1)" || rc=$?
 if [ "$rc" -eq 0 ] || ! grep -q '^unexpected runs (non-brain): desktop some$' <<<"$unexp_a" \
+   || ! grep -q '^unexpected runs (non-brain) definitions: desktop create-issues$' <<<"$unexp_a" \
    || ! grep -q '^unexpected runs (disabled-brain): desktop none$' <<<"$unexp_a" \
    || ! grep -q 'pool_upgrade_accept_unexpected_runs=true' <<<"$unexp_a"; then
   echo "::error::unexpected non-brain drill did not fail closed as expected" >&2; exit 1
 fi
-if grep -qE 'create-issues|drill-nonbrain-1' <<<"$unexp_a"; then
-  echo "::error::public log leaked non-brain workflow name or run ID" >&2; exit 1
+if grep -q 'drill-nonbrain-1' <<<"$unexp_a"; then
+  echo "::error::public log leaked non-brain run ID" >&2; exit 1
 fi
 dc exec -T elsa-desktop-db psql -X -q -v ON_ERROR_STOP=1 -U elsa -d elsa <<'SQL'
 DELETE FROM "Elsa"."WorkflowInstances" WHERE "Id" = 'drill-nonbrain-1';
@@ -724,11 +762,12 @@ INSERT INTO "Elsa"."WorkflowInstances" SELECT * FROM _tpl;
 SQL
 rc=0; unexp_b="$(run_wrapper "rehearsal-unexp-b" upgrade "$NEW_TAG" 0 2>&1)" || rc=$?
 if [ "$rc" -eq 0 ] || ! grep -q '^unexpected runs (non-brain): desktop none$' <<<"$unexp_b" \
-   || ! grep -q '^unexpected runs (disabled-brain): desktop some$' <<<"$unexp_b"; then
+   || ! grep -q '^unexpected runs (disabled-brain): desktop some$' <<<"$unexp_b" \
+   || ! grep -q '^unexpected runs (disabled-brain) definitions: desktop research$' <<<"$unexp_b"; then
   echo "::error::unexpected disabled-brain child drill did not fail closed as expected" >&2; exit 1
 fi
-if grep -qE 'research|drill-disabled-child-1' <<<"$unexp_b"; then
-  echo "::error::public log leaked disabled-brain workflow name or run ID" >&2; exit 1
+if grep -q 'drill-disabled-child-1' <<<"$unexp_b"; then
+  echo "::error::public log leaked disabled-brain run ID" >&2; exit 1
 fi
 unexp_acc="$(run_wrapper "rehearsal-unexp-acc" upgrade "$NEW_TAG" 0 ACCEPT_UNEXPECTED_RUNS=1 2>&1)"
 grep -q "^POOL_MOVE_DONE action=upgrade pool=desktop tag=${NEW_TAG}$" <<<"$unexp_acc" \
@@ -737,25 +776,8 @@ dc exec -T elsa-desktop-db psql -X -q -v ON_ERROR_STOP=1 -U elsa -d elsa \
   -c "DELETE FROM \"Elsa\".\"WorkflowInstances\" WHERE \"Id\" = 'drill-disabled-child-1';" >/dev/null
 section_done "7b. desktop unexpected runs: (a) non-brain & (b) switched-off child stopped move, explicit accept continued"
 
-# 7c. SaaS pool: (a) hourly-analytics-rollup blocked, then clean SaaS upgrade (OLD->NEW) & restore (NEW->OLD) with 10s drain!
-dc exec -T elsa-saas-db psql -X -q -v ON_ERROR_STOP=1 -U elsa -d elsa <<'SQL'
-CREATE TEMP TABLE _tpl AS SELECT * FROM "Elsa"."WorkflowInstances" LIMIT 1;
-UPDATE _tpl SET "Id" = 'drill-saas-analytics-1', "DefinitionId" = 'hourly-analytics-rollup', "Status" = 'Running', "SubStatus" = 'Suspended', "ParentWorkflowInstanceId" = NULL;
-INSERT INTO "Elsa"."WorkflowInstances" SELECT * FROM _tpl;
-SQL
-rc=0; saas_unexp="$(MOVE_POOL=saas run_wrapper "rehearsal-saas-unexp" upgrade "$NEW_TAG" 0 2>&1)" || rc=$?
-if [ "$rc" -eq 0 ] || ! grep -q '^unexpected runs (non-brain): saas some$' <<<"$saas_unexp" \
-   || ! grep -q '^unexpected runs (disabled-brain): saas none$' <<<"$saas_unexp"; then
-  echo "::error::saas hourly-analytics-rollup drill did not fail closed with non-brain=some" >&2; exit 1
-fi
-if grep -qE 'hourly-analytics-rollup|drill-saas-analytics-1' <<<"$saas_unexp"; then
-  echo "::error::public log leaked saas analytics workflow name or run ID" >&2; exit 1
-fi
-dc exec -T elsa-saas-db psql -X -q -v ON_ERROR_STOP=1 -U elsa -d elsa \
-  -c "DELETE FROM \"Elsa\".\"WorkflowInstances\" WHERE \"Id\" = 'drill-saas-analytics-1';" >/dev/null
-MOVE_POOL=saas run_wrapper "rehearsal-saas-unexp" upgrade "$NEW_TAG" 0 >/dev/null
-# Restore back to OLD_TAG first so the timed SaaS upgrade runs cleanly from OLD_TAG -> NEW_TAG!
-MOVE_POOL=saas run_wrapper "rehearsal-saas-back-old" restore "" 0 >/dev/null
+# 7c. SaaS pool: clean SaaS upgrade (OLD->NEW) & restore (NEW->OLD) timings FIRST (on a clean DB),
+#     then (a) hourly-analytics-rollup drill so the drill row is never restored from an earlier backup!
 saas_upg_out="$(MOVE_POOL=saas run_wrapper "rehearsal-time-saas-upg" upgrade "$NEW_TAG" 0 2>&1)"
 saas_upg_line="$(extract_timing saas upgrade "$saas_upg_out")"
 echo "$saas_upg_line"
@@ -763,8 +785,26 @@ saas_rest_out="$(MOVE_POOL=saas run_wrapper "rehearsal-time-saas-rest" restore "
 saas_rest_line="$(extract_timing saas restore "$saas_rest_out")"
 echo "$saas_rest_line"
 echo "DOWNTIME_SUMMARY pool=saas upgrade=$(total_of "$saas_upg_line")s restore=$(total_of "$saas_rest_line")s (a Desktop is refused only when closed longer than 45s)"
+
+dc exec -T elsa-saas-db psql -X -q -v ON_ERROR_STOP=1 -U elsa -d elsa <<'SQL'
+CREATE TEMP TABLE _tpl AS SELECT * FROM "Elsa"."WorkflowInstances" LIMIT 1;
+UPDATE _tpl SET "Id" = 'drill-saas-analytics-1', "DefinitionId" = 'hourly-analytics-rollup', "Status" = 'Running', "SubStatus" = 'Suspended', "ParentWorkflowInstanceId" = NULL;
+INSERT INTO "Elsa"."WorkflowInstances" SELECT * FROM _tpl;
+SQL
+rc=0; saas_unexp="$(MOVE_POOL=saas run_wrapper "rehearsal-saas-unexp" upgrade "$NEW_TAG" 0 2>&1)" || rc=$?
+if [ "$rc" -eq 0 ] || ! grep -q '^unexpected runs (non-brain): saas some$' <<<"$saas_unexp" \
+   || ! grep -q '^unexpected runs (non-brain) definitions: saas hourly-analytics-rollup$' <<<"$saas_unexp" \
+   || ! grep -q '^unexpected runs (disabled-brain): saas none$' <<<"$saas_unexp"; then
+  echo "::error::saas hourly-analytics-rollup drill did not fail closed with non-brain=some" >&2; exit 1
+fi
+if grep -q 'drill-saas-analytics-1' <<<"$saas_unexp"; then
+  echo "::error::public log leaked saas analytics run ID" >&2; exit 1
+fi
+dc exec -T elsa-saas-db psql -X -q -v ON_ERROR_STOP=1 -U elsa -d elsa \
+  -c "DELETE FROM \"Elsa\".\"WorkflowInstances\" WHERE \"Id\" = 'drill-saas-analytics-1';" >/dev/null
+MOVE_POOL=saas run_wrapper "rehearsal-saas-unexp" upgrade "$NEW_TAG" 0 >/dev/null
 python3 tests/cell-upgrade/driver.py check-saas "$GATEWAY_URL" "$KEY_DIR" "$RUNS_JSON"
-section_done "7c. saas hourly-analytics-rollup blocked as (a), clean saas upgrade & restore timings printed"
+section_done "7c. clean saas upgrade & restore timings printed, hourly-analytics-rollup blocked as (a)"
 
 # 8. reset_empty onto NEW_TAG (backs up & verifies first, drops/recreates elsa, turns resume switch ON, reopens)
 rm -f "${WORK_DIR}/pool-desktop.env"

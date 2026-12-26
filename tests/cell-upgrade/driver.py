@@ -666,7 +666,11 @@ def cmd_verify_reopened(gateway_url: str, key_dir: Path, state_path: Path, phase
 
 def cmd_verify_empty(gateway_url: str, key_dir: Path, state_path: Path) -> None:
     state = json.loads(state_path.read_text(encoding="utf-8"))
-    d = build_clients(gateway_url, key_dir)["desktop"]
+    d = (
+        seat_client(gateway_url, key_dir, "elsa-upgrade")
+        if "sets" in state
+        else build_clients(gateway_url, key_dir)["desktop"]
+    )
     # Start a run? No, use a seeded run whose token was never consumed in Redis or call /events:
     # /v1/workflows/events checks the cell directly without Redis position replay rejection.
     sr = state["step_run"]

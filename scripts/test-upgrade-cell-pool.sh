@@ -170,7 +170,9 @@ db="${STUB_UNEXP_DB:-none}"
 if [ -n "${STUB_UNEXP_REASON:-}" ]; then echo "unexpected runs reason: ${STUB_UNEXP_REASON}" >&2; fi
 if [ -n "${STUB_UNEXP_RAW_ERR:-}" ]; then echo "${STUB_UNEXP_RAW_ERR}" >&2; fi
 echo "unexpected runs (non-brain): $2 ${nb}"
+if [ "$nb" = "some" ] && [ -n "${STUB_UNEXP_NB_DEFS:-}" ]; then echo "unexpected runs (non-brain) definitions: $2 ${STUB_UNEXP_NB_DEFS}"; fi
 echo "unexpected runs (disabled-brain): $2 ${db}"
+if [ "$db" = "some" ] && [ -n "${STUB_UNEXP_DB_DEFS:-}" ]; then echo "unexpected runs (disabled-brain) definitions: $2 ${STUB_UNEXP_DB_DEFS}"; fi
 [ "$nb" = "none" ] && [ "$db" = "none" ] && exit 0
 exit 1
 STUB
@@ -454,20 +456,22 @@ STUB
   #     - unknown (missing script) stops move; ACCEPT_UNEXPECTED_RUNS=1 continues
   #     - reset_empty skips the check even when unexpected runs exist
   : > "$stub/u/log"
-  rc=0; out="$(run_u op-unexp-a upgrade TARGET_IMAGE="ghcr.io/tam-ma/tamma-elsa:sha-next340" STUB_UNEXP_NB=some 2>&1)" || rc=$?
+  rc=0; out="$(run_u op-unexp-a upgrade TARGET_IMAGE="ghcr.io/tam-ma/tamma-elsa:sha-next340" STUB_UNEXP_NB=some STUB_UNEXP_NB_DEFS="create-issues" 2>&1)" || rc=$?
   if [ "$rc" -eq 0 ] || ! grep -q "unexpected_runs" <<<"$out" || ! grep -q "pool_upgrade_accept_unexpected_runs=true" <<<"$out"; then
     fail "unexpected non-brain runs did not stop with clear decision message: $out"
   fi
   grep -q '^unexpected runs (non-brain): desktop some$' <<<"$out" || fail "missing non-brain=some line"
+  grep -q '^unexpected runs (non-brain) definitions: desktop create-issues$' <<<"$out" || fail "missing non-brain definitions line: $out"
   grep -q '^unexpected runs (disabled-brain): desktop none$' <<<"$out" || fail "missing disabled-brain=none line"
   if grep -q '^compose up ' "$stub/u/log"; then fail "started new cells despite unexpected non-brain runs"; fi
   # shellcheck disable=SC1091
   bak_unexp="$(. "$stub/u/state/move-desktop.env" && printf '%s' "$BACKUP_FILE")"
   [ -n "$bak_unexp" ] && [ -f "$bak_unexp" ] || fail "backup was not kept when unexpected runs stopped move"
 
-  rc=0; out="$(run_u op-unexp-b upgrade TARGET_IMAGE="ghcr.io/tam-ma/tamma-elsa:sha-next340" STUB_UNEXP_DB=some 2>&1)" || rc=$?
-  if [ "$rc" -eq 0 ] || ! grep -q '^unexpected runs (disabled-brain): desktop some$' <<<"$out"; then
-    fail "unexpected disabled-brain runs did not stop move: $out"
+  rc=0; out="$(run_u op-unexp-b upgrade TARGET_IMAGE="ghcr.io/tam-ma/tamma-elsa:sha-next340" STUB_UNEXP_DB=some STUB_UNEXP_DB_DEFS="research" 2>&1)" || rc=$?
+  if [ "$rc" -eq 0 ] || ! grep -q '^unexpected runs (disabled-brain): desktop some$' <<<"$out" \
+     || ! grep -q '^unexpected runs (disabled-brain) definitions: desktop research$' <<<"$out"; then
+    fail "unexpected disabled-brain runs did not stop move with definition list: $out"
   fi
   out="$(run_u op-unexp-acc upgrade TARGET_IMAGE="ghcr.io/tam-ma/tamma-elsa:sha-next340" STUB_UNEXP_DB=some ACCEPT_UNEXPECTED_RUNS=1 2>&1)" \
     || fail "explicit ACCEPT_UNEXPECTED_RUNS=1 did not allow continuing: $out"
