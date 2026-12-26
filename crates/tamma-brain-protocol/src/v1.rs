@@ -4512,6 +4512,16 @@ pub mod internal {
         /// Tamma engine 22: the start's `measured_failure`, as sent.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pub measured_failure: Option<crate::MeasuredFailure>,
+        /// SHA-256 hex digest of the start request as sent, without
+        /// `capabilities` and `protocol_version`. Stored in the cell's
+        /// permanent start ledger so repeated starts verify request identity.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub start_hash: Option<String>,
+        /// Opaque tag (hash) of the starting device, never the raw `device_id`.
+        /// Echoed back on repeated starts so the gateway can check device
+        /// ownership even when no Redis head exists.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub start_device: Option<String>,
     }
 
     /// What a start from this caller could pin: the start's caller, protocol
@@ -4938,6 +4948,14 @@ pub mod internal {
         /// the run and of those below it reported as done.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         pub done_actions: Vec<String>,
+        /// On a start: `true` when the cell matched an existing start record
+        /// rather than creating a new run. Missing or `false` means new.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub repeated: Option<bool>,
+        /// On a repeated start: the opaque `start_device` tag from the cell's
+        /// start record.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub start_device: Option<String>,
     }
 
     /// Body of a `complete` decision (`desktop-requirements`).

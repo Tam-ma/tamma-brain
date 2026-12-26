@@ -134,84 +134,6 @@ pub enum PositionWrite<'a> {
     End,
 }
 
-/// Permanent start record for a run created with a `client_request_id`.
-///
-/// Keyed by the derived `run_id` scope (`*run_id.as_bytes()`), stored with no
-/// TTL so it outlives cell retention, cell sweeps, and any gateway head/ended
-/// cleanup. Holds hashes and identifiers only — never request text.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct StartRecord {
-    pub device_id: String,
-    pub request_hash: [u8; 32],
-    pub cell_id: String,
-    pub ended: bool,
-}
-
-impl StartRecord {
-    const VERSION: u8 = 1;
-
-    /// Compact binary encoding:
-    /// `[version:1][ended:1][request_hash:32][device_id_len:2 LE][device_id][cell_id_len:2 LE][cell_id]`
-    pub fn encode(&self) -> Vec<u8> {
-        let dev = self.device_id.as_bytes();
-        let cell = self.cell_id.as_bytes();
-        let dev_len = u16::try_from(dev.len()).unwrap_or(u16::MAX);
-        let cell_len = u16::try_from(cell.len()).unwrap_or(u16::MAX);
-        let mut out = Vec::with_capacity(1 + 1 + 32 + 2 + dev.len() + 2 + cell.len());
-        out.push(Self::VERSION);
-        out.push(u8::from(self.ended));
-        out.extend_from_slice(&self.request_hash);
-        out.extend_from_slice(&dev_len.to_le_bytes());
-        out.extend_from_slice(&dev[..usize::from(dev_len)]);
-        out.extend_from_slice(&cell_len.to_le_bytes());
-        out.extend_from_slice(&cell[..usize::from(cell_len)]);
-        out
-    }
-
-    pub fn decode(raw: &[u8]) -> Option<Self> {
-        if raw.len() < 1 + 1 + 32 + 2 + 2 || raw[0] != Self::VERSION {
-            return None;
-        }
-        let ended = match raw[1] {
-            0 => false,
-            1 => true,
-            _ => return None,
-        };
-        let mut request_hash = [0u8; 32];
-        request_hash.copy_from_slice(&raw[2..34]);
-        let dev_len = usize::from(u16::from_le_bytes([raw[34], raw[35]]));
-        let dev_end = 36usize.checked_add(dev_len)?;
-        let cell_len_end = dev_end.checked_add(2)?;
-        if raw.len() < cell_len_end {
-            return None;
-        }
-        let device_id = std::str::from_utf8(&raw[36..dev_end]).ok()?.to_string();
-        let cell_len = usize::from(u16::from_le_bytes([raw[dev_end], raw[dev_end + 1]]));
-        let cell_end = cell_len_end.checked_add(cell_len)?;
-        if raw.len() != cell_end {
-            return None;
-        }
-        let cell_id = std::str::from_utf8(&raw[cell_len_end..cell_end])
-            .ok()?
-            .to_string();
-        Some(Self {
-            device_id,
-            request_hash,
-            cell_id,
-            ended,
-        })
-    }
-}
-
-/// Outcome of atomically claiming a [`StartRecord`].
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum StartClaim {
-    /// No record existed; this caller's record is now stored.
-    Claimed,
-    /// A record already existed (returned as stored).
-    Existing(StartRecord),
-}
-
 /// A run's high-water mark and position, read together.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct RunMark {
@@ -315,31 +237,11 @@ pub trait IdempotencyStore: Send + Sync {
     ) -> Result<Arc<[u8]>, StoreUnavailable> {
         Err(StoreUnavailable)
     }
-    /// Reads the permanent [`StartRecord`] for `scope`, if any.
-    fn start_record(&self, _scope: &[u8; 16]) -> Result<Option<StartRecord>, StoreUnavailable> {
-        Err(StoreUnavailable)
-    }
-    /// Atomically inserts `record` for `scope` if absent (`Claimed`), or
-    /// returns the existing record (`Existing`). Stored with no TTL.
-    fn start_claim(
-        &self,
-        _scope: &[u8; 16],
-        _record: &StartRecord,
-    ) -> Result<StartClaim, StoreUnavailable> {
-        Err(StoreUnavailable)
-    }
-    /// Removes a claimed [`StartRecord`] after a definite 4xx cell refusal
-    /// (no run was made). No-op if a head already exists or the record changed.
-    fn start_release(
-        &self,
-        _scope: &[u8; 16],
-        _expected: &StartRecord,
-    ) -> Result<(), StoreUnavailable> {
-        Err(StoreUnavailable)
-    }
-    /// Marks an existing [`StartRecord`] as ended (`ended = true`). No-op if
-    /// no start record exists for `scope`.
-    fn start_mark_ended(&self, _scope: &[u8; 16]) -> Result<(), StoreUnavailable> {
+    /// Atomically removes the run's head and short-lived `Op::Start` cached
+    /// answer (e.g. after the cell reports the run ended or unknown, or after
+    /// `open/cancel`). Fails closed with `StoreUnavailable` so the caller can
+    /// return retryable 503.
+    fn forget_start(&self, _scope: &[u8; 16]) -> Result<(), StoreUnavailable> {
         Err(StoreUnavailable)
     }
 }
@@ -359,8 +261,6 @@ struct RunEntry {
     /// The run's terminal record, once claimed (no TTL).
     terminal: Option<Arc<[u8]>>,
     head: Option<RunHead>,
-    /// Permanent start record for a `client_request_id` run (no TTL).
-    start: Option<StartRecord>,
 }
 
 pub struct InMemoryIdempotencyStore {
@@ -516,9 +416,6 @@ impl IdempotencyStore for InMemoryIdempotencyStore {
             PositionWrite::End => {
                 run.position = None;
                 run.terminal = Some(body);
-                if let Some(s) = &mut run.start {
-                    s.ended = true;
-                }
             }
         }
         IdemOutcome::Miss
@@ -627,11 +524,7 @@ impl IdempotencyStore for InMemoryIdempotencyStore {
             if r.hwm.is_some_and(|h| now_ms.saturating_sub(h.1) >= hwm_ttl) {
                 r.hwm = None;
             }
-            r.hwm.is_some()
-                || r.position.is_some()
-                || r.terminal.is_some()
-                || r.head.is_some()
-                || r.start.is_some()
+            r.hwm.is_some() || r.position.is_some() || r.terminal.is_some() || r.head.is_some()
         });
         before - self.entries.len()
     }
@@ -646,57 +539,23 @@ impl IdempotencyStore for InMemoryIdempotencyStore {
         record: Arc<[u8]>,
     ) -> Result<Arc<[u8]>, StoreUnavailable> {
         let mut run = self.runs.entry(*scope).or_default();
-        if let Some(t) = run.terminal.clone() {
-            if let Some(s) = &mut run.start {
-                s.ended = true;
-            }
-            return Ok(t);
+        if let Some(t) = &run.terminal {
+            return Ok(t.clone());
         }
         run.position = None;
         run.terminal = Some(record.clone());
-        if let Some(s) = &mut run.start {
-            s.ended = true;
-        }
         Ok(record)
     }
 
-    fn start_record(&self, scope: &[u8; 16]) -> Result<Option<StartRecord>, StoreUnavailable> {
-        Ok(self.runs.get(scope).and_then(|r| r.start.clone()))
-    }
-
-    fn start_claim(
-        &self,
-        scope: &[u8; 16],
-        record: &StartRecord,
-    ) -> Result<StartClaim, StoreUnavailable> {
-        let mut run = self.runs.entry(*scope).or_default();
-        if let Some(existing) = &run.start {
-            return Ok(StartClaim::Existing(existing.clone()));
+    fn forget_start(&self, scope: &[u8; 16]) -> Result<(), StoreUnavailable> {
+        if let Some(mut r) = self.runs.get_mut(scope) {
+            r.head = None;
         }
-        run.start = Some(record.clone());
-        Ok(StartClaim::Claimed)
-    }
-
-    fn start_release(
-        &self,
-        scope: &[u8; 16],
-        expected: &StartRecord,
-    ) -> Result<(), StoreUnavailable> {
-        if let Some(mut run) = self.runs.get_mut(scope) {
-            if run.head.is_none() && run.terminal.is_none() && run.start.as_ref() == Some(expected)
-            {
-                run.start = None;
-            }
-        }
-        Ok(())
-    }
-
-    fn start_mark_ended(&self, scope: &[u8; 16]) -> Result<(), StoreUnavailable> {
-        if let Some(mut run) = self.runs.get_mut(scope) {
-            if let Some(s) = &mut run.start {
-                s.ended = true;
-            }
-        }
+        self.entries.remove(&IdemKey {
+            scope: *scope,
+            step_seq: 0,
+            op: Op::Start,
+        });
         Ok(())
     }
 }

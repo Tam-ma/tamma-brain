@@ -921,6 +921,10 @@ struct CellErrorCodeBody {
     /// [`CellErrorCodeBody::flow_reason`] and [`CellErrorCodeBody::unreadable_reason`].
     #[serde(default)]
     reason: Option<serde_json::Value>,
+    /// On `409 run_already_advanced` from `PATH_START`: opaque `start_device`
+    /// tag of the cell's start record.
+    #[serde(default)]
+    start_device: Option<String>,
 }
 
 impl CellErrorCodeBody {
@@ -2477,34 +2481,41 @@ pub fn derive_start_run_id(
     Uuid::from_bytes(bytes)
 }
 
-/// Whether a cell/backend error on `START` is a definite 4xx refusal where no
-/// run was created on the cell (so the pre-claimed start record may be released).
-/// Unclear failures (timeouts, 5xx, `CellUnavailable`, `CellUpstream`,
-/// `StoreUnavailable`, `InstanceFinished`, `Conflict`) keep the start record.
-pub fn is_definite_start_refusal(e: &CoreError) -> bool {
-    matches!(
-        e,
-        CoreError::BadRequest(_)
-            | CoreError::Unauthorized(_)
-            | CoreError::Forbidden(_)
-            | CoreError::EntitlementRequired
-            | CoreError::VersionRetired
-            | CoreError::UpdateRequired
-            | CoreError::ClientUpdateRequired
-            | CoreError::ClientLacks(_)
-            | CoreError::NotAvailable(_)
-            | CoreError::NotFound(_)
-            | CoreError::UnsupportedInPool
-            | CoreError::CellClientUpdateRequired
-            | CoreError::StepNeedsClientUpdate(_)
-            | CoreError::PoolMismatch
-    )
+/// Opaque tag for a `device_id` sent to the cell's start ledger (never the raw
+/// `device_id`).
+pub fn start_device_tag(device_id: &str) -> String {
+    hex::encode(sha256(&[
+        b"tamma-brain:start-device:v1\0",
+        device_id.as_bytes(),
+    ]))
 }
 
-/// Outcome of calling cell `PATH_START` with a specific `run_id`.
+/// Outcome of calling `ElsaCellBackend::start_with_id` against the cell's
+/// start ledger.
 pub enum StartOutcome {
-    Started(Box<StartRunResponse>),
-    AlreadyAdvanced,
+    /// Step 1 `Execute` directive ready for this device.
+    Started {
+        response: Box<StartRunResponse>,
+        /// `true` iff this cell call moved the start record from `creating` to
+        /// `created` (`repeated` missing or `false`).
+        is_new: bool,
+    },
+    /// Run already moved past its first directive, or its first directive is
+    /// `AwaitHuman` / `SpawnSubWorkflows` (a continuable head has already been
+    /// saved before returning).
+    AlreadyAdvanced { run_id: String, is_new: bool },
+    /// Run belongs to another device of the same seat (a continuable head has
+    /// been saved if the cell returned a directive, so `continue` works).
+    OtherDevice { run_id: String, is_new: bool },
+    /// Run ended, was cancelled, or was pruned on the cell (head and stored
+    /// start answer have already been removed atomically).
+    Ended,
+}
+
+enum CellStartReply {
+    Directive(Box<InternalCellDirectiveResponse>),
+    AlreadyAdvanced { start_device: Option<String> },
+    Mismatch,
     Ended,
 }
 
@@ -2537,6 +2548,118 @@ impl ElsaCellBackend {
     }
 
     /// Signed POST to a cell, with bounded body read and clean error mapping.
+    /// Calls cell `PATH_START` and decodes the start-ledger 409 codes
+    /// (`start_request_mismatch`, `instance_finished`, `run_already_advanced`
+    /// with optional `start_device`) as well as `500 instance_faulted`.
+    async fn call_start(
+        &self,
+        cell: &CellInfo,
+        expected_pool: CellPool,
+        tenant_id: &str,
+        body: &InternalCellStartRequest,
+        now_ms: u64,
+    ) -> CoreResult<CellStartReply> {
+        if cell.pool != expected_pool {
+            return Err(CoreError::PoolMismatch);
+        }
+        let bytes = serde_json::to_vec(body).map_err(|e| CoreError::Internal(e.to_string()))?;
+        let mut resp = self
+            .send(cell, PATH_START, tenant_id, bytes, now_ms, None)
+            .await?;
+        let status = resp.status().as_u16();
+        match status {
+            200..=299 => {
+                let buf = self
+                    .read_body_max(resp, self.s.max_response_bytes)
+                    .await
+                    .inspect_err(|e| log_unread_body(cell, PATH_START, status, e))?;
+                if tamma_brain_protocol::refuse_duplicate_keys(&buf)
+                    == Err(tamma_brain_protocol::ERROR_DUPLICATE_KEY)
+                {
+                    return Err(decode_error(&buf));
+                }
+                let decoded: InternalCellDirectiveResponse =
+                    decode_body(cell, PATH_START, status, &buf)?;
+                Ok(CellStartReply::Directive(Box::new(decoded)))
+            }
+            400 => {
+                let detail = read_cell_error_body(&mut resp)
+                    .await
+                    .and_then(CellErrorCodeBody::valid_code)
+                    .unwrap_or_else(|| "rejected by workflow cell".into());
+                Err(CoreError::BadRequest(detail))
+            }
+            404 => {
+                if read_cell_error_body(&mut resp)
+                    .await
+                    .is_some_and(|b| b.has_code("unknown_instance"))
+                {
+                    return Ok(CellStartReply::Ended);
+                }
+                Err(CoreError::NotFound("workflow".into()))
+            }
+            409 => {
+                let err_body = read_cell_error_body(&mut resp).await;
+                if let Some(ref b) = err_body {
+                    if b.has_code("start_request_mismatch") {
+                        return Ok(CellStartReply::Mismatch);
+                    }
+                    if b.has_code("instance_finished") {
+                        return Ok(CellStartReply::Ended);
+                    }
+                    if b.has_code("run_already_advanced") {
+                        return Ok(CellStartReply::AlreadyAdvanced {
+                            start_device: b.start_device.clone(),
+                        });
+                    }
+                }
+                Err(cell_conflict(err_body.as_ref()))
+            }
+            410 => Err(CoreError::VersionRetired),
+            422 => {
+                if read_cell_error_body(&mut resp)
+                    .await
+                    .is_some_and(|b| b.has_code(CELL_ERROR_CLIENT_UPDATE_REQUIRED))
+                {
+                    return Err(CoreError::CellClientUpdateRequired);
+                }
+                Err(CoreError::UnsupportedInPool)
+            }
+            503 => {
+                let err_body = read_cell_error_body(&mut resp).await;
+                let subflow = err_body
+                    .as_ref()
+                    .is_some_and(|b| b.has_code(CELL_ERROR_SUBFLOW_UNAVAILABLE));
+                let known = err_body
+                    .as_ref()
+                    .filter(|b| subflow || b.has_code(CELL_ERROR_FLOW_UNAVAILABLE))
+                    .map(CellErrorCodeBody::flow_reason);
+                let reason = known.map(|r| r.unwrap_or("other"));
+                if reason.is_some_and(|r| CELL_FLOW_REASONS_NOT_AVAILABLE.contains(&r)) {
+                    return Err(workflow_not_available());
+                }
+                if subflow {
+                    return Err(CoreError::SubflowUnavailable {
+                        retry_after_ms: tamma_brain_core::cells::DEFAULT_CELL_RETRY_AFTER_MS,
+                        reason: known.flatten(),
+                    });
+                }
+                Err(unavailable())
+            }
+            502 | 504 => Err(unavailable()),
+            500 => {
+                let faulted = read_cell_error_body(&mut resp)
+                    .await
+                    .is_some_and(|b| b.has_code("instance_faulted"));
+                if faulted && body.start_hash.is_some() {
+                    return Err(unavailable());
+                }
+                Err(upstream("cell returned an error status"))
+            }
+            _ => Err(upstream("cell returned an error status")),
+        }
+    }
+
     async fn call<Req: Serialize, Resp: DeserializeOwned + schemars::JsonSchema>(
         &self,
         cell: &CellInfo,
@@ -3813,30 +3936,31 @@ impl ElsaCellBackend {
         req: &StartRunRequest,
         now_ms: u64,
     ) -> CoreResult<StartRunResponse> {
+        let merged_caps = req.capabilities.as_deref().unwrap_or(&[]);
         match self
-            .start_with_id(ctx, req, Uuid::new_v4(), None, None, false, now_ms)
+            .start_with_id(ctx, req, Uuid::new_v4(), None, merged_caps, now_ms)
             .await?
         {
-            StartOutcome::Started(resp) => Ok(*resp),
-            StartOutcome::AlreadyAdvanced | StartOutcome::Ended => {
-                Err(upstream("cell start must return an execute decision"))
-            }
+            StartOutcome::Started { response, .. } => Ok(*response),
+            StartOutcome::AlreadyAdvanced { .. }
+            | StartOutcome::OtherDevice { .. }
+            | StartOutcome::Ended => Err(upstream("cell start must return an execute decision")),
         }
     }
 
-    /// Starts (or replays on a cell when no head exists yet) a run with an
-    /// explicit `run_id`, optionally pinned to `pinned_cell_id` (which survives
-    /// pool moves) and sealed for `seal_for_device` (when another device asks
-    /// before a head was stored).
-    #[allow(clippy::too_many_arguments)]
+    /// Starts (or replays via the cell's PostgreSQL start ledger) a run with
+    /// `run_id`. Sends optional `start_hash` and opaque `start_device` tag when
+    /// `start_hash` is `Some`.
+    ///
+    /// Saves a continuable head (and child heads) for EVERY first directive
+    /// (`Execute`, `AwaitHuman`, `SpawnSubWorkflows`) before returning `run_id`.
     pub async fn start_with_id(
         &self,
         ctx: &AuthContext,
         req: &StartRunRequest,
         run_id: Uuid,
-        pinned_cell_id: Option<&str>,
-        seal_for_device: Option<&str>,
-        retry_faulted_as_unavailable: bool,
+        start_hash: Option<[u8; 32]>,
+        merged_caps: &[String],
         now_ms: u64,
     ) -> CoreResult<StartOutcome> {
         self.validate_start_request(req)?;
@@ -3851,14 +3975,20 @@ impl ElsaCellBackend {
             }
         };
         let issue = compact_issue(&req.issue)?;
-        // Strict pool isolation: placement only ever looks at ctx.pool.
-        let cell = match pinned_cell_id {
+        let scope = *run_id.as_bytes();
+        let existing_head = self.positions.head(&scope).map_err(|_| store_retry())?;
+        let head_claims = existing_head
+            .as_ref()
+            .map(|h| self.engine.open_for_seat(ctx, &h.token))
+            .transpose()?;
+        // Route to the pinned cell if a head exists (survives pool moves),
+        // otherwise assign/read the tenant's cell in `ctx.pool`.
+        let cell = match head_claims.as_ref().and_then(|c| c.cell_id.as_deref()) {
             Some(cell_id) => self.cells.route_pinned(ctx.pool, cell_id)?,
             None => self.cells.assign_tenant(ctx.pool, &ctx.tenant_id)?,
         };
+        let my_device_tag = start_device_tag(&ctx.device_id);
         let body = InternalCellStartRequest {
-            // Only the capabilities this gateway knows: one it does not
-            // may cover fields it would drop.
             capabilities: tamma_brain_protocol::known_capabilities(req.capabilities.as_deref()),
             run_context: req.run_context.clone(),
             run_id: run_id.to_string(),
@@ -3874,202 +4004,252 @@ impl ElsaCellBackend {
             protocol_version: Some(negotiated.into()),
             inputs: req.inputs.clone(),
             measured_failure: req.measured_failure.clone(),
+            start_hash: start_hash.map(hex::encode),
+            start_device: start_hash.map(|_| my_device_tag.clone()),
         };
-        let resp: InternalCellDirectiveResponse = match self
-            .call(&cell, ctx.pool, PATH_START, &ctx.tenant_id, &body, now_ms)
-            .await
-        {
-            Ok(r) => r,
-            Err(CoreError::InstanceFinished) => return Ok(StartOutcome::Ended),
-            Err(CoreError::CellUpstream(ref m))
-                if retry_faulted_as_unavailable && m == "instance_faulted" =>
-            {
-                return Err(unavailable());
+        let reply = self
+            .call_start(&cell, ctx.pool, &ctx.tenant_id, &body, now_ms)
+            .await?;
+        match reply {
+            CellStartReply::Mismatch => Err(CoreError::StartRequestMismatch),
+            CellStartReply::Ended => {
+                self.positions
+                    .forget_start(&scope)
+                    .map_err(|_| store_retry())?;
+                Ok(StartOutcome::Ended)
             }
-            Err(e) => return Err(e),
-        };
-        validate_envelope(&resp)?;
-        if is_ending(&resp.decision) {
-            return Ok(StartOutcome::Ended);
-        }
-        let InternalCellDecision::Execute(step) = &resp.decision else {
-            return Ok(StartOutcome::AlreadyAdvanced);
-        };
-        let mut claims = RunClaims {
-            run_id,
-            tenant_id: ctx.tenant_id.clone(),
-            seat_id: ctx.seat_id.clone(),
-            device_id: seal_for_device.unwrap_or(&ctx.device_id).to_string(),
-            workflow_id: req.workflow_id.clone(),
-            workflow_version: resp.workflow_version.clone(),
-            pack_version: resp.pack_version.clone(),
-            stage_idx: 0,
-            step_seq: 1,
-            retry_count: 0,
-            loop_count: 0,
-            total_steps: 0,
-            flags: if is_v2 {
-                FLAG_PROTOCOL_V2
-                    | if resp.approval_changes == Some(true) {
-                        FLAG_APPROVAL_CHANGES
+            CellStartReply::AlreadyAdvanced { start_device } => {
+                let other_device = if let Some(hc) = &head_claims {
+                    hc.device_id != ctx.device_id
+                } else {
+                    start_device
+                        .as_deref()
+                        .is_some_and(|tag| tag != my_device_tag)
+                };
+                if other_device {
+                    Ok(StartOutcome::OtherDevice {
+                        run_id: run_id.to_string(),
+                        is_new: false,
+                    })
+                } else {
+                    Ok(StartOutcome::AlreadyAdvanced {
+                        run_id: run_id.to_string(),
+                        is_new: false,
+                    })
+                }
+            }
+            CellStartReply::Directive(resp) => {
+                validate_envelope(&resp)?;
+                let is_new = resp.repeated != Some(true);
+                if is_ending(&resp.decision) {
+                    self.positions
+                        .forget_start(&scope)
+                        .map_err(|_| store_retry())?;
+                    return Ok(StartOutcome::Ended);
+                }
+                let other_device = if let Some(hc) = &head_claims {
+                    hc.device_id != ctx.device_id
+                } else {
+                    !is_new
+                        && resp
+                            .start_device
+                            .as_deref()
+                            .is_some_and(|tag| tag != my_device_tag)
+                };
+                let mark = self
+                    .positions
+                    .run_mark(&scope, now_ms)
+                    .map_err(|_| store_retry())?;
+                if mark.position.is_some() || mark.high_water.is_some() {
+                    return Ok(if other_device {
+                        StartOutcome::OtherDevice {
+                            run_id: run_id.to_string(),
+                            is_new,
+                        }
                     } else {
-                        0
+                        StartOutcome::AlreadyAdvanced {
+                            run_id: run_id.to_string(),
+                            is_new,
+                        }
+                    });
+                }
+                let owner_device_id = if other_device {
+                    head_claims
+                        .as_ref()
+                        .map(|hc| hc.device_id.clone())
+                        .unwrap_or_else(|| "__other_device__".to_string())
+                } else {
+                    ctx.device_id.clone()
+                };
+                let orig_started_ms = head_claims.as_ref().map_or(now_ms, |hc| hc.run_started_ms);
+                let orig_continued_at_ms = head_claims.as_ref().map_or(0, |hc| hc.continued_at_ms);
+                let sealed_caps = head_claims.as_ref().map_or_else(
+                    || tamma_brain_core::token::seal_capabilities(req.capabilities.as_deref()),
+                    |hc| hc.sealed_capabilities,
+                );
+                let base_flags = if is_v2 {
+                    FLAG_PROTOCOL_V2
+                        | if resp.approval_changes == Some(true) {
+                            FLAG_APPROVAL_CHANGES
+                        } else {
+                            0
+                        }
+                } else {
+                    0
+                };
+                match &resp.decision {
+                    InternalCellDecision::Execute(step) => {
+                        let mut claims = RunClaims {
+                            run_id,
+                            tenant_id: ctx.tenant_id.clone(),
+                            seat_id: ctx.seat_id.clone(),
+                            device_id: owner_device_id,
+                            workflow_id: req.workflow_id.clone(),
+                            workflow_version: resp.workflow_version.clone(),
+                            pack_version: resp.pack_version.clone(),
+                            stage_idx: 0,
+                            step_seq: 1,
+                            retry_count: 0,
+                            loop_count: 0,
+                            total_steps: 0,
+                            flags: base_flags
+                                | if is_v2 && step.extras.rework.is_some() {
+                                    FLAG_REWORK_STEP
+                                } else {
+                                    0
+                                },
+                            prev_receipt_hash: genesis_hash(&run_id),
+                            parent_run_id: None,
+                            depth: 0,
+                            pending_children: Vec::new(),
+                            pending_child_instances: Vec::new(),
+                            pending_child_spawns: Vec::new(),
+                            run_started_ms: orig_started_ms,
+                            issued_at_ms: now_ms,
+                            expires_at_ms: 0,
+                            issue,
+                            pool: ctx.pool,
+                            cell_id: Some(cell.cell_id.clone()),
+                            cell: Some(CellCursor {
+                                elsa_instance_id: resp.elsa_instance_id.clone(),
+                                bookmark_token: resp.bookmark_token.clone(),
+                                stage_id: step.stage_id.clone(),
+                            }),
+                            pending_wait: None,
+                            user_decisions: Vec::new(),
+                            optional_max_turns:
+                                tamma_brain_protocol::client_accepts_optional_max_turns(
+                                    req.capabilities.as_deref(),
+                                ),
+                            protocol_v3: is_v3,
+                            ran_stages: 0,
+                            tracks_ran: false,
+                            continued_at_ms: orig_continued_at_ms,
+                            sealed_capabilities: sealed_caps,
+                        };
+                        claims.expires_at_ms = self.expiry(&claims, now_ms);
+                        let run_token = self.engine.tokens().seal(&claims)?;
+                        self.note_heads(&run_token, &[])?;
+                        if other_device {
+                            return Ok(StartOutcome::OtherDevice {
+                                run_id: run_id.to_string(),
+                                is_new,
+                            });
+                        }
+                        tamma_brain_core::engine::require_sealed_capabilities(
+                            &claims,
+                            merged_caps,
+                        )?;
+                        let directive = self.directive(&claims, step, now_ms)?;
+                        Ok(StartOutcome::Started {
+                            response: Box::new(StartRunResponse {
+                                run_context: bounded_context(resp.run_context.clone())
+                                    .filter(|_| is_v2),
+                                protocol_version: negotiated.into(),
+                                run_id: run_id.to_string(),
+                                pack_version: claims.pack_version.clone(),
+                                workflow_version: claims.workflow_version.clone(),
+                                run_token,
+                                directive,
+                                delivers_changes: resp.delivers_changes,
+                            }),
+                            is_new,
+                        })
                     }
-                    | if step.extras.rework.is_some() {
-                        FLAG_REWORK_STEP
-                    } else {
-                        0
+                    InternalCellDecision::AwaitHuman(_)
+                    | InternalCellDecision::SpawnSubWorkflows { .. } => {
+                        // First directive is a wait for a person or a called flow:
+                        // save a continuable head (and child heads) BEFORE returning run_id.
+                        let claims = RunClaims {
+                            run_id,
+                            tenant_id: ctx.tenant_id.clone(),
+                            seat_id: ctx.seat_id.clone(),
+                            device_id: owner_device_id,
+                            workflow_id: req.workflow_id.clone(),
+                            workflow_version: resp.workflow_version.clone(),
+                            pack_version: resp.pack_version.clone(),
+                            stage_idx: 0,
+                            step_seq: 1,
+                            retry_count: 0,
+                            loop_count: 0,
+                            total_steps: 0,
+                            flags: base_flags,
+                            prev_receipt_hash: genesis_hash(&run_id),
+                            parent_run_id: None,
+                            depth: 0,
+                            pending_children: Vec::new(),
+                            pending_child_instances: Vec::new(),
+                            pending_child_spawns: Vec::new(),
+                            run_started_ms: orig_started_ms,
+                            issued_at_ms: now_ms,
+                            expires_at_ms: 0,
+                            issue,
+                            pool: ctx.pool,
+                            cell_id: Some(cell.cell_id.clone()),
+                            cell: Some(CellCursor {
+                                elsa_instance_id: resp.elsa_instance_id.clone(),
+                                bookmark_token: resp.bookmark_token.clone(),
+                                stage_id: "start".to_string(),
+                            }),
+                            pending_wait: None,
+                            user_decisions: Vec::new(),
+                            optional_max_turns:
+                                tamma_brain_protocol::client_accepts_optional_max_turns(
+                                    req.capabilities.as_deref(),
+                                ),
+                            protocol_v3: is_v3,
+                            ran_stages: 0,
+                            tracks_ran: false,
+                            continued_at_ms: orig_continued_at_ms,
+                            sealed_capabilities: sealed_caps,
+                        };
+                        let adv = self.apply_inner(claims, *resp, now_ms, false, false)?;
+                        let children = match &adv.response.decision {
+                            Decision::SpawnSubWorkflows(s) => s.children.as_slice(),
+                            _ => &[],
+                        };
+                        self.note_heads(&adv.response.run_token, children)?;
+                        Ok(if other_device {
+                            StartOutcome::OtherDevice {
+                                run_id: run_id.to_string(),
+                                is_new,
+                            }
+                        } else {
+                            StartOutcome::AlreadyAdvanced {
+                                run_id: run_id.to_string(),
+                                is_new,
+                            }
+                        })
                     }
-            } else {
-                0
-            },
-            prev_receipt_hash: genesis_hash(&run_id),
-            parent_run_id: None,
-            depth: 0,
-            pending_children: Vec::new(),
-            pending_child_instances: Vec::new(),
-            pending_child_spawns: Vec::new(),
-            run_started_ms: now_ms,
-            issued_at_ms: now_ms,
-            expires_at_ms: 0,
-            issue,
-            pool: ctx.pool,
-            cell_id: Some(cell.cell_id.clone()),
-            cell: Some(CellCursor {
-                elsa_instance_id: resp.elsa_instance_id.clone(),
-                bookmark_token: resp.bookmark_token.clone(),
-                stage_id: step.stage_id.clone(),
-            }),
-            pending_wait: None,
-            user_decisions: Vec::new(),
-            optional_max_turns: tamma_brain_protocol::client_accepts_optional_max_turns(
-                req.capabilities.as_deref(),
-            ),
-            protocol_v3: is_v3,
-            ran_stages: 0,
-            tracks_ran: false,
-            // Only what reached the cell: a capability the start declared
-            // (body or header) that the gateway knows.
-            continued_at_ms: 0,
-            sealed_capabilities: tamma_brain_core::token::seal_capabilities(
-                req.capabilities.as_deref(),
-            ),
-        };
-        claims.expires_at_ms = self.expiry(&claims, now_ms);
-        let directive = self.directive(&claims, step, now_ms)?;
-        Ok(StartOutcome::Started(Box::new(StartRunResponse {
-            run_context: bounded_context(resp.run_context.clone()).filter(|_| is_v2),
-            protocol_version: negotiated.into(),
-            run_id: run_id.to_string(),
-            pack_version: claims.pack_version.clone(),
-            workflow_version: claims.workflow_version.clone(),
-            run_token: self.engine.tokens().seal(&claims)?,
-            directive,
-            // As the cell says; left out when it does not.
-            delivers_changes: resp.delivers_changes,
-        })))
-    }
-
-    /// Replays a `START` when a head already exists without calling cell
-    /// `PATH_START` (which could resurrect a swept run). Reads the run via
-    /// `PATH_CONTINUE` on its pinned cell:
-    /// - still at step 1 -> `200 OK` with `step_seq: 1` and original `run_started_ms`;
-    /// - moved on / waiting / children -> `409 run_already_advanced` with `run_id`;
-    /// - ended / cancelled / swept -> marks start record ended, drops head, returns `409 instance_finished`.
-    pub async fn replay_start_from_head(
-        &self,
-        ctx: &AuthContext,
-        run_id: Uuid,
-        head: &tamma_brain_core::store::RunHead,
-        declared: &[String],
-        now_ms: u64,
-    ) -> CoreResult<StartRunResponse> {
-        let scope = *run_id.as_bytes();
-        let mut claims = self.engine.open_for_seat(ctx, &head.token)?;
-        tamma_brain_core::engine::require_current_run(&claims)?;
-        tamma_brain_core::engine::require_sealed_capabilities(&claims, declared)?;
-        let (cell, cursor) = self.pinned_cell(&claims)?;
-        let body = InternalCellContinueRequest {
-            run_id: run_id.to_string(),
-            caller: caller(ctx),
-            elsa_instance_id: cursor.elsa_instance_id.clone(),
-            approval_changes: says_approval_changes(declared),
-        };
-        let resp = match self
-            .call(
-                &cell,
-                claims.pool,
-                PATH_CONTINUE,
-                &ctx.tenant_id,
-                &body,
-                now_ms,
-            )
-            .await
-        {
-            Err(CoreError::NotFound(_)) => return Err(unavailable()),
-            Err(CoreError::InstanceFinished) => {
-                let _ = self.positions.start_mark_ended(&scope);
-                let _ = self.positions.head_drop(&scope);
-                return Err(CoreError::InstanceFinished);
+                    _ => {
+                        self.positions
+                            .forget_start(&scope)
+                            .map_err(|_| store_retry())?;
+                        Ok(StartOutcome::Ended)
+                    }
+                }
             }
-            Err(CoreError::UnknownInstance) => {
-                let _ = self.positions.start_mark_ended(&scope);
-                let _ = self.positions.head_drop(&scope);
-                return Err(CoreError::InstanceFinished);
-            }
-            r => r?,
-        };
-        validate_envelope(&resp)?;
-        if is_ending(&resp.decision) {
-            let _ = self.positions.start_mark_ended(&scope);
-            let _ = self.positions.head_drop(&scope);
-            return Err(CoreError::InstanceFinished);
         }
-        let mark = self
-            .positions
-            .run_mark(&scope, now_ms)
-            .map_err(|_| store_retry())?;
-        let here = bookmark_tag(&resp.bookmark_token);
-        let still_step_one = mark.position.is_none()
-            && mark.high_water.is_none()
-            && bookmark_tag(&cursor.bookmark_token) == here;
-        let InternalCellDecision::Execute(step) = &resp.decision else {
-            return Err(CoreError::RunAlreadyAdvanced {
-                run_id: run_id.to_string(),
-            });
-        };
-        if !still_step_one || claims.step_seq != 1 {
-            return Err(CoreError::RunAlreadyAdvanced {
-                run_id: run_id.to_string(),
-            });
-        }
-        let is_v2 = claims.is_v2();
-        let negotiated = if claims.protocol_v3 {
-            PROTOCOL_VERSION_V3
-        } else if is_v2 {
-            PROTOCOL_VERSION_V2
-        } else {
-            PROTOCOL_VERSION
-        };
-        claims.device_id = ctx.device_id.clone();
-        claims.issued_at_ms = now_ms;
-        claims.expires_at_ms = self.expiry(&claims, now_ms);
-        claims.cell = Some(CellCursor {
-            elsa_instance_id: resp.elsa_instance_id.clone(),
-            bookmark_token: resp.bookmark_token.clone(),
-            stage_id: step.stage_id.clone(),
-        });
-        let directive = self.directive(&claims, step, now_ms)?;
-        Ok(StartRunResponse {
-            run_context: bounded_context(resp.run_context.clone()).filter(|_| is_v2),
-            protocol_version: negotiated.into(),
-            run_id: run_id.to_string(),
-            pack_version: claims.pack_version.clone(),
-            workflow_version: claims.workflow_version.clone(),
-            run_token: self.engine.tokens().seal(&claims)?,
-            directive,
-            delivers_changes: resp.delivers_changes,
-        })
     }
 
     /// The workflows a start from this client could pin, from the cell a
@@ -4998,18 +5178,25 @@ impl ElsaCellBackend {
         self.engine.tokens().seal(&claims)
     }
 
-    /// Read-only lookup of the cell id a `continue` call is pinned to, so a
-    /// closed-pool wait can wait for that run's own cell before consuming
-    /// `continue_limiter`. Returns `None` if the run is already terminal,
-    /// unknown, or unreadable (leaving `continue_run` to handle it normally).
-    pub fn continue_pinned_cell(&self, ctx: &AuthContext, run_id: Uuid) -> Option<String> {
+    /// Read-only lookup of the sealed claims for a `continue` call from the
+    /// gateway's stored run head, so callers can inspect the pinned cell or
+    /// flow/root metadata before waiting or calling the cell. Returns `None`
+    /// if the run is already terminal, unknown, or unreadable.
+    pub fn continue_claims(&self, ctx: &AuthContext, run_id: Uuid) -> Option<RunClaims> {
         let scope = *run_id.as_bytes();
         if self.positions.terminal(&scope).ok().flatten().is_some() {
             return None;
         }
         let head = self.positions.head(&scope).ok()??;
-        let claims = self.engine.open_for_seat(ctx, &head.token).ok()?;
-        claims.cell_id
+        self.engine.open_for_seat(ctx, &head.token).ok()
+    }
+
+    /// Read-only lookup of the cell id a `continue` call is pinned to, so a
+    /// closed-pool wait can wait for that run's own cell before consuming
+    /// `continue_limiter`. Returns `None` if the run is already terminal,
+    /// unknown, or unreadable (leaving `continue_run` to handle it normally).
+    pub fn continue_pinned_cell(&self, ctx: &AuthContext, run_id: Uuid) -> Option<String> {
+        self.continue_claims(ctx, run_id).and_then(|c| c.cell_id)
     }
 
     /// The seat goes on with a run, root or child, under a new token: at the
@@ -5057,20 +5244,15 @@ impl ElsaCellBackend {
         let resp = match resp {
             // A cell from before the call.
             Err(CoreError::NotFound(_)) => return Err(unavailable()),
-            Err(CoreError::InstanceFinished) => {
-                let _ = self.positions.start_mark_ended(&scope);
-                return Ok(already_ended(run_id, (None, None)));
-            }
+            Err(CoreError::InstanceFinished) => return Ok(already_ended(run_id, (None, None))),
             Err(CoreError::UnknownInstance) => {
                 // The cell deleted it.
-                let _ = self.positions.start_mark_ended(&scope);
                 let _ = self.positions.head_drop(&scope);
                 return Err(CoreError::UnknownInstance);
             }
             r => r?,
         };
         if is_ending(&resp.decision) {
-            let _ = self.positions.start_mark_ended(&scope);
             return Ok(already_ended(run_id, how_it_ended(&resp.decision)));
         }
 

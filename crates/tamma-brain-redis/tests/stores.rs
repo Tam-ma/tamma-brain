@@ -1410,6 +1410,21 @@ fn head_conformance(a: &RedisStores, b: &RedisStores) {
     assert_eq!(a.head(&scope), is("three", at + 1));
     a.head_drop(&scope).expect("drop");
     assert_eq!(b.head(&scope), Ok(None));
+
+    // `forget_start` atomically removes both the head and the Op::Start cached answer.
+    let start_key = IdemKey {
+        scope,
+        step_seq: 0,
+        op: Op::Start,
+    };
+    let fp = [0x42u8; 32];
+    let body: Arc<[u8]> = Arc::from(&b"{\"run_id\":\"r\"}"[..]);
+    assert_eq!(a.head_note(&scope, "four", at), Ok(true));
+    assert_eq!(a.store(start_key, fp, body.clone(), at), IdemOutcome::Miss);
+    assert_eq!(b.lookup(&start_key, &fp, at), IdemOutcome::Hit(body));
+    a.forget_start(&scope).expect("forget_start");
+    assert_eq!(b.head(&scope), Ok(None));
+    assert_eq!(b.lookup(&start_key, &fp, at), IdemOutcome::Miss);
 }
 
 #[test]

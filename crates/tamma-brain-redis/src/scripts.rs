@@ -66,12 +66,6 @@ if ARGV[5] == '1' then
   end
   if ARGV[9] == '1' then
     redis.call('SET', KEYS[4], ARGV[2])
-    if KEYS[5] then
-      local s = redis.call('GET', KEYS[5])
-      if s and string.len(s) >= 2 and string.byte(s, 2) == 0 then
-        redis.call('SET', KEYS[5], string.sub(s, 1, 1) .. '\1' .. string.sub(s, 3))
-      end
-    end
   end
   return {0}
 end
@@ -88,12 +82,6 @@ return {0}
 /// TTL while the position (the run has ended) is deleted.
 pub const TERMINAL_CLAIM: &str = r#"
 local cur = redis.call('GET', KEYS[1])
-if KEYS[3] then
-  local s = redis.call('GET', KEYS[3])
-  if s and string.len(s) >= 2 and string.byte(s, 2) == 0 then
-    redis.call('SET', KEYS[3], string.sub(s, 1, 1) .. '\1' .. string.sub(s, 3))
-  end
-end
 if cur then
   return cur
 end
@@ -102,49 +90,12 @@ redis.call('DEL', KEYS[2])
 return ARGV[1]
 "#;
 
-/// Atomically claims a permanent start record (no TTL).
+/// Atomically removes a run's head and short-lived `Op::Start` cached answer
+/// (both share the `{scope}` hash slot).
 ///
-/// * `KEYS[1]` start-record key
-/// * `ARGV[1]` encoded `StartRecord`
-///
-/// Returns `{0}` when newly claimed, or `{1, existing}` when already present.
-pub const START_CLAIM: &str = r#"
-local cur = redis.call('GET', KEYS[1])
-if cur then
-  return {1, cur}
-end
-redis.call('SET', KEYS[1], ARGV[1])
-return {0}
-"#;
-
-/// Releases a claimed start record after a definite 4xx cell refusal (no run
-/// was made). Never removes a record once a head or terminal record exists or
-/// if the stored bytes no longer match `ARGV[1]`.
-///
-/// * `KEYS[1]` start-record key, `KEYS[2]` head key, `KEYS[3]` terminal key
-/// * `ARGV[1]` expected encoded `StartRecord`
-pub const START_RELEASE: &str = r#"
-if redis.call('EXISTS', KEYS[2]) == 1 or redis.call('EXISTS', KEYS[3]) == 1 then
-  return 0
-end
-local cur = redis.call('GET', KEYS[1])
-if not cur or cur ~= ARGV[1] then
-  return 0
-end
-redis.call('DEL', KEYS[1])
-return 1
-"#;
-
-/// Marks an existing start record as ended (`ended = 1`, byte 2).
-///
-/// * `KEYS[1]` start-record key
-pub const START_MARK_ENDED: &str = r#"
-local s = redis.call('GET', KEYS[1])
-if s and string.len(s) >= 2 and string.byte(s, 2) == 0 then
-  redis.call('SET', KEYS[1], string.sub(s, 1, 1) .. '\1' .. string.sub(s, 3))
-  return 1
-end
-return 0
+/// * `KEYS[1]` head key, `KEYS[2]` `Op::Start` idempotency entry key
+pub const FORGET_START: &str = r#"
+return redis.call('DEL', KEYS[1], KEYS[2])
 "#;
 
 /// Writes a run's head, `<since ms>|<token>`.

@@ -140,6 +140,12 @@ struct Inner {
     fail_text: Mutex<Option<(u16, String)>>,
     /// If set, `start` creates the instance first and then fails with this HTTP status.
     fail_after_start_create: Mutex<Option<u16>>,
+    /// Contract start ledger keyed by `(tenant_id, run_id)` (never deleted by
+    /// retention/prune/cancel, mirrors PostgreSQL).
+    start_ledger: Mutex<HashMap<(String, String), MockStartLedger>>,
+    /// If set, the next `start` produces this first directive instead of `Execute`
+    /// (e.g. `AwaitHuman` or `SpawnSubWorkflows`).
+    start_first_directive: Mutex<Option<InternalCellDecision>>,
     /// Per instance: since when its step waits for a person, as reported.
     step_waits: Mutex<HashMap<String, u64>>,
     /// More runs for every `/workflows/open`.
@@ -245,6 +251,24 @@ impl RespondGate {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MockStartState {
+    Creating,
+    Created,
+    Ended,
+}
+
+#[derive(Debug, Clone)]
+struct MockStartLedger {
+    seat_id: String,
+    start_hash: Option<String>,
+    start_device: Option<String>,
+    instance_id: Option<String>,
+    state: MockStartState,
+    first_bookmark: Option<String>,
+    delivers_changes: Option<bool>,
+}
+
 /// One stand-in cell in each pool, for tests of the gateway itself.
 #[derive(Clone)]
 pub struct Pools {
@@ -334,6 +358,8 @@ impl MockCell {
             catalog_text: Mutex::new(None),
             catalog_by_tenant: Mutex::new(HashMap::new()),
             fail_after_start_create: Mutex::new(None),
+            start_ledger: Mutex::new(HashMap::new()),
+            start_first_directive: Mutex::new(None),
         });
         let app = Router::new()
             .route(PATH_START, post(start))
@@ -402,6 +428,38 @@ impl MockCell {
     /// (simulates a 5xx or dropped reply after the cell committed the run).
     pub fn fail_after_creating_start_once(&self, status: u16) {
         *self.inner.fail_after_start_create.lock().expect("lock") = Some(status);
+    }
+
+    /// Make the next `start` return `decision` as its first directive (e.g.
+    /// `AwaitHuman` or `SpawnSubWorkflows`) and record it on the instance so
+    /// `continue` returns the same directive.
+    pub fn start_next_with(&self, decision: InternalCellDecision) {
+        *self.inner.start_first_directive.lock().expect("lock") = Some(decision);
+    }
+
+    /// Seed an interrupted (`Creating`) start-ledger entry with no usable run
+    /// (simulates a cell killed mid-start before finishing creation).
+    pub fn seed_creating_start(
+        &self,
+        tenant_id: &str,
+        seat_id: &str,
+        run_id: &str,
+        start_hash: &str,
+        start_device: &str,
+    ) {
+        let db = database_of(&self.inner);
+        db.start_ledger.lock().expect("lock").insert(
+            (tenant_id.to_string(), run_id.to_string()),
+            MockStartLedger {
+                seat_id: seat_id.to_string(),
+                start_hash: Some(start_hash.to_string()),
+                start_device: Some(start_device.to_string()),
+                instance_id: None,
+                state: MockStartState::Creating,
+                first_bookmark: None,
+                delivers_changes: None,
+            },
+        );
     }
 
     pub fn fail_next_with_error(&self, status: u16, error: &str) {
@@ -983,6 +1041,8 @@ fn directive(
         ended_by_cell: None,
         accepted_open_findings: None,
         done_actions: Vec::new(),
+        repeated: None,
+        start_device: None,
     }
 }
 
@@ -1008,6 +1068,8 @@ async fn start(
     if let Some(fail) = record(&inner, PATH_START, &tenant, &req) {
         return fail;
     }
+    // Mirror `/Volumes/Big/tmp/start-ledger/contract.md`:
+    // Permanent start ledger keyed by `(tenant_id, run_id)` under the start lock.
     let db = database_of(&inner);
     let inner = &*inner;
     if req.caller.tenant_id != tenant || req.caller.pool != inner.pool {
@@ -1019,50 +1081,176 @@ async fn start(
     if req.workflow_id == "desktop-requirements" && req.run_context.is_none() {
         return StatusCode::BAD_REQUEST.into_response();
     }
-    // Mirror `BrainCellBridgeService.StartAsync`: idempotent per (tenant, run_id).
-    let existing = {
-        let m = db.instances.lock().expect("lock");
-        m.iter()
-            .find(|(_, inst)| {
-                inst.root
-                    .as_ref()
-                    .is_some_and(|(rid, t, _, _)| rid == &req.run_id && t == &req.caller.tenant_id)
-            })
-            .map(|(id, inst)| (id.clone(), inst.clone()))
-    };
-    if let Some((id, inst)) = existing {
-        let (_, _, seat, ctx) = inst.root.as_ref().expect("root");
-        if inst.workflow_id != req.workflow_id || seat != &req.caller.seat_id {
+
+    let ledger_key = (req.caller.tenant_id.clone(), req.run_id.clone());
+    let existing_entry = db
+        .start_ledger
+        .lock()
+        .expect("lock")
+        .get(&ledger_key)
+        .cloned();
+    if let Some(entry) = existing_entry {
+        // 1. Other seat of the same tenant -> 409 run_id_conflict.
+        if entry.seat_id != req.caller.seat_id {
             return (
                 StatusCode::CONFLICT,
                 Json(serde_json::json!({"error": "run_id_conflict"})),
             )
                 .into_response();
         }
-        if inst.finished {
+        // 2. start_hash differs -> 409 start_request_mismatch.
+        if let (Some(stored), Some(sent)) = (&entry.start_hash, &req.start_hash) {
+            if stored != sent {
+                return (
+                    StatusCode::CONFLICT,
+                    Json(serde_json::json!({"error": "start_request_mismatch"})),
+                )
+                    .into_response();
+            }
+        }
+        // 3. ended, or created but instance is gone -> 409 instance_finished.
+        if entry.state == MockStartState::Ended {
             return (
                 StatusCode::CONFLICT,
                 Json(serde_json::json!({"error": "instance_finished"})),
             )
                 .into_response();
         }
-        if inst.pending_wait.is_some() {
-            let wait = inst.last_wait.expect("open wait");
-            return respond_ctx(
-                id,
-                inst.bookmark,
-                InternalCellDecision::AwaitHuman(wait),
-                ctx.clone(),
-            );
-        }
-        if inst.stage == "fan" {
-            return if inst.each.is_some() {
-                each_answer(&db, id, inst.bookmark)
-            } else {
-                subflow_answer(&db, id, inst.bookmark)
+        if entry.state == MockStartState::Created {
+            let inst_opt = entry
+                .instance_id
+                .as_deref()
+                .and_then(|iid| db.instances.lock().expect("lock").get(iid).cloned());
+            let Some(inst) = inst_opt else {
+                if let Some(e) = db.start_ledger.lock().expect("lock").get_mut(&ledger_key) {
+                    e.state = MockStartState::Ended;
+                }
+                return (
+                    StatusCode::CONFLICT,
+                    Json(serde_json::json!({"error": "instance_finished"})),
+                )
+                    .into_response();
             };
+            if inst.finished {
+                if let Some(e) = db.start_ledger.lock().expect("lock").get_mut(&ledger_key) {
+                    e.state = MockStartState::Ended;
+                }
+                return (
+                    StatusCode::CONFLICT,
+                    Json(serde_json::json!({"error": "instance_finished"})),
+                )
+                    .into_response();
+            }
+            let iid = entry.instance_id.clone().expect("instance_id");
+            let (_, _, _, ctx) = inst.root.as_ref().expect("root");
+            // 6. Moved on past first directive -> 409 run_already_advanced with repeated + start_device.
+            if entry.first_bookmark.as_deref() != Some(inst.bookmark.as_str()) {
+                return (
+                    StatusCode::CONFLICT,
+                    Json(serde_json::json!({
+                        "error": "run_already_advanced",
+                        "repeated": true,
+                        "start_device": entry.start_device,
+                    })),
+                )
+                    .into_response();
+            }
+            // 5. Still at its first directive -> 200 with repeated: true, start_device, delivers_changes.
+            let decision = if inst.pending_wait.is_some() {
+                InternalCellDecision::AwaitHuman(inst.last_wait.expect("open wait"))
+            } else if inst.stage == "fan" {
+                let r = if inst.each.is_some() {
+                    each_answer(&db, iid.clone(), inst.bookmark.clone())
+                } else {
+                    subflow_answer(&db, iid.clone(), inst.bookmark.clone())
+                };
+                return r;
+            } else {
+                let replay_step = if inst.stage == "triage.mark" {
+                    InternalStep {
+                        stage_id: "triage.mark".into(),
+                        role: Role::Orchestrator,
+                        recommended_tier: ModelTier::Fast,
+                        brief: "Add tamma:triaging.".into(),
+                        acceptance_checks: vec!["label added".into()],
+                        exact_calls: vec![],
+                        max_retries: 2,
+                        output_schema: None,
+                        review_vote: None,
+                        labels: None,
+                        reads_stages: None,
+                        extras: Default::default(),
+                    }
+                } else {
+                    step(&inst.stage, &req.issue.title)
+                };
+                InternalCellDecision::Execute(replay_step)
+            };
+            return Json(InternalCellDirectiveResponse {
+                delivers_changes: entry.delivers_changes,
+                repeated: Some(true),
+                start_device: entry.start_device.clone(),
+                ..directive(iid, inst.bookmark, decision, ctx.clone())
+            })
+            .into_response();
         }
-        let replay_step = if inst.stage == "triage.mark" {
+        // 4. state == Creating without a usable run: fall through to create/replace
+        //    under the same run_id and answer repeated: false!
+    } else {
+        // Write `creating` before creating the instance.
+        db.start_ledger.lock().expect("lock").insert(
+            ledger_key.clone(),
+            MockStartLedger {
+                seat_id: req.caller.seat_id.clone(),
+                start_hash: req.start_hash.clone(),
+                start_device: req.start_device.clone(),
+                instance_id: None,
+                state: MockStartState::Creating,
+                first_bookmark: None,
+                delivers_changes: None,
+            },
+        );
+    }
+
+    let first_stage = if req.workflow_id == "desktop-triage" {
+        "triage.mark"
+    } else {
+        "plan"
+    };
+    let (id, bookmark) = new_instance(&db, &req.workflow_id, first_stage);
+    if let Some(i) = db.instances.lock().expect("lock").get_mut(&id) {
+        i.root = Some((
+            req.run_id.clone(),
+            req.caller.tenant_id.clone(),
+            req.caller.seat_id.clone(),
+            req.run_context.clone(),
+        ));
+    }
+    let override_decision = inner.start_first_directive.lock().expect("lock").take();
+    let decision = if let Some(d) = override_decision {
+        if let InternalCellDecision::AwaitHuman(ref w) = d {
+            if let Some(i) = db.instances.lock().expect("lock").get_mut(&id) {
+                i.pending_wait = Some(w.wait_id.clone());
+                i.last_wait = Some(w.clone());
+            }
+        } else if let InternalCellDecision::SpawnSubWorkflows { ref children, .. } = d {
+            let mut cids = Vec::new();
+            for ch in children {
+                let (cid, _) = new_instance(&db, &ch.workflow_id, &ch.step.stage_id);
+                if let Some(ci) = db.instances.lock().expect("lock").get_mut(&cid) {
+                    ci.bookmark = ch.bookmark_token.clone();
+                    ci.parent = Some(id.clone());
+                }
+                cids.push(cid);
+            }
+            if let Some(i) = db.instances.lock().expect("lock").get_mut(&id) {
+                i.stage = "fan".into();
+                i.children = cids;
+            }
+        }
+        d
+    } else {
+        let first_step = if req.workflow_id == "desktop-triage" {
             InternalStep {
                 stage_id: "triage.mark".into(),
                 role: Role::Orchestrator,
@@ -1078,53 +1266,25 @@ async fn start(
                 extras: Default::default(),
             }
         } else {
-            step(&inst.stage, &req.issue.title)
+            step("plan", &req.issue.title)
         };
-        return respond_ctx(
-            id,
-            inst.bookmark,
-            InternalCellDecision::Execute(replay_step),
-            ctx.clone(),
-        );
-    }
-    let first_stage = if req.workflow_id == "desktop-triage" {
-        "triage.mark"
-    } else {
-        "plan"
+        InternalCellDecision::Execute(first_step)
     };
-    let (id, bookmark) = new_instance(&db, &req.workflow_id, first_stage);
-    if let Some(i) = db.instances.lock().expect("lock").get_mut(&id) {
-        i.root = Some((
-            req.run_id.clone(),
-            req.caller.tenant_id.clone(),
-            req.caller.seat_id.clone(),
-            req.run_context.clone(),
-        ));
-    }
+    let delivers_changes = *inner.start_delivers_changes.lock().expect("lock");
+    let record_device = {
+        let mut ledger = db.start_ledger.lock().expect("lock");
+        let e = ledger.get_mut(&ledger_key).expect("ledger entry");
+        e.instance_id = Some(id.clone());
+        e.state = MockStartState::Created;
+        e.first_bookmark = Some(bookmark.clone());
+        e.delivers_changes = delivers_changes;
+        e.start_device.clone()
+    };
     if let Some(status) = inner.fail_after_start_create.lock().expect("lock").take() {
         return StatusCode::from_u16(status)
             .unwrap_or(StatusCode::INTERNAL_SERVER_ERROR)
             .into_response();
     }
-    let first_step = if req.workflow_id == "desktop-triage" {
-        InternalStep {
-            stage_id: "triage.mark".into(),
-            role: Role::Orchestrator,
-            recommended_tier: ModelTier::Fast,
-            brief: "Add tamma:triaging.".into(),
-            acceptance_checks: vec!["label added".into()],
-            exact_calls: vec![],
-            max_retries: 2,
-            output_schema: None,
-            review_vote: None,
-            labels: None,
-            reads_stages: None,
-            extras: Default::default(),
-        }
-    } else {
-        step("plan", &req.issue.title)
-    };
-    let delivers_changes = *inner.start_delivers_changes.lock().expect("lock");
     let asks_approvals = matches!(
         req.workflow_id.as_str(),
         "single-issue-cycle"
@@ -1144,12 +1304,9 @@ async fn start(
     Json(InternalCellDirectiveResponse {
         delivers_changes,
         approval_changes,
-        ..directive(
-            id,
-            bookmark,
-            InternalCellDecision::Execute(first_step),
-            req.run_context,
-        )
+        repeated: req.start_hash.as_ref().map(|_| false),
+        start_device: record_device,
+        ..directive(id, bookmark, decision, req.run_context)
     })
     .into_response()
 }
@@ -1933,6 +2090,7 @@ async fn next(
             let bm = advance_bookmark(inner, &id, "done");
             respond(id, bm, InternalCellDecision::Complete(None))
         }
+        "triage.mark" => finish(inner, id, InternalCellDecision::Complete(None)),
         "fan" => {
             // Tamma #806: `targets` only where the spawn asked for them
             // (`BrainCellBridgeService`: `unexpected_targets`).
@@ -2656,6 +2814,8 @@ async fn cancel(
                     ended_by_cell: None,
                     accepted_open_findings: None,
                     done_actions: Vec::new(),
+                    repeated: None,
+                    start_device: None,
                 })
                 .expect("json");
                 v["decision"]["body"] = body;

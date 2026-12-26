@@ -68,6 +68,20 @@
       "description": "Gateway run id (opaque to the cell; for correlation only).",
       "type": "string"
     },
+    "start_device": {
+      "description": "Opaque tag (hash) of the starting device, never the raw `device_id`. Echoed back on repeated starts so the gateway can check device ownership even when no Redis head exists.",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "start_hash": {
+      "description": "SHA-256 hex digest of the start request as sent, without `capabilities` and `protocol_version`. Stored in the cell's permanent start ledger so repeated starts verify request identity.",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
     "workflow_id": {
       "type": "string"
     }

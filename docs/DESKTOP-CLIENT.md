@@ -850,3 +850,19 @@ so a client that sends none of them works as before.
   than 32 UTF-16 code units, with `400` before it reaches the cell, as the cell would.
 - **Events:** `run.finished` of a Desktop issue cycle may carry `acceptance`: `judged`,
   `accepted_by_person` or `not_judged`.
+
+### Repeating `POST /v1/workflows/start` with `client_request_id`
+
+When a `START` carries `client_request_id`, the gateway derives a deterministic `run_id` from `(pool, tenant_id, seat_id, client_request_id)` and the cell records it permanently in PostgreSQL alongside the un-negotiated request hash (ignoring `capabilities` and `protocol_version` so an updated client retrying the same start matches the original run). Losing Redis or restarting the gateway never creates a second run.
+
+| Response | Meaning | What the client does |
+|---|---|---|
+| **`200 OK`** | Run started or still at its first step (`step_seq: 1`, same `run_id`, `delivers_changes` preserved). | Persist `run_id` and `run_token` and execute step 1 normally. |
+| **`409 start_request_mismatch`** (no `run_id`) | `client_request_id` was already used for a different start request. | Stop retrying; do not reuse this `client_request_id` for a different request. |
+| **`409 run_owned_by_other_device`** (carries `run_id`) | Matching start request for this seat belongs to another `device_id` (e.g. after sign-out/re-sign-in or `continue` takeover). | Stop retrying `START`; call `POST /v1/workflows/continue` with `run_id` to take over the run under the current device. |
+| **`409 run_already_advanced`** (carries `run_id`) | Run already moved past step 1, or its first directive is a human wait or child spawn (a continuable head has already been saved). | Stop retrying `START`; call `POST /v1/workflows/continue` with `run_id` to fetch the current step, wait, or children. |
+| **`409 instance_finished`** (no `run_id`) | Run already ended, was cancelled, or was pruned on the cell. | Stop retrying `START`; mark this start as finished (never start a replacement under the same `client_request_id`). |
+| **`422 PROTOCOL.UPDATE_REQUIRED`** | Caller lacks a sealed capability the run was started with. | Prompt the user to update Tamma Desktop; do not retry until updated. |
+| **`503`** (`CELL.UNAVAILABLE` / `unavailable`, with `retry_after_ms`) | First try is still in flight, pool is closed, store is unavailable, or cell start is not ready yet. | Keep the exact same `client_request_id` and body and retry after `retry_after_ms`. |
+
+During a rolling update with old and new gateways running side by side, or after rolling back to an older gateway, a repeated `START` can still create a second run; once all gateways are on the new version and cells have the start ledger, repeats are deduplicated permanently.
