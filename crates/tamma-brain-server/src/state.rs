@@ -17,6 +17,7 @@ use tamma_brain_core::{
 
 use crate::{
     backend::{ElsaCellBackend, ElsaCellSettings},
+    client_version::PlainVersion,
     github::{GitHubApp, GitHubSettings},
     metrics::Metrics,
 };
@@ -74,6 +75,8 @@ pub struct BrainSettings {
     pub readiness: Vec<ReadinessCheck>,
     /// The Tamma Desktop GitHub App (secrets + shared store).
     pub github: GitHubSettings,
+    /// Lowest supported Tamma Desktop version (`None` = off).
+    pub min_desktop_version: Option<PlainVersion>,
 }
 
 pub struct Inner {
@@ -93,6 +96,7 @@ pub struct Inner {
     pub admin_token_sha256: Option<[u8; 32]>,
     pub readiness: Vec<ReadinessCheck>,
     pub github: GitHubApp,
+    pub min_desktop_version: Option<PlainVersion>,
     clock: Clock,
 }
 
@@ -150,6 +154,7 @@ impl AppState {
             admin_token_sha256: s.admin_token_sha256,
             readiness: s.readiness,
             github: GitHubApp::new(s.github),
+            min_desktop_version: s.min_desktop_version,
             clock: s.clock,
         };
         (Self(Arc::new(inner)), handle)

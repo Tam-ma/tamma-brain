@@ -102,6 +102,7 @@ jobs:
           SEAT_ISSUER: ${{ vars.TAMMA_BRAIN_SEAT_ISSUER || 'tamma-desktop-id' }}
           SEAT_AUDIENCE: ${{ vars.TAMMA_BRAIN_SEAT_AUDIENCE || 'tamma-brain' }}
           DEV_MODE: ${{ vars.TAMMA_BRAIN_DEV_MODE || '' }}
+          MIN_DESKTOP_VERSION: ${{ vars.TAMMA_BRAIN_MIN_DESKTOP_VERSION || '' }}
           DEPLOY_ENV: ${{ inputs.environment || 'production' }}
           HETZNER_HOST: ${{ secrets.HETZNER_HOST }}
           HETZNER_SSH_USER: ${{ secrets.HETZNER_SSH_USER }}
@@ -188,6 +189,9 @@ jobs:
           fi
           if [[ ! "$GH_LINK_CLEANUP" =~ ^(report|remove)$ ]]; then
             echo "::error::GH_LINK_CLEANUP must be report or remove."; exit 1
+          fi
+          if [[ -n "$MIN_DESKTOP_VERSION" && ! "$MIN_DESKTOP_VERSION" =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]; then
+            echo "::error::TAMMA_BRAIN_MIN_DESKTOP_VERSION must be x.y.z (or empty)."; exit 1
           fi
           b64_or_empty() { if [ -n "$1" ]; then printf 'base64:%s' "$(printf '%s' "$1" | base64 -w0)"; fi; }
 
@@ -331,6 +335,7 @@ jobs:
             printf 'TAMMA_BRAIN_IMAGE=ghcr.io/tam-ma/tamma-brain:%s\n' "$BRAIN_TAG"
             printf 'TAMMA_BRAIN_HOST_BIND=127.0.0.1:8080\n'
             printf 'TAMMA_BRAIN_DEV_MODE=%s\n' "$DEV_MODE"
+            printf 'TAMMA_BRAIN_MIN_DESKTOP_VERSION=%s\n' "$MIN_DESKTOP_VERSION"
             printf 'TAMMA_BRAIN_SEAT_ISSUER=%s\n' "$SEAT_ISSUER"
             printf 'TAMMA_BRAIN_SEAT_AUDIENCE=%s\n' "$SEAT_AUDIENCE"
             printf 'TAMMA_BRAIN_SEAT_PUBKEYS=%s\n' "$TAMMA_BRAIN_SEAT_PUBKEYS"

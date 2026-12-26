@@ -63,7 +63,7 @@ Provision a single **Ubuntu 24.04 (x86_64)** server in Hetzner Dedicated (`robot
    | `GH_APP_WEBHOOK_SECRET_PREVIOUS` | optional | The old webhook secret during a rotation |
    | `CLOUDFLARE_API_TOKEN` / `CLOUDFLARE_ACCOUNT_ID` | production | Organization secrets. The deploy uses them only to set the Lite Worker's `FLOW_RELAY_KEYS` ([below](#the-flow-store-relay-key)) |
 
-   The `GH_APP_*` values are optional: each GitHub endpoint answers `503` until the secrets it needs are set. The workflow writes the secret values into `.env` as `base64:…`, so a PEM's newlines survive. Optional environment variable (or secret) `GH_APP_SLUG` skips the `GET /app` slug lookup.
+   The `GH_APP_*` values are optional: each GitHub endpoint answers `503` until the secrets it needs are set. The workflow writes the secret values into `.env` as `base64:…`, so a PEM's newlines survive. Optional environment variable (or secret) `GH_APP_SLUG` skips the `GET /app` slug lookup. Optional variable `TAMMA_BRAIN_MIN_DESKTOP_VERSION` (plain `x.y.z`, empty by default) sets the lowest supported Tamma Desktop version; when unset or empty the check is off.
 
 2. Run **Actions → Deploy Hetzner Docker Compose → Run workflow** with `environment: production` and **`bootstrap_host: true`** on the first run.
 3. Subsequent merges to `main` automatically trigger a rollout after `Release image` publishes the new `:sha-<short>` image.
