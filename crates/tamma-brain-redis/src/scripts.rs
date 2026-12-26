@@ -90,23 +90,40 @@ redis.call('DEL', KEYS[2])
 return ARGV[1]
 "#;
 
-/// Atomically writes an initial head (`0|<token>`) iff no head exists yet and
-/// the seat has no active erasure marker.
+/// Atomically commits one or more run heads (`<since_ms>|<token>`) under a
+/// single check of the seat's active erasure marker.
 ///
-/// * `KEYS[1]` head key, `KEYS[2]` seat revoked/erased set key
-/// * `ARGV[1]` `0|<token>`, `ARGV[2]` erased-seat marker
+/// * `KEYS[1]` seat revoked/erased set key
+/// * `KEYS[2..=1+N]` head keys
+/// * `ARGV[1]` erased-seat marker
+/// * `ARGV[2]` `since_ms` (unsigned integer)
+/// * `ARGV[3..=2+N]` `<since_ms>|<token>` for each head key
 ///
-/// Returns `{0}` written, `{1, existing_head}` already existed (left unchanged),
-/// `{2}` seat erased (nothing written).
-pub const HEAD_INIT_IF_ABSENT: &str = r#"
-if redis.call('SISMEMBER', KEYS[2], ARGV[2]) == 1 then
+/// Returns `{0}` committed (each head absent or older was written; equal left
+/// unchanged), `{1, existing_head}` at least one head has a strictly larger
+/// `since_ms` (nothing written), `{2}` seat erased (nothing written).
+pub const HEAD_COMMIT_BATCH: &str = r#"
+if redis.call('SISMEMBER', KEYS[1], ARGV[1]) == 1 then
   return {2}
 end
-local cur = redis.call('GET', KEYS[1])
-if cur then
-  return {1, cur}
+local new_since = tonumber(ARGV[2])
+local n = #KEYS - 1
+for i = 1, n do
+  local cur = redis.call('GET', KEYS[1 + i])
+  if cur then
+    local cur_since = tonumber(string.match(cur, '^(%d+)|') or '0')
+    if cur_since > new_since then
+      return {1, cur}
+    end
+  end
 end
-redis.call('SET', KEYS[1], ARGV[1])
+for i = 1, n do
+  local cur = redis.call('GET', KEYS[1 + i])
+  local cur_since = cur and tonumber(string.match(cur, '^(%d+)|') or '0') or nil
+  if not cur or cur_since < new_since then
+    redis.call('SET', KEYS[1 + i], ARGV[2 + i])
+  end
+end
 return {0}
 "#;
 

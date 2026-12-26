@@ -154,13 +154,15 @@ pub struct RunHead {
     pub since_ms: u64,
 }
 
-/// Outcome of [`IdempotencyStore::head_init`].
+/// Outcome of [`IdempotencyStore::head_commit_batch`].
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum HeadInit {
-    /// No head existed and the seat is not erased; wrote `0|<token>`.
-    Written,
-    /// A head already existed (left unchanged).
-    Existing(RunHead),
+pub enum HeadCommit {
+    /// Every head was absent or older than `since_ms` (written) or equal to
+    /// `since_ms` (left unchanged).
+    Committed,
+    /// At least one head already has a strictly newer `since_ms`; nothing was
+    /// written.
+    NewerExists(RunHead),
     /// The seat is under erasure; nothing was written.
     SeatErased,
 }
@@ -248,15 +250,23 @@ pub trait IdempotencyStore: Send + Sync {
     ) -> Result<Arc<[u8]>, StoreUnavailable> {
         Err(StoreUnavailable)
     }
-    /// Atomically writes an initial head (`0|<token>`) iff no head exists yet
-    /// and the seat has no active erasure marker.
-    fn head_init(
+    /// Atomically commits one or more run heads (for example a root run and
+    /// its children) at `since_ms` under a single check of the seat's erasure
+    /// marker.
+    ///
+    /// * If the seat is erased, writes nothing and returns [`HeadCommit::SeatErased`].
+    /// * If any head already has `existing.since_ms > since_ms`, writes nothing
+    ///   and returns [`HeadCommit::NewerExists`].
+    /// * Otherwise writes each head that is absent or has `existing.since_ms < since_ms`,
+    ///   leaves heads with `existing.since_ms == since_ms` untouched, and returns
+    ///   [`HeadCommit::Committed`].
+    fn head_commit_batch(
         &self,
-        _scope: &[u8; 16],
         _tenant: &str,
         _seat: &str,
-        _token: &str,
-    ) -> Result<HeadInit, StoreUnavailable> {
+        _since_ms: u64,
+        _heads: &[([u8; 16], &str)],
+    ) -> Result<HeadCommit, StoreUnavailable> {
         Err(StoreUnavailable)
     }
 }
@@ -284,6 +294,7 @@ pub struct InMemoryIdempotencyStore {
     ttl_ms: u64,
     hwm_ttl_ms: u64,
     devices: Option<Arc<dyn crate::auth::DeviceRegistry>>,
+    head_commit_lock: std::sync::Mutex<()>,
 }
 
 /// Default high-water retention: longer than any run token can live
@@ -319,6 +330,7 @@ impl InMemoryIdempotencyStore {
             ttl_ms,
             hwm_ttl_ms: high_water_ttl_ms.max(ttl_ms),
             devices: None,
+            head_commit_lock: std::sync::Mutex::new(()),
         }
     }
 
@@ -569,29 +581,47 @@ impl IdempotencyStore for InMemoryIdempotencyStore {
         Ok(record)
     }
 
-    fn head_init(
+    fn head_commit_batch(
         &self,
-        scope: &[u8; 16],
         tenant: &str,
         seat: &str,
-        token: &str,
-    ) -> Result<HeadInit, StoreUnavailable> {
+        since_ms: u64,
+        heads: &[([u8; 16], &str)],
+    ) -> Result<HeadCommit, StoreUnavailable> {
+        let _guard = self
+            .head_commit_lock
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         if self
             .devices
             .as_ref()
             .is_some_and(|d| d.seat_erased(tenant, seat))
         {
-            return Ok(HeadInit::SeatErased);
+            return Ok(HeadCommit::SeatErased);
         }
-        let mut run = self.runs.entry(*scope).or_default();
-        if let Some(existing) = &run.head {
-            return Ok(HeadInit::Existing(existing.clone()));
+        for (scope, _) in heads {
+            if let Some(run) = self.runs.get(scope) {
+                if let Some(existing) = &run.head {
+                    if existing.since_ms > since_ms {
+                        return Ok(HeadCommit::NewerExists(existing.clone()));
+                    }
+                }
+            }
         }
-        run.head = Some(RunHead {
-            token: token.to_string(),
-            since_ms: 0,
-        });
-        Ok(HeadInit::Written)
+        for (scope, token) in heads {
+            let mut run = self.runs.entry(*scope).or_default();
+            let should_write = match &run.head {
+                None => true,
+                Some(existing) => existing.since_ms < since_ms,
+            };
+            if should_write {
+                run.head = Some(RunHead {
+                    token: (*token).to_string(),
+                    since_ms,
+                });
+            }
+        }
+        Ok(HeadCommit::Committed)
     }
 }
 

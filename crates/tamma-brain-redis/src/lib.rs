@@ -77,7 +77,7 @@ pub struct RedisShared {
     keys: KeySpace,
     idem_store: Script,
     terminal_claim: Script,
-    head_init: Script,
+    head_commit_batch: Script,
     dev_register: Script,
     dev_revoke: Script,
     head_write: Script,
@@ -105,7 +105,7 @@ impl RedisShared {
             keys: KeySpace::new(&cfg.prefix)?,
             idem_store: Script::new(scripts::IDEM_STORE),
             terminal_claim: Script::new(scripts::TERMINAL_CLAIM),
-            head_init: Script::new(scripts::HEAD_INIT_IF_ABSENT),
+            head_commit_batch: Script::new(scripts::HEAD_COMMIT_BATCH),
             head_write: Script::new(scripts::HEAD_WRITE),
             dev_register: Script::new(scripts::DEVICE_REGISTER),
             dev_revoke: Script::new(scripts::DEVICE_REVOKE),
@@ -521,29 +521,36 @@ impl IdempotencyStore for RedisIdempotencyStore {
             })
     }
 
-    fn head_init(
+    fn head_commit_batch(
         &self,
-        scope: &[u8; 16],
         tenant: &str,
         seat: &str,
-        token: &str,
-    ) -> Result<tamma_brain_core::store::HeadInit, StoreUnavailable> {
+        since_ms: u64,
+        heads: &[([u8; 16], &str)],
+    ) -> Result<tamma_brain_core::store::HeadCommit, StoreUnavailable> {
         let sh = &self.shared;
-        let head = sh.keys.head(scope);
         let (_, revoked) = sh.keys.devices(tenant, seat).ok_or(StoreUnavailable)?;
-        let initial = format!("0|{token}");
+        let head_keys: Vec<String> = heads.iter().map(|(s, _)| sh.keys.head(s)).collect();
+        let head_vals: Vec<String> = heads
+            .iter()
+            .map(|(_, tok)| format!("{since_ms}|{tok}"))
+            .collect();
         let reply: redis::Value = sh
             .pool
             .with_conn(|c| {
-                sh.head_init
-                    .key(&head)
-                    .key(&revoked)
-                    .arg(&initial)
-                    .arg(ERASED_SEAT_MARKER)
-                    .invoke(c)
+                let mut inv = sh.head_commit_batch.prepare_invoke();
+                inv.key(&revoked);
+                for k in &head_keys {
+                    inv.key(k);
+                }
+                inv.arg(ERASED_SEAT_MARKER).arg(since_ms);
+                for v in &head_vals {
+                    inv.arg(v);
+                }
+                inv.invoke(c)
             })
             .map_err(|e| {
-                log_err("idempotency.head_init", &e);
+                log_err("idempotency.head_commit_batch", &e);
                 StoreUnavailable
             })?;
         let redis::Value::Array(items) = reply else {
@@ -554,19 +561,19 @@ impl IdempotencyStore for RedisIdempotencyStore {
             .and_then(|v| redis::from_redis_value(v.clone()).ok())
             .ok_or(StoreUnavailable)?;
         match code {
-            0 => Ok(tamma_brain_core::store::HeadInit::Written),
+            0 => Ok(tamma_brain_core::store::HeadCommit::Committed),
             1 => {
                 let raw: String = items
                     .get(1)
                     .and_then(|v| redis::from_redis_value(v.clone()).ok())
                     .ok_or(StoreUnavailable)?;
                 let (since, tok) = raw.split_once('|').ok_or(StoreUnavailable)?;
-                Ok(tamma_brain_core::store::HeadInit::Existing(RunHead {
+                Ok(tamma_brain_core::store::HeadCommit::NewerExists(RunHead {
                     token: tok.to_string(),
                     since_ms: since.parse().map_err(|_| StoreUnavailable)?,
                 }))
             }
-            2 => Ok(tamma_brain_core::store::HeadInit::SeatErased),
+            2 => Ok(tamma_brain_core::store::HeadCommit::SeatErased),
             _ => Err(StoreUnavailable),
         }
     }

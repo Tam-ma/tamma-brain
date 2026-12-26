@@ -1412,32 +1412,64 @@ fn head_conformance(a: &RedisStores, b: &RedisStores) {
     a.head_drop(&scope).expect("drop");
     assert_eq!(b.head(&scope), Ok(None));
 
-    // head_init: writes if absent, returns Existing without overwriting, and
-    // refuses with SeatErased when the seat has an erasure marker.
+    // head_commit_batch: writes absent or older heads atomically, leaves equal
+    // heads untouched, returns NewerExists without writing anything when a
+    // newer head exists, and refuses with SeatErased when the seat is erased.
     let s2: [u8; 16] = rand::random();
+    let s2_child: [u8; 16] = rand::random();
     let tenant = format!("t-{}", hex::encode(rand::random::<[u8; 4]>()));
     assert_eq!(
-        a.head_init(&s2, &tenant, "seat-1", "tok-1"),
-        Ok(tamma_brain_core::store::HeadInit::Written)
+        a.head_commit_batch(&tenant, "seat-1", 0, &[(s2, "tok-1"), (s2_child, "child-1")]),
+        Ok(tamma_brain_core::store::HeadCommit::Committed)
     );
+    assert_eq!(b.head(&s2), is("tok-1", 0));
+    assert_eq!(b.head(&s2_child), is("child-1", 0));
+    // Equal since_ms leaves existing heads untouched.
     assert_eq!(
-        b.head_init(&s2, &tenant, "seat-1", "tok-2"),
-        Ok(tamma_brain_core::store::HeadInit::Existing(
+        b.head_commit_batch(&tenant, "seat-1", 0, &[(s2, "tok-2"), (s2_child, "child-2")]),
+        Ok(tamma_brain_core::store::HeadCommit::Committed)
+    );
+    assert_eq!(b.head(&s2), is("tok-1", 0));
+    assert_eq!(b.head(&s2_child), is("child-1", 0));
+    // Higher since_ms updates both atomically.
+    assert_eq!(
+        b.head_commit_batch(&tenant, "seat-1", 500, &[(s2, "tok-500"), (s2_child, "child-500")]),
+        Ok(tamma_brain_core::store::HeadCommit::Committed)
+    );
+    assert_eq!(a.head(&s2), is("tok-500", 500));
+    assert_eq!(a.head(&s2_child), is("child-500", 500));
+    // Lower since_ms returns NewerExists and writes nothing (even for a new key in the batch).
+    let s2_extra: [u8; 16] = rand::random();
+    assert_eq!(
+        a.head_commit_batch(
+            &tenant,
+            "seat-1",
+            100,
+            &[(s2_extra, "extra-100"), (s2, "tok-100")]
+        ),
+        Ok(tamma_brain_core::store::HeadCommit::NewerExists(
             tamma_brain_core::store::RunHead {
-                token: "tok-1".into(),
-                since_ms: 0,
+                token: "tok-500".into(),
+                since_ms: 500,
             }
         ))
     );
-    assert_eq!(b.head(&s2), is("tok-1", 0));
+    assert_eq!(b.head(&s2_extra), Ok(None));
 
     let s3: [u8; 16] = rand::random();
+    let s3_child: [u8; 16] = rand::random();
     dev_a.erase_seat(&tenant, "seat-1", at).expect("erase");
     assert_eq!(
-        b.head_init(&s3, &tenant, "seat-1", "tok-erased"),
-        Ok(tamma_brain_core::store::HeadInit::SeatErased)
+        b.head_commit_batch(
+            &tenant,
+            "seat-1",
+            0,
+            &[(s3, "tok-erased"), (s3_child, "child-erased")]
+        ),
+        Ok(tamma_brain_core::store::HeadCommit::SeatErased)
     );
     assert_eq!(b.head(&s3), Ok(None));
+    assert_eq!(b.head(&s3_child), Ok(None));
 }
 
 #[test]

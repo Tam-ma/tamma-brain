@@ -76,7 +76,6 @@ pub struct WaitDeadline {
     started: tokio::time::Instant,
     hard_cap: tokio::time::Instant,
     tx: Arc<watch::Sender<tokio::time::Instant>>,
-    retryable_timeout: Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl WaitDeadline {
@@ -94,20 +93,9 @@ impl WaitDeadline {
                 started,
                 hard_cap,
                 tx: Arc::new(tx),
-                retryable_timeout: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             },
             rx,
         )
-    }
-
-    pub(crate) fn mark_retryable_timeout(&self) {
-        self.retryable_timeout
-            .store(true, std::sync::atomic::Ordering::Relaxed);
-    }
-
-    pub(crate) fn is_retryable_timeout(&self) -> bool {
-        self.retryable_timeout
-            .load(std::sync::atomic::Ordering::Relaxed)
     }
 
     pub(crate) fn begin_wait(&self, max_wait: Duration) {

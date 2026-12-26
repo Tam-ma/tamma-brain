@@ -405,7 +405,9 @@ impl ServerConfig {
         };
         let idempotency: Arc<dyn IdempotencyStore> = match &redis {
             Some(r) => r.idempotency.clone(),
-            None => Arc::new(InMemoryIdempotencyStore::new(IDEMPOTENCY_TTL_MS)),
+            None => Arc::new(
+                InMemoryIdempotencyStore::new(IDEMPOTENCY_TTL_MS).with_devices(devices.clone()),
+            ),
         };
 
         let closed_pool_wait = ClosedPoolWaitConfig {

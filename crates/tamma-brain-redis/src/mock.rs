@@ -34,7 +34,7 @@ const MAX_BULK: usize = 1 << 20;
 enum ScriptKind {
     IdemStore,
     TerminalClaim,
-    HeadInit,
+    HeadCommitBatch,
     HeadWrite,
     DeviceRegister,
     DeviceRevoke,
@@ -144,7 +144,7 @@ impl MockRedis {
         let scripts = [
             (scripts::IDEM_STORE, ScriptKind::IdemStore),
             (scripts::TERMINAL_CLAIM, ScriptKind::TerminalClaim),
-            (scripts::HEAD_INIT_IF_ABSENT, ScriptKind::HeadInit),
+            (scripts::HEAD_COMMIT_BATCH, ScriptKind::HeadCommitBatch),
             (scripts::HEAD_WRITE, ScriptKind::HeadWrite),
             (scripts::DEVICE_REGISTER, ScriptKind::DeviceRegister),
             (scripts::DEVICE_REVOKE, ScriptKind::DeviceRevoke),
@@ -653,15 +653,41 @@ fn run_script(db: &mut Db, kind: ScriptKind, keys: &[Vec<u8>], argv: &[Vec<u8>])
                 db.map.remove(k(1)?);
                 Ok(Reply::Bulk(a(0)?.clone()))
             }
-            ScriptKind::HeadInit => {
-                let marker = a(1)?;
-                if db.set(k(1)?)?.is_some_and(|s| s.contains(marker)) {
+            ScriptKind::HeadCommitBatch => {
+                let marker = a(0)?;
+                if db.set(k(0)?)?.is_some_and(|s| s.contains(marker)) {
                     return Ok(Reply::Array(vec![Reply::Int(2)]));
                 }
-                if let Some(cur) = db.get_str(k(0)?)? {
-                    return Ok(Reply::Array(vec![Reply::Int(1), Reply::Bulk(cur)]));
+                let new_since = num(1)?;
+                let n = keys.len().saturating_sub(1);
+                for i in 0..n {
+                    if let Some(cur) = db.get_str(k(1 + i)?)? {
+                        let cur_since = cur
+                            .split(|b| *b == b'|')
+                            .next()
+                            .and_then(int_arg)
+                            .unwrap_or(0);
+                        if cur_since > new_since {
+                            return Ok(Reply::Array(vec![Reply::Int(1), Reply::Bulk(cur)]));
+                        }
+                    }
                 }
-                db.set_str(k(0)?, a(0)?.clone(), None);
+                for i in 0..n {
+                    let should_write = match db.get_str(k(1 + i)?)? {
+                        None => true,
+                        Some(cur) => {
+                            let cur_since = cur
+                                .split(|b| *b == b'|')
+                                .next()
+                                .and_then(int_arg)
+                                .unwrap_or(0);
+                            cur_since < new_since
+                        }
+                    };
+                    if should_write {
+                        db.set_str(k(1 + i)?, a(2 + i)?.clone(), None);
+                    }
+                }
                 Ok(Reply::Array(vec![Reply::Int(0)]))
             }
             ScriptKind::HeadWrite => {

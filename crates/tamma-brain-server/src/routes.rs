@@ -195,15 +195,13 @@ async fn wait_aware_timeout(
 ) -> Response {
     let (deadline, rx) =
         WaitDeadline::new(tokio::time::Instant::now(), st.closed_pool_wait.max_wait());
-    let check_retryable = deadline.clone();
     req.extensions_mut().insert(deadline);
-    drive_wait_timeout(next.run(req), rx, Some(check_retryable)).await
+    drive_wait_timeout(next.run(req), rx).await
 }
 
 async fn drive_wait_timeout<F>(
     fut: F,
     mut rx: tokio::sync::watch::Receiver<tokio::time::Instant>,
-    deadline: Option<WaitDeadline>,
 ) -> Response
 where
     F: std::future::Future<Output = Response>,
@@ -227,12 +225,6 @@ where
                 if tokio::time::Instant::now() < latest {
                     sleep.as_mut().reset(latest);
                     continue;
-                }
-                if deadline.as_ref().is_some_and(WaitDeadline::is_retryable_timeout) {
-                    return ApiError::from(CoreError::CellUnavailable {
-                        retry_after_ms: tamma_brain_core::cells::DEFAULT_CELL_RETRY_AFTER_MS,
-                    })
-                    .into_response();
                 }
                 return StatusCode::REQUEST_TIMEOUT.into_response();
             }
@@ -1142,13 +1134,10 @@ async fn start_run(
     headers: HeaderMap,
     WireJson(mut req): WireJson<StartRunRequest>,
 ) -> Result<Response, ApiError> {
-    // G1/G2: when `TAMMA_BRAIN_STABLE_STARTS` is off for this pool (or no
-    // `client_request_id` is supplied), run main's path with zero extra work.
+    // When `TAMMA_BRAIN_STABLE_STARTS` is off for this pool (or no
+    // `client_request_id` is supplied), run the legacy start path unchanged.
     if !st.stable_starts_on(auth.ctx.pool) || req.client_request_id.is_none() {
         return start_run_legacy(st, auth, deadline, headers, req).await;
-    }
-    if let Some(Extension(ref d)) = deadline {
-        d.mark_retryable_timeout();
     }
 
     let ctx = &auth.ctx;
@@ -1164,29 +1153,19 @@ async fn start_run(
         return Err(CoreError::BadRequest("invalid client_request_id".into()).into());
     }
     let run_id = derive_start_run_id(ctx.pool, &ctx.tenant_id, &ctx.seat_id, &cid);
-    let scope = *run_id.as_bytes();
 
     // Below start minimum -> send `only_existing: true` to the cell without
     // recording a refusal metric yet; count and return 426 only if the cell
     // answers `404 unknown_start`.
     let only_existing = client_version::start_requires_existing(&st, &headers);
 
-    // Validate before pool wait and cell call.
-    st.backend.validate_start_request(&req)?;
+    // Validate once before pool wait and cell call, keeping the compacted issue.
+    let issue = st.backend.validate_start_request(&req)?;
 
-    let known_head = st.idem.head(&scope).map_err(|_| store_unavailable())?;
-    let pinned_cell_id = known_head
-        .as_ref()
-        .and_then(|h| st.engine.open_for_seat(ctx, &h.token).ok())
-        .and_then(|c| c.cell_id);
-    let need = match pinned_cell_id.as_deref() {
-        Some(cell_id) => PoolNeed::Pinned(cell_id),
-        None => PoolNeed::Active,
-    };
     let waited = wait_pool(
         &st,
         ctx.pool,
-        need,
+        PoolNeed::Active,
         &seat,
         deadline.as_ref().map(|Extension(d)| d),
     )
@@ -1199,19 +1178,35 @@ async fn start_run(
     // Check start limit before calling the cell; record only on `repeated: false`.
     check_start_limit(&st, &seat, now)?;
 
-    let outcome = st
-        .backend
-        .start_with_id(
-            ctx,
-            &req,
-            run_id,
-            start_fp,
-            only_existing,
-            &merged_caps,
-            now,
-        )
-        .await
-        .inspect_err(|e| cell_failure(&st, e))?;
+    let start_fut = st.backend.start_with_id(
+        ctx,
+        &req,
+        issue,
+        run_id,
+        start_fp,
+        only_existing,
+        &merged_caps,
+        now,
+    );
+    let outcome = match deadline.as_ref() {
+        Some(Extension(d)) => {
+            // Fire slightly before the outer 10 s route timeout so an uncertain
+            // cell/store wait returns retryable 503 rather than 408 (while a
+            // slow request body still hits the outer 408 before reaching here).
+            let inner = d
+                .current_deadline()
+                .checked_sub(std::time::Duration::from_millis(100))
+                .unwrap_or_else(|| d.current_deadline());
+            match tokio::time::timeout_at(inner, start_fut).await {
+                Ok(res) => res,
+                Err(_) => Err(CoreError::CellUnavailable {
+                    retry_after_ms: tamma_brain_core::cells::DEFAULT_CELL_RETRY_AFTER_MS,
+                }),
+            }
+        }
+        None => start_fut.await,
+    }
+    .inspect_err(|e| cell_failure(&st, e))?;
     match outcome {
         StartOutcome::UnknownStart => Err(client_version::record_start_refused(&st)),
         StartOutcome::Ended => Err(CoreError::InstanceFinished.into()),
@@ -1536,7 +1531,12 @@ async fn next_step(
     }
     let run_id = claims.run_id.to_string();
     let is_cell = claims.cell.is_some();
-    let advanced = match st.backend.advance(ctx, claims, &req, &declared, now).await {
+    let stable_on = st.stable_starts_on(claims.pool);
+    let advanced = match st
+        .backend
+        .advance(ctx, claims, &req, &declared, now, stable_on)
+        .await
+    {
         Ok(a) => a,
         Err(e) => {
             cell_failure(&st, &e);
@@ -1828,7 +1828,12 @@ async fn respond(
     }
     let run_id = claims.run_id.to_string();
     let is_cell = claims.cell.is_some();
-    let advanced = match st.backend.respond(ctx, claims, &req, &declared, now).await {
+    let stable_on = st.stable_starts_on(claims.pool);
+    let advanced = match st
+        .backend
+        .respond(ctx, claims, &req, &declared, now, stable_on)
+        .await
+    {
         Ok(a) => a,
         Err(e) => {
             cell_failure(&st, &e);
@@ -2208,9 +2213,10 @@ async fn cancel_run(
     }
     let run_id = claims.run_id.to_string();
     let step_seq = claims.step_seq;
+    let stable_on = st.stable_starts_on(claims.pool);
     let advanced = st
         .backend
-        .cancel(ctx, claims, now)
+        .cancel(ctx, claims, now, stable_on)
         .await
         .inspect_err(|e| cell_failure(&st, e))?;
     // The run's position went with its terminal record (or stays until a

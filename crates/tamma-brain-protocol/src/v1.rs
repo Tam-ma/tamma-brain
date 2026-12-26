@@ -2471,7 +2471,7 @@ pub const CELL_ERROR_INVALID_TARGETS: &str = "invalid_targets";
 /// `instance_finished`, any other as the message's code (`conflict:
 /// child_outcome_mismatch`). A code not listed here is the generic
 /// conflict.
-pub const CELL_CONFLICT_CODES: [&str; 18] = [
+pub const CELL_CONFLICT_CODES: [&str; 19] = [
     CELL_CONFLICT_WORKFLOW_NOT_AVAILABLE,
     "awaiting_children",
     "awaiting_human",
@@ -2486,6 +2486,7 @@ pub const CELL_CONFLICT_CODES: [&str; 18] = [
     "not_awaiting_human",
     "not_resumable",
     "run_id_conflict",
+    CELL_CONFLICT_RUN_REPLACED,
     CELL_CONFLICT_RUN_UNREADABLE,
     "stage_mismatch",
     "stale_bookmark",
@@ -2497,6 +2498,9 @@ pub const CELL_CONFLICT_WORKFLOW_NOT_AVAILABLE: &str = "WORKFLOW.NOT_AVAILABLE";
 pub const CELL_CONFLICT_INSTANCE_FINISHED: &str = "instance_finished";
 /// The run needs a newer engine than the cell's; the cell leaves it as it is.
 pub const CELL_CONFLICT_NEEDS_NEWER_CELL: &str = "needs_newer_cell";
+/// The run's ownership moved to a newer token (`owner_since` was raised by
+/// `continue`); the cell refuses older tokens without changing state.
+pub const CELL_CONFLICT_RUN_REPLACED: &str = "run_replaced";
 /// Tamma #888: the cell cannot read the step or wait it stored for the run
 /// ([`ActiveRun::decision_unreadable`]) and leaves the run as it is. The run
 /// did not end, and the same request may pass later. The answer to a
@@ -4519,8 +4523,8 @@ pub mod internal {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pub start_hash: Option<String>,
         /// Opaque tag (hash) of the starting device, never the raw `device_id`.
-        /// Echoed back on repeated starts so the gateway can check device
-        /// ownership even when no Redis head exists.
+        /// Stored on the cell's start record so the cell enforces device
+        /// ownership on repeated starts.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pub start_device: Option<String>,
         /// When `true`, the cell answers only for an already-known start
@@ -4608,6 +4612,10 @@ pub mod internal {
         /// nothing; left out, nobody asked and it goes on.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pub approval_changes: Option<bool>,
+        /// Optional ownership epoch from the caller's token; smaller than the
+        /// run's current `owner_since` returns `409 run_replaced`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub owner_since: Option<u64>,
     }
 
     #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -4769,6 +4777,10 @@ pub mod internal {
         /// As [`InternalCellNextStepRequest::approval_changes`].
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pub approval_changes: Option<bool>,
+        /// Optional ownership epoch from the caller's token; smaller than the
+        /// run's current `owner_since` returns `409 run_replaced`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub owner_since: Option<u64>,
     }
 
     /// Query run/stage events recorded on the cell for an owned instance.
@@ -4954,6 +4966,26 @@ pub mod internal {
         /// the run and of those below it reported as done.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         pub done_actions: Vec<String>,
+        /// On a start-once response: `false` when this call created the run
+        /// (or finished an interrupted start), `true` on a replay.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub repeated: Option<bool>,
+        /// On a start-once or continue response: the current device tag stored
+        /// on the start record.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub start_device: Option<String>,
+        /// On a start-once or continue response: the run's capability list
+        /// from its start record.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub capabilities: Option<Vec<String>>,
+        /// On a start-once or continue response: the run's negotiated protocol
+        /// version.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub protocol_version: Option<String>,
+        /// On a start-once or continue response: the run's current monotonic
+        /// ownership epoch (ms).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub owner_since: Option<u64>,
     }
 
     /// Body of a `complete` decision (`desktop-requirements`).
@@ -5073,13 +5105,21 @@ pub mod internal {
         /// runs by `run_id`; a cell without [`PATH_OPEN`] refuses that.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pub elsa_instance_id: Option<String>,
+        /// Optional ownership epoch from the caller's token (cancel by token
+        /// only); smaller than the run's current `owner_since` returns
+        /// `409 run_replaced`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub owner_since: Option<u64>,
     }
 
     #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
     pub struct InternalCellContinueRequest {
         pub run_id: String,
         pub caller: InternalCaller,
-        pub elsa_instance_id: String,
+        /// The run's instance id when known from the gateway's head; omitted
+        /// when continuing by `run_id` alone.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub elsa_instance_id: Option<String>,
         /// As [`InternalCellNextStepRequest::approval_changes`].
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pub approval_changes: Option<bool>,
@@ -5087,6 +5127,10 @@ pub mod internal {
         /// for the pool; the cell updates the start record's current device tag.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pub start_device: Option<String>,
+        /// Current ownership epoch known to the gateway; the cell raises
+        /// `owner_since` strictly above it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub owner_since: Option<u64>,
     }
 
     #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
