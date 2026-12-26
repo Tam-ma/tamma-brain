@@ -263,7 +263,7 @@ class H(http.server.BaseHTTPRequestHandler):
         self.send_response(200)
         self.send_header("content-type", "application/json")
         self.end_headers()
-        self.wfile.write(body)
+        self.wfile.write(open(os.path.join(os.path.dirname(mode_file), "big-index"), "rb").read() if mode == "big" else body)
     def log_message(self, *args): pass
 http.server.HTTPServer(("127.0.0.1", port), H).serve_forever()
 PY
@@ -289,6 +289,21 @@ grep -q '^--kill-after=5s$' "$stub/timeout-argv" || fail "relay call did not pas
 printf '500\n' > "$stub/relay-mode"
 run_case "live loopback relay (HTTP 500 fails closed)" 1 unknown unknown "relay" "" "" \
   STUB_KV="$GOOD_INDEX" STUB_RUNS="END|OK\n"
+# A flow list of nearly 1 MiB (what the script accepts at most). Linux takes no single
+# argument or environment value over 128 KiB, so the list must reach Python another way.
+GOOD_FLOWS="$GOOD_FLOWS" python3 - > "$stub/big-index" <<'PY'
+import base64, json, os
+payload = {"schema": "tamma.flow-index.v1", "target": "brain", "channel": "production",
+           "flows": json.loads(os.environ["GOOD_FLOWS"]), "fill": "x" * 780000}
+b64 = base64.urlsafe_b64encode(json.dumps(payload).encode()).rstrip(b"=").decode()
+print(json.dumps({"schema": "tamma.signed-flow-index.v1", "payload": b64, "signatures": []}, indent=2))
+PY
+[ "$(wc -c < "$stub/big-index")" -gt 1000000 ] || fail "the big flow list is not big"
+printf 'big\n' > "$stub/relay-mode"
+run_case "live loopback relay (flow list of 1 MB, nothing unexpected)" 0 none none "" "" "" \
+  STUB_KV="" STUB_RUNS="D|desktop-coding\nEND|OK\n"
+run_case "live loopback relay (flow list of 1 MB, disabled detected)" 1 none some "" "" "research" \
+  STUB_KV="" STUB_RUNS="D|research\nEND|OK\n"
 kill "$relay_pid" 2>/dev/null || true
 wait "$relay_pid" 2>/dev/null || true
 
