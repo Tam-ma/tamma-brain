@@ -124,6 +124,7 @@ run_case "none (enabled catalog + coded Brain runs)" 0 none none "" "" "" \
 grep -qx -- 'default_transaction_read_only=on' "$stub/argv" 2>/dev/null \
   || grep -q 'default_transaction_read_only=on' "$stub/argv" || fail "missing read-only transaction"
 grep -q 'statement_timeout=15000' "$stub/argv" || fail "missing statement_timeout"
+grep -q 'lock_timeout=5000' "$stub/argv" || fail "missing lock_timeout"
 grep -q '^--kill-after=5s$' "$stub/timeout-argv" || fail "missing --kill-after=5s"
 grep -q '^25s$' "$stub/timeout-argv" || fail "missing 25s timeout"
 if grep -qi 'ParentWorkflowInstanceId' "$stub/stdin"; then
@@ -238,15 +239,36 @@ FLOWS_DESKTOP_RELAY_URL=http://127.0.0.1:${RELAY_PORT}/v1/lite/flow-store
 FLOWS_DESKTOP_RELAY_KEY_ID=kid-1
 FLOWS_DESKTOP_RELAY_KEY=${RELAY_KEY_B64}
 ENV
-# Relay succeeds (even if KV is empty -> proves relay was actually read!).
+# Relay succeeds (even if KV is empty -> proves relay was actually read!) and runs under timeout.
 run_case "live loopback relay (HMAC ok, disabled detected)" 1 none some "" "" "research" \
   STUB_KV="empty" STUB_RUNS="D|research\nEND|OK\n"
+grep -q '^--kill-after=5s$' "$stub/timeout-argv" || fail "relay call did not pass --kill-after=5s to timeout"
 # Relay returns 500 -> fails closed to unknown (reason: relay) even if KV has a kept copy!
 printf '500\n' > "$stub/relay-mode"
 run_case "live loopback relay (HTTP 500 fails closed)" 1 unknown unknown "relay" "" "" \
   STUB_KV="$GOOD_INDEX" STUB_RUNS="END|OK\n"
 kill "$relay_pid" 2>/dev/null || true
 wait "$relay_pid" 2>/dev/null || true
+
+# 9b. Normal deploy workflow wiring (.github/workflows/deploy-hetzner.yml):
+#     - uploads unexpected-runs.sh on its own with a guard (never stops deploy)
+#     - installs it atomically into /opt/tamma-brain/deploy under deploy.lock
+#     - runs it read-only for both desktop and saas AFTER paused-runs.sh and stuck-runs.sh,
+#       never failing or changing the deploy when exit code is 1 (some/unknown) or ssh fails.
+wf=".github/workflows/deploy-hetzner.yml"
+grep -qE '^ +deploy/hetzner/unexpected-runs\.sh "\$\{TARGET\}:\$\{STAGE_DIR\}/unexpected-runs\.sh"; then$' "$wf" \
+  || fail "deploy-hetzner.yml does not upload unexpected-runs.sh with a guard"
+grep -qE '^ +for sf in .*unexpected-runs\.sh; do$' "$wf" \
+  || fail "deploy-hetzner.yml does not install unexpected-runs.sh under deploy.lock"
+paused_ln="$(grep -nF 'bash paused-runs.sh ' "$wf" | head -n1 | cut -d: -f1 || true)"
+stuck_ln="$(grep -nF 'bash stuck-runs.sh ' "$wf" | head -n1 | cut -d: -f1 || true)"
+unexp_ln="$(grep -nF 'bash unexpected-runs.sh ' "$wf" | head -n1 | cut -d: -f1 || true)"
+if [ -z "$paused_ln" ] || [ -z "$stuck_ln" ] || [ -z "$unexp_ln" ] \
+   || [ "$unexp_ln" -le "$paused_ln" ] || [ "$unexp_ln" -le "$stuck_ln" ]; then
+  fail "deploy-hetzner.yml must run unexpected-runs.sh after paused-runs.sh and stuck-runs.sh (paused=$paused_ln stuck=$stuck_ln unexp=$unexp_ln)"
+fi
+grep -qF 'for p in desktop saas; do UNEXPECTED_RUNS_TIMEOUT=15s bash unexpected-runs.sh docker-compose.cells.yml "$p" </dev/null || true; done' "$wf" \
+  || fail "deploy-hetzner.yml does not run unexpected-runs.sh read-only for desktop and saas with || true"
 
 # 10. Real PostgreSQL 16 test (CI: --postgres).
 if [ "${1:-}" = "--postgres" ]; then
@@ -354,6 +376,18 @@ SQL
   docker exec -i "$pg" psql -X -q -v ON_ERROR_STOP=1 -U elsa -d elsa \
     -c "DELETE FROM \"Elsa\".\"WorkflowInstances\" WHERE \"Id\" = 'r-child-off';"
   run_pg "non-brain only" 1 some none "" "create-issues" ""
+
+  # Running-pool safety: hold row-level FOR UPDATE locks on WorkflowInstances in a live
+  # transaction and prove MVCC read-only unexpected-runs.sh completes immediately without blocking!
+  docker exec -i "$pg" psql -X -q -v ON_ERROR_STOP=1 -U elsa -d elsa \
+    -c 'BEGIN; SELECT * FROM "Elsa"."WorkflowInstances" FOR UPDATE; SELECT pg_sleep(6); COMMIT;' >/dev/null 2>&1 &
+  lock_pid=$!
+  sleep 1
+  t0=$SECONDS
+  run_pg "running pool with active FOR UPDATE row locks" 1 some none "" "create-issues" ""
+  elapsed=$((SECONDS - t0))
+  [ "$elapsed" -lt 4 ] || fail "[pg] unexpected-runs.sh blocked on FOR UPDATE row lock (${elapsed}s)"
+  wait "$lock_pid" 2>/dev/null || true
 
   # Delete KeyValuePairs row -> flow list missing -> unknown / unknown!
   docker exec -i "$pg" psql -X -q -v ON_ERROR_STOP=1 -U elsa -d elsa \

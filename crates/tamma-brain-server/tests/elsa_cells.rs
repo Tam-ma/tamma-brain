@@ -19757,6 +19757,14 @@ mod real_engine24;
 #[path = "elsa_cells/real_engine25.rs"]
 mod real_engine25;
 
+// Tamma engine 26 (`approval_changes`, #909) on the real cells (real_cell_disputes).
+#[path = "elsa_cells/real_engine26.rs"]
+mod real_engine26;
+
+// Tamma engine 27 (`temporary_error_retry`, #912) old-client behaviour on today's gateway (real_cell_disputes).
+#[path = "elsa_cells/real_engine27.rs"]
+mod real_engine27;
+
 /// Runs by their run id on the real cells: listed, cancelled, continued.
 #[path = "elsa_cells/real_by_run_id.rs"]
 mod real_by_run_id;

@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
-# Checks one stopped Elsa cell pool for unfinished workflow instances that are
-# NOT of the expected kind before starting the pool's new cells on upgrade:
+# Checks one Elsa cell pool (stopped during a whole-pool move, or running
+# during a read-only normal-deploy report) for unfinished workflow instances
+# that are NOT of the expected kind:
 #
 #   a) non-brain:      unfinished instance whose DefinitionId is not a Brain flow
 #                      in the flow store the cells use (e.g. legacy Elsa workflows)
@@ -19,8 +20,9 @@
 #   unexpected runs (disabled-brain) definitions: <pool> <id1,id2>   (only when some)
 #
 # Exits 0 ONLY when both verdicts are "none"; exits 1 when either is "some" or
-# "unknown". Reuses paused-runs.sh / stuck-runs.sh database access: read-only
-# transaction, bounded timeouts (25s SIGTERM, 5s SIGKILL; 15s statement_timeout),
+# "unknown". Safe against a running pool: pure MVCC SELECT in a read-only
+# transaction, no row or advisory locks, bounded timeouts (25s SIGTERM / 5s
+# SIGKILL on both DB and relay calls, 15s statement_timeout, 5s lock_timeout),
 # local Postgres socket without passwords, and closes FD 9 (deploy.lock).
 set -uo pipefail
 
@@ -78,7 +80,7 @@ ask_db() {
   # shellcheck disable=SC2016 # container expands POSTGRES_USER and POSTGRES_DB
   printf '%s\n' "$1" | timeout --kill-after="$kill_after" "$limit" \
     "${dc[@]}" -f "$compose_file" exec -T \
-    -e PGOPTIONS='-c default_transaction_read_only=on -c statement_timeout=15000' \
+    -e PGOPTIONS='-c default_transaction_read_only=on -c statement_timeout=15000 -c lock_timeout=5000' \
     "elsa-${pool}-db" sh -c 'exec psql -X -q -v ON_ERROR_STOP=1 -t -A -U "$POSTGRES_USER" -d "$POSTGRES_DB"' \
     2>/dev/null 9>&-
 }
@@ -90,7 +92,8 @@ index_raw=""
 if [[ "$relay_url" =~ ^https://[a-z0-9.-]+(:[0-9]+)?/v1/lite/flow-store$ ]] \
    || [[ "$relay_url" =~ ^http://127\.0\.0\.1:[0-9]+/v1/lite/flow-store$ ]]; then
   [ -n "$relay_kid" ] && [ -n "$relay_key" ] || emit unknown unknown "relay"
-  index_raw="$(printf '%s:%s' "$relay_kid" "$relay_key" | RELAY_URL="$relay_url" CHANNEL="$channel" python3 -c '
+  index_raw="$(printf '%s:%s' "$relay_kid" "$relay_key" | RELAY_URL="$relay_url" CHANNEL="$channel" \
+    timeout --kill-after="$kill_after" "$limit" python3 -c '
 import base64, hashlib, hmac, os, re, sys, time, urllib.request
 m = re.match(r"^([a-z0-9-]{1,32}):([A-Za-z0-9_-]{43})$", sys.stdin.read().strip())
 if not m:

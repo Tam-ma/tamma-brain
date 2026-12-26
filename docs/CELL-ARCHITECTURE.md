@@ -965,6 +965,14 @@ on after a lost answer; the gateway uses each from its own change on.
 since #153. An automatic `escalate` no longer ends a run: the same question stays open and is the
 person's.
 
+**Tamma 7b9904a1 (engine 27: #908, #909, #913, #916, #918, #912).**
+- `#908`: `/workflows/continue` now answers for an issue cycle that waits for its subtasks (where `c9dc5e4a` and `6ddd6c0f` answered `500` / gateway `502`).
+- `#909` (engine 26): "Change something first" at an approval (`approval_changes`, below), supported by today's gateway since #157.
+- `#913`: automatic retry limits keep existing counts and `same_result_after_answer` hands over to the person (gateway #164 skips caching the handover on `client_request_id`).
+- `#916`: durable per-instance claim fence and mid-resume kill recovery (with `TAMMA_BRAIN_CELL_RESUME_UNCLAIMED=true` enabled by whole-pool moves to free runs left stuck by pre-#916 kills).
+- `#918`: direction document `sha256` marker on stuck `desktop-coding`/`desktop-debug` review loops (gateway #168).
+- `#912` (engine 27): durable temporary-error retry (`temporary_error_retry`). Today's gateway does not declare or forward `temporary_error_retry` yet, so runs keep today's behaviour until the gateway adopts it.
+
 **Tamma engine 26 ("Change something first").** The gateway takes this before the cells move; a cell
 of engine 25 ignores it and offers no such option. What a client does is in DESKTOP-CLIENT.md
 (`approval_changes`).

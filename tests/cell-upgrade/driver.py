@@ -23,7 +23,7 @@ from pathlib import Path
 from typing import Any
 
 CAP_BASE = "optional_max_turns"
-CAP_BY_RUN_ID = "optional_max_turns, open_runs, step_waits_for_person, continue_run"
+CAP_BY_RUN_ID = "optional_max_turns, open_runs, step_waits_for_person, continue_run, for_each, for_each_flows"
 
 # Single place for closed-pool request wait budget:
 # Gateway holds requests to an intentionally closed pool for up to 45s before
@@ -399,8 +399,103 @@ def cmd_seed(gateway_url: str, key_dir: Path, state_path: Path) -> None:
     assert_ok("seed continue_run", st, body)
     state["continue_run"] = cursor_from_start(body)
 
-    # Desktop runs 4 & 5: untouched during after-move so they verify cleanly after backup restore
+    # Desktop run 3b: stuck mid-resume on old cells (rehearse.sh deletes its Elsa.Bookmarks row;
+    # old 6ddd6c0 answers 409, new 7b9904a with TAMMA_BRAIN_CELL_RESUME_UNCLAIMED=true frees it).
+    st, _, body = d.request(
+        "POST",
+        "/v1/workflows/start",
+        {"workflow_id": "hold-notes", "issue": make_issue("Stuck mid-resume run", []), "protocol_version": "v2"},
+        caps=CAP_BY_RUN_ID,
+    )
+    assert_ok("seed stuck_resume_run", st, body)
+    state["stuck_resume_run"] = cursor_from_start(body)
+
+    # Desktop run 3c: issue cycle waiting for its subtasks (fanout:2).
+    # On old 6ddd6c0, /continue returns 502; after moving to 7b9904a (#908), /continue returns 200
+    # with its children and the whole cycle advances past fan-in.
+    st, _, body = d.request(
+        "POST",
+        "/v1/workflows/start",
+        {
+            "workflow_id": "desktop-issue-cycle",
+            "issue": make_issue("Fanout cycle run", ["docs", "fanout:2"]),
+            "protocol_version": "v2",
+        },
+        caps=CAP_BY_RUN_ID,
+    )
+    assert_ok("seed fanout_cycle_run start", st, body)
+    fc = cursor_from_start(body)
+    st, _, body = d.request(
+        "POST",
+        "/v1/workflows/next-step",
+        {
+            "run_token": fc["run_token"],
+            "step_seq": fc["step_seq"],
+            "stage_id": fc["stage_id"],
+            "receipt": make_receipt(["plan"]),
+        },
+        caps=CAP_BY_RUN_ID,
+    )
+    assert_ok("seed fanout_cycle_run spawn", st, body)
+    if body["decision"]["kind"] != "spawn_sub_workflows":
+        raise RuntimeError(f"expected spawn_sub_workflows for fanout_cycle_run, got {err_code(body)}")
+    state["fanout_cycle_run"] = {"run_id": fc["run_id"]}
+
+    # Desktop run 3d: nested sub-flow (split-work -> 2x contract-part children).
+    def seed_split_work(label: str) -> dict[str, Any]:
+        st_s, _, b_s = d.request(
+            "POST",
+            "/v1/workflows/start",
+            {"workflow_id": "split-work", "issue": make_issue(label, []), "protocol_version": "v2"},
+            caps=CAP_BY_RUN_ID,
+        )
+        assert_ok(f"seed {label} start", st_s, b_s)
+        cur_s = cursor_from_start(b_s)
+        role_s = b_s["directive"].get("role", "architect")
+        rcpt_s = make_receipt([], executed_role=role_s)
+        rcpt_s["targets"] = 2
+        st_n, _, b_n = d.request(
+            "POST",
+            "/v1/workflows/next-step",
+            {
+                "run_token": cur_s["run_token"],
+                "step_seq": cur_s["step_seq"],
+                "stage_id": cur_s["stage_id"],
+                "receipt": rcpt_s,
+            },
+            caps=CAP_BY_RUN_ID,
+        )
+        assert_ok(f"seed {label} spawn", st_n, b_n)
+        if b_n["decision"]["kind"] != "spawn_sub_workflows":
+            raise RuntimeError(f"expected spawn_sub_workflows for {label}, got {err_code(b_n)}")
+        dec_body = b_n["decision"]["body"]
+        kids = []
+        for ch in dec_body["children"]:
+            kids.append(
+                {
+                    "child_run_id": ch["child_run_id"],
+                    "run_token": ch["child_run_token"],
+                    "step_seq": ch["directive"]["step_seq"],
+                    "stage_id": ch["directive"]["stage_id"],
+                    "role": ch["directive"].get("role", "developer"),
+                    "target": ch.get("target"),
+                }
+            )
+        if len(kids) != 2:
+            raise RuntimeError(f"expected 2 children for {label}, got {len(kids)}")
+        return {
+            "run_id": cur_s["run_id"],
+            "run_token": b_n["run_token"],
+            "step_seq": dec_body["step_seq"],
+            "stage_id": dec_body["stage_id"],
+            "children": kids,
+        }
+
+    state["nested_subflow_run"] = seed_split_work("Nested sub-flow move")
+
+    # Desktop runs 4, 5 & 6: untouched during after-move so they verify cleanly after backup restore
     # without colliding with Redis position high-water marks from after-move.
+    state["restore_nested_run"] = seed_split_work("Nested sub-flow restore")
     st, _, body = d.request(
         "POST",
         "/v1/workflows/start",
@@ -444,7 +539,44 @@ def cmd_seed(gateway_url: str, key_dir: Path, state_path: Path) -> None:
 
     state_path.write_text(json.dumps(state), encoding="utf-8")
     os.chmod(state_path, 0o600)
-    print(">>> Seeded desktop runs (move + restore sets) and SaaS control run")
+    print(">>> Seeded desktop runs (move + stuck + fanout + nested + restore sets) and SaaS control run")
+
+
+def cmd_verify_before_move(gateway_url: str, key_dir: Path, state_path: Path) -> None:
+    """Verify pre-move behaviour on old cells (6ddd6c0): stuck run gets 409, waiting fanout /continue gets 502."""
+    state = json.loads(state_path.read_text(encoding="utf-8"))
+    d = build_clients(gateway_url, key_dir)["desktop"]
+
+    # 1. Stuck mid-resume run: bookmark row is gone on pre-#916 cell -> 409 conflict.
+    stuck = state["stuck_resume_run"]
+    st, _, body = d.request(
+        "POST",
+        "/v1/workflows/next-step",
+        {
+            "run_token": stuck["run_token"],
+            "step_seq": stuck["step_seq"],
+            "stage_id": stuck["stage_id"],
+            "receipt": make_receipt([], executed_role="developer"),
+        },
+        caps=CAP_BY_RUN_ID,
+        retries=1,
+    )
+    if st != 409:
+        raise RuntimeError(f"[before-move] expected HTTP 409 for stuck_resume_run on old cells, got HTTP {st} code={err_code(body)}")
+    print(f">>> [before-move] stuck_resume_run on old cells: HTTP 409 code={err_code(body)} (blocked as expected)")
+
+    # 2. Issue cycle waiting for its subtasks: pre-#908 cell answers 500 -> gateway returns 502.
+    fc = state["fanout_cycle_run"]
+    st, _, body = d.request(
+        "POST",
+        "/v1/workflows/continue",
+        {"run_id": fc["run_id"]},
+        caps=CAP_BY_RUN_ID,
+        retries=1,
+    )
+    if st != 502:
+        raise RuntimeError(f"[before-move] expected HTTP 502 for fanout_cycle_run /continue on old cells, got HTTP {st} code={err_code(body)}")
+    print(f">>> [before-move] fanout_cycle_run /continue on old cells: HTTP 502 code={err_code(body)} (pre-#908)")
 
 
 def cmd_check_saas(gateway_url: str, key_dir: Path, state_path: Path) -> None:
@@ -659,6 +791,168 @@ def cmd_verify_reopened(gateway_url: str, key_dir: Path, state_path: Path, phase
     assert_ok(f"[{phase}] /v1/workflows/start", st, body)
     print(f">>> [{phase}] POST /v1/workflows/start: HTTP 200 -> {body['directive']['stage_id']}")
 
+    def finish_nested_split_work(label: str, nested: dict[str, Any]) -> None:
+        summaries = []
+        items = []
+        for idx, ch in enumerate(nested["children"]):
+            st_c, _, b_c = d.request(
+                "POST",
+                "/v1/workflows/next-step",
+                {
+                    "run_token": ch["run_token"],
+                    "step_seq": ch["step_seq"],
+                    "stage_id": ch["stage_id"],
+                    "receipt": make_receipt([], executed_role=ch["role"]),
+                },
+                caps=CAP_BY_RUN_ID,
+                retries=5,
+            )
+            assert_ok(f"[{phase}] {label} child {idx}", st_c, b_c)
+            if b_c["decision"]["kind"] != "complete":
+                raise RuntimeError(f"[{phase}] {label} child {idx} expected complete, got {err_code(b_c)}")
+            summaries.append(
+                {
+                    "child_run_id": ch["child_run_id"],
+                    "outcome": "completed",
+                    "completion_proof": b_c["run_token"],
+                }
+            )
+            items.append({"id": ch["target"], "status": "succeeded"})
+        fan_in = make_receipt([])
+        fan_in["child_summaries"] = summaries
+        fan_in["items"] = items
+        st_p, _, b_p = d.request(
+            "POST",
+            "/v1/workflows/next-step",
+            {
+                "run_token": nested["run_token"],
+                "step_seq": nested["step_seq"],
+                "stage_id": nested["stage_id"],
+                "receipt": fan_in,
+            },
+            caps=CAP_BY_RUN_ID,
+            retries=5,
+        )
+        assert_ok(f"[{phase}] {label} parent fan-in", st_p, b_p)
+        if b_p["decision"]["kind"] != "complete":
+            raise RuntimeError(f"[{phase}] {label} parent expected complete, got {err_code(b_p)}")
+        print(f">>> [{phase}] {label} (nested sub-flow): children + parent completed")
+
+    if phase == "after-move":
+        # 7. Pre-move stuck run (#916 proof): freed on new cells with TAMMA_BRAIN_CELL_RESUME_UNCLAIMED=true.
+        stuck = state["stuck_resume_run"]
+        st, _, body = d.request(
+            "POST",
+            "/v1/workflows/next-step",
+            {
+                "run_token": stuck["run_token"],
+                "step_seq": stuck["step_seq"],
+                "stage_id": stuck["stage_id"],
+                "receipt": make_receipt([], executed_role="developer"),
+            },
+            caps=CAP_BY_RUN_ID,
+            retries=5,
+        )
+        assert_ok("[after-move] stuck_resume_run recovery", st, body)
+        if body["decision"]["kind"] != "execute":
+            raise RuntimeError(f"[after-move] stuck_resume_run expected execute, got {err_code(body)}")
+        print(f">>> [after-move] stuck_resume_run freed via RESUME_UNCLAIMED: HTTP 200 -> {body['decision']['body']['stage_id']}")
+
+        # 8. Issue cycle waiting for subtasks (#908 proof): /continue now returns 200 (was 502),
+        #    both children complete, and parent advances past fan-in to verify.
+        fc_id = state["fanout_cycle_run"]["run_id"]
+        proofs = []
+        for left in (2, 1):
+            st, _, body = d.request(
+                "POST",
+                "/v1/workflows/continue",
+                {"run_id": fc_id},
+                caps=CAP_BY_RUN_ID,
+                retries=5,
+            )
+            assert_ok(f"[after-move] fanout_cycle /continue ({left} left)", st, body)
+            if body.get("outcome") != "continued":
+                raise RuntimeError(f"[after-move] fanout_cycle /continue outcome={body.get('outcome')!r}")
+            dec = body["next"]["decision"]
+            children = dec["body"].get("children", [])
+            if len(children) != left:
+                raise RuntimeError(f"[after-move] fanout_cycle expected {left} live children, got {len(children)}")
+            ch = children[0]
+            ch_tok = ch["child_run_token"]
+            ch_seq = ch["directive"]["step_seq"]
+            ch_stage = ch["directive"]["stage_id"]
+            st1, _, b1 = d.request(
+                "POST",
+                "/v1/workflows/next-step",
+                {
+                    "run_token": ch_tok,
+                    "step_seq": ch_seq,
+                    "stage_id": ch_stage,
+                    "receipt": make_receipt(["patch"]),
+                },
+                caps=CAP_BY_RUN_ID,
+                retries=5,
+            )
+            assert_ok("[after-move] fanout child implement", st1, b1)
+            if b1["decision"]["kind"] != "execute":
+                raise RuntimeError(f"[after-move] fanout child expected execute, got {err_code(b1)}")
+            st2, _, b2 = d.request(
+                "POST",
+                "/v1/workflows/next-step",
+                {
+                    "run_token": b1["run_token"],
+                    "step_seq": b1["decision"]["body"]["step_seq"],
+                    "stage_id": b1["decision"]["body"]["stage_id"],
+                    "receipt": make_receipt(["test_report"]),
+                },
+                caps=CAP_BY_RUN_ID,
+                retries=5,
+            )
+            assert_ok("[after-move] fanout child verify", st2, b2)
+            if b2["decision"]["kind"] != "complete":
+                raise RuntimeError(f"[after-move] fanout child expected complete, got {err_code(b2)}")
+            proofs.append((ch["child_run_id"], b2["run_token"]))
+
+        st, _, body = d.request(
+            "POST",
+            "/v1/workflows/continue",
+            {"run_id": fc_id},
+            caps=CAP_BY_RUN_ID,
+            retries=5,
+        )
+        assert_ok("[after-move] fanout_cycle /continue (fan-in)", st, body)
+        nxt = body["next"]
+        dec_body = nxt["decision"]["body"]
+        if dec_body.get("children"):
+            raise RuntimeError("[after-move] fanout_cycle still had live children after both completed")
+        join_rcpt = make_receipt([])
+        join_rcpt["child_summaries"] = [
+            {"child_run_id": cid, "outcome": "completed", "completion_proof": prf}
+            for cid, prf in proofs
+        ]
+        st, _, body = d.request(
+            "POST",
+            "/v1/workflows/next-step",
+            {
+                "run_token": nxt["run_token"],
+                "step_seq": dec_body["step_seq"],
+                "stage_id": dec_body["stage_id"],
+                "receipt": join_rcpt,
+            },
+            caps=CAP_BY_RUN_ID,
+            retries=5,
+        )
+        assert_ok("[after-move] fanout_cycle fan-in", st, body)
+        if body["decision"]["kind"] != "execute" or body["decision"]["body"]["stage_id"] != "verify":
+            raise RuntimeError(f"[after-move] fanout_cycle fan-in expected verify, got {err_code(body)}")
+        print(">>> [after-move] fanout_cycle_run /continue returned 200, children completed, parent -> verify")
+
+        # 9. Nested sub-flow (split-work -> contract-part) started on old cells completes on new cells.
+        finish_nested_split_work("nested_subflow_run", state["nested_subflow_run"])
+    else:
+        # After restore back to old 6ddd6c0: untouched nested sub-flow also still reads & completes!
+        finish_nested_split_work("restore_nested_run", state["restore_nested_run"])
+
 
 def cmd_verify_empty(gateway_url: str, key_dir: Path, state_path: Path) -> None:
     state = json.loads(state_path.read_text(encoding="utf-8"))
@@ -735,12 +1029,14 @@ def cmd_verify_post_empty_survived(gateway_url: str, key_dir: Path, state_path: 
 
 def main() -> None:
     if len(sys.argv) < 3:
-        raise SystemExit("usage: driver.py <gen-keys|seed|check-saas|check-closed-pool|check-pool-offline|check-hold-succeeds|verify-reopened|verify-empty|verify-post-empty-survived> ...")
+        raise SystemExit("usage: driver.py <gen-keys|seed|verify-before-move|check-saas|check-closed-pool|check-pool-offline|check-hold-succeeds|verify-reopened|verify-empty|verify-post-empty-survived> ...")
     cmd = sys.argv[1]
     if cmd == "gen-keys":
         cmd_gen_keys(Path(sys.argv[2]))
     elif cmd == "seed":
         cmd_seed(sys.argv[2], Path(sys.argv[3]), Path(sys.argv[4]))
+    elif cmd == "verify-before-move":
+        cmd_verify_before_move(sys.argv[2], Path(sys.argv[3]), Path(sys.argv[4]))
     elif cmd == "check-saas":
         cmd_check_saas(sys.argv[2], Path(sys.argv[3]), Path(sys.argv[4]))
     elif cmd == "check-closed-pool":

@@ -450,7 +450,7 @@ Full Brain only (Desktop pool).
     run waits for. Use its `run_token`, and the child tokens in it, from now on. `step_seq`,
     `step_id`, `wait_id` and the questions are those from before.
   - `502` for an issue cycle that waits for its subtasks: the cells from before the fix cannot answer
-    that one (`c9dc5e4a`, and `6ddd6c0f`). Nothing moved and every token still counts. Its subtasks
+    that one (`c9dc5e4a`, and `6ddd6c0f`; fixed in `7b9904a1`, Tamma #908). Nothing moved and every token still counts. Its subtasks
     go on by their own run ids. Say that the run can't be picked up yet; asking again changes nothing until the cells move.
   - `already_ended`: the run is over, and there is no token. `ended` and `ended_code` are those of
     `/v1/workflows/open/cancel`.

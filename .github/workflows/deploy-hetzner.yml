@@ -415,6 +415,19 @@ jobs:
           else
             echo "::warning::Could not upload stuck-runs.sh; the deploy goes on without the stuck-run check."
           fi
+          # The post-deploy unexpected-runs report (read-only diagnostic) is copied
+          # on its own: if this fails the deploy goes on and prints unknown.
+          UNEXPECTED_RUNS_UPLOADED=""
+          if scp -P "$SSH_PORT" \
+            -i "$SSH_DIR/id" \
+            -o BatchMode=yes \
+            -o StrictHostKeyChecking=yes \
+            -o UserKnownHostsFile="$SSH_DIR/known_hosts" \
+            deploy/hetzner/unexpected-runs.sh "${TARGET}:${STAGE_DIR}/unexpected-runs.sh"; then
+            UNEXPECTED_RUNS_UPLOADED=1
+          else
+            echo "::warning::Could not upload unexpected-runs.sh; the deploy goes on without the unexpected-runs report."
+          fi
           scp -P "$SSH_PORT" \
             -i "$SSH_DIR/id" \
             -o BatchMode=yes \
@@ -538,7 +551,7 @@ jobs:
           fi
 
           # Install staged files into shared /opt/tamma-brain/deploy only while holding deploy.lock.
-          for sf in docker-compose.cells.yml roll-cells.sh apply-pool-pins.sh paused-runs.sh stuck-runs.sh; do
+          for sf in docker-compose.cells.yml roll-cells.sh apply-pool-pins.sh paused-runs.sh stuck-runs.sh unexpected-runs.sh; do
             if [ -f "${STAGE_DIR}/${sf}" ]; then
               cp "${STAGE_DIR}/${sf}" "/opt/tamma-brain/deploy/${sf}.tmp.$$"
               mv "/opt/tamma-brain/deploy/${sf}.tmp.$$" "/opt/tamma-brain/deploy/${sf}"
@@ -834,6 +847,26 @@ jobs:
           else
             echo "stuck runs: desktop unknown"
             echo "stuck runs: saas unknown"
+          fi
+
+          # Read-only report per pool for unexpected unfinished runs (non-brain
+          # workflows or switched-off Brain flows). Prints only the script's
+          # public verdict lines (none|some|unknown and fixed flow definition
+          # IDs; never run IDs or counts). Never fails or changes the deploy.
+          if [ "$UNEXPECTED_RUNS_UPLOADED" = 1 ]; then
+            timeout --kill-after=5s 90s ssh "${SSH_OPTS[@]}" "$TARGET" \
+              'cd /opt/tamma-brain/deploy && for p in desktop saas; do UNEXPECTED_RUNS_TIMEOUT=15s bash unexpected-runs.sh docker-compose.cells.yml "$p" </dev/null || true; done' \
+              || {
+                echo "unexpected runs (non-brain): desktop unknown"
+                echo "unexpected runs (disabled-brain): desktop unknown"
+                echo "unexpected runs (non-brain): saas unknown"
+                echo "unexpected runs (disabled-brain): saas unknown"
+              }
+          else
+            echo "unexpected runs (non-brain): desktop unknown"
+            echo "unexpected runs (disabled-brain): desktop unknown"
+            echo "unexpected runs (non-brain): saas unknown"
+            echo "unexpected runs (disabled-brain): saas unknown"
           fi
 
           # Every cell is healthy with the key: make it current and drop the old.
