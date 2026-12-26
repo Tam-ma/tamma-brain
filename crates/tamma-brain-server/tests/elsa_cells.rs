@@ -10075,7 +10075,7 @@ async fn elsa_cell_calls_and_step_fields_reach_the_client_unchanged() {
                 &[(
                     tamma_brain_protocol::CLIENT_CAPABILITIES_HEADER,
                     "optional_max_turns, git_branch_delete_local, forge_pr_comment, \
-                     forge_pr_review_comment, refusal_dispute",
+                     forge_pr_review_comment, refusal_dispute, approval_changes",
                 )],
             )
             .await;
@@ -19721,6 +19721,10 @@ mod engine23;
 // Tamma engine 25: settled_by, requirements_settled_by.
 #[path = "elsa_cells/engine25.rs"]
 mod engine25;
+
+// Tamma engine 26: approval_changes, rework, changed.
+#[path = "elsa_cells/engine26.rs"]
+mod engine26;
 
 // Open runs, listed and cancelled by the seat without a run token.
 #[path = "elsa_cells/continue_run.rs"]

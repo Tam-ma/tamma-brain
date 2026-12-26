@@ -113,10 +113,51 @@ fn gateway_checks_triage_and_changed_against_run_and_stage() {
     assert!(check_step_receipt(DESKTOP_TRIAGE_WORKFLOW_ID, "triage.context", &doc).is_err());
     // Triage fields on another workflow are refused.
     assert!(check_step_receipt("desktop-issue-cycle", "plan", &draft).is_err());
-    // `changed` only on the sync stage.
+    // `changed` on the sync stage.
     let changed = step(json!({"status": "succeeded", "changed": true}));
     check_step_receipt("desktop-issue-cycle", SYNC_STAGE_ID, &changed).expect("sync");
     assert!(check_step_receipt("desktop-issue-cycle", "verify", &changed).is_err());
+    // `changed` on non-sync stages is refused by check_step_receipt (Lite, packs, ordinary steps),
+    // and allowed by check_receipt_fields_for_rework on WORK_STAGES outside closed-vocabulary flows.
+    let unchanged = step(json!({"status": "succeeded", "changed": false}));
+    for stage in WORK_STAGES {
+        assert!(
+            check_step_receipt("desktop-subtask", stage, &unchanged).is_err(),
+            "{stage}"
+        );
+        assert!(check_step_receipt("lite-triage", stage, &unchanged).is_err());
+        assert!(check_step_receipt("repo-hygiene", stage, &unchanged).is_err());
+        tamma_brain_protocol::triage::check_receipt_fields_for_rework(
+            "desktop-subtask",
+            stage,
+            &unchanged,
+        )
+        .expect(stage);
+        assert!(
+            tamma_brain_protocol::triage::check_receipt_fields_for_rework(
+                "lite-triage",
+                stage,
+                &unchanged
+            )
+            .is_err()
+        );
+        assert!(
+            tamma_brain_protocol::triage::check_receipt_fields_for_rework(
+                "repo-hygiene",
+                stage,
+                &unchanged
+            )
+            .is_err()
+        );
+    }
+    assert!(
+        tamma_brain_protocol::triage::check_receipt_fields_for_rework(
+            "desktop-subtask",
+            "verify",
+            &unchanged
+        )
+        .is_err()
+    );
     assert!(check_step_receipt(DESKTOP_TRIAGE_WORKFLOW_ID, "triage.mark", &changed).is_err());
     // Other workflows are unchanged.
     let plain = step(json!({"status": "succeeded", "notes": "anything"}));

@@ -208,6 +208,8 @@ struct Inner {
     duplicate_instance_id: Mutex<Option<String>>,
     /// `delivers_changes` on every start answer (left out when `None`).
     start_delivers_changes: Mutex<Option<bool>>,
+    /// When true, behaves as an engine-25 cell that never enables `approval_changes` on start.
+    engine_25: std::sync::atomic::AtomicBool,
     /// How `/workflows/catalog` answers: `(status, body)`. `None`: `404`
     /// with no body, as a cell image without the route.
     catalog_reply: Mutex<Option<(u16, Value)>>,
@@ -325,6 +327,7 @@ impl MockCell {
             not_delivered_body: Mutex::new(None),
             duplicate_instance_id: Mutex::new(None),
             start_delivers_changes: Mutex::new(None),
+            engine_25: std::sync::atomic::AtomicBool::new(false),
             catalog_reply: Mutex::new(None),
             catalog_text: Mutex::new(None),
             catalog_by_tenant: Mutex::new(HashMap::new()),
@@ -398,6 +401,11 @@ impl MockCell {
 
     pub fn fail_next_with_body(&self, status: u16, body: Value) {
         *self.inner.fail_error.lock().expect("lock") = Some((status, body));
+    }
+
+    /// Behave as an engine-25 cell that never enables `approval_changes` on start.
+    pub fn engine_25(&self) {
+        self.inner.engine_25.store(true, Ordering::Relaxed);
     }
 
     /// The next answer is `text` as sent, byte for byte (such as JSON with
@@ -962,6 +970,7 @@ fn directive(
         pack_version: "tamma-elsa@46".into(),
         decision,
         delivers_changes: None,
+        approval_changes: None,
         ended_by_cell: None,
         accepted_open_findings: None,
         done_actions: Vec::new(),
@@ -1033,8 +1042,25 @@ async fn start(
         step("plan", &req.issue.title)
     };
     let delivers_changes = *inner.start_delivers_changes.lock().expect("lock");
+    let asks_approvals = matches!(
+        req.workflow_id.as_str(),
+        "single-issue-cycle"
+            | "desktop-issue-cycle"
+            | "desktop-issue-subtask"
+            | "desktop-coding"
+            | "desktop-debug"
+    );
+    let approval_changes = (!inner.engine_25.load(Ordering::Relaxed)
+        && asks_approvals
+        && req.protocol_version.as_deref() != Some("v1")
+        && tamma_brain_protocol::client_declares(
+            req.capabilities.as_deref(),
+            tamma_brain_protocol::CAPABILITY_APPROVAL_CHANGES,
+        ))
+    .then_some(true);
     Json(InternalCellDirectiveResponse {
         delivers_changes,
+        approval_changes,
         ..directive(
             id,
             bookmark,
@@ -2543,6 +2569,7 @@ async fn cancel(
                     pack_version: "tamma-elsa@46".into(),
                     decision: d,
                     delivers_changes: None,
+                    approval_changes: None,
                     ended_by_cell: None,
                     accepted_open_findings: None,
                     done_actions: Vec::new(),
