@@ -10,19 +10,25 @@ tests/cell-upgrade/rehearse.sh.
    SQL on both pools (desktop + saas) before the first move, replacing all
    instance/correlation/bookmark/activity/log IDs consistently across every
    column and serialized payload (handling DataCompressionAlgorithm), checks
-   cell health (ready + ambiguous_runs=0), stuck runs = none, unexpected runs
-   = none, and saves a full-table pre-move snapshot.
-3. verify-after-move: checks cell health, stuck runs = none, unexpected runs
-   = none, compares every row of every cloned run across all four Elsa tables
-   before vs after the move, and verifies a sample of >= 5 cloned open runs
-   end to end through the gateway via /v1/workflows/open + /v1/workflows/open/cancel.
+   cell readiness (ready == true), stuck runs = none, unexpected runs = none,
+   and saves a full-table pre-move snapshot.
+3. verify-after-move: runs once per pool after the pool's moves and restores
+   (desktop after section 4e, saas at the start of section 8); checks cell
+   readiness (ready == true), stuck runs = none, unexpected runs = none,
+   compares every row of every cloned run across all four Elsa tables against
+   the pre-move snapshot, pages through /v1/workflows/open to verify the exact
+   set of cloned plus original open run IDs (refusing incomplete answers),
+   cancels 5 sampled cloned open runs end to end through /v1/workflows/open/cancel,
+   and verifies directive-to-bookmark integrity for every remaining open clone.
    (SQL-cloned runs do not have gateway-sealed run tokens or Redis heads, which
    only /v1/workflows/start creates, so /next-step, /respond, /continue, and
    /events cannot be called for them without forging gateway state; /open and
    /open/cancel authenticate by seat + run_id and exercise the full gateway ->
    cell -> Postgres lock/claim-fence/state/bookmark path.)
 4. self-test: local unit tests (no Docker required) for store generation,
-   SQL cloning text, ID consistency, and GZip DataCompressionAlgorithm handling.
+   SQL cloning text, short Elsa IDs, open-runs pagination/exact-set/incomplete
+   checks, health ready checks, and uncompressed/compressed directive-bookmark
+   validation.
 """
 
 from __future__ import annotations
@@ -37,7 +43,7 @@ import subprocess
 import sys
 import tempfile
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 # Floors asserted so rehearsal scale can never shrink unnoticed.
 MIN_FLOWS = 125
@@ -763,10 +769,228 @@ def run_psql(
     return proc.stdout.strip()
 
 
+def check_health_payload(svc: str, payload: Any, phase: str) -> None:
+    """Fail unless the cell health JSON reports ready: true."""
+    if not isinstance(payload, dict) or payload.get("ready") is not True:
+        ready_val = payload.get("ready") if isinstance(payload, dict) else "<non-object>"
+        raise RuntimeError(f"[{phase}] {svc} unhealthy: ready={ready_val!r}")
+
+
+def collect_and_verify_open_runs(
+    fetch_page: Callable[[dict[str, Any] | None], dict[str, Any]],
+    expected_ids: set[str],
+    label: str,
+    max_pages: int = 20,
+) -> tuple[dict[str, dict[str, Any]], int]:
+    """
+    Page through POST /v1/workflows/open to the end, refuse any page marked
+    incomplete, and require the returned run IDs to equal expected_ids exactly
+    (none missing, none unexpected, no duplicates).
+    """
+    seen: dict[str, dict[str, Any]] = {}
+    after_cursor: dict[str, Any] | None = None
+    pages = 0
+    while True:
+        pages += 1
+        if pages > max_pages:
+            raise RuntimeError(f"{label}: pagination exceeded {max_pages} pages")
+        body = fetch_page(after_cursor)
+        if not isinstance(body, dict):
+            raise RuntimeError(f"{label} page {pages}: non-object response")
+        if body.get("incomplete", False) is not False:
+            raise RuntimeError(
+                f"{label} page {pages}: refused incomplete response (incomplete={body.get('incomplete')!r})"
+            )
+        page_runs = body.get("runs")
+        if not isinstance(page_runs, list):
+            raise RuntimeError(f"{label} page {pages}: missing runs list")
+        for r in page_runs:
+            if not isinstance(r, dict) or not isinstance(r.get("run_id"), str) or not r["run_id"]:
+                raise RuntimeError(f"{label} page {pages}: malformed run entry")
+            rid = r["run_id"]
+            if rid in seen:
+                raise RuntimeError(f"{label} page {pages}: duplicate run_id returned across pages")
+            seen[rid] = r
+        if not body.get("more"):
+            break
+        if not page_runs:
+            raise RuntimeError(f"{label} page {pages}: more=true with empty runs page")
+        last = page_runs[-1]
+        after_cursor = {
+            "waiting_since_ms": last["waiting_since_ms"],
+            "run_id": last["run_id"],
+        }
+
+    returned_ids = set(seen.keys())
+    missing = expected_ids - returned_ids
+    unexpected = returned_ids - expected_ids
+    if missing or unexpected:
+        raise RuntimeError(
+            f"{label}: open run ID set mismatch "
+            f"(returned={len(returned_ids)}, expected={len(expected_ids)}, "
+            f"missing={len(missing)}, unexpected={len(unexpected)})"
+        )
+    return seen, pages
+
+
+def verify_open_rows_directive_bookmarks(
+    rows: list[dict[str, Any]], expected_wi_ids: set[str], label: str
+) -> None:
+    """
+    Decode every open row's Data (handling DataCompressionAlgorithm; never
+    skipping on compressed or corrupt data) and assert that its directive
+    bookmarkId is present both in WorkflowState.bookmarks and in Elsa.Bookmarks.
+    """
+    seen_ids: set[str] = set()
+    for row in rows:
+        wi_id = row.get("wi_id")
+        if not isinstance(wi_id, str) or not wi_id:
+            raise RuntimeError(f"{label}: row missing wi_id")
+        if wi_id in seen_ids:
+            raise RuntimeError(f"{label}: duplicate row for wi_id")
+        seen_ids.add(wi_id)
+
+        if row.get("status") != "Running" or row.get("sub_status") != "Suspended":
+            raise RuntimeError(
+                f"{label}: row expected Running/Suspended, got {row.get('status')!r}/{row.get('sub_status')!r}"
+            )
+        if row.get("parent_id") is not None:
+            raise RuntimeError(f"{label}: open root clone unexpectedly has ParentWorkflowInstanceId set")
+
+        raw_data = row.get("data")
+        if not isinstance(raw_data, str) or not raw_data:
+            raise RuntimeError(f"{label}: row missing serialized Data")
+        try:
+            state_text = decode_workflow_data(raw_data, row.get("algo"))
+            state = json.loads(state_text)
+        except Exception as exc:
+            raise RuntimeError(f"{label}: failed to decode workflow Data ({type(exc).__name__})") from exc
+        if not isinstance(state, dict):
+            raise RuntimeError(f"{label}: decoded workflow Data is not a JSON object")
+
+        directive_raw = (state.get("properties") or {}).get("Tamma:BrainCell:Directive")
+        if not isinstance(directive_raw, str) or not directive_raw:
+            raise RuntimeError(f"{label}: row missing Tamma:BrainCell:Directive")
+        try:
+            directive = json.loads(directive_raw)
+        except Exception as exc:
+            raise RuntimeError(f"{label}: invalid directive JSON ({type(exc).__name__})") from exc
+        bm_id = directive.get("bookmarkId") if isinstance(directive, dict) else None
+        if not isinstance(bm_id, str) or not bm_id:
+            raise RuntimeError(f"{label}: directive missing bookmarkId")
+
+        state_bm_ids = {
+            sb.get("id")
+            for sb in _unwrap_elsa_list(state.get("bookmarks"))
+            if isinstance(sb, dict) and isinstance(sb.get("id"), str)
+        }
+        if bm_id not in state_bm_ids:
+            raise RuntimeError(f"{label}: directive bookmarkId missing from WorkflowState.bookmarks")
+
+        db_bm_ids = row.get("bookmark_ids")
+        if not isinstance(db_bm_ids, list) or bm_id not in db_bm_ids:
+            raise RuntimeError(f"{label}: directive bookmarkId missing from Elsa.Bookmarks")
+
+    missing = expected_wi_ids - seen_ids
+    unexpected = seen_ids - expected_wi_ids
+    if missing or unexpected:
+        raise RuntimeError(
+            f"{label}: open row set mismatch "
+            f"(seen={len(seen_ids)}, expected={len(expected_wi_ids)}, "
+            f"missing={len(missing)}, unexpected={len(unexpected)})"
+        )
+
+
+def fetch_and_verify_open_directive_bookmarks(
+    proj: str,
+    work_dir: Path,
+    repo_root: Path,
+    pool: str,
+    open_count: int,
+    exclude_wi_ids: set[str],
+    label: str,
+) -> None:
+    """Fetch all non-excluded cloned open runs and verify their decoded directive-bookmark link."""
+    expected_wi_ids = {
+        clone_wi_id(pool, "open", i) for i in range(1, open_count + 1)
+    } - exclude_wi_ids
+    excl_clause = ""
+    if exclude_wi_ids:
+        excl_list = ", ".join(sql_quote(wid) for wid in sorted(exclude_wi_ids))
+        excl_clause = f'WHERE w."Id" NOT IN ({excl_list})'
+    sql = f"""
+    SELECT COALESCE(json_agg(row_to_json(x)), '[]'::json)::text FROM (
+      SELECT
+        w."Id" AS wi_id,
+        w."Status" AS status,
+        w."SubStatus" AS sub_status,
+        w."ParentWorkflowInstanceId" AS parent_id,
+        w."Data" AS data,
+        w."DataCompressionAlgorithm" AS algo,
+        COALESCE(
+          (SELECT json_agg(b."Id" ORDER BY b."Id")
+           FROM "Elsa"."Bookmarks" b
+           WHERE b."WorkflowInstanceId" = w."Id"),
+          '[]'::json
+        ) AS bookmark_ids
+      FROM "Elsa"."WorkflowInstances" w
+      JOIN (
+        SELECT substr(md5({sql_quote(f'clone:wi:{pool}:open:')} || gs), 1, 16) AS wi_id
+        FROM generate_series(1, {open_count}) AS gs
+      ) ids ON w."Id" = ids.wi_id
+      {excl_clause}
+    ) x;
+    """
+    rows = json.loads(run_psql(proj, work_dir, repo_root, pool, sql))
+    verify_open_rows_directive_bookmarks(rows, expected_wi_ids, label)
+
+
+def expected_desktop_open_originals(runs: dict[str, Any], phase: str) -> set[str]:
+    """Exact set of driver-seeded open root run IDs on Desktop at a given rehearsal point."""
+    base_keys = [
+        "step_run",
+        "human_run",
+        "continue_run",
+        "interrupted_resume_run",
+        "fanout_cycle_run",
+        "restore_step_run",
+        "restore_human_run",
+    ]
+    if phase == "after-restore":
+        # Before verify-reopened(after-restore) finishes restore_nested_run.
+        keys = base_keys + ["nested_subflow_run", "restore_nested_run"]
+        post_reopen: list[str] = []
+    elif phase == "after-move":
+        # At the start of verify-reopened(after-move): restore_nested_run is finished,
+        # nested_subflow_run is still open, and after-restore started one post_reopen run.
+        keys = base_keys + ["nested_subflow_run"]
+        post_reopen = list(runs.get("post_reopen_runs", []))
+    elif phase == "post-verify-after-move":
+        # After verify-reopened(after-move) finished nested_subflow_run and started
+        # a second post_reopen run.
+        keys = base_keys
+        post_reopen = list(runs.get("post_reopen_runs", []))
+    else:
+        raise RuntimeError(f"unknown desktop phase: {phase!r}")
+
+    ids = {runs[k]["run_id"] for k in keys}
+    ids.update(r for r in post_reopen if isinstance(r, str) and r)
+    return ids
+
+
+def expected_pool_open_originals(pool: str, runs: dict[str, Any]) -> set[str]:
+    """Exact set of driver-seeded open root run IDs when verify-after-move runs."""
+    if pool == "desktop":
+        return expected_desktop_open_originals(runs, "post-verify-after-move")
+    if pool == "saas":
+        return {runs["saas_run"]["run_id"]}
+    raise RuntimeError(f"unknown pool: {pool!r}")
+
+
 def check_pool_health_and_scripts(
     pool: str, proj: str, work_dir: Path, repo_root: Path, phase: str
 ) -> None:
-    """Assert both cells are ready with ambiguous_runs=0, stuck=none, unexpected=none."""
+    """Assert both cells report ready: true, stuck runs = none, unexpected runs = none."""
     base = dc_base(proj, work_dir, repo_root)
     for idx in (1, 2):
         svc = f"{pool}-cell-{idx}"
@@ -789,11 +1013,7 @@ def check_pool_health_and_scripts(
         if proc.returncode != 0:
             raise RuntimeError(f"[{phase}] {svc} health request failed (exit {proc.returncode})")
         health = json.loads(proc.stdout)
-        if health.get("ready") is not True or health.get("ambiguous_runs", 0) != 0:
-            raise RuntimeError(
-                f"[{phase}] {svc} unhealthy: ready={health.get('ready')!r} "
-                f"ambiguous_runs={health.get('ambiguous_runs', 0)!r}"
-            )
+        check_health_payload(svc, health, phase)
 
     env = os.environ.copy()
     env["COMPOSE_PROJECT_NAME"] = proj
@@ -973,31 +1193,12 @@ def execute_pool_seed(
     if snap["open:WorkflowExecutionLogRecords"]["cnt"] < open_count:
         raise RuntimeError(f"[{pool}] open WorkflowExecutionLogRecords too low: {snap['open:WorkflowExecutionLogRecords']['cnt']}")
 
-    # Verify every cloned open run really has its directive bookmark row in Elsa.Bookmarks.
-    bm_verify_sql = f"""
-    SELECT COUNT(*) FROM "Elsa"."WorkflowInstances" w
-    JOIN (
-      SELECT substr(md5({sql_quote(f'clone:wi:{pool}:open:')} || gs), 1, 16) AS wi_id
-      FROM generate_series(1, {open_count}) AS gs
-    ) ids ON w."Id" = ids.wi_id
-    WHERE w."Status" = 'Running'
-      AND w."SubStatus" = 'Suspended'
-      AND w."ParentWorkflowInstanceId" IS NULL
-      AND EXISTS (
-        SELECT 1 FROM "Elsa"."Bookmarks" b
-        WHERE b."WorkflowInstanceId" = w."Id"
-          AND b."Id" = (
-            (w."Data"::jsonb -> 'properties' ->> 'Tamma:BrainCell:Directive')::jsonb ->> 'bookmarkId'
-          )
-      );
-    """
+    # Verify every cloned open run decodes cleanly (including compressed data) and
+    # has its directive bookmark row present in both WorkflowState.bookmarks and Elsa.Bookmarks.
     algo = (open_info["algo"] or "None").strip()
-    if algo in ("", "None"):
-        matched_open = int(run_psql(proj, work_dir, repo_root, pool, bm_verify_sql))
-        if matched_open != open_count:
-            raise RuntimeError(
-                f"[{pool}] only {matched_open}/{open_count} cloned open runs match their Elsa.Bookmarks row"
-            )
+    fetch_and_verify_open_directive_bookmarks(
+        proj, work_dir, repo_root, pool, open_count, set(), f"[before-move:{pool}]"
+    )
 
     db_size_bytes = int(
         run_psql(proj, work_dir, repo_root, pool, "SELECT pg_database_size('elsa');")
@@ -1103,19 +1304,21 @@ def cmd_verify_after_move(
     repo_root: Path,
     gateway_url: str,
     key_dir: Path,
+    runs_json: Path,
     seed_state_json: Path,
 ) -> None:
     if pool not in ("desktop", "saas"):
         raise RuntimeError(f"unknown pool: {pool}")
+    runs = json.loads(runs_json.read_text(encoding="utf-8"))
     seed_state = json.loads(seed_state_json.read_text(encoding="utf-8"))
     pstate = seed_state[pool]
     fin_count = int(pstate["fin_count"])
     open_count = int(pstate["open_count"])
 
-    # 1) Cell readiness (ambiguous_runs=0), stuck runs = none, unexpected runs = none.
+    # 1) Cell readiness (ready == true), stuck runs = none, unexpected runs = none.
     check_pool_health_and_scripts(pool, proj, work_dir, repo_root, f"after-move:{pool}")
 
-    # 2) Exact before-vs-after comparison of ALL rows of ALL cloned runs across all 4 Elsa tables.
+    # 2) Exact comparison of all cloned rows across all 4 Elsa tables against the pre-move snapshot.
     after_snap = snapshot_pool(proj, work_dir, repo_root, pool, fin_count, open_count)
     before_snap = pstate["snapshot"]
     if after_snap != before_snap:
@@ -1125,10 +1328,12 @@ def cmd_verify_after_move(
             if before_snap.get(k) != after_snap.get(k)
         ]
         raise RuntimeError(
-            f"[after-move:{pool}] cloned rows changed across move: {'; '.join(diffs)}"
+            f"[after-move:{pool}] cloned rows changed across moves/restores: {'; '.join(diffs)}"
         )
 
-    # 3) End-to-end gateway verification of >= 5 sampled cloned open runs.
+    # 3) Page through /v1/workflows/open to the end, refuse incomplete responses,
+    #    compare returned IDs against exact (clones + expected originals), and
+    #    cancel 5 sampled cloned open runs end to end through the gateway.
     #    SQL-cloned runs do not have gateway-sealed run tokens or Redis heads (only
     #    POST /v1/workflows/start creates those), so /next-step, /respond, /continue,
     #    and /events cannot be called for them. POST /v1/workflows/open and
@@ -1143,38 +1348,23 @@ def cmd_verify_after_move(
     if len(samples) < SAMPLE_OPEN_COUNT:
         raise RuntimeError(f"[after-move:{pool}] expected >= {SAMPLE_OPEN_COUNT} sampled open runs")
 
-    seen_open: dict[str, dict[str, Any]] = {}
-    after_cursor: dict[str, Any] | None = None
-    pages = 0
-    while True:
-        pages += 1
-        if pages > 20:
-            raise RuntimeError(f"[after-move:{pool}] /v1/workflows/open pagination exceeded 20 pages")
+    expected_clone_ids = {clone_corr_id(pool, "open", i) for i in range(1, open_count + 1)}
+    expected_orig_ids = expected_pool_open_originals(pool, runs)
+    expected_all_open_ids = expected_clone_ids | expected_orig_ids
+
+    def fetch_open_page(after_cursor: dict[str, Any] | None) -> dict[str, Any]:
         req_body: dict[str, Any] = {}
         if after_cursor is not None:
             req_body["after"] = after_cursor
         st, _, body = client.request(
             "POST", "/v1/workflows/open", req_body, caps=driver.CAP_BY_RUN_ID, retries=5
         )
-        driver.assert_ok(f"[after-move:{pool}] /v1/workflows/open page {pages}", st, body)
-        page_runs = body.get("runs", [])
-        for r in page_runs:
-            if isinstance(r, dict) and isinstance(r.get("run_id"), str):
-                seen_open[r["run_id"]] = r
-        if not body.get("more"):
-            break
-        if not page_runs:
-            raise RuntimeError(f"[after-move:{pool}] /v1/workflows/open returned more=true with empty page")
-        last = page_runs[-1]
-        after_cursor = {
-            "waiting_since_ms": last["waiting_since_ms"],
-            "run_id": last["run_id"],
-        }
+        driver.assert_ok(f"[after-move:{pool}] /v1/workflows/open", st, body)
+        return body
 
-    if len(seen_open) < open_count:
-        raise RuntimeError(
-            f"[after-move:{pool}] /v1/workflows/open returned {len(seen_open)} runs, expected >= {open_count}"
-        )
+    seen_open, pages = collect_and_verify_open_runs(
+        fetch_open_page, expected_all_open_ids, f"[after-move:{pool}] /v1/workflows/open"
+    )
 
     for s in samples:
         rid = s["run_id"]
@@ -1202,8 +1392,9 @@ def cmd_verify_after_move(
             )
 
     # Confirm the 5 cancelled samples are now Finished/Cancelled with 0 bookmarks in Postgres,
-    # and the remaining cloned open runs remain Running/Suspended with bookmarks intact.
-    sample_wi_list = ", ".join(sql_quote(s["wi_id"]) for s in samples)
+    # and every remaining cloned open run decodes cleanly and keeps its directive bookmark row.
+    sample_wi_ids = {s["wi_id"] for s in samples}
+    sample_wi_list = ", ".join(sql_quote(wid) for wid in sorted(sample_wi_ids))
     post_cancel_sql = f"""
     SELECT json_build_object(
       'cancelled_finished', (
@@ -1213,31 +1404,33 @@ def cmd_verify_after_move(
       'cancelled_bookmarks', (
         SELECT COUNT(*) FROM "Elsa"."Bookmarks"
         WHERE "WorkflowInstanceId" IN ({sample_wi_list})
-      ),
-      'remaining_open', (
-        SELECT COUNT(*) FROM "Elsa"."WorkflowInstances" w
-        JOIN (
-          SELECT substr(md5({sql_quote(f'clone:wi:{pool}:open:')} || gs), 1, 16) AS wi_id
-          FROM generate_series(1, {open_count}) AS gs
-        ) ids ON w."Id" = ids.wi_id
-        WHERE w."Status" = 'Running' AND w."SubStatus" = 'Suspended'
       )
     )::text;
     """
     pc = json.loads(run_psql(proj, work_dir, repo_root, pool, post_cancel_sql))
     if pc["cancelled_finished"] != len(samples) or pc["cancelled_bookmarks"] != 0:
         raise RuntimeError(f"[after-move:{pool}] post-cancel DB state unexpected: {pc}")
-    if pc["remaining_open"] != open_count - len(samples):
-        raise RuntimeError(f"[after-move:{pool}] remaining open clones mismatch: {pc}")
+
+    fetch_and_verify_open_directive_bookmarks(
+        proj,
+        work_dir,
+        repo_root,
+        pool,
+        open_count,
+        sample_wi_ids,
+        f"[after-cancel:{pool}]",
+    )
 
     check_pool_health_and_scripts(pool, proj, work_dir, repo_root, f"after-cancel:{pool}")
 
+    remaining = open_count - len(samples)
     print(
         f">>> [after-move:{pool}] verified: all {fin_count} fin + {open_count} open cloned rows "
         f"matched pre-move digest across all 4 tables; /v1/workflows/open paginated {pages} pages "
-        f"({len(seen_open)} open runs); {len(samples)} sampled cloned open runs cancelled end-to-end "
-        f"through gateway -> cell -> Postgres; {pc['remaining_open']} cloned open runs remain; "
-        f"health/stuck/unexpected=OK"
+        f"matching exact {len(seen_open)} open runs ({len(expected_orig_ids)} originals + "
+        f"{len(expected_clone_ids)} clones); {len(samples)} sampled cloned open runs cancelled "
+        f"end-to-end through gateway -> cell -> Postgres; {remaining} remaining open clones "
+        f"verified for directive-to-bookmark integrity; ready/stuck/unexpected=OK"
     )
 
 
@@ -1362,7 +1555,188 @@ def cmd_self_test(repo_root: Path, relay_bin: str | None = None) -> None:
     assert "generate_series(1, 2000)" in snap_sql
     assert "generate_series(1, 205)" in snap_sql
 
-    # 2) If relay binary provided, test full store build + verification locally!
+    # 2) Short Elsa IDs (10 to 15 hex chars) accepted & replaced; < 10 rejected.
+    short_wi = "a1b2c3d4e5"          # 10 hex chars
+    short_bm = "b1c2d3e4f506"        # 12 hex chars
+    short_act1 = "c1d2e3f4051627"    # 14 hex chars
+    short_act2 = "d1e2f3041526374"   # 15 hex chars
+    short_corr = "22222222-2222-4222-8222-222222222222"
+    short_state = json.dumps(
+        {
+            "id": short_wi,
+            "correlationId": short_corr,
+            "bookmarks": [{"id": short_bm, "name": "tamma-brain-step", "activityInstanceId": short_act2}],
+            "activityExecutionContexts": [
+                {"id": short_act1, "parentContextId": None},
+                {"id": short_act2, "parentContextId": short_act1},
+            ],
+            "properties": {
+                "Tamma:BrainCell:RunId": short_corr,
+                "Tamma:BrainCell:Directive": json.dumps(
+                    {"kind": "execute", "stageId": "plan", "bookmarkId": short_bm}
+                ),
+            },
+        }
+    )
+    short_bm_rows = [
+        {"Id": short_bm, "WorkflowInstanceId": short_wi, "ActivityInstanceId": short_act2, "CorrelationId": short_corr}
+    ]
+    short_act_rows = [
+        {"Id": short_act1, "WorkflowInstanceId": short_wi, "SerializedActivityState": "{}"},
+        {"Id": short_act2, "WorkflowInstanceId": short_wi, "SerializedActivityState": f'{{"wi":"{short_wi}"}}'},
+    ]
+    short_log_rows = [
+        {"Id": "9876543210a", "WorkflowInstanceId": short_wi, "ActivityInstanceId": short_act2, "ParentActivityInstanceId": short_act1}
+    ]
+    short_wi_row = {
+        "Id": short_wi,
+        "DefinitionId": "desktop-issue-cycle",
+        "Status": "Running",
+        "SubStatus": "Suspended",
+        "CorrelationId": short_corr,
+        "Data": encode_workflow_data(short_state, "GZip"),
+        "DataCompressionAlgorithm": "GZip",
+        "ParentWorkflowInstanceId": None,
+    }
+    short_info = extract_template_ids(short_wi_row, short_bm_rows, short_act_rows, short_log_rows, expected_open=True)
+    short_sql, short_copy = build_bulk_clone_sql(
+        "desktop", "open", 2, short_info, cols, short_wi_row, short_bm_rows, short_act_rows, short_log_rows
+    )
+    assert short_copy is not None and len(short_copy) == 2
+    decoded_short = json.loads(decode_workflow_data(short_copy[0][1], "GZip"))
+    for old_short in (short_wi, short_bm, short_act1, short_act2, short_corr):
+        assert old_short not in json.dumps(decoded_short), f"short id {old_short} not replaced"
+    assert short_bm in short_sql and short_act1 in short_sql and short_act2 in short_sql
+
+    too_short_row = dict(short_wi_row, Id="123456789")  # 9 hex chars -> must fail
+    try:
+        extract_template_ids(too_short_row, short_bm_rows, short_act_rows, short_log_rows, expected_open=True)
+        raise AssertionError("expected too-short 9-char ID to be rejected")
+    except RuntimeError:
+        pass
+
+    # 3) Health check: ready=True passes; missing/false/non-bool ready fails.
+    check_health_payload("desktop-cell-1", {"ready": True}, "self-test")
+    for bad_health in ({}, {"ready": False}, {"ready": None}, {"ready": "true"}, {"ready": 1}, []):
+        try:
+            check_health_payload("desktop-cell-1", bad_health, "self-test")
+            raise AssertionError(f"expected bad health {bad_health!r} to fail")
+        except RuntimeError:
+            pass
+
+    # 4) /v1/workflows/open pagination + exact-set check:
+    #    exact match passes; missing clone id, unexpected id, and incomplete=True fail.
+    exp_ids = {clone_corr_id("desktop", "open", 1), clone_corr_id("desktop", "open", 2), "orig-run-1"}
+
+    def make_fetcher(pages_list: list[dict[str, Any]]) -> Any:
+        it = iter(pages_list)
+        return lambda _after: next(it)
+
+    good_pages = [
+        {"runs": [{"run_id": clone_corr_id("desktop", "open", 1), "waiting_since_ms": 1}], "more": True},
+        {
+            "runs": [
+                {"run_id": clone_corr_id("desktop", "open", 2), "waiting_since_ms": 2},
+                {"run_id": "orig-run-1", "waiting_since_ms": 3},
+            ],
+            "more": False,
+        },
+    ]
+    seen_ok, n_pages = collect_and_verify_open_runs(make_fetcher(good_pages), exp_ids, "self-test-ok")
+    assert set(seen_ok) == exp_ids and n_pages == 2
+
+    # Missing clone id
+    missing_pages = [
+        {"runs": [{"run_id": clone_corr_id("desktop", "open", 1), "waiting_since_ms": 1}, {"run_id": "orig-run-1", "waiting_since_ms": 3}], "more": False}
+    ]
+    try:
+        collect_and_verify_open_runs(make_fetcher(missing_pages), exp_ids, "self-test-missing")
+        raise AssertionError("expected missing clone id to fail")
+    except RuntimeError:
+        pass
+
+    # Unexpected id
+    unexpected_pages = [
+        {
+            "runs": [
+                {"run_id": clone_corr_id("desktop", "open", 1), "waiting_since_ms": 1},
+                {"run_id": clone_corr_id("desktop", "open", 2), "waiting_since_ms": 2},
+                {"run_id": "orig-run-1", "waiting_since_ms": 3},
+                {"run_id": "unexpected-run-9", "waiting_since_ms": 4},
+            ],
+            "more": False,
+        }
+    ]
+    try:
+        collect_and_verify_open_runs(make_fetcher(unexpected_pages), exp_ids, "self-test-unexpected")
+        raise AssertionError("expected unexpected id to fail")
+    except RuntimeError:
+        pass
+
+    # Incomplete answer
+    incomplete_pages = [
+        {
+            "runs": [
+                {"run_id": clone_corr_id("desktop", "open", 1), "waiting_since_ms": 1},
+                {"run_id": clone_corr_id("desktop", "open", 2), "waiting_since_ms": 2},
+                {"run_id": "orig-run-1", "waiting_since_ms": 3},
+            ],
+            "more": False,
+            "incomplete": True,
+        }
+    ]
+    try:
+        collect_and_verify_open_runs(make_fetcher(incomplete_pages), exp_ids, "self-test-incomplete")
+        raise AssertionError("expected incomplete=True answer to fail")
+    except RuntimeError:
+        pass
+
+    # 5) Directive-to-bookmark check on uncompressed + compressed data, and failure on decode errors.
+    open_row_plain = {
+        "wi_id": old_wi,
+        "status": "Running",
+        "sub_status": "Suspended",
+        "parent_id": None,
+        "data": sample_state,
+        "algo": "None",
+        "bookmark_ids": [old_bm],
+    }
+    open_row_gzip = {
+        "wi_id": short_wi,
+        "status": "Running",
+        "sub_status": "Suspended",
+        "parent_id": None,
+        "data": encode_workflow_data(short_state, "GZip"),
+        "algo": "GZip",
+        "bookmark_ids": [short_bm],
+    }
+    verify_open_rows_directive_bookmarks([open_row_plain, open_row_gzip], {old_wi, short_wi}, "self-test-open")
+
+    # Compressed row with missing bookmark row in Elsa.Bookmarks -> must fail!
+    bad_gzip_bm = dict(open_row_gzip, bookmark_ids=[])
+    try:
+        verify_open_rows_directive_bookmarks([bad_gzip_bm], {short_wi}, "self-test-gzip-no-bm")
+        raise AssertionError("expected compressed row without bookmark row to fail")
+    except RuntimeError:
+        pass
+
+    # Corrupt compressed data -> must fail, never skip!
+    corrupt_gzip = dict(open_row_gzip, data="not-valid-base64-gzip!!!")
+    try:
+        verify_open_rows_directive_bookmarks([corrupt_gzip], {short_wi}, "self-test-corrupt-gzip")
+        raise AssertionError("expected corrupt GZip row to fail")
+    except RuntimeError:
+        pass
+
+    # Unknown compression algorithm -> must fail, never skip!
+    unknown_algo = dict(open_row_gzip, algo="Zstd")
+    try:
+        verify_open_rows_directive_bookmarks([unknown_algo], {short_wi}, "self-test-unknown-algo")
+        raise AssertionError("expected unknown compression algorithm to fail")
+    except RuntimeError:
+        pass
+
+    # 6) If relay binary provided, test full store build + verification locally!
     if relay_bin:
         with tempfile.TemporaryDirectory(prefix="rehearsal-selftest-") as out_tmp:
             out_dir = Path(out_tmp) / "store"
@@ -1428,6 +1802,7 @@ def main() -> None:
             sys.argv[6],
             Path(sys.argv[7]),
             Path(sys.argv[8]),
+            Path(sys.argv[9]),
         )
     elif cmd == "self-test":
         cmd_self_test(

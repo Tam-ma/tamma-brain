@@ -385,6 +385,24 @@ kill_pg_at() {
   fi
 }
 
+# A failure while the pool is closed and no new cell has started: the script opens it again itself
+# on its previous image, proven by container image ID.
+assert_went_back() {
+  local what="$1" out="$2" want_img_id="$3" c cid got_img
+  if ! grep -q "Pool 'desktop' is OPEN again on its old image; nothing was changed" <<<"$out" || [ -f "${STATE_DIR}/move-desktop.env" ]; then
+    echo "::error::${what}: the pool was not opened again" >&2; exit 1
+  fi
+  for c in desktop-cell-1 desktop-cell-2; do
+    cid="$(dc ps -q "$c" | head -n1)"
+    [ -n "$cid" ] && [ "$(docker inspect --format '{{.State.Health.Status}}' "$cid")" = "healthy" ] \
+      || { echo "::error::${what}: ${c} is not healthy" >&2; exit 1; }
+    got_img="$(docker inspect --format '{{.Image}}' "$cid")"
+    [ "$got_img" = "$want_img_id" ] \
+      || { echo "::error::${what}: ${c} runs image ${got_img}, want ${want_img_id}" >&2; exit 1; }
+  done
+  python3 tests/cell-upgrade/driver.py check-pool-open "$GATEWAY_URL" "$KEY_DIR"
+}
+
 # 3. Point 6: Named unfinished-move restore drills (OLD -> NEW interrupted BEFORE reopening,
 #    then restore back to OLD with RESTORE_MOVE_ID matching that exact unfinished move):
 #    - missing/wrong RESTORE_MOVE_ID -> refused, DB untouched
@@ -430,7 +448,7 @@ m2="$(dc exec -T elsa-desktop-db psql -X -q -t -A -U elsa -d elsa -c 'SELECT v F
 dc exec -T elsa-desktop-db psql -X -q -v ON_ERROR_STOP=1 -U elsa -d elsa -c 'DROP TABLE _restore_marker;' >/dev/null
 check_resume_env desktop-cell-1 ""
 check_resume_env desktop-cell-2 ""
-python3 tests/cell-upgrade/driver.py verify-reopened "$GATEWAY_URL" "$KEY_DIR" "$RUNS_JSON" after-restore
+python3 tests/cell-upgrade/driver.py verify-reopened "$GATEWAY_URL" "$KEY_DIR" "$RUNS_JSON" after-restore "$SEED_STATE_JSON"
 python3 tests/cell-upgrade/driver.py check-saas      "$GATEWAY_URL" "$KEY_DIR" "$RUNS_JSON"
 
 # Point 6: finished move (done-desktop.env only) AND preflight failure followed by restore MUST be refused!
@@ -445,6 +463,18 @@ if [ "$rc" -eq 0 ] || ! grep -q "restore_no_unfinished_move" <<<"$pf_rest"; then
   echo "::error::restore after preflight failure was not refused!" >&2; exit 1
 fi
 section_done "3d. restore finished on real backup (${OLD_TAG}), saved runs advanced, finished & preflight-fail restores refused"
+
+# 3e. Go-back drill (OLD -> NEW): Desktop runs OLD_IMAGE, starts moving to NEW_TAG,
+#     fails with unclean_stop before any new cell starts, and proves by image ID that
+#     both cells run OLD_IMAGE again (distinct from NEW_IMAGE).
+kill_pg_at "after_one_offline" "rehearsal-unclean-old-to-new" upgrade "$NEW_TAG"
+dc stop -t 0 desktop-cell-1 >/dev/null
+rc=0; unc_out="$(run_wrapper "rehearsal-unclean-old-to-new" upgrade "$NEW_TAG" 0 2>&1)" || rc=$?
+if [ "$rc" -eq 0 ] || ! grep -q "unclean_stop" <<<"$unc_out"; then
+  echo "::error::unclean stop (OLD->NEW) did not fail the move" >&2; exit 1
+fi
+assert_went_back "unclean stop (OLD->NEW)" "$unc_out" "$old_img_id"
+section_done "3e. OLD->NEW failure before new cells start went back to OLD image (verified by image ID)"
 
 # 4. Full upgrade kill drills (OLD -> NEW) + Point 7 overdue timer + Point 8 finished-run cell read:
 #    Use a generous rehearsal-only deadline (default 135s) covering 3 kill drills, 2x 10s drain,
@@ -497,7 +527,7 @@ python3 -c 'import sys,time; rem=(int(sys.argv[1])+2000-int(time.time()*1000))/1
 check_timer_stopped_db "after-deadline-still-stopped"
 cp "${WORK_DIR}/.env" "${WORK_DIR}/incoming.env"
 sed -i "s|^TAMMA_ELSA_DESKTOP_IMAGE=.*|TAMMA_ELSA_DESKTOP_IMAGE=${NEW_IMAGE}|" "${WORK_DIR}/incoming.env"
-filt_err="$(bash deploy/hetzner/apply-pool-pins.sh "${WORK_DIR}/.env" "${WORK_DIR}/incoming.env" "$STATE_DIR" \
+filt_err="$(COMPOSE_PROJECT="$PROJ" bash deploy/hetzner/apply-pool-pins.sh "${WORK_DIR}/.env" "${WORK_DIR}/incoming.env" "$STATE_DIR" \
   "desktop-cell-1=desktop desktop-cell-2=desktop saas-cell-1=saas saas-cell-2=saas" 2>&1 >/dev/null || true)"
 grep -q "unfinished whole-pool move" <<<"$filt_err" || { echo "::error::normal deploy did not skip unfinished move" >&2; exit 1; }
 section_done "4b. upgrade kill #2 during_stop: both old cells stopped, timer verified before & after deadline while stopped, 6-endpoint 503"
@@ -559,7 +589,7 @@ if [ "$t_cnt" != "1" ] || [ "$t_st" != "Finished" ] || [ "$t_bms" != "0" ] || [ 
   echo "::error::timer_run post-move DB check failed: got '${timer_db}' (stop_confirmed_ms=${stop_confirmed_ms})" >&2; exit 1
 fi
 
-python3 tests/cell-upgrade/driver.py verify-reopened "$GATEWAY_URL" "$KEY_DIR" "$RUNS_JSON" after-move
+python3 tests/cell-upgrade/driver.py verify-reopened "$GATEWAY_URL" "$KEY_DIR" "$RUNS_JSON" after-move "$SEED_STATE_JSON"
 
 # Point 8: prove finished_run read actually hits the upgraded 7b9904a cell (not Redis alone!),
 # returns the exact same instance & complete ending, and nothing new started in Postgres.
@@ -576,7 +606,7 @@ SQL
 [ "$post_fin_row" = "$pre_fin_row" ] \
   || { echo "::error::finished_run DB row changed after replay/read: before='${pre_fin_row}' after='${post_fin_row}'" >&2; exit 1; }
 python3 tests/cell-upgrade/driver.py check-saas      "$GATEWAY_URL" "$KEY_DIR" "$RUNS_JSON"
-python3 tests/cell-upgrade/seed.py verify-after-move desktop "$PROJ" "$WORK_DIR" "$REPO_ROOT" "$GATEWAY_URL" "$KEY_DIR" "$SEED_STATE_JSON"
+python3 tests/cell-upgrade/seed.py verify-after-move desktop "$PROJ" "$WORK_DIR" "$REPO_ROOT" "$GATEWAY_URL" "$KEY_DIR" "$RUNS_JSON" "$SEED_STATE_JSON"
 section_done "4e. upgrade done + idempotency, Point 7 overdue timer (/events first, no /continue), Point 8 finished replay + upgraded-cell hit proof"
 
 # 4f. Explicit check (#167): requests sent while the pool is closed just before reopening
@@ -601,19 +631,19 @@ section_done "4f. closed-pool hold: requests sent before reopen were held and re
 #    - old GitHub var gets overridden by pin
 #    - saved var matching PIN_TAG clears pin; pool-desktop.env persists
 cp "${WORK_DIR}/.env" "${WORK_DIR}/oneoff-gh.env"
-SAVED_ELSA_TAG_DESKTOP="$OLD_TAG" SAVED_ELSA_TAG_SAAS="$OLD_TAG" \
+COMPOSE_PROJECT="$PROJ" SAVED_ELSA_TAG_DESKTOP="$OLD_TAG" SAVED_ELSA_TAG_SAAS="$OLD_TAG" \
   bash deploy/hetzner/apply-pool-pins.sh "${WORK_DIR}/.env" "${WORK_DIR}/oneoff-gh.env" "$STATE_DIR" "desktop-cell-1=desktop saas-cell-1=saas" >/dev/null
 [ -f "${STATE_DIR}/pin-desktop.env" ] || { echo "::error::one-off tag cleared pin while saved var was old" >&2; exit 1; }
 
 cp "${WORK_DIR}/.env" "${WORK_DIR}/old-gh.env"
 sed -i "s|^TAMMA_ELSA_DESKTOP_IMAGE=.*|TAMMA_ELSA_DESKTOP_IMAGE=${OLD_IMAGE}|" "${WORK_DIR}/old-gh.env"
-SAVED_ELSA_TAG_DESKTOP="$OLD_TAG" SAVED_ELSA_TAG_SAAS="$OLD_TAG" \
+COMPOSE_PROJECT="$PROJ" SAVED_ELSA_TAG_DESKTOP="$OLD_TAG" SAVED_ELSA_TAG_SAAS="$OLD_TAG" \
   bash deploy/hetzner/apply-pool-pins.sh "${WORK_DIR}/.env" "${WORK_DIR}/old-gh.env" "$STATE_DIR" "desktop-cell-1=desktop saas-cell-1=saas" >/dev/null
 grep -q "^TAMMA_ELSA_DESKTOP_IMAGE=${NEW_IMAGE}$" "${WORK_DIR}/old-gh.env" || { echo "::error::pin did not protect against old tag" >&2; exit 1; }
 [ -f "${STATE_DIR}/pin-desktop.env" ] || { echo "::error::pin cleared prematurely" >&2; exit 1; }
 
 cp "${WORK_DIR}/.env" "${WORK_DIR}/new-gh.env"
-SAVED_ELSA_TAG_DESKTOP="$NEW_TAG" SAVED_ELSA_TAG_SAAS="$OLD_TAG" \
+COMPOSE_PROJECT="$PROJ" SAVED_ELSA_TAG_DESKTOP="$NEW_TAG" SAVED_ELSA_TAG_SAAS="$OLD_TAG" \
   bash deploy/hetzner/apply-pool-pins.sh "${WORK_DIR}/.env" "${WORK_DIR}/new-gh.env" "$STATE_DIR" "desktop-cell-1=desktop saas-cell-1=saas" >/dev/null
 [ ! -f "${STATE_DIR}/pin-desktop.env" ] || { echo "::error::pin not cleared when saved var matched" >&2; exit 1; }
 [ -f "${WORK_DIR}/pool-desktop.env" ] || { echo "::error::pool-desktop.env disappeared" >&2; exit 1; }
@@ -660,28 +690,11 @@ if [ "$rc" -eq 0 ] || ! grep -q "preflight_old_image" <<<"$fresh_stop_out" || [ 
   echo "::error::fresh move with stopped cell was not refused at preflight" >&2; exit 1
 fi
 dc up -d --wait --wait-timeout 120 desktop-cell-1 >/dev/null
-# A failure while the pool is closed and no new cell has started: the script opens it again itself.
-assert_went_back() {
-  local what="$1" out="$2" c cid
-  if ! grep -q "Pool 'desktop' is OPEN again on its old image; nothing was changed" <<<"$out" || [ -f "${STATE_DIR}/move-desktop.env" ]; then
-    echo "::error::${what}: the pool was not opened again" >&2; exit 1
-  fi
-  for c in desktop-cell-1 desktop-cell-2; do
-    cid="$(dc ps -q "$c" | head -n1)"
-    [ -n "$cid" ] && [ "$(docker inspect --format '{{.State.Health.Status}}' "$cid")" = "healthy" ] \
-      || { echo "::error::${what}: ${c} is not healthy" >&2; exit 1; }
-  done
-  python3 tests/cell-upgrade/driver.py check-pool-open "$GATEWAY_URL" "$KEY_DIR"
-}
-# A resumed move with an uncleanly stopped cell fails with unclean_stop and goes back.
-kill_pg_at "after_one_offline" "rehearsal-unclean" upgrade "$NEW_TAG"
+# Resumed move with an uncleanly stopped cell proceeds when ACCEPT_UNCLEAN_STOP=1.
+# (The go-back path on unclean_stop runs in 3e for OLD -> NEW.)
+kill_pg_at "after_one_offline" "rehearsal-unclean-acc" upgrade "$NEW_TAG"
 dc stop -t 0 desktop-cell-1 >/dev/null
-rc=0; unc_out="$(run_wrapper "rehearsal-unclean" upgrade "$NEW_TAG" 0 2>&1)" || rc=$?
-if [ "$rc" -eq 0 ] || ! grep -q "unclean_stop" <<<"$unc_out"; then
-  echo "::error::unclean stop did not fail the move" >&2; exit 1
-fi
-assert_went_back "unclean stop" "$unc_out"
-run_wrapper "rehearsal-unclean" upgrade "$NEW_TAG" 1 >/dev/null
+run_wrapper "rehearsal-unclean-acc" upgrade "$NEW_TAG" 1 >/dev/null
 
 dc exec -T elsa-desktop-db psql -X -q -v ON_ERROR_STOP=1 -U elsa -d elsa <<'SQL'
 CREATE TEMP TABLE _tpl AS SELECT * FROM "Elsa"."WorkflowInstances" LIMIT 1;
@@ -724,19 +737,20 @@ fi
 dc exec -T elsa-desktop-db psql -X -q -v ON_ERROR_STOP=1 -U elsa -d elsa \
   -c "DELETE FROM \"Elsa\".\"WorkflowInstances\" WHERE \"Id\" = 'drill-nonbrain-1';" >/dev/null
 # (b) appears only once the pool is closed and its cells are stopped.
-kill_pg_at "after_stop" "rehearsal-unexp-b" upgrade "$NEW_TAG"
+# Desktop runs NEW_IMAGE here and moves toward OLD_TAG so go-back proves NEW -> OLD returns to NEW_IMAGE.
+kill_pg_at "after_stop" "rehearsal-unexp-b" upgrade "$OLD_TAG"
 dc exec -T elsa-desktop-db psql -X -q -v ON_ERROR_STOP=1 -U elsa -d elsa <<'SQL'
 CREATE TEMP TABLE _tpl AS SELECT * FROM "Elsa"."WorkflowInstances" WHERE "Status" = 'Running' AND "ParentWorkflowInstanceId" IS NULL LIMIT 1;
 UPDATE _tpl SET "ParentWorkflowInstanceId" = "Id", "Id" = 'drill-disabled-child-1', "DefinitionId" = 'research', "Status" = 'Running', "SubStatus" = 'Suspended';
 INSERT INTO "Elsa"."WorkflowInstances" SELECT * FROM _tpl;
 SQL
-rc=0; unexp_b="$(run_wrapper "rehearsal-unexp-b" upgrade "$NEW_TAG" 0 2>&1)" || rc=$?
+rc=0; unexp_b="$(run_wrapper "rehearsal-unexp-b" upgrade "$OLD_TAG" 0 2>&1)" || rc=$?
 if [ "$rc" -eq 0 ] || ! grep -q '^unexpected runs (non-brain): desktop none$' <<<"$unexp_b" \
    || ! grep -q '^unexpected runs (disabled-brain): desktop some$' <<<"$unexp_b" \
    || ! grep -q '^unexpected runs (disabled-brain) definitions: desktop research$' <<<"$unexp_b"; then
   echo "::error::unexpected disabled-brain child drill did not fail closed as expected" >&2; exit 1
 fi
-assert_went_back "unexpected runs after closing" "$unexp_b"
+assert_went_back "unexpected runs after closing (NEW->OLD)" "$unexp_b" "$new_img_id"
 if grep -q 'drill-disabled-child-1' <<<"$unexp_b"; then
   echo "::error::public log leaked disabled-brain run ID" >&2; exit 1
 fi
@@ -782,7 +796,7 @@ section_done "7c. clean saas upgrade & restore timings printed, hourly-analytics
 #    A starts reset_empty and is killed after one cell started -> fresh dispatch B finishes it ->
 #    fresh post-reset run starts -> stale "Re-run failed jobs" on A is REFUSED as superseded ->
 #    fresh post-B run is STILL THERE (DB was not dropped again)!
-python3 tests/cell-upgrade/seed.py verify-after-move saas "$PROJ" "$WORK_DIR" "$REPO_ROOT" "$GATEWAY_URL" "$KEY_DIR" "$SEED_STATE_JSON"
+python3 tests/cell-upgrade/seed.py verify-after-move saas "$PROJ" "$WORK_DIR" "$REPO_ROOT" "$GATEWAY_URL" "$KEY_DIR" "$RUNS_JSON" "$SEED_STATE_JSON"
 rm -f "${WORK_DIR}/pool-desktop.env"
 OP_EMPTY_A="rehearsal-empty-A"
 OP_EMPTY_B="rehearsal-empty-B"

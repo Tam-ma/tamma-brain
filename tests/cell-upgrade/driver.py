@@ -928,8 +928,17 @@ def cmd_check_hold_succeeds(gateway_url: str, key_dir: Path) -> None:
             fut.result()
 
 
-def cmd_verify_reopened(gateway_url: str, key_dir: Path, state_path: Path, phase: str) -> None:
+def cmd_verify_reopened(
+    gateway_url: str,
+    key_dir: Path,
+    state_path: Path,
+    phase: str,
+    seed_state_path: Path | None = None,
+) -> None:
     """Verify Desktop requests succeed after reopening (or restoring) the pool."""
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+    import seed  # type: ignore
+
     state = json.loads(state_path.read_text(encoding="utf-8"))
     d = build_clients(gateway_url, key_dir)["desktop"]
     if phase == "after-restore":
@@ -940,19 +949,52 @@ def cmd_verify_reopened(gateway_url: str, key_dir: Path, state_path: Path, phase
         hr = state["human_run"]
     cr = state["continue_run"]
 
-    # 1. /v1/workflows/active
+    expected_orig = seed.expected_desktop_open_originals(state, phase)
+    expected_open = set(expected_orig)
+    if seed_state_path is not None and seed_state_path.is_file():
+        seed_state = json.loads(seed_state_path.read_text(encoding="utf-8"))
+        open_count = int(seed_state["desktop"]["open_count"])
+        expected_open.update(
+            seed.clone_corr_id("desktop", "open", i) for i in range(1, open_count + 1)
+        )
+
+    # 1. /v1/workflows/active: check every expected original open run by id (not just count >= 2).
     st, _, body = d.request("POST", "/v1/workflows/active", {}, caps=CAP_BY_RUN_ID, retries=5)
     assert_ok(f"[{phase}] /v1/workflows/active", st, body)
-    if len(body.get("runs", [])) < 2:
-        raise RuntimeError(f"[{phase}] /v1/workflows/active returned fewer runs than expected")
-    print(f">>> [{phase}] POST /v1/workflows/active: HTTP 200")
+    if body.get("incomplete", False) is not False:
+        raise RuntimeError(
+            f"[{phase}] /v1/workflows/active returned incomplete={body.get('incomplete')!r}"
+        )
+    active_ids = {
+        r["run_id"]
+        for r in body.get("runs", [])
+        if isinstance(r, dict) and isinstance(r.get("run_id"), str)
+    }
+    missing_active = expected_orig - active_ids
+    if missing_active:
+        raise RuntimeError(
+            f"[{phase}] /v1/workflows/active missing {len(missing_active)} expected original run(s)"
+        )
+    print(f">>> [{phase}] POST /v1/workflows/active: HTTP 200 ({len(expected_orig)} original runs verified by id)")
 
-    # 2. /v1/workflows/open
-    st, _, body = d.request("POST", "/v1/workflows/open", {}, caps=CAP_BY_RUN_ID, retries=5)
-    assert_ok(f"[{phase}] /v1/workflows/open", st, body)
-    if len(body.get("runs", [])) < 2:
-        raise RuntimeError(f"[{phase}] /v1/workflows/open returned fewer runs than expected")
-    print(f">>> [{phase}] POST /v1/workflows/open: HTTP 200")
+    # 2. /v1/workflows/open: page through to the end, refuse incomplete, exact set check.
+    def fetch_open_page(after_cursor: dict[str, Any] | None) -> dict[str, Any]:
+        req_body: dict[str, Any] = {}
+        if after_cursor is not None:
+            req_body["after"] = after_cursor
+        st_o, _, body_o = d.request(
+            "POST", "/v1/workflows/open", req_body, caps=CAP_BY_RUN_ID, retries=5
+        )
+        assert_ok(f"[{phase}] /v1/workflows/open", st_o, body_o)
+        return body_o
+
+    seen_open, open_pages = seed.collect_and_verify_open_runs(
+        fetch_open_page, expected_open, f"[{phase}] /v1/workflows/open"
+    )
+    print(
+        f">>> [{phase}] POST /v1/workflows/open: HTTP 200 "
+        f"({open_pages} page(s), exact {len(seen_open)} open runs verified)"
+    )
 
     # 3. /v1/workflows/continue (fresh on after-move; also works on restore_step_run)
     cont_id = cr["run_id"] if phase != "after-restore" else sr["run_id"]
@@ -1008,6 +1050,9 @@ def cmd_verify_reopened(gateway_url: str, key_dir: Path, state_path: Path, phase
         retries=5,
     )
     assert_ok(f"[{phase}] /v1/workflows/start", st, body)
+    state.setdefault("post_reopen_runs", []).append(body["run_id"])
+    state_path.write_text(json.dumps(state), encoding="utf-8")
+    os.chmod(state_path, 0o600)
     print(f">>> [{phase}] POST /v1/workflows/start: HTTP 200 -> {body['directive']['stage_id']}")
 
     def finish_nested_split_work(label: str, nested: dict[str, Any]) -> None:
@@ -1296,7 +1341,13 @@ def main() -> None:
     elif cmd == "check-hold-succeeds":
         cmd_check_hold_succeeds(sys.argv[2], Path(sys.argv[3]))
     elif cmd == "verify-reopened":
-        cmd_verify_reopened(sys.argv[2], Path(sys.argv[3]), Path(sys.argv[4]), sys.argv[5])
+        cmd_verify_reopened(
+            sys.argv[2],
+            Path(sys.argv[3]),
+            Path(sys.argv[4]),
+            sys.argv[5],
+            Path(sys.argv[6]) if len(sys.argv) > 6 else None,
+        )
     elif cmd == "verify-empty":
         cmd_verify_empty(sys.argv[2], Path(sys.argv[3]), Path(sys.argv[4]))
     elif cmd == "verify-post-empty-survived":
