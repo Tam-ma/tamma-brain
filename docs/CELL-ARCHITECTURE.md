@@ -253,10 +253,10 @@ never leave the gateway.
   write). A parent's cancel leaves its children's positions: a child the cell cancelled with
   it is sealed from its own position when it is next asked. The high-water mark keeps its
   48 h TTL; a position outlives it, and still binds to the bookmark. A run that ends where no
-  request ever asks for it (retention, a seat erase, a cascaded child nobody asks about)
-  leaves its position behind: about 120 bytes, no personal data. A child that advanced before
-  this was deployed has no position, so a re-ask for it answers 503 until its next step is
-  answered.
+  request ever asks for it (retention or a cascaded child nobody asks about) keeps its position
+  until its root closes or the seat is erased; seat erasure removes all indexed run keys (heads,
+  positions, marks, cached responses, and terminal records) for the seat. A child without a
+  recorded position requires its current token.
 * **A head per run**, to go on after a lost answer (`/v1/workflows/continue`): `<p>:head:{scope}`,
   in the position's hash slot, with no TTL, holding `<since>|<token>`. The token is the newest one
   the gateway gave for the run, without the request, and is noted before the answer is recorded or
@@ -266,16 +266,24 @@ never leave the gateway.
   order holds with several gateways whose clocks differ, or one whose clock is set back. A gateway
   from before this refuses such a token, so only runs that went on are affected while a deploy rolls.
   Where the run is comes from the cell and the position. When the cell is past the recorded
-  position, the gateway stopped between the two: the step is claimed first, so its receipt can no
-  longer be sent. A parent that goes on takes the runs below it along: each unfinished one gets a
-  new token in the answer, or its `since` goes up and it goes on by its own id. A step that was with
-  the cell when its run went on is recorded, but its client gets `token_replaced`. The key is deleted
-  when the gateway sees the run end; for a run it does not see end (a part of a cancelled parent, or a
-  run the cell ended by itself) it stays, and the terminal record or the cell answers instead.
+  position, the gateway stopped between the two: the step is claimed together with the parent
+  and child head updates in one atomic script, so its receipt can no longer be sent and partial
+  ownership updates cannot occur. A parent that goes on takes the runs below it along: each
+  unfinished one gets a new token in the answer, or its `since` goes up and it goes on by its
+  own id. A step that was with the cell when its run went on is recorded, but its client gets
+  `token_replaced`. The head key is kept until the root's 7-day closing deadline (so a late
+  client can still receive the run's proof and `/continue` still recognises the ending), and
+  expires together with the root's terminal record and index.
 * **One terminal record per run.** A terminal token is a fan-in proof, so a run's ending is
-  sealed once and kept: `<p>:term:{scope}`, in the position's hash slot, with no TTL (about a
-  response's size; kept also when positions go, so a run can never end twice). It holds the
-  answer that carried the ending, as sent.
+  sealed once and kept: `<p>:term:{scope}` (about a response's size; kept also when positions go,
+  so a run can never end twice). While a root run is open, a finished child's terminal record
+  stays without a TTL so the parent can still collect its proof; once the gateway learns of an
+  explicit ending from the cell (a terminal directive, `409 instance_finished`, or a
+  `run.finished` event; never `404 unknown_instance`), the root's and its children's persistent
+  entries expire after 7 days (counted from the moment the gateway learns of the end). Once
+  both the head and the terminal record are gone, the gateway treats the run as ended and never
+  seals a fresh ending.
+  It holds the gateway's terminal response and proof.
   * An ending a receipt or an answer produced (`complete`, `not_delivered`, `escalate`, any
     other `halt`): only the request whose step write commits seals it, and the record is
     claimed in that same write (the Lua script). If the run already has a record, that
@@ -330,12 +338,15 @@ never leave the gateway.
   so on a cell before engine 21 they stay `409 instance_finished`; the client reads
   `events` and does not retry. From engine 21 the cell says such an ending is its own
   (`ended_by_cell`), and the resume gets it. A resume with a wait's token gets the
-  record when there is one. With none, the cell is asked, and only an ending it flags with
-  `ended_by_cell` is sealed and answered; every other answer (`not_resumable` for an open
-  wait, an unflagged ending of an older cell, a `404`, but not `run_unreadable` or
-  `needs_newer_cell`, which the client gets by name), and a cell that cannot be reached or
-  whose answer cannot be read, is the old `409` ("supply wait_id and choice"): nothing is
-  recorded (the gateway logs the last two), and the next resume asks again. An answer or a resume at
+  record when there is one. With none, the cell is asked: an ending it flags with
+  `ended_by_cell` is sealed and answered. A 404 leaves the root open. A 409
+  instance_finished or a terminal directive for the root starts seven-day retention.
+  An unflagged ending creates no additional proof. Every other
+  answer (`not_resumable` for an open wait, an unflagged ending of an older cell, but not
+  `run_unreadable` or `needs_newer_cell`, which the client gets by name), and a cell that
+  cannot be reached or whose answer cannot be read, keeps the `409` ("supply wait_id and
+  choice"): nothing is recorded (the gateway logs the last two), and the next resume asks
+  again. An answer or a resume at
   a wait that the cell refuses with a `409` (`run_unreadable`, or an older cell's
   `instance_finished` or `needs_newer_cell`) gets the record too when there is one, and so does a
   receipt it refuses with one of these: a cell too old for a run says so before it looks whether
@@ -1335,20 +1346,48 @@ On the gateway it:
   no service key), the erase **fails closed**: `503`, nothing reported
   erased, `tamma_brain_seat_erases_failed_total` counts it, and the caller
   retries the whole erase (every step is idempotent);
+* deletes the seat's run entries (heads, terminal records, positions,
+  high-water marks, cached idempotency responses, and ownership index entries)
+  across all pools using the per-seat / per-root Redis index (standalone Redis
+  is the supported deployment; Redis Cluster is not supported). No global key
+  scan or token decoding is performed; any Redis error fails closed (`503`) so
+  the caller retries. Writes check the seat's erased marker atomically in the
+  same script (including run writes, tenant pin placement, GitHub queue pushes,
+  repo bindings, and installation links) so an in-flight request cannot recreate
+  entries after erasure. This release requires an empty gateway store and no open
+  runs at the change-over; run entries from earlier versions are not migrated.
+  The one-time cutover uses the offline `tamma-brain-server clear-run-keys --delete`
+  command: stop the gateway first, run `clear-run-keys --delete` (which verifies
+  via `CLIENT ID` and `CLIENT LIST` on the same connection that no other Redis
+  client is connected and exits non-zero unless the remaining count is zero),
+  verify the count is zero, then start the gateway. Running old and new gateway
+  versions side by side is not supported. After going back to an older gateway,
+  v9 tokens are refused with 401; the app continues by run id. Closing a root whose `root_keys` index
+  is absent or already expired is a no-op (it never creates an index). If a root
+  index ever contains an unexpected member, a key whose scope does not belong to
+  that root, or a wrong key type, root close and seat erasure fail closed (`503`);
+  likewise, if seat erasure encounters an open root in `seat_open` whose
+  `root_keys` set is missing, it fails closed (`503`), keeps the root in the seat
+  index, increments `tamma_brain_seat_erases_failed_total`, and logs
+  `idempotency.erase_seat_runs.invalid_member`,
+  `idempotency.erase_seat_runs.missing_open_root_keys`, or
+  `idempotency.close_root` (without tenant, seat, or run ids); an operator
+  inspects the affected `root_keys` / `seat_runs` / `seat_open` sets in Redis,
+  repairs the invalid entry, and retries the erase. Backup-restore
+  replay (`tamma-brain-server erase-seats`) uses the same indexed cleanup;
 * deletes the tenant's cell pins in both pools (Redis `pin` keys, with the
   per-cell counts). Pins are placement only: other seats' runs keep their
   cell, and the tenant's next new run is placed again;
-* drops the seat's rate-limit bucket, anomaly counters and watermark-ledger
-  entries on the replica that served the call (these are per-replica memory and
-  expire on their own elsewhere: buckets and counters within minutes, ledger
-  entries after 7 days);
+* evicts the seat's cached JWT claims and drops its rate-limit buckets,
+  anomaly counters and watermark-ledger entries on the replica that served the
+  call (these are per-replica memory and expire on their own elsewhere:
+  buckets and counters within minutes, ledger entries after 7 days);
 * writes a `seat_erased` audit event with **no tenant or seat id** (it
   records that an erase happened, not whose) and counts
   `tamma_brain_seats_erased_total`.
 
-It does not reach: idempotent answers and per-run high-water marks (keyed by run,
-not seat; they expire after 15 minutes and 48 hours by default)
-and audit events already written.
+It does not reach: short-lived GitHub install/link markers (expire within 10
+minutes) and audit events already written.
 
 The router (`tamma-brain-router`) never sends an erase to one backend alone: any
 router error answers `503`, so a `2xx` always means both engines erased. It also

@@ -23,11 +23,9 @@
 //! caller's nonce, and a push that already landed is recognised by its
 //! payload (which names the delivery).
 //!
-//! Queue updates are single Lua scripts over one seat's keys (one hash tag).
-//! Binding updates touch an installation's keys and a seat's keys, which
-//! live in different hash tags, so they are separate idempotent commands;
-//! a failure part-way leaves at most a stale reverse-index entry, which
-//! lapses with the binding.
+//! Queue, binding, and link updates run as single Lua scripts against the
+//! single-node Redis instance so the seat's erased marker and forward/reverse
+//! indexes are checked and written atomically.
 
 use std::{
     collections::{BTreeSet, HashMap, HashSet},
@@ -49,11 +47,16 @@ use crate::{log_err, RedisShared};
 /// Append one event, trim by age and cap, keep the gap marker.
 ///
 /// * `KEYS[1]` list, `KEYS[2]` seq, `KEYS[3]` gap, `KEYS[4]` this payload's
-///   push marker (a retry of a push that landed returns its `seq`)
-/// * `ARGV[1]` payload, `ARGV[2]` now ms, `ARGV[3]` cap, `ARGV[4]` ttl ms
+///   push marker (a retry of a push that landed returns its `seq`),
+///   `KEYS[5]` optional seat revoked/erased set
+/// * `ARGV[1]` payload, `ARGV[2]` now ms, `ARGV[3]` cap, `ARGV[4]` ttl ms,
+///   `ARGV[5]` optional erased-seat marker
 ///
-/// Returns the new `seq` (decimal string).
+/// Returns the new `seq` (decimal string), or `"0"` if the seat is erased.
 pub const QUEUE_PUSH: &str = r#"
+if KEYS[5] and ARGV[5] and ARGV[5] ~= '' and redis.call('SISMEMBER', KEYS[5], ARGV[5]) == 1 then
+  return '0'
+end
 local done = redis.call('GET', KEYS[4])
 if done then return done end
 local now = tonumber(ARGV[2])
@@ -152,14 +155,24 @@ for i = 1, #items do out[#out + 1] = items[i] end
 return out
 "#;
 
-/// Bind a repo to a seat, on the installation's keys. One script, so an
-/// [`UNBIND`] beside it cannot take the repo off the list in between.
+/// Bind a repo to a seat, checking the seat's erased marker and updating both
+/// forward and reverse indexes atomically in one script.
 ///
 /// * `KEYS[1]` the repo's seats, `KEYS[2]` repos with bindings, `KEYS[3]`
-///   links, `KEYS[4]` seen
+///   links, `KEYS[4]` seen, `KEYS[5]` seat reverse binds zset,
+///   `KEYS[6]` seat revoked/erased set
 /// * `ARGV[1]` seat key, `ARGV[2]` expiry ms, `ARGV[3]` ttl ms, `ARGV[4]`
-///   repo id, `ARGV[5]` tenant, `ARGV[6]` now ms
+///   repo id, `ARGV[5]` tenant, `ARGV[6]` now ms, `ARGV[7]` `<inst>:<repo>`,
+///   `ARGV[8]` erased-seat marker
+///
+/// Returns `1` on success, `0` if the seat is erased.
 pub const BIND: &str = r#"
+if KEYS[6] and ARGV[8] and ARGV[8] ~= '' and redis.call('SISMEMBER', KEYS[6], ARGV[8]) == 1 then
+  return 0
+end
+redis.call('ZADD', KEYS[5], ARGV[2], ARGV[7])
+redis.call('PEXPIRE', KEYS[5], ARGV[3])
+redis.call('ZREMRANGEBYSCORE', KEYS[5], '-inf', ARGV[6])
 redis.call('SADD', KEYS[2], ARGV[4])
 redis.call('PEXPIRE', KEYS[2], ARGV[3])
 redis.call('ZADD', KEYS[1], ARGV[2], ARGV[1])
@@ -170,16 +183,119 @@ end
 return 1
 "#;
 
-/// Take a seat (or, with an empty one, nobody) and every expired binding off
-/// a repo; forget the repo's number once nobody is bound to it.
+/// Link a GitHub App installation to a tenant, checking the linking seat's
+/// erased marker and updating both forward and reverse indexes atomically.
 ///
-/// * `KEYS[1]` the repo's seats, `KEYS[2]` repos with bindings
-/// * `ARGV[1]` seat key or empty, `ARGV[2]` now ms, `ARGV[3]` repo id
+/// * `KEYS[1]` seat revoked/erased set, `KEYS[2]` seat links set,
+///   `KEYS[3]` tenant installations set, `KEYS[4]` installation allow set,
+///   `KEYS[5]` installation links hash
+/// * `ARGV[1]` erased-seat marker, `ARGV[2]` installation id, `ARGV[3]` tenant,
+///   `ARGV[4]` link value, `ARGV[5..]` allowed repo ids
+///
+/// Returns `1` on success, `0` if the seat is erased.
+pub const LINK_INSTALLATION: &str = r#"
+if KEYS[1] and ARGV[1] and ARGV[1] ~= '' and redis.call('SISMEMBER', KEYS[1], ARGV[1]) == 1 then
+  return 0
+end
+redis.call('SADD', KEYS[2], ARGV[2])
+redis.call('SADD', KEYS[3], ARGV[2])
+redis.call('DEL', KEYS[4])
+for i = 5, #ARGV do
+  redis.call('SADD', KEYS[4], ARGV[i])
+end
+redis.call('HSET', KEYS[5], ARGV[3], ARGV[4])
+return 1
+"#;
+
+/// Take a seat (or, with an empty one, nobody) and every expired binding off
+/// a repo, removing the seat's reverse binding in the same script when given;
+/// forget the repo's number once nobody is bound to it.
+///
+/// * `KEYS[1]` the repo's seats, `KEYS[2]` repos with bindings,
+///   optional `KEYS[3]` seat reverse binds zset
+/// * `ARGV[1]` seat key or empty, `ARGV[2]` now ms, `ARGV[3]` repo id,
+///   optional `ARGV[4]` `<inst>:<repo>`
 pub const UNBIND: &str = r#"
 local n = 0
 if ARGV[1] ~= '' then n = redis.call('ZREM', KEYS[1], ARGV[1]) end
+if KEYS[3] and ARGV[4] and ARGV[4] ~= '' then
+  redis.call('ZREM', KEYS[3], ARGV[4])
+end
 redis.call('ZREMRANGEBYSCORE', KEYS[1], '-inf', ARGV[2])
 if redis.call('EXISTS', KEYS[1]) == 0 then redis.call('SREM', KEYS[2], ARGV[3]) end
+return n
+"#;
+
+/// Remove a seat's reverse link entry only if the installation's forward link
+/// for `tenant` no longer points to `prev_seat_id`.
+///
+/// * `KEYS[1]` installation links hash, `KEYS[2]` previous seat links set
+/// * `ARGV[1]` tenant, `ARGV[2]` previous seat id, `ARGV[3]` installation id
+pub const CLEAN_PREV_LINK: &str = r#"
+local v = redis.call('HGET', KEYS[1], ARGV[1])
+if v then
+  local cur_seat = string.match(v, '^([^|]*)|')
+  if cur_seat == ARGV[2] then
+    return 0
+  end
+end
+return redis.call('SREM', KEYS[2], ARGV[3])
+"#;
+
+/// Atomically remove a tenant's installation link and the seat's reverse entry
+/// when the forward link still belongs to `seat_id` (and `linked_at <= at_ms`
+/// when `at_ms > 0`). If the forward link is absent or belongs to another seat,
+/// only the stale reverse entry is removed.
+///
+/// * `KEYS[1]` inst links hash, `KEYS[2]` inst seen hash, `KEYS[3]` inst allow
+///   set, `KEYS[4]` tenant insts set, `KEYS[5]` seat links set
+/// * `ARGV[1]` tenant, `ARGV[2]` seat id, `ARGV[3]` inst id, `ARGV[4]` at_ms
+///
+/// Returns `1` removed forward+reverse, `0` removed stale reverse only, `-1`
+/// kept (re-linked after `at_ms`).
+pub const UNLINK_SEAT_LINK: &str = r#"
+local v = redis.call('HGET', KEYS[1], ARGV[1])
+if not v then
+  redis.call('SREM', KEYS[5], ARGV[3])
+  return 0
+end
+local cur_seat, _, at_s = string.match(v, '^([^|]*)|([^|]*)|(%d+)')
+if cur_seat ~= ARGV[2] then
+  redis.call('SREM', KEYS[5], ARGV[3])
+  return 0
+end
+local at_ms = tonumber(ARGV[4])
+if at_ms > 0 and at_s and tonumber(at_s) > at_ms then
+  return -1
+end
+redis.call('HDEL', KEYS[1], ARGV[1])
+redis.call('HDEL', KEYS[2], ARGV[1])
+redis.call('DEL', KEYS[3])
+redis.call('SREM', KEYS[4], ARGV[3])
+redis.call('SREM', KEYS[5], ARGV[3])
+return 1
+"#;
+
+/// Atomically remove a binding in both directions ONLY while the installation's
+/// forward link for `tenant` still belongs to `link_seat_id` (and `linked_at <= at_ms`
+/// when `at_ms > 0`).
+///
+/// * `KEYS[1]` inst links hash, `KEYS[2]` the repo's seats zset, `KEYS[3]`
+///   repos with bindings set, `KEYS[4]` bound seat's reverse binds zset
+/// * `ARGV[1]` tenant, `ARGV[2]` link_seat_id, `ARGV[3]` at_ms, `ARGV[4]`
+///   member seat key (`tenant/seat`), `ARGV[5]` repo id, `ARGV[6]` `<inst>:<repo>`
+pub const UNBIND_IF_LINKED: &str = r#"
+local v = redis.call('HGET', KEYS[1], ARGV[1])
+if not v then return 0 end
+local cur_seat, _, at_s = string.match(v, '^([^|]*)|([^|]*)|(%d+)')
+if cur_seat ~= ARGV[2] then return 0 end
+local at_ms = tonumber(ARGV[3])
+if at_ms > 0 and at_s and tonumber(at_s) > at_ms then return 0 end
+local n = redis.call('ZREM', KEYS[2], ARGV[4])
+redis.call('ZREM', KEYS[4], ARGV[6])
+if redis.call('EXISTS', KEYS[2]) == 0 then
+  redis.call('SREM', KEYS[3], ARGV[5])
+end
 return n
 "#;
 
@@ -218,6 +334,7 @@ pub struct RedisGitHubStore {
     read: Script,
     take_once: Script,
     bind: Script,
+    link_inst: Script,
     unbind: Script,
     remove_unused: Script,
 }
@@ -242,6 +359,7 @@ impl RedisGitHubStore {
             read: Script::new(QUEUE_READ),
             take_once: Script::new(TAKE_ONCE),
             bind: Script::new(BIND),
+            link_inst: Script::new(LINK_INSTALLATION),
             unbind: Script::new(UNBIND),
             remove_unused: Script::new(REMOVE_UNUSED),
         }
@@ -300,12 +418,63 @@ impl RedisGitHubStore {
     ) -> redis::RedisResult<()> {
         let members: Vec<String> = c.zrange(self.inst_repo(inst, repo), 0, -1)?;
         for m in members {
-            let Some(seat) = SeatRef::parse(&m).filter(|s| s.tenant_id == tenant) else {
-                continue;
+            let Some(seat) = SeatRef::parse(&m) else {
+                return Err(redis::RedisError::from((
+                    redis::ErrorKind::Parse,
+                    "malformed github repo binding member",
+                )));
             };
-            // The reverse index first: a retry finds it through the binding.
-            let _: i64 = c.zrem(self.seat(&seat).binds, format!("{inst}:{repo}"))?;
-            self.unbind_one(c, inst, repo, &m, 0)?;
+            if seat.tenant_id != tenant {
+                continue;
+            }
+            let _: i64 = Script::new(UNBIND)
+                .key(self.inst_repo(inst, repo))
+                .key(self.inst_repos(inst))
+                .key(self.seat(&seat).binds)
+                .arg(&m)
+                .arg(0u64)
+                .arg(repo)
+                .arg(format!("{inst}:{repo}"))
+                .invoke(c)?;
+        }
+        Ok(())
+    }
+
+    fn unbind_tenant_if_linked(
+        &self,
+        c: &mut redis::Connection,
+        inst: u64,
+        tenant: &str,
+        link_seat: &SeatRef,
+        at_ms: u64,
+    ) -> redis::RedisResult<()> {
+        let repos: Vec<u64> = c.smembers(self.inst_repos(inst))?;
+        let links = self.inst_links(inst);
+        for repo in repos {
+            let members: Vec<String> = c.zrange(self.inst_repo(inst, repo), 0, -1)?;
+            for m in members {
+                let Some(seat) = SeatRef::parse(&m) else {
+                    return Err(redis::RedisError::from((
+                        redis::ErrorKind::Parse,
+                        "malformed github repo binding member",
+                    )));
+                };
+                if seat.tenant_id != tenant {
+                    continue;
+                }
+                let _: i64 = Script::new(UNBIND_IF_LINKED)
+                    .key(&links)
+                    .key(self.inst_repo(inst, repo))
+                    .key(self.inst_repos(inst))
+                    .key(self.seat(&seat).binds)
+                    .arg(tenant)
+                    .arg(&link_seat.seat_id)
+                    .arg(at_ms)
+                    .arg(&m)
+                    .arg(repo)
+                    .arg(format!("{inst}:{repo}"))
+                    .invoke(c)?;
+            }
         }
         Ok(())
     }
@@ -577,29 +746,46 @@ impl GitHubStore for RedisGitHubStore {
             .run("github.link_installation", |c| {
                 Ok((c.hget(&links, tenant)?, c.smembers(&repos)?))
             })?;
-        self.run("github.link_installation", |c| {
-            // Reverse indexes first.
-            let _: i64 = c.sadd(&seat_links, installation_id)?;
-            let _: i64 = c.sadd(self.tenant_insts(tenant), installation_id)?;
-            // One transaction, so a concurrent check never sees the repo
-            // list half-built.
-            let mut tx = redis::pipe();
-            tx.atomic().del(&allow).ignore();
-            for chunk in repo_ids.chunks(500) {
-                tx.sadd(&allow, chunk).ignore();
+        let (_, rev_key) = self
+            .shared
+            .keys()
+            .devices(&link.seat.tenant_id, &link.seat.seat_id)
+            .ok_or_else(|| CoreError::BadRequest("invalid seat".into()))?;
+        let written: i64 = self.run("github.link_installation", |c| {
+            let mut inv = self.link_inst.prepare_invoke();
+            inv.key(&rev_key)
+                .key(&seat_links)
+                .key(self.tenant_insts(tenant))
+                .key(&allow)
+                .key(&links)
+                .arg(tamma_brain_core::auth::ERASED_SEAT_MARKER)
+                .arg(installation_id)
+                .arg(tenant)
+                .arg(&value);
+            for r in &repo_ids {
+                inv.arg(*r);
             }
-            tx.hset(&links, tenant, &value).ignore();
-            tx.query::<()>(c)
+            inv.invoke(c)
         })?;
+        if written == 0 {
+            return Err(CoreError::Unauthorized("device has been revoked"));
+        }
         let dropped: Vec<u64> = bound
             .into_iter()
             .filter(|r| !link.own_account && repo_ids.binary_search(r).is_err())
             .collect();
         self.run("github.link_installation", |c| {
-            // The tenant's earlier link by another seat no longer exists.
+            // The tenant's earlier link by another seat no longer exists: remove
+            // its reverse entry only if the forward link still doesn't point to it.
             if let Some(prev) = prev.as_deref().and_then(|p| parse_link(p, tenant)) {
                 if prev != link.seat {
-                    let _: i64 = c.srem(self.seat(&prev).links, installation_id)?;
+                    let _: i64 = Script::new(CLEAN_PREV_LINK)
+                        .key(self.inst_links(installation_id))
+                        .key(self.seat(&prev).links)
+                        .arg(tenant)
+                        .arg(&prev.seat_id)
+                        .arg(installation_id)
+                        .invoke(c)?;
                 }
             }
             // Repos the new link does not allow: unbind the tenant's seats.
@@ -694,33 +880,47 @@ impl GitHubStore for RedisGitHubStore {
         let repo_key = self.inst_repo(installation_id, repo_id);
         let repos = self.inst_repos(installation_id);
         let binds = self.seat(seat).binds;
-        self.run("github.bind_repo", |c| {
-            // Reverse index first, so a failure part-way never leaves a
-            // binding that erase_seat cannot find.
-            let _: i64 = c.zadd(&binds, format!("{installation_id}:{repo_id}"), exp)?;
-            let _: i64 = c.pexpire(&binds, BINDING_TTL_MS as i64)?;
-            let _: i64 = c.zrembyscore(&binds, "-inf", now_ms)?;
+        let (_, rev_key) = self
+            .shared
+            .keys()
+            .devices(&seat.tenant_id, &seat.seat_id)
+            .ok_or_else(|| CoreError::BadRequest("invalid seat".into()))?;
+        let written: i64 = self.run("github.bind_repo", |c| {
             self.bind
                 .key(&repo_key)
                 .key(&repos)
                 .key(self.inst_links(installation_id))
                 .key(self.inst_seen(installation_id))
+                .key(&binds)
+                .key(&rev_key)
                 .arg(seat.key())
                 .arg(exp)
                 .arg(BINDING_TTL_MS)
                 .arg(repo_id)
                 .arg(&seat.tenant_id)
                 .arg(now_ms)
-                .invoke::<i64>(c)
-                .map(|_| ())
-        })
+                .arg(format!("{installation_id}:{repo_id}"))
+                .arg(tamma_brain_core::auth::ERASED_SEAT_MARKER)
+                .invoke(c)
+        })?;
+        if written == 0 {
+            return Err(CoreError::Unauthorized("device has been revoked"));
+        }
+        Ok(())
     }
 
     fn unbind_repo(&self, installation_id: u64, repo_id: u64, seat: &SeatRef) -> CoreResult<bool> {
         let binds = self.seat(seat).binds;
         self.run("github.unbind_repo", |c| {
-            let n = self.unbind_one(c, installation_id, repo_id, &seat.key(), 0)?;
-            let _: i64 = c.zrem(&binds, format!("{installation_id}:{repo_id}"))?;
+            let n: i64 = Script::new(UNBIND)
+                .key(self.inst_repo(installation_id, repo_id))
+                .key(self.inst_repos(installation_id))
+                .key(&binds)
+                .arg(seat.key())
+                .arg(0u64)
+                .arg(repo_id)
+                .arg(format!("{installation_id}:{repo_id}"))
+                .invoke(c)?;
             Ok(n > 0)
         })
     }
@@ -805,17 +1005,25 @@ impl GitHubStore for RedisGitHubStore {
             seat.key(),
             hex::encode(sha256(&[payload.as_bytes()]))
         );
+        let revoked = self
+            .shared
+            .keys
+            .devices(&seat.tenant_id, &seat.seat_id)
+            .map(|(_, rev)| rev);
         let seq = self.run("github.push", |c| {
-            self.push
-                .key(&k.q)
-                .key(&k.seq)
-                .key(&k.gap)
-                .key(&marker)
-                .arg(payload)
+            let mut inv = self.push.prepare_invoke();
+            inv.key(&k.q).key(&k.seq).key(&k.gap).key(&marker);
+            if let Some(ref rev) = revoked {
+                inv.key(rev);
+            }
+            inv.arg(payload)
                 .arg(now_ms)
                 .arg(self.limits.cap)
-                .arg(self.limits.ttl_ms)
-                .invoke::<String>(c)
+                .arg(self.limits.ttl_ms);
+            if revoked.is_some() {
+                inv.arg(tamma_brain_core::auth::ERASED_SEAT_MARKER);
+            }
+            inv.invoke::<String>(c)
         })?;
         seq.parse()
             .map_err(|_| CoreError::Internal("github store returned a bad seq".into()))
@@ -875,34 +1083,64 @@ impl GitHubStore for RedisGitHubStore {
         let tenant = &seat.tenant_id;
         self.run("github.erase_seat", |c| {
             let mut kept = HashSet::new();
-            let binds: Vec<String> = c.zrange(&k.binds, 0, -1)?;
-            let binds: Vec<(u64, u64)> = binds
-                .iter()
-                .filter_map(|b| b.split_once(':'))
-                .filter_map(|(i, r)| Some((i.parse().ok()?, r.parse().ok()?)))
-                .collect();
+            let raw_binds: Vec<String> = c.zrange(&k.binds, 0, -1)?;
+            let mut binds: Vec<(u64, u64)> = Vec::with_capacity(raw_binds.len());
+            for b in &raw_binds {
+                let Some((i, r)) = b.split_once(':') else {
+                    return Err(redis::RedisError::from((
+                        redis::ErrorKind::Parse,
+                        "malformed github seat binding member",
+                    )));
+                };
+                let (Ok(inst), Ok(repo)) = (i.parse::<u64>(), r.parse::<u64>()) else {
+                    return Err(redis::RedisError::from((
+                        redis::ErrorKind::Parse,
+                        "malformed github seat binding member",
+                    )));
+                };
+                binds.push((inst, repo));
+            }
             let linked: Vec<u64> = c.smembers(&k.links)?;
             let insts: BTreeSet<u64> = binds.iter().map(|b| b.0).chain(linked).collect();
             for inst in insts {
                 let links = self.inst_links(inst);
                 let cur: Option<String> = c.hget(&links, tenant)?;
-                let Some(v) = cur else { continue };
-                if linked_at(&v).is_some_and(|at| at > at_ms) {
+                if let Some(v) = cur.as_deref() {
+                    if linked_at(v).is_some_and(|at| at > at_ms) {
+                        kept.insert(inst);
+                        continue;
+                    }
+                    if parse_link(v, tenant).as_ref() == Some(seat) {
+                        // Conditional atomic unbind: only removes bindings
+                        // while the link still belongs to this seat.
+                        self.unbind_tenant_if_linked(c, inst, tenant, seat, at_ms)?;
+                    }
+                }
+                let res: i64 = Script::new(UNLINK_SEAT_LINK)
+                    .key(&links)
+                    .key(self.inst_seen(inst))
+                    .key(self.inst_allow(inst, tenant))
+                    .key(self.tenant_insts(tenant))
+                    .key(&k.links)
+                    .arg(tenant)
+                    .arg(&seat.seat_id)
+                    .arg(inst)
+                    .arg(at_ms)
+                    .invoke(c)?;
+                if res < 0 {
                     kept.insert(inst);
-                } else if parse_link(&v, tenant).as_ref() == Some(seat) {
-                    // The bindings first: a retry after a failure part-way
-                    // finds them only through the link.
-                    self.unbind_tenant(c, inst, tenant)?;
-                    let _: i64 = c.hdel(&links, tenant)?;
-                    let _: i64 = c.hdel(self.inst_seen(inst), tenant)?;
-                    let _: i64 = c.del(self.inst_allow(inst, tenant))?;
-                    let _: i64 = c.srem(self.tenant_insts(tenant), inst)?;
-                    let _: i64 = c.srem(&k.links, inst)?;
                 }
             }
             for (inst, repo) in binds.iter().filter(|b| !kept.contains(&b.0)) {
-                self.unbind_one(c, *inst, *repo, &seat.key(), 0)?;
-                let _: i64 = c.zrem(&k.binds, format!("{inst}:{repo}"))?;
+                let _: i64 = Script::new(UNBIND)
+                    .key(self.inst_repo(*inst, *repo))
+                    .key(self.inst_repos(*inst))
+                    .key(&k.binds)
+                    .arg(seat.key())
+                    .arg(0u64)
+                    .arg(*repo)
+                    .arg(format!("{inst}:{repo}"))
+                    .invoke(c)?;
             }
             if kept.is_empty() {
                 let _: i64 = c.del(&[&k.q, &k.seq, &k.gap, &k.binds, &k.links])?;

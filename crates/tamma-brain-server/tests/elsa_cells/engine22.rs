@@ -735,6 +735,9 @@ async fn a_childs_refusal_flow_keeps_the_depth_limit() {
             .expect("claims");
         assert_eq!(claims.depth, 1);
         claims.depth = depth;
+        if depth >= 2 && claims.root_run_id.is_none() {
+            claims.root_run_id = claims.parent_run_id;
+        }
         let token = json!(tokens.seal(&claims).expect("seal"));
         t.desktop[0].respond_with(flow_spawn("tool-availability", tool_inputs()));
         let a = answer(&token, "wait-green-1", "refusal_agreed", Some("user"));

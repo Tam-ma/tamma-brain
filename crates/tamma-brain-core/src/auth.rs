@@ -12,7 +12,10 @@
 //! All comparisons of attacker-influenced values against expected values use
 //! constant-time equality. No token, proof or key material is ever logged.
 
-use std::{collections::HashMap, sync::Arc};
+use std::{
+    collections::HashMap,
+    sync::{Arc, Mutex},
+};
 
 use dashmap::DashMap;
 use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
@@ -140,11 +143,19 @@ struct JwtHeader {
     kid: Option<String>,
 }
 
+#[derive(Default)]
+struct SeatCache {
+    entries: HashMap<[u8; 32], SeatClaims>,
+    /// `(tenant, seat) -> until_ms` matching the Redis erased-seat marker
+    /// lifetime. During the grace period nothing is cached for that seat.
+    erased: HashMap<(String, String), u64>,
+}
+
 pub struct SeatVerifier {
     issuer: String,
     audience: String,
     keys: HashMap<String, VerifyingKey>,
-    cache: DashMap<[u8; 32], SeatClaims>,
+    cache: Mutex<SeatCache>,
 }
 
 impl std::fmt::Debug for SeatVerifier {
@@ -167,8 +178,12 @@ impl SeatVerifier {
             issuer: issuer.into(),
             audience: audience.into(),
             keys,
-            cache: DashMap::new(),
+            cache: Mutex::new(SeatCache::default()),
         }
+    }
+
+    fn lock_cache(&self) -> std::sync::MutexGuard<'_, SeatCache> {
+        self.cache.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     /// Verify a compact EdDSA JWT and return its claims.
@@ -177,24 +192,65 @@ impl SeatVerifier {
             return Err(CoreError::Unauthorized("invalid bearer"));
         }
         let digest = sha256(&[jwt.as_bytes()]);
-        if let Some(hit) = self.cache.get(&digest) {
-            if hit.exp.saturating_mul(1000) > now_ms {
-                return Ok(hit.clone());
+        {
+            let mut st = self.lock_cache();
+            if let Some(hit) = st.entries.get(&digest).cloned() {
+                if hit.exp.saturating_mul(1000) > now_ms {
+                    return Ok(hit);
+                }
+                st.entries.remove(&digest);
+                return Err(CoreError::Unauthorized("bearer expired"));
             }
-            drop(hit);
-            self.cache.remove(&digest);
-            return Err(CoreError::Unauthorized("bearer expired"));
         }
         let claims = self.verify_uncached(jwt, now_ms)?;
-        if self.cache.len() >= SEAT_CACHE_MAX {
-            self.cache
+        let mut st = self.lock_cache();
+        let seat_key = (claims.tid.clone(), claims.sub.clone());
+        if let Some(&until_ms) = st.erased.get(&seat_key) {
+            if now_ms < until_ms {
+                // During the grace period nothing is cached for an erased seat,
+                // whatever the token's issue time.
+                return Ok(claims);
+            }
+            st.erased.remove(&seat_key);
+        }
+        if st.entries.len() >= SEAT_CACHE_MAX {
+            st.entries
                 .retain(|_, c| c.exp.saturating_mul(1000) > now_ms);
-            if self.cache.len() >= SEAT_CACHE_MAX {
-                self.cache.clear();
+            if st.entries.len() >= SEAT_CACHE_MAX {
+                st.entries.clear();
             }
         }
-        self.cache.insert(digest, claims.clone());
+        st.entries.insert(digest, claims.clone());
         Ok(claims)
+    }
+
+    /// Evicts cached claims for `(tenant, seat)` and records the seat as
+    /// erased until `until_ms` under the same lock so nothing is cached for it
+    /// during the grace period.
+    pub fn forget_seat_until(&self, tenant: &str, seat: &str, until_ms: u64) {
+        let mut st = self.lock_cache();
+        st.entries
+            .retain(|_, c| !(c.tid == tenant && c.sub == seat));
+        st.erased
+            .insert((tenant.to_string(), seat.to_string()), until_ms);
+    }
+
+    /// Drops expired cached claims and expired erased-seat markers.
+    pub fn purge_expired(&self, now_ms: u64) {
+        let mut st = self.lock_cache();
+        st.entries
+            .retain(|_, c| c.exp.saturating_mul(1000) > now_ms);
+        st.erased.retain(|_, until| *until > now_ms);
+    }
+
+    /// Number of currently cached JWT claims (for testing).
+    pub fn cached_len(&self) -> usize {
+        self.lock_cache().entries.len()
+    }
+
+    /// Number of tracked erased-seat markers (for testing).
+    pub fn erased_len(&self) -> usize {
+        self.lock_cache().erased.len()
     }
 
     fn verify_uncached(&self, jwt: &str, now_ms: u64) -> CoreResult<SeatClaims> {
@@ -280,6 +336,10 @@ pub trait DeviceRegistry: Send + Sync {
     /// [`SEAT_ERASE_GRACE_MS`] ago. Stores that expire them natively return 0.
     fn purge_erased(&self, _now_ms: u64) -> usize {
         0
+    }
+    /// Whether the seat currently has an active erasure marker.
+    fn seat_erased(&self, _tenant: &str, _seat: &str) -> bool {
+        false
     }
 }
 
@@ -432,9 +492,9 @@ impl DeviceRegistry for InMemoryDeviceRegistry {
             .insert(Self::key(tenant, seat, ERASED_SEAT_MARKER), ());
         count.active = 0;
         count.revoked = count.revoked.saturating_add(ids.len() as u32).max(1);
-        drop(count);
         self.erased
             .insert(skey, now_ms.saturating_add(SEAT_ERASE_GRACE_MS));
+        drop(count);
         Ok(ids.len())
     }
 
@@ -445,23 +505,36 @@ impl DeviceRegistry for InMemoryDeviceRegistry {
             .filter(|e| *e.value() <= now_ms)
             .map(|e| e.key().clone())
             .collect();
+        let mut purged = 0usize;
         for skey in &due {
             let Some((tenant, seat)) = skey.split_once('/') else {
                 continue;
             };
-            // Hold the counter entry while deleting, as `register` does.
+            // Hold the counter entry while checking deadline and deleting, as
+            // `register` and `erase_seat` do.
             let count = self.per_seat.entry(skey.clone()).or_default();
-            if self.erased.get(skey).is_some_and(|d| *d > now_ms) {
+            let Some(deadline) = self.erased.get(skey).map(|d| *d) else {
+                continue;
+            };
+            if deadline > now_ms {
                 continue; // erased again meanwhile
             }
             let prefix = Self::seat_prefix(tenant, seat);
             self.revoked.retain(|k, _| !k.starts_with(&prefix));
             self.devices.retain(|k, _| !k.starts_with(&prefix));
+            let removed = self.erased.remove_if(skey, |_, d| *d == deadline).is_some();
             drop(count);
             self.per_seat.remove_if(skey, |_, c| c.active == 0);
-            self.erased.remove(skey);
+            if removed {
+                purged += 1;
+            }
         }
-        due.len()
+        purged
+    }
+
+    fn seat_erased(&self, tenant: &str, seat: &str) -> bool {
+        self.revoked
+            .contains_key(&Self::key(tenant, seat, ERASED_SEAT_MARKER))
     }
 }
 

@@ -42,7 +42,6 @@ use std::sync::{
 };
 
 use arc_swap::ArcSwap;
-use dashmap::DashMap;
 use hmac::{Hmac, Mac};
 use sha2::Sha256;
 use tamma_brain_protocol::{
@@ -68,6 +67,17 @@ const MAX_REGION_CHARS: usize = 64;
 // Tenant → cell pin store
 // ---------------------------------------------------------------------------
 
+/// Outcome of a seat-scoped tenant pin compare-and-set.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PinCasError {
+    /// Current pin did not match `expected`; carries the observed pin.
+    Mismatch(Option<String>),
+    /// The seat is under erasure; no pin may be created.
+    SeatErased,
+    /// Underlying store failed; fail closed.
+    Unavailable,
+}
+
 /// Sticky tenant → cell placement, per pool.
 ///
 /// The bundled [`InMemoryTenantCellStore`] is per process. A multi-replica
@@ -86,6 +96,19 @@ pub trait TenantCellStore: Send + Sync {
         expected: Option<&str>,
         cell_id: &str,
     ) -> Result<(), Option<String>>;
+    /// Atomically replace the pin iff it currently equals `expected` AND
+    /// `(tenant, seat)` is not under erasure.
+    fn compare_and_set_for_seat(
+        &self,
+        pool: CellPool,
+        tenant: &str,
+        _seat: &str,
+        expected: Option<&str>,
+        cell_id: &str,
+    ) -> Result<(), PinCasError> {
+        self.compare_and_set(pool, tenant, expected, cell_id)
+            .map_err(PinCasError::Mismatch)
+    }
     /// Number of tenants currently pinned to `cell_id` in `pool`.
     fn tenant_count(&self, pool: CellPool, cell_id: &str) -> u64;
     /// Delete the tenant's pin in `pool` (account deletion), keeping the
@@ -97,33 +120,40 @@ pub trait TenantCellStore: Send + Sync {
 }
 
 #[derive(Default)]
+struct InMemoryPinState {
+    pins: std::collections::HashMap<(CellPool, String), String>,
+    counts: std::collections::HashMap<(CellPool, String), u64>,
+}
+
+#[derive(Default)]
 pub struct InMemoryTenantCellStore {
-    pins: DashMap<(CellPool, String), String>,
-    counts: DashMap<(CellPool, String), u64>,
+    state: Mutex<InMemoryPinState>,
+    devices: Option<Arc<dyn crate::auth::DeviceRegistry>>,
 }
 
 impl InMemoryTenantCellStore {
     pub fn new() -> Self {
         Self::default()
     }
-}
 
-impl TenantCellStore for InMemoryTenantCellStore {
-    fn get(&self, pool: CellPool, tenant: &str) -> Option<String> {
-        self.pins
-            .get(&(pool, tenant.to_string()))
-            .map(|v| v.clone())
+    pub fn with_devices(mut self, devices: Arc<dyn crate::auth::DeviceRegistry>) -> Self {
+        self.devices = Some(devices);
+        self
     }
 
-    fn compare_and_set(
-        &self,
+    fn lock_state(&self) -> std::sync::MutexGuard<'_, InMemoryPinState> {
+        self.state.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn cas_locked(
+        st: &mut InMemoryPinState,
         pool: CellPool,
         tenant: &str,
         expected: Option<&str>,
         cell_id: &str,
     ) -> Result<(), Option<String>> {
-        use dashmap::mapref::entry::Entry;
-        let previous = match self.pins.entry((pool, tenant.to_string())) {
+        use std::collections::hash_map::Entry;
+        let previous = match st.pins.entry((pool, tenant.to_string())) {
             Entry::Occupied(mut e) => {
                 if expected != Some(e.get().as_str()) {
                     return Err(Some(e.get().clone()));
@@ -139,26 +169,67 @@ impl TenantCellStore for InMemoryTenantCellStore {
             }
         };
         if let Some(prev) = previous {
-            if let Some(mut c) = self.counts.get_mut(&(pool, prev)) {
+            if let Some(c) = st.counts.get_mut(&(pool, prev)) {
                 *c = c.saturating_sub(1);
             }
         }
-        *self.counts.entry((pool, cell_id.to_string())).or_insert(0) += 1;
+        *st.counts.entry((pool, cell_id.to_string())).or_insert(0) += 1;
         Ok(())
+    }
+}
+
+impl TenantCellStore for InMemoryTenantCellStore {
+    fn get(&self, pool: CellPool, tenant: &str) -> Option<String> {
+        self.lock_state()
+            .pins
+            .get(&(pool, tenant.to_string()))
+            .cloned()
+    }
+
+    fn compare_and_set(
+        &self,
+        pool: CellPool,
+        tenant: &str,
+        expected: Option<&str>,
+        cell_id: &str,
+    ) -> Result<(), Option<String>> {
+        let mut st = self.lock_state();
+        Self::cas_locked(&mut st, pool, tenant, expected, cell_id)
+    }
+
+    fn compare_and_set_for_seat(
+        &self,
+        pool: CellPool,
+        tenant: &str,
+        seat: &str,
+        expected: Option<&str>,
+        cell_id: &str,
+    ) -> Result<(), PinCasError> {
+        let mut st = self.lock_state();
+        if self
+            .devices
+            .as_ref()
+            .is_some_and(|d| d.seat_erased(tenant, seat))
+        {
+            return Err(PinCasError::SeatErased);
+        }
+        Self::cas_locked(&mut st, pool, tenant, expected, cell_id).map_err(PinCasError::Mismatch)
     }
 
     fn tenant_count(&self, pool: CellPool, cell_id: &str) -> u64 {
-        self.counts
+        self.lock_state()
+            .counts
             .get(&(pool, cell_id.to_string()))
-            .map(|c| *c)
+            .copied()
             .unwrap_or(0)
     }
 
     fn forget(&self, pool: CellPool, tenant: &str) -> CoreResult<bool> {
-        let Some((_, prev)) = self.pins.remove(&(pool, tenant.to_string())) else {
+        let mut st = self.lock_state();
+        let Some(prev) = st.pins.remove(&(pool, tenant.to_string())) else {
             return Ok(false);
         };
-        if let dashmap::mapref::entry::Entry::Occupied(mut c) = self.counts.entry((pool, prev)) {
+        if let std::collections::hash_map::Entry::Occupied(mut c) = st.counts.entry((pool, prev)) {
             if *c.get() > 1 {
                 *c.get_mut() -= 1;
             } else {
@@ -709,9 +780,15 @@ impl CellDirectory {
         self.set_status(cell_id, CellStatus::Offline)
     }
 
-    /// Pick the cell for a **new** run of `tenant` in `pool`, pinning the
-    /// tenant if needed. Only ever returns a cell of `pool`.
-    pub fn assign_tenant(&self, pool: CellPool, tenant: &str) -> CoreResult<CellInfo> {
+    /// Pick the cell for a **new** run or catalog call of `(tenant, seat)` in
+    /// `pool`, pinning the tenant if needed and atomically refusing to create a
+    /// pin if `(tenant, seat)` is under erasure. Only ever returns a cell of `pool`.
+    pub fn assign_tenant_for_seat(
+        &self,
+        pool: CellPool,
+        tenant: &str,
+        seat: &str,
+    ) -> CoreResult<CellInfo> {
         let snap = self.pool(pool).load();
         let mut expected = self.pins.get(pool, tenant);
         // Bounded CAS loop; contention is limited to concurrent first runs of
@@ -723,12 +800,19 @@ impl CellDirectory {
                 }
             }
             let chosen = self.least_loaded(&snap, pool, tenant)?;
-            match self
-                .pins
-                .compare_and_set(pool, tenant, expected.as_deref(), &chosen.cell_id)
-            {
+            match self.pins.compare_and_set_for_seat(
+                pool,
+                tenant,
+                seat,
+                expected.as_deref(),
+                &chosen.cell_id,
+            ) {
                 Ok(()) => return Self::checked(pool, chosen),
-                Err(current) => expected = current,
+                Err(PinCasError::Mismatch(current)) => expected = current,
+                Err(PinCasError::SeatErased) => {
+                    return Err(CoreError::Unauthorized("device has been revoked"))
+                }
+                Err(PinCasError::Unavailable) => return Err(self.unavailable()),
             }
         }
         Err(CoreError::Conflict("concurrent tenant placement"))
@@ -940,11 +1024,15 @@ mod tests {
         for i in 0..200 {
             let t = format!("tenant-{i}");
             assert_eq!(
-                d.assign_tenant(CellPool::Desktop, &t).expect("d").pool,
+                d.assign_tenant_for_seat(CellPool::Desktop, &t, "s")
+                    .expect("d")
+                    .pool,
                 CellPool::Desktop
             );
             assert_eq!(
-                d.assign_tenant(CellPool::Saas, &t).expect("s").cell_id,
+                d.assign_tenant_for_seat(CellPool::Saas, &t, "s")
+                    .expect("s")
+                    .cell_id,
                 "saas-cell-1"
             );
         }
@@ -960,7 +1048,7 @@ mod tests {
             .register_cell(&reg("desktop-cell-1", CellPool::Desktop))
             .expect("d1");
         assert!(matches!(
-            only_desktop.assign_tenant(CellPool::Saas, "t"),
+            only_desktop.assign_tenant_for_seat(CellPool::Saas, "t", "s"),
             Err(CoreError::CellUnavailable { .. })
         ));
     }
@@ -979,14 +1067,16 @@ mod tests {
     #[test]
     fn scale_out_keeps_existing_tenants_and_fills_new_cell() {
         let d = dir();
-        let first = d.assign_tenant(CellPool::Desktop, "tenant-a").expect("a");
+        let first = d
+            .assign_tenant_for_seat(CellPool::Desktop, "tenant-a", "s")
+            .expect("a");
         assert_eq!(first.cell_id, "desktop-cell-1");
         d.register_cell(&reg("desktop-cell-2", CellPool::Desktop))
             .expect("d2");
         // Existing tenant stays put.
         for _ in 0..10 {
             assert_eq!(
-                d.assign_tenant(CellPool::Desktop, "tenant-a")
+                d.assign_tenant_for_seat(CellPool::Desktop, "tenant-a", "s")
                     .expect("a")
                     .cell_id,
                 "desktop-cell-1"
@@ -994,7 +1084,7 @@ mod tests {
         }
         // The next new tenant fills the empty cell.
         assert_eq!(
-            d.assign_tenant(CellPool::Desktop, "tenant-b")
+            d.assign_tenant_for_seat(CellPool::Desktop, "tenant-b", "s")
                 .expect("b")
                 .cell_id,
             "desktop-cell-2"
@@ -1002,7 +1092,7 @@ mod tests {
         // Load then balances across both.
         let mut on_two = 0;
         for i in 0..100 {
-            if d.assign_tenant(CellPool::Desktop, &format!("n-{i}"))
+            if d.assign_tenant_for_seat(CellPool::Desktop, &format!("n-{i}"), "s")
                 .expect("n")
                 .cell_id
                 == "desktop-cell-2"
@@ -1016,7 +1106,8 @@ mod tests {
     #[test]
     fn drain_moves_new_runs_but_pinned_runs_continue() {
         let d = dir();
-        d.assign_tenant(CellPool::Desktop, "tenant-a").expect("a");
+        d.assign_tenant_for_seat(CellPool::Desktop, "tenant-a", "s")
+            .expect("a");
         d.register_cell(&reg("desktop-cell-2", CellPool::Desktop))
             .expect("d2");
         d.drain_cell("desktop-cell-1").expect("drain");
@@ -1029,7 +1120,7 @@ mod tests {
         );
         // New runs for the same tenant migrate.
         assert_eq!(
-            d.assign_tenant(CellPool::Desktop, "tenant-a")
+            d.assign_tenant_for_seat(CellPool::Desktop, "tenant-a", "s")
                 .expect("a")
                 .cell_id,
             "desktop-cell-2"
@@ -1040,7 +1131,9 @@ mod tests {
             Err(CoreError::CellUnavailable { retry_after_ms }) if retry_after_ms > 0
         ));
         d.set_offline("desktop-cell-2").expect("offline");
-        assert!(d.assign_tenant(CellPool::Desktop, "tenant-z").is_err());
+        assert!(d
+            .assign_tenant_for_seat(CellPool::Desktop, "tenant-z", "s")
+            .is_err());
         assert!(d.drain_cell("nope").is_err());
     }
 
@@ -1072,7 +1165,7 @@ mod tests {
         );
         assert_eq!(b.synced_version(), a.synced_version());
         assert_eq!(
-            b.assign_tenant(CellPool::Desktop, "t1")
+            b.assign_tenant_for_seat(CellPool::Desktop, "t1", "s")
                 .expect("place")
                 .cell_id,
             "desktop-cell-1"
@@ -1081,7 +1174,7 @@ mod tests {
         a.drain_cell("desktop-cell-1").expect("drain");
         b.sync_from_registry().expect("sync");
         assert!(matches!(
-            b.assign_tenant(CellPool::Desktop, "t2"),
+            b.assign_tenant_for_seat(CellPool::Desktop, "t2", "s"),
             Err(CoreError::CellUnavailable { .. })
         ));
         assert_eq!(
@@ -1188,7 +1281,7 @@ mod tests {
         let mut counts = std::collections::HashMap::new();
         for i in 0..40 {
             let c = d
-                .assign_tenant(CellPool::Desktop, &format!("t{i}"))
+                .assign_tenant_for_seat(CellPool::Desktop, &format!("t{i}"), "s")
                 .expect("cell");
             *counts.entry(c.cell_id).or_insert(0) += 1;
         }

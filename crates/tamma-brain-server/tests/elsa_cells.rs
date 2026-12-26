@@ -33,11 +33,7 @@ struct Topology {
 impl Topology {
     /// Another gateway replica in front of the same cells, with `replica`'s
     /// keys (a run-token key rotation, say).
-    fn replica(&self, replica: ReplicaIdentity) -> Harness {
-        self.replica_with(replica, None)
-    }
-
-    /// [`Topology::replica`], sharing `idempotency` (as Redis is shared).
+    /// Second replica sharing `idempotency` (as Redis is shared).
     fn replica_with(
         &self,
         replica: ReplicaIdentity,
@@ -12153,6 +12149,26 @@ impl IdempotencyStore for ScriptedStore {
     fn head_drop(&self, scope: &[u8; 16]) -> Result<(), StoreUnavailable> {
         self.inner.head_drop(scope)
     }
+    fn head_and_terminal(
+        &self,
+        scope: &[u8; 16],
+    ) -> Result<tamma_brain_core::store::HeadAndTerminal, StoreUnavailable> {
+        if let Some((of, record)) = self.terminal_as.lock().expect("lock").clone() {
+            if of == *scope {
+                return Ok((self.inner.head(scope)?, Some(record)));
+            }
+        }
+        if self.miss_terminal_once.swap(false, Relaxed) {
+            return Ok((
+                Some(tamma_brain_core::store::RunHead {
+                    token: String::new(),
+                    since_ms: 0,
+                }),
+                None,
+            ));
+        }
+        self.inner.head_and_terminal(scope)
+    }
     fn terminal(&self, scope: &[u8; 16]) -> Result<Option<Arc<[u8]>>, StoreUnavailable> {
         if let Some((of, record)) = self.terminal_as.lock().expect("lock").clone() {
             if of == *scope {
@@ -13500,11 +13516,14 @@ async fn a_token_key_rotation_never_renames_a_child() {
             .expect("cursor")
             .elsa_instance_id;
 
-    let rotated = t.replica(ReplicaIdentity {
-        run_token_material: rand::random::<[u8; 32]>().to_vec(),
-        previous_run_token_material: Some(id.run_token_material.clone()),
-        ..id.clone()
-    });
+    let rotated = t.replica_with(
+        ReplicaIdentity {
+            run_token_material: rand::random::<[u8; 32]>().to_vec(),
+            previous_run_token_material: Some(id.run_token_material.clone()),
+            ..id.clone()
+        },
+        Some(t.h.state.idem.clone()),
+    );
     for m in t.desktop.iter().chain(t.saas.iter()) {
         m.set_clock(rotated.clock());
     }
