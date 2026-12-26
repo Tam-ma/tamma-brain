@@ -59,23 +59,37 @@ jobs:
             days=(); for i in 0 1 2 3; do days+=("$(date -u -d "-$i day" +%F)"); done
           fi
           day=""
-          for d in "${days[@]}"; do
-            if get "$d" elsa-desktop.pgdump.gz.age; then day=$d; break; fi
-          done
-          [ -n "$day" ] || { echo "::error::no backup found for ${days[*]}"; exit 1; }
+          taken=""
+          if [ -n "$INPUT_DATE" ]; then
+            d="$INPUT_DATE"
+            if get "$d" manifest.json && taken="$(jq -er '.taken_at_ms' enc/manifest.json 2>/dev/null)" && [[ "$taken" =~ ^[0-9]{13}$ ]]; then
+              mv enc/manifest.json "$RUNNER_TEMP/manifest.json"
+              get "$d" elsa-desktop.pgdump.gz.age || { echo "::error::elsa-desktop missing for $d"; exit 1; }
+              day="$d"
+            elif get "$d" elsa-desktop.pgdump.gz.age; then
+              echo "::warning::brain/$d has no manifest.json; using midnight UTC"
+              taken=$(( $(date -u -d "$d" +%s) * 1000 ))
+              day="$d"
+            fi
+          else
+            # Pick the newest COMPLETE backup (manifest.json is uploaded last by backup.yml)
+            # so a backup that waited on deploy.lock and is still uploading is skipped.
+            for d in "${days[@]}"; do
+              rm -f enc/manifest.json
+              if get "$d" manifest.json && taken="$(jq -er '.taken_at_ms' enc/manifest.json 2>/dev/null)" && [[ "$taken" =~ ^[0-9]{13}$ ]]; then
+                mv enc/manifest.json "$RUNNER_TEMP/manifest.json"
+                day="$d"
+                break
+              fi
+            done
+            if [ -n "$day" ]; then
+              get "$day" elsa-desktop.pgdump.gz.age || { echo "::error::elsa-desktop missing for complete manifest $day"; exit 1; }
+            fi
+          fi
+          [ -n "$day" ] || { echo "::error::no complete backup found for ${days[*]}"; exit 1; }
           get "$day" elsa-saas.pgdump.gz.age || { echo "::error::elsa-saas missing for $day"; exit 1; }
           get "$day" redis.rdb.gz.age || { echo "::error::redis missing for $day"; exit 1; }
           echo "DAY=$day" >> "$GITHUB_ENV"
-          # The backup's time, for the erasure replay. Backups made before the
-          # manifest existed fall back to midnight UTC of their day: earlier
-          # than the 02:30 run, so it replays more, never less.
-          if get "$day" manifest.json; then
-            taken=$(jq -er '.taken_at_ms' enc/manifest.json)
-            mv enc/manifest.json "$RUNNER_TEMP/manifest.json"
-          else
-            echo "::warning::brain/$day has no manifest.json; using midnight UTC"
-            taken=$(( $(date -u -d "$day" +%s) * 1000 ))
-          fi
           [[ "$taken" =~ ^[0-9]{13}$ ]] || { echo "::error::bad backup time $taken"; exit 1; }
           echo "TAKEN_AT_MS=$taken" >> "$GITHUB_ENV"
           { echo "### Restore test of brain/$day"; echo "| object | bytes |"; echo "|---|---|"; } >> "$GITHUB_STEP_SUMMARY"

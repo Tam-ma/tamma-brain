@@ -111,6 +111,13 @@ cat > "${BARRIER_BIN}/flock" <<WRAP
 #!/usr/bin/env bash
 REAL_FLOCK="${REAL_FLOCK}"
 if [ -n "\${REHEARSAL_FLOCK_WAIT_MARKER:-}" ]; then
+  # Prove the real flock actually hits contention before recording the waiting marker.
+  lock_fd="\${*: -1}"
+  if "\$REAL_FLOCK" -n "\$lock_fd"; then
+    "\$REAL_FLOCK" -u "\$lock_fd" || true
+    echo "::error::REHEARSAL_FLOCK_WAIT_MARKER: deploy.lock was NOT held when backup tried to lock" >&2
+    exit 99
+  fi
   : > "\${REHEARSAL_FLOCK_WAIT_MARKER}"
 fi
 exec "\$REAL_FLOCK" "\$@"
@@ -420,13 +427,13 @@ kill_pg_at() {
     nd_out="$(bash -euo pipefail -c '
       exec 9>"$1/deploy.lock"
       if ! flock -n 9; then
-        echo "::error title=Cell move in progress::a cell move is running, start this deploy again afterwards" >&2
+        echo "::error title=Deploy locked::Another deploy, backup, or cell move is still running after waiting up to 15 minutes; start this deploy again afterwards." >&2
         exit 1
       fi
       mv "$2/incoming-lock-test.env" "$2/.env"
     ' _ "$STATE_DIR" "$WORK_DIR" 2>&1)" || nd_rc=$?
     env_after="$(sha256sum "${WORK_DIR}/.env" | cut -d' ' -f1)"
-    if [ "$nd_rc" -eq 0 ] || ! grep -q "a cell move is running, start this deploy again afterwards" <<<"$nd_out" || [ "$env_before" != "$env_after" ]; then
+    if [ "$nd_rc" -eq 0 ] || ! grep -q "Another deploy, backup, or cell move is still running" <<<"$nd_out" || [ "$env_before" != "$env_after" ]; then
       kill -9 -- "-${pgid}" 2>/dev/null || true
       echo "::error::normal deploy lock check failed while move held deploy.lock" >&2; exit 1
     fi
@@ -1033,9 +1040,10 @@ verify_backup_manifest() {
       | dc exec -T "elsa-${p}-db" pg_restore -f /dev/null >/dev/null \
       || { rm -rf -- "$b_dir"; echo "::error::decrypted ${p} backup archive could not be read by pg_restore" >&2; exit 1; }
   done
-  local rdb_magic
-  rdb_magic="$(age -d -i "$bk_key" "${b_dir}/redis.rdb.gz.age" | gunzip -c | head -c 5 | tr -d '\0')"
-  if [ "$rdb_magic" != "REDIS" ]; then
+  # Read the entire decompressed Redis RDB stream to EOF (no head -c under pipefail).
+  if ! age -d -i "$bk_key" "${b_dir}/redis.rdb.gz.age" \
+    | gunzip -c \
+    | python3 -c 'import sys; d = sys.stdin.buffer.read(); assert d.startswith(b"REDIS"), "bad rdb header"'; then
     rm -rf -- "$b_dir"
     echo "::error::decrypted redis backup archive did not start with REDIS header" >&2; exit 1
   fi

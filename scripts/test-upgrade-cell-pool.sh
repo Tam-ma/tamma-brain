@@ -50,7 +50,7 @@ if grep 'invoke-pool-move\.sh' "$wf" | grep -q 'GITHUB_RUN_ATTEMPT:-1' || grep -
 grep -q 'RUN_ATTEMPT' "$remote"                                            || fail "run-pool-move-remote.sh must pass RUN_ATTEMPT"
 grep -q 'deploy\.lock' "$upgrade"                                          || fail "upgrade-cell-pool.sh missing deploy.lock"
 grep -q 'deploy\.lock' "$wf"                                               || fail "deploy-hetzner.yml missing deploy.lock"
-grep -q 'a cell move is running, start this deploy again afterwards' "$wf" || fail "deploy-hetzner.yml missing lock message"
+grep -q 'Another deploy, backup, or cell move is still running' "$wf" || fail "deploy-hetzner.yml missing lock message"
 grep -q 'SAVED_ELSA_TAG_DESKTOP:' "$wf"                                    || fail "deploy-hetzner.yml missing SAVED_ELSA_TAG_DESKTOP"
 grep -q 'need >= 2\.24\.0' "$wf"                                           || fail "deploy-hetzner.yml Compose preflight not >= 2.24.0"
 grep -q 'pool_upgrade_accept_unclean_stop:' "$wf"                          || fail "deploy-hetzner.yml missing accept_unclean_stop"
@@ -611,6 +611,8 @@ case "$cmd" in
         svc_name="${target#cid-}"
         if [ -n "${STUB_WRONG_IMAGE_CELL:-}" ] && [ "$target" = "cid-${STUB_WRONG_IMAGE_CELL}" ]; then
           echo "sha256:wrong-old-image"
+        elif [ -n "${STUB_SECOND_CID_WRONG_IMG:-}" ] && [ "$target" = "cid-extra-${STUB_SECOND_CID_WRONG_IMG}" ]; then
+          echo "sha256:wrong-old-image"
         elif [ -f "$STUB_DIR/running_img.${svc_name}" ]; then
           cat "$STUB_DIR/running_img.${svc_name}"
         else
@@ -625,7 +627,11 @@ case "$cmd" in
           exit 1
         fi
         if [ -n "${STUB_CUSTOM_CELL_STATE:-}" ] && [ -f "$STUB_DIR/state/move-desktop.env" ] && grep -q '^CELLS_STARTED=yes$' "$STUB_DIR/state/move-desktop.env" 2>/dev/null; then
-          printf '%s\n' "$STUB_CUSTOM_CELL_STATE"
+          if [ "${STUB_CUSTOM_CELL_STATE_CELL1_ONLY:-0}" != "1" ] || [ "$target" = "cid-desktop-cell-1" ]; then
+            printf '%s\n' "$STUB_CUSTOM_CELL_STATE"
+          else
+            echo "exited false"
+          fi
         elif [ "${STUB_CONFIRM_STOP_FAILS:-0}" = "1" ] && [ -f "$STUB_DIR/stop_attempted" ]; then
           if [ -n "${STUB_CONFIRM_STOP_OUTPUT+x}" ]; then
             printf '%s\n' "$STUB_CONFIRM_STOP_OUTPUT"
@@ -639,7 +645,10 @@ case "$cmd" in
         else
           echo "exited false"
         fi ;;
-      *) if [ "${STUB_UNCLEAN:-0}" = "1" ]; then echo "exited 137 false"; else echo "exited 0 false"; fi ;;
+      *)
+        if [ "${STUB_UNCLEAN:-0}" = "1" ]; then echo "exited 137 false"
+        elif [ -n "${STUB_SECOND_CID_UNCLEAN:-}" ] && [ "$target" = "cid-extra-${STUB_SECOND_CID_UNCLEAN}" ]; then echo "exited 137 false"
+        else echo "exited 0 false"; fi ;;
     esac
     exit 0 ;;
   exec)
@@ -669,7 +678,7 @@ case "$cmd" in
         if grep -q "pg_terminate_backend" <<<"$sql"; then
           printf 'db_terminate_sessions\n' >> "$STUB_LOG"
           if grep -q "application_name" <<<"$sql"; then printf 'db_terminate_app_name\n' >> "$STUB_LOG"; fi
-          if grep -q "datname IN ('elsa', 'postgres')" <<<"$sql" && grep -q "application_name" <<<"$sql"; then
+          if grep -q "datname IN ('elsa', 'postgres')" <<<"$sql" && grep -q "client_addr IS NULL" <<<"$sql" && grep -q "application_name = :'app'" <<<"$sql"; then
             printf 'db_terminate_scoped_pred\n' >> "$STUB_LOG"
           fi
           if [ "${STUB_STUCK_DB_SESSIONS:-0}" = "1" ]; then
@@ -682,8 +691,10 @@ case "$cmd" in
           fi
           if grep -q "COUNT" <<<"$sql"; then echo "0"; fi
         elif grep -q "pg_stat_activity" <<<"$sql" && grep -q "COUNT" <<<"$sql"; then
-          if grep -q "pg_dump%" <<<"$sql"; then
-            if [ "${STUB_FOREIGN_PG_DUMP:-0}" = "1" ] \
+          if grep -q "AND NOT (" <<<"$sql"; then
+            if [ "${STUB_FOREIGN_DB_LOOKUP_FAILS:-0}" = "1" ]; then
+              exit 1
+            elif [ "${STUB_FOREIGN_PG_DUMP:-0}" = "1" ] \
               || { [ "${STUB_FOREIGN_PG_DUMP_LATE:-0}" = "1" ] && grep -q '^stuck_report$' "$STUB_LOG" 2>/dev/null; }; then
               echo "1"
             else
@@ -774,8 +785,12 @@ case "$cmd" in
         ps_svc="stub" ps_only_running=1
         for a in "$@"; do
           if [ "$a" = "-aq" ] || [ "$a" = "-a" ]; then ps_only_running=0; fi
-          if [[ "$a" =~ ^(desktop|saas)-cell-[12]$ ]]; then ps_svc="$a"; fi
+          if [[ "$a" =~ ^(desktop|saas)-cell-[12]$ ]] || [[ "$a" =~ ^elsa-(desktop|saas)-db$ ]]; then ps_svc="$a"; fi
         done
+        if [[ "$ps_svc" == elsa-*-db ]]; then
+          if [ "${STUB_DB_PS_FAILS:-0}" = "1" ]; then exit 1; fi
+          if [ "${STUB_DB_PS_EMPTY:-0}" = "1" ]; then exit 0; fi
+        fi
         if [ -f "$STUB_DIR/no_containers" ] && [[ "$ps_svc" == desktop-* ]]; then
           exit 0
         fi
@@ -788,8 +803,14 @@ case "$cmd" in
           exit 0
         fi
         echo "cid-${ps_svc}"
-        if [ -n "${STUB_SECOND_CID_RUNNING:-}" ] && [ "$ps_svc" = "$STUB_SECOND_CID_RUNNING" ] && [ "$ps_only_running" -eq 0 ]; then
-          echo "cid-extra-${ps_svc}"
+        if [ "$ps_only_running" -eq 0 ]; then
+          if { [ -n "${STUB_SECOND_CID_RUNNING:-}" ] && [ "$ps_svc" = "$STUB_SECOND_CID_RUNNING" ]; } \
+            || { [ -n "${STUB_SECOND_CID_UNCLEAN:-}" ] && [ "$ps_svc" = "$STUB_SECOND_CID_UNCLEAN" ]; } \
+            || { [ -n "${STUB_SECOND_CID_WRONG_IMG:-}" ] && [ "$ps_svc" = "$STUB_SECOND_CID_WRONG_IMG" ]; }; then
+            if [ "${STUB_SECOND_CID_LATE:-0}" != "1" ] || [ -f "$STUB_DIR/state/move-desktop.env" ]; then
+              echo "cid-extra-${ps_svc}"
+            fi
+          fi
         fi
         exit 0 ;;
       exec)
@@ -1586,13 +1607,20 @@ LEG
   [ "$rc" -ne 0 ] || fail "B4: should fail half reopen"
   out="$(run_u op-same-reopen upgrade TARGET_IMAGE="ghcr.io/tam-ma/tamma-elsa:sha-next612" RUN_ATTEMPT=2 2>&1)" || fail "B4: attempt 2 from reopening failed: $out"
   grep -q '^POOL_MOVE_DONE action=upgrade pool=desktop tag=sha-next612$' <<<"$out" || fail "B4: missing POOL_MOVE_DONE"
-  # B4b: the same tag names another image by now -> both cells are stopped before any starts
+  # B4b (M10): the same tag names another image by now -> both cells are stopped before any starts,
+  #            and retrying the SAME operation (RUN_ATTEMPT=2) finishes the move!
+  rm -f "$stub/u/tag."* "$stub/u/running_img."* "$stub/u/cell_state."*
   rc=0; run_u op-retag upgrade TARGET_IMAGE="ghcr.io/tam-ma/tamma-elsa:sha-next615" STUB_HALF_REOPEN=1 >/dev/null 2>&1 || rc=$?
   [ "$rc" -ne 0 ] || fail "B4b: should fail half reopen"
   : > "$stub/u/log"
-  run_u op-retag upgrade TARGET_IMAGE="ghcr.io/tam-ma/tamma-elsa:sha-next615" RUN_ATTEMPT=2 STUB_TAG_POINTS_OTHER=1 >/dev/null 2>&1 || true
+  rc=0; run_u op-retag upgrade TARGET_IMAGE="ghcr.io/tam-ma/tamma-elsa:sha-next615" RUN_ATTEMPT=2 PULL_TARGET=1 \
+    STUB_PULL_REPUBLISH_ID="sha256:published-again" STUB_HALF_REOPEN=1 >/dev/null 2>&1 || rc=$?
+  [ "$rc" -ne 0 ] || fail "B4b: republished tag half reopen should fail"
   [ "$(grep -oE '^compose (stop|up) ' "$stub/u/log" | head -n1)" = "compose stop " ] || fail "B4b: a tag that names another image did not stop the cells first: $(cat "$stub/u/log")"
-  run_u op-retag-fin upgrade TARGET_IMAGE="ghcr.io/tam-ma/tamma-elsa:sha-next615b" >/dev/null 2>&1 || fail "B4b: could not finish the move"
+  out_b4b="$(run_u op-retag upgrade TARGET_IMAGE="ghcr.io/tam-ma/tamma-elsa:sha-next615" RUN_ATTEMPT=2 2>&1)" \
+    || fail "B4b: could not finish the move on same-op retry: $out_b4b"
+  grep -q '^POOL_MOVE_DONE action=upgrade pool=desktop tag=sha-next615$' <<<"$out_b4b" || fail "B4b: missing POOL_MOVE_DONE"
+  rm -f "$stub/u/tag."*
   # B4c: the target is pulled only under the deploy lock
   ( exec 9>"$stub/u/state/deploy.lock"; flock -n 9; : > "$stub/u/log"
     run_remote_p1 op-pull upgrade sha-abcdef2 "" >/dev/null 2>&1 9>&- || true )
@@ -2139,7 +2167,7 @@ print(p.pid)
   grep -q 'TOTAL_WORST_CASE_BUDGET=' "$upgrade" || fail "P7: upgrade-cell-pool.sh missing TOTAL_WORST_CASE_BUDGET calculation"
   job_move_min="$(sed -nE 's/^    timeout-minutes: \$\{\{ inputs\.pool_upgrade_action != '\'''\'' && ([0-9]+) \|\| [0-9]+ \}\}$/\1/p' "$wf" | head -n1)"
   job_norm_min="$(sed -nE 's/^    timeout-minutes: \$\{\{ inputs\.pool_upgrade_action != '\'''\'' && [0-9]+ \|\| ([0-9]+) \}\}$/\1/p' "$wf" | head -n1)"
-  [ -n "$job_norm_min" ] && [ "$job_norm_min" -ge 60 ] || fail "R9: normal deploy job timeout (${job_norm_min:-unset}m) must be >= 60m to cover bounded up+roll+pull"
+  [ -n "$job_norm_min" ] && [ "$job_norm_min" -ge 95 ] || fail "M6/R9: normal deploy job timeout (${job_norm_min:-unset}m) must be >= 95m to cover 15m lock wait + bounded up+roll+pull"
   p7_calc="$(bash -c '
     CMD_TIMEOUT=30 STOP_TIMEOUT=60 WAIT_TIMEOUT=240 DRAIN_WAIT=10 DUMP_TIMEOUT=300 PULL_TIMEOUT=900
     STOP_LIMIT=$((STOP_TIMEOUT + 60)) UP_LIMIT=$((WAIT_TIMEOUT + 60)) DUMP_LIMIT=$((DUMP_TIMEOUT + 30)) PULL_LIMIT="$PULL_TIMEOUT"
@@ -2439,7 +2467,19 @@ DONEOLD
   if [ "$rc" -eq 0 ] || ! grep -q "done_file_unreadable" <<<"$out_r2t" || grep -qE '^docker_pull |/offline' "$stub/u/log"; then
     fail "R2 (done file validation timeout): was not refused before pull/close! rc=$rc out=$out_r2t"
   fi
-  # Valid old done file without PRIOR_IMAGE_IDS or NEW_IMAGE_ID stays allowed (and still blocks its OLD_IMAGE_ID)!
+  # Valid old done file without PRIOR_IMAGE_IDS or NEW_IMAGE_ID:
+  # M10: MUST refuse its own OLD_IMAGE_ID (and an alias of it) BEFORE succeeding on a new tag!
+  : > "$stub/u/log"
+  rc=0; out_r2oldref="$(run_u op-r2-oldref upgrade TARGET_IMAGE="ghcr.io/tam-ma/tamma-elsa:sha-r2a0001" 2>&1)" || rc=$?
+  if [ "$rc" -eq 0 ] || ! grep -q "upgrade_to_prior_image" <<<"$out_r2oldref" || grep -qE '/offline|^compose stop ' "$stub/u/log"; then
+    fail "R2/M10 (old done file refuses OLD_IMAGE_ID): was not refused! rc=$rc out=$out_r2oldref"
+  fi
+  : > "$stub/u/log"
+  rc=0; out_r2oldal="$(run_u op-r2-oldal upgrade TARGET_IMAGE="ghcr.io/tam-ma/tamma-elsa:sha-r2a-alias" \
+    STUB_ALIAS_TAG="sha-r2a-alias" STUB_ALIAS_TARGET_ID="sha256:stub-sha-r2a0001" 2>&1)" || rc=$?
+  if [ "$rc" -eq 0 ] || ! grep -q "upgrade_to_prior_image" <<<"$out_r2oldal" || grep -qE '/offline|^compose stop ' "$stub/u/log"; then
+    fail "R2/M10 (old done file refuses alias of OLD_IMAGE_ID): was not refused! rc=$rc out=$out_r2oldal"
+  fi
   out_r2ok="$(run_u op-r2-oldok upgrade TARGET_IMAGE="ghcr.io/tam-ma/tamma-elsa:sha-r2d0004" 2>&1)" || fail "R2 (valid old done file): failed: $out_r2ok"
   grep -q '^POOL_MOVE_DONE action=upgrade pool=desktop tag=sha-r2d0004$' <<<"$out_r2ok" || fail "R2: missing POOL_MOVE_DONE"
   rm -f "$stub/u/state/move-desktop.env" "$stub/u/state/done-desktop.env" "$stub/u/running_img."* "$stub/u/cell_state."*
@@ -2496,11 +2536,20 @@ DONEOLD
     REAL_FLOCK_PATH="$(command -v flock)"
     cat > "$bk_bin/flock" <<BKFL
 #!/usr/bin/env bash
-if [ -n "\${BK_FLOCK_MARKER:-}" ]; then : > "\${BK_FLOCK_MARKER}"; fi
 if "${REAL_FLOCK_PATH}" --version >/dev/null 2>&1; then
+  if [ -n "\${BK_FLOCK_MARKER:-}" ]; then
+    lock_fd="\${*: -1}"
+    if "${REAL_FLOCK_PATH}" -n "\$lock_fd"; then
+      "${REAL_FLOCK_PATH}" -u "\$lock_fd" || true
+      echo "BUG: deploy.lock was NOT held when backup tried flock -n" >&2
+      exit 99
+    fi
+    : > "\${BK_FLOCK_MARKER}"
+  fi
   exec "${REAL_FLOCK_PATH}" "\$@"
 fi
-# macOS test shim fallback: support -w <secs> with real fcntl.flock.
+# macOS test shim fallback: support -w <secs> with real fcntl.flock, writing BK_FLOCK_MARKER
+# ONLY after a non-blocking LOCK_EX|LOCK_NB attempt is refused (proving real contention).
 exec python3 - "\$@" <<'PYFL'
 import fcntl, os, subprocess, sys, time
 args = sys.argv[1:]
@@ -2514,12 +2563,21 @@ t = args.pop(0)
 fd = int(t) if t.isdigit() else os.open(t, os.O_RDWR | os.O_CREAT, 0o600)
 if un:
     fcntl.flock(fd, fcntl.LOCK_UN); sys.exit(0)
+marker = os.environ.get("BK_FLOCK_MARKER", "")
 deadline = None if wait is None else time.monotonic() + wait
+first = True
 while True:
     try:
         fcntl.flock(fd, fcntl.LOCK_EX | (fcntl.LOCK_NB if (nb or wait is not None) else 0))
+        if first and marker:
+            fcntl.flock(fd, fcntl.LOCK_UN)
+            sys.stderr.write("BUG: deploy.lock was NOT held on first try\n")
+            sys.exit(99)
         break
     except OSError:
+        if first and marker:
+            open(marker, "w").close()
+        first = False
         if nb or (deadline is not None and time.monotonic() >= deadline):
             sys.exit(1)
         time.sleep(0.05)
@@ -2598,7 +2656,7 @@ BKDK
       flock -n 9
       : > "$stub/u/bk2.hold"
       w_end=$((SECONDS + 30))
-      while [ ! -f "$stub/u/bk2.rel" ] && [ "$SECONDS" -lt "$w_end" ]; do sleep 0.05 </dev/null 9>&-; done
+      while [ ! -f "$stub/u/bk2.rel" ] && [ "$SECONDS" -lt "$w_end" ]; do sleep 0.05 9>&-; done
     ) &
     bk2_holder=$!
     for _ in $(seq 1 100); do [ -f "$stub/u/bk2.hold" ] && break; sleep 0.05; done
@@ -2632,58 +2690,98 @@ BKDK
     )
     [ ! -f "$stub/u/bk3.err" ] || fail "R3b (timeout): $(cat "$stub/u/bk3.err")"
   fi
-  # R3c: clear_elsa_sessions scopes application_name to ('elsa', 'postgres') AND never ends a foreign pg_dump session!
+  # R3c / M3 / M10: positive-identity session SQL evaluation for BOTH has_foreign_db_session
+  #                 and clear_elsa_sessions across cells, own move, pg_dump (default & custom PGAPPNAME),
+  #                 other app names (psql, dbeaver), loopback/socket empty app, other DBs, and PG workers!
   : > "$stub/u/leftover_postgres_app_session"
   : > "$stub/u/log"
-  out_r3="$(run_u op-r3-pred upgrade TARGET_IMAGE="ghcr.io/tam-ma/tamma-elsa:sha-r3new01" 2>&1)" || fail "R3c: upgrade failed: $out_r3"
-  grep -q '^db_terminate_scoped_pred$' "$stub/u/log" || fail "R3c: clear_elsa_sessions predicate did not scope application_name to ('elsa', 'postgres')"
-  python3 - "$upgrade" <<'PY' || fail "R3c: SQL predicate evaluation failed for clear_elsa_sessions"
-import re, sqlite3, sys
+  out_r3="$(run_u op-r3-pred upgrade TARGET_IMAGE="ghcr.io/tam-ma/tamma-elsa:sha-r3new01" 2>&1)" || fail "R3c/M3: upgrade failed: $out_r3"
+  grep -q '^db_terminate_scoped_pred$' "$stub/u/log" || fail "R3c/M3: clear_elsa_sessions missing positive-identity predicate"
+  python3 - "$upgrade" <<'PY' || fail "R3c/M3/M10: SQL predicate evaluation failed"
+import ipaddress, re, sqlite3, sys
 src = open(sys.argv[1]).read()
-m = re.search(r"clear_elsa_sessions\(\)\s*\{(.*?)\n\}", src, re.S)
-assert m, "clear_elsa_sessions not found"
-body = m.group(1)
-wheres = re.findall(r"WHERE\s+([^;]+);", body)
-assert len(wheres) == 2, f"expected 2 WHERE clauses in clear_elsa_sessions, got {len(wheres)}"
+
+def extract_wheres(fn_name):
+    m = re.search(rf"{fn_name}\(\)\s*\{{(.*?)\n\}}", src, re.S)
+    assert m, f"{fn_name} not found"
+    return re.findall(r"WHERE\s+([^;]+);", m.group(1))
+
+def pg_to_sqlite(where):
+    expr = where.replace(":'app'", "'tamma-pool-move-desktop'").replace("pg_backend_pid()", "99")
+    expr = re.sub(r"client_addr\s*<<=\s*inet\s*'([^']+)'", r"in_cidr(client_addr, '\1')", expr)
+    return expr
+
 con = sqlite3.connect(":memory:")
-con.execute("CREATE TABLE t (datname TEXT, application_name TEXT, pid INT)")
+def in_cidr(addr, cidr):
+    if addr is None:
+        return 0
+    try:
+        return 1 if ipaddress.ip_address(addr) in ipaddress.ip_network(cidr) else 0
+    except ValueError:
+        return 0
+con.create_function("in_cidr", 2, in_cidr)
+con.execute("CREATE TABLE t (backend_type TEXT, datname TEXT, client_addr TEXT, application_name TEXT, pid INT)")
 rows = [
-    ("elsa", "other", 10),
-    ("elsa", "tamma-pool-move", 11),
-    ("postgres", "tamma-pool-move", 12),
-    ("postgres", "pg_dump", 13),
-    ("otherdb", "tamma-pool-move", 14),
-    ("elsa", "pg_dump", 15),
-    ("elsa", None, 16),
-    ("elsa", "tamma-pool-move", 99),
+    # Positively known cell TCP connections on db-<pool>
+    ("client backend", "elsa", "172.18.0.5", "", 10),
+    ("client backend", "elsa", "172.18.0.6", "tamma-api;tenant=1", 11),
+    ("client backend", "elsa", "172.18.0.6", "tamma-tenant;db=x", 12),
+    # Positively known move own local Unix socket sessions
+    ("client backend", "elsa", None, "tamma-pool-move-desktop", 13),
+    ("client backend", "postgres", None, "tamma-pool-move-desktop", 14),
+    # Foreign sessions on elsa: pg_dump default, pg_dump with custom PGAPPNAME (local & TCP),
+    # other app names (psql, dbeaver), loopback empty app, Unix socket empty app
+    ("client backend", "elsa", None, "pg_dump", 20),
+    ("client backend", "elsa", None, "nightly-custom-backup", 21),
+    ("client backend", "elsa", "172.18.0.9", "custom-pg-dump", 22),
+    ("client backend", "elsa", None, "psql", 23),
+    ("client backend", "elsa", None, "dbeaver", 24),
+    ("client backend", "elsa", "127.0.0.1", "", 25),
+    ("client backend", "elsa", None, "", 26),
+    # Harmless other DBs, PG internal workers, and self
+    ("client backend", "postgres", None, "psql", 30),
+    ("client backend", "otherdb", None, "tamma-pool-move-desktop", 31),
+    ("autovacuum worker", "elsa", None, "", 32),
+    ("background writer", None, None, "", 33),
+    ("client backend", "elsa", None, "tamma-pool-move-desktop", 99),
 ]
-con.executemany("INSERT INTO t VALUES (?, ?, ?)", rows)
-# Query 1 (pg_terminate_backend): MUST spare pid 15 (foreign pg_dump on elsa), 13, 14, 99!
-e0 = wheres[0].replace(":'app'", "'tamma-pool-move'").replace("pg_backend_pid()", "99")
-got0 = [r[0] for r in con.execute(f"SELECT pid FROM t WHERE {e0} ORDER BY pid")]
-assert got0 == [10, 11, 12, 16], f"terminate WHERE ({wheres[0]}) matched pids {got0}, want [10, 11, 12, 16]"
-# Query 2 (COUNT): MUST still count pid 15 (foreign pg_dump on elsa) so clear_elsa_sessions refuses instead of racing!
-e1 = wheres[1].replace(":'app'", "'tamma-pool-move'").replace("pg_backend_pid()", "99")
-got1 = [r[0] for r in con.execute(f"SELECT pid FROM t WHERE {e1} ORDER BY pid")]
-assert got1 == [10, 11, 12, 15, 16], f"count WHERE ({wheres[1]}) matched pids {got1}, want [10, 11, 12, 15, 16]"
+con.executemany("INSERT INTO t VALUES (?, ?, ?, ?, ?)", rows)
+
+# 1. has_foreign_db_session: MUST flag ONLY [20..26] (NEVER cells, move, other DBs, PG workers, self)
+fw = extract_wheres("has_foreign_db_session")
+assert len(fw) == 1, f"expected 1 WHERE in has_foreign_db_session, got {len(fw)}"
+got_f = [r[0] for r in con.execute(f"SELECT pid FROM t WHERE {pg_to_sqlite(fw[0])} ORDER BY pid")]
+assert got_f == [20, 21, 22, 23, 24, 25, 26], f"foreign WHERE matched {got_f}, want [20..26]"
+
+# 2. clear_elsa_sessions terminate: MUST terminate ONLY positively known [10..14] (NEVER [20..26], [30..33], 99)
+cw = extract_wheres("clear_elsa_sessions")
+assert len(cw) == 2, f"expected 2 WHEREs in clear_elsa_sessions, got {len(cw)}"
+got_term = [r[0] for r in con.execute(f"SELECT pid FROM t WHERE {pg_to_sqlite(cw[0])} ORDER BY pid")]
+assert got_term == [10, 11, 12, 13, 14], f"terminate WHERE matched {got_term}, want [10..14]"
+
+# 3. clear_elsa_sessions count: MUST still count ALL foreign client backends on elsa [20..26] + known [10..14],
+#    while ignoring PG internal workers [32, 33], other DBs [30, 31], and self [99]!
+got_cnt = [r[0] for r in con.execute(f"SELECT pid FROM t WHERE {pg_to_sqlite(cw[1])} ORDER BY pid")]
+assert got_cnt == [10, 11, 12, 13, 14, 20, 21, 22, 23, 24, 25, 26], f"count WHERE matched {got_cnt}"
 PY
   rm -f "$stub/u/leftover_postgres_app_session" "$stub/u/state/move-desktop.env" "$stub/u/state/done-desktop.env" "$stub/u/running_img."* "$stub/u/cell_state."*
   printf 'TAMMA_ELSA_DESKTOP_IMAGE=ghcr.io/tam-ma/tamma-elsa:sha-c9dc5e4\n' > "$stub/u/.env"
 
-  # R4: rehearse.sh load barrier matches ONLY writing pg_restore (-d elsa), never archive checks (-f /dev/null),
-  #     and preserves stdin + exit code unchanged after release.
+  # R4 / M10: rehearse.sh load barrier matches ONLY writing pg_restore (-d elsa), never archive checks (-f /dev/null),
+  #           PROVES the barrier actually paused before invoking REAL_DOCKER, and preserves stdin + exit code.
   grep -qF '*" exec "*" pg_restore "*" -d elsa "*' "$rehearse" \
     || fail "R4: rehearse.sh load barrier does not restrict to '-d elsa'"
-  python3 - "$rehearse" "$stub/u" <<'PY' || fail "R4: barrier shim behavior test failed"
-import os, re, stat, subprocess, sys, time
+  python3 - "$rehearse" "$stub/u" <<'PY' || fail "R4/M10: barrier shim behavior test failed"
+import os, re, subprocess, sys, time
 src = open(sys.argv[1]).read()
 m = re.search(r'cat > "\$\{BARRIER_BIN\}/docker" <<WRAP\n(.*?)\nWRAP', src, re.S)
 assert m, "barrier shim block not found"
 body = m.group(1)
 td = sys.argv[2]
+real_called = os.path.join(td, "r4.real_called")
 fake_real = os.path.join(td, "fake_real_docker")
 with open(fake_real, "w") as f:
-    f.write("#!/usr/bin/env bash\ncat\nexit 42\n")
+    f.write(f"#!/usr/bin/env bash\n: > '{real_called}'\ncat\nexit 42\n")
 os.chmod(fake_real, 0o755)
 shim = os.path.join(td, "test_barrier_docker")
 rendered = body.replace("${REAL_DOCKER}", fake_real).replace("\\$", "$")
@@ -2692,7 +2790,7 @@ with open(shim, "w") as f:
 os.chmod(shim, 0o755)
 started = os.path.join(td, "r4.started")
 release = os.path.join(td, "r4.release")
-for p in (started, release):
+for p in (started, release, real_called):
     if os.path.exists(p): os.unlink(p)
 env = os.environ.copy()
 env.update({"REHEARSAL_HOLD_KIND": "load", "REHEARSAL_HOLD_STARTED": started, "REHEARSAL_HOLD_RELEASE": release})
@@ -2701,16 +2799,23 @@ r1 = subprocess.run([shim, "exec", "-i", "cid", "timeout", "-k", "10", "300", "p
                     input=b"verify-payload", capture_output=True, env=env, timeout=5)
 assert r1.returncode == 42 and r1.stdout == b"verify-payload", f"verify_backup mismatch: {r1}"
 assert not os.path.exists(started), "verify_backup wrongly triggered load barrier"
-# 2. writing load (-d elsa) MUST pause until release, create started marker, and preserve stdin + exit code
+assert os.path.exists(real_called), "verify_backup did not invoke real docker"
+os.unlink(real_called)
+# 2. writing load (-d elsa) MUST actually pause BEFORE invoking real docker until release,
+#    then invoke real docker and preserve stdin + exit code
 p = subprocess.Popen([shim, "exec", "-i", "cid", "sh", "-c", "exec pg_restore -U elsa -d elsa --no-owner"],
                      stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env)
 for _ in range(50):
     if os.path.exists(started): break
     time.sleep(0.05)
 assert os.path.exists(started), "writing load did not trigger load barrier"
-assert p.poll() is None, "writing load did not pause before release"
+# Wait 0.3s while release is absent to prove the barrier actually holds before calling real docker
+time.sleep(0.3)
+assert p.poll() is None, "writing load exited before barrier release"
+assert not os.path.exists(real_called), "real docker ran before barrier was released"
 open(release, "w").close()
 out, err = p.communicate(input=b"backup-stream-bytes", timeout=5)
+assert os.path.exists(real_called), "real docker never ran after barrier release"
 assert p.returncode == 42, f"exit code not preserved: {p.returncode}"
 assert out == b"backup-stream-bytes", f"stdin not preserved: {out!r}"
 PY
@@ -2784,6 +2889,7 @@ DISKMV
     CMD_TIMEOUT=30 KILL_GRACE=10 LOCK_TAKEN=0 IN_FINAL_REPORT=0 CAN_GO_BACK=0 IN_GO_BACK=0
     RUN_START_SECONDS=0 RUN_DEADLINE_SECONDS=9999 GO_BACK_BUDGET=100 STATE_REPORTED=0 WENT_BACK_OK=0 GO_BACK_FAILED=0
     POOL=desktop POOL_STATE=closed DETAIL_LOG=/dev/null
+    is_prod_path() { return 1; }
     eval "$(awk "/^cap_secs\(\)/,/^}/ { print }" "$1")"
     eval "$(awk "/^run_bounded\(\)/,/^}/ { print }" "$1")"
     eval "$(awk "/^load_state_file\(\)/,/^add_prior_id\(\)/ { if (!/^add_prior_id/) print }" "$1")"
@@ -2802,6 +2908,7 @@ DISKMV
     CMD_TIMEOUT=30 KILL_GRACE=10 LOCK_TAKEN=0 IN_FINAL_REPORT=0 CAN_GO_BACK=0 IN_GO_BACK=0
     RUN_START_SECONDS=0 RUN_DEADLINE_SECONDS=9999 GO_BACK_BUDGET=100 STATE_REPORTED=0 WENT_BACK_OK=0 GO_BACK_FAILED=0
     POOL=desktop POOL_STATE=closed DETAIL_LOG=/dev/null
+    is_prod_path() { return 1; }
     eval "$(awk "/^cap_secs\(\)/,/^}/ { print }" "$1")"
     eval "$(awk "/^run_bounded\(\)/,/^}/ { print }" "$1")"
     eval "$(awk "/^load_state_file\(\)/,/^add_prior_id\(\)/ { if (!/^add_prior_id/) print }" "$1")"
@@ -2835,6 +2942,231 @@ DISKMV
   fi
   rm -f "$stub/u/stop_attempted" "$stub/u/cell_state."* "$stub/u/state/move-desktop.env" "$stub/u/running_img."*
   echo "active" > "$stub/u/status.desktop-cell-1"; echo "active" > "$stub/u/status.desktop-cell-2"
+
+  # M1: No `head -n1` on any container query in upgrade-cell-pool.sh; normal successful stop path
+  #     with 1st container stopped and 2nd container running MUST refuse (still_running) with NO
+  #     backup, NO load, and NO start; also checks 2nd container unclean exit and 2nd container image.
+  if grep -E 'ps -a?q.*head -n1|head -n1 <<<"\$cid_out"' "$upgrade"; then
+    fail "M1: upgrade-cell-pool.sh still uses head -n1 on container IDs"
+  fi
+  : > "$stub/u/log"
+  rc=0; out_m1a="$(run_u op-m1-normstop upgrade TARGET_IMAGE="ghcr.io/tam-ma/tamma-elsa:sha-m1new01" \
+    STUB_SECOND_CID_RUNNING=desktop-cell-1 STUB_SECOND_CID_LATE=1 2>&1)" || rc=$?
+  # Note: trial dump runs BEFORE closing while pool is open; check that NO real backup/load/start ran after compose stop!
+  m1_after_stop="$(awk '/^compose stop /{f=1;next} f{print}' "$stub/u/log")"
+  if [ "$rc" -eq 0 ] || ! grep -q "still_running" <<<"$out_m1a" \
+     || grep -qE '^db_dump$|^db_restore$|^compose up ' <<<"$m1_after_stop"; then
+    fail "M1 (normal stop 2nd container running): did not block backup/load/start! rc=$rc out=$out_m1a after_stop=$m1_after_stop"
+  fi
+  rm -f "$stub/u/state/move-desktop.env" "$stub/u/cell_state."* "$stub/u/running_img."*
+  echo "active" > "$stub/u/status.desktop-cell-1"; echo "active" > "$stub/u/status.desktop-cell-2"
+  # M1b: 2nd container unclean exit on normal stop path -> unclean_stop!
+  : > "$stub/u/log"
+  rc=0; out_m1b="$(run_u op-m1-unclean upgrade TARGET_IMAGE="ghcr.io/tam-ma/tamma-elsa:sha-m1new02" \
+    STUB_SECOND_CID_UNCLEAN=desktop-cell-1 STUB_SECOND_CID_LATE=1 2>&1)" || rc=$?
+  if [ "$rc" -eq 0 ] || ! grep -q "unclean_stop" <<<"$out_m1b"; then
+    fail "M1 (2nd container unclean exit): missed 2nd container ID! rc=$rc out=$out_m1b"
+  fi
+  rm -f "$stub/u/state/move-desktop.env" "$stub/u/cell_state."* "$stub/u/running_img."*
+  echo "active" > "$stub/u/status.desktop-cell-1"; echo "active" > "$stub/u/status.desktop-cell-2"
+  # M1c: 2nd container with wrong image in go_back -> starts NOTHING, stays closed!
+  : > "$stub/u/log"
+  rc=0; out_m1c="$(run_u op-m1-img upgrade TARGET_IMAGE="ghcr.io/tam-ma/tamma-elsa:sha-m1new03" \
+    STUB_UNEXP_LATE=1 STUB_UNEXP_NB=some STUB_SECOND_CID_WRONG_IMG=desktop-cell-1 STUB_SECOND_CID_LATE=1 2>&1)" || rc=$?
+  if [ "$rc" -eq 0 ] || grep -q '^compose up ' "$stub/u/log" || ! grep -q "remains CLOSED" <<<"$out_m1c"; then
+    fail "M1 (2nd container wrong image in go_back): did not refuse starting old cells! rc=$rc out=$out_m1c"
+  fi
+  rm -f "$stub/u/state/move-desktop.env" "$stub/u/cell_state."* "$stub/u/running_img."*
+  echo "active" > "$stub/u/status.desktop-cell-1"; echo "active" > "$stub/u/status.desktop-cell-2"
+
+  # M2: A->B starts B and fails -> restore writes A over NEW_IMAGE_ID and aborts BEFORE load ->
+  #     upgrade to C finishes on B's database -> B and an alias of B MUST BOTH be refused!
+  #     Also verify a COMPLETED restore clears STARTED_IMAGE_IDS so clean A->B succeeds afterwards.
+  rm -f "$stub/u/tag."* "$stub/u/running_img."* "$stub/u/cell_state."* "$stub/u/state/move-desktop.env" "$stub/u/state/done-desktop.env"
+  printf 'TAMMA_ELSA_DESKTOP_IMAGE=ghcr.io/tam-ma/tamma-elsa:sha-m2a0001\n' > "$stub/u/.env"
+  rc=0; run_u op-m2-ab upgrade TARGET_IMAGE="ghcr.io/tam-ma/tamma-elsa:sha-m2b0002" STUB_UNHEALTHY=1 >/dev/null 2>&1 || rc=$?
+  [ "$rc" -ne 0 ] || fail "M2 setup: A->B should fail unhealthy"
+  # Start restore and abort BEFORE load (unclean stop after write_move_file has written NEW_IMAGE=A, before DB_STATE=restore).
+  rc=0; run_u op-m2-rest-abort restore RESTORE_MOVE_ID="op-m2-ab" STUB_UNCLEAN=1 >/dev/null 2>&1 || rc=$?
+  [ "$rc" -ne 0 ] || fail "M2 setup: aborted restore should exit non-zero"
+  grep -q '^MOVE_ACTION=restore$' "$stub/u/state/move-desktop.env" || fail "M2 setup: restore did not write MOVE_ACTION=restore"
+  grep -q '^NEW_IMAGE_ID=sha256:stub-sha-m2a0001$' "$stub/u/state/move-desktop.env" || fail "M2 setup: restore did not write A into NEW_IMAGE_ID"
+  # Now upgrade to C finishes on B's database!
+  out_m2c="$(run_u op-m2-c upgrade TARGET_IMAGE="ghcr.io/tam-ma/tamma-elsa:sha-m2c0003" 2>&1)" || fail "M2: upgrade C after aborted restore failed: $out_m2c"
+  grep -q '^POOL_MOVE_DONE action=upgrade pool=desktop tag=sha-m2c0003$' <<<"$out_m2c" || fail "M2: missing POOL_MOVE_DONE for C"
+  # Both B and alias of B MUST be refused!
+  : > "$stub/u/log"
+  rc=0; out_m2b="$(run_u op-m2-back-b upgrade TARGET_IMAGE="ghcr.io/tam-ma/tamma-elsa:sha-m2b0002" 2>&1)" || rc=$?
+  if [ "$rc" -eq 0 ] || ! grep -q "upgrade_to_prior_image" <<<"$out_m2b" || grep -qE '/offline|^compose stop ' "$stub/u/log"; then
+    fail "M2: interrupted B was forgotten after aborted restore + upgrade C! rc=$rc out=$out_m2b"
+  fi
+  : > "$stub/u/log"
+  rc=0; out_m2ba="$(run_u op-m2-back-ba upgrade TARGET_IMAGE="ghcr.io/tam-ma/tamma-elsa:sha-m2b-alias" \
+    STUB_ALIAS_TAG="sha-m2b-alias" STUB_ALIAS_TARGET_ID="sha256:stub-sha-m2b0002" 2>&1)" || rc=$?
+  if [ "$rc" -eq 0 ] || ! grep -q "upgrade_to_prior_image" <<<"$out_m2ba" || grep -qE '/offline|^compose stop ' "$stub/u/log"; then
+    fail "M2: alias of interrupted B was forgotten after aborted restore + upgrade C! rc=$rc out=$out_m2ba"
+  fi
+  # Completed restore clears STARTED_IMAGE_IDS so retrying the same target after a real restore still works.
+  rm -f "$stub/u/state/move-desktop.env" "$stub/u/state/done-desktop.env" "$stub/u/running_img."* "$stub/u/cell_state."*
+  printf 'TAMMA_ELSA_DESKTOP_IMAGE=ghcr.io/tam-ma/tamma-elsa:sha-m2a0001\n' > "$stub/u/.env"
+  rc=0; run_u op-m2-r1 upgrade TARGET_IMAGE="ghcr.io/tam-ma/tamma-elsa:sha-m2b0002" STUB_UNHEALTHY=1 >/dev/null 2>&1 || rc=$?
+  out_m2rf="$(run_u op-m2-rfin restore RESTORE_MOVE_ID="op-m2-r1" 2>&1)" || fail "M2: completed restore failed: $out_m2rf"
+  out_m2b2="$(run_u op-m2-b2 upgrade TARGET_IMAGE="ghcr.io/tam-ma/tamma-elsa:sha-m2b0002" 2>&1)" || fail "M2: clean A->B after completed restore failed: $out_m2b2"
+  grep -q '^POOL_MOVE_DONE action=upgrade pool=desktop tag=sha-m2b0002$' <<<"$out_m2b2" || fail "M2: missing POOL_MOVE_DONE after completed restore"
+  rm -f "$stub/u/state/move-desktop.env" "$stub/u/state/done-desktop.env" "$stub/u/running_img."* "$stub/u/cell_state."*
+  printf 'TAMMA_ELSA_DESKTOP_IMAGE=ghcr.io/tam-ma/tamma-elsa:sha-c9dc5e4\n' > "$stub/u/.env"
+
+  # M3: Failed DB lookup refuses closed (never fail-open), AND retry with CELLS_STARTED=no while
+  #     a backup/foreign session runs (or lookup fails) refuses BEFORE arming go_back (no cell restart / reopen!).
+  for fail_env in "STUB_DB_PS_FAILS=1" "STUB_DB_PS_EMPTY=1" "STUB_FOREIGN_DB_LOOKUP_FAILS=1"; do
+    : > "$stub/u/log"
+    rc=0; out_m3l="$(run_u op-m3-lookup upgrade TARGET_IMAGE="ghcr.io/tam-ma/tamma-elsa:sha-m3new01" PULL_TARGET=1 "$fail_env" 2>&1)" || rc=$?
+    if [ "$rc" -eq 0 ] || ! grep -q "backup_check_failed" <<<"$out_m3l" || grep -qE '^docker_pull |/offline' "$stub/u/log"; then
+      fail "M3 (${fail_env}): failed DB lookup did not fail closed before pull/close! rc=$rc out=$out_m3l"
+    fi
+  done
+  # Retry with CELLS_STARTED=no (both cells stopped, pool closed) while foreign backup runs: MUST NOT run go_back!
+  rm -f "$stub/u/m3.marker" "$stub/u/state/move-desktop.env"
+  ( run_u op-m3-kill upgrade TARGET_IMAGE="ghcr.io/tam-ma/tamma-elsa:sha-m3new02" \
+      TEST_KILL_AT=after_stop TEST_KILL_MARKER="$stub/u/m3.marker" >/dev/null 2>&1 ) &
+  m3_job=$!
+  for _ in $(seq 1 100); do [ -f "$stub/u/m3.marker" ] && break; sleep 0.1; done
+  m3_pid="$(pgrep -f "upgrade-cell-pool.sh upgrade $stub/u/docker-compose.cells.yml" | head -n1 || true)"
+  if [ -n "$m3_pid" ]; then pkill -9 -P "$m3_pid" 2>/dev/null || true; kill -9 "$m3_pid" 2>/dev/null || true; fi
+  wait "$m3_job" 2>/dev/null || true
+  for m3_retry_env in "STUB_FOREIGN_PG_DUMP=1:backup_in_progress" "STUB_FOREIGN_DB_LOOKUP_FAILS=1:backup_check_failed"; do
+    m3_ev="${m3_retry_env%%:*}" m3_code="${m3_retry_env#*:}"
+    : > "$stub/u/log"
+    rc=0; out_m3bk="$(STUB_RUN_ATTEMPT=2 run_u op-m3-kill upgrade TARGET_IMAGE="ghcr.io/tam-ma/tamma-elsa:sha-m3new02" \
+      "$m3_ev" 2>&1)" || rc=$?
+    if [ "$rc" -eq 0 ] || ! grep -q "$m3_code" <<<"$out_m3bk" \
+       || grep -q '^compose up ' "$stub/u/log" || grep -q 'is OPEN again' <<<"$out_m3bk" \
+       || [ "$(cat "$stub/u/status.desktop-cell-1")" != "offline" ]; then
+      fail "M3 (retry with ${m3_ev}): armed go_back or restarted cells! rc=$rc out=$out_m3bk log=$(cat "$stub/u/log")"
+    fi
+  done
+  rm -f "$stub/u/state/move-desktop.env" "$stub/u/cell_state."* "$stub/u/running_img."*
+  echo "active" > "$stub/u/status.desktop-cell-1"; echo "active" > "$stub/u/status.desktop-cell-2"
+
+  # M4: Done file: ONLY "does not exist" counts as no record. Directory, dangling symlink,
+  #     unreadable file, malformed image ID, and malformed prior ID list MUST refuse BEFORE
+  #     staging and pull — ALSO on reset_empty!
+  m4_check_done_refused() {
+    local label="$1" act="$2"
+    : > "$stub/u/log"
+    local m4_rc=0 m4_out=""
+    m4_out="$(run_u "op-m4-${label}-${act}" "$act" TARGET_IMAGE="ghcr.io/tam-ma/tamma-elsa:sha-m4new01" PULL_TARGET=1 2>&1)" || m4_rc=$?
+    if [ "$m4_rc" -eq 0 ] || ! grep -q "done_file_unreadable" <<<"$m4_out" || grep -qE '^docker_pull |/offline' "$stub/u/log"; then
+      fail "M4 (${label}, ${act}): was not refused before pull/close! rc=$m4_rc out=$m4_out"
+    fi
+  }
+  for m4_act in upgrade reset_empty; do
+    # (a) directory
+    rm -rf "$stub/u/state/done-desktop.env" && mkdir -p "$stub/u/state/done-desktop.env"
+    m4_check_done_refused "dir" "$m4_act"
+    rmdir "$stub/u/state/done-desktop.env"
+    # (b) dangling symlink
+    ln -s "$stub/u/state/does-not-exist-target" "$stub/u/state/done-desktop.env"
+    m4_check_done_refused "dangling-link" "$m4_act"
+    rm -f "$stub/u/state/done-desktop.env"
+    # (c) unreadable file (when non-root)
+    if [ "$(id -u)" -ne 0 ]; then
+      printf 'OP_ID=x\n' > "$stub/u/state/done-desktop.env" && chmod 000 "$stub/u/state/done-desktop.env"
+      m4_check_done_refused "unreadable" "$m4_act"
+      chmod 600 "$stub/u/state/done-desktop.env" && rm -f "$stub/u/state/done-desktop.env"
+    fi
+    # (d) malformed OLD_IMAGE_ID
+    cat > "$stub/u/state/done-desktop.env" <<'BADID'
+OP_ID=op-bad-1
+MOVE_ID=op-bad-1
+MOVE_ACTION=upgrade
+OLD_IMAGE=ghcr.io/tam-ma/tamma-elsa:sha-c9dc5e4
+OLD_IMAGE_ID=sha256:1234
+OLD_IMAGE_DIGEST=''
+NEW_IMAGE=ghcr.io/tam-ma/tamma-elsa:sha-m4new01
+NEW_IMAGE_ID=sha256:stub-sha-m4new01
+PRIOR_IMAGE_IDS=''
+OLD_RESUME=''
+NEW_RESUME=true
+BACKUP_FILE=''
+BACKUP_SHA256=''
+PHASE=reopening
+DB_STATE=''
+CLOSED_AT=1700000000
+CELLS_STARTED=yes
+BADID
+    m4_check_done_refused "bad-id" "$m4_act"
+    # (e) malformed PRIOR_IMAGE_IDS list
+    sed -i.bak 's/^OLD_IMAGE_ID=.*/OLD_IMAGE_ID=sha256:stub-image-id/; s/^PRIOR_IMAGE_IDS=.*/PRIOR_IMAGE_IDS=sha256:stub-image-id,,bad-entry/' "$stub/u/state/done-desktop.env"
+    rm -f "$stub/u/state/done-desktop.env.bak"
+    m4_check_done_refused "bad-list" "$m4_act"
+    rm -f "$stub/u/state/done-desktop.env"
+  done
+
+  # M5: backup-restore-test.yml picks the newest COMPLETE backup (manifest.json) before downloading dumps.
+  python3 - .github/workflows/backup-restore-test.yml <<'PY' || fail "M5: backup-restore-test.yml does not select day by manifest.json"
+import sys
+src = open(sys.argv[1]).read()
+m_pos = src.find('for d in "${days[@]}"; do')
+assert m_pos != -1, "days loop not found"
+loop_chunk = src[m_pos:m_pos + 600]
+assert 'get "$d" manifest.json' in loop_chunk, "days loop does not check manifest.json first"
+assert 'elsa-desktop.pgdump.gz.age' not in loop_chunk.split("done", 1)[0], "days loop still picks day by elsa-desktop dump"
+PY
+
+  # M6: deploy-hetzner.yml normal deploy waits bounded up to 15m (900s) with true backup/move message;
+  #     upgrade-cell-pool.sh keeps non-blocking flock -n 9.
+  grep -q 'flock -w 900 9' "$wf" || fail "M6: deploy-hetzner.yml missing 15m bounded flock -w 900"
+  grep -q 'flock -w "\$DEPLOY_LOCK_REM" 9' "$wf" || fail "M6: deploy-hetzner.yml REMOTE_DEPLOY missing bounded wait"
+  grep -q 'Another deploy, backup, or cell move is still running' "$wf" || fail "M6: deploy-hetzner.yml missing true backup/move lock message"
+  grep -q '^flock -n 9 ' "$upgrade" || fail "M6: upgrade-cell-pool.sh must keep non-blocking flock -n 9"
+
+  # M7: detect_cells_state checks every container ID and names mixed states as "mixed".
+  : > "$stub/u/log"
+  rc=0; out_m7a="$(run_u op-m7-mixed upgrade TARGET_IMAGE="ghcr.io/tam-ma/tamma-elsa:sha-m7new01" \
+    STUB_UNHEALTHY=1 STUB_CUSTOM_CELL_STATE="paused true" STUB_CUSTOM_CELL_STATE_CELL1_ONLY=1 2>&1)" || rc=$?
+  if [ "$rc" -eq 0 ] || ! grep -q 'cells=mixed ' <<<"$out_m7a"; then
+    fail "M7 (1 paused + 1 stopped): expected cells=mixed, got: $out_m7a"
+  fi
+  rm -f "$stub/u/state/move-desktop.env" "$stub/u/cell_state."* "$stub/u/running_img."*
+  echo "active" > "$stub/u/status.desktop-cell-1"; echo "active" > "$stub/u/status.desktop-cell-2"
+  # M7b: 1st container of desktop-cell-1 stopped, 2nd container running (with CELLS_STARTED=yes, no GO_BACK_UNCONFIRMED) -> cells=mixed!
+  cat > "$stub/u/state/move-desktop.env" <<'M7MV'
+OP_ID=op-m7-extra
+MOVE_ID=op-m7-extra
+MOVE_ACTION=upgrade
+OLD_IMAGE=ghcr.io/tam-ma/tamma-elsa:sha-c9dc5e4
+OLD_IMAGE_ID=sha256:stub-image-id
+OLD_IMAGE_DIGEST=''
+NEW_IMAGE=ghcr.io/tam-ma/tamma-elsa:sha-m7new02
+NEW_IMAGE_ID=sha256:stub-sha-m7new02
+PRIOR_IMAGE_IDS=''
+STARTED_IMAGE_IDS=sha256:stub-sha-m7new02
+OLD_RESUME=''
+NEW_RESUME=true
+BACKUP_FILE=''
+BACKUP_SHA256=''
+PHASE=reopening
+DB_STATE=''
+CLOSED_AT=1700000000
+CELLS_STARTED=yes
+M7MV
+  echo "exited false" > "$stub/u/cell_state.desktop-cell-1"
+  echo "exited false" > "$stub/u/cell_state.desktop-cell-2"
+  : > "$stub/u/log"
+  rc=0; out_m7b="$(run_u op-m7-extra2 upgrade TARGET_IMAGE="ghcr.io/tam-ma/tamma-elsa:sha-m7new02" \
+    STUB_UNHEALTHY=1 STUB_SECOND_CID_RUNNING=desktop-cell-1 STUB_SECOND_CID_LATE=1 2>&1)" || rc=$?
+  if [ "$rc" -eq 0 ] || ! grep -q 'cells=mixed ' <<<"$out_m7b"; then
+    fail "M7 (stopped + extra running container): expected cells=mixed, got: $out_m7b"
+  fi
+  rm -f "$stub/u/state/move-desktop.env" "$stub/u/cell_state."* "$stub/u/running_img."*
+  echo "active" > "$stub/u/status.desktop-cell-1"; echo "active" > "$stub/u/status.desktop-cell-2"
+
+  # M8: rehearse.sh reads the full decompressed Redis RDB stream to EOF (no gunzip | head -c under pipefail).
+  if grep -qE 'gunzip -c \| head -c' "$rehearse"; then
+    fail "M8: rehearse.sh still pipes gunzip -c into head -c under pipefail"
+  fi
+  grep -q 'sys\.stdin\.buffer\.read()' "$rehearse" || fail "M8: rehearse.sh does not read full Redis RDB stream to EOF"
 fi
 
 if [ "$failures" -gt 0 ]; then echo "test-upgrade-cell-pool.sh: $failures failure(s)" >&2; exit 1; fi
