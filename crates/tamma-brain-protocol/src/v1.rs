@@ -2924,71 +2924,13 @@ pub struct StepReceipt {
     /// Of a `file_issue` step, with `action_outcome: done`: the issue the
     /// client filed or used again. The cell never refuses over it, so a
     /// value it could not use counts as missing, which means "not filed".
-    /// The issue's address is not read and never sent on.
+    /// The issue's address is not kept and never sent on.
     #[serde(
         default,
         deserialize_with = "filed_issue_or_missing",
         skip_serializing_if = "Option::is_none"
     )]
     pub filed_issue: Option<FiledIssue>,
-    /// Names of the receipt's fields the gateway does not know. It does not
-    /// pass them on, and logs the names; nothing of their values is kept.
-    #[serde(flatten, skip_serializing)]
-    #[schemars(skip)]
-    pub left_out: LeftOutFields,
-}
-
-/// The names of fields that were not read ([`StepReceipt::left_out`]): at most
-/// [`LeftOutFields::MAX`], and `(other)` for one that is not a plain field name,
-/// since a name comes from the client and goes to the log.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct LeftOutFields(std::collections::BTreeSet<String>);
-
-impl LeftOutFields {
-    pub const MAX: usize = 16;
-    const MAX_NAME: usize = 40;
-
-    pub fn names(&self) -> impl Iterator<Item = &str> {
-        self.0.iter().map(String::as_str)
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.0.is_empty()
-    }
-
-    fn add(&mut self, name: &str) {
-        let plain = (1..=Self::MAX_NAME).contains(&name.len())
-            && name
-                .bytes()
-                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_');
-        if self.0.len() < Self::MAX {
-            self.0
-                .insert(if plain { name } else { "(other)" }.to_owned());
-        }
-    }
-}
-
-impl<'de> Deserialize<'de> for LeftOutFields {
-    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
-        struct Names;
-        impl<'de> serde::de::Visitor<'de> for Names {
-            type Value = LeftOutFields;
-            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-                f.write_str("fields")
-            }
-            fn visit_map<A: serde::de::MapAccess<'de>>(
-                self,
-                mut map: A,
-            ) -> Result<LeftOutFields, A::Error> {
-                let mut names = LeftOutFields::default();
-                while let Some((name, _)) = map.next_entry::<String, serde::de::IgnoredAny>()? {
-                    names.add(&name);
-                }
-                Ok(names)
-            }
-        }
-        d.deserialize_map(Names)
-    }
 }
 
 /// The issue of a `file_issue` step ([`StepReceipt::filed_issue`]).
@@ -3017,8 +2959,12 @@ pub enum IssueDocLocation {
 fn filed_issue_or_missing<'de, D: serde::Deserializer<'de>>(
     d: D,
 ) -> Result<Option<FiledIssue>, D::Error> {
-    let filed = FiledIssue::deserialize(serde_json::Value::deserialize(d)?).ok();
-    Ok(filed.filter(|f| f.number > 0))
+    let v = serde_json::Value::deserialize(d)?;
+    // The derived reader also takes a list, and a place written as an object.
+    if !v.is_object() || !v["doc_location"].is_string() {
+        return Ok(None);
+    }
+    Ok(FiledIssue::deserialize(v).ok().filter(|f| f.number > 0))
 }
 
 impl StepReceipt {

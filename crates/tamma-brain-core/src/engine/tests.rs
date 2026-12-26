@@ -52,7 +52,6 @@ fn ok(kinds: &[DocumentKind]) -> StepReceipt {
         dispute: None,
         verification: None,
         filed_issue: None,
-        left_out: Default::default(),
         assumptions: None,
         acceptance: None,
         review_issues: None,
@@ -101,7 +100,6 @@ fn failed() -> StepReceipt {
         dispute: None,
         verification: None,
         filed_issue: None,
-        left_out: Default::default(),
         assumptions: None,
         acceptance: None,
         review_issues: None,
@@ -2569,7 +2567,6 @@ fn lite_triage_runs_end_to_end_with_canonical_roles_clarity_routing_and_labels()
         dispute: None,
         verification: None,
         filed_issue: None,
-        left_out: Default::default(),
     };
 
     // 1. Ambiguous path -> ambiguity.ask -> AwaitHuman(clarifying_questions) -> answer -> fold -> draft -> labels -> unmark -> complete.

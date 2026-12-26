@@ -838,9 +838,9 @@ the gateway (an engine 19 cell sends no `assumptions` and ignores a key it does 
   the cell from any client, and the cell judges them. Their text is never logged
   (`tests/refusal_logs.rs`).
 * `filed_issue` on a receipt goes to the cell with its number, `reused` and `doc_location`. A value
-  the cell could not use counts as missing ("not filed"). The issue's `url` is not read or sent on
-  (`tests/filed_issue.rs` in `tamma-brain-protocol`). A field of a receipt the
-  gateway does not know (such as `settle`) is not passed on; the gateway logs its name, never its value.
+  the cell could not use counts as missing ("not filed"). The issue's `url` is not kept or sent on
+  (`tests/filed_issue.rs` in `tamma-brain-protocol`). Only recognized receipt fields are forwarded;
+  the gateway logs sanitized names of the others, never their values.
 * When a request ends a dispute, the cell answers a resume with the run's next step
   (`moved_by_resume`), not with the wait or step it was at.
 * A child at `refusal_flow` is one of the two flows, with codes the gateway knows as inputs

@@ -1238,6 +1238,15 @@ fn note_heads(
     Ok(st.backend.note_heads(&resp.run_token, children)?)
 }
 
+/// The request as a gateway without `filed_issue` read it, so that the same
+/// request finds the answer that one stored.
+fn without_filed_issue(req: &NextStepRequest) -> Option<NextStepRequest> {
+    req.receipt.filed_issue?;
+    let mut earlier = req.clone();
+    earlier.receipt.filed_issue = None;
+    Some(earlier)
+}
+
 async fn next_step(
     State(st): State<AppState>,
     auth: WaitAuthed,
@@ -1278,7 +1287,16 @@ async fn next_step(
         op: Op::NextStep,
     };
     let fp = request_fingerprint(&encode(&req)?, opted_in);
-    let cached = st.idem.lookup(&key, &fp, now);
+    let mut cached = st.idem.lookup(&key, &fp, now);
+    if matches!(cached, IdemOutcome::Conflict) {
+        if let Some(earlier) = without_filed_issue(&req) {
+            let fp = request_fingerprint(&encode(&earlier)?, opted_in);
+            cached = match st.idem.lookup(&key, &fp, now) {
+                IdemOutcome::Hit(body) => IdemOutcome::Hit(body),
+                _ => IdemOutcome::Conflict,
+            };
+        }
+    }
     if let IdemOutcome::Hit(body) = cached {
         st.metrics.idempotent_replay();
         return deliver(body, true, &workflow_id, &declared, opted_in);
@@ -1318,13 +1336,6 @@ async fn next_step(
         }
         signal(&st, &seat, Signal::OutOfOrder, now)?;
         return Err(CoreError::StaleStep.into());
-    }
-    if !req.receipt.left_out.is_empty() {
-        tracing::warn!(
-            step_seq = req.step_seq,
-            fields = req.receipt.left_out.names().collect::<Vec<_>>().join(","),
-            "a receipt has fields the gateway does not know; left out"
-        );
     }
     let need = claims
         .cell_id

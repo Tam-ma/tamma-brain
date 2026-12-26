@@ -19354,6 +19354,39 @@ async fn a_second_client_with_a_different_receipt_gets_a_conflict() {
     assert_eq!(same.raw, first.raw);
 }
 
+/// The same request finds the answer stored for it when `filed_issue` was not
+/// read yet; another filing for an answered step is a conflict.
+#[tokio::test]
+async fn a_filed_issue_finds_the_answer_stored_without_it() {
+    let t = topology(&["desktop-cell-1"], &["saas-cell-1"]).await;
+    let c =
+        t.h.client_on("tenant-fi", "seat-fi", CellPool::Desktop)
+            .await;
+    let filed = |number: u32| {
+        let mut r = receipt(&["plan"]);
+        r["filed_issue"] = json!({"number": number, "reused": false, "doc_location": "wiki"});
+        r
+    };
+    for (stored, sent, status) in [
+        (receipt(&["plan"]), filed(41), StatusCode::OK),
+        (filed(41), filed(41), StatusCode::OK),
+        (filed(41), filed(42), StatusCode::CONFLICT),
+        (filed(41), receipt(&["plan"]), StatusCode::CONFLICT),
+    ] {
+        let start = c.start_v2("single-issue-cycle").await;
+        let cur = Cursor::from_start(&start);
+        let first = c
+            .next(&cur.run_token, cur.step_seq, &cur.stage, stored)
+            .await;
+        assert_eq!(first.status, StatusCode::OK, "{}", first.body);
+        let hits = t.desktop[0].hit_count();
+        let again = c.next(&cur.run_token, cur.step_seq, &cur.stage, sent).await;
+        assert_eq!(again.status, status, "{}", again.body);
+        assert_eq!(again.raw == first.raw, status == StatusCode::OK);
+        assert_eq!(t.desktop[0].hit_count(), hits, "not asked of the cell");
+    }
+}
+
 /// Every answer the gateway writes reads back as a next-step answer, so
 /// none is refused for being unreadable: a step with a prompt, a whole
 /// number in a call's params and `read_only`, and a spawn whose child's

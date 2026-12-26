@@ -14,8 +14,10 @@ pub mod refusal;
 pub mod repo_hygiene;
 pub mod schema;
 pub mod triage;
+pub mod unread_fields;
 pub mod v1;
 
 pub use json_keys::{refuse_duplicate_keys, ERROR_DUPLICATE_KEY, ERROR_INVALID_JSON};
 pub use refusal::*;
+pub use unread_fields::unread_receipt_fields;
 pub use v1::*;

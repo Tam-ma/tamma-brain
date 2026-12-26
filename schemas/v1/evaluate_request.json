@@ -877,7 +877,7 @@
           ]
         },
         "filed_issue": {
-          "description": "Of a `file_issue` step, with `action_outcome: done`: the issue the client filed or used again. The cell never refuses over it, so a value it could not use counts as missing, which means \"not filed\". The issue's address is not read and never sent on.",
+          "description": "Of a `file_issue` step, with `action_outcome: done`: the issue the client filed or used again. The cell never refuses over it, so a value it could not use counts as missing, which means \"not filed\". The issue's address is not kept and never sent on.",
           "anyOf": [
             {
               "$ref": "#/definitions/FiledIssue"
