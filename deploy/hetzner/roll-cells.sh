@@ -68,17 +68,38 @@ stop_timeout="${CELL_STOP_TIMEOUT:-60}"
 wait_timeout="${CELL_WAIT_TIMEOUT:-240}"
 roll_budget="${CELL_ROLL_BUDGET:-900}"
 retry_sleep="${CELL_WAIT_RETRY_SLEEP:-10}"
+cmd_timeout="${CELL_CMD_TIMEOUT:-30}"
 [[ "$stop_timeout" =~ ^[1-9][0-9]{0,2}$ ]] || stop_timeout=60
 [[ "$wait_timeout" =~ ^[1-9][0-9]{0,2}$ ]] || wait_timeout=240
 [[ "$roll_budget" =~ ^[1-9][0-9]{0,3}$ ]] || roll_budget=900
 [[ "$retry_sleep" =~ ^[1-9][0-9]{0,2}$ ]] || retry_sleep=10
+[[ "$cmd_timeout" =~ ^[1-9][0-9]{0,2}$ ]] || cmd_timeout=30
 flows_on="${CELL_FLOWS_ON:-}"
+
+# Bounded call helper: ends with SIGTERM after <secs> and SIGKILL 10s later.
+# Commands that change cells pass --keep-lock to keep FD 9; read-only calls close FD 9.
+run_bounded() {
+  local keep_lock=0 do_exec=0 secs
+  while [ "$#" -gt 0 ]; do
+    case "$1" in
+      --keep-lock) keep_lock=1; shift ;;
+      --exec) do_exec=1; shift ;;
+      *) break ;;
+    esac
+  done
+  secs="$1"; shift
+  if [ "$keep_lock" -eq 1 ]; then
+    if [ "$do_exec" -eq 1 ]; then exec timeout -k 10 "$secs" "$@"; else timeout -k 10 "$secs" "$@"; fi
+  else
+    if [ "$do_exec" -eq 1 ]; then exec timeout -k 10 "$secs" "$@" 9>&-; else timeout -k 10 "$secs" "$@" 9>&-; fi
+  fi
+}
 
 # Require Docker Compose >= 2.24.0 (for `up -t` stop timeout and optional
 # `env_file` with `required: false`).
 check_compose_version() {
   local raw ver major minor
-  if ! raw="$(docker compose version --short </dev/null 2>/dev/null)"; then
+  if ! raw="$(run_bounded "$cmd_timeout" docker compose version --short </dev/null 2>/dev/null)"; then
     echo "::error title=Docker Compose version::Could not read Docker Compose version (need >= 2.24.0)."
     exit 1
   fi
@@ -124,7 +145,7 @@ pool_reads_store() {
 cell_cid() {
   local out rc=0
   CELL_CID=""
-  out="$(docker compose -f "$compose_file" "${profiles[@]+"${profiles[@]}"}" ps -a -q "$1" </dev/null 2>/dev/null)" || rc=$?
+  out="$(run_bounded "$cmd_timeout" docker compose -f "$compose_file" "${profiles[@]+"${profiles[@]}"}" ps -a -q "$1" </dev/null 2>/dev/null)" || rc=$?
   if [ "$rc" -ne 0 ]; then
     return 1
   fi
@@ -139,7 +160,7 @@ cell_state() {
   CELL_STATE=""
   [ -n "$cid" ] || return 0
   err_file="$(mktemp)"
-  out="$(docker inspect --format '{{.State.Status}} {{if .State.Health}}{{.State.Health.Status}}{{else}}none{{end}} {{.State.StartedAt}}' "$cid" </dev/null 2>"$err_file")" || rc=$?
+  out="$(run_bounded "$cmd_timeout" docker inspect --format '{{.State.Status}} {{if .State.Health}}{{.State.Health.Status}}{{else}}none{{end}} {{.State.StartedAt}}' "$cid" </dev/null 2>"$err_file")" || rc=$?
   err_msg="$(cat "$err_file" 2>/dev/null || true)"
   rm -f "$err_file"
   if [ "$rc" -ne 0 ]; then
@@ -178,8 +199,8 @@ events_pid=""
 # history by the time the new cell is healthy.
 watch_events() {
   events_file="$(mktemp)"
-  docker events --since "$2" --filter "type=container" --filter "container=$1" \
-    --format "$stop_event_format" </dev/null >"$events_file" 2>/dev/null 9>&- &
+  ( run_bounded --exec "$((stop_timeout + wait_timeout + 120))" docker events --since "$2" --filter "type=container" --filter "container=$1" \
+    --format "$stop_event_format" ) </dev/null >"$events_file" 2>/dev/null 9>&- &
   events_pid=$!
 }
 
@@ -203,7 +224,7 @@ check_stopped_cleanly() {
   local cell="$1" old_cid="$2" since_ts="$3" until_ts ev_out="$WATCHED_EVENTS" ev_rc=0
   if ! grep -qE '^die( |$)' <<<"$ev_out"; then
     until_ts=$(( $(date +%s) + 1 ))
-    ev_out="$(docker events --since "$since_ts" --until "$until_ts" \
+    ev_out="$(run_bounded "$cmd_timeout" docker events --since "$since_ts" --until "$until_ts" \
       --filter "type=container" --filter "container=$old_cid" \
       --format "$stop_event_format" </dev/null 2>/dev/null)" || ev_rc=$?
   fi
@@ -265,7 +286,7 @@ roll_one_cell() {
     [ "$rem" -gt 0 ] || break
     wt="$rem"
     [ "$wt" -le "$wait_timeout" ] || wt="$wait_timeout"
-    if docker compose -f "$compose_file" "${profiles[@]+"${profiles[@]}"}" \
+    if run_bounded --keep-lock "$((stop_timeout + wt + 60))" docker compose -f "$compose_file" "${profiles[@]+"${profiles[@]}"}" \
          up --pull never -d -t "$stop_timeout" --wait --wait-timeout "$wt" "$cell" </dev/null; then
       # Exit 0 isn't proof: Compose 2.29.2 also returns it on one timeout path.
       health_rc=0

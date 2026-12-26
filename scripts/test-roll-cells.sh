@@ -35,6 +35,38 @@ cat > "$stub/bin/sleep" <<'STUB'
 printf 'sleep %s\n' "$*" >> "$STUB_DIR/events"
 STUB
 
+if ! command -v timeout >/dev/null 2>&1; then
+cat > "$stub/bin/timeout" <<'STUB'
+#!/usr/bin/env bash
+kill_after=""
+if [ "${1:-}" = "-k" ]; then kill_after="$2"; shift 2; fi
+secs="$1"; shift
+exec python3 -c '
+import os, signal, subprocess, sys
+secs = float(sys.argv[1])
+kill_after = float(sys.argv[2])
+p = subprocess.Popen(sys.argv[3:], start_new_session=True, close_fds=False)
+def fwd(signum, _frame):
+    try: os.killpg(p.pid, signum)
+    except OSError: pass
+for s in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
+    signal.signal(s, fwd)
+try:
+    sys.exit(p.wait(timeout=secs))
+except subprocess.TimeoutExpired:
+    try: os.killpg(p.pid, signal.SIGTERM)
+    except OSError: pass
+    try: p.wait(timeout=max(kill_after, 0.2))
+    except subprocess.TimeoutExpired:
+        try: os.killpg(p.pid, signal.SIGKILL)
+        except OSError: pass
+        p.wait()
+    sys.exit(124)
+' "$secs" "${kill_after:-0}" "$@"
+STUB
+chmod +x "$stub/bin/timeout"
+fi
+
 # Stub docker supporting:
 #   compose version --short
 #   compose -f <file> [--profile ...] ps -a -q <svc>
@@ -108,7 +140,9 @@ if [ "${1:-}" = "inspect" ]; then
   svc="${cid#cid-}"
   svc="${svc%-v*}"
   ifail="$(read_state "inspect-fail.$svc" "0")"
-  if [ "$ifail" = "daemon" ]; then
+  if [ "$ifail" = "hang" ]; then
+    exec /bin/sleep 6
+  elif [ "$ifail" = "daemon" ]; then
     echo "Cannot connect to the Docker daemon" >&2
     exit 1
   elif [ "$ifail" = "missing" ]; then
@@ -475,6 +509,15 @@ reset_stub
 run_roll 2 "$stub/docker-compose.cells.yml" -- 'desktop-cell-1;rm=desktop'
 [ ! -s "$stub/events" ] || fail "called docker for invalid service name"
 
+# 12b. Bounded calls: hanging docker inspect is cut short by timeout -k helper.
+grep -q '^run_bounded()' "$script" || fail "roll-cells.sh missing run_bounded helper"
+reset_stub
+printf 'hang' > "$stub/state/inspect-fail.desktop-cell-1"
+t_hang=$SECONDS
+CELL_CMD_TIMEOUT=1 run_roll 1 "$stub/docker-compose.cells.yml" -- desktop-cell-1=desktop
+hang_elapsed=$((SECONDS - t_hang))
+[ "$hang_elapsed" -lt 5 ] || fail "hanging docker inspect took ${hang_elapsed}s (unbounded)"
+
 # 13. Compose file omits stop_grace_period in this PR (with comment explaining why),
 #     and gateway has no depends_on (so `up ... gateway` never pulls in cells).
 if grep -qE '^[[:space:]]*stop_grace_period:' "$compose_repo"; then
@@ -512,7 +555,7 @@ elif [ -z "$orphan_line" ] || [ "$roll_line" -ge "$orphan_line" ]; then
 fi
 grep -qE 'up -d --remove-orphans --wait --wait-timeout [0-9]+ gateway$' "$wf" \
   || fail "$wf final --remove-orphans must target gateway without --no-deps"
-job_min="$(sed -nE 's/^    timeout-minutes: ([0-9]+)$/\1/p' "$wf" | head -n1)"
+job_min="$(sed -nE 's/^    timeout-minutes: ([0-9]+)$/\1/p; s/^    timeout-minutes: \$\{\{.*\|\| ([0-9]+) \}\}$/\1/p' "$wf" | head -n1)"
 [ -n "$job_min" ] && [ "$job_min" -ge 25 ] || fail "$wf job timeout-minutes ($job_min) too small for roll budget + post-checks"
 grep -qi 'Elsa upgrade' "$wf" || fail "$wf missing comment about the later Elsa upgrade"
 grep -qi 'Elsa upgrade' "$script" || fail "$script missing comment about the later Elsa upgrade"

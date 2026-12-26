@@ -495,34 +495,175 @@ impl Transport for Http {
 // Seat client
 // ---------------------------------------------------------------------------
 
-/// An answer's body. The contract's output is public, and an answer can hold a
-/// run token or a step's text: printed, a body names only its error code (or
-/// the names of its fields), never a value. The one body printed in full is
-/// the refusal `deploy/lite/contract-retry.sh` waits out.
 #[derive(Clone, PartialEq)]
-pub struct Body(pub Value);
+enum BodyInner {
+    Null,
+    Bool(bool),
+    Number(serde_json::Number),
+    String(String),
+    Array(Vec<Body>),
+    Object(std::collections::BTreeMap<String, Body>),
+}
+
+/// An answer's body (or any indexed field of it). The contract's output is
+/// public, and an answer can hold a run token, run id, or step text: printed,
+/// a body names only its error code (or the names of its fields), never a
+/// value. The one body printed in full is the refusal
+/// `deploy/lite/contract-retry.sh` waits out.
+#[derive(Clone, PartialEq)]
+pub struct Body(BodyInner);
+
+static NULL_BODY: Body = Body(BodyInner::Null);
 
 pub const EDGE_LAG: &str = r#"{"code":"unauthorized","message":"unauthorized: invalid bearer"}"#;
 
+impl Body {
+    pub fn from_value(v: Value) -> Self {
+        match v {
+            Value::Null => Self(BodyInner::Null),
+            Value::Bool(b) => Self(BodyInner::Bool(b)),
+            Value::Number(n) => Self(BodyInner::Number(n)),
+            Value::String(s) => Self(BodyInner::String(s)),
+            Value::Array(a) => Self(BodyInner::Array(
+                a.into_iter().map(Self::from_value).collect(),
+            )),
+            Value::Object(m) => Self(BodyInner::Object(
+                m.into_iter()
+                    .map(|(k, v)| (k, Self::from_value(v)))
+                    .collect(),
+            )),
+        }
+    }
+
+    pub fn to_value(&self) -> Value {
+        match &self.0 {
+            BodyInner::Null => Value::Null,
+            BodyInner::Bool(b) => Value::Bool(*b),
+            BodyInner::Number(n) => Value::Number(n.clone()),
+            BodyInner::String(s) => Value::String(s.clone()),
+            BodyInner::Array(a) => Value::Array(a.iter().map(Self::to_value).collect()),
+            BodyInner::Object(m) => {
+                let mut out = serde_json::Map::with_capacity(m.len());
+                for (k, v) in m {
+                    out.insert(k.clone(), v.to_value());
+                }
+                Value::Object(out)
+            }
+        }
+    }
+
+    pub fn as_str(&self) -> Option<&str> {
+        match &self.0 {
+            BodyInner::String(s) => Some(s.as_str()),
+            _ => None,
+        }
+    }
+
+    pub fn as_u64(&self) -> Option<u64> {
+        match &self.0 {
+            BodyInner::Number(n) => n.as_u64(),
+            _ => None,
+        }
+    }
+
+    pub fn as_i64(&self) -> Option<i64> {
+        match &self.0 {
+            BodyInner::Number(n) => n.as_i64(),
+            _ => None,
+        }
+    }
+
+    pub fn as_bool(&self) -> Option<bool> {
+        match &self.0 {
+            BodyInner::Bool(b) => Some(*b),
+            _ => None,
+        }
+    }
+
+    pub fn as_array(&self) -> Option<&[Body]> {
+        match &self.0 {
+            BodyInner::Array(a) => Some(a.as_slice()),
+            _ => None,
+        }
+    }
+
+    pub fn as_object(&self) -> Option<&std::collections::BTreeMap<String, Body>> {
+        match &self.0 {
+            BodyInner::Object(m) => Some(m),
+            _ => None,
+        }
+    }
+
+    pub fn get(&self, key: &str) -> Option<&Body> {
+        self.as_object().and_then(|m| m.get(key))
+    }
+
+    pub fn is_null(&self) -> bool {
+        matches!(self.0, BodyInner::Null)
+    }
+
+    pub fn is_string(&self) -> bool {
+        matches!(self.0, BodyInner::String(_))
+    }
+
+    pub fn is_array(&self) -> bool {
+        matches!(self.0, BodyInner::Array(_))
+    }
+
+    pub fn is_object(&self) -> bool {
+        matches!(self.0, BodyInner::Object(_))
+    }
+}
+
+impl From<Value> for Body {
+    fn from(v: Value) -> Self {
+        Self::from_value(v)
+    }
+}
+
+impl serde::Serialize for Body {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        self.to_value().serialize(serializer)
+    }
+}
+
+impl std::ops::Index<&str> for Body {
+    type Output = Body;
+    fn index(&self, key: &str) -> &Body {
+        self.get(key).unwrap_or(&NULL_BODY)
+    }
+}
+
+impl std::ops::Index<usize> for Body {
+    type Output = Body;
+    fn index(&self, idx: usize) -> &Body {
+        self.as_array()
+            .and_then(|a| a.get(idx))
+            .unwrap_or(&NULL_BODY)
+    }
+}
+
 impl std::fmt::Display for Body {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let text = self.0.to_string();
-        if text == EDGE_LAG {
-            return f.write_str(&text);
-        }
-        let plain = |s: &str| {
-            s.len() <= 64
-                && s.chars()
-                    .all(|c| c.is_ascii_alphanumeric() || "._-".contains(c))
-        };
-        match (self.0["code"].as_str(), self.0.as_object()) {
-            (Some(code), _) if plain(code) => write!(f, "code {code}"),
-            (_, Some(o)) => {
-                let names: Vec<_> = o.keys().filter(|k| plain(k)).collect();
-                write!(f, "a body with {names:?}")
+        if let BodyInner::Object(o) = &self.0 {
+            let text = self.to_value().to_string();
+            if text == EDGE_LAG {
+                return f.write_str(&text);
             }
-            _ => f.write_str("a body that is not an object"),
+            let plain = |s: &str| {
+                s.len() <= 64
+                    && s.chars()
+                        .all(|c| c.is_ascii_alphanumeric() || "._-".contains(c))
+            };
+            if let Some(code) = o.get("code").and_then(Body::as_str) {
+                if plain(code) {
+                    return write!(f, "code {code}");
+                }
+            }
+            let names: Vec<_> = o.keys().filter(|k| plain(k)).collect();
+            return write!(f, "a body with {names:?}");
         }
+        f.write_str("a body that is not an object")
     }
 }
 
@@ -534,14 +675,61 @@ impl std::fmt::Debug for Body {
 
 impl PartialEq<Value> for Body {
     fn eq(&self, other: &Value) -> bool {
-        self.0 == *other
+        self.to_value() == *other
     }
 }
 
-impl std::ops::Deref for Body {
-    type Target = Value;
-    fn deref(&self) -> &Value {
-        &self.0
+impl PartialEq<Body> for Value {
+    fn eq(&self, other: &Body) -> bool {
+        *self == other.to_value()
+    }
+}
+
+impl PartialEq<&str> for Body {
+    fn eq(&self, other: &&str) -> bool {
+        self.as_str() == Some(*other)
+    }
+}
+
+impl PartialEq<str> for Body {
+    fn eq(&self, other: &str) -> bool {
+        self.as_str() == Some(other)
+    }
+}
+
+impl PartialEq<String> for Body {
+    fn eq(&self, other: &String) -> bool {
+        self.as_str() == Some(other.as_str())
+    }
+}
+
+impl PartialEq<bool> for Body {
+    fn eq(&self, other: &bool) -> bool {
+        self.as_bool() == Some(*other)
+    }
+}
+
+impl PartialEq<u64> for Body {
+    fn eq(&self, other: &u64) -> bool {
+        self.as_u64() == Some(*other)
+    }
+}
+
+impl PartialEq<i64> for Body {
+    fn eq(&self, other: &i64) -> bool {
+        self.as_i64() == Some(*other)
+    }
+}
+
+impl PartialEq<usize> for Body {
+    fn eq(&self, other: &usize) -> bool {
+        self.as_u64() == Some(*other as u64)
+    }
+}
+
+impl PartialEq<i32> for Body {
+    fn eq(&self, other: &i32) -> bool {
+        self.as_i64() == Some(i64::from(*other))
     }
 }
 
@@ -788,7 +976,7 @@ pub fn to_resp(r: LiteResponse) -> Resp {
         .any(|(k, v)| k.eq_ignore_ascii_case(IDEMPOTENT_REPLAY_HEADER) && v == "true");
     Resp {
         status: r.status,
-        body: Body(serde_json::from_slice(&r.body).unwrap_or(Value::Null)),
+        body: Body::from_value(serde_json::from_slice(&r.body).unwrap_or(Value::Null)),
         replay,
     }
 }
@@ -825,9 +1013,9 @@ pub struct Cursor {
     pub action: Option<String>,
 }
 
-fn action_of(directive: &Value) -> Option<String> {
+fn action_of(directive: &Body) -> Option<String> {
     let calls = directive["exact_calls"].as_array()?;
-    let [call] = calls.as_slice() else {
+    let [call] = calls else {
         return None;
     };
     call["action_key"].as_str().map(String::from)
@@ -837,7 +1025,7 @@ impl Cursor {
     pub fn from_start(r: &Resp) -> Self {
         assert_eq!(r.status, 200, "start: {}", r.body);
         Self {
-            run_token: r.body["run_token"].clone(),
+            run_token: r.body["run_token"].to_value(),
             step_seq: r.body["directive"]["step_seq"].as_u64().expect("seq"),
             stage: r.body["directive"]["stage_id"]
                 .as_str()
@@ -849,7 +1037,7 @@ impl Cursor {
 
     pub fn apply(&mut self, r: &Resp) -> String {
         assert_eq!(r.status, 200, "step failed: {}", r.body);
-        self.run_token = r.body["run_token"].clone();
+        self.run_token = r.body["run_token"].to_value();
         let kind = r.body["decision"]["kind"]
             .as_str()
             .expect("kind")
@@ -869,13 +1057,35 @@ impl Cursor {
     }
 }
 
-pub fn event_kinds(body: &Value) -> Vec<String> {
+pub fn event_kinds(body: &Body) -> Vec<String> {
     body["events"]
         .as_array()
         .expect("events")
         .iter()
         .map(|e| e["kind"].as_str().expect("kind").to_string())
         .collect()
+}
+
+pub fn assert_empty_events(tail: &Resp) {
+    assert!(
+        tail.body["events"] == json!([]),
+        "expected empty events list after last seq"
+    );
+}
+
+pub fn assert_same_run_id(s1: &Resp, s2: &Resp) {
+    assert!(
+        s1.body["run_id"] == s2.body["run_id"],
+        "replayed start returned a different run id"
+    );
+}
+
+pub fn assert_healthz_ok(r: &LiteResponse) {
+    assert!(
+        r.body == b"ok",
+        "unexpected /healthz body ({} bytes)",
+        r.body.len()
+    );
 }
 
 /// Drive a v2 run of the flow to the step that asks for the push. It follows
@@ -932,29 +1142,42 @@ pub fn run_contract(t: &dyn Transport, k: &ClientKeys) -> Vec<&'static str> {
         json!({"workflow_id": k.main_flow, "issue": issue()}),
     );
     assert_eq!(r.status, 426, "v1 start: {}", r.body);
-    assert_eq!(r.body["code"], "PROTOCOL.UPDATE_REQUIRED");
+    assert!(
+        r.body["code"] == "PROTOCOL.UPDATE_REQUIRED",
+        "v1 start code: {}",
+        r.body
+    );
     done.push("v1 start → 426 PROTOCOL.UPDATE_REQUIRED");
 
     // -- going on with a run after a lost answer -----------------------------
     let r = a.start_v2(&k.main_flow);
     let mut lost = Cursor::from_start(&r);
-    let id = r.body["run_id"].clone();
+    let id = r.body["run_id"].to_value();
     let r = a.post(LITE_CONTINUE_PATH, json!({"run_id": id}));
     assert_eq!(r.status, 200, "continue: {}", r.body);
-    assert_eq!(r.body["outcome"], "continued");
+    assert!(r.body["outcome"] == "continued", "continue: {}", r.body);
     let next = r.body["next"].clone();
-    assert_eq!(next["decision"]["body"]["step_seq"], lost.step_seq);
-    let old = a.next(&lost, receipt(&["plan"]));
-    assert_eq!(
-        (old.status, &old.body["reason"]),
-        (409, &json!("token_replaced"))
+    assert!(
+        next["decision"]["body"]["step_seq"] == lost.step_seq,
+        "continue returned unexpected step_seq"
     );
-    lost.run_token = next["run_token"].clone();
+    let old = a.next(&lost, receipt(&["plan"]));
+    assert!(
+        old.status == 409 && old.body["reason"] == "token_replaced",
+        "old token after continue: status {} {}",
+        old.status,
+        old.body
+    );
+    lost.run_token = next["run_token"].to_value();
     let r = a.post("/v1/workflows/cancel", json!({"run_token": lost.run_token}));
     assert_eq!(r.status, 200, "cancel: {}", r.body);
     let r = a.post(LITE_CONTINUE_PATH, json!({"run_id": id}));
     assert_eq!(r.status, 200, "continue an ended run: {}", r.body);
-    assert_eq!(r.body["outcome"], "already_ended", "{}", r.body);
+    assert!(
+        r.body["outcome"] == "already_ended",
+        "continue ended run: {}",
+        r.body
+    );
     done.push("continue by run id → same step, old token refused, ended run says so");
 
     // -- a full v2 run with a human wait ------------------------------------
@@ -962,7 +1185,7 @@ pub fn run_contract(t: &dyn Transport, k: &ClientKeys) -> Vec<&'static str> {
     let (kind, r) = run.step(&a, action_receipt("push", "needs_approval"));
     assert_eq!(kind, "await_human", "{}", r.body);
     let wait = r.body["decision"]["body"].clone();
-    assert_eq!(wait["action_key"], "push");
+    assert!(wait["action_key"] == "push", "await_human: {}", r.body);
     let blocked = a.next(&run, action_receipt("push", "done"));
     assert_eq!(
         blocked.status, 409,
@@ -984,7 +1207,7 @@ pub fn run_contract(t: &dyn Transport, k: &ClientKeys) -> Vec<&'static str> {
     let again = a.next(&before, action_receipt("push", "done"));
     assert_eq!(again.status, 200, "{}", again.body);
     assert!(again.replay, "replay header missing");
-    assert_eq!(again.body, first.body);
+    assert!(again.body == first.body, "replayed response differed");
     // A different receipt for an answered step is refused.
     let other = a.next(&before, action_receipt("push", "denied"));
     assert_eq!(other.status, 409, "{}", other.body);
@@ -993,12 +1216,20 @@ pub fn run_contract(t: &dyn Transport, k: &ClientKeys) -> Vec<&'static str> {
 
     let (kind, r) = run.step(&a, action_receipt("open_pull_request", "done"));
     assert_eq!(kind, "complete", "{}", r.body);
-    assert_eq!(r.body["decision"]["body"]["outcome"], "succeeded");
+    assert!(
+        r.body["decision"]["body"]["outcome"] == "succeeded",
+        "complete outcome: {}",
+        r.body
+    );
 
     // -- events ---------------------------------------------------------------
     let ev = a.events(&run.run_token, 0);
     assert_eq!(ev.status, 200, "{}", ev.body);
-    assert_eq!(ev.body["protocol_version"], "v2");
+    assert!(
+        ev.body["protocol_version"] == "v2",
+        "events protocol_version: {}",
+        ev.body
+    );
     let kinds = event_kinds(&ev.body);
     assert_eq!(kinds.first().map(String::as_str), Some("run.started"));
     assert_eq!(kinds.last().map(String::as_str), Some("run.finished"));
@@ -1027,7 +1258,7 @@ pub fn run_contract(t: &dyn Transport, k: &ClientKeys) -> Vec<&'static str> {
     let last = *seqs.last().expect("last");
     let tail = a.events(&run.run_token, last);
     assert_eq!(tail.status, 200, "events after the last: {}", tail.body);
-    assert_eq!(tail.body["events"], json!([]));
+    assert_empty_events(&tail);
     done.push("run events: ordered, gap-free, paged by after_seq");
 
     // -- seat isolation ------------------------------------------------------
@@ -1050,7 +1281,11 @@ pub fn run_contract(t: &dyn Transport, k: &ClientKeys) -> Vec<&'static str> {
         (kind, r) = run.step(&b, action_receipt("merge", "denied"));
     }
     assert_eq!(kind, "complete", "{}", r.body);
-    assert_eq!(r.body["decision"]["body"]["outcome"], "not_delivered");
+    assert!(
+        r.body["decision"]["body"]["outcome"] == "not_delivered",
+        "denied delivery outcome: {}",
+        r.body
+    );
     done.push("denied actions → not_delivered");
 
     // -- start idempotency -----------------------------------------------------
@@ -1060,7 +1295,7 @@ pub fn run_contract(t: &dyn Transport, k: &ClientKeys) -> Vec<&'static str> {
     let s2 = b.post("/v1/workflows/start", body);
     assert_eq!(s2.status, 200, "{}", s2.body);
     assert!(s2.replay);
-    assert_eq!(s1.body["run_id"], s2.body["run_id"]);
+    assert_same_run_id(&s1, &s2);
     done.push("start idempotency by client_request_id");
 
     // -- DPoP proof replay -----------------------------------------------------
@@ -1073,8 +1308,8 @@ pub fn run_contract(t: &dyn Transport, k: &ClientKeys) -> Vec<&'static str> {
     assert_eq!(first.status, 200, "{}", first.body);
     let replayed = send();
     assert_eq!(replayed.status, 403, "replayed proof: {}", replayed.body);
-    assert_eq!(
-        replayed.body["code"], "replay_detected",
+    assert!(
+        replayed.body["code"] == "replay_detected",
         "replayed proof: {}",
         replayed.body
     );
@@ -1084,20 +1319,23 @@ pub fn run_contract(t: &dyn Transport, k: &ClientKeys) -> Vec<&'static str> {
     let off = Seat::with_tier(t, k, &tenant, "seat-off", SeatTier::Free, false);
     let r = off.register();
     assert_eq!(r.status, 403, "{}", r.body);
-    assert_eq!(r.body["code"], "ENTITLEMENT.TAMMA_AI_REQUIRED");
+    assert!(
+        r.body["code"] == "ENTITLEMENT.TAMMA_AI_REQUIRED",
+        "entitlement: {}",
+        r.body
+    );
     done.push("Tamma AI flag required");
 
     // -- revocation --------------------------------------------------------------
-    // A seat of its own, well below the rate limit: the router sends a revoke
-    // to both engines and answers a 429 from Lite with Hetzner's 401.
+    // Uses a dedicated seat for device revocation checks.
     let d = Seat::new(t, k, &tenant, "seat-d");
     assert_eq!(d.register().status, 201);
     let s = d.start_v2(&k.other_flow);
     assert_eq!(s.status, 200, "{}", s.body);
     let r = d.post("/v1/devices/revoke", json!({"device_id": d.device_id}));
     assert_eq!(r.status, 200, "{}", r.body);
-    assert_eq!(r.body["revoked"], true);
-    let r = d.events(&s.body["run_token"], 0);
+    assert!(r.body["revoked"] == true, "revoke: {}", r.body);
+    let r = d.events(&s.body["run_token"].to_value(), 0);
     assert_eq!(r.status, 401, "revoked device still works: {}", r.body);
     let r = d.register();
     assert_eq!(r.status, 403, "revoked device re-registered: {}", r.body);
@@ -1121,7 +1359,7 @@ pub fn run_contract(t: &dyn Transport, k: &ClientKeys) -> Vec<&'static str> {
             }),
         );
         assert_eq!(r.status, 200, "admin revoke: {}", r.body);
-        assert_eq!(r.body["revoked"], true);
+        assert!(r.body["revoked"] == true, "admin revoke: {}", r.body);
         assert_eq!(c.start_v2(&k.main_flow).status, 401);
         done.push("admin revokes a seat's device");
 
@@ -1146,7 +1384,7 @@ pub fn run_contract(t: &dyn Transport, k: &ClientKeys) -> Vec<&'static str> {
         assert_eq!(r.status, 401, "seat bearer erased its seat: {}", r.body);
         let r = erase(admin);
         assert_eq!(r.status, 200, "admin erase: {}", r.body);
-        assert_eq!(r.body["erased"], true);
+        assert!(r.body["erased"] == true, "admin erase: {}", r.body);
         assert_eq!(e.start_v2(&k.main_flow).status, 401);
         assert_eq!(e.other_device(k, "dev-e2").register().status, 403);
         done.push("admin erases a seat; no device can be enrolled");
