@@ -1001,9 +1001,9 @@ async fn start_run(
         }
         None => None,
     };
-    // Refuse a genuinely new start from a client below
-    // `TAMMA_BRAIN_MIN_DESKTOP_VERSION_START` (idempotent replays of an
-    // already-started `client_request_id` already returned above).
+    // Refuse a start with no stored answer from a client below
+    // `TAMMA_BRAIN_MIN_DESKTOP_VERSION_START` (stored answers were already
+    // replayed above; a start whose stored answer is gone counts as new).
     client_version::check_start(&st, &headers)?;
     let waited = wait_pool(
         &st,

@@ -16,8 +16,9 @@
 //!   refused with `426 PROTOCOL.UPDATE_REQUIRED` on `next-step`, `respond`
 //!   (after stored-answer replay lookup), and `continue`, **only** for root
 //!   runs of [`PAUSABLE_ROOT_FLOWS`] (`desktop-requirements`, `desktop-coding`,
-//!   `desktop-debug`). All other flows, every child run, `cancel`, and any run
-//!   whose kind or flow cannot be determined are let through.
+//!   `desktop-debug`). All other flows, every child run, `cancel`, a run with a
+//!   recorded ending, and any run whose kind or flow cannot be determined are
+//!   let through.
 //!
 //! Never logs or labels the client-supplied `User-Agent` value.
 
@@ -280,7 +281,8 @@ pub fn check_start(st: &AppState, headers: &HeaderMap) -> Result<(), ApiError> {
 /// stored-answer replay lookup on `next-step`/`respond`, before any pool wait,
 /// mutation, or cell call). If `claims` is `None` (the gateway cannot
 /// determine whether the run is a root run or which flow it is), or the run is
-/// not a root run of [`PAUSABLE_ROOT_FLOWS`], the call is let through.
+/// not a root run of [`PAUSABLE_ROOT_FLOWS`], or has a recorded ending, the call
+/// is let through.
 pub fn check_mid_run_pause(
     st: &AppState,
     headers: &HeaderMap,
@@ -302,6 +304,14 @@ pub fn check_mid_run_pause(
     let already_observed = st.min_desktop_version.is_some();
     match parse_user_agent(headers) {
         AgentVersion::Desktop(v) if v >= pause && v < min_start => {
+            // Only a run known to be still open is paused. One that has ended
+            // gets its ending, and an unreadable store its usual 503, from the
+            // route's own checks. Read only here, so no other call costs more.
+            if claims.is_terminal()
+                || !matches!(st.idem.terminal(claims.run_id.as_bytes()), Ok(None))
+            {
+                return Ok(());
+            }
             st.metrics.client_version(ClientVersionOutcome::Refused);
             Err(protocol_update_required())
         }

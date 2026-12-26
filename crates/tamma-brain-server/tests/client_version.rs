@@ -1371,6 +1371,7 @@ async fn pause_version_refuses_only_pausable_root_flows_and_replays_stored_answe
         assert_eq!(cont.body["outcome"], "continued");
         cur.run_token = cont.body["next"]["run_token"].clone();
 
+        let mut ended = false;
         for _ in 0..10 {
             let step_receipt = if wf == "desktop-triage" {
                 receipt(&[])
@@ -1402,9 +1403,11 @@ async fn pause_version_refuses_only_pausable_root_flows_and_replays_stored_answe
             );
             let kind = cur.apply(&r);
             if kind == "complete" || kind == "halt" || kind == "escalate" {
+                ended = true;
                 break;
             }
         }
+        assert!(ended, "{wf} did not reach its end on 0.1.82");
     }
 
     // 4. Child runs of `desktop-coding` (spawned by `coding-fanout`) and
@@ -1737,4 +1740,105 @@ async fn version_gate_borders_and_b_only_metrics() {
         .await,
         1
     );
+}
+
+/// A call refused for an update changes nothing: the same `continue` and
+/// `next-step`, sent again by the updated client, go through. Once the run has
+/// ended, a client in the pause range that lost the ending still gets it, also
+/// past the replay window, instead of being told to update.
+#[tokio::test]
+async fn paused_calls_go_through_after_the_update_and_an_ended_run_gives_its_ending() {
+    let pools = cell::Pools::start();
+    let h = Harness::with(Options {
+        min_desktop_version: Some(PlainVersion::new(0, 1, 69)),
+        min_desktop_version_start: Some(PlainVersion::new(0, 1, 85)),
+        desktop_pause_version: Some(PlainVersion::new(0, 1, 80)),
+        pools: Some(pools.clone()),
+        ..Options::default()
+    });
+    let mut c = h.client("tenant-pe", "seat-pe").await;
+    const REFUSED_METRIC: &str = "tamma_brain_client_version_total{outcome=\"refused\"}";
+    const PAUSED: &str = "tamma-desktop/0.1.82";
+    const UPDATED: &str = "tamma-desktop/0.1.85";
+    macro_rules! post {
+        ($path:literal, $ua:expr, $body:expr) => {
+            h.send(authed_req(
+                &c,
+                Method::POST,
+                concat!("/v1/workflows/", $path),
+                Some($ua),
+                Body::from($body.to_string()),
+            ))
+            .await
+        };
+    }
+
+    let started = post!(
+        "start",
+        UPDATED,
+        json!({
+            "workflow_id": "desktop-coding",
+            "issue": issue(),
+            "protocol_version": "v2",
+            "run_context": {
+                "device_id": "dev-pe",
+                "thread_id": "thr-1",
+                "project_id": "proj-1",
+                "origin": "chat",
+            },
+        })
+    );
+    assert_eq!(started.status, StatusCode::OK, "{}", shown(&started.body));
+    let mut cur = Cursor::from_start(&started);
+    let run = json!({"run_id": started.body["run_id"]});
+
+    let refused = post!("continue", PAUSED, run);
+    assert_protocol_update_required(&refused, "continue before the update");
+    let cont = post!("continue", UPDATED, run);
+    assert_eq!(cont.status, StatusCode::OK, "{}", shown(&cont.body));
+    assert_eq!(cont.body["outcome"], "continued");
+    cur.run_token = cont.body["next"]["run_token"].clone();
+
+    // Every step: refused in the pause range, then the same body goes through.
+    let mut last = None;
+    for _ in 0..10 {
+        let step = json!({
+            "run_token": cur.run_token,
+            "step_seq": cur.step_seq,
+            "stage_id": cur.stage,
+            "receipt": receipt(&["plan", "patch", "summary"]),
+        });
+        let resume = json!({"run_token": cur.run_token, "resume_state": "suspended"});
+        let hits = pools.desktop.hits().len();
+        let refused = post!("next-step", PAUSED, step);
+        assert_protocol_update_required(&refused, "next-step before the update");
+        assert_eq!(pools.desktop.hits().len(), hits);
+        let r = post!("next-step", UPDATED, step);
+        assert_eq!(r.status, StatusCode::OK, "{}", shown(&r.body));
+        if cur.apply(&r) == "complete" {
+            last = Some((step, resume, r));
+            break;
+        }
+    }
+    let (step, resume, ending) = last.expect("desktop-coding reached its end");
+
+    h.advance(16 * 60_000);
+    c = c.refreshed();
+    let hits = pools.desktop.hits().len();
+    let refusals = metric_value(&h, REFUSED_METRIC).await;
+    let late = post!("next-step", PAUSED, step);
+    assert_eq!(late.status, StatusCode::OK, "{}", shown(&late.body));
+    assert!(late.raw == ending.raw, "{}", shown(&late.body));
+    let resumed = post!("respond", PAUSED, resume);
+    assert_eq!(resumed.status, StatusCode::OK, "{}", shown(&resumed.body));
+    assert!(resumed.raw == ending.raw, "{}", shown(&resumed.body));
+    let cont = post!("continue", PAUSED, run);
+    assert_eq!(cont.status, StatusCode::OK, "{}", shown(&cont.body));
+    assert_eq!(cont.body["outcome"], "already_ended");
+    assert_eq!(
+        pools.desktop.hits().len(),
+        hits,
+        "an ended run hit the cell"
+    );
+    assert_eq!(metric_value(&h, REFUSED_METRIC).await, refusals);
 }
