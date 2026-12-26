@@ -19726,6 +19726,10 @@ mod engine25;
 #[path = "elsa_cells/engine26.rs"]
 mod engine26;
 
+// Handover from the Orchestrator to the person keeping the same wait_id.
+#[path = "elsa_cells/handover_request_id.rs"]
+mod handover_request_id;
+
 // Open runs, listed and cancelled by the seat without a run token.
 #[path = "elsa_cells/continue_run.rs"]
 mod continue_run;
