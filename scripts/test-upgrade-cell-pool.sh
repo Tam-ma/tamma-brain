@@ -112,6 +112,56 @@ p5_none="$(PATH="$stub/p5/bin:$PATH" STUB_P5_MODE=none DEPLOY_STATUS=0 CELLS="de
 p5_ok="$(PATH="$stub/p5/bin:$PATH" STUB_P5_MODE=ok DEPLOY_STATUS=0 CELLS="desktop-cell-1=desktop saas-cell-1=saas" TARGET=h \
   bash -eo pipefail -c "SSH_OPTS=(); $p5_block; printf 'n=%s skip=%s\n' \"\${#CELL_LIST[@]}\" \"\${POOLS_SKIPPED:-0}\"")"
 [ "$p5_ok" = "n=2 skip=0" ] || fail "Point 5: ok mode got [$p5_ok], want [n=2 skip=0]"
+# Failure branch (DEPLOY_STATUS=1): invalid/quoted deploy-cells.txt content must be rejected, keeping safe CELLS.
+cat > "$stub/p5/bin/ssh" <<'STUB'
+#!/usr/bin/env bash
+printf "desktop-cell-1'=desktop\n"
+STUB
+chmod +x "$stub/p5/bin/ssh"
+p5_bad_fail="$(PATH="$stub/p5/bin:$PATH" DEPLOY_STATUS=1 CELLS="desktop-cell-1=desktop" TARGET=h \
+  bash -eo pipefail -c "SSH_OPTS=(); $p5_block; printf '%s\n' \"\$CELLS\"")"
+[ "$p5_bad_fail" = "desktop-cell-1=desktop" ] \
+  || fail "Point 6: failure branch accepted unchecked deploy-cells.txt: [$p5_bad_fail]"
+
+# Point 6 test: extract pre-SSH input validation block from deploy-hetzner.yml and verify
+# SAVED_ELSA_TAG_DESKTOP / SAVED_ELSA_TAG_SAAS (and other remote SSH inputs) are rejected
+# before touching the host when malformed (including quotes), while empty or pinned values pass.
+p6_block="$(awk '
+  /^          SSH_USER="\$\{HETZNER_SSH_USER:-root\}"$/ { on = 1 }
+  on && /^          # Verify required runtime secrets before touching the host\.$/ { exit }
+  on { print substr($0, 11) }
+' "$wf")"
+grep -q 'SAVED_ELSA_TAG_' <<<"$p6_block" || fail "Point 6: could not extract SAVED_ELSA_TAG validation block"
+
+run_p6() {
+  local label="$1" want_rc="$2" want_err="$3"
+  shift 3
+  local out="" rc=0
+  out="$(env \
+    EVENT_NAME=workflow_dispatch RUN_SHA="" INPUT_BRAIN_TAG=latest \
+    HETZNER_SSH_USER=root HETZNER_SSH_PORT=22 HETZNER_HOST=203.0.113.10 \
+    GHCR_PULL_TOKEN=tok GHCR_PULL_USER=octocat \
+    GITHUB_RUN_ID=12345 GITHUB_RUN_ATTEMPT=1 \
+    SAVED_ELSA_TAG_DESKTOP=sha-6ddd6c0 SAVED_ELSA_TAG_SAAS=sha-6ddd6c0 \
+    "$@" \
+    bash -euo pipefail -c "$p6_block" 2>&1)" || rc=$?
+  if [ "$rc" -ne "$want_rc" ]; then
+    fail "Point 6 ($label): rc=$rc, want $want_rc (out=$out)"
+  fi
+  if [ -n "$want_err" ] && ! grep -qF "$want_err" <<<"$out"; then
+    fail "Point 6 ($label): missing [$want_err] in [$out]"
+  fi
+}
+
+run_p6 "empty saved tags allowed" 0 "" SAVED_ELSA_TAG_DESKTOP="" SAVED_ELSA_TAG_SAAS=""
+run_p6 "pinned sha and semver saved tags allowed" 0 "" SAVED_ELSA_TAG_DESKTOP="sha-6ddd6c0f" SAVED_ELSA_TAG_SAAS="1.2.3" GHCR_PULL_USER="github-actions[bot]"
+run_p6 "quote in SAVED_ELSA_TAG_DESKTOP rejected" 1 "::error::TAMMA_ELSA_TAG_DESKTOP" SAVED_ELSA_TAG_DESKTOP="sha-6ddd6c0';id #"
+run_p6 "quote in SAVED_ELSA_TAG_SAAS rejected" 1 "::error::TAMMA_ELSA_TAG_SAAS" SAVED_ELSA_TAG_SAAS="sha-6ddd6c0';id #"
+run_p6 "moving tag main in SAVED_ELSA_TAG_DESKTOP rejected" 1 "::error::TAMMA_ELSA_TAG_DESKTOP" SAVED_ELSA_TAG_DESKTOP="main"
+run_p6 "quote in HETZNER_HOST rejected" 1 "::error::HETZNER_HOST" HETZNER_HOST="example.com';id"
+run_p6 "quote in GHCR_PULL_USER rejected" 1 "::error::GHCR_PULL_USER" GHCR_PULL_USER="bot';id"
+run_p6 "quote in GITHUB_RUN_ID rejected" 1 "::error::GITHUB_RUN_ID" GITHUB_RUN_ID="123';id"
+run_p6 "quote in GITHUB_RUN_ATTEMPT rejected" 1 "::error::GITHUB_RUN_ATTEMPT" GITHUB_RUN_ATTEMPT="1';id"
 
 # 3. apply-pool-pins.sh: unfinished move, one-off tag keeps pin, saved var clears pin
 mkdir -p "$stub/pins/state"

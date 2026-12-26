@@ -206,6 +206,30 @@ jobs:
             echo "::error::HETZNER_SSH_PORT must be a numeric TCP port."
             exit 1
           fi
+          if [[ ! "$HETZNER_HOST" =~ ^[A-Za-z0-9._:-]+$ ]] || [[ "$HETZNER_HOST" == -* ]]; then
+            echo "::error::HETZNER_HOST has unexpected characters."
+            exit 1
+          fi
+          if [[ -n "$GHCR_PULL_TOKEN" && ! "$GHCR_PULL_USER" =~ ^[A-Za-z0-9._-]+(\[bot\])?$ ]]; then
+            echo "::error::GHCR_PULL_USER has unexpected characters."
+            exit 1
+          fi
+          if [[ -n "${GITHUB_RUN_ID:-}" && ! "$GITHUB_RUN_ID" =~ ^[A-Za-z0-9._-]+$ ]]; then
+            echo "::error::GITHUB_RUN_ID has unexpected characters."
+            exit 1
+          fi
+          if [[ -n "${GITHUB_RUN_ATTEMPT:-}" && ! "$GITHUB_RUN_ATTEMPT" =~ ^[A-Za-z0-9._-]+$ ]]; then
+            echo "::error::GITHUB_RUN_ATTEMPT has unexpected characters."
+            exit 1
+          fi
+          for pool in DESKTOP SAAS; do
+            saved_var="SAVED_ELSA_TAG_${pool}"
+            saved_tag="${!saved_var}"
+            if [[ -n "$saved_tag" && ! "$saved_tag" =~ ^(sha-[0-9a-f]{7,40}|[0-9]+\.[0-9]+\.[0-9]+)$ ]]; then
+              echo "::error::TAMMA_ELSA_TAG_${pool} must be empty, sha-<commit>, or a version."
+              exit 1
+            fi
+          done
 
           # Verify required runtime secrets before touching the host.
           missing=()
@@ -362,6 +386,10 @@ jobs:
           # Upload ALL deploy files to a per-run staging folder; copied into
           # /opt/tamma-brain/deploy only AFTER deploy.lock is held inside REMOTE_DEPLOY.
           STAGE_DIR="/opt/tamma-brain/deploy/.stage-${GITHUB_RUN_ID:-local}-${GITHUB_RUN_ATTEMPT:-1}"
+          if [[ ! "$STAGE_DIR" =~ ^/opt/tamma-brain/deploy/\.stage-[A-Za-z0-9._-]+$ ]]; then
+            echo "::error::Invalid staging directory name."
+            exit 1
+          fi
           RELAY_DIR=""
           cleanup_deploy() {
             if [ -n "${STAGE_DIR:-}" ] && [[ "$STAGE_DIR" == /opt/tamma-brain/deploy/.stage-* ]] && [ -d "${SSH_DIR:-}" ]; then
@@ -774,7 +802,11 @@ jobs:
             fi
           else
             if DEPLOYED_CELLS="$(ssh "${SSH_OPTS[@]}" "$TARGET" "cat /opt/tamma-brain/deploy/deploy-cells.txt" 2>/dev/null)"; then
-              if [ "$DEPLOYED_CELLS" = "NONE" ]; then CELLS=""; elif [ -n "$DEPLOYED_CELLS" ]; then CELLS="$DEPLOYED_CELLS"; fi
+              if [ "$DEPLOYED_CELLS" = "NONE" ]; then
+                CELLS=""
+              elif [[ "$DEPLOYED_CELLS" =~ ^([a-z0-9-]+=[a-z0-9]+(\ +)?)+$ ]]; then
+                CELLS="$DEPLOYED_CELLS"
+              fi
             fi
           fi
           if [ "${CELLS// /}" != "${ALL_CELLS// /}" ]; then
