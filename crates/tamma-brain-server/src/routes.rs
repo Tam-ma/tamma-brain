@@ -1139,6 +1139,19 @@ fn moved_on() -> CoreError {
     CoreError::Conflict("the run moved on; ask again with its newest token")
 }
 
+/// `evaluate` and `orc/decide` are about an open step. A step token of a full
+/// run does not expire, so a run that has ended is refused here; whether the
+/// step is still the open one, the cell tells by its bookmark.
+fn require_not_ended(
+    st: &AppState,
+    claims: &tamma_brain_core::token::RunClaims,
+) -> Result<(), ApiError> {
+    if claims.cell.is_some() && (claims.is_terminal() || recorded_ending(st, claims)?.is_some()) {
+        return Err(CoreError::StaleStep.into());
+    }
+    Ok(())
+}
+
 /// A cell run's terminal record (its one ending, as the answer that
 /// carried it), once one was claimed. Never for another run: only cell
 /// runs have one.
@@ -1282,6 +1295,11 @@ async fn next_step(
             return Err(CoreError::Conflict(tamma_brain_core::error::DIFFERENT_RECEIPT).into());
         }
     }
+    if !claims.is_terminal() {
+        if let Some(ended) = recorded_ending(&st, &claims)? {
+            return Ok(ended);
+        }
+    }
     if st
         .idem
         .high_water(&key.scope, now)
@@ -1332,6 +1350,11 @@ async fn next_step(
     if waited || contended {
         if let Some(ended) = check_after_wait(&st, &auth, WaitTokenCheck::Step(&claims), now)? {
             return Ok(ended);
+        }
+        if !claims.is_terminal() {
+            if let Some(ended) = recorded_ending(&st, &claims)? {
+                return Ok(ended);
+            }
         }
         if st
             .idem
@@ -1786,6 +1809,7 @@ async fn evaluate(
     let now = st.now();
     let claims = open_for_read(&st, &ctx, &req.run_token, now)?;
     st.backend.require_not_replaced(&claims)?;
+    require_not_ended(&st, &claims)?;
     let resp = st
         .backend
         .evaluate(&ctx, &claims, &req, now)
@@ -2054,6 +2078,7 @@ async fn orc_decide(
     let now = st.now();
     let claims = open_for_read(&st, &ctx, &req.run_token, now)?;
     st.backend.require_not_replaced(&claims)?;
+    require_not_ended(&st, &claims)?;
     let resp = st
         .backend
         .orc_decide(&ctx, &claims, &req, now)
