@@ -419,6 +419,28 @@ pub fn answers_stay_local(workflow_id: &str) -> bool {
         || workflow_id == LITE_TRIAGE_WORKFLOW_ID
 }
 
+/// Prefix of the salted hash a `desktop-debug` client sends on `retry` to tell
+/// the cell a direction document exists on the computer (Tamma #918).
+const DIRECTION_DOCUMENT_HASH_PREFIX: &str = "direction document sha256:";
+
+/// Whether `answer` on a `respond` for `workflow_id` and `choice` may cross to
+/// the cell or engine.
+///
+/// Workflows where [`answers_stay_local`] holds drop answer text, with one
+/// exception (Tamma #918): on `desktop-debug`, choice `"retry"` with an answer
+/// of exactly `direction document sha256:<64 lowercase hex>` passes on
+/// unchanged.
+pub fn answer_may_cross(workflow_id: &str, choice: Option<&str>, answer: &str) -> bool {
+    if !answers_stay_local(workflow_id) {
+        return true;
+    }
+    workflow_id == DESKTOP_DEBUG_WORKFLOW_ID
+        && choice == Some("retry")
+        && answer
+            .strip_prefix(DIRECTION_DOCUMENT_HASH_PREFIX)
+            .is_some_and(crate::is_sha256_hex)
+}
+
 /// Workflow whose receipts may carry `coding` (Tamma #628). It runs as a
 /// root or as a child of `desktop-issue-cycle`.
 pub const DESKTOP_CODING_WORKFLOW_ID: &str = "desktop-coding";

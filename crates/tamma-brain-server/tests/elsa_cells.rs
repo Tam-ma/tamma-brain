@@ -19756,3 +19756,7 @@ mod real_by_run_id;
 // A flow version taken back while its runs are open (real_cell_disputes).
 #[path = "elsa_cells/real_way_back.rs"]
 mod real_way_back;
+
+// desktop-debug `retry` passing an exact direction document hash (Tamma #918).
+#[path = "elsa_cells/direction_by_hash.rs"]
+mod direction_by_hash;
