@@ -211,8 +211,8 @@ jobs:
         run: scripts/test-run-one-test.sh
       - name: Paused-run count before the cells are recreated
         run: scripts/test-paused-runs.sh --postgres
-      - name: Clean rolling cell stop and stop_grace_period
-        run: scripts/test-roll-cells.sh
+      - name: Clean rolling cell stop (stub and real Docker Compose)
+        run: scripts/test-roll-cells.sh --docker
       - name: Stuck-run check after new cells are healthy
         run: scripts/test-stuck-runs.sh --postgres
 

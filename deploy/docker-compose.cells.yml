@@ -100,10 +100,12 @@ x-logging: &logging
 x-cell: &cell
   logging: *logging
   restart: unless-stopped
-  # Longer than .NET's 30s default HostOptions.ShutdownTimeout so SIGTERM lets
-  # open requests finish and the cell exit cleanly instead of Docker sending
-  # SIGKILL after its 10s default (Tam-ma/tamma#914).
-  stop_grace_period: 60s
+  # Intentionally omit stop_grace_period here for now: adding it changes the
+  # compose config hash of all four cells and would cause the next gateway-only
+  # deploy to recreate every cell. Deploy passes `-t 60` on `up` whenever a
+  # cell actually changes (longer than .NET's 30s default ShutdownTimeout);
+  # add `stop_grace_period: 60s` together with a cell move that recreates all
+  # cells anyway (Tam-ma/tamma#914).
   read_only: true
   security_opt: ["no-new-privileges:true"]
   tmpfs: [/tmp, /app/App_Data:mode=1777]

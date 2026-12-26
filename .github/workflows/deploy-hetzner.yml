@@ -60,7 +60,9 @@ jobs:
       contents: read
       packages: read
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    # 15m overall cell-rollout budget (CELL_ROLL_BUDGET=900) plus setup, pull,
+    # and post-rollout health/log/stuck-run checks.
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
@@ -519,17 +521,19 @@ jobs:
           docker compose -f docker-compose.cells.yml "${PROFILES[@]}" up -d --wait --wait-timeout 60 \
             redis redis-aof-compactor elsa-desktop-db elsa-saas-db gateway
 
-          # Roll cells one by one within each pool: stop with SIGTERM + 60s
-          # grace, check clean exit vs killed, recreate and wait until healthy
-          # before stopping the second cell. If the first fails to become
-          # healthy, the second stays running and the deploy fails.
+          # Roll cells one by one within each pool using `up -d --no-deps -t 60 --wait`:
+          # unchanged cells are left untouched; changed cells get SIGTERM + 60s
+          # grace and must be healthy before the next cell in that pool is
+          # touched. Any down cell is repaired before touching a healthy
+          # neighbour. Bounded by one 15-minute overall budget so post-rollout
+          # checks still fit inside the 30-minute job timeout.
           #
           # NOTE: This rolling order is for normal releases with an unchanged
           # database schema. The later Elsa upgrade (e.g. 3.5.3 -> 3.11.x)
           # cannot use it, because old and new cells cannot share the migrated
           # database.
           FLOWS_ON_STR="${FLOWS_ON[*]:-}"
-          if ! CELL_FLOWS_ON="$FLOWS_ON_STR" bash roll-cells.sh docker-compose.cells.yml "${PROFILES[@]}" -- $CELLS </dev/null; then
+          if ! CELL_FLOWS_ON="$FLOWS_ON_STR" CELL_ROLL_BUDGET=900 bash roll-cells.sh docker-compose.cells.yml "${PROFILES[@]}" -- $CELLS </dev/null; then
             docker compose -f docker-compose.cells.yml "${PROFILES[@]}" ps
             # A cell without flows answers 503 and says why: the runner prints
             # each cell's known fields (collect_cell, above).
@@ -540,8 +544,8 @@ jobs:
             exit 1
           fi
 
-          # Reconcile any orphaned containers now that every cell is healthy.
-          docker compose -f docker-compose.cells.yml "${PROFILES[@]}" up -d --remove-orphans --wait --wait-timeout 60
+          # Remove any orphaned containers without recreating or starting any cell.
+          docker compose -f docker-compose.cells.yml "${PROFILES[@]}" up -d --remove-orphans --wait --wait-timeout 60 --no-deps gateway
 
           for pool in "${FLOWS_OFF[@]}"; do
             docker compose -f docker-compose.cells.yml --profile "flows-$pool" rm -sf "flow-store-$pool"

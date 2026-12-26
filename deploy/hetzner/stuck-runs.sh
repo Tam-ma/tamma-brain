@@ -1,11 +1,16 @@
 #!/usr/bin/env bash
 # Checks each Elsa cell pool for stuck runs after new cells are healthy.
-# A stuck run is a Running/Suspended workflow instance whose saved state still
-# waits on a Tamma Brain client bookmark (tamma-brain-step,
-# tamma-brain-human-wait, tamma-brain-fan-in, or tamma-brain-spawn) and is not
-# executing (isExecuting is not true and no session holds its PostgreSQL
-# advisory lock), while its row in Elsa 3.5.3's "Elsa"."Bookmarks" table is
-# missing (Tam-ma/tamma#914).
+# Built on the read-only query verified against Elsa 3.5.3 on PostgreSQL in
+# Tam-ma/tamma PR #916 (issue #914): a stuck run is a Running/Suspended
+# workflow instance ("IsExecuting" = FALSE) whose saved state still waits on
+# a Tamma Brain client bookmark (excluding self-healing sub-flow spawns where
+# kind = 'spawn_request' and subFlow = true), whose row in Elsa 3.5.3's
+# "Elsa"."Bookmarks" table ("Id") is missing, and whose PostgreSQL advisory
+# lock (tamma:elsa:lock:workflow-instance:<Id>) is not held.
+#
+# To rule out transient in-flight windows, when the first look finds candidate
+# stuck runs, this pauses briefly (STUCK_RUNS_PAUSE, default 2s) and looks a
+# second time, reporting only runs stuck at the same bookmark both times.
 #
 #   stuck-runs.sh <compose file> <pool>...
 #
@@ -13,8 +18,8 @@
 #
 #   stuck runs: <pool> none|some|unknown
 #
-# never a number, an id, or error text. The per-pool count is written to an
-# administrator-only file (mode 0600) on the server: STUCK_RUNS_REPORT
+# never a number, an id, a hash, or error text. The per-pool count is written
+# to an administrator-only file (mode 0600) on the server: STUCK_RUNS_REPORT
 # (default: <dir of compose file>/stuck-runs.txt).
 #
 # Follows deploy/hetzner/paused-runs.sh: read-only transaction, bounded
@@ -26,86 +31,130 @@ compose_file="${1:?usage: stuck-runs.sh <compose file> <pool>...}"
 shift
 
 limit="${STUCK_RUNS_TIMEOUT:-25s}" kill_after="${STUCK_RUNS_KILL_AFTER:-5s}"
+pause_s="${STUCK_RUNS_PAUSE:-2}"
 [[ "$limit" =~ ^[0-9]{1,3}s$ ]] || limit=25s
 [[ "$kill_after" =~ ^[0-9]{1,3}s$ ]] || kill_after=5s
+[[ "$pause_s" =~ ^[0-9]{1,2}$ ]] || pause_s=2
 report_file="${STUCK_RUNS_REPORT:-$(dirname "$compose_file")/stuck-runs.txt}"
 
-# Two non-negative counts: <stuck_count>|<unreadable_count>.
-answer=$'^[ \t\r]*([0-9]{1,9})[ \t\r]*[|][ \t\r]*([0-9]{1,9})[ \t\r]*$'
-
-# Elsa 3.5.3 tables:
-# - "Elsa"."WorkflowInstances": "Id", "Status", "SubStatus", "Data" (JSON text;
-#   \u0000 stripped after escaped backslashes, as in paused-runs.sh).
-#   Bookmarks inside "Data" are serialized as a JSON array or, with
-#   ReferenceHandler.Preserve, as {"$id":"...","$values":[...]}.
-# - "Elsa"."Bookmarks": primary key is "BookmarkId" (text), with
-#   "WorkflowInstanceId" (text).
+# Elsa 3.5.3 tables (from Elsa.EntityFrameworkCore.PostgreSql 3.5.3):
+# - "Elsa"."WorkflowInstances": "Id", "Status", "SubStatus", "IsExecuting",
+#   "Data", "DataCompressionAlgorithm".
+# - "Elsa"."Bookmarks": primary key column is "Id" (renamed from "BookmarkId").
 # - Active execution lock: PostgresAdvisoryDistributedLockProvider hashes
-#   "tamma:elsa:lock:workflow-instance:<Id>" with SHA-256 and takes the first
-#   8 bytes as a little-endian int64 key for pg_try_advisory_lock(bigint).
-#   PostgreSQL stores that 64-bit key in pg_locks (objsubid=1) as
+#   "tamma:elsa:lock:workflow-instance:<Id>" with SHA-256 and uses the first
+#   8 bytes (little-endian int64) for pg_try_advisory_lock(bigint).
+#   PostgreSQL stores that key in pg_locks (objsubid = 1) as
 #   classid = high 32 bits (bytes 4..7), objid = low 32 bits (bytes 0..3).
+#
+# Output format (internal to this script, never printed):
+#   H|<sha256(instance_id || ':' || bookmark_id)>   (0 or more, sorted)
+#   U|<unreadable_count>                            (exactly 1, last line)
 # shellcheck disable=SC1003,SC2016 # SQL literals: backslashes escape no quote, $values is a JSON key
-SQL='with candidates as (
-  select
-    wi."Id" as instance_id,
-    replace(replace(wi."Data", '\''\\'\'', '\''//'\''), '\''\u0000'\'', '\'' '\'')::json as state
-  from "Elsa"."WorkflowInstances" wi
-  where wi."Status" = '\''Running'\''
-    and wi."SubStatus" = '\''Suspended'\''
+SQL='WITH base AS (
+    SELECT
+        wi."Id" AS instance_id,
+        CASE
+            WHEN wi."Data" IS NULL OR COALESCE(wi."DataCompressionAlgorithm", '\''None'\'') <> '\''None'\'' THEN NULL
+            ELSE regexp_replace(wi."Data", '\''(^|[^\\])((?:\\\\)*)\\u0000'\'', '\''\1\2 '\'', '\''g'\'')::jsonb
+        END AS state_json
+    FROM "Elsa"."WorkflowInstances" AS wi
+    WHERE wi."Status" = '\''Running'\''
+      AND wi."SubStatus" = '\''Suspended'\''
+      AND wi."IsExecuting" = FALSE
 ),
-parsed as (
-  select
-    instance_id,
-    json_typeof(state) as state_kind,
-    state ->> '\''isExecuting'\'' as is_executing,
-    case
-      when json_typeof(state) <> '\''object'\'' then null
-      when state -> '\''bookmarks'\'' is null or json_typeof(state -> '\''bookmarks'\'') = '\''null'\'' then '\''[]'\''::json
-      when json_typeof(state -> '\''bookmarks'\'') = '\''array'\'' then state -> '\''bookmarks'\''
-      when json_typeof(state -> '\''bookmarks'\'') = '\''object'\''
-           and json_typeof(state -> '\''bookmarks'\'' -> '\''$values'\'') = '\''array'\'' then state -> '\''bookmarks'\'' -> '\''$values'\''
-      else null
-    end as bookmarks
-  from candidates
+waiting AS (
+    SELECT
+        b.instance_id,
+        b.state_json,
+        CASE
+            WHEN jsonb_typeof(b.state_json) = '\''object'\''
+             AND b.state_json -> '\''properties'\'' ? '\''Tamma:BrainCell:Directive'\''
+            THEN regexp_replace(
+                     b.state_json -> '\''properties'\'' ->> '\''Tamma:BrainCell:Directive'\'',
+                     '\''(^|[^\\])((?:\\\\)*)\\u0000'\'', '\''\1\2 '\'', '\''g'\''
+                 )::jsonb
+            ELSE NULL
+        END AS directive_json
+    FROM base AS b
 ),
-held_locks as (
-  select l.classid::bigint as hi, l.objid::bigint as lo
-  from pg_locks l
-  where l.locktype = '\''advisory'\''
-    and l.objsubid = 1
-    and l.granted
-    and l.database = (select oid from pg_database where datname = current_database())
+candidates AS (
+    SELECT
+        w.instance_id,
+        w.state_json,
+        w.directive_json ->> '\''bookmarkId'\'' AS bookmark_id,
+        w.directive_json ->> '\''kind'\'' AS directive_kind,
+        COALESCE((w.directive_json ->> '\''subFlow'\'')::boolean, FALSE) AS is_sub_flow
+    FROM waiting AS w
+    WHERE w.directive_json IS NOT NULL
+      AND jsonb_typeof(w.directive_json) = '\''object'\''
 ),
-stuck as (
-  select distinct p.instance_id
-  from parsed p
-  cross join lateral json_array_elements(p.bookmarks) as bm
-  cross join lateral (
-    select sha256(convert_to('\''tamma:elsa:lock:workflow-instance:'\'' || p.instance_id, '\''UTF8'\'')) as h
-  ) lk
-  where p.state_kind = '\''object'\''
-    and p.bookmarks is not null
-    and p.is_executing is distinct from '\''true'\''
-    and json_typeof(bm) = '\''object'\''
-    and (bm ->> '\''name'\'') in ('\''tamma-brain-step'\'', '\''tamma-brain-human-wait'\'', '\''tamma-brain-fan-in'\'', '\''tamma-brain-spawn'\'')
-    and coalesce(bm ->> '\''id'\'', '\'''\'') <> '\'''\''
-    and not exists (
-      select 1
-      from "Elsa"."Bookmarks" b
-      where b."BookmarkId" = (bm ->> '\''id'\'')
-        and b."WorkflowInstanceId" = p.instance_id
-    )
-    and not exists (
-      select 1
-      from held_locks hl
-      where hl.lo = get_byte(lk.h, 0) + (get_byte(lk.h, 1)::bigint << 8) + (get_byte(lk.h, 2)::bigint << 16) + (get_byte(lk.h, 3)::bigint << 24)
-        and hl.hi = get_byte(lk.h, 4) + (get_byte(lk.h, 5)::bigint << 8) + (get_byte(lk.h, 6)::bigint << 16) + (get_byte(lk.h, 7)::bigint << 24)
-    )
+stuck AS (
+    SELECT DISTINCT
+        encode(sha256(convert_to(c.instance_id || '\'':'\'' || c.bookmark_id, '\''UTF8'\'')), '\''hex'\'') AS run_hash
+    FROM candidates AS c
+    CROSS JOIN LATERAL (
+        SELECT sha256(convert_to('\''tamma:elsa:lock:workflow-instance:'\'' || c.instance_id, '\''UTF8'\'')) AS h
+    ) AS k
+    WHERE c.bookmark_id IS NOT NULL
+      AND c.bookmark_id <> '\'''\''
+      AND NOT (c.directive_kind = '\''spawn_request'\'' AND c.is_sub_flow)
+      AND EXISTS (
+          SELECT 1
+          FROM jsonb_array_elements(
+              COALESCE(
+                  CASE
+                      WHEN jsonb_typeof(c.state_json -> '\''bookmarks'\'') = '\''array'\'' THEN c.state_json -> '\''bookmarks'\''
+                      WHEN jsonb_typeof(c.state_json -> '\''bookmarks'\'') = '\''object'\''
+                       AND jsonb_typeof(c.state_json -> '\''bookmarks'\'' -> '\''$values'\'') = '\''array'\'' THEN c.state_json -> '\''bookmarks'\'' -> '\''$values'\''
+                      ELSE '\''[]'\''::jsonb
+                  END,
+                  '\''[]'\''::jsonb
+              )
+          ) AS sb
+          WHERE jsonb_typeof(sb) = '\''object'\''
+            AND sb ->> '\''id'\'' = c.bookmark_id
+            AND sb ->> '\''name'\'' IN (
+                '\''tamma-brain-step'\'',
+                '\''tamma-brain-human-wait'\'',
+                '\''tamma-brain-fan-in'\'',
+                '\''tamma-brain-spawn'\''
+            )
+      )
+      AND NOT EXISTS (
+          SELECT 1
+          FROM "Elsa"."Bookmarks" AS b
+          WHERE b."Id" = c.bookmark_id
+      )
+      AND NOT EXISTS (
+          SELECT 1
+          FROM pg_locks AS l
+          WHERE l.locktype = '\''advisory'\''
+            AND l.objsubid = 1
+            AND l.granted
+            AND l.database = (SELECT oid FROM pg_database WHERE datname = current_database())
+            AND l.classid = (
+                (get_byte(k.h, 4)::bigint)
+                | (get_byte(k.h, 5)::bigint << 8)
+                | (get_byte(k.h, 6)::bigint << 16)
+                | (get_byte(k.h, 7)::bigint << 24)
+            )::oid
+            AND l.objid = (
+                (get_byte(k.h, 0)::bigint)
+                | (get_byte(k.h, 1)::bigint << 8)
+                | (get_byte(k.h, 2)::bigint << 16)
+                | (get_byte(k.h, 3)::bigint << 24)
+            )::oid
+      )
+),
+unreadable AS (
+    SELECT count(*) AS n
+    FROM base AS b
+    WHERE b.state_json IS NULL OR jsonb_typeof(b.state_json) <> '\''object'\''
 )
-select
-  (select count(*) from stuck),
-  (select count(*) from parsed where state_kind is distinct from '\''object'\'' or bookmarks is null);'
+SELECT '\''H|'\'' || run_hash FROM (SELECT run_hash FROM stuck ORDER BY run_hash) AS s
+UNION ALL
+SELECT '\''U|'\'' || n::text FROM unreadable;'
 
 ask() {
   # shellcheck disable=SC2016 # the container expands its own POSTGRES_USER and POSTGRES_DB
@@ -115,25 +164,70 @@ ask() {
     2>/dev/null
 }
 
+# parse_snapshot <raw output> <hashes out file>:
+# Validates every line strictly (H|<64-hex> or exactly one U|<digits>), writes
+# sorted hashes to <hashes out file>, and sets PARSED_UNREADABLE. Returns 1 on
+# any malformed output.
+h_re=$'^[ \t\r]*H[ \t\r]*[|][ \t\r]*([0-9a-f]{64})[ \t\r]*$'
+u_re=$'^[ \t\r]*U[ \t\r]*[|][ \t\r]*([0-9]{1,9})[ \t\r]*$'
+
+parse_snapshot() {
+  local raw="$1" out_file="$2" line seen_u=0
+  PARSED_UNREADABLE=0
+  : > "$out_file"
+  [ -n "$raw" ] || return 1
+  while IFS= read -r line || [ -n "$line" ]; do
+    [ -n "$line" ] || continue
+    if [[ "$line" =~ $h_re ]]; then
+      printf '%s\n' "${BASH_REMATCH[1]}" >> "$out_file"
+    elif [[ "$line" =~ $u_re ]]; then
+      seen_u=$((seen_u + 1))
+      [ "$seen_u" -eq 1 ] || return 1
+      PARSED_UNREADABLE="${BASH_REMATCH[1]}"
+    else
+      return 1
+    fi
+  done <<<"$raw"
+  [ "$seen_u" -eq 1 ] || return 1
+  LC_ALL=C sort -u -o "$out_file" "$out_file"
+  return 0
+}
+
+work_dir="$(mktemp -d)"
+trap 'rm -rf "$work_dir"' EXIT
+
 report_lines=()
 for pool in "$@"; do
   verdict=unknown
   detail=unknown
   if [[ "$pool" =~ ^[a-z0-9]+$ ]]; then
-    out="$(ask "$pool")" || out=""
-    if [[ "$out" =~ $answer ]]; then
-      stuck_n="${BASH_REMATCH[1]}"
-      unreadable_n="${BASH_REMATCH[2]}"
-      if [ "$stuck_n" -gt 0 ]; then
-        verdict=some
-        if [ "$unreadable_n" -eq 0 ]; then
-          detail="$stuck_n"
-        else
-          detail="${stuck_n}+"
+    out1="$(ask "$pool")" || out1=""
+    if parse_snapshot "$out1" "$work_dir/s1"; then
+      u1="$PARSED_UNREADABLE"
+      c1="$(wc -l < "$work_dir/s1" | tr -d ' ')"
+      if [ "$c1" -eq 0 ]; then
+        if [ "$u1" -eq 0 ]; then
+          verdict=none
+          detail=0
         fi
-      elif [ "$unreadable_n" -eq 0 ]; then
-        verdict=none
-        detail=0
+      else
+        if [ "$pause_s" -gt 0 ]; then sleep "$pause_s"; fi
+        out2="$(ask "$pool")" || out2=""
+        if parse_snapshot "$out2" "$work_dir/s2"; then
+          u2="$PARSED_UNREADABLE"
+          both="$(LC_ALL=C comm -12 "$work_dir/s1" "$work_dir/s2" | wc -l | tr -d ' ')"
+          if [ "$both" -gt 0 ]; then
+            verdict=some
+            if [ "$u1" -eq 0 ] && [ "$u2" -eq 0 ]; then
+              detail="$both"
+            else
+              detail="${both}+"
+            fi
+          elif [ "$u1" -eq 0 ] && [ "$u2" -eq 0 ]; then
+            verdict=none
+            detail=0
+          fi
+        fi
       fi
     fi
     report_lines+=("$pool $detail")
