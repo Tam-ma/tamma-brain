@@ -52,6 +52,15 @@
     }
   },
   "definitions": {
+    "AbsentCheck": {
+      "description": "A check among `build`, `lint`, `typecheck` — a check the project does not define. A check that is defined but whose command is missing or cannot run is failed, or a missing tool; it is not absent.\n\nRead only from a JSON string: a derived reader would also take an object such as `{\"lint\": null}`.",
+      "type": "string",
+      "enum": [
+        "build",
+        "lint",
+        "typecheck"
+      ]
+    },
     "CheckSource": {
       "type": "string",
       "enum": [
@@ -888,6 +897,14 @@
           "items": {
             "type": "string"
           }
+        },
+        "accepts_checks_absent": {
+          "description": "Checks among `build`, `lint`, `typecheck` that this step's checks ask for and accept in [`StepReceipt::checks_absent`] for a check the project does not define. Left out when empty.",
+          "type": "array",
+          "items": {
+            "$ref": "#/definitions/AbsentCheck"
+          },
+          "maxItems": 16
         },
         "after_calls": {
           "description": "Tamma #803: how many of the last `exact_calls` come after the model's turn, 1 to [`MAX_AFTER_CALLS`]. The client makes them in order, stops at the first that is not done, and reports each in [`StepReceipt::calls`].",

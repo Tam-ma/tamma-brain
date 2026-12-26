@@ -380,10 +380,11 @@ fn only_known_capabilities_are_forwarded() {
         "refusal_flows",
         "requirements_settled_by",
         "approval_changes",
+        "settle_choices",
     ] {
         assert!(KNOWN_CAPABILITIES.contains(&c), "{c}");
     }
-    assert_eq!(KNOWN_CAPABILITIES.len(), 25);
+    assert_eq!(KNOWN_CAPABILITIES.len(), 26);
     let caps = |v: &[&str]| v.iter().map(|c| c.to_string()).collect::<Vec<_>>();
     assert_eq!(known_capabilities(None), None);
     assert_eq!(known_capabilities(Some(&[])), Some(vec![]));
@@ -794,6 +795,29 @@ fn marked_answers_is_negotiable_and_not_sealed() {
     assert_eq!(
         known_capabilities(body.capabilities.as_deref()),
         Some(vec!["marked_answers".into()])
+    );
+}
+
+/// `settle_choices` is accepted in the body and the header and forwarded.
+/// The cell reads it at start only, so a run does not keep it in its token.
+#[test]
+fn settle_choices_is_negotiable_and_not_sealed() {
+    use tamma_brain_protocol::{
+        check_capabilities, known_capabilities, CAPABILITY_SETTLE_CHOICES, SEALED_STEP_CAPABILITIES,
+    };
+    assert_eq!(CAPABILITY_SETTLE_CHOICES, "settle_choices");
+    assert!(!SEALED_STEP_CAPABILITIES.contains(&CAPABILITY_SETTLE_CHOICES));
+    let mut req = request(None);
+    merge_header_capabilities_all(&mut req, ["optional_max_turns, settle_choices"]).expect("merge");
+    assert_eq!(
+        known_capabilities(req.capabilities.as_deref()),
+        Some(vec!["optional_max_turns".into(), "settle_choices".into()])
+    );
+    let body = request(Some(vec!["settle_choices".into()]));
+    check_capabilities(&body).expect("body");
+    assert_eq!(
+        known_capabilities(body.capabilities.as_deref()),
+        Some(vec!["settle_choices".into()])
     );
 }
 
