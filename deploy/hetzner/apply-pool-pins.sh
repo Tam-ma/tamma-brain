@@ -37,6 +37,12 @@ NEW_ENV="$2"
 STATE_DIR="$3"
 CELLS_IN="$4"
 PROJECT_LABEL="label=com.docker.compose.project=${COMPOSE_PROJECT:-tamma-cells}"
+PIN_CMD_TIMEOUT="${PIN_CMD_TIMEOUT:-30}"
+
+run_bounded() {
+  local secs="$1"; shift
+  timeout -k 10 "$secs" "$@" 9>&-
+}
 
 get_kv() {
   local f="$1" k="$2"
@@ -73,8 +79,8 @@ pool_image_ids() {
   local entry cids cid
   for entry in $CELLS_IN; do
     if [ "${entry#*=}" != "$1" ]; then continue; fi
-    cids="$(docker ps -aq --no-trunc --filter "$PROJECT_LABEL" --filter "label=com.docker.compose.service=${entry%%=*}" --filter "label=com.docker.compose.oneoff=False" </dev/null)" || return 1
-    for cid in $cids; do docker inspect --format '{{.Image}}' "$cid" </dev/null || return 1; done
+    cids="$(run_bounded "$PIN_CMD_TIMEOUT" docker ps -aq --no-trunc --filter "$PROJECT_LABEL" --filter "label=com.docker.compose.service=${entry%%=*}" --filter "label=com.docker.compose.oneoff=False" </dev/null)" || return 1
+    for cid in $cids; do run_bounded "$PIN_CMD_TIMEOUT" docker inspect --format '{{.Image}}' "$cid" </dev/null || return 1; done
   done
 }
 
@@ -126,12 +132,12 @@ for pool in desktop saas; do
   run_ids="$(pool_image_ids "$pool")" || refuse_engine "could not be asked which image its cells run"
   run_ids="$(sort -u <<<"$run_ids")"
   if [ -n "$run_ids" ]; then
-    new_id="$(docker image inspect --format '{{.Id}}' "$new_img" </dev/null 2>/dev/null || true)"
+    new_id="$(run_bounded "$PIN_CMD_TIMEOUT" docker image inspect --format '{{.Id}}' "$new_img" </dev/null 2>/dev/null || true)"
     if [ "$run_ids" != "$new_id" ]; then
       refuse_engine "has cells that do not all run the image that ${new_img##*:} names on this host"
     fi
   else
-    db_vol="$(docker volume ls -q --filter "$PROJECT_LABEL" --filter "label=com.docker.compose.volume=elsa-${pool}-pg" </dev/null)" \
+    db_vol="$(run_bounded "$PIN_CMD_TIMEOUT" docker volume ls -q --filter "$PROJECT_LABEL" --filter "label=com.docker.compose.volume=elsa-${pool}-pg" </dev/null)" \
       || refuse_engine "could not be asked whether it has a database"
     if [ -n "$db_vol" ]; then
       refuse_engine "has a database but no cells, so its engine image can't be checked; start its cells on their old image first"

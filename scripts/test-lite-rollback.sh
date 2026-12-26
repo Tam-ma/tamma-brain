@@ -224,8 +224,8 @@ at() { printf '{"versions":[{"version_id":"%s","percentage":%s}]}' "$1" "${2:-10
 v() { printf '{"id":"%s","metadata":{"created_on":"2026-12-26T%s:00.000Z"}}' "$1" "$2"; }
 newest "the newest is active" 0 "is active ($V2)" "$(at "$V2")" "[$(v "$V1" 11:00),$(v "$V2" 12:00)]"
 newest "the order of the list does not matter" 0 "is active ($V2)" "$(at "$V2")" "[$(v "$V2" 12:00),$(v "$V1" 11:00)]"
-newest "after a rollback" 1 "Nothing was changed" "$(at "$V1")" "[$(v "$V1" 11:00),$(v "$V2" 12:00)]"
-newest "split traffic" 1 "$V2@90" "$(at "$V2" 90)" "[$(v "$V2" 12:00)]"
+newest "after a rollback" 1 "Worker version check did not pass. Activate the intended version and retry." "$(at "$V1")" "[$(v "$V1" 11:00),$(v "$V2" 12:00)]"
+newest "split traffic" 1 "Worker version check did not pass. Activate the intended version and retry." "$(at "$V2" 90)" "[$(v "$V2" 12:00)]"
 newest "no Worker yet" 0 "no deployment yet" missing down
 newest "one failed read is tried again" 0 "is active ($V2)" "flaky$(at "$V2")" "[$(v "$V2" 12:00)]"
 newest "Cloudflare cannot be read" 3 "no clear answer" down down

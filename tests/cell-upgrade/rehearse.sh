@@ -244,7 +244,7 @@ FROM "Elsa"."WorkflowInstances" WHERE "CorrelationId" = :'run_id';
 SQL
 )"
 [[ "$pre_fin_row" == 1\|*\|Finished\|* ]] \
-  || { echo "::error::unexpected pre-move finished_run DB row: ${pre_fin_row}" >&2; exit 1; }
+  || { echo "::error::pre-move finished_run DB check failed (unexpected count or status)" >&2; exit 1; }
 python3 tests/cell-upgrade/driver.py verify-before-move "$GATEWAY_URL" "$KEY_DIR" "$RUNS_JSON"
 python3 tests/cell-upgrade/driver.py check-saas         "$GATEWAY_URL" "$KEY_DIR" "$RUNS_JSON"
 section_done "2. seeded desktop runs (incl. interrupted resume, fanout cycle, nested sub-flow), verified baseline responses & SaaS probe"
@@ -335,7 +335,7 @@ kill_pg_at() {
     echo "::error::deploy.lock was NOT held at kill point '${point}'" >&2
     exit 1
   fi
-  if [ "$point" = "during_stop" ]; then
+  if [ "$point" = "after_stop" ]; then
     local lock_rc=0 dc_before dc_after
     dc_before="$(sha256sum "${WORK_DIR}/docker-compose.cells.yml" | cut -d' ' -f1)"
     RUN_ATTEMPT=2 run_wrapper "$op_id" "$action" "$tag" 0 >/dev/null 2>&1 || lock_rc=$?
@@ -427,7 +427,7 @@ if os.path.isdir("/proc"):
             holders.append((pid, cmd))
 if not holders:
     print("holders=none")
-    sys.exit(0)
+    sys.exit(2)
 bad = []
 for pid, cmd in holders:
     ok = False
@@ -444,19 +444,46 @@ if bad:
 PY
 )" || holders_rc=$?
     if [ -z "$allowed_kind" ] || [ "$holders_rc" -ne 0 ]; then
-      echo "::error::deploy.lock held by unexpected process after killing process group at '${point}': ${holders_out}" >&2
+      echo "::error::deploy.lock held by unexpected or missing holder after killing process group at '${point}': ${holders_out}" >&2
       exit 1
     fi
-    # While the surviving bounded command holds deploy.lock, a second move AND a restore must be refused.
-    if ! flock -n "${STATE_DIR}/deploy.lock" true 2>/dev/null; then
-      local c_upg_rc=0 c_rest_rc=0
-      RUN_ATTEMPT=2 run_wrapper "$op_id" upgrade "$tag" 0 >/dev/null 2>&1 || c_upg_rc=$?
-      [ "$c_upg_rc" -ne 0 ] || { echo "::error::concurrent upgrade was allowed while surviving ${allowed_kind} held deploy.lock at '${point}'" >&2; exit 1; }
-      if ! flock -n "${STATE_DIR}/deploy.lock" true 2>/dev/null; then
-        RESTORE_MOVE_ID="$op_id" run_wrapper "${op_id}-lock-rest" restore "" 0 >/dev/null 2>&1 || c_rest_rc=$?
-        [ "$c_rest_rc" -ne 0 ] || { echo "::error::concurrent restore was allowed while surviving ${allowed_kind} held deploy.lock at '${point}'" >&2; exit 1; }
-      fi
+    # While the surviving bounded command holds deploy.lock, invoke upgrade-cell-pool.sh directly
+    # (no scp/ssh latency) with valid tag and valid move_id and require the exact Deploy locked error.
+    local probe_move_id probe_tag c_upg_log c_rest_log c_upg_pid c_rest_pid c_upg_rc=0 c_rest_rc=0
+    probe_move_id="$(grep -m1 '^MOVE_ID=' "${STATE_DIR}/move-${pool}.env" 2>/dev/null | cut -d= -f2- | tr -d "'" || true)"
+    [ -n "$probe_move_id" ] || probe_move_id="$op_id"
+    probe_tag="${tag:-$NEW_TAG}"
+    c_upg_log="${WORK_DIR}/probe-upg-${point}.log"
+    c_rest_log="${WORK_DIR}/probe-rest-${point}.log"
+    ( printf '%s' "$ADMIN_TOK" | env \
+        OP_ID="$op_id" RUN_ATTEMPT=2 TARGET_IMAGE="${IMAGE_REPO}:${probe_tag}" \
+        GATEWAY_URL="$GATEWAY_URL" STATE_DIR="$STATE_DIR" COMPOSE_PROJECT="$PROJ" \
+        EXTRA_COMPOSE_FILES="$EXTRA_FILES" STUCK_RUNS_SCRIPT="${WORK_DIR}/stuck-runs.sh" \
+        bash "${REPO_ROOT}/deploy/hetzner/upgrade-cell-pool.sh" upgrade \
+          "${WORK_DIR}/docker-compose.cells.yml" --profile shared-stores -- "$pool" \
+        >"$c_upg_log" 2>&1 ) &
+    c_upg_pid=$!
+    ( printf '%s' "$ADMIN_TOK" | env \
+        OP_ID="${op_id}-lock-rest" RUN_ATTEMPT=1 RESTORE_MOVE_ID="$probe_move_id" \
+        GATEWAY_URL="$GATEWAY_URL" STATE_DIR="$STATE_DIR" COMPOSE_PROJECT="$PROJ" \
+        EXTRA_COMPOSE_FILES="$EXTRA_FILES" STUCK_RUNS_SCRIPT="${WORK_DIR}/stuck-runs.sh" \
+        bash "${REPO_ROOT}/deploy/hetzner/upgrade-cell-pool.sh" restore \
+          "${WORK_DIR}/docker-compose.cells.yml" --profile shared-stores -- "$pool" \
+        >"$c_rest_log" 2>&1 ) &
+    c_rest_pid=$!
+    wait "$c_upg_pid" || c_upg_rc=$?
+    wait "$c_rest_pid" || c_rest_rc=$?
+    if [ "$c_upg_rc" -eq 0 ] || ! grep -q '^::error title=Deploy locked::' "$c_upg_log"; then
+      echo "::error::concurrent upgrade probe did not fail with Deploy locked while surviving ${allowed_kind} held deploy.lock at '${point}' (rc=${c_upg_rc})" >&2
+      tail -n 15 "$c_upg_log" >&2 || true
+      exit 1
     fi
+    if [ "$c_rest_rc" -eq 0 ] || ! grep -q '^::error title=Deploy locked::' "$c_rest_log"; then
+      echo "::error::concurrent restore probe did not fail with Deploy locked while surviving ${allowed_kind} held deploy.lock at '${point}' (rc=${c_rest_rc})" >&2
+      tail -n 15 "$c_rest_log" >&2 || true
+      exit 1
+    fi
+    rm -f "$c_upg_log" "$c_rest_log"
     local lock_t0=$SECONDS lock_freed=0
     while [ $((SECONDS - lock_t0)) -le "$lock_deadline_s" ]; do
       if flock -n "${STATE_DIR}/deploy.lock" true 2>/dev/null; then
@@ -695,7 +722,7 @@ SQL
 )"
 IFS='|' read -r t_cnt t_st t_fin_ms t_bms <<<"$timer_db"
 if [ "$t_cnt" != "1" ] || [ "$t_st" != "Finished" ] || [ "$t_bms" != "0" ] || [ "$t_fin_ms" -lt "$stop_confirmed_ms" ]; then
-  echo "::error::timer_run post-move DB check failed: got '${timer_db}' (stop_confirmed_ms=${stop_confirmed_ms})" >&2; exit 1
+  echo "::error::timer_run post-move DB check failed (count=${t_cnt} status=${t_st} bookmarks=${t_bms})" >&2; exit 1
 fi
 
 python3 tests/cell-upgrade/driver.py verify-reopened "$GATEWAY_URL" "$KEY_DIR" "$RUNS_JSON" after-move "$SEED_STATE_JSON"
@@ -713,7 +740,7 @@ FROM "Elsa"."WorkflowInstances" WHERE "CorrelationId" = :'run_id';
 SQL
 )"
 [ "$post_fin_row" = "$pre_fin_row" ] \
-  || { echo "::error::finished_run DB row changed after replay/read: before='${pre_fin_row}' after='${post_fin_row}'" >&2; exit 1; }
+  || { echo "::error::post-move finished_run DB check failed (row changed after replay/read)" >&2; exit 1; }
 python3 tests/cell-upgrade/driver.py check-saas      "$GATEWAY_URL" "$KEY_DIR" "$RUNS_JSON"
 python3 tests/cell-upgrade/seed.py verify-after-move desktop "$PROJ" "$WORK_DIR" "$REPO_ROOT" "$GATEWAY_URL" "$KEY_DIR" "$RUNS_JSON" "$SEED_STATE_JSON"
 section_done "4e. upgrade done + idempotency, Point 7 overdue timer (/events first, no /continue), Point 8 finished replay + upgraded-cell hit proof"

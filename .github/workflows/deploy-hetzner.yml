@@ -667,8 +667,8 @@ jobs:
 
           # Start Cloudflare Tunnel early (public image) so edge connectivity is live immediately.
           if [ "$USE_TUNNEL" = "true" ]; then
-            docker compose -f docker-compose.cells.yml --profile tunnel pull cloudflared
-            docker compose -f docker-compose.cells.yml --profile tunnel up -d --no-deps cloudflared
+            timeout -k 10 300 docker compose -f docker-compose.cells.yml --profile tunnel pull cloudflared
+            timeout -k 10 120 docker compose -f docker-compose.cells.yml --profile tunnel up -d --no-deps cloudflared
           fi
 
           # Only touch pools not left out by an unfinished move (DB, forwarder, cells).
@@ -688,19 +688,19 @@ jobs:
 
           PULL_SVCS=(redis redis-aof-compactor "${DB_SVCS[@]}" gateway)
           for pool in "${FLOWS_ON[@]}"; do PULL_SVCS+=("flow-store-$pool"); done
-          docker compose -f docker-compose.cells.yml "${PROFILES[@]}" pull "${PULL_SVCS[@]}"
+          timeout -k 10 600 docker compose -f docker-compose.cells.yml "${PROFILES[@]}" pull "${PULL_SVCS[@]}"
           # A cell image that is here is not pulled again: apply-pool-pins.sh has checked that it is
           # the one the pool runs, and a tag that was published again must not replace it.
           CELL_SVCS=()
           for entry in $CELLS; do CELL_SVCS+=("${entry%%=*}"); done
           if [ "${#CELL_SVCS[@]}" -gt 0 ]; then
-            docker compose -f docker-compose.cells.yml "${PROFILES[@]}" pull --policy missing "${CELL_SVCS[@]}"
+            timeout -k 10 600 docker compose -f docker-compose.cells.yml "${PROFILES[@]}" pull --policy missing "${CELL_SVCS[@]}"
           fi
 
           # Before the cells, which read the store as they start. Stops here if
           # a forwarder does not find the store's address.
           for pool in "${FLOWS_ON[@]}"; do
-            docker compose -f docker-compose.cells.yml "${PROFILES[@]}" up -d --no-deps --wait --wait-timeout 60 "flow-store-$pool"
+            timeout -k 10 120 docker compose -f docker-compose.cells.yml "${PROFILES[@]}" up -d --no-deps --wait --wait-timeout 60 "flow-store-$pool"
           done
 
           # Record the pulled images' digests for GET /version (the gateway
@@ -714,7 +714,7 @@ jobs:
             ref="$(grep -m1 "^${var}=" .env | cut -d= -f2- || true)"
             digest=""
             if [ -n "$ref" ]; then
-              digest="$(docker image inspect --format '{{index .RepoDigests 0}}' "$ref" 2>/dev/null || true)"
+              digest="$(timeout -k 10 30 docker image inspect --format '{{index .RepoDigests 0}}' "$ref" 2>/dev/null || true)"
             fi
             printf '%s\n' "$digest" > "build-info/${name}.tmp"
             chmod 0644 "build-info/${name}.tmp"

@@ -505,11 +505,8 @@ enum BodyInner {
     Object(std::collections::BTreeMap<String, Body>),
 }
 
-/// An answer's body (or any indexed field of it). The contract's output is
-/// public, and an answer can hold a run token, run id, or step text: printed,
-/// a body names only its error code (or the names of its fields), never a
-/// value. The one body printed in full is the refusal
-/// `deploy/lite/contract-retry.sh` waits out.
+/// Format contract responses using a fixed error code or field names.
+/// Preserve the exact retry response.
 #[derive(Clone, PartialEq)]
 pub struct Body(BodyInner);
 

@@ -218,6 +218,26 @@ case "${1:-}" in
 esac
 STUB
 chmod +x "$stub/pins/bin/docker"
+if ! command -v timeout >/dev/null 2>&1; then
+  cat > "$stub/pins/bin/timeout" <<'STUB'
+#!/usr/bin/env bash
+kill_after=""
+if [ "${1:-}" = "-k" ]; then kill_after="$2"; shift 2; fi
+secs="$1"; shift
+exec perl -MPOSIX=setsid,EINTR -e '
+my ($secs, $ka, @cmd) = @ARGV;
+my $pid = fork();
+die "fork: $!" unless defined $pid;
+if ($pid == 0) { setsid(); exec @cmd or exit 127; }
+my $timed_out = 0;
+$SIG{ALRM} = sub { $timed_out = 1; kill "TERM", -$pid; $SIG{ALRM} = sub { kill "KILL", -$pid; }; alarm($ka > 0 ? $ka : 1); };
+alarm($secs);
+while (1) { my $r = waitpid($pid, 0); last if $r == $pid || ($r < 0 && $! != EINTR); }
+my $st = $?; alarm(0); exit 124 if $timed_out; exit(($st & 127) ? 128 + ($st & 127) : ($st >> 8));
+' "$secs" "${kill_after:-0}" "$@"
+STUB
+  chmod +x "$stub/pins/bin/timeout"
+fi
 PINS_PATH_BEFORE="$PATH"; PATH="$stub/pins/bin:$PATH"
 cat > "$stub/pins/old.env" <<'ENV'
 TAMMA_ELSA_DESKTOP_IMAGE=ghcr.io/tam-ma/tamma-elsa:sha-aaaaaaa
@@ -342,7 +362,7 @@ rel_to_prod="$(python3 -c 'import os,sys; print(os.path.relpath("/opt/tamma-brai
 for sdir in "/opt/tamma-brain/upgrade-state" "$stub/symlink-to-prod" "$rel_to_prod"; do
   for kv in "TEST_KILL_AT=during_stop" "TEST_KILL_MARKER=/tmp/m"; do
     rc=0
-    out_prod="$(cd -P "$stub" && printf 'tok' | env OP_ID=op-prod RUN_ATTEMPT=1 TARGET_IMAGE="ghcr.io/tam-ma/tamma-elsa:sha-next111" \
+    out_prod="$(cd -P "$stub" && printf 'tok' | env PATH="$stub/pins/bin:$PATH" OP_ID=op-prod RUN_ATTEMPT=1 TARGET_IMAGE="ghcr.io/tam-ma/tamma-elsa:sha-next111" \
       STATE_DIR="$sdir" "$kv" \
       bash "$OLDPWD/$upgrade" upgrade "$stub/prod-compose.yml" -- desktop 2>&1)" || rc=$?
     if [ "$rc" -ne 2 ] || ! grep -q "forbidden in the production" <<<"$out_prod"; then
@@ -447,6 +467,11 @@ hdr="$(cat || true)"
 grep -q 'Authorization: Bearer test-admin-secret' <<<"$hdr" || { echo "missing token" >&2; exit 22; }
 printf '%s %s %s\n' "$method" "$url" "$body" >> "$STUB_LOG"
 if [[ "$url" == */v1/admin/cells/offline ]]; then
+  if [ -n "${STUB_OFFLINE_STARTED_MARKER:-}" ]; then : > "$STUB_OFFLINE_STARTED_MARKER"; fi
+  if [ -n "${STUB_OFFLINE_SLEEP:-}" ]; then
+    trap '' TERM
+    sleep "$STUB_OFFLINE_SLEEP"
+  fi
   cid="$(sed -n 's/.*"cell_id": *"\([^"]*\)".*/\1/p' <<<"$body")"
   if [ -n "${STUB_FAIL_OFFLINE_CELL:-}" ] && [ "$cid" = "$STUB_FAIL_OFFLINE_CELL" ]; then
     of_file="${STUB_DIR}/offline.fail.${cid}"
@@ -463,6 +488,11 @@ if [[ "$url" == */v1/admin/cells/offline ]]; then
   printf '{"ok":true}\n'; exit 0
 fi
 if [[ "$url" == */v1/admin/cells/register ]]; then
+  if [ -n "${STUB_REGISTER_STARTED_MARKER:-}" ]; then : > "$STUB_REGISTER_STARTED_MARKER"; fi
+  if [ -n "${STUB_REGISTER_SLEEP:-}" ]; then
+    trap '' TERM
+    sleep "$STUB_REGISTER_SLEEP"
+  fi
   cid="$(sed -n 's/.*"cell_id": *"\([^"]*\)".*/\1/p' <<<"$body")"
   if [ "${STUB_HALF_REOPEN:-0}" = "1" ] && [ "$cid" = "desktop-cell-2" ]; then exit 22; fi
   echo "active" > "$STUB_DIR/status.$cid"
@@ -493,12 +523,39 @@ find_script_pid() {
     p="$(ps -o ppid= -p "$p" 2>/dev/null | tr -d ' ' || true)"
   done
 }
+id_for_ref() {
+  local ref="$1" tag_key tag_part
+  tag_key="$(printf '%s' "$ref" | tr '/:@' '___')"
+  if [ -f "$STUB_DIR/tag.${tag_key}" ]; then
+    cat "$STUB_DIR/tag.${tag_key}"
+    return 0
+  fi
+  if [[ "$ref" == sha256:* ]]; then
+    printf '%s\n' "$ref"
+    return 0
+  fi
+  tag_part="${ref##*:}"
+  if [ -n "${STUB_ALIAS_TAG:-}" ] && [ "$tag_part" = "$STUB_ALIAS_TAG" ] && [ -n "${STUB_ALIAS_TARGET_ID:-}" ]; then
+    printf '%s\n' "$STUB_ALIAS_TARGET_ID"
+    return 0
+  fi
+  if [ "$tag_part" = "sha-6ddd6c0" ] || [ "$tag_part" = "sha-c9dc5e4" ]; then
+    echo "sha256:stub-image-id"
+  else
+    printf 'sha256:stub-%s\n' "$tag_part"
+  fi
+}
 cmd="${1:-}"; shift || true
 case "$cmd" in
   ps) echo ""; exit 0 ;;
   pull)
     printf 'docker_pull %s\n' "$*" >> "$STUB_LOG"
     if [ "${STUB_REGISTRY_DOWN:-0}" = "1" ]; then echo "registry unreachable" >&2; exit 1; fi
+    if [ -n "${STUB_PULL_REPUBLISH_ID:-}" ]; then
+      pull_ref="${*: -1}"
+      pull_key="$(printf '%s' "$pull_ref" | tr '/:@' '___')"
+      printf '%s\n' "$STUB_PULL_REPUBLISH_ID" > "$STUB_DIR/tag.${pull_key}"
+    fi
     exit 0 ;;
   tag)
     printf 'docker_tag %s %s\n' "$1" "$2" >> "$STUB_LOG"
@@ -524,7 +581,7 @@ case "$cmd" in
         || { [ "${STUB_TAG_POINTS_OTHER_LATE:-0}" = "1" ] && [ -f "$STUB_DIR/state/move-desktop.env" ]; }; then
         echo "sha256:mutated-tag-image-id"
       else
-        echo "sha256:stub-image-id"
+        id_for_ref "$img_arg"
       fi
     elif [[ "$*" == *"RepoDigests"* ]]; then
       printf '%s\n' "${STUB_REPO_DIGEST:-}"
@@ -542,17 +599,23 @@ case "$cmd" in
         if [[ "$target" == *saas* ]]; then pool_key="SAAS"; fi
         env_img="$(grep -m1 "^TAMMA_ELSA_${pool_key}_IMAGE=" "$STUB_DIR/.env" 2>/dev/null | cut -d= -f2- || echo "ghcr.io/tam-ma/tamma-elsa:sha-c9dc5e4")"
         ref="${STUB_RUNNING_IMAGE_REF:-$env_img}"
-        img_id="sha256:stub-image-id"
+        img_id="$(id_for_ref "$ref")"
         if [[ "$target" == *-cell-1 ]] && [ -n "${STUB_RUNNING_IMAGE_REF_CELL1:-}" ]; then ref="$STUB_RUNNING_IMAGE_REF_CELL1"; fi
         if [[ "$target" == *-cell-2 ]] && [ -n "${STUB_RUNNING_IMAGE_REF_CELL2:-}" ]; then ref="$STUB_RUNNING_IMAGE_REF_CELL2"; fi
         if [[ "$target" == *-cell-1 ]] && [ -n "${STUB_RUNNING_IMAGE_ID_CELL1:-}" ]; then img_id="$STUB_RUNNING_IMAGE_ID_CELL1"; fi
         if [[ "$target" == *-cell-2 ]] && [ -n "${STUB_RUNNING_IMAGE_ID_CELL2:-}" ]; then img_id="$STUB_RUNNING_IMAGE_ID_CELL2"; fi
         printf '%s %s\n' "$ref" "$img_id" ;;
       "{{.Image}}")
+        svc_name="${target#cid-}"
         if [ -n "${STUB_WRONG_IMAGE_CELL:-}" ] && [ "$target" = "cid-${STUB_WRONG_IMAGE_CELL}" ]; then
           echo "sha256:wrong-old-image"
+        elif [ -f "$STUB_DIR/running_img.${svc_name}" ]; then
+          cat "$STUB_DIR/running_img.${svc_name}"
         else
-          echo "sha256:stub-image-id"
+          pool_key="DESKTOP"
+          if [[ "$target" == *saas* ]]; then pool_key="SAAS"; fi
+          env_img="$(grep -m1 "^TAMMA_ELSA_${pool_key}_IMAGE=" "$STUB_DIR/.env" 2>/dev/null | cut -d= -f2- || echo "ghcr.io/tam-ma/tamma-elsa:sha-c9dc5e4")"
+          id_for_ref "$env_img"
         fi ;;
       *".State.Running"*) echo "exited false" ;;
       *) if [ "${STUB_UNCLEAN:-0}" = "1" ]; then echo "exited 137 false"; else echo "exited 0 false"; fi ;;
@@ -561,7 +624,11 @@ case "$cmd" in
   exec)
     while [[ "${1:-}" == -* ]]; do shift; done
     shift
-    if [ "${1:-}" = "timeout" ]; then shift 2; fi
+    if [ "${1:-}" = "timeout" ]; then
+      shift
+      if [ "${1:-}" = "-k" ]; then shift 2; fi
+      shift
+    fi
     case "${1:-}" in
       pg_isready) printf 'db_isready\n' >> "$STUB_LOG"; exit 0 ;;
       pg_dump) printf 'db_dump\n' >> "$STUB_LOG"; if [ "${STUB_DUMP_FAILS:-0}" = "1" ]; then exit 1; fi; printf 'PGDMP-stub\n'; exit 0 ;;
@@ -570,6 +637,21 @@ case "$cmd" in
       sh)
         printf 'db_sh\n' >> "$STUB_LOG"
         sql="$(cat || true)"
+        if grep -q "pg_terminate_backend" <<<"$sql"; then
+          printf 'db_terminate_sessions\n' >> "$STUB_LOG"
+          if [ "${STUB_STUCK_DB_SESSIONS:-0}" = "1" ]; then
+            echo "1"
+            exit 0
+          fi
+          rm -f "$STUB_DIR/leftover_sessions"
+          if grep -q "COUNT" <<<"$sql"; then echo "0"; fi
+        elif grep -q "pg_stat_activity" <<<"$sql" && grep -q "COUNT" <<<"$sql"; then
+          if [ "${STUB_STUCK_DB_SESSIONS:-0}" = "1" ] || [ -f "$STUB_DIR/leftover_sessions" ]; then
+            echo "1"
+          else
+            echo "0"
+          fi
+        fi
         if grep -q "DROP DATABASE" <<<"$sql"; then printf 'db_drop\n' >> "$STUB_LOG"; fi
         if grep -q "pg_restore" <<<"$*"; then printf 'db_restore\n' >> "$STUB_LOG"; fi
         if grep -q "pg_database_size" <<<"$sql"; then echo "1048576"; fi
@@ -605,6 +687,14 @@ case "$cmd" in
           for s in ${STUB_SIGNALS_IN_BACK:-}; do [ -n "$up_target" ] && kill -s "$s" "$up_target"; sleep 0.1; done
           if [ -n "${STUB_BACK_MARKER:-}" ]; then echo "$up_target" > "$STUB_BACK_MARKER.tmp"; mv "$STUB_BACK_MARKER.tmp" "$STUB_BACK_MARKER"; sleep 3; fi
         fi
+        # Record running container image IDs from .env (matching real Compose recreate/start).
+        for a in "$@"; do
+          if [[ "$a" =~ ^(desktop|saas)-cell-[12]$ ]]; then
+            pk="$( [ "${a%%-*}" = desktop ] && echo DESKTOP || echo SAAS )"
+            eimg="$(grep -m1 "^TAMMA_ELSA_${pk}_IMAGE=" "$STUB_DIR/.env" 2>/dev/null | cut -d= -f2- || true)"
+            if [ -n "$eimg" ]; then id_for_ref "$eimg" > "$STUB_DIR/running_img.${a}"; fi
+          fi
+        done
         exit 0 ;;
       config)
         printf 'config_image %s\n' "${TAMMA_ELSA_DESKTOP_IMAGE:-none}" >> "$STUB_LOG"
@@ -654,6 +744,12 @@ chmod +x "$stub/u/bin/curl" "$stub/u/bin/docker"
 
 run_u() {
   local op_id="$1" action="$2"; shift 2
+  local arg
+  for arg in "$@"; do
+    case "$arg" in
+      STUB_RUN_ATTEMPT=*) echo "BUG: pass STUB_RUN_ATTEMPT as env before run_u, not as an arg" >&2; return 99 ;;
+    esac
+  done
   local pool="${STUB_POOL:-desktop}"
   local attempt="${STUB_RUN_ATTEMPT-1}"
   printf '%s' "test-admin-secret" | env PATH="$stub/u/bin:$PATH" \
@@ -1099,6 +1195,7 @@ STUB
   # Now create a real unfinished upgrade from sha-6ddd6c0 -> sha-7b9904a (fails unhealthy before reopening,
   # writes move-desktop.env + backup + immutable ID/digest).
   printf 'TAMMA_ELSA_DESKTOP_IMAGE=ghcr.io/tam-ma/tamma-elsa:sha-6ddd6c0\nTAMMA_ELSA_SAAS_IMAGE=ghcr.io/tam-ma/tamma-elsa:sha-6ddd6c0\n' > "$stub/u/.env"
+  rm -f "$stub/u/running_img."*
   DIGEST_PIN="ghcr.io/tam-ma/tamma-elsa@sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
   rc=0; out_u343="$(run_u op-r6-p3-upg upgrade TARGET_IMAGE="ghcr.io/tam-ma/tamma-elsa:sha-7b9904a" \
     STUB_REPO_DIGEST="$DIGEST_PIN" STUB_UNHEALTHY=1 2>&1)" || rc=$?
@@ -1198,7 +1295,7 @@ STUB
     || fail "Point 2: next move did not finish cleanly: $out_next"
   # Restore .env back to sha-c9dc5e4 for subsequent legacy/saas tests.
   printf 'TAMMA_ELSA_DESKTOP_IMAGE=ghcr.io/tam-ma/tamma-elsa:sha-c9dc5e4\n' > "$stub/u/.env"
-  rm -f "$stub/u/pool-desktop.env" "$stub/u/state/pin-desktop.env" "$stub/u/state/done-desktop.env"
+  rm -f "$stub/u/pool-desktop.env" "$stub/u/state/pin-desktop.env" "$stub/u/state/done-desktop.env" "$stub/u/running_img."*
 
   # Point 3 live test: legacy move file written by older script on main (no MOVE_ID / OLD_IMAGE_ID)
   # MUST refuse upgrade, restore, AND reset_empty with a clear message and touch NOTHING!
@@ -1619,8 +1716,8 @@ LEG
     fail "R1 setup: expected move file with CELLS_STARTED=no"
   fi
   : > "$stub/u/log"
-  rc=0; out_r1="$(run_u op-r1-kill upgrade TARGET_IMAGE="ghcr.io/tam-ma/tamma-elsa:sha-next801" \
-    STUB_RUN_ATTEMPT=2 PULL_TARGET=1 STUB_REGISTRY_DOWN=1 2>&1)" || rc=$?
+  rc=0; out_r1="$(STUB_RUN_ATTEMPT=2 run_u op-r1-kill upgrade TARGET_IMAGE="ghcr.io/tam-ma/tamma-elsa:sha-next801" \
+    PULL_TARGET=1 STUB_REGISTRY_DOWN=1 2>&1)" || rc=$?
   [ "$rc" -ne 0 ] || fail "R1: retry with registry down should exit non-zero"
   went_back "R1 retry with registry down" "$out_r1" "$img_r1"
 
@@ -1644,7 +1741,9 @@ LEG
     STUB_UNEXP_LATE=1 STUB_UNEXP_NB=some STUB_TAG_POINTS_OTHER_LATE=1 STUB_MISSING_CONTAINER=desktop-cell-2 2>&1)" || rc=$?
   [ "$rc" -ne 0 ] || fail "R3a: should fail move on late unexpected runs"
   went_back "R3a republished tag + missing container" "$out_r3a" "$img_r1"
-  retag_line="$(grep -n "^docker_tag sha256:stub-image-id ${img_r1}$" "$stub/u/log" | head -n1 | cut -d: -f1 || true)"
+  img_r1_id="sha256:stub-${img_r1##*:}"
+  if [ "${img_r1##*:}" = "sha-6ddd6c0" ] || [ "${img_r1##*:}" = "sha-c9dc5e4" ]; then img_r1_id="sha256:stub-image-id"; fi
+  retag_line="$(grep -n "^docker_tag ${img_r1_id} ${img_r1}$" "$stub/u/log" | head -n1 | cut -d: -f1 || true)"
   up_line="$(grep -n '^compose up --pull never -d --no-recreate' "$stub/u/log" | head -n1 | cut -d: -f1 || true)"
   if [ -z "$retag_line" ] || [ -z "$up_line" ] || [ "$retag_line" -ge "$up_line" ]; then
     fail "R3a: way-back did not retag OLD_IMAGE before compose up! log=$(cat "$stub/u/log")"
@@ -1693,8 +1792,8 @@ LEG
     grep -q '^CELLS_STARTED=no$' "$stub/u/state/move-desktop.env" \
       || fail "R4: CELLS_STARTED was already yes before new cells started!"
     : > "$stub/u/log"
-    rc=0; out_r4="$(run_u op-r4-kill upgrade TARGET_IMAGE="ghcr.io/tam-ma/tamma-elsa:sha-next804" \
-      STUB_RUN_ATTEMPT=2 PULL_TARGET=1 STUB_REGISTRY_DOWN=1 2>&1)" || rc=$?
+    rc=0; out_r4="$(STUB_RUN_ATTEMPT=2 run_u op-r4-kill upgrade TARGET_IMAGE="ghcr.io/tam-ma/tamma-elsa:sha-next804" \
+      PULL_TARGET=1 STUB_REGISTRY_DOWN=1 2>&1)" || rc=$?
     [ "$rc" -ne 0 ] || fail "R4: failed retry should exit non-zero"
     went_back "R4 kill during settings writes + failed retry" "$out_r4" "$img_r1"
     [ ! -f "$stub/u/pool-desktop.env" ] || fail "R4: pool-desktop.env was not restored to unset"
@@ -1741,7 +1840,7 @@ print(p.pid)
     MIN_FREE_MIB=1 DRAIN_WAIT=0 WAIT_TIMEOUT=2 CLOSE_RETRY_WAIT=0 STOP_LIMIT=6 \
     TARGET_IMAGE="ghcr.io/tam-ma/tamma-elsa:sha-next809" \
     TEST_KILL_AT=during_stop TEST_KILL_MARKER="$stub/u/r9.kill" \
-    STUB_STOP_STARTED_MARKER="$stub/u/r9.stop" STUB_STOP_SLEEP=2 \
+    STUB_STOP_STARTED_MARKER="$stub/u/r9.stop" STUB_STOP_SLEEP=4 \
     bash "$upgrade" upgrade "$stub/u/docker-compose.cells.yml" -- desktop)"
   for _ in $(seq 1 100); do [ -f "$stub/u/r9.kill" ] && [ -f "$stub/u/r9.stop" ] && break; sleep 0.1; done
   kill -9 -- "-${r9_pgid}" 2>/dev/null || true
@@ -1752,12 +1851,45 @@ print(p.pid)
   if flock -n "$stub/u/state/deploy.lock" true 2>/dev/null; then
     fail "R9: deploy.lock was NOT held while surviving stop still ran after killing PGID"
   else
-    # While the surviving stop holds deploy.lock, both a second move and a restore must be refused.
-    r9_upg_rc=0; run_u op-r9 upgrade TARGET_IMAGE="ghcr.io/tam-ma/tamma-elsa:sha-next809" STUB_RUN_ATTEMPT=2 >/dev/null 2>&1 || r9_upg_rc=$?
-    [ "$r9_upg_rc" -ne 0 ] || fail "R9: second upgrade was allowed while surviving stop held deploy.lock"
-    if ! flock -n "$stub/u/state/deploy.lock" true 2>/dev/null; then
-      r9_rest_rc=0; run_u op-r9-rest restore RESTORE_MOVE_ID="op-r9" >/dev/null 2>&1 || r9_rest_rc=$?
-      [ "$r9_rest_rc" -ne 0 ] || fail "R9: restore was allowed while surviving stop held deploy.lock"
+    # On Linux, require at least one holder in /proc/*/fd and verify every holder is only the stop command.
+    if [ -d /proc ]; then
+      python3 - "$stub/u/state/deploy.lock" <<'PY' || fail "R9: deploy.lock holder check failed"
+import os, sys
+lp = os.path.realpath(sys.argv[1])
+lst = os.stat(lp)
+me = os.getpid()
+holders = []
+for n in os.listdir("/proc"):
+    if not n.isdigit() or int(n) == me:
+        continue
+    fd_dir = f"/proc/{n}/fd"
+    try:
+        fds = os.listdir(fd_dir)
+    except OSError:
+        continue
+    for fd in fds:
+        try:
+            st = os.stat(f"{fd_dir}/{fd}")
+            if st.st_ino == lst.st_ino and st.st_dev == lst.st_dev:
+                cmd = open(f"/proc/{n}/cmdline", "rb").read().replace(b"\x00", b" ").decode("utf-8", "replace").strip()
+                holders.append((int(n), cmd))
+                break
+        except OSError:
+            continue
+assert holders, "expected at least one lock holder while lock is held"
+for pid, cmd in holders:
+    assert ("timeout" in cmd and "stop" in cmd) or ("docker" in cmd and "stop" in cmd), f"unexpected holder {pid}: {cmd}"
+PY
+    fi
+    # While the surviving stop holds deploy.lock, both a valid upgrade retry and a valid restore
+    # must fail with the exact Deploy locked message (never an unrelated arg/move-id error).
+    r9_upg_rc=0; r9_upg_out="$(STUB_RUN_ATTEMPT=2 run_u op-r9 upgrade TARGET_IMAGE="ghcr.io/tam-ma/tamma-elsa:sha-next809" 2>&1)" || r9_upg_rc=$?
+    if [ "$r9_upg_rc" -eq 0 ] || ! grep -q '^::error title=Deploy locked::' <<<"$r9_upg_out"; then
+      fail "R9: second upgrade did not fail with Deploy locked (rc=$r9_upg_rc out=$r9_upg_out)"
+    fi
+    r9_rest_rc=0; r9_rest_out="$(run_u op-r9-rest restore RESTORE_MOVE_ID="op-r9" 2>&1)" || r9_rest_rc=$?
+    if [ "$r9_rest_rc" -eq 0 ] || ! grep -q '^::error title=Deploy locked::' <<<"$r9_rest_out"; then
+      fail "R9: restore did not fail with Deploy locked (rc=$r9_rest_rc out=$r9_rest_out)"
     fi
   fi
   r9_freed=0
@@ -1766,8 +1898,222 @@ print(p.pid)
     sleep 0.1
   done
   [ "$r9_freed" -eq 1 ] || fail "R9: deploy.lock was not released within stop deadline"
-  rm -f "$stub/u/state/move-desktop.env" "$stub/u/state/elsa-desktop-op-back-image.pgdump.gz"
+  rm -f "$stub/u/state/move-desktop.env" "$stub/u/state/elsa-desktop-op-back-image.pgdump.gz" "$stub/u/running_img."*
   echo "active" > "$stub/u/status.desktop-cell-1"; echo "active" > "$stub/u/status.desktop-cell-2"
+
+  # P0: Pin exactly the two CI jobs (flow-store-env and cell-pool-move-rehearsal) to ubuntu-24.04.
+  for job_id in flow-store-env cell-pool-move-rehearsal; do
+    job_runs_on="$(awk -v j="$job_id" '
+      $0 ~ "^  " j ":" { on=1; next }
+      on && /^  [a-zA-Z0-9_-]+:/ { exit }
+      on && /^    runs-on:/ { print $2; exit }
+    ' .github/workflows/ci.yml)"
+    [ "$job_runs_on" = "ubuntu-24.04" ] || fail "P0: ci.yml job ${job_id} runs-on='${job_runs_on}', want ubuntu-24.04"
+  done
+
+  # P2: Reopening shortcut must pull/resolve target under lock first and decide on immutable image ID.
+  #     If pull republishes the same tag from A to B while PHASE=reopening, BOTH cells must be stopped before B starts!
+  rm -f "$stub/u/tag."* "$stub/u/running_img."* "$stub/u/state/move-desktop.env" "$stub/u/state/done-desktop.env"
+  printf 'TAMMA_ELSA_DESKTOP_IMAGE=ghcr.io/tam-ma/tamma-elsa:sha-c9dc5e4\n' > "$stub/u/.env"
+  rc=0; run_u op-p2-repub upgrade TARGET_IMAGE="ghcr.io/tam-ma/tamma-elsa:sha-p2tag1" STUB_HALF_REOPEN=1 >/dev/null 2>&1 || rc=$?
+  [ "$rc" -ne 0 ] || fail "P2 setup: half reopen should fail"
+  grep -q '^PHASE=reopening$' "$stub/u/state/move-desktop.env" || fail "P2 setup: PHASE=reopening not written"
+  grep -q '^NEW_IMAGE_ID=sha256:stub-sha-p2tag1$' "$stub/u/state/move-desktop.env" || fail "P2: NEW_IMAGE_ID not stored in move file"
+  : > "$stub/u/log"
+  out_p2="$(run_u op-p2-repub2 upgrade TARGET_IMAGE="ghcr.io/tam-ma/tamma-elsa:sha-p2tag1" \
+    PULL_TARGET=1 STUB_PULL_REPUBLISH_ID="sha256:stub-p2-republished-B" 2>&1)" \
+    || fail "P2: republished tag during reopening failed: $out_p2"
+  p2_stop_line="$(grep -n '^compose stop -t 60 desktop-cell-1 desktop-cell-2$' "$stub/u/log" | head -n1 | cut -d: -f1 || true)"
+  p2_up_line="$(grep -n '^compose up --pull never -d --wait --wait-timeout 2 desktop-cell-1 desktop-cell-2$' "$stub/u/log" | head -n1 | cut -d: -f1 || true)"
+  if [ -z "$p2_stop_line" ] || [ -z "$p2_up_line" ] || [ "$p2_stop_line" -ge "$p2_up_line" ]; then
+    fail "P2: republished tag during reopening skipped compose stop before starting B! log=$(cat "$stub/u/log")"
+  fi
+  rm -f "$stub/u/tag."* "$stub/u/running_img."* "$stub/u/state/move-desktop.env" "$stub/u/state/done-desktop.env"
+
+  # P3: Once CELLS_STARTED=yes, upgrade must refuse a target whose immutable image ID equals OLD_IMAGE_ID
+  #     before anything is stopped, across after_one_started, after_pin, after_one_registered, fix_forward,
+  #     and via another tag pointing to the same old image. Message names restore ONLY where restore is allowed!
+  for p3_case in after_one_started after_pin after_one_registered; do
+    rm -f "$stub/u/tag."* "$stub/u/running_img."* "$stub/u/state/move-desktop.env" "$stub/u/state/done-desktop.env" "$stub/u/p3.m"
+    printf 'TAMMA_ELSA_DESKTOP_IMAGE=ghcr.io/tam-ma/tamma-elsa:sha-c9dc5e4\n' > "$stub/u/.env"
+    echo "active" > "$stub/u/status.desktop-cell-1"; echo "active" > "$stub/u/status.desktop-cell-2"
+    ( run_u "op-p3-${p3_case}" upgrade TARGET_IMAGE="ghcr.io/tam-ma/tamma-elsa:sha-p3new1" \
+        TEST_KILL_AT="$p3_case" TEST_KILL_MARKER="$stub/u/p3.m" >/dev/null 2>&1 ) &
+    p3_job=$!
+    for _ in $(seq 1 100); do [ -f "$stub/u/p3.m" ] && break; sleep 0.1; done
+    p3_pid="$(pgrep -f "upgrade-cell-pool.sh upgrade $stub/u/docker-compose.cells.yml" | head -n1 || true)"
+    if [ -n "$p3_pid" ]; then pkill -9 -P "$p3_pid" 2>/dev/null || true; kill -9 "$p3_pid" 2>/dev/null || true; fi
+    wait "$p3_job" 2>/dev/null || true
+    # Same old tag
+    : > "$stub/u/log"
+    rc=0; out_p3="$(run_u "op-p3-back-${p3_case}" upgrade TARGET_IMAGE="ghcr.io/tam-ma/tamma-elsa:sha-c9dc5e4" 2>&1)" || rc=$?
+    if [ "$rc" -eq 0 ] || ! grep -q "upgrade_to_old_image" <<<"$out_p3" || grep -q '^compose stop ' "$stub/u/log"; then
+      fail "P3 (${p3_case}): upgrade to OLD_IMAGE was not refused before stop! rc=$rc out=$out_p3"
+    fi
+    if [ "$p3_case" = "after_one_registered" ]; then
+      if grep -qi 'restore' <<<"$out_p3"; then fail "P3 (${p3_case}): message named restore even though reopening already started: $out_p3"; fi
+    else
+      if ! grep -q "restore" <<<"$out_p3"; then fail "P3 (${p3_case}): message omitted restore where restore is allowed: $out_p3"; fi
+    fi
+    # Different tag pointing to the exact same OLD_IMAGE_ID
+    : > "$stub/u/log"
+    rc=0; out_p3a="$(run_u "op-p3-alias-${p3_case}" upgrade TARGET_IMAGE="ghcr.io/tam-ma/tamma-elsa:sha-p3alias" \
+      STUB_ALIAS_TAG="sha-p3alias" STUB_ALIAS_TARGET_ID="sha256:stub-image-id" 2>&1)" || rc=$?
+    if [ "$rc" -eq 0 ] || ! grep -q "upgrade_to_old_image" <<<"$out_p3a" || grep -q '^compose stop ' "$stub/u/log"; then
+      fail "P3 (${p3_case} alias): alias tag pointing to OLD_IMAGE_ID was not refused before stop! rc=$rc out=$out_p3a"
+    fi
+  done
+  # P3 in PHASE=fix_forward: must also refuse OLD_IMAGE without naming restore!
+  sed -i.bak 's/^PHASE=.*/PHASE=fix_forward/' "$stub/u/state/move-desktop.env" && rm -f "$stub/u/state/move-desktop.env.bak"
+  : > "$stub/u/log"
+  rc=0; out_p3ff="$(run_u op-p3-ff upgrade TARGET_IMAGE="ghcr.io/tam-ma/tamma-elsa:sha-c9dc5e4" 2>&1)" || rc=$?
+  if [ "$rc" -eq 0 ] || ! grep -q "upgrade_to_old_image" <<<"$out_p3ff" || grep -q '^compose stop ' "$stub/u/log" || grep -qi 'restore' <<<"$out_p3ff"; then
+    fail "P3 (fix_forward): wrong refusal or named restore! rc=$rc out=$out_p3ff"
+  fi
+  rm -f "$stub/u/state/move-desktop.env" "$stub/u/running_img."*
+  echo "active" > "$stub/u/status.desktop-cell-1"; echo "active" > "$stub/u/status.desktop-cell-2"
+
+  # P4: Mutating admin_req (offline / register) keeps FD 9 so a surviving call still holds deploy.lock.
+  rm -f "$stub/u/p4.off" "$stub/u/state/move-desktop.env"
+  p4_pgid="$(python3 -c '
+import subprocess, sys
+p = subprocess.Popen(sys.argv[1:], start_new_session=True, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+p.stdin.write(b"test-admin-secret"); p.stdin.close()
+print(p.pid)
+' env PATH="$stub/u/bin:$PATH" OP_ID=op-p4-adm RUN_ATTEMPT=1 STUB_DIR="$stub/u" STUB_LOG="$stub/u/log" STATE_DIR="$stub/u/state" \
+    STUCK_RUNS_SCRIPT="$stub/u/stuck-runs.sh" UNEXPECTED_RUNS_SCRIPT="$stub/u/unexpected-runs.sh" \
+    MIN_FREE_MIB=1 DRAIN_WAIT=0 WAIT_TIMEOUT=2 CLOSE_RETRY_WAIT=0 \
+    TARGET_IMAGE="ghcr.io/tam-ma/tamma-elsa:sha-p4test" \
+    STUB_OFFLINE_STARTED_MARKER="$stub/u/p4.off" STUB_OFFLINE_SLEEP=2 \
+    bash "$upgrade" upgrade "$stub/u/docker-compose.cells.yml" -- desktop)"
+  for _ in $(seq 1 100); do [ -f "$stub/u/p4.off" ] && break; sleep 0.1; done
+  kill -9 -- "-${p4_pgid}" 2>/dev/null || true
+  for _ in $(seq 1 50); do
+    ps -o pgid= -e 2>/dev/null | awk -v g="$p4_pgid" '$1 == g { found=1 } END { exit !found }' || break
+    sleep 0.1
+  done
+  if flock -n "$stub/u/state/deploy.lock" true 2>/dev/null; then
+    fail "P4: deploy.lock was NOT held while surviving mutating admin_req (offline) still ran!"
+  fi
+  p4_freed=0
+  for _ in $(seq 1 60); do
+    if flock -n "$stub/u/state/deploy.lock" true 2>/dev/null; then p4_freed=1; break; fi
+    sleep 0.1
+  done
+  [ "$p4_freed" -eq 1 ] || fail "P4: deploy.lock was not released after mutating admin_req ended"
+  rm -f "$stub/u/state/move-desktop.env" "$stub/u/p4.off"
+  echo "active" > "$stub/u/status.desktop-cell-1"; echo "active" > "$stub/u/status.desktop-cell-2"
+
+  # P5: Staging loop failure stops before changing anything and names the failing file.
+  if [ "$(id -u)" -ne 0 ]; then
+    mkdir -p "$stub/u/.stage-p5-1"
+    printf 'BAD-STAGE\n' > "$stub/u/.stage-p5-1/stuck-runs.sh"
+    chmod 000 "$stub/u/.stage-p5-1/stuck-runs.sh"
+    p5_before="$(sha256sum "$stub/u/stuck-runs.sh")"
+    : > "$stub/u/log"
+    rc=0; out_p5="$(run_u op-p5-stage upgrade TARGET_IMAGE="ghcr.io/tam-ma/tamma-elsa:sha-p5test" \
+      STAGE_DIR="$stub/u/.stage-p5-1" 2>&1)" || rc=$?
+    chmod 600 "$stub/u/.stage-p5-1/stuck-runs.sh" 2>/dev/null || true
+    rm -rf "$stub/u/.stage-p5-1"
+    p5_after="$(sha256sum "$stub/u/stuck-runs.sh")"
+    if [ "$rc" -eq 0 ] || ! grep -q "stuck-runs.sh" <<<"$out_p5" || [ "$p5_before" != "$p5_after" ] || grep -q '/offline' "$stub/u/log"; then
+      fail "P5: staging failure did not stop cleanly with filename! rc=$rc out=$out_p5"
+    fi
+  fi
+
+  # P6: Unified state reporter function exists, reports half-registered gateway as UNKNOWN,
+  #     never contradicts MOVE_FILE, and redundant write before rm in go_back is gone.
+  grep -q '^report_final_state()' "$upgrade" || fail "P6: upgrade-cell-pool.sh missing report_final_state()"
+  if awk '/^go_back\(\)/,/^}/' "$upgrade" | grep -B2 'rm -f "\$MOVE_FILE"' | grep -q 'write_move_file'; then
+    fail "P6: go_back still has redundant write_move_file right before rm -f MOVE_FILE"
+  fi
+  echo "active" > "$stub/u/status.desktop-cell-1"; echo "offline" > "$stub/u/status.desktop-cell-2"
+  rc=0; out_p6="$(run_u op-p6-half upgrade TARGET_IMAGE="ghcr.io/tam-ma/tamma-elsa:sha-p6test" STUB_MISSING_IMAGE=1 2>&1)" || rc=$?
+  echo "active" > "$stub/u/status.desktop-cell-1"; echo "active" > "$stub/u/status.desktop-cell-2"
+  if [ "$rc" -eq 0 ] || ! grep -q "state is UNKNOWN" <<<"$out_p6" || ! grep -q "^State: pool=unknown " <<<"$out_p6"; then
+    fail "P6: half-registered gateway did not report UNKNOWN via report_final_state! rc=$rc out=$out_p6"
+  fi
+
+  # P7: Time limits on remaining commands + whole-run deadline calculation checked against 85m job limit.
+  grep -q '^run_bounded()' "$pins" || fail "P7: apply-pool-pins.sh missing run_bounded helper"
+  grep -q 'timeout -k 10' "$wf" || fail "P7: deploy-hetzner.yml missing timeout -k on pull/up/inspect calls"
+  grep -q 'CLOSE_TO_END_BUDGET=' "$upgrade" || fail "P7: upgrade-cell-pool.sh missing CLOSE_TO_END_BUDGET calculation"
+  grep -q 'TOTAL_WORST_CASE_BUDGET=' "$upgrade" || fail "P7: upgrade-cell-pool.sh missing TOTAL_WORST_CASE_BUDGET calculation"
+  job_move_min="$(sed -nE 's/^    timeout-minutes: \$\{\{ inputs\.pool_upgrade_action != '\'''\'' && ([0-9]+) \|\| 30 \}\}$/\1/p' "$wf" | head -n1)"
+  p7_calc="$(bash -c '
+    CMD_TIMEOUT=30 STOP_TIMEOUT=60 WAIT_TIMEOUT=240 DRAIN_WAIT=10 DUMP_TIMEOUT=300 PULL_TIMEOUT=900
+    STOP_LIMIT=$((STOP_TIMEOUT + 60)) UP_LIMIT=$((WAIT_TIMEOUT + 60)) DUMP_LIMIT=$((DUMP_TIMEOUT + 30)) PULL_LIMIT="$PULL_TIMEOUT"
+    eval "$(awk "/^RUN_DEADLINE_SECONDS=/,/^TOTAL_WORST_CASE_BUDGET=/ { print }" "$1")"
+    printf "%s %s %s\n" "${CLOSE_TO_END_BUDGET:-0}" "${TOTAL_WORST_CASE_BUDGET:-0}" "${RUN_DEADLINE_SECONDS:-0}"
+  ' _ "$upgrade")"
+  read -r p7_close p7_total p7_deadline <<<"$p7_calc"
+  if [ "$p7_close" -le 0 ] || [ "$p7_total" -le "$p7_close" ] || [ "$p7_total" -gt "$p7_deadline" ] || [ "$p7_deadline" -ge $((job_move_min * 60)) ]; then
+    fail "P7: budget check failed (close=${p7_close}s total=${p7_total}s deadline=${p7_deadline}s job=${job_move_min}m)"
+  fi
+  : > "$stub/u/log"
+  rc=0; out_p7="$(run_u op-p7-deadline upgrade TARGET_IMAGE="ghcr.io/tam-ma/tamma-elsa:sha-p7test" RUN_DEADLINE_SECONDS=10 2>&1)" || rc=$?
+  if [ "$rc" -eq 0 ] || ! grep -q "nothing was changed" <<<"$out_p7" || grep -q '/offline' "$stub/u/log" || [ -f "$stub/u/state/move-desktop.env" ]; then
+    fail "P7: insufficient time left did not stop before closing pool! rc=$rc out=$out_p7"
+  fi
+
+  # P8a: Restore image lookup/pull must happen ONLY after deploy.lock is taken (never in run-pool-move-remote.sh outside lock).
+  rm -f "$stub/u/running_img."* "$stub/u/state/move-desktop.env" "$stub/u/state/done-desktop.env"
+  printf 'TAMMA_ELSA_DESKTOP_IMAGE=ghcr.io/tam-ma/tamma-elsa:sha-6ddd6c0\nTAMMA_ELSA_SAAS_IMAGE=ghcr.io/tam-ma/tamma-elsa:sha-6ddd6c0\n' > "$stub/u/.env"
+  DIG_P8="ghcr.io/tam-ma/tamma-elsa@sha256:abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789"
+  rc=0; run_u op-p8-upg upgrade TARGET_IMAGE="ghcr.io/tam-ma/tamma-elsa:sha-p8new1" STUB_REPO_DIGEST="$DIG_P8" STUB_UNHEALTHY=1 >/dev/null 2>&1 || rc=$?
+  [ "$rc" -ne 0 ] || fail "P8a setup: upgrade should fail unhealthy"
+  mkdir -p "$stub/u/stage-p8"
+  cp "$remote" "$upgrade" "$stub/u/stage-p8/"
+  : > "$stub/u/log"
+  (
+    exec 9>"$stub/u/state/deploy.lock"
+    flock -n 9
+    rc=0
+    printf 'test-admin-secret' | env PATH="$stub/u/bin:$PATH" STUB_DIR="$stub/u" STUB_LOG="$stub/u/log" \
+      TAMMA_DEPLOY_DIR="$stub/u" TAMMA_STATE_DIR="$stub/u/state" \
+      GATEWAY_URL="http://127.0.0.1:8080" DRAIN_WAIT=0 CLOSE_RETRY_WAIT=0 WAIT_TIMEOUT=2 \
+      STUCK_RUNS_SCRIPT="$stub/u/stuck-runs.sh" UNEXPECTED_RUNS_SCRIPT="$stub/u/unexpected-runs.sh" \
+      STUB_LOCAL_ID_MISSING=1 \
+      bash "$stub/u/stage-p8/run-pool-move-remote.sh" op-p8-rest restore desktop "" 0 0 1 op-p8-upg >/dev/null 2>&1 || rc=$?
+    [ "$rc" -ne 0 ] || echo "FAIL_LOCK" > "$stub/u/p8.err"
+  )
+  [ ! -f "$stub/u/p8.err" ] || fail "P8a: restore succeeded while deploy.lock was held"
+  if grep -q '^docker_pull ' "$stub/u/log"; then
+    fail "P8a: restore pulled image BEFORE taking deploy.lock! log=$(cat "$stub/u/log")"
+  fi
+
+  # P8b: In-container timeout on pg_restore & psql + leftover DB session termination before each DB step.
+  grep -q 'timeout -k 10 .*pg_restore' "$upgrade" || fail "P8b: pg_restore missing in-container timeout -k"
+  grep -q 'timeout -k 10 .*psql' "$upgrade" || fail "P8b: psql missing in-container timeout -k"
+  rm -f "$stub/u/p8.load"
+  p8_pgid="$(python3 -c '
+import subprocess, sys
+p = subprocess.Popen(sys.argv[1:], start_new_session=True, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+p.stdin.write(b"test-admin-secret"); p.stdin.close()
+print(p.pid)
+' env PATH="$stub/u/bin:$PATH" OP_ID=op-p8-rest1 RUN_ATTEMPT=1 STUB_DIR="$stub/u" STUB_LOG="$stub/u/log" STATE_DIR="$stub/u/state" \
+    STUCK_RUNS_SCRIPT="$stub/u/stuck-runs.sh" UNEXPECTED_RUNS_SCRIPT="$stub/u/unexpected-runs.sh" \
+    MIN_FREE_MIB=1 DRAIN_WAIT=0 WAIT_TIMEOUT=2 CLOSE_RETRY_WAIT=0 RESTORE_MOVE_ID="op-p8-upg" \
+    TEST_KILL_AT=during_load TEST_KILL_MARKER="$stub/u/p8.load" \
+    bash "$upgrade" restore "$stub/u/docker-compose.cells.yml" -- desktop)"
+  for _ in $(seq 1 100); do [ -f "$stub/u/p8.load" ] && break; sleep 0.1; done
+  kill -9 -- "-${p8_pgid}" 2>/dev/null || true
+  for _ in $(seq 1 50); do
+    ps -o pgid= -e 2>/dev/null | awk -v g="$p8_pgid" '$1 == g { found=1 } END { exit !found }' || break
+    sleep 0.1
+  done
+  for _ in $(seq 1 40); do flock -n "$stub/u/state/deploy.lock" true 2>/dev/null && break; sleep 0.1; done
+  : > "$stub/u/log"
+  rc=0; out_p8s="$(run_u op-p8-rest-stuck restore RESTORE_MOVE_ID="op-p8-upg" STUB_STUCK_DB_SESSIONS=1 2>&1)" || rc=$?
+  if [ "$rc" -eq 0 ] || ! grep -q "db_sessions_active" <<<"$out_p8s" || grep -q '^db_drop$' "$stub/u/log"; then
+    fail "P8b: stuck DB session did not refuse before db_drop! rc=$rc out=$out_p8s"
+  fi
+  : > "$stub/u/leftover_sessions"
+  : > "$stub/u/log"
+  out_p8ok="$(run_u op-p8-rest-ok restore RESTORE_MOVE_ID="op-p8-upg" 2>&1)" || fail "P8b: restore after killed during_load failed: $out_p8ok"
+  grep -q '^db_terminate_sessions$' "$stub/u/log" || fail "P8b: restore did not terminate leftover DB sessions"
+  grep -q '^POOL_MOVE_DONE action=restore pool=desktop tag=sha-6ddd6c0$' <<<"$out_p8ok" || fail "P8b: restore missing POOL_MOVE_DONE"
+  rm -f "$stub/u/running_img."* "$stub/u/state/move-desktop.env" "$stub/u/state/done-desktop.env"
 fi
 
 if [ "$failures" -gt 0 ]; then echo "test-upgrade-cell-pool.sh: $failures failure(s)" >&2; exit 1; fi

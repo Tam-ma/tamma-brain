@@ -191,7 +191,8 @@ jobs:
 
   flow-store-env:
     name: Cell images and flow store settings
-    runs-on: ubuntu-latest
+    # Pinned to ubuntu-24.04 for GNU timeout (ubuntu-26.04 ships uutils timeout).
+    runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
@@ -464,7 +465,8 @@ jobs:
   # SaaS keeps working.
   cell-pool-move-rehearsal:
     name: Whole-pool cell move rehearsal
-    runs-on: ubuntu-latest
+    # Pinned to ubuntu-24.04 for GNU timeout (ubuntu-26.04 ships uutils timeout).
+    runs-on: ubuntu-24.04
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4

@@ -50,25 +50,9 @@ if [ "$ACTION" = "restore" ]; then
   fi
   [[ "$RESTORE_MOVE_ID" =~ ^[A-Za-z0-9._-]+$ ]] \
     || { echo "::error::pool_upgrade_restore_move_id is required for restore." >&2; exit 2; }
-  # Local-first restore image lookup: check if the recorded immutable image ID is
-  # already present on the host BEFORE pulling (so a registry outage does not block
-  # restore and a moved mutable tag never replaces the right local image). Pull ONLY
-  # by immutable digest when missing locally; never pull a mutable tag on restore.
-  if [ -r "${STATE_DIR}/move-${POOL}.env" ]; then
-    mf_mid="$(grep -m1 '^MOVE_ID=' "${STATE_DIR}/move-${POOL}.env" 2>/dev/null | cut -d= -f2- | tr -d "\"'" || true)"
-    if [ "$mf_mid" = "$RESTORE_MOVE_ID" ]; then
-      mf_old_id="$(grep -m1 '^OLD_IMAGE_ID=' "${STATE_DIR}/move-${POOL}.env" 2>/dev/null | cut -d= -f2- | tr -d "\"'" || true)"
-      mf_old_dig="$(grep -m1 '^OLD_IMAGE_DIGEST=' "${STATE_DIR}/move-${POOL}.env" 2>/dev/null | cut -d= -f2- | tr -d "\"'" || true)"
-      have_local_id=0
-      if [ -n "$mf_old_id" ]; then
-        got_local_id="$(docker image inspect --format '{{.Id}}' "$mf_old_id" 2>/dev/null || true)"
-        if [ "$got_local_id" = "$mf_old_id" ]; then have_local_id=1; fi
-      fi
-      if [ "$have_local_id" -eq 0 ] && [ "${SKIP_DOCKER_PULL:-0}" != "1" ] && [ -n "$mf_old_dig" ]; then
-        docker pull "$mf_old_dig" </dev/null >/dev/null
-      fi
-    fi
-  fi
+  # upgrade-cell-pool.sh checks the local image ID and pulls by immutable digest (if needed)
+  # only after taking deploy.lock.
+  if [ "${SKIP_DOCKER_PULL:-0}" != "1" ]; then PULL_TARGET=1; fi
 else
   if [ -n "$RESTORE_MOVE_ID" ]; then
     echo "::error::Do not specify pool_upgrade_restore_move_id except for restore." >&2

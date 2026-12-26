@@ -3,9 +3,7 @@
 #
 #   newest-is-active.sh NAME -- WRANGLER...
 #
-# Cloudflare sets a Worker's secret only then. After a rolled-back Lite deploy
-# the newest version is not active, and the Hetzner deploy could not set the
-# relay key. This is its first step, so it stops before it changes anything.
+# Check that the newest Worker version is active before updating the relay key.
 #
 # A Lite deploy may run at the same time, so only a difference read twice in a
 # row counts. It is a check in advance; the secret's own write still decides.
@@ -54,7 +52,7 @@ for try in 1 2 3 4; do
     exit 0
   fi
   if [ "$seen" = "$active $got" ]; then
-    echo "::error title=$name::The newest version of $name ($got) is not the active one ($active), so its secrets cannot be set. Nothing was changed. Run \"Deploy Tamma AI Lite\" (route=on), then run this deploy again."
+    echo "::error title=$name::Worker version check did not pass. Activate the intended version and retry."
     exit 1
   fi
   seen="$active $got"
