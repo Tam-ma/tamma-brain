@@ -233,10 +233,18 @@ if [ "${1:-}" = "--postgres" ]; then
   pg="unexpected-runs-pg-$$"
   docker run -d --name "$pg" -e POSTGRES_USER=elsa -e POSTGRES_DB=elsa -e POSTGRES_PASSWORD=test postgres:16-alpine >/dev/null
   trap 'docker rm -f "$pg" >/dev/null 2>&1 || true; rm -rf "$stub"' EXIT
+  pg_ready=0
   for _ in $(seq 1 30); do
-    if docker exec "$pg" pg_isready -U elsa -d elsa >/dev/null 2>&1; then break; fi
+    if docker exec -e PGPASSWORD=test "$pg" psql -h 127.0.0.1 -X -q -U elsa -d elsa -c 'SELECT 1' >/dev/null 2>&1; then
+      pg_ready=1
+      break
+    fi
     sleep 1
   done
+  if [ "$pg_ready" -ne 1 ]; then
+    echo "FAIL: postgres container did not become ready on database 'elsa' over TCP within 30s" >&2
+    exit 1
+  fi
   docker exec -i "$pg" psql -X -q -v ON_ERROR_STOP=1 -U elsa -d elsa <<SQL
 CREATE SCHEMA "Elsa";
 CREATE TABLE "Elsa"."WorkflowInstances" (
