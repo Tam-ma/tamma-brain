@@ -1320,7 +1320,10 @@ async fn next_step(
         return Err(CoreError::StaleStep.into());
     }
     if req.receipt.settle_left_out {
-        tracing::warn!(stage = %claims.stage_id, "a receipt's settle is not passed on; left out");
+        tracing::warn!(
+            step_seq = req.step_seq,
+            "a receipt's settle is not passed on; left out"
+        );
     }
     let need = claims
         .cell_id
