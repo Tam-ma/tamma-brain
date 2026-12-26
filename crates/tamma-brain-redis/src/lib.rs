@@ -43,10 +43,11 @@ use ed25519_dalek::VerifyingKey;
 use redis::{RedisError, Script, Value};
 use tamma_brain_core::{
     auth::{DeviceRegistry, ReplayStore, ERASED_SEAT_MARKER, SEAT_ERASE_GRACE_MS},
-    cells::{CellRegistryStore, TenantCellStore},
+    cells::{CellRegistryStore, PinCasError, TenantCellStore},
     store::{
-        IdemKey, IdemOutcome, IdempotencyStore, Op, PositionWrite, RunHead, RunMark, RunPosition,
-        StoreUnavailable, DEFAULT_HIGH_WATER_TTL_MS,
+        ContinueCommitOutcome, ContinueHeadRenew, ContinuePosition, IdemKey, IdemOutcome,
+        IdempotencyStore, Op, PositionWrite, RunHead, RunMark, RunPosition, StoreUnavailable,
+        DEFAULT_HIGH_WATER_TTL_MS,
     },
     util::{ct_eq, is_valid_id},
     CoreError, CoreResult,
@@ -81,6 +82,7 @@ pub struct RedisShared {
     head_and_terminal: Script,
     root_close: Script,
     erase_root: Script,
+    continue_commit: Script,
     dev_register: Script,
     dev_revoke: Script,
     dev_erase: Script,
@@ -110,7 +112,8 @@ impl RedisShared {
             head_write: Script::new(&scripts::head_write_script()),
             head_and_terminal: Script::new(scripts::HEAD_AND_TERMINAL),
             root_close: Script::new(&scripts::root_close_script()),
-            erase_root: Script::new(scripts::ERASE_ROOT),
+            erase_root: Script::new(&scripts::erase_root_script()),
+            continue_commit: Script::new(&scripts::continue_commit_script()),
             dev_register: Script::new(scripts::DEVICE_REGISTER),
             dev_revoke: Script::new(scripts::DEVICE_REVOKE),
             dev_erase: Script::new(scripts::DEVICE_ERASE),
@@ -143,6 +146,11 @@ impl RedisShared {
 
     pub fn keys(&self) -> &KeySpace {
         &self.keys
+    }
+
+    /// SHA-1 hash of the `terminal_claim` Lua script (for targeted failure injection in tests).
+    pub fn terminal_claim_script_hash(&self) -> &str {
+        self.terminal_claim.get_hash()
     }
 }
 
@@ -452,15 +460,20 @@ impl RedisIdempotencyStore {
             })
     }
 
-    /// Returns `Ok(true)` if `CLIENT LIST` returns exactly one well-formed
-    /// client entry (this connection), `Ok(false)` if more than one client is
-    /// connected, and `Err(StoreUnavailable)` if `CLIENT LIST` fails, is empty,
-    /// or contains unreadable lines.
+    /// Returns `Ok(true)` if `CLIENT LIST` on the same connection as `CLIENT ID`
+    /// returns exactly one well-formed client entry whose numeric `id=` matches
+    /// this connection's `CLIENT ID`, `Ok(false)` if another client is connected,
+    /// and `Err(StoreUnavailable)` if either command fails, is empty, or contains
+    /// unreadable lines.
     pub fn no_other_connected_clients(&self) -> Result<bool, StoreUnavailable> {
-        let list: String = self
+        let (own_id, list): (u64, String) = self
             .shared
             .pool
-            .with_conn(|c| redis::cmd("CLIENT").arg("LIST").query(c))
+            .with_conn(|c| {
+                let id: u64 = redis::cmd("CLIENT").arg("ID").query(c)?;
+                let list: String = redis::cmd("CLIENT").arg("LIST").query(c)?;
+                Ok((id, list))
+            })
             .map_err(|e| {
                 log_err("idempotency.client_list", &e);
                 StoreUnavailable
@@ -470,15 +483,40 @@ impl RedisIdempotencyStore {
             .map(str::trim)
             .filter(|l| !l.is_empty())
             .collect();
-        if lines.is_empty()
-            || lines
-                .iter()
-                .any(|l| !l.contains("id=") || !l.contains("addr="))
-        {
+        if lines.is_empty() {
             log_err("idempotency.client_list.unreadable", &protocol_error());
             return Err(StoreUnavailable);
         }
-        Ok(lines.len() == 1)
+        let mut parsed_ids = Vec::with_capacity(lines.len());
+        for line in &lines {
+            let mut line_id: Option<u64> = None;
+            let mut has_addr = false;
+            for tok in line.split_whitespace() {
+                let Some((k, v)) = tok.split_once('=') else {
+                    log_err("idempotency.client_list.unreadable", &protocol_error());
+                    return Err(StoreUnavailable);
+                };
+                if k == "id" {
+                    let Some(n) = v.parse::<u64>().ok().filter(|n| n.to_string() == v) else {
+                        log_err("idempotency.client_list.unreadable", &protocol_error());
+                        return Err(StoreUnavailable);
+                    };
+                    line_id = Some(n);
+                } else if k == "addr" && !v.is_empty() {
+                    has_addr = true;
+                }
+            }
+            let Some(id) = line_id else {
+                log_err("idempotency.client_list.unreadable", &protocol_error());
+                return Err(StoreUnavailable);
+            };
+            if !has_addr {
+                log_err("idempotency.client_list.unreadable", &protocol_error());
+                return Err(StoreUnavailable);
+            }
+            parsed_ids.push(id);
+        }
+        Ok(parsed_ids.len() == 1 && parsed_ids[0] == own_id)
     }
 
     /// One-time offline maintenance pass over all gateway run entries under this
@@ -987,42 +1025,58 @@ impl IdempotencyStore for RedisIdempotencyStore {
                 })?;
             for ((root_hex, rk), members) in chunk.iter().zip(root_keys_names).zip(member_lists) {
                 if open_set.contains(root_hex) && members.is_empty() {
-                    let direct = [
-                        format!("{prefix}:head:{{{root_hex}}}"),
-                        format!("{prefix}:term:{{{root_hex}}}"),
-                        format!("{prefix}:pos:{{{root_hex}}}"),
-                        format!("{prefix}:hwm:{{{root_hex}}}"),
-                    ];
-                    let found: i64 = sh
-                        .pool
-                        .with_conn(|c| redis::cmd("DEL").arg(&direct).query(c))
-                        .map_err(|e| {
-                            log_err("idempotency.erase_seat_runs.inconsistent_open_root", &e);
-                            StoreUnavailable
-                        })?;
-                    if found > 0 {
-                        log_err(
-                            "idempotency.erase_seat_runs.missing_open_root_keys",
-                            &protocol_error(),
-                        );
-                        return Err(StoreUnavailable);
-                    }
+                    // An open root in `seat_open` with missing `root_keys` cannot
+                    // prove its child heads, proofs, or cached responses are gone:
+                    // keep it in the seat index and fail closed on every attempt
+                    // until repaired.
+                    log_err(
+                        "idempotency.erase_seat_runs.missing_open_root_keys",
+                        &protocol_error(),
+                    );
+                    return Err(StoreUnavailable);
                 }
                 let mut valid_members: Vec<String> = Vec::with_capacity(members.len());
+                let mut other_roots_to_check: Vec<String> = Vec::new();
                 for m in members {
                     if m == "__closed" {
                         continue;
                     }
-                    if !is_valid_run_member(prefix, &m) {
+                    let Some(inner) = valid_run_member_scope(prefix, &m) else {
                         log_err(
                             "idempotency.erase_seat_runs.invalid_member",
                             &protocol_error(),
                         );
                         return Err(StoreUnavailable);
+                    };
+                    if inner != root_hex.as_str() {
+                        other_roots_to_check.push(format!("{rk_prefix}{inner}"));
                     }
                     valid_members.push(m);
                 }
                 if valid_members.len() > DEL_BATCH {
+                    // Validate non-root scopes before any chunked DEL runs.
+                    if !other_roots_to_check.is_empty() {
+                        let exists: Vec<i64> = sh
+                            .pool
+                            .with_conn(|c| {
+                                let mut pipe = redis::pipe();
+                                for other_rk in &other_roots_to_check {
+                                    pipe.cmd("EXISTS").arg(other_rk);
+                                }
+                                pipe.query(c)
+                            })
+                            .map_err(|e| {
+                                log_err("idempotency.erase_seat_runs.check_member_owner", &e);
+                                StoreUnavailable
+                            })?;
+                        if exists.into_iter().any(|e| e > 0) {
+                            log_err(
+                                "idempotency.erase_seat_runs.invalid_member",
+                                &protocol_error(),
+                            );
+                            return Err(StoreUnavailable);
+                        }
+                    }
                     let tail = valid_members.split_off(DEL_BATCH);
                     for extra in tail.chunks(DEL_BATCH) {
                         let n: i64 = sh
@@ -1043,7 +1097,7 @@ impl IdempotencyStore for RedisIdempotencyStore {
                         for m in &valid_members {
                             inv.key(m);
                         }
-                        inv.arg(root_hex).invoke(c)
+                        inv.arg(root_hex).arg(prefix).invoke(c)
                     })
                     .map_err(|e| {
                         log_err("idempotency.erase_seat_runs.erase_root", &e);
@@ -1054,6 +1108,91 @@ impl IdempotencyStore for RedisIdempotencyStore {
             }
         }
         Ok(report)
+    }
+
+    fn commit_continue(
+        &self,
+        owner: tamma_brain_core::store::RunOwner<'_>,
+        since_ms: u64,
+        position: Option<ContinuePosition<'_>>,
+        renews: &[ContinueHeadRenew<'_>],
+        raises: &[[u8; 16]],
+        _now_ms: u64,
+    ) -> Result<ContinueCommitOutcome, StoreUnavailable> {
+        let sh = &self.shared;
+        let (_, rev) = sh
+            .keys
+            .devices(owner.tenant, owner.seat)
+            .ok_or(StoreUnavailable)?;
+        let seat_runs = sh.keys.seat_runs(owner.tenant, owner.seat);
+        let root_keys = sh.keys.root_keys(&owner.root_scope);
+        let seat_open = sh.keys.seat_open(owner.tenant, owner.seat);
+        let root_hex = hex::encode(owner.root_scope);
+        let renew_keys: Vec<String> = renews.iter().map(|r| sh.keys.head(&r.scope)).collect();
+        let raise_keys: Vec<String> = raises.iter().map(|sc| sh.keys.head(sc)).collect();
+        let pos_payload = position.as_ref().map(|p| {
+            let mut val = Vec::with_capacity(FP_LEN + p.body.len());
+            val.extend_from_slice(&p.fingerprint);
+            val.extend_from_slice(&p.body);
+            (
+                sh.keys.idem(&p.key.scope, p.key.op, p.key.step_seq),
+                sh.keys.hwm(&p.key.scope),
+                sh.keys.pos(&p.key.scope),
+                sh.keys.term(&p.key.scope),
+                val,
+                p.key.step_seq,
+                p.position.encode(),
+            )
+        });
+        let res = sh.pool.with_conn(|c| {
+            let mut inv = sh.continue_commit.prepare_invoke();
+            inv.key(&rev)
+                .key(&seat_runs)
+                .key(&root_keys)
+                .key(&seat_open);
+            if let Some((ref ik, ref hk, ref pk, ref tk, _, _, _)) = pos_payload {
+                inv.key(ik).key(hk).key(pk).key(tk);
+            }
+            for k in &renew_keys {
+                inv.key(k);
+            }
+            for k in &raise_keys {
+                inv.key(k);
+            }
+            inv.arg(ERASED_SEAT_MARKER)
+                .arg(&root_hex)
+                .arg(since_ms)
+                .arg(if pos_payload.is_some() { "1" } else { "0" })
+                .arg(renews.len())
+                .arg(raises.len());
+            if let Some((_, _, _, _, ref val, step_seq, ref pos_bytes)) = pos_payload {
+                inv.arg(&val[..])
+                    .arg(self.ttl_ms)
+                    .arg(step_seq)
+                    .arg(self.hwm_ttl_ms)
+                    .arg(&pos_bytes[..]);
+            }
+            for r in renews {
+                inv.arg(r.token);
+            }
+            inv.invoke::<Value>(c)
+                .and_then(|v| status_reply(v).ok_or_else(protocol_error))
+        });
+        match res {
+            Ok((0, _)) => Ok(ContinueCommitOutcome::Committed),
+            Ok((1, _)) => Ok(ContinueCommitOutcome::SeatErased),
+            Ok((2, _)) => Ok(ContinueCommitOutcome::RootClosed),
+            Ok((3, _)) => Ok(ContinueCommitOutcome::TokenReplaced),
+            Ok((4, _)) => Ok(ContinueCommitOutcome::PositionConflict),
+            Ok(_) => {
+                log_err("idempotency.commit_continue", &protocol_error());
+                Err(StoreUnavailable)
+            }
+            Err(e) => {
+                log_err("idempotency.commit_continue", &e);
+                Err(StoreUnavailable)
+            }
+        }
     }
 }
 
@@ -1072,49 +1211,50 @@ fn is_hex_len(s: &str, len: usize) -> bool {
     s.len() == len && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
 
-fn is_braced_hex(s: &str, hex_len: usize) -> bool {
+fn braced_hex_inner(s: &str, hex_len: usize) -> Option<&str> {
     s.strip_prefix('{')
         .and_then(|r| r.strip_suffix('}'))
-        .is_some_and(|inner| is_hex_len(inner, hex_len))
+        .filter(|inner| is_hex_len(inner, hex_len))
+}
+
+fn is_braced_hex(s: &str, hex_len: usize) -> bool {
+    braced_hex_inner(s, hex_len).is_some()
 }
 
 fn is_canonical_u32(s: &str) -> bool {
     s.parse::<u32>().ok().is_some_and(|n| n.to_string() == s)
 }
 
-fn is_exact_idem_suffix(s: &str) -> bool {
-    let Some((scope_part, rest)) = s.split_once(':') else {
-        return false;
-    };
-    if !is_braced_hex(scope_part, 32) {
-        return false;
-    }
-    let Some((op, seq)) = rest.split_once(':') else {
-        return false;
-    };
-    matches!(op, "start" | "next" | "respond" | "cancel") && is_canonical_u32(seq)
+fn exact_idem_scope(s: &str) -> Option<&str> {
+    let (scope_part, rest) = s.split_once(':')?;
+    let inner = braced_hex_inner(scope_part, 32)?;
+    let (op, seq) = rest.split_once(':')?;
+    (matches!(op, "start" | "next" | "respond" | "cancel") && is_canonical_u32(seq))
+        .then_some(inner)
 }
 
-fn is_valid_run_member(prefix: &str, key: &str) -> bool {
-    let Some(rest) = key.strip_prefix(prefix).and_then(|r| r.strip_prefix(':')) else {
-        return false;
-    };
+fn is_exact_idem_suffix(s: &str) -> bool {
+    exact_idem_scope(s).is_some()
+}
+
+pub(crate) fn valid_run_member_scope<'a>(prefix: &str, key: &'a str) -> Option<&'a str> {
+    let rest = key.strip_prefix(prefix)?.strip_prefix(':')?;
     if let Some(s) = rest.strip_prefix("head:") {
-        return is_braced_hex(s, 32);
+        return braced_hex_inner(s, 32);
     }
     if let Some(s) = rest.strip_prefix("term:") {
-        return is_braced_hex(s, 32);
+        return braced_hex_inner(s, 32);
     }
     if let Some(s) = rest.strip_prefix("pos:") {
-        return is_braced_hex(s, 32);
+        return braced_hex_inner(s, 32);
     }
     if let Some(s) = rest.strip_prefix("hwm:") {
-        return is_braced_hex(s, 32);
+        return braced_hex_inner(s, 32);
     }
     if let Some(s) = rest.strip_prefix("idem:") {
-        return is_exact_idem_suffix(s);
+        return exact_idem_scope(s);
     }
-    false
+    None
 }
 
 /// Counts returned by [`RedisIdempotencyStore::clear_run_keys`].
@@ -1325,6 +1465,60 @@ impl RedisTenantCellStore {
     pub fn new(shared: Arc<RedisShared>) -> Self {
         Self { shared }
     }
+
+    fn cas_inner(
+        &self,
+        pool: CellPool,
+        tenant: &str,
+        seat: Option<&str>,
+        expected: Option<&str>,
+        cell_id: &str,
+    ) -> Result<(), PinCasError> {
+        let Some((pin, counts)) = self.shared.keys.pin(pool, tenant) else {
+            return Err(PinCasError::Unavailable);
+        };
+        if !is_valid_id(cell_id) {
+            return Err(PinCasError::Unavailable);
+        }
+        let rev = match seat {
+            Some(s) => match self.shared.keys.devices(tenant, s) {
+                Some((_, r)) => Some(r),
+                None => return Err(PinCasError::Unavailable),
+            },
+            None => None,
+        };
+        let sh = &self.shared;
+        let res = sh.pool.with_conn(|c| {
+            let mut inv = sh.pin_cas.prepare_invoke();
+            inv.key(&pin).key(&counts);
+            if let Some(ref r) = rev {
+                inv.key(r);
+            }
+            inv.arg(if expected.is_some() { "1" } else { "0" })
+                .arg(expected.unwrap_or(""))
+                .arg(cell_id);
+            if rev.is_some() {
+                inv.arg(ERASED_SEAT_MARKER);
+            }
+            inv.invoke::<Value>(c)
+                .and_then(|v| status_reply(v).ok_or_else(protocol_error))
+        });
+        match res {
+            Ok((0, _)) => Ok(()),
+            Ok((1, current)) => Err(PinCasError::Mismatch(
+                current.and_then(|b| String::from_utf8(b).ok()),
+            )),
+            Ok((2, _)) => Err(PinCasError::SeatErased),
+            Ok(_) => {
+                log_err("pins.compare_and_set", &protocol_error());
+                Err(PinCasError::Unavailable)
+            }
+            Err(e) => {
+                log_err("pins.compare_and_set", &e);
+                Err(PinCasError::Unavailable)
+            }
+        }
+    }
 }
 
 impl TenantCellStore for RedisTenantCellStore {
@@ -1350,35 +1544,22 @@ impl TenantCellStore for RedisTenantCellStore {
         expected: Option<&str>,
         cell_id: &str,
     ) -> Result<(), Option<String>> {
-        let Some((pin, counts)) = self.shared.keys.pin(pool, tenant) else {
-            return Err(None);
-        };
-        if !is_valid_id(cell_id) {
-            return Err(None);
+        match self.cas_inner(pool, tenant, None, expected, cell_id) {
+            Ok(()) => Ok(()),
+            Err(PinCasError::Mismatch(cur)) => Err(cur),
+            Err(PinCasError::SeatErased | PinCasError::Unavailable) => Err(None),
         }
-        let sh = &self.shared;
-        let res = sh.pool.with_conn(|c| {
-            sh.pin_cas
-                .key(&pin)
-                .key(&counts)
-                .arg(if expected.is_some() { "1" } else { "0" })
-                .arg(expected.unwrap_or(""))
-                .arg(cell_id)
-                .invoke::<Value>(c)
-                .and_then(|v| status_reply(v).ok_or_else(protocol_error))
-        });
-        match res {
-            Ok((0, _)) => Ok(()),
-            Ok((1, current)) => Err(current.and_then(|b| String::from_utf8(b).ok())),
-            Ok(_) => {
-                log_err("pins.compare_and_set", &protocol_error());
-                Err(None)
-            }
-            Err(e) => {
-                log_err("pins.compare_and_set", &e);
-                Err(None)
-            }
-        }
+    }
+
+    fn compare_and_set_for_seat(
+        &self,
+        pool: CellPool,
+        tenant: &str,
+        seat: &str,
+        expected: Option<&str>,
+        cell_id: &str,
+    ) -> Result<(), PinCasError> {
+        self.cas_inner(pool, tenant, Some(seat), expected, cell_id)
     }
 
     fn tenant_count(&self, pool: CellPool, cell_id: &str) -> u64 {

@@ -354,6 +354,89 @@ pub trait IdempotencyStore: Send + Sync {
     ) -> Result<SeatRunEraseReport, StoreUnavailable> {
         Ok(SeatRunEraseReport::default())
     }
+    /// Atomically commits a `/v1/workflows/continue` ownership transfer: optional
+    /// unrecorded position claim, parent and spawned child head renewals, and
+    /// descendant head raises — all validated before the first write.
+    ///
+    /// Both production stores (`InMemoryIdempotencyStore` and
+    /// `RedisIdempotencyStore`) override this with a single atomic operation.
+    /// The default fallback exists for thin test wrappers that only forward the
+    /// underlying primitive methods.
+    fn commit_continue(
+        &self,
+        owner: RunOwner<'_>,
+        since_ms: u64,
+        position: Option<ContinuePosition<'_>>,
+        renews: &[ContinueHeadRenew<'_>],
+        raises: &[[u8; 16]],
+        now_ms: u64,
+    ) -> Result<ContinueCommitOutcome, StoreUnavailable> {
+        if let Some(pos) = position {
+            match self.store_at_for_seat(
+                pos.key,
+                pos.fingerprint,
+                pos.body,
+                PositionWrite::Set(pos.position),
+                owner,
+                now_ms,
+            ) {
+                IdemOutcome::Miss => {}
+                IdemOutcome::SeatErased => return Ok(ContinueCommitOutcome::SeatErased),
+                IdemOutcome::RootClosed => return Ok(ContinueCommitOutcome::RootClosed),
+                IdemOutcome::Unavailable => return Err(StoreUnavailable),
+                IdemOutcome::Hit(_) | IdemOutcome::Conflict => {
+                    return Ok(ContinueCommitOutcome::PositionConflict)
+                }
+            }
+        }
+        for r in renews {
+            let child_owner = RunOwner {
+                is_root: r.scope == owner.root_scope,
+                ..owner
+            };
+            if !self.head_renew_for_seat(&r.scope, r.token, since_ms, child_owner)? {
+                return Ok(match self.head_and_terminal(&r.scope)? {
+                    (_, Some(_)) => ContinueCommitOutcome::RootClosed,
+                    (Some(h), None) if h.since_ms >= since_ms => {
+                        ContinueCommitOutcome::TokenReplaced
+                    }
+                    _ => ContinueCommitOutcome::RootClosed,
+                });
+            }
+        }
+        for sc in raises {
+            let child_owner = RunOwner {
+                is_root: false,
+                ..owner
+            };
+            self.head_raise_for_seat(sc, since_ms, child_owner)?;
+        }
+        Ok(ContinueCommitOutcome::Committed)
+    }
+}
+
+/// Optional unrecorded position claim included in [`IdempotencyStore::commit_continue`].
+pub struct ContinuePosition<'a> {
+    pub key: IdemKey,
+    pub fingerprint: [u8; 32],
+    pub body: Arc<[u8]>,
+    pub position: &'a RunPosition,
+}
+
+/// One head ownership renewal included in [`IdempotencyStore::commit_continue`].
+pub struct ContinueHeadRenew<'a> {
+    pub scope: [u8; 16],
+    pub token: &'a str,
+}
+
+/// Outcome of [`IdempotencyStore::commit_continue`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ContinueCommitOutcome {
+    Committed,
+    SeatErased,
+    RootClosed,
+    TokenReplaced,
+    PositionConflict,
 }
 
 struct Cached {
@@ -465,6 +548,8 @@ pub struct InMemoryIdempotencyStore {
     hwm_ttl_ms: u64,
     terminal_ttl_ms: u64,
     devices: Option<Arc<dyn crate::auth::DeviceRegistry>>,
+    /// Optional clock source for reads that do not take `now_ms`.
+    clock: Option<Arc<dyn Fn() -> u64 + Send + Sync>>,
     /// Highest `now_ms` observed so expired entries are never served on reads
     /// even before `purge_expired` runs.
     last_now_ms: AtomicU64,
@@ -503,6 +588,7 @@ impl InMemoryIdempotencyStore {
             hwm_ttl_ms: high_water_ttl_ms.max(ttl_ms),
             terminal_ttl_ms: DEFAULT_TERMINAL_TTL_MS,
             devices: None,
+            clock: None,
             last_now_ms: AtomicU64::new(0),
         }
     }
@@ -520,6 +606,11 @@ impl InMemoryIdempotencyStore {
         self
     }
 
+    pub fn with_clock(mut self, clock: Arc<dyn Fn() -> u64 + Send + Sync>) -> Self {
+        self.clock = Some(clock);
+        self
+    }
+
     fn is_seat_erased(&self, tenant: &str, seat: &str) -> bool {
         self.devices
             .as_ref()
@@ -533,6 +624,23 @@ impl InMemoryIdempotencyStore {
 
     fn observed_now(&self) -> u64 {
         self.last_now_ms.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Current time for read paths that do not take an explicit `now_ms`.
+    /// Uses the configured clock when present; otherwise falls back to the
+    /// system wall clock whenever observed timestamps are real Unix epoch ms.
+    fn current_now_ms(&self) -> u64 {
+        let obs = self.observed_now();
+        if let Some(clock) = &self.clock {
+            return clock().max(obs);
+        }
+        if obs >= 1_500_000_000_000 {
+            let wall = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX));
+            return wall.max(obs);
+        }
+        obs
     }
 
     fn lock_state(&self) -> std::sync::MutexGuard<'_, MemState> {
@@ -764,7 +872,7 @@ impl IdempotencyStore for InMemoryIdempotencyStore {
     }
 
     fn head(&self, scope: &[u8; 16]) -> Result<Option<RunHead>, StoreUnavailable> {
-        let now = self.observed_now();
+        let now = self.current_now_ms();
         let st = self.lock_state();
         Ok(st
             .runs
@@ -876,7 +984,7 @@ impl IdempotencyStore for InMemoryIdempotencyStore {
     }
 
     fn head_and_terminal(&self, scope: &[u8; 16]) -> Result<HeadAndTerminal, StoreUnavailable> {
-        let now = self.observed_now();
+        let now = self.current_now_ms();
         let st = self.lock_state();
         Ok(match st.runs.get(scope) {
             None => (None, None),
@@ -903,7 +1011,7 @@ impl IdempotencyStore for InMemoryIdempotencyStore {
     }
 
     fn terminal(&self, scope: &[u8; 16]) -> Result<Option<Arc<[u8]>>, StoreUnavailable> {
-        let now = self.observed_now();
+        let now = self.current_now_ms();
         let st = self.lock_state();
         Ok(st
             .runs
@@ -1121,6 +1229,105 @@ impl IdempotencyStore for InMemoryIdempotencyStore {
             }
         }
         Ok(report)
+    }
+
+    fn commit_continue(
+        &self,
+        owner: RunOwner<'_>,
+        since_ms: u64,
+        position: Option<ContinuePosition<'_>>,
+        renews: &[ContinueHeadRenew<'_>],
+        raises: &[[u8; 16]],
+        now_ms: u64,
+    ) -> Result<ContinueCommitOutcome, StoreUnavailable> {
+        self.observe_now(now_ms);
+        let mut st = self.lock_state();
+        if self.is_seat_erased(owner.tenant, owner.seat) {
+            return Ok(ContinueCommitOutcome::SeatErased);
+        }
+        let root_open = st
+            .root_keys
+            .get(&owner.root_scope)
+            .is_some_and(|idx| idx.closes_at_ms.is_none());
+        if !root_open {
+            return Ok(ContinueCommitOutcome::RootClosed);
+        }
+        // Validate every precondition before mutating anything.
+        if let Some(pos) = &position {
+            if st
+                .entries
+                .get(&pos.key)
+                .is_some_and(|c| now_ms < c.expires_at_ms)
+            {
+                return Ok(ContinueCommitOutcome::PositionConflict);
+            }
+            if let Some(run) = st.runs.get(&pos.key.scope) {
+                if run
+                    .terminal
+                    .as_ref()
+                    .is_some_and(|(_, exp)| exp.map_or(true, |e| now_ms < e))
+                {
+                    return Ok(ContinueCommitOutcome::RootClosed);
+                }
+                let live = run
+                    .hwm
+                    .filter(|h| now_ms < h.1)
+                    .map(|h| h.0)
+                    .max(run.position.as_ref().map(|p| p.answered));
+                if live.is_some_and(|h| h >= pos.key.step_seq) {
+                    return Ok(ContinueCommitOutcome::PositionConflict);
+                }
+            }
+        }
+        for r in renews {
+            if st
+                .runs
+                .get(&r.scope)
+                .and_then(|e| e.head.as_ref())
+                .is_some_and(|h| h.since_ms >= since_ms)
+            {
+                return Ok(ContinueCommitOutcome::TokenReplaced);
+            }
+        }
+        // All checks passed: apply position, renews, and raises atomically.
+        if let Some(pos) = position {
+            let idem_exp = now_ms.saturating_add(self.ttl_ms);
+            let hwm_exp = now_ms.saturating_add(self.hwm_ttl_ms);
+            st.entries.insert(
+                pos.key,
+                Cached {
+                    fingerprint: pos.fingerprint,
+                    body: pos.body,
+                    expires_at_ms: idem_exp,
+                },
+            );
+            let run = st.runs.entry(pos.key.scope).or_default();
+            let live = run
+                .hwm
+                .filter(|h| now_ms < h.1)
+                .map(|h| h.0)
+                .max(run.position.as_ref().map(|p| p.answered));
+            run.hwm = Some((
+                live.map_or(pos.key.step_seq, |h| h.max(pos.key.step_seq)),
+                hwm_exp,
+            ));
+            run.position = Some(pos.position.clone());
+            st.index_idem(owner, pos.key);
+        }
+        for r in renews {
+            let run = st.runs.entry(r.scope).or_default();
+            run.head = Some(RunHead {
+                token: r.token.to_string(),
+                since_ms,
+            });
+            st.index_run(owner, r.scope);
+        }
+        for sc in raises {
+            if let Some(h) = st.runs.get_mut(sc).and_then(|r| r.head.as_mut()) {
+                h.since_ms = h.since_ms.max(since_ms);
+            }
+        }
+        Ok(ContinueCommitOutcome::Committed)
     }
 }
 

@@ -366,9 +366,16 @@ impl ServerConfig {
 
         let redis = redis_from_env()?;
         let shared_stores = redis.is_some();
+        let devices: Arc<dyn DeviceRegistry> = match &redis {
+            Some(r) => r.devices.clone(),
+            None => Arc::new(InMemoryDeviceRegistry::new(MAX_DEVICES_PER_SEAT)),
+        };
         let cells = Arc::new(match &redis {
             Some(r) => CellDirectory::with_registry(r.pins.clone(), r.cells.clone()),
-            None => CellDirectory::default(),
+            None => CellDirectory::new(Arc::new(
+                tamma_brain_core::cells::InMemoryTenantCellStore::new()
+                    .with_devices(devices.clone()),
+            )),
         });
         let cell_sync_every = match &redis {
             Some(_) => {
@@ -394,10 +401,6 @@ impl ServerConfig {
             }
             None => Vec::new(),
         };
-        let devices: Arc<dyn DeviceRegistry> = match &redis {
-            Some(r) => r.devices.clone(),
-            None => Arc::new(InMemoryDeviceRegistry::new(MAX_DEVICES_PER_SEAT)),
-        };
         let replay_store: Arc<dyn ReplayStore> = match &redis {
             Some(r) => r.replay.clone(),
             None => Arc::new(ReplayCache::new(500_000)),
@@ -405,7 +408,9 @@ impl ServerConfig {
         let idempotency: Arc<dyn IdempotencyStore> = match &redis {
             Some(r) => r.idempotency.clone(),
             None => Arc::new(
-                InMemoryIdempotencyStore::new(IDEMPOTENCY_TTL_MS).with_devices(devices.clone()),
+                InMemoryIdempotencyStore::new(IDEMPOTENCY_TTL_MS)
+                    .with_devices(devices.clone())
+                    .with_clock(crate::state::system_clock()),
             ),
         };
 

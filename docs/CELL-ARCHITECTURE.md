@@ -266,18 +266,23 @@ never leave the gateway.
   order holds with several gateways whose clocks differ, or one whose clock is set back. A gateway
   from before this refuses such a token, so only runs that went on are affected while a deploy rolls.
   Where the run is comes from the cell and the position. When the cell is past the recorded
-  position, the gateway stopped between the two: the step is claimed first, so its receipt can no
-  longer be sent. A parent that goes on takes the runs below it along: each unfinished one gets a
-  new token in the answer, or its `since` goes up and it goes on by its own id. A step that was with
-  the cell when its run went on is recorded, but its client gets `token_replaced`. The key is deleted
-  when the gateway sees the run end; for a run it does not see end (a part of a cancelled parent, or a
-  run the cell ended by itself) it stays, and the terminal record or the cell answers instead.
+  position, the gateway stopped between the two: the step is claimed together with the parent
+  and child head updates in one atomic script, so its receipt can no longer be sent and partial
+  ownership updates cannot occur. A parent that goes on takes the runs below it along: each
+  unfinished one gets a new token in the answer, or its `since` goes up and it goes on by its
+  own id. A step that was with the cell when its run went on is recorded, but its client gets
+  `token_replaced`. The head key is kept until the root's 7-day closing deadline (so a late
+  client can still receive the run's proof and `/continue` still recognises the ending), and
+  expires together with the root's terminal record and index.
 * **One terminal record per run.** A terminal token is a fan-in proof, so a run's ending is
   sealed once and kept: `<p>:term:{scope}` (about a response's size; kept also when positions go,
   so a run can never end twice). While a root run is open, a finished child's terminal record
-  stays without a TTL so the parent can still collect its proof; once the root run ends, the
-  root's and its children's persistent entries expire after 7 days. Once both the head and the
-  terminal record are gone, the gateway treats the run as ended and never seals a fresh ending.
+  stays without a TTL so the parent can still collect its proof; once the gateway learns of an
+  explicit ending from the cell (a terminal directive, `409 instance_finished`, or a
+  `run.finished` event; never `404 unknown_instance`), the root's and its children's persistent
+  entries expire after 7 days (counted from the moment the gateway learns of the end). Once
+  both the head and the terminal record are gone, the gateway treats the run as ended and never
+  seals a fresh ending.
   It holds the gateway's terminal response and proof.
   * An ending a receipt or an answer produced (`complete`, `not_delivered`, `escalate`, any
     other `halt`): only the request whose step write commits seals it, and the record is
@@ -1332,19 +1337,25 @@ On the gateway it:
   is the supported deployment; Redis Cluster is not supported). No global key
   scan or token decoding is performed; any Redis error fails closed (`503`) so
   the caller retries. Writes check the seat's erased marker atomically in the
-  same script (including GitHub queue pushes, repo bindings, and installation
-  links) so an in-flight response cannot recreate entries after erasure. The
-  one-time cutover uses the offline `tamma-brain-server clear-run-keys --delete`
-  command: stop the gateway first, run `clear-run-keys --delete` (which refuses
-  if another Redis client is connected and exits non-zero unless the remaining
-  count is zero), verify the count is zero, then start the gateway. Running old
-  and new gateway versions side by side is not supported; the release starts
-  with `clear-run-keys`. If a root index ever contains an unexpected member or
-  wrong key type, root close and seat erasure fail closed (`503`), increment
-  `tamma_brain_seat_erases_failed_total` on erasure, and log
-  `idempotency.erase_seat_runs.invalid_member` or `idempotency.close_root`; an
-  operator inspects the named `root_keys` / `seat_runs` set in Redis, removes
-  the invalid entry, and retries the erase. Backup-restore
+  same script (including run writes, tenant pin placement, GitHub queue pushes,
+  repo bindings, and installation links) so an in-flight request cannot recreate
+  entries after erasure. This release requires an empty gateway store or no open
+  runs at the change-over; run entries from earlier versions are not migrated.
+  The one-time cutover uses the offline `tamma-brain-server clear-run-keys --delete`
+  command: stop the gateway first, run `clear-run-keys --delete` (which verifies
+  via `CLIENT ID` and `CLIENT LIST` on the same connection that no other Redis
+  client is connected and exits non-zero unless the remaining count is zero),
+  verify the count is zero, then start the gateway. Running old and new gateway
+  versions side by side is not supported. If a root index ever contains an
+  unexpected member, a key belonging to another root, a wrong key type, or an
+  open root in `seat_open` whose `root_keys` set is missing, root close and seat
+  erasure fail closed (`503`), keep the affected root in the seat index,
+  increment `tamma_brain_seat_erases_failed_total` on erasure, and log
+  `idempotency.erase_seat_runs.invalid_member`,
+  `idempotency.erase_seat_runs.missing_open_root_keys`, or
+  `idempotency.close_root` (without tenant, seat, or run ids); an operator
+  inspects the affected `root_keys` / `seat_runs` / `seat_open` sets in Redis,
+  repairs the invalid entry, and retries the erase. Backup-restore
   replay (`tamma-brain-server erase-seats`) uses the same indexed cleanup;
 * deletes the tenant's cell pins in both pools (Redis `pin` keys, with the
   per-cell counts). Pins are placement only: other seats' runs keep their

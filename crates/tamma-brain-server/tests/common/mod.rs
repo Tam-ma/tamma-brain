@@ -211,12 +211,18 @@ impl Harness {
             Some(r) => r.replay.clone(),
             None => Arc::new(ReplayCache::new(100_000)),
         };
+        let now_ms = Arc::new(AtomicU64::new(opts.initial_ms));
+        let clock_ms = now_ms.clone();
+        let live_clock = opts.live_clock;
+        let clock: Clock = Arc::new(move || read_clock(&clock_ms, live_clock));
         let idempotency: Arc<dyn IdempotencyStore> = match (&opts.idempotency, &opts.redis) {
             (Some(i), _) => i.clone(),
             (None, Some(r)) => r.idempotency.clone(),
-            (None, None) => {
-                Arc::new(InMemoryIdempotencyStore::new(15 * 60_000).with_devices(devices.clone()))
-            }
+            (None, None) => Arc::new(
+                InMemoryIdempotencyStore::new(15 * 60_000)
+                    .with_devices(devices.clone())
+                    .with_clock(clock.clone()),
+            ),
         };
         let (cell_settings, pools) = match opts.cell_settings {
             Some(s) => (s, None),
@@ -229,9 +235,6 @@ impl Harness {
         let admin_bearer = b64e(&rand::random::<[u8; 32]>());
         let mut keys = HashMap::new();
         keys.insert("test-kid".to_string(), issuer.verifying_key());
-        let now_ms = Arc::new(AtomicU64::new(opts.initial_ms));
-        let clock_ms = now_ms.clone();
-        let live_clock = opts.live_clock;
         let audit = Arc::new(InMemoryAuditBackend::default());
         let (state, _audit_task) = AppState::new(BrainSettings {
             tokens,
@@ -247,7 +250,7 @@ impl Harness {
             idempotency,
             audit_backend: audit.clone(),
             admin_token_sha256: Some(sha256(&[admin_bearer.as_bytes()])),
-            clock: Arc::new(move || read_clock(&clock_ms, live_clock)),
+            clock,
             cell_settings,
             cells: opts.cells,
             readiness,

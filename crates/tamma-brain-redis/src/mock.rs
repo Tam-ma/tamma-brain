@@ -38,6 +38,7 @@ enum ScriptKind {
     HeadAndTerminal,
     RootClose,
     EraseRoot,
+    ContinueCommit,
     DeviceRegister,
     DeviceRevoke,
     DeviceErase,
@@ -160,13 +161,16 @@ impl MockRedis {
         let term_src = scripts::terminal_claim_script();
         let head_src = scripts::head_write_script();
         let close_src = scripts::root_close_script();
+        let erase_root_src = scripts::erase_root_script();
+        let continue_src = scripts::continue_commit_script();
         let scripts = [
             (idem_src.as_str(), ScriptKind::IdemStore),
             (term_src.as_str(), ScriptKind::TerminalClaim),
             (head_src.as_str(), ScriptKind::HeadWrite),
             (scripts::HEAD_AND_TERMINAL, ScriptKind::HeadAndTerminal),
             (close_src.as_str(), ScriptKind::RootClose),
-            (scripts::ERASE_ROOT, ScriptKind::EraseRoot),
+            (erase_root_src.as_str(), ScriptKind::EraseRoot),
+            (continue_src.as_str(), ScriptKind::ContinueCommit),
             (scripts::DEVICE_REGISTER, ScriptKind::DeviceRegister),
             (scripts::DEVICE_REVOKE, ScriptKind::DeviceRevoke),
             (scripts::DEVICE_ERASE, ScriptKind::DeviceErase),
@@ -432,6 +436,7 @@ fn dispatch(sh: &Shared, args: &[Vec<u8>]) -> Reply {
     let rest = &args[1..];
     match cmd.as_str() {
         "PING" => Reply::Simple("PONG"),
+        "CLIENT" if rest.first().is_some_and(|a| upper(a) == "ID") => Reply::Int(1),
         "CLIENT" if rest.first().is_some_and(|a| upper(a) == "LIST") => {
             let g = sh.client_list.lock().unwrap_or_else(|p| p.into_inner());
             match g.as_ref() {
@@ -942,6 +947,19 @@ fn run_script(db: &mut Db, kind: ScriptKind, keys: &[Vec<u8>], argv: &[Vec<u8>])
                     let mut v = a(0)?.clone();
                     v.extend_from_slice(a(1)?);
                     let hwm_ttl = clamp_ttl_mock(Some(num(5)? as u64), rem);
+                    let is_root = argv
+                        .get(12)
+                        .is_none_or(|v| v.is_empty() || v.as_slice() == b"1");
+                    if ends && is_root && rstate == -1 {
+                        if let (Some(_sr), Some(rk), Some(root_hex)) =
+                            (keys.get(5), keys.get(6), argv.get(11))
+                        {
+                            if !root_hex.is_empty() {
+                                let pfx = argv.get(14).map(Vec::as_slice).unwrap_or(b"");
+                                validate_root_members_mock(db, rk, pfx, root_hex)?;
+                            }
+                        }
+                    }
                     db.set_str(k(0)?, v, entry_ttl);
                     db.set_str(k(1)?, next_hwm.to_string().into_bytes(), hwm_ttl);
                     let position = a(7)?;
@@ -950,9 +968,6 @@ fn run_script(db: &mut Db, kind: ScriptKind, keys: &[Vec<u8>], argv: &[Vec<u8>])
                     } else if !position.is_empty() {
                         db.set_str(k(2)?, position.clone(), None);
                     }
-                    let is_root = argv
-                        .get(12)
-                        .is_none_or(|v| v.is_empty() || v.as_slice() == b"1");
                     if ends {
                         let desired = if is_root { Some(num(9)? as u64) } else { None };
                         db.set_str(k(3)?, a(1)?.clone(), clamp_ttl_mock(desired, rem));
@@ -1017,6 +1032,16 @@ fn run_script(db: &mut Db, kind: ScriptKind, keys: &[Vec<u8>], argv: &[Vec<u8>])
                 let is_root = argv
                     .get(4)
                     .is_none_or(|v| v.is_empty() || v.as_slice() == b"1");
+                if is_root && rstate == -1 {
+                    if let (Some(_sr), Some(rk), Some(root_hex)) =
+                        (keys.get(3), keys.get(4), argv.get(3))
+                    {
+                        if !root_hex.is_empty() {
+                            let pfx = argv.get(5).map(Vec::as_slice).unwrap_or(b"");
+                            validate_root_members_mock(db, rk, pfx, root_hex)?;
+                        }
+                    }
+                }
                 let term_ttl = num(1)? as u64;
                 let desired = if is_root { Some(term_ttl) } else { None };
                 db.set_str(k(0)?, a(0)?.clone(), clamp_ttl_mock(desired, rem));
@@ -1124,13 +1149,17 @@ fn run_script(db: &mut Db, kind: ScriptKind, keys: &[Vec<u8>], argv: &[Vec<u8>])
                 Ok(Reply::Int(1))
             }
             ScriptKind::EraseRoot => {
+                let root_hex = a(0)?;
+                let prefix = argv.get(1).map(Vec::as_slice).unwrap_or(b"");
+                for key in keys.iter().skip(3) {
+                    assert_valid_member_for_root_mock(db, prefix, root_hex, key)?;
+                }
                 let mut deleted = 0i64;
                 for key in keys.iter().skip(2) {
                     if db.map.remove(key).is_some() {
                         deleted += 1;
                     }
                 }
-                let root_hex = a(0)?;
                 for idx_key in [k(0)?, k(1)?] {
                     let empty = if let Some(e) = db.map.get_mut(idx_key) {
                         if let Data::Set(s) = &mut e.data {
@@ -1147,6 +1176,98 @@ fn run_script(db: &mut Db, kind: ScriptKind, keys: &[Vec<u8>], argv: &[Vec<u8>])
                     }
                 }
                 Ok(Reply::Int(deleted))
+            }
+            ScriptKind::ContinueCommit => {
+                let marker = a(0)?;
+                if !marker.is_empty() && db.set(k(0)?)?.is_some_and(|s| s.contains(marker)) {
+                    return Ok(Reply::Array(vec![Reply::Int(1)]));
+                }
+                check_index_types_mock(db, keys.get(1), keys.get(3), keys.get(2))?;
+                let rstate = root_state_mock(db, k(2)?);
+                if rstate != -1 {
+                    return Ok(Reply::Array(vec![Reply::Int(2)]));
+                }
+                let since_ms = num(2)?;
+                let has_pos = a(3)?.as_slice() == b"1";
+                let n_renews = usize::try_from(num(4)?).map_err(|_| bad())?;
+                let n_raises = usize::try_from(num(5)?).map_err(|_| bad())?;
+                let renew_key_start = if has_pos { 8 } else { 4 };
+                let raise_key_start = renew_key_start + n_renews;
+                let renew_tok_start = if has_pos { 11 } else { 6 };
+
+                let mut pos_next_hwm = 0i64;
+                if has_pos {
+                    if db.get_str(k(4)?)?.is_some() {
+                        return Ok(Reply::Array(vec![Reply::Int(4)]));
+                    }
+                    if db.get_str(k(7)?)?.is_some() {
+                        return Ok(Reply::Array(vec![Reply::Int(2)]));
+                    }
+                    let seq = num(8)?;
+                    let mut cur = db.get_str(k(5)?)?.and_then(|v| int_arg(&v)).unwrap_or(-1);
+                    if let Some(p) = db.get_str(k(6)?)?.filter(|p| p.len() >= 5) {
+                        cur = cur.max(i64::from(u32::from_le_bytes([p[1], p[2], p[3], p[4]])));
+                    }
+                    if cur >= seq {
+                        return Ok(Reply::Array(vec![Reply::Int(4)]));
+                    }
+                    pos_next_hwm = seq;
+                }
+                for i in 0..n_renews {
+                    let cur = db.get_str(k(renew_key_start + i)?)?;
+                    let kept = cur
+                        .as_deref()
+                        .and_then(|v| v.split(|b| *b == b'|').next())
+                        .and_then(int_arg)
+                        .unwrap_or(0);
+                    if kept >= since_ms {
+                        return Ok(Reply::Array(vec![Reply::Int(3)]));
+                    }
+                }
+                if has_pos {
+                    db.set_str(k(4)?, a(6)?.clone(), Some(num(7)? as u64));
+                    db.set_str(
+                        k(5)?,
+                        pos_next_hwm.to_string().into_bytes(),
+                        Some(num(9)? as u64),
+                    );
+                    db.set_str(k(6)?, a(10)?.clone(), None);
+                    db.sadd(k(2)?, k(4)?)?;
+                    db.sadd(k(2)?, k(5)?)?;
+                    db.sadd(k(2)?, k(6)?)?;
+                }
+                for i in 0..n_renews {
+                    let hk = k(renew_key_start + i)?;
+                    let mut val = a(2)?.clone();
+                    val.push(b'|');
+                    val.extend_from_slice(a(renew_tok_start + i)?);
+                    db.set_str(hk, val, None);
+                    db.sadd(k(2)?, hk)?;
+                }
+                for i in 0..n_raises {
+                    let hk = k(raise_key_start + i)?;
+                    if let Some(cur) = db.get_str(hk)? {
+                        if let Some(sep) = cur.iter().position(|b| *b == b'|') {
+                            if let Some(s) = int_arg(&cur[..sep]) {
+                                if s < since_ms {
+                                    let mut val = a(2)?.clone();
+                                    val.push(b'|');
+                                    val.extend_from_slice(&cur[sep + 1..]);
+                                    db.set_str(hk, val, None);
+                                }
+                            }
+                        }
+                    }
+                }
+                index_open_or_closed_mock(
+                    db,
+                    k(1)?,
+                    keys.get(3).map(Vec::as_slice),
+                    k(2)?,
+                    a(1)?,
+                    None,
+                )?;
+                Ok(Reply::Array(vec![Reply::Int(0)]))
             }
             ScriptKind::GithubBind => {
                 if let (Some(rev), Some(marker)) = (keys.get(5), argv.get(7)) {
@@ -1347,6 +1468,11 @@ fn run_script(db: &mut Db, kind: ScriptKind, keys: &[Vec<u8>], argv: &[Vec<u8>])
                 Ok(Reply::Int(ids.len() as i64))
             }
             ScriptKind::PinCas => {
+                if let (Some(rev), Some(marker)) = (keys.get(2), argv.get(3)) {
+                    if !marker.is_empty() && db.set(rev)?.is_some_and(|s| s.contains(marker)) {
+                        return Ok(Reply::Array(vec![Reply::Int(2)]));
+                    }
+                }
                 let (pin, counts) = (k(0)?, k(1)?);
                 let cur = db.get_str(pin)?;
                 let mismatch = |cur: Option<Vec<u8>>| {
@@ -1589,6 +1715,50 @@ fn prune_seat_runs_mock(db: &mut Db, seat_runs: &[u8], prefix: &[u8]) {
     }
 }
 
+fn assert_valid_member_for_root_mock(
+    db: &Db,
+    prefix: &[u8],
+    root_hex: &[u8],
+    key: &[u8],
+) -> Result<(), Reply> {
+    if prefix.is_empty() {
+        return Ok(());
+    }
+    let pfx_str = std::str::from_utf8(prefix).unwrap_or("");
+    let Ok(ms) = std::str::from_utf8(key) else {
+        return Err(Reply::Err("ERR foreign member in root_keys".into()));
+    };
+    let Some(inner) = crate::valid_run_member_scope(pfx_str, ms) else {
+        return Err(Reply::Err("ERR foreign member in root_keys".into()));
+    };
+    let root_str = std::str::from_utf8(root_hex).unwrap_or("");
+    if !root_str.is_empty() && inner != root_str {
+        let other_rk = format!("{pfx_str}:root_keys:{inner}").into_bytes();
+        if db.map.contains_key(&other_rk) {
+            return Err(Reply::Err("ERR member belongs to another root".into()));
+        }
+    }
+    Ok(())
+}
+
+fn validate_root_members_mock(
+    db: &Db,
+    root_keys: &[u8],
+    prefix: &[u8],
+    root_hex: &[u8],
+) -> Result<(), Reply> {
+    let members: Vec<Vec<u8>> = db
+        .set(root_keys)?
+        .map(|s| s.iter().cloned().collect())
+        .unwrap_or_default();
+    for mk in &members {
+        if mk.as_slice() != b"__closed" {
+            assert_valid_member_for_root_mock(db, prefix, root_hex, mk)?;
+        }
+    }
+    Ok(())
+}
+
 fn close_root_index_mock(
     db: &mut Db,
     seat_runs: &[u8],
@@ -1609,18 +1779,9 @@ fn close_root_index_mock(
         .set(root_keys)?
         .map(|s| s.iter().cloned().collect())
         .unwrap_or_default();
-    if !prefix.is_empty() {
-        let pfx_str = std::str::from_utf8(prefix).unwrap_or("");
-        for mk in &members {
-            if mk.as_slice() == b"__closed" {
-                continue;
-            }
-            let Ok(ms) = std::str::from_utf8(mk) else {
-                return Err(Reply::Err("ERR foreign member in root_keys".into()));
-            };
-            if !crate::is_valid_run_member(pfx_str, ms) {
-                return Err(Reply::Err("ERR foreign member in root_keys".into()));
-            }
+    for mk in &members {
+        if mk.as_slice() != b"__closed" {
+            assert_valid_member_for_root_mock(db, prefix, root_hex, mk)?;
         }
     }
     let mut expired_members = Vec::new();

@@ -2632,6 +2632,33 @@ fn github_unbind_checks_current_link_owner_and_rejects_malformed_members() {
         .bind_repo(55, 9, &seat_b, 2_000)
         .expect("b bind");
 
+    // Seat A erasing after B took over inst 55 must leave B's installation
+    // link AND repo binding completely intact.
+    stores
+        .github
+        .erase_seat(&seat_a)
+        .expect("erase seat_a after B takeover");
+    let links_after = stores.github.installation_links(55).expect("read links");
+    assert!(
+        links_after.iter().any(|l| l.seat == seat_b),
+        "B's link must survive A's erase: {links_after:?}"
+    );
+    assert_eq!(
+        stores.github.bound_repos(55).expect("bound_repos"),
+        vec![9],
+        "B's bound repo must survive A's erase"
+    );
+    let members: Vec<String> = redis::cmd("ZRANGE")
+        .arg(format!("{prefix}:gh:inst:{{55}}:repo:9"))
+        .arg(0)
+        .arg(-1)
+        .query(&mut conn)
+        .expect("zrange");
+    assert!(
+        members.iter().any(|m| m == "t-h5/seat-b"),
+        "B's repo binding member must survive A's erase: {members:?}"
+    );
+
     // Malformed member in inst:55:repo:9 must error on unbind_tenant (when B is erased).
     let fwd_key = format!("{prefix}:gh:inst:{{55}}:repo:9");
     let _: () = redis::cmd("ZADD")
@@ -2670,44 +2697,87 @@ fn erase_seat_runs_validates_hex_handles_missing_open_root_keys_and_partial_retr
         "malformed root id in seat_runs must fail with 503"
     );
 
-    // 2. seat_open contains R, head:R exists, root_keys:R is missing: must erase
-    // head:R AND return Err (503) on the inconsistent call, then succeed on retry.
+    // 2. seat_open contains R, root_keys:R is missing while child head and
+    // cached answer still exist: MUST keep R in seat_open/seat_runs and return
+    // Err (503) on EVERY attempt until repaired.
     let sc_inc: [u8; 16] = rand::random();
-    let head_inc = keys.head(&sc_inc);
-    let so_inc = keys.seat_open("t-k1-inc", "s-k1-inc");
-    let _: () = redis::cmd("SET")
-        .arg(&head_inc)
-        .arg("0|tok")
+    let child_inc: [u8; 16] = rand::random();
+    let own_inc = tamma_brain_core::store::RunOwner {
+        tenant: "t-k1-inc",
+        seat: "s-k1-inc",
+        root_scope: sc_inc,
+        is_root: true,
+    };
+    let own_inc_child = tamma_brain_core::store::RunOwner {
+        tenant: "t-k1-inc",
+        seat: "s-k1-inc",
+        root_scope: sc_inc,
+        is_root: false,
+    };
+    assert_eq!(
+        stores
+            .idempotency
+            .head_start_for_seat(&sc_inc, "tok-root", 0, own_inc),
+        Ok(true)
+    );
+    assert_eq!(
+        stores
+            .idempotency
+            .head_note_for_seat(&child_inc, "tok-child", 0, own_inc_child),
+        Ok(true)
+    );
+    let cid_key = IdemKey {
+        scope: sc_inc,
+        step_seq: 1,
+        op: Op::NextStep,
+    };
+    assert_eq!(
+        stores.idempotency.store_at_for_seat(
+            cid_key,
+            [9u8; 32],
+            Arc::from(&b"{\"ok\":true}"[..]),
+            PositionWrite::Keep,
+            own_inc,
+            1_000,
+        ),
+        IdemOutcome::Miss
+    );
+    // Delete root_keys:R while R is still open in seat_open.
+    let rk_inc = keys.root_keys(&sc_inc);
+    let _: () = redis::cmd("DEL")
+        .arg(&rk_inc)
         .query(&mut conn)
-        .expect("set head_inc");
-    let _: () = redis::cmd("SADD")
-        .arg(&so_inc)
-        .arg(hex::encode(sc_inc))
-        .query(&mut conn)
-        .expect("sadd so_inc");
+        .expect("del rk_inc");
     assert!(
         stores
             .idempotency
             .erase_seat_runs("t-k1-inc", "s-k1-inc")
             .is_err(),
-        "open root without root_keys but with live head must report 503"
-    );
-    assert_eq!(
-        stores.idempotency.head(&sc_inc),
-        Ok(None),
-        "live head of inconsistent open root must have been erased"
+        "first erase of open root without root_keys must fail with 503"
     );
     assert!(
         stores
             .idempotency
             .erase_seat_runs("t-k1-inc", "s-k1-inc")
-            .is_ok(),
-        "retry after inconsistent open root head was erased must succeed"
+            .is_err(),
+        "second erase of open root without root_keys must STILL fail with 503"
+    );
+    let so_inc = keys.seat_open("t-k1-inc", "s-k1-inc");
+    let still_open: i64 = redis::cmd("SISMEMBER")
+        .arg(&so_inc)
+        .arg(hex::encode(sc_inc))
+        .query(&mut conn)
+        .expect("sismember");
+    assert_eq!(
+        still_open, 1,
+        "inconsistent open root must stay in seat_open until repaired"
     );
 
-    // 3. Stop between two roots, then retry ends in Ok with zero keys left.
-    let r1: [u8; 16] = rand::random();
-    let r2: [u8; 16] = rand::random();
+    // 3. Partial erase failing AFTER the first root's deletion: r1 is deleted,
+    // r2 fails on its head key (during ERASE_ROOT), then retry deletes r2 and succeeds.
+    let mut pair = [rand::random::<[u8; 16]>(), rand::random::<[u8; 16]>()];
+    pair.sort_by_key(|r| hex::encode(r));
+    let [r1, r2] = pair;
     for r in [r1, r2] {
         let own = tamma_brain_core::store::RunOwner {
             tenant: "t-k1-two",
@@ -2720,14 +2790,24 @@ fn erase_seat_runs_validates_hex_handles_missing_open_root_keys_and_partial_retr
             Ok(true)
         );
     }
-    let rk2 = keys.root_keys(&r2);
-    let hits = m.fail_matching(Some(&rk2));
+    let head2 = keys.head(&r2);
+    let hits = m.fail_matching(Some(&head2));
     assert!(stores
         .idempotency
         .erase_seat_runs("t-k1-two", "s-k1-two")
         .is_err());
     assert!(hits.load(std::sync::atomic::Ordering::SeqCst) >= 1);
     m.fail_matching(None);
+    // r1 was deleted BEFORE the failure on r2; r2 is still present!
+    assert_eq!(
+        stores.idempotency.head(&r1),
+        Ok(None),
+        "r1 must already be deleted before r2 failed"
+    );
+    assert!(
+        stores.idempotency.head(&r2).expect("read r2").is_some(),
+        "r2 must remain after failing mid-erase"
+    );
     assert!(stores
         .idempotency
         .erase_seat_runs("t-k1-two", "s-k1-two")
@@ -2852,14 +2932,33 @@ fn seat_runs_shrinks_expired_members_while_one_root_stays_open() {
         .expect("scard");
     assert!(
         after < before,
-        "seat_runs must shrink expired members on start/close (before={before}, after={after})"
+        "seat_runs must shrink expired members on start (before={before}, after={after})"
+    );
+
+    // Closing a root while another root stays open ALSO prunes expired members.
+    stores
+        .idempotency
+        .close_root(new_own, 2_000)
+        .expect("close new_own");
+    let after_close: usize = redis::cmd("SCARD")
+        .arg(&sr)
+        .query(&mut conn)
+        .expect("scard");
+    assert!(
+        after_close < after,
+        "seat_runs must shrink expired members on close too (after_start={after}, after_close={after_close})"
     );
 }
 
 #[test]
 fn in_memory_store_never_serves_expired_entries_before_purge() {
+    use std::sync::atomic::{AtomicU64, Ordering};
     use tamma_brain_core::store::{IdempotencyStore, InMemoryIdempotencyStore, RunOwner};
-    let store = InMemoryIdempotencyStore::new(60_000).with_terminal_ttl(5_000);
+    let clock = Arc::new(AtomicU64::new(1_000));
+    let clk = clock.clone();
+    let store = InMemoryIdempotencyStore::new(60_000)
+        .with_terminal_ttl(5_000)
+        .with_clock(Arc::new(move || clk.load(Ordering::Relaxed)));
     let root: [u8; 16] = rand::random();
     let own = RunOwner {
         tenant: "t-k5-im",
@@ -2872,19 +2971,441 @@ fn in_memory_store_never_serves_expired_entries_before_purge() {
         store.claim_terminal_for_seat(&root, Arc::from(&b"{\"ok\":true}"[..]), own, 1_000),
         Ok(Some(Arc::from(&b"{\"ok\":true}"[..])))
     );
-    // Advance observed clock past deadline (1_000 + 5_000) WITHOUT calling purge_expired.
-    let _ = store.high_water(&root, 6_000);
+    // Advance ONLY the clock past deadline (1_000 + 5_000) WITHOUT calling
+    // purge_expired or any write/observed_now method.
+    clock.store(6_000, Ordering::Relaxed);
     assert_eq!(
         store.head(&root),
         Ok(None),
-        "expired head must not be served"
+        "expired head must not be served when current time advances"
     );
     assert_eq!(
         store.terminal(&root),
         Ok(None),
-        "expired term must not be served"
+        "expired term must not be served when current time advances"
     );
     assert_eq!(store.head_and_terminal(&root), Ok((None, None)));
+}
+
+#[test]
+fn ending_scripts_validate_root_members_before_any_write_and_recover_after_repair() {
+    let m = MockRedis::start().expect("mock");
+    let prefix = "tamma:test:prewrite";
+    let stores = replica(&m.url(), prefix);
+    let keys = tamma_brain_redis::KeySpace::new(prefix).expect("keys");
+    let client = redis::Client::open(m.url()).expect("client");
+    let mut conn = client.get_connection().expect("conn");
+
+    // 1. idem_store_script (ending a root): malformed member in root_keys must
+    // fail BEFORE writing idem, hwm, term, or deleting pos.
+    let r1: [u8; 16] = rand::random();
+    let own1 = tamma_brain_core::store::RunOwner {
+        tenant: "t-pw",
+        seat: "s-pw",
+        root_scope: r1,
+        is_root: true,
+    };
+    assert_eq!(
+        stores.idempotency.head_start_for_seat(&r1, "tok1", 0, own1),
+        Ok(true)
+    );
+    let pos1 = tamma_brain_core::store::RunPosition {
+        answered: 1,
+        step_seq: 2,
+        prev_receipt_hash: [1u8; 32],
+        total_steps: 1,
+        run_started_ms: 1_000,
+        bookmark: [2u8; 16],
+    };
+    let k1_step1 = IdemKey {
+        scope: r1,
+        step_seq: 1,
+        op: Op::NextStep,
+    };
+    assert_eq!(
+        stores.idempotency.store_at_for_seat(
+            k1_step1,
+            [1u8; 32],
+            Arc::from(&b"{\"s\":1}"[..]),
+            PositionWrite::Set(&pos1),
+            own1,
+            1_000,
+        ),
+        IdemOutcome::Miss
+    );
+    let rk1 = keys.root_keys(&r1);
+    let _: () = redis::cmd("SADD")
+        .arg(&rk1)
+        .arg("malformed:foreign:key")
+        .query(&mut conn)
+        .expect("sadd bad");
+    let k1_end = IdemKey {
+        scope: r1,
+        step_seq: 2,
+        op: Op::NextStep,
+    };
+    assert_eq!(
+        stores.idempotency.store_at_for_seat(
+            k1_end,
+            [2u8; 32],
+            Arc::from(&b"{\"done\":true}"[..]),
+            PositionWrite::End,
+            own1,
+            2_000,
+        ),
+        IdemOutcome::Unavailable
+    );
+    // Nothing written: idem(step 2) absent, term absent, pos still present, root_keys still persistent.
+    assert_eq!(
+        stores.idempotency.lookup(&k1_end, &[2u8; 32], 2_000),
+        IdemOutcome::Miss
+    );
+    assert_eq!(stores.idempotency.terminal(&r1), Ok(None));
+    assert!(stores
+        .idempotency
+        .run_mark(&r1, 2_000)
+        .expect("mark")
+        .position
+        .is_some());
+    assert!(m.pttl(&rk1).is_none());
+    // Repair root_keys and repeat -> succeeds!
+    let _: () = redis::cmd("SREM")
+        .arg(&rk1)
+        .arg("malformed:foreign:key")
+        .query(&mut conn)
+        .expect("srem bad");
+    assert_eq!(
+        stores.idempotency.store_at_for_seat(
+            k1_end,
+            [2u8; 32],
+            Arc::from(&b"{\"done\":true}"[..]),
+            PositionWrite::End,
+            own1,
+            2_000,
+        ),
+        IdemOutcome::Miss
+    );
+    assert!(stores.idempotency.terminal(&r1).expect("term").is_some());
+
+    // 2. terminal_claim_script: malformed member in root_keys must fail BEFORE
+    // writing term or deleting pos.
+    let r2: [u8; 16] = rand::random();
+    let own2 = tamma_brain_core::store::RunOwner {
+        tenant: "t-pw",
+        seat: "s-pw",
+        root_scope: r2,
+        is_root: true,
+    };
+    assert_eq!(
+        stores.idempotency.head_start_for_seat(&r2, "tok2", 0, own2),
+        Ok(true)
+    );
+    let rk2 = keys.root_keys(&r2);
+    let _: () = redis::cmd("SADD")
+        .arg(&rk2)
+        .arg("malformed:foreign:key")
+        .query(&mut conn)
+        .expect("sadd bad");
+    assert!(stores
+        .idempotency
+        .claim_terminal_for_seat(&r2, Arc::from(&b"{\"ended\":true}"[..]), own2, 2_000)
+        .is_err());
+    assert_eq!(stores.idempotency.terminal(&r2), Ok(None));
+    assert!(m.pttl(&rk2).is_none());
+    // Repair and repeat -> succeeds!
+    let _: () = redis::cmd("SREM")
+        .arg(&rk2)
+        .arg("malformed:foreign:key")
+        .query(&mut conn)
+        .expect("srem bad");
+    assert!(stores
+        .idempotency
+        .claim_terminal_for_seat(&r2, Arc::from(&b"{\"ended\":true}"[..]), own2, 2_000)
+        .expect("claim after repair")
+        .is_some());
+}
+
+#[test]
+fn client_list_requires_matching_numeric_client_id() {
+    let m = MockRedis::start().expect("mock");
+    let stores = replica(&m.url(), "tamma:test:clid");
+
+    // Default mock returns CLIENT ID = 1 and CLIENT LIST = "id=1 addr=127.0.0.1:1\n".
+    assert_eq!(stores.idempotency.no_other_connected_clients(), Ok(true));
+
+    // Wrong client id (does not match CLIENT ID = 1) -> Ok(false).
+    m.set_client_list_reply(Some(b"id=99 addr=127.0.0.1:99\n".to_vec()));
+    assert_eq!(stores.idempotency.no_other_connected_clients(), Ok(false));
+
+    // Non-numeric id=, leading-zero id=01, or malformed token without '=' -> Err.
+    for bad in [
+        &b"id=abc addr=127.0.0.1:1\n"[..],
+        &b"id=01 addr=127.0.0.1:1\n"[..],
+        &b"id=1 addr=127.0.0.1:1 broken_token\n"[..],
+        &b"id=1 addr=\n"[..],
+    ] {
+        m.set_client_list_reply(Some(bad.to_vec()));
+        assert!(
+            stores.idempotency.no_other_connected_clients().is_err(),
+            "expected error for {:?}",
+            String::from_utf8_lossy(bad)
+        );
+    }
+}
+
+#[test]
+fn foreign_other_root_member_never_expired_or_deleted() {
+    let m = MockRedis::start().expect("mock");
+    let prefix = "tamma:test:otherroot";
+    let stores = replica(&m.url(), prefix);
+    let keys = tamma_brain_redis::KeySpace::new(prefix).expect("keys");
+    let client = redis::Client::open(m.url()).expect("client");
+    let mut conn = client.get_connection().expect("conn");
+
+    let root_a: [u8; 16] = rand::random();
+    let root_b: [u8; 16] = rand::random();
+    let own_a = tamma_brain_core::store::RunOwner {
+        tenant: "t-or",
+        seat: "seat-a",
+        root_scope: root_a,
+        is_root: true,
+    };
+    let own_b = tamma_brain_core::store::RunOwner {
+        tenant: "t-or",
+        seat: "seat-b",
+        root_scope: root_b,
+        is_root: true,
+    };
+    assert_eq!(
+        stores
+            .idempotency
+            .head_start_for_seat(&root_a, "tok-a", 0, own_a),
+        Ok(true)
+    );
+    assert_eq!(
+        stores
+            .idempotency
+            .head_start_for_seat(&root_b, "tok-b", 0, own_b),
+        Ok(true)
+    );
+
+    // Inject root_b's head (valid key shape, same prefix, but belongs to root_b!) into root_keys:root_a.
+    let rk_a = keys.root_keys(&root_a);
+    let head_b = keys.head(&root_b);
+    let _: () = redis::cmd("SADD")
+        .arg(&rk_a)
+        .arg(&head_b)
+        .query(&mut conn)
+        .expect("sadd head_b");
+
+    // close_root(root_a) must fail and leave head_b with NO expiry.
+    assert!(stores.idempotency.close_root(own_a, 1_000).is_err());
+    assert!(m.pttl(&head_b).is_none());
+
+    // erase_seat_runs(seat_a) must fail and NOT delete head_b.
+    assert!(stores
+        .idempotency
+        .erase_seat_runs("t-or", "seat-a")
+        .is_err());
+    assert!(stores.idempotency.head(&root_b).expect("head_b").is_some());
+}
+
+#[test]
+fn pin_cas_for_seat_refuses_erased_seat_in_redis_and_memory() {
+    use tamma_brain_core::auth::InMemoryDeviceRegistry;
+    use tamma_brain_core::cells::{InMemoryTenantCellStore, PinCasError, TenantCellStore};
+
+    // 1. Redis
+    let m = MockRedis::start().expect("mock");
+    let stores = replica(&m.url(), "tamma:test:pincas");
+    stores
+        .devices
+        .erase_seat("t-pin", "s-pin", 1_000)
+        .expect("erase");
+    assert_eq!(
+        stores
+            .pins
+            .compare_and_set_for_seat(CellPool::Desktop, "t-pin", "s-pin", None, "cell-1"),
+        Err(PinCasError::SeatErased)
+    );
+    assert_eq!(stores.pins.get(CellPool::Desktop, "t-pin"), None);
+
+    // 2. In-memory
+    let dev = Arc::new(InMemoryDeviceRegistry::new(4));
+    let pins = InMemoryTenantCellStore::new().with_devices(dev.clone());
+    dev.erase_seat("t-pin", "s-pin", 1_000).expect("erase");
+    assert_eq!(
+        pins.compare_and_set_for_seat(CellPool::Desktop, "t-pin", "s-pin", None, "cell-1"),
+        Err(PinCasError::SeatErased)
+    );
+    assert_eq!(pins.get(CellPool::Desktop, "t-pin"), None);
+}
+
+#[test]
+fn commit_continue_is_atomic_on_second_head_conflict_in_redis_and_memory() {
+    use tamma_brain_core::store::{
+        ContinueCommitOutcome, ContinueHeadRenew, ContinuePosition, InMemoryIdempotencyStore,
+        RunOwner, RunPosition,
+    };
+
+    let run_case = |store: &dyn IdempotencyStore| {
+        let root: [u8; 16] = rand::random();
+        let child: [u8; 16] = rand::random();
+        let own_r = RunOwner {
+            tenant: "t-cc",
+            seat: "s-cc",
+            root_scope: root,
+            is_root: true,
+        };
+        let own_c = RunOwner {
+            tenant: "t-cc",
+            seat: "s-cc",
+            root_scope: root,
+            is_root: false,
+        };
+        assert_eq!(store.head_start_for_seat(&root, "p0", 0, own_r), Ok(true));
+        assert_eq!(store.head_note_for_seat(&child, "c0", 0, own_c), Ok(true));
+        // Advance child head to since_ms = 500 so renewing both at 400 fails on the 2nd head.
+        assert_eq!(
+            store.head_renew_for_seat(&child, "c500", 500, own_c),
+            Ok(true)
+        );
+        let pos = RunPosition {
+            answered: 1,
+            step_seq: 2,
+            prev_receipt_hash: [3u8; 32],
+            total_steps: 1,
+            run_started_ms: 100,
+            bookmark: [4u8; 16],
+        };
+        let pos_key = IdemKey {
+            scope: root,
+            step_seq: 1,
+            op: Op::Respond,
+        };
+        let renews = [
+            ContinueHeadRenew {
+                scope: root,
+                token: "p400",
+            },
+            ContinueHeadRenew {
+                scope: child,
+                token: "c400",
+            },
+        ];
+        let out = store
+            .commit_continue(
+                own_r,
+                400,
+                Some(ContinuePosition {
+                    key: pos_key,
+                    fingerprint: [5u8; 32],
+                    body: Arc::from(&b"{}"[..]),
+                    position: &pos,
+                }),
+                &renews,
+                &[],
+                400,
+            )
+            .expect("commit");
+        assert_eq!(out, ContinueCommitOutcome::TokenReplaced);
+        // Neither position nor parent head may have been written!
+        assert_eq!(store.head(&root).expect("head").expect("some").token, "p0");
+        assert!(store.run_mark(&root, 400).expect("mark").position.is_none());
+        assert_eq!(store.lookup(&pos_key, &[5u8; 32], 400), IdemOutcome::Miss);
+    };
+
+    let mem = InMemoryIdempotencyStore::new(60_000);
+    run_case(&mem);
+
+    let m = MockRedis::start().expect("mock");
+    let stores = replica(&m.url(), "tamma:test:cc");
+    run_case(stores.idempotency.as_ref());
+}
+
+#[test]
+fn in_memory_and_redis_root_lifecycle_parity() {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use tamma_brain_core::store::{InMemoryIdempotencyStore, RunOwner};
+
+    fn exercise(
+        store: &dyn IdempotencyStore,
+        now_ms: u64,
+        advance_past_ttl: impl FnOnce(),
+    ) -> Vec<bool> {
+        let mut results = Vec::new();
+        let absent: [u8; 16] = rand::random();
+        let own_abs = RunOwner {
+            tenant: "t-par",
+            seat: "s-par",
+            root_scope: absent,
+            is_root: true,
+        };
+        store.close_root(own_abs, now_ms).expect("close absent");
+        results.push(store.head(&absent).expect("abs").is_none());
+
+        let root: [u8; 16] = rand::random();
+        let child: [u8; 16] = rand::random();
+        let own_r = RunOwner {
+            tenant: "t-par",
+            seat: "s-par",
+            root_scope: root,
+            is_root: true,
+        };
+        let own_c = RunOwner {
+            tenant: "t-par",
+            seat: "s-par",
+            root_scope: root,
+            is_root: false,
+        };
+        results.push(store.head_start_for_seat(&root, "rt", 0, own_r).expect("r"));
+        results.push(store.head_note_for_seat(&child, "ct", 0, own_c).expect("c"));
+        store.close_root(own_r, now_ms).expect("close");
+        // Head stays until deadline; new head write is refused.
+        results.push(store.head(&root).expect("head").is_some());
+        results.push(
+            store
+                .head_note_for_seat(&child, "ct2", 0, own_c)
+                .expect("refused"),
+        );
+        advance_past_ttl();
+        // Past deadline (without purge): head gone, child write refused.
+        results.push(store.head(&root).expect("expired").is_none());
+        results.push(
+            store
+                .head_note_for_seat(&child, "ct3", 0, own_c)
+                .expect("after exp"),
+        );
+        results
+    }
+
+    let clk = Arc::new(AtomicU64::new(1_000));
+    let clk_c = clk.clone();
+    let mem = InMemoryIdempotencyStore::new(60_000)
+        .with_terminal_ttl(150)
+        .with_clock(Arc::new(move || clk_c.load(Ordering::Relaxed)));
+    let mem_res = exercise(&mem, 1_000, || clk.store(1_300, Ordering::Relaxed));
+
+    let m = MockRedis::start().expect("mock");
+    let mut cfg = RedisConfig::new(m.url());
+    cfg.prefix = "tamma:test:par".into();
+    let red = RedisStores::connect(
+        &cfg,
+        tamma_brain_redis::StoreSettings {
+            terminal_ttl_ms: 150,
+            ..Default::default()
+        },
+    )
+    .expect("redis");
+    let red_res = exercise(red.idempotency.as_ref(), 1_000, || {
+        std::thread::sleep(Duration::from_millis(220));
+    });
+
+    assert_eq!(
+        mem_res, red_res,
+        "in-memory and Redis lifecycle outcomes must match step for step"
+    );
+    assert_eq!(mem_res, vec![true, true, true, true, false, true, false]);
 }
 
 #[test]
@@ -3011,8 +3532,53 @@ fn live_root_lifecycle_and_erase_parity() {
         .query(&mut conn)
         .expect("scard");
     assert!(after < before);
+    stores.idempotency.close_root(own2, 2_000).expect("close");
+    let after_close: usize = redis::cmd("SCARD")
+        .arg(&sr4)
+        .query(&mut conn)
+        .expect("scard");
+    assert!(after_close < after);
     stores
         .idempotency
         .erase_seat_runs("t-live-k4", "s-live-k4")
+        .expect("cleanup");
+
+    // 5. Real Lua pre-write validation in terminal_claim_script: malformed member
+    // leaves term unwritten until repaired.
+    let r5: [u8; 16] = rand::random();
+    let own5 = tamma_brain_core::store::RunOwner {
+        tenant: "t-live-l6",
+        seat: "s-live-l6",
+        root_scope: r5,
+        is_root: true,
+    };
+    assert_eq!(
+        stores.idempotency.head_start_for_seat(&r5, "t5", 0, own5),
+        Ok(true)
+    );
+    let rk5 = keys.root_keys(&r5);
+    let _: () = redis::cmd("SADD")
+        .arg(&rk5)
+        .arg("bad:foreign:member")
+        .query(&mut conn)
+        .expect("sadd bad");
+    assert!(stores
+        .idempotency
+        .claim_terminal_for_seat(&r5, Arc::from(&b"{\"ok\":true}"[..]), own5, 1_000)
+        .is_err());
+    assert_eq!(stores.idempotency.terminal(&r5), Ok(None));
+    let _: () = redis::cmd("SREM")
+        .arg(&rk5)
+        .arg("bad:foreign:member")
+        .query(&mut conn)
+        .expect("srem bad");
+    assert!(stores
+        .idempotency
+        .claim_terminal_for_seat(&r5, Arc::from(&b"{\"ok\":true}"[..]), own5, 1_000)
+        .expect("claim after repair")
+        .is_some());
+    stores
+        .idempotency
+        .erase_seat_runs("t-live-l6", "s-live-l6")
         .expect("cleanup");
 }

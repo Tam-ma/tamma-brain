@@ -42,7 +42,6 @@ use std::sync::{
 };
 
 use arc_swap::ArcSwap;
-use dashmap::DashMap;
 use hmac::{Hmac, Mac};
 use sha2::Sha256;
 use tamma_brain_protocol::{
@@ -68,6 +67,17 @@ const MAX_REGION_CHARS: usize = 64;
 // Tenant → cell pin store
 // ---------------------------------------------------------------------------
 
+/// Outcome of a seat-scoped tenant pin compare-and-set.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PinCasError {
+    /// Current pin did not match `expected`; carries the observed pin.
+    Mismatch(Option<String>),
+    /// The seat is under erasure; no pin may be created.
+    SeatErased,
+    /// Underlying store failed; fail closed.
+    Unavailable,
+}
+
 /// Sticky tenant → cell placement, per pool.
 ///
 /// The bundled [`InMemoryTenantCellStore`] is per process. A multi-replica
@@ -86,6 +96,19 @@ pub trait TenantCellStore: Send + Sync {
         expected: Option<&str>,
         cell_id: &str,
     ) -> Result<(), Option<String>>;
+    /// Atomically replace the pin iff it currently equals `expected` AND
+    /// `(tenant, seat)` is not under erasure.
+    fn compare_and_set_for_seat(
+        &self,
+        pool: CellPool,
+        tenant: &str,
+        _seat: &str,
+        expected: Option<&str>,
+        cell_id: &str,
+    ) -> Result<(), PinCasError> {
+        self.compare_and_set(pool, tenant, expected, cell_id)
+            .map_err(PinCasError::Mismatch)
+    }
     /// Number of tenants currently pinned to `cell_id` in `pool`.
     fn tenant_count(&self, pool: CellPool, cell_id: &str) -> u64;
     /// Delete the tenant's pin in `pool` (account deletion), keeping the
@@ -97,33 +120,40 @@ pub trait TenantCellStore: Send + Sync {
 }
 
 #[derive(Default)]
+struct InMemoryPinState {
+    pins: std::collections::HashMap<(CellPool, String), String>,
+    counts: std::collections::HashMap<(CellPool, String), u64>,
+}
+
+#[derive(Default)]
 pub struct InMemoryTenantCellStore {
-    pins: DashMap<(CellPool, String), String>,
-    counts: DashMap<(CellPool, String), u64>,
+    state: Mutex<InMemoryPinState>,
+    devices: Option<Arc<dyn crate::auth::DeviceRegistry>>,
 }
 
 impl InMemoryTenantCellStore {
     pub fn new() -> Self {
         Self::default()
     }
-}
 
-impl TenantCellStore for InMemoryTenantCellStore {
-    fn get(&self, pool: CellPool, tenant: &str) -> Option<String> {
-        self.pins
-            .get(&(pool, tenant.to_string()))
-            .map(|v| v.clone())
+    pub fn with_devices(mut self, devices: Arc<dyn crate::auth::DeviceRegistry>) -> Self {
+        self.devices = Some(devices);
+        self
     }
 
-    fn compare_and_set(
-        &self,
+    fn lock_state(&self) -> std::sync::MutexGuard<'_, InMemoryPinState> {
+        self.state.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn cas_locked(
+        st: &mut InMemoryPinState,
         pool: CellPool,
         tenant: &str,
         expected: Option<&str>,
         cell_id: &str,
     ) -> Result<(), Option<String>> {
-        use dashmap::mapref::entry::Entry;
-        let previous = match self.pins.entry((pool, tenant.to_string())) {
+        use std::collections::hash_map::Entry;
+        let previous = match st.pins.entry((pool, tenant.to_string())) {
             Entry::Occupied(mut e) => {
                 if expected != Some(e.get().as_str()) {
                     return Err(Some(e.get().clone()));
@@ -139,26 +169,67 @@ impl TenantCellStore for InMemoryTenantCellStore {
             }
         };
         if let Some(prev) = previous {
-            if let Some(mut c) = self.counts.get_mut(&(pool, prev)) {
+            if let Some(c) = st.counts.get_mut(&(pool, prev)) {
                 *c = c.saturating_sub(1);
             }
         }
-        *self.counts.entry((pool, cell_id.to_string())).or_insert(0) += 1;
+        *st.counts.entry((pool, cell_id.to_string())).or_insert(0) += 1;
         Ok(())
+    }
+}
+
+impl TenantCellStore for InMemoryTenantCellStore {
+    fn get(&self, pool: CellPool, tenant: &str) -> Option<String> {
+        self.lock_state()
+            .pins
+            .get(&(pool, tenant.to_string()))
+            .cloned()
+    }
+
+    fn compare_and_set(
+        &self,
+        pool: CellPool,
+        tenant: &str,
+        expected: Option<&str>,
+        cell_id: &str,
+    ) -> Result<(), Option<String>> {
+        let mut st = self.lock_state();
+        Self::cas_locked(&mut st, pool, tenant, expected, cell_id)
+    }
+
+    fn compare_and_set_for_seat(
+        &self,
+        pool: CellPool,
+        tenant: &str,
+        seat: &str,
+        expected: Option<&str>,
+        cell_id: &str,
+    ) -> Result<(), PinCasError> {
+        let mut st = self.lock_state();
+        if self
+            .devices
+            .as_ref()
+            .is_some_and(|d| d.seat_erased(tenant, seat))
+        {
+            return Err(PinCasError::SeatErased);
+        }
+        Self::cas_locked(&mut st, pool, tenant, expected, cell_id).map_err(PinCasError::Mismatch)
     }
 
     fn tenant_count(&self, pool: CellPool, cell_id: &str) -> u64 {
-        self.counts
+        self.lock_state()
+            .counts
             .get(&(pool, cell_id.to_string()))
-            .map(|c| *c)
+            .copied()
             .unwrap_or(0)
     }
 
     fn forget(&self, pool: CellPool, tenant: &str) -> CoreResult<bool> {
-        let Some((_, prev)) = self.pins.remove(&(pool, tenant.to_string())) else {
+        let mut st = self.lock_state();
+        let Some(prev) = st.pins.remove(&(pool, tenant.to_string())) else {
             return Ok(false);
         };
-        if let dashmap::mapref::entry::Entry::Occupied(mut c) = self.counts.entry((pool, prev)) {
+        if let std::collections::hash_map::Entry::Occupied(mut c) = st.counts.entry((pool, prev)) {
             if *c.get() > 1 {
                 *c.get_mut() -= 1;
             } else {
@@ -712,6 +783,26 @@ impl CellDirectory {
     /// Pick the cell for a **new** run of `tenant` in `pool`, pinning the
     /// tenant if needed. Only ever returns a cell of `pool`.
     pub fn assign_tenant(&self, pool: CellPool, tenant: &str) -> CoreResult<CellInfo> {
+        self.assign_tenant_inner(pool, tenant, None)
+    }
+
+    /// Like [`Self::assign_tenant`], but atomically refuses to create a pin if
+    /// `(tenant, seat)` is under erasure.
+    pub fn assign_tenant_for_seat(
+        &self,
+        pool: CellPool,
+        tenant: &str,
+        seat: &str,
+    ) -> CoreResult<CellInfo> {
+        self.assign_tenant_inner(pool, tenant, Some(seat))
+    }
+
+    fn assign_tenant_inner(
+        &self,
+        pool: CellPool,
+        tenant: &str,
+        seat: Option<&str>,
+    ) -> CoreResult<CellInfo> {
         let snap = self.pool(pool).load();
         let mut expected = self.pins.get(pool, tenant);
         // Bounded CAS loop; contention is limited to concurrent first runs of
@@ -723,12 +814,26 @@ impl CellDirectory {
                 }
             }
             let chosen = self.least_loaded(&snap, pool, tenant)?;
-            match self
-                .pins
-                .compare_and_set(pool, tenant, expected.as_deref(), &chosen.cell_id)
-            {
+            let res = match seat {
+                Some(s) => self.pins.compare_and_set_for_seat(
+                    pool,
+                    tenant,
+                    s,
+                    expected.as_deref(),
+                    &chosen.cell_id,
+                ),
+                None => self
+                    .pins
+                    .compare_and_set(pool, tenant, expected.as_deref(), &chosen.cell_id)
+                    .map_err(PinCasError::Mismatch),
+            };
+            match res {
                 Ok(()) => return Self::checked(pool, chosen),
-                Err(current) => expected = current,
+                Err(PinCasError::Mismatch(current)) => expected = current,
+                Err(PinCasError::SeatErased) => {
+                    return Err(CoreError::Unauthorized("device has been revoked"))
+                }
+                Err(PinCasError::Unavailable) => return Err(self.unavailable()),
             }
         }
         Err(CoreError::Conflict("concurrent tenant placement"))

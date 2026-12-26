@@ -77,25 +77,49 @@ local function is_canonical_u32(s)
   return n ~= nil and n <= 4294967295
 end
 
-local function is_valid_run_member_lua(prefix, key)
-  if not prefix or prefix == '' then return true end
+local function valid_run_member_scope_lua(prefix, key)
+  if not prefix or prefix == '' then return '' end
   local pfx = prefix .. ':'
-  if string.sub(key, 1, #pfx) ~= pfx then return false end
+  if string.sub(key, 1, #pfx) ~= pfx then return nil end
   local rest = string.sub(key, #pfx + 1)
   local kind, tail = string.match(rest, '^([^:]+):(.*)$')
-  if not kind then return false end
+  if not kind then return nil end
   if kind == 'head' or kind == 'term' or kind == 'pos' or kind == 'hwm' then
     local inner = string.match(tail, '^{(.*)}$')
-    return is_hex32(inner)
+    if is_hex32(inner) then return inner end
+    return nil
   elseif kind == 'idem' then
     local inner, op, seq = string.match(tail, '^{([^}]+)}:([^:]+):([^:]+)$')
-    if not is_hex32(inner) then return false end
+    if not is_hex32(inner) then return nil end
     if op ~= 'start' and op ~= 'next' and op ~= 'respond' and op ~= 'cancel' then
-      return false
+      return nil
     end
-    return is_canonical_u32(seq)
+    if is_canonical_u32(seq) then return inner end
+    return nil
   end
-  return false
+  return nil
+end
+
+local function assert_valid_member_for_root(prefix, root_hex, key)
+  local inner = valid_run_member_scope_lua(prefix, key)
+  if not inner then
+    error('ERR foreign member in root_keys')
+  end
+  if prefix and prefix ~= '' and root_hex and root_hex ~= '' and inner ~= '' and inner ~= root_hex then
+    if redis.call('EXISTS', prefix .. ':root_keys:' .. inner) == 1 then
+      error('ERR member belongs to another root')
+    end
+  end
+end
+
+local function validate_root_members(root_keys, prefix, root_hex)
+  if not root_keys or root_keys == '' then return end
+  local members = redis.call('SMEMBERS', root_keys)
+  for _, mk in ipairs(members) do
+    if mk ~= '__closed' then
+      assert_valid_member_for_root(prefix, root_hex, mk)
+    end
+  end
 end
 
 local function prune_seat_runs(seat_runs, prefix)
@@ -124,8 +148,8 @@ local function close_root_index(seat_runs, seat_open, root_keys, root_hex, ttl, 
   local members = redis.call('SMEMBERS', root_keys)
   -- Validate every member before changing any expiry.
   for _, mk in ipairs(members) do
-    if mk ~= '__closed' and not is_valid_run_member_lua(prefix, mk) then
-      error('ERR foreign member in root_keys')
+    if mk ~= '__closed' then
+      assert_valid_member_for_root(prefix, root_hex, mk)
     end
   end
   for _, mk in ipairs(members) do
@@ -240,6 +264,11 @@ if ARGV[5] == '1' then
   local next_hwm = tonumber(ARGV[7])
   if next_hwm < seq then next_hwm = seq end
   local hwm_ttl = clamp_ttl(tonumber(ARGV[6]), rem)
+  local is_root = not ARGV[13] or ARGV[13] == '' or ARGV[13] == '1'
+  -- Validate every existing member of root_keys BEFORE the first write when closing a root.
+  if ARGV[9] == '1' and is_root and KEYS[6] and KEYS[7] and ARGV[12] and ARGV[12] ~= '' and rem == -1 then
+    validate_root_members(KEYS[7], ARGV[15], ARGV[12])
+  end
   redis.call('SET', KEYS[1], ARGV[1] .. ARGV[2], 'PX', entry_ttl)
   redis.call('SET', KEYS[2], tostring(next_hwm), 'PX', hwm_ttl)
   if ARGV[8] == '-' then
@@ -247,7 +276,6 @@ if ARGV[5] == '1' then
   elseif ARGV[8] ~= '' then
     redis.call('SET', KEYS[3], ARGV[8])
   end
-  local is_root = not ARGV[13] or ARGV[13] == '' or ARGV[13] == '1'
   if ARGV[9] == '1' then
     local term_ttl = is_root and clamp_ttl(tonumber(ARGV[10]), rem) or clamp_ttl(0, rem)
     if term_ttl > 0 then
@@ -309,6 +337,10 @@ if KEYS[5] and KEYS[5] ~= '' and rem == -2 then
   return false
 end
 local is_root = not ARGV[5] or ARGV[5] == '' or ARGV[5] == '1'
+-- Validate every existing member of root_keys BEFORE the first write when closing a root.
+if is_root and KEYS[4] and KEYS[5] and ARGV[4] and ARGV[4] ~= '' and rem == -1 then
+  validate_root_members(KEYS[5], ARGV[6], ARGV[4])
+end
 local term_ttl = is_root and clamp_ttl(tonumber(ARGV[2]), rem) or clamp_ttl(0, rem)
 if term_ttl > 0 then
   redis.call('SET', KEYS[1], ARGV[1], 'PX', term_ttl)
@@ -400,23 +432,131 @@ return 1
     )
 }
 
-/// Atomically delete one root's validated keys and remove its id from the
+/// Atomically validate and delete one root's keys and remove its id from the
 /// seat's `seat_runs` and `seat_open` sets in one script.
 ///
-/// * `KEYS[1]` `seat_runs`, `KEYS[2]` `seat_open`, `KEYS[3..]` keys to delete
-///   (starting with `root_keys`, followed by its validated member keys)
-/// * `ARGV[1]` root hex id
+/// * `KEYS[1]` `seat_runs`, `KEYS[2]` `seat_open`, `KEYS[3]` `root_keys`,
+///   `KEYS[4..]` member keys to delete
+/// * `ARGV[1]` root hex id, `ARGV[2]` keyspace prefix
 ///
-/// Returns the number of keys deleted.
-pub const ERASE_ROOT: &str = r#"
+/// Validates every member key (prefix, known key shape, not another root's key)
+/// BEFORE deleting anything. Returns the number of keys deleted.
+pub fn erase_root_script() -> String {
+    format!(
+        "{LUA_ROOT_POLICY}{}",
+        r#"
+local root_hex = ARGV[1]
+local prefix = ARGV[2]
+for i = 4, #KEYS do
+  assert_valid_member_for_root(prefix, root_hex, KEYS[i])
+end
 local deleted = 0
 for i = 3, #KEYS do
   deleted = deleted + redis.call('DEL', KEYS[i])
 end
-redis.call('SREM', KEYS[1], ARGV[1])
-redis.call('SREM', KEYS[2], ARGV[1])
+redis.call('SREM', KEYS[1], root_hex)
+redis.call('SREM', KEYS[2], root_hex)
 return deleted
-"#;
+"#
+    )
+}
+
+/// Atomically commits a `/v1/workflows/continue` ownership transfer: optional
+/// unrecorded position claim, parent and spawned child head renewals, and
+/// descendant head raises — all validated BEFORE the first write.
+///
+/// * `KEYS[1]` revoked set, `KEYS[2]` `seat_runs`, `KEYS[3]` `root_keys`,
+///   `KEYS[4]` `seat_open`
+/// * If `ARGV[4] == '1'`: `KEYS[5]` idem, `KEYS[6]` hwm, `KEYS[7]` pos, `KEYS[8]` term,
+///   then `KEYS[9..9+n_renews-1]` renew heads, then `KEYS[9+n_renews..]` raise heads
+/// * If `ARGV[4] == '0'`: `KEYS[5..5+n_renews-1]` renew heads, then `KEYS[5+n_renews..]` raise heads
+/// * `ARGV[1]` erased marker, `ARGV[2]` root_hex, `ARGV[3]` since_ms,
+///   `ARGV[4]` `has_pos` (`0` or `1`), `ARGV[5]` `n_renews`, `ARGV[6]` `n_raises`
+/// * If `has_pos == '1'`: `ARGV[7]` fp..body, `ARGV[8]` entry_ttl, `ARGV[9]` step_seq,
+///   `ARGV[10]` hwm_ttl, `ARGV[11]` pos_bytes, then `ARGV[12..]` renew tokens
+/// * If `has_pos == '0'`: `ARGV[7..]` renew tokens
+///
+/// Returns `{0}` committed, `{1}` seat erased, `{2}` root closed/ended,
+/// `{3}` token replaced (head since_ms >= target), `{4}` position conflict.
+pub fn continue_commit_script() -> String {
+    format!(
+        "{LUA_ROOT_POLICY}{}",
+        r#"
+if KEYS[1] and ARGV[1] and ARGV[1] ~= '' and redis.call('SISMEMBER', KEYS[1], ARGV[1]) == 1 then
+  return {1}
+end
+check_index_types(KEYS[2], KEYS[4], KEYS[3])
+local rem = root_state(KEYS[3])
+if rem ~= -1 then
+  return {2}
+end
+local since_ms = tonumber(ARGV[3])
+local has_pos = (ARGV[4] == '1')
+local n_renews = tonumber(ARGV[5])
+local n_raises = tonumber(ARGV[6])
+local renew_key_start = has_pos and 9 or 5
+local raise_key_start = renew_key_start + n_renews
+local renew_tok_start = has_pos and 12 or 7
+
+-- 1. Validate position claim (if present) before any write.
+local pos_next_hwm = nil
+if has_pos then
+  if redis.call('GET', KEYS[5]) then
+    return {4}
+  end
+  if redis.call('GET', KEYS[8]) then
+    return {2}
+  end
+  local seq = tonumber(ARGV[9])
+  local hwm = tonumber(redis.call('GET', KEYS[6]) or '-1')
+  local pos = redis.call('GET', KEYS[7])
+  if pos and string.len(pos) >= 5 then
+    local answered = string.byte(pos, 2) + string.byte(pos, 3) * 256
+      + string.byte(pos, 4) * 65536 + string.byte(pos, 5) * 16777216
+    if answered > hwm then hwm = answered end
+  end
+  if hwm >= seq then
+    return {4}
+  end
+  pos_next_hwm = seq
+end
+
+-- 2. Validate every head renew before any write.
+for i = 0, n_renews - 1 do
+  local cur = redis.call('GET', KEYS[renew_key_start + i])
+  local since = cur and tonumber(string.match(cur, '^(%d+)|')) or 0
+  if since >= since_ms then
+    return {3}
+  end
+end
+
+-- 3. All checks passed: perform every write atomically.
+if has_pos then
+  redis.call('SET', KEYS[5], ARGV[7], 'PX', tonumber(ARGV[8]))
+  redis.call('SET', KEYS[6], tostring(pos_next_hwm), 'PX', tonumber(ARGV[10]))
+  redis.call('SET', KEYS[7], ARGV[11])
+  redis.call('SADD', KEYS[3], KEYS[5], KEYS[6], KEYS[7])
+end
+for i = 0, n_renews - 1 do
+  local k = KEYS[renew_key_start + i]
+  redis.call('SET', k, ARGV[3] .. '|' .. ARGV[renew_tok_start + i])
+  redis.call('SADD', KEYS[3], k)
+end
+for i = 0, n_raises - 1 do
+  local k = KEYS[raise_key_start + i]
+  local cur = redis.call('GET', k)
+  if cur then
+    local s, tok = string.match(cur, '^(%d+)|(.*)$')
+    if s and tonumber(s) < since_ms then
+      redis.call('SET', k, ARGV[3] .. '|' .. tok)
+    end
+  end
+end
+index_root_open_or_closed(KEYS[2], KEYS[4], KEYS[3], ARGV[2], rem)
+return {0}
+"#
+    )
+}
 
 /// Device registration.
 ///
@@ -483,13 +623,17 @@ return #ids
 
 /// Tenant → cell pin compare-and-set with per-cell tenant counts.
 ///
-/// * `KEYS[1]` pin key, `KEYS[2]` per-pool count hash
+/// * `KEYS[1]` pin key, `KEYS[2]` per-pool count hash, optional `KEYS[3]` seat
+///   revoked/erased set
 /// * `ARGV[1]` `1` iff a current pin is expected, `ARGV[2]` expected cell id,
-///   `ARGV[3]` new cell id
+///   `ARGV[3]` new cell id, optional `ARGV[4]` erased-seat marker
 ///
-/// Returns `{0}` on success, `{1}` on mismatch with no current pin, or
-/// `{1, current}` on mismatch.
+/// Returns `{0}` on success, `{1}` on mismatch with no current pin,
+/// `{1, current}` on mismatch, or `{2}` when the seat is under erasure.
 pub const PIN_CAS: &str = r#"
+if KEYS[3] and ARGV[4] and ARGV[4] ~= '' and redis.call('SISMEMBER', KEYS[3], ARGV[4]) == 1 then
+  return {2}
+end
 local cur = redis.call('GET', KEYS[1])
 if ARGV[1] == '1' then
   if (not cur) or cur ~= ARGV[2] then

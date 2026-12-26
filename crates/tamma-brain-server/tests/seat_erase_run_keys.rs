@@ -1368,7 +1368,7 @@ async fn clear_run_keys_cli_refuses_multiple_empty_or_unreadable_client_list_and
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn confirmed_cell_finished_or_unknown_closes_root_and_returns_503_on_store_error() {
+async fn confirmed_cell_finished_closes_root_while_unknown_instance_never_does() {
     use std::sync::atomic::Ordering;
     let mock = MockRedis::start().expect("mock");
     let pools = cell::Pools::start();
@@ -1379,42 +1379,46 @@ async fn confirmed_cell_finished_or_unknown_closes_root_and_returns_503_on_store
     });
     let c = h.client("tenant-h2", "seat-h2").await;
 
-    // 1. next_step with cell 404 unknown_instance: closes root (and 503 on store failure).
+    // 1. UnknownInstance NEVER closes the root on next_step, respond, continue, or cancel.
     let s1 = c.start_v2("sample-main").await;
     assert_eq!(s1.status, StatusCode::OK);
-    let rk1 = format!(
-        "tamma:brain:v1:root_keys:{}",
-        hex::encode(scope_of(&run_id_of(&s1)))
-    );
+    let rid1 = run_id_of(&s1);
+    let rk1 = format!("tamma:brain:v1:root_keys:{}", hex::encode(scope_of(&rid1)));
     pools.desktop.fail_next_with_error(404, "unknown_instance");
-    let hits = mock.fail_matching(Some(":root_keys:"));
-    let r1_fail = c
+    let r1_next = c
         .next(&s1.body["run_token"], 1, "plan", receipt(&["plan"]))
         .await;
-    mock.fail_matching(None);
-    assert!(hits.load(Ordering::SeqCst) >= 1);
-    assert_eq!(
-        r1_fail.status,
-        StatusCode::SERVICE_UNAVAILABLE,
-        "{}",
-        r1_fail.body
-    );
+    assert_eq!(r1_next.status, StatusCode::NOT_FOUND, "{}", r1_next.body);
+    assert_eq!(r1_next.body["code"], "unknown_instance");
     assert!(
         mock.pttl(&rk1).is_none(),
-        "root still open after failed close"
+        "next_step UnknownInstance must NEVER close root"
     );
 
     pools.desktop.fail_next_with_error(404, "unknown_instance");
-    let r1_ok = c
-        .next(&s1.body["run_token"], 1, "plan", receipt(&["plan"]))
+    let r1_cont = c
+        .post("/v1/workflows/continue", json!({"run_id": rid1}))
         .await;
-    assert_eq!(r1_ok.status, StatusCode::NOT_FOUND, "{}", r1_ok.body);
+    assert_eq!(r1_cont.status, StatusCode::NOT_FOUND, "{}", r1_cont.body);
     assert!(
-        mock.pttl(&rk1).is_some(),
-        "next_step UnknownInstance must close root"
+        mock.pttl(&rk1).is_none(),
+        "continue UnknownInstance must NEVER close root"
     );
 
-    // 2. cancel with cell 409 instance_finished: closes root (and 503 on store failure).
+    pools.desktop.fail_next_with_error(404, "unknown_instance");
+    let r1_can = c
+        .post(
+            "/v1/workflows/cancel",
+            json!({"run_token": s1.body["run_token"]}),
+        )
+        .await;
+    assert_eq!(r1_can.status, StatusCode::NOT_FOUND, "{}", r1_can.body);
+    assert!(
+        mock.pttl(&rk1).is_none(),
+        "cancel UnknownInstance must NEVER close root"
+    );
+
+    // 2. Explicit InstanceFinished on cancel closes root (and returns 503 on store error).
     let s2 = c.start_v2("sample-main").await;
     assert_eq!(s2.status, StatusCode::OK);
     let rk2 = format!(
@@ -1449,6 +1453,214 @@ async fn confirmed_cell_finished_or_unknown_closes_root_and_returns_503_on_store
     assert!(
         mock.pttl(&rk2).is_some(),
         "cancel InstanceFinished must close root"
+    );
+
+    // 3. events returning 409 instance_finished closes root, and a failed
+    // follow-up after next_step InstanceFinished does not undo the close.
+    let s3 = c.start_v2("sample-main").await;
+    assert_eq!(s3.status, StatusCode::OK);
+    let rk3 = format!(
+        "tamma:brain:v1:root_keys:{}",
+        hex::encode(scope_of(&run_id_of(&s3)))
+    );
+    pools.desktop.fail_next_with_error(409, "instance_finished");
+    let ev = c
+        .post(
+            "/v1/workflows/events",
+            json!({"run_token": s3.body["run_token"]}),
+        )
+        .await;
+    assert_eq!(ev.status, StatusCode::CONFLICT, "{}", ev.body);
+    assert!(
+        mock.pttl(&rk3).is_some(),
+        "events InstanceFinished must close root"
+    );
+
+    let s4 = c.start_v2("sample-main").await;
+    assert_eq!(s4.status, StatusCode::OK);
+    let rk4 = format!(
+        "tamma:brain:v1:root_keys:{}",
+        hex::encode(scope_of(&run_id_of(&s4)))
+    );
+    pools.desktop.fail_next_with_error(409, "instance_finished");
+    pools.desktop.fail_next_with(503);
+    let ns_follow_fail = c
+        .next(&s4.body["run_token"], 1, "plan", receipt(&["plan"]))
+        .await;
+    assert_eq!(
+        ns_follow_fail.status,
+        StatusCode::SERVICE_UNAVAILABLE,
+        "{}",
+        ns_follow_fail.body
+    );
+    assert!(
+        mock.pttl(&rk4).is_some(),
+        "failed follow-up call after next_step InstanceFinished must NOT undo root close"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cancel_open_run_repeat_preserves_outcome_and_actions_on_v1_and_v2_and_refuses_child() {
+    let mock = MockRedis::start().expect("mock");
+    let pools = cell::Pools::start();
+    let h = Harness::with(Options {
+        redis: Some(redis_stores(&mock.url(), DEFAULT_TERMINAL_TTL_MS)),
+        pools: Some(pools.clone()),
+        ..Options::default()
+    });
+    let c = h.client("tenant-l5", "seat-l5").await;
+
+    // 1. v1 and v2 runs: cancel_open_run with done_actions + open_actions ->
+    // second cancel_open_run returns the exact same outcome and action lists.
+    for is_v2 in [false, true] {
+        let s = if is_v2 {
+            c.start_v2("sample-main").await
+        } else {
+            c.start("sample-main").await
+        };
+        assert_eq!(s.status, StatusCode::OK, "{}", s.body);
+        let rid = run_id_of(&s);
+        let tok = s.body["run_token"].as_str().expect("token");
+        let claims = h
+            .state
+            .engine
+            .tokens()
+            .open_unchecked_expiry(tok)
+            .expect("open");
+        let inst = claims
+            .cell
+            .as_ref()
+            .expect("cursor")
+            .elsa_instance_id
+            .clone();
+        pools.desktop.fail_next_with_body(
+            200,
+            json!({
+                "elsa_instance_id": inst,
+                "bookmark_token": format!("done:{inst}"),
+                "workflow_version": claims.workflow_version,
+                "pack_version": claims.pack_version,
+                "decision": {
+                    "kind": "halt",
+                    "body": {
+                        "code": "cancelled",
+                        "message": "cancelled by user",
+                        "open_actions": ["merge_pull_request"]
+                    }
+                },
+                "done_actions": ["push"]
+            }),
+        );
+        let first = c
+            .post("/v1/workflows/open/cancel", json!({"run_id": rid}))
+            .await;
+        assert_eq!(first.status, StatusCode::OK, "v2={is_v2}: {}", first.body);
+        assert_eq!(first.body["outcome"], "cancelled", "v2={is_v2}");
+        assert_eq!(first.body["done_actions"], json!(["push"]), "v2={is_v2}");
+        assert_eq!(
+            first.body["open_actions"],
+            json!(["merge_pull_request"]),
+            "v2={is_v2}"
+        );
+
+        let second = c
+            .post("/v1/workflows/open/cancel", json!({"run_id": rid}))
+            .await;
+        assert_eq!(second.status, StatusCode::OK, "v2={is_v2}: {}", second.body);
+        assert_eq!(second.body["outcome"], first.body["outcome"], "v2={is_v2}");
+        assert_eq!(
+            second.body["done_actions"], first.body["done_actions"],
+            "v2={is_v2}"
+        );
+        assert_eq!(
+            second.body["open_actions"], first.body["open_actions"],
+            "v2={is_v2}"
+        );
+    }
+
+    // 2. Child run id on /v1/workflows/open/cancel (root-only route) is refused.
+    let fan = c.start_v2("fanout-review").await;
+    assert_eq!(fan.status, StatusCode::OK);
+    let mut cur = Cursor::from_start(&fan);
+    let (d, spawned) = cur.step(&c, receipt(&["plan"])).await;
+    assert_eq!(d, "spawn_sub_workflows");
+    let child_id = spawned.body["decision"]["body"]["children"][0]["child_run_id"]
+        .as_str()
+        .expect("child_run_id");
+    let child_cancel = c
+        .post("/v1/workflows/open/cancel", json!({"run_id": child_id}))
+        .await;
+    assert_eq!(
+        child_cancel.status,
+        StatusCode::NOT_FOUND,
+        "child run id on root-only open/cancel must be refused: {}",
+        child_cancel.body
+    );
+    assert_eq!(child_cancel.body["code"], "unknown_instance");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn own_ending_storage_failure_is_not_swallowed_on_cancel_open_and_continue() {
+    let mock = MockRedis::start().expect("mock");
+    let pools = cell::Pools::start();
+    let stores = redis_stores(&mock.url(), DEFAULT_TERMINAL_TTL_MS);
+    let term_script_sha = stores.shared.terminal_claim_script_hash().to_string();
+    let h = Harness::with(Options {
+        redis: Some(stores),
+        pools: Some(pools.clone()),
+        ..Options::default()
+    });
+    let c = h.client("tenant-l3", "seat-l3").await;
+
+    // Fail ONLY the terminal claim write (not head_and_terminal or close_root):
+    // cancel_open_run must return 503 instead of swallowing own_ending's error.
+    let s1 = c.start_v2("sample-main").await;
+    assert_eq!(s1.status, StatusCode::OK);
+    let rid1 = run_id_of(&s1);
+    let hits1 = mock.fail_matching(Some(&term_script_sha));
+    let can = c
+        .post("/v1/workflows/open/cancel", json!({"run_id": rid1}))
+        .await;
+    mock.fail_matching(None);
+    assert!(
+        hits1.load(std::sync::atomic::Ordering::SeqCst) >= 1,
+        "terminal_claim_script must be reached"
+    );
+    assert_eq!(
+        can.status,
+        StatusCode::SERVICE_UNAVAILABLE,
+        "storage error in own_ending on cancel_open_run must return 503, not fall back: {}",
+        can.body
+    );
+
+    // Same for continue_run when the cell returns a real ending.
+    let s2 = c.start_v2("sample-main").await;
+    assert_eq!(s2.status, StatusCode::OK);
+    let rid2 = run_id_of(&s2);
+    pools
+        .desktop
+        .end_roots_with(tamma_brain_protocol::internal::InternalCellDecision::Halt(
+            tamma_brain_protocol::HaltReason {
+                code: tamma_brain_protocol::HaltCode::RunExpired,
+                message: "expired".into(),
+                reason_code: None,
+                open_actions: vec![],
+            },
+        ));
+    let hits2 = mock.fail_matching(Some(&term_script_sha));
+    let cont = c
+        .post("/v1/workflows/continue", json!({"run_id": rid2}))
+        .await;
+    mock.fail_matching(None);
+    assert!(
+        hits2.load(std::sync::atomic::Ordering::SeqCst) >= 1,
+        "terminal_claim_script on continue must be reached"
+    );
+    assert_eq!(
+        cont.status,
+        StatusCode::SERVICE_UNAVAILABLE,
+        "storage error in own_ending on continue_run must return 503, not fall back: {}",
+        cont.body
     );
 }
 
@@ -1509,18 +1721,37 @@ async fn continue_storage_failure_returns_503_before_ownership_change() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn in_memory_device_purge_keeps_renewed_erasure_deadline() {
     use tamma_brain_core::auth::{DeviceRegistry, InMemoryDeviceRegistry, SEAT_ERASE_GRACE_MS};
-    let reg = InMemoryDeviceRegistry::new(4);
-    let t0 = 10_000u64;
-    reg.erase_seat("t-h6", "s-h6", t0).expect("erase 1");
-    let t1 = t0 + SEAT_ERASE_GRACE_MS;
-    // Re-erase extends the deadline to t1 + SEAT_ERASE_GRACE_MS.
-    reg.erase_seat("t-h6", "s-h6", t1).expect("erase 2");
-    assert_eq!(
-        reg.purge_erased(t1),
-        0,
-        "renewed deadline must not be purged"
-    );
-    assert!(reg.seat_erased("t-h6", "s-h6"), "seat must remain erased");
-    assert_eq!(reg.purge_erased(t1 + SEAT_ERASE_GRACE_MS), 1);
-    assert!(!reg.seat_erased("t-h6", "s-h6"));
+    let reg = Arc::new(InMemoryDeviceRegistry::new(4));
+    for round in 0..64u64 {
+        let tenant = format!("t-h6-{round}");
+        let seat = "s-h6";
+        let t0 = 10_000u64;
+        reg.erase_seat(&tenant, seat, t0).expect("erase 1");
+        let t1 = t0 + SEAT_ERASE_GRACE_MS;
+        let barrier = Arc::new(Barrier::new(2));
+
+        let r1 = reg.clone();
+        let b1 = barrier.clone();
+        let t_a = tenant.clone();
+        let renewer = thread::spawn(move || {
+            b1.wait();
+            r1.erase_seat(&t_a, seat, t1).expect("erase 2");
+        });
+
+        let r2 = reg.clone();
+        let b2 = barrier.clone();
+        let purger = thread::spawn(move || {
+            b2.wait();
+            let _ = r2.purge_erased(t1);
+        });
+
+        renewer.join().expect("renewer");
+        purger.join().expect("purger");
+        assert!(
+            reg.seat_erased(&tenant, seat),
+            "round {round}: renewed erasure must survive concurrent purge at old deadline"
+        );
+        assert_eq!(reg.purge_erased(t1 + SEAT_ERASE_GRACE_MS), 1);
+        assert!(!reg.seat_erased(&tenant, seat));
+    }
 }

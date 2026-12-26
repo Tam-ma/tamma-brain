@@ -479,12 +479,18 @@ async fn metrics_text(State(st): State<AppState>) -> Response {
 }
 
 fn json_bytes(body: Arc<[u8]>, replay: bool) -> Response {
+    // Strip optional newline-delimited internal metadata stored alongside a
+    // terminal record so HTTP responses are always pure JSON.
+    let wire = match body.iter().position(|b| *b == b'\n') {
+        Some(i) => body[..i].to_vec(),
+        None => body.to_vec(),
+    };
     let mut resp = (
         [(
             header::CONTENT_TYPE,
             HeaderValue::from_static("application/json"),
         )],
-        body.to_vec(),
+        wire,
     )
         .into_response();
     if replay {
