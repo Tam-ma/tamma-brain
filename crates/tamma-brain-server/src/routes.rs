@@ -649,12 +649,51 @@ fn declared_capabilities(headers: &HeaderMap) -> Result<Vec<String>, ApiError> {
 /// unchecked: `500`, as for any answer the gateway cannot read back.
 ///
 /// `workflow_id`: the run's.
+/// Internal prefix kept with a cached non-terminal answer when the run opted
+/// into `approval_changes`. Never sent on the wire; answers stored before this
+/// change begin with `{` and replay without requiring the capability.
+const STORED_APPROVAL_CHANGES_PREFIX: &[u8] = b"!approval_changes\n";
+
+fn pack_stored_answer(body: Arc<[u8]>, opted_in: bool, decision: &Decision) -> Arc<[u8]> {
+    let terminal = matches!(
+        decision,
+        Decision::Complete(_) | Decision::Escalate(_) | Decision::Halt(_)
+    );
+    if !opted_in || terminal {
+        return body;
+    }
+    let mut marked = Vec::with_capacity(STORED_APPROVAL_CHANGES_PREFIX.len() + body.len());
+    marked.extend_from_slice(STORED_APPROVAL_CHANGES_PREFIX);
+    marked.extend_from_slice(&body);
+    Arc::from(marked)
+}
+
+fn unpack_stored_answer(raw: Arc<[u8]>) -> (bool, Arc<[u8]>) {
+    if let Some(rest) = raw.strip_prefix(STORED_APPROVAL_CHANGES_PREFIX) {
+        (true, Arc::from(rest))
+    } else {
+        (false, raw)
+    }
+}
+
 fn deliver(
     body: Arc<[u8]>,
     replay: bool,
     workflow_id: &str,
     declared: &[String],
 ) -> Result<Response, ApiError> {
+    let (needs_approval_changes, body) = unpack_stored_answer(body);
+    if needs_approval_changes
+        && !tamma_brain_protocol::client_declares(
+            Some(declared),
+            tamma_brain_protocol::CAPABILITY_APPROVAL_CHANGES,
+        )
+    {
+        return Err(CoreError::StepNeedsClientUpdate(Some(
+            tamma_brain_protocol::CAPABILITY_APPROVAL_CHANGES,
+        ))
+        .into());
+    }
     let resp = serde_json::from_slice::<tamma_brain_protocol::NextStepResponse>(&body)
         .map_err(|e| CoreError::Internal(format!("stored answer does not read back: {e}")))?;
     refuse_lacking(&resp, workflow_id, declared)?;
@@ -1049,6 +1088,7 @@ async fn next_step(
     }
     let run_id = claims.run_id.to_string();
     let is_cell = claims.cell.is_some();
+    let opted_in = claims.has_approval_changes();
     let advanced = match st.backend.advance(&ctx, claims, &req, &declared, now).await {
         Ok(a) => a,
         Err(e) => {
@@ -1063,12 +1103,17 @@ async fn next_step(
         Some(record) => record.clone(),
         None => encode(&advanced.response)?,
     };
+    let stored_body = if advanced.stored.is_some() {
+        body.clone()
+    } else {
+        pack_stored_answer(body.clone(), opted_in, &advanced.response.decision)
+    };
     let scope = key.scope;
     let own = !is_cell || advanced.stored.is_some() || note_heads(&st, &advanced.response)?;
     let position = child_position(&st, is_cell, &advanced, req.step_seq);
     let written = st
         .idem
-        .store_at(key, fp, body.clone(), position.as_write(), now);
+        .store_at(key, fp, stored_body, position.as_write(), now);
     if !own {
         // The run went on elsewhere while the cell had this receipt.
         return Err(CoreError::TokenReplaced.into());
@@ -1242,6 +1287,7 @@ async fn respond(
     }
     let run_id = claims.run_id.to_string();
     let is_cell = claims.cell.is_some();
+    let opted_in = claims.has_approval_changes();
     let advanced = match st.backend.respond(&ctx, claims, &req, &declared, now).await {
         Ok(a) => a,
         Err(e) => {
@@ -1255,6 +1301,11 @@ async fn respond(
     let body = match &advanced.stored {
         Some(record) => record.clone(),
         None => encode(&advanced.response)?,
+    };
+    let stored_body = if advanced.stored.is_some() {
+        body.clone()
+    } else {
+        pack_stored_answer(body.clone(), opted_in, &advanced.response.decision)
     };
     // The cell answered a resume with the step it was at, under the same
     // bookmark: nothing moved, so nothing is claimed. The step stays open
@@ -1276,7 +1327,7 @@ async fn respond(
             let position = child_position(&st, is_cell, &advanced, step_seq);
             let written = st
                 .idem
-                .store_at(key, fp, body.clone(), position.as_write(), now);
+                .store_at(key, fp, stored_body.clone(), position.as_write(), now);
             if !own {
                 return Err(CoreError::TokenReplaced.into());
             }
@@ -1297,7 +1348,7 @@ async fn respond(
         // Two requests with one request id can both miss the cache: the
         // one whose write loses answers with what was stored.
         if let Some(cid_key) = cid_idem {
-            match st.idem.store(cid_key, fp, body.clone(), now) {
+            match st.idem.store(cid_key, fp, stored_body, now) {
                 IdemOutcome::Miss => {}
                 IdemOutcome::Hit(stored) => {
                     st.metrics.idempotent_replay();

@@ -139,6 +139,17 @@ async fn an_older_client_is_named_to_the_cell_and_its_receipt_is_not_used_up() {
     let r = post(&c, CONTINUE, id, WITH).await;
     assert_eq!(r.body["outcome"], "continued", "{}", r.body);
     assert_eq!(told(&t, PATH_CONTINUE), true);
+    cur.run_token = r.body["next"]["run_token"].clone();
+
+    // Point 5: resume at an open approval by an older client passes the cell's
+    // 422 client_update_required on instead of turning it into 409 awaiting_human.
+    t.desktop[0].next_step_with(wait());
+    let asked = next(&c, &cur, receipt(&["test_report"]), WITH).await;
+    assert_eq!(cur.apply(&asked), "await_human");
+    let wait_resume = json!({"run_token": cur.run_token, "resume_state": "suspended"});
+    t.desktop[0].fail_next_with_error(422, "client_update_required");
+    update_required(&post(&c, RESPOND, wait_resume, WITHOUT).await);
+    assert_eq!(told(&t, PATH_RESPOND), false);
 }
 
 /// A run that waits for its children, and a child: the cell is told of them
@@ -161,13 +172,11 @@ async fn the_cell_is_told_for_a_child_and_for_a_waiting_parent() {
     update_required(&next(&c, &child, receipt(&["test_report"]), WITHOUT).await);
     assert_eq!(told(&t, PATH_NEXT_STEP), false);
 
-    // A step that did the work again says that it changed nothing.
+    // Point 7: changed: false on an ordinary non-rework step is refused.
     let mut unchanged = receipt(&["test_report"]);
     unchanged["changed"] = json!(false);
     let r = next(&c, &child, unchanged, WITH).await;
-    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
-    let hit = t.desktop[0].hits_on(PATH_NEXT_STEP).pop().expect("step");
-    assert_eq!(hit.body["receipt"]["changed"], false);
+    assert_eq!(r.status, StatusCode::BAD_REQUEST, "{}", r.body);
 }
 
 #[tokio::test]
@@ -208,4 +217,174 @@ async fn rework_is_two_ids() {
         assert_eq!(r.status == StatusCode::OK, ok, "{reason}: {}", r.body);
         assert_eq!(r.status == StatusCode::BAD_GATEWAY, !ok, "{}", r.body);
     }
+}
+
+/// Point 4: a replayed answer holding an ordinary step is still held back from
+/// an older client when the run opted into `approval_changes`; answers stored
+/// before the mark and runs that never opted in still replay as today.
+#[tokio::test]
+async fn a_replayed_ordinary_step_is_held_back_from_an_older_client_when_run_opted_in() {
+    let t = topology(&["d-1"], &["s-1"]).await;
+    let c =
+        t.h.client_on("tenant-26r", "seat-26r", CellPool::Desktop)
+            .await;
+
+    // 1. Run that opted in: next-step replay of an ordinary step is refused for WITHOUT, allowed for WITH.
+    let start = json!({"workflow_id": "single-issue-cycle", "issue": issue(), "protocol_version": "v2",
+        "run_context": {"device_id": "dev-1", "thread_id": "t-1", "origin": "chat"}});
+    let r = post(&c, "/v1/workflows/start", start.clone(), WITH).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    let cur1 = Cursor::from_start(&r);
+    let step1 = next(&c, &cur1, receipt(&["plan"]), WITH).await;
+    assert_eq!(step1.status, StatusCode::OK, "{}", step1.body);
+    assert_eq!(step1.body["decision"]["kind"], "execute");
+    assert!(step1.body["decision"]["body"].get("rework").is_none());
+
+    let replay_old = next(&c, &cur1, receipt(&["plan"]), WITHOUT).await;
+    update_required(&replay_old);
+    let replay_new = next(&c, &cur1, receipt(&["plan"]), WITH).await;
+    assert_eq!(replay_new.status, StatusCode::OK, "{}", replay_new.body);
+    assert_eq!(replay_new.raw, step1.raw);
+
+    // 2. Run that opted in: respond replay (both by client_request_id and by step_seq) of an ordinary step is refused for WITHOUT.
+    let mut cur2 = cur1.clone();
+    cur2.apply(&step1);
+    t.desktop[0].next_step_with(wait());
+    let asked = next(&c, &cur2, receipt(&["test_report"]), WITH).await;
+    assert_eq!(cur2.apply(&asked), "await_human");
+    let ans = json!({"run_token": cur2.run_token, "wait_id": "wait-push-7",
+        "choice": "approve", "answered_by": "user", "client_request_id": "cid-ordinary-1"});
+    let ordinary = post(&c, RESPOND, ans.clone(), WITH).await;
+    assert_eq!(ordinary.status, StatusCode::OK, "{}", ordinary.body);
+    assert_eq!(ordinary.body["decision"]["kind"], "execute");
+    assert!(ordinary.body["decision"]["body"].get("rework").is_none());
+
+    update_required(&post(&c, RESPOND, ans.clone(), WITHOUT).await);
+    let replay_ans = post(&c, RESPOND, ans, WITH).await;
+    assert_eq!(replay_ans.status, StatusCode::OK, "{}", replay_ans.body);
+    assert_eq!(replay_ans.raw, ordinary.raw);
+
+    // 3. Run that never opted in: ordinary step replays for WITHOUT even if WITH advanced it.
+    let old_start = post(&c, "/v1/workflows/start", start.clone(), WITHOUT).await;
+    assert_eq!(old_start.status, StatusCode::OK, "{}", old_start.body);
+    let old_cur = Cursor::from_start(&old_start);
+    let old_step = next(&c, &old_cur, receipt(&["plan"]), WITH).await;
+    assert_eq!(old_step.status, StatusCode::OK, "{}", old_step.body);
+    let old_replay = next(&c, &old_cur, receipt(&["plan"]), WITHOUT).await;
+    assert_eq!(old_replay.status, StatusCode::OK, "{}", old_replay.body);
+    assert_eq!(old_replay.raw, old_step.raw);
+
+    // 4. Legacy unmarked stored answer (stored before this change) for an opted-in run still replays as today.
+    let legacy_start = post(&c, "/v1/workflows/start", start, WITH).await;
+    assert_eq!(legacy_start.status, StatusCode::OK, "{}", legacy_start.body);
+    let legacy_cur = Cursor::from_start(&legacy_start);
+    let legacy_req = json!({"run_token": legacy_cur.run_token, "step_seq": legacy_cur.step_seq,
+        "stage_id": legacy_cur.stage, "receipt": receipt(&["plan"])});
+    let legacy_ans = post(&c, NEXT, legacy_req.clone(), WITH).await;
+    assert_eq!(legacy_ans.status, StatusCode::OK, "{}", legacy_ans.body);
+    // Simulate an entry stored before the `!approval_changes\n` mark existed by
+    // seeding the idempotency cache with plain JSON bytes on a fresh step_seq key.
+    let legacy_claims =
+        t.h.state
+            .engine
+            .tokens()
+            .open_unchecked_expiry(legacy_cur.run_token.as_str().expect("token"))
+            .expect("claims");
+    let mut plain_req: tamma_brain_protocol::NextStepRequest =
+        serde_json::from_value(legacy_req.clone()).expect("req");
+    plain_req.receipt.notes = Some("legacy-unmarked".into());
+    let plain_key = tamma_brain_core::store::IdemKey {
+        scope: *legacy_claims.run_id.as_bytes(),
+        step_seq: legacy_cur.step_seq as u32 + 100,
+        op: tamma_brain_core::store::Op::NextStep,
+    };
+    let mut legacy_token_claims = legacy_claims.clone();
+    legacy_token_claims.step_seq += 100;
+    let legacy_token =
+        t.h.state
+            .engine
+            .tokens()
+            .seal(&legacy_token_claims)
+            .expect("seal");
+    plain_req.run_token = legacy_token;
+    plain_req.step_seq += 100;
+    let plain_fp = tamma_brain_core::util::sha256(&[&serde_json::to_vec(&plain_req).expect("enc")]);
+    t.h.state.idem.store(
+        plain_key,
+        plain_fp,
+        legacy_ans.raw.clone().into(),
+        t.h.now(),
+    );
+    let legacy_replay = post(
+        &c,
+        NEXT,
+        serde_json::to_value(&plain_req).expect("json"),
+        WITHOUT,
+    )
+    .await;
+    assert_eq!(
+        legacy_replay.status,
+        StatusCode::OK,
+        "{}",
+        legacy_replay.body
+    );
+    assert_eq!(legacy_replay.raw, legacy_ans.raw);
+}
+
+/// Point 7: `changed: false` on a work stage is refused on ordinary steps
+/// (including runs that opted in) and accepted on a rework step of an opted-in run.
+#[tokio::test]
+async fn changed_false_is_only_allowed_on_a_rework_step_of_an_opted_in_run() {
+    let t = topology(&["d-1"], &["s-1"]).await;
+    let c =
+        t.h.client_on("tenant-26c7", "seat-26c7", CellPool::Desktop)
+            .await;
+
+    let start_body = json!({"workflow_id": "single-issue-cycle", "issue": issue(), "protocol_version": "v2",
+        "run_context": {"device_id": "dev-1", "thread_id": "t-1", "origin": "chat"}});
+    let opted = post(&c, "/v1/workflows/start", start_body.clone(), WITH).await;
+    assert_eq!(opted.status, StatusCode::OK, "{}", opted.body);
+    let mut cur = Cursor::from_start(&opted);
+    // Advance from plan to an ordinary implement step (no rework).
+    let r = next(&c, &cur, receipt(&["plan"]), WITH).await;
+    assert_eq!(cur.apply(&r), "execute");
+    assert_eq!(cur.stage, "implement");
+    let mut unchanged = receipt(&["test_report"]);
+    unchanged["changed"] = json!(false);
+    let refused = next(&c, &cur, unchanged.clone(), WITH).await;
+    assert_eq!(
+        refused.status,
+        StatusCode::BAD_REQUEST,
+        "ordinary implement step must refuse changed: {}",
+        refused.body
+    );
+
+    // Move to a rework step (stage repair with rework metadata): changed: false is accepted.
+    t.desktop[0].next_step_with(step(reworked()));
+    let r = next(&c, &cur, receipt(&["test_report"]), WITH).await;
+    assert_eq!(cur.apply(&r), "execute");
+    assert_eq!(cur.stage, "repair");
+    t.desktop[0].next_step_with(wait());
+    let ok = next(&c, &cur, unchanged.clone(), WITH).await;
+    assert_eq!(
+        ok.status,
+        StatusCode::OK,
+        "rework step of opted-in run must accept changed: false: {}",
+        ok.body
+    );
+    let hit = t.desktop[0].hits_on(PATH_NEXT_STEP).pop().expect("hit");
+    assert_eq!(hit.body["receipt"]["changed"], false);
+
+    // Run that never opted in: ordinary implement step refuses changed: false.
+    let plain = post(&c, "/v1/workflows/start", start_body, WITHOUT).await;
+    let mut pcur = Cursor::from_start(&plain);
+    let r = next(&c, &pcur, receipt(&["plan"]), WITHOUT).await;
+    assert_eq!(pcur.apply(&r), "execute");
+    let refused_plain = next(&c, &pcur, unchanged, WITHOUT).await;
+    assert_eq!(
+        refused_plain.status,
+        StatusCode::BAD_REQUEST,
+        "{}",
+        refused_plain.body
+    );
 }
