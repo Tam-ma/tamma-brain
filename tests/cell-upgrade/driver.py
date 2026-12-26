@@ -24,7 +24,7 @@ from typing import Any
 
 CAP_BASE = "optional_max_turns"
 CAP_BY_RUN_ID = "optional_max_turns, open_runs, step_waits_for_person, continue_run"
-CAP_PLAN = "optional_max_turns, calls_and_fill, open_runs, step_waits_for_person, continue_run"
+CAP_PLAN = "optional_max_turns, for_each, calls_and_fill, open_runs, step_waits_for_person, continue_run"
 CAP_FOR_EACH = "optional_max_turns, for_each, for_each_flows"
 CAP_CODING = "optional_max_turns, file_issue"
 CAP_REQ = "optional_max_turns, reads_stages, marked_answers, requirements_settled_by"
@@ -697,7 +697,7 @@ def seat_client(gateway_url: str, key_dir: Path, name: str, surface: str = "desk
 
 def coding_design_receipt() -> dict[str, Any]:
     checks = [
-        {"id": cid, "status": "done", "evidence": f"ran check for {cid}: ok"}
+        {"id": cid, "status": "done", "evidence": f"ran the project's command for {cid}: ok"}
         for cid in ("conventions", "error_handling", "logging", "observability", "data")
     ]
     return {
@@ -713,9 +713,21 @@ def cmd_seed_elsa_runs(gateway_url: str, key_dir: Path, state_path: Path, sets_c
     Each set (e.g. `upgrade`, `restore`) gets its own seat & device so wait IDs and
     Redis position high-water marks never collide across upgrade vs restore verification.
     `repair916` seeds a dedicated mid-step kill target for Tam-ma/tamma#916 verification.
+
+    Collects ALL mismatches across every run kind and prints them together before failing
+    so one CI run surfaces every seeding discrepancy at once.
     """
     sets = [s.strip() for s in sets_csv.split(",") if s.strip()]
     state: dict[str, Any] = {"sets": {}}
+    mismatches: list[str] = []
+
+    def check(label: str, cond: bool, detail: str) -> bool:
+        if not cond:
+            mismatches.append(f"{label}: {detail}")
+        return cond
+
+    def expect_http(label: str, st: int, body: dict[str, Any]) -> bool:
+        return check(label, st == 200, f"expected HTTP 200, got HTTP {st} code={err_code(body)}")
 
     # Seed SaaS control run so check-saas has a registered SaaS client too.
     build_clients(gateway_url, key_dir)["saas"].register_device()
@@ -732,44 +744,54 @@ def cmd_seed_elsa_runs(gateway_url: str, key_dir: Path, state_path: Path, sets_c
                 {"workflow_id": "desktop-issue-cycle", "issue": make_issue("Repair 916 target", ["docs"]), "protocol_version": "v2"},
                 caps=CAP_BY_RUN_ID,
             )
-            assert_ok("seed repair916", st, body)
-            bucket["kill_deleted_bookmark"] = cursor_from_start(body)
+            if expect_http("seed repair916", st, body):
+                check("seed repair916 version", body.get("workflow_version") == "desktop-issue-cycle@1", f"got {body.get('workflow_version')!r}")
+                check("seed repair916 stage", body.get("directive", {}).get("stage_id") == "plan", f"got {body.get('directive', {}).get('stage_id')!r}")
+                bucket["kill_deleted_bookmark"] = cursor_from_start(body)
             state["sets"][set_name] = bucket
             continue
 
-        # 1. Waiting for a step (catalog `plan` requires `calls_and_fill`)
+        # 1. Waiting for a step (catalog `plan`: requires `calls_and_fill`, first stage `tidy`, role `developer`, version `plan@1`)
         st, _, body = c.request(
             "POST",
             "/v1/workflows/start",
             {"workflow_id": "plan", "issue": make_issue(f"Step wait ({set_name})", []), "protocol_version": "v2"},
             caps=CAP_PLAN,
         )
-        assert_ok(f"seed {set_name} step_wait", st, body)
-        cur = cursor_from_start(body)
-        cur["role"] = body["directive"].get("role", "developer")
-        bucket["step_wait"] = cur
+        if expect_http(f"seed {set_name} step_wait", st, body):
+            check(f"seed {set_name} step_wait version", body.get("workflow_version") == "plan@1", f"got {body.get('workflow_version')!r}")
+            check(f"seed {set_name} step_wait stage", body.get("directive", {}).get("stage_id") == "tidy", f"got {body.get('directive', {}).get('stage_id')!r}")
+            check(f"seed {set_name} step_wait role", body.get("directive", {}).get("role") == "developer", f"got {body.get('directive', {}).get('role')!r}")
+            check(f"seed {set_name} step_wait after_calls", body.get("directive", {}).get("after_calls") == 2, f"got {body.get('directive', {}).get('after_calls')!r}")
+            cur = cursor_from_start(body)
+            cur["role"] = body["directive"].get("role", "developer")
+            bucket["step_wait"] = cur
 
-        # 2. Waiting for a person (`desktop-issue-cycle` at plan-approval wait)
+        # 2. Waiting for a person (`desktop-issue-cycle@1`: first stage `plan` -> `await_human`)
         st, _, body = c.request(
             "POST",
             "/v1/workflows/start",
             {"workflow_id": "desktop-issue-cycle", "issue": make_issue(f"Person wait ({set_name})", ["docs", "plan-approval"]), "protocol_version": "v2"},
             caps=CAP_BY_RUN_ID,
         )
-        assert_ok(f"seed {set_name} person_wait start", st, body)
-        pw = cursor_from_start(body)
-        st, _, body = c.request(
-            "POST",
-            "/v1/workflows/next-step",
-            {"run_token": pw["run_token"], "step_seq": pw["step_seq"], "stage_id": pw["stage_id"], "receipt": make_receipt(["plan"])},
-            caps=CAP_BY_RUN_ID,
-        )
-        assert_ok(f"seed {set_name} person_wait step", st, body)
-        if body["decision"]["kind"] != "await_human":
-            raise RuntimeError(f"seed {set_name} person_wait expected await_human: {err_code(body)}")
-        bucket["person_wait"] = {"run_id": pw["run_id"], "run_token": body["run_token"], "wait_id": body["decision"]["body"]["wait_id"]}
+        if expect_http(f"seed {set_name} person_wait start", st, body):
+            check(f"seed {set_name} person_wait version", body.get("workflow_version") == "desktop-issue-cycle@1", f"got {body.get('workflow_version')!r}")
+            check(f"seed {set_name} person_wait stage", body.get("directive", {}).get("stage_id") == "plan", f"got {body.get('directive', {}).get('stage_id')!r}")
+            pw = cursor_from_start(body)
+            st2, _, body2 = c.request(
+                "POST",
+                "/v1/workflows/next-step",
+                {"run_token": pw["run_token"], "step_seq": pw["step_seq"], "stage_id": pw["stage_id"], "receipt": make_receipt(["plan"])},
+                caps=CAP_BY_RUN_ID,
+            )
+            if expect_http(f"seed {set_name} person_wait step", st2, body2):
+                dec = body2.get("decision", {})
+                if check(f"seed {set_name} person_wait kind", dec.get("kind") == "await_human", f"got {dec.get('kind')!r} code={err_code(body2)}"):
+                    wait_id = dec.get("body", {}).get("wait_id")
+                    check(f"seed {set_name} person_wait wait_id", bool(wait_id), "missing wait_id")
+                    bucket["person_wait"] = {"run_id": pw["run_id"], "run_token": body2["run_token"], "wait_id": wait_id}
 
-        # 3. Coded flow (`desktop-coding` at design)
+        # 3. Coded flow (`desktop-coding@1`: first stage `design`, role `planner`)
         st, _, body = c.request(
             "POST",
             "/v1/workflows/start",
@@ -781,57 +803,62 @@ def cmd_seed_elsa_runs(gateway_url: str, key_dir: Path, state_path: Path, sets_c
             },
             caps=CAP_CODING,
         )
-        assert_ok(f"seed {set_name} coded_flow", st, body)
-        if body["directive"]["stage_id"] != "design":
-            raise RuntimeError(f"seed {set_name} coded_flow expected design stage: {err_code(body)}")
-        bucket["coded_flow"] = cursor_from_start(body)
+        if expect_http(f"seed {set_name} coded_flow", st, body):
+            check(f"seed {set_name} coded_flow version", body.get("workflow_version") == "desktop-coding@1", f"got {body.get('workflow_version')!r}")
+            check(f"seed {set_name} coded_flow stage", body.get("directive", {}).get("stage_id") == "design", f"got {body.get('directive', {}).get('stage_id')!r}")
+            check(f"seed {set_name} coded_flow role", body.get("directive", {}).get("role") == "planner", f"got {body.get('directive', {}).get('role')!r}")
+            bucket["coded_flow"] = cursor_from_start(body)
 
-        # 4. Parent waiting on subtasks (`split-work` + 2 `contract-part` children)
+        # 4. Parent waiting on subtasks (`split-work@1`: stage `list` role `architect` -> 2 `contract-part` children at `part`)
         st, _, body = c.request(
             "POST",
             "/v1/workflows/start",
             {"workflow_id": "split-work", "issue": make_issue(f"Parent subtasks ({set_name})", []), "protocol_version": "v2"},
             caps=CAP_FOR_EACH,
         )
-        assert_ok(f"seed {set_name} parent start", st, body)
-        par = cursor_from_start(body)
-        par_role = body["directive"].get("role", "developer")
-        listed = make_receipt([], executed_role=par_role)
-        listed["targets"] = 2
-        st, _, body = c.request(
-            "POST",
-            "/v1/workflows/next-step",
-            {"run_token": par["run_token"], "step_seq": par["step_seq"], "stage_id": par["stage_id"], "receipt": listed},
-            caps=CAP_FOR_EACH,
-        )
-        assert_ok(f"seed {set_name} parent spawn", st, body)
-        if body["decision"]["kind"] != "spawn_sub_workflows":
-            raise RuntimeError(f"seed {set_name} parent expected spawn_sub_workflows: {err_code(body)}")
-        dec_body = body["decision"]["body"]
-        children_raw = dec_body.get("children", [])
-        if len(children_raw) != 2:
-            raise RuntimeError(f"seed {set_name} parent expected 2 children")
-        bucket["parent_subtasks"] = {
-            "parent": {
-                "run_id": par["run_id"],
-                "run_token": body["run_token"],
-                "step_seq": dec_body["step_seq"],
-                "stage_id": dec_body["stage_id"],
-            },
-            "children": [
-                {
-                    "child_run_id": ch["child_run_id"],
-                    "target": ch["target"],
-                    "run_token": ch["child_run_token"],
-                    "step_seq": ch["directive"]["step_seq"],
-                    "stage_id": ch["directive"]["stage_id"],
-                    "role": ch["directive"].get("role", "developer"),
-                }
-                for ch in children_raw
-            ],
-        }
+        if expect_http(f"seed {set_name} parent start", st, body):
+            check(f"seed {set_name} parent version", body.get("workflow_version") == "split-work@1", f"got {body.get('workflow_version')!r}")
+            check(f"seed {set_name} parent stage", body.get("directive", {}).get("stage_id") == "list", f"got {body.get('directive', {}).get('stage_id')!r}")
+            check(f"seed {set_name} parent count_targets", body.get("directive", {}).get("count_targets") is True, f"got {body.get('directive', {}).get('count_targets')!r}")
+            par = cursor_from_start(body)
+            par_role = body["directive"].get("role", "architect")
+            listed = make_receipt([], executed_role=par_role)
+            listed["targets"] = 2
+            st2, _, body2 = c.request(
+                "POST",
+                "/v1/workflows/next-step",
+                {"run_token": par["run_token"], "step_seq": par["step_seq"], "stage_id": par["stage_id"], "receipt": listed},
+                caps=CAP_FOR_EACH,
+            )
+            if expect_http(f"seed {set_name} parent spawn", st2, body2):
+                dec = body2.get("decision", {})
+                if check(f"seed {set_name} parent kind", dec.get("kind") == "spawn_sub_workflows", f"got {dec.get('kind')!r} code={err_code(body2)}"):
+                    dec_body = dec.get("body", {})
+                    children_raw = dec_body.get("children", [])
+                    if check(f"seed {set_name} parent children count", len(children_raw) == 2, f"got {len(children_raw)}"):
+                        for idx, ch in enumerate(children_raw):
+                            check(f"seed {set_name} child[{idx}] stage", ch.get("directive", {}).get("stage_id") == "part", f"got {ch.get('directive', {}).get('stage_id')!r}")
+                        bucket["parent_subtasks"] = {
+                            "parent": {
+                                "run_id": par["run_id"],
+                                "run_token": body2["run_token"],
+                                "step_seq": dec_body["step_seq"],
+                                "stage_id": dec_body["stage_id"],
+                            },
+                            "children": [
+                                {
+                                    "child_run_id": ch["child_run_id"],
+                                    "target": ch["target"],
+                                    "run_token": ch["child_run_token"],
+                                    "step_seq": ch["directive"]["step_seq"],
+                                    "stage_id": ch["directive"]["stage_id"],
+                                    "role": ch["directive"].get("role", "developer"),
+                                }
+                                for ch in children_raw
+                            ],
+                        }
 
-        # 5. Pinned older version (`desktop-requirements@1.0.0` stepped assess -> ask)
+        # 5. Pinned older version (`desktop-requirements@1` for flow 1.0.0: `assess` -> `ask`)
         st, _, body = c.request(
             "POST",
             "/v1/workflows/start",
@@ -843,73 +870,85 @@ def cmd_seed_elsa_runs(gateway_url: str, key_dir: Path, state_path: Path, sets_c
             },
             caps=CAP_REQ,
         )
-        assert_ok(f"seed {set_name} pinned_version start", st, body)
-        if body.get("workflow_version") != "1.0.0":
-            raise RuntimeError(f"seed {set_name} expected desktop-requirements@1.0.0, got {body.get('workflow_version')!r}")
-        req_cur = cursor_from_start(body)
-        st, _, body = c.request(
-            "POST",
-            "/v1/workflows/next-step",
-            {
-                "run_token": req_cur["run_token"],
-                "step_seq": req_cur["step_seq"],
-                "stage_id": req_cur["stage_id"],
-                "receipt": {"status": "succeeded", "documents": [], "requirements": {"verdict": "clarify", "cause_unknown": False}},
-            },
-            caps=CAP_REQ,
-        )
-        assert_ok(f"seed {set_name} pinned_version clarify", st, body)
-        if body["decision"]["kind"] != "execute" or body["decision"]["body"]["stage_id"] != "ask":
-            raise RuntimeError(f"seed {set_name} pinned_version expected ask stage: {err_code(body)}")
-        bucket["pinned_version"] = {
-            "run_id": req_cur["run_id"],
-            "run_token": body["run_token"],
-            "step_seq": body["decision"]["body"]["step_seq"],
-            "stage_id": body["decision"]["body"]["stage_id"],
-        }
+        if expect_http(f"seed {set_name} pinned_version start", st, body):
+            check(f"seed {set_name} pinned_version version", body.get("workflow_version") == "desktop-requirements@1", f"got {body.get('workflow_version')!r}")
+            check(f"seed {set_name} pinned_version stage", body.get("directive", {}).get("stage_id") == "assess", f"got {body.get('directive', {}).get('stage_id')!r}")
+            req_cur = cursor_from_start(body)
+            st2, _, body2 = c.request(
+                "POST",
+                "/v1/workflows/next-step",
+                {
+                    "run_token": req_cur["run_token"],
+                    "step_seq": req_cur["step_seq"],
+                    "stage_id": req_cur["stage_id"],
+                    "receipt": {"status": "succeeded", "documents": [], "requirements": {"verdict": "clarify", "cause_unknown": False}},
+                },
+                caps=CAP_REQ,
+            )
+            if expect_http(f"seed {set_name} pinned_version clarify", st2, body2):
+                dec = body2.get("decision", {})
+                if check(f"seed {set_name} pinned_version ask", dec.get("kind") == "execute" and dec.get("body", {}).get("stage_id") == "ask", f"got kind={dec.get('kind')!r} stage={dec.get('body', {}).get('stage_id')!r}"):
+                    bucket["pinned_version"] = {
+                        "run_id": req_cur["run_id"],
+                        "run_token": body2["run_token"],
+                        "step_seq": dec["body"]["step_seq"],
+                        "stage_id": dec["body"]["stage_id"],
+                    }
 
-        # 6. Mid-step kill target (bookmark row will be deleted in Postgres before stop)
+        # 6. Mid-step kill target (`desktop-issue-cycle@1`; bookmark row deleted via CorrelationId before stop)
         st, _, body = c.request(
             "POST",
             "/v1/workflows/start",
             {"workflow_id": "desktop-issue-cycle", "issue": make_issue(f"Kill target ({set_name})", ["docs"]), "protocol_version": "v2"},
             caps=CAP_BY_RUN_ID,
         )
-        assert_ok(f"seed {set_name} kill_deleted_bookmark", st, body)
-        bucket["kill_deleted_bookmark"] = cursor_from_start(body)
+        if expect_http(f"seed {set_name} kill_deleted_bookmark", st, body):
+            check(f"seed {set_name} kill_deleted_bookmark version", body.get("workflow_version") == "desktop-issue-cycle@1", f"got {body.get('workflow_version')!r}")
+            check(f"seed {set_name} kill_deleted_bookmark stage", body.get("directive", {}).get("stage_id") == "plan", f"got {body.get('directive', {}).get('stage_id')!r}")
+            bucket["kill_deleted_bookmark"] = cursor_from_start(body)
 
         state["sets"][set_name] = bucket
         full_sets.append((set_name, c))
 
-    # 7. Overdue timers seeded LAST across all full sets so wait-timeout:15 expires
-    # while cells are stopped during upgrade / restore, never prematurely before stop.
+    # 7. Overdue timers seeded LAST across all full sets with wait-timeout:30 so they stay
+    #    pending until 3.5.3 stops & backs up, then expire while stopped (overdue on 3.11.3 / restore).
     for set_name, c in full_sets:
         st, _, body = c.request(
             "POST",
             "/v1/workflows/start",
             {
                 "workflow_id": "desktop-issue-cycle",
-                "issue": make_issue(f"Overdue timer ({set_name})", ["docs", "plan-approval", "wait-timeout:15"]),
+                "issue": make_issue(f"Overdue timer ({set_name})", ["docs", "plan-approval", "wait-timeout:30"]),
                 "protocol_version": "v2",
             },
             caps=CAP_BY_RUN_ID,
         )
-        assert_ok(f"seed {set_name} overdue_timer start", st, body)
-        ot = cursor_from_start(body)
-        st, _, body = c.request(
-            "POST",
-            "/v1/workflows/next-step",
-            {"run_token": ot["run_token"], "step_seq": ot["step_seq"], "stage_id": ot["stage_id"], "receipt": make_receipt(["plan"])},
-            caps=CAP_BY_RUN_ID,
-        )
-        assert_ok(f"seed {set_name} overdue_timer step", st, body)
-        if body["decision"]["kind"] != "await_human":
-            raise RuntimeError(f"seed {set_name} overdue_timer expected await_human: {err_code(body)}")
-        state["sets"][set_name]["overdue_timer"] = {
-            "run_id": ot["run_id"],
-            "run_token": body["run_token"],
-            "wait_id": body["decision"]["body"]["wait_id"],
-        }
+        if expect_http(f"seed {set_name} overdue_timer start", st, body):
+            check(f"seed {set_name} overdue_timer version", body.get("workflow_version") == "desktop-issue-cycle@1", f"got {body.get('workflow_version')!r}")
+            check(f"seed {set_name} overdue_timer stage", body.get("directive", {}).get("stage_id") == "plan", f"got {body.get('directive', {}).get('stage_id')!r}")
+            ot = cursor_from_start(body)
+            st2, _, body2 = c.request(
+                "POST",
+                "/v1/workflows/next-step",
+                {"run_token": ot["run_token"], "step_seq": ot["step_seq"], "stage_id": ot["stage_id"], "receipt": make_receipt(["plan"])},
+                caps=CAP_BY_RUN_ID,
+            )
+            if expect_http(f"seed {set_name} overdue_timer step", st2, body2):
+                dec = body2.get("decision", {})
+                if check(f"seed {set_name} overdue_timer kind", dec.get("kind") == "await_human", f"got {dec.get('kind')!r} code={err_code(body2)}"):
+                    wait_id = dec.get("body", {}).get("wait_id")
+                    check(f"seed {set_name} overdue_timer wait_id", bool(wait_id), "missing wait_id")
+                    state["sets"][set_name]["overdue_timer"] = {
+                        "run_id": ot["run_id"],
+                        "run_token": body2["run_token"],
+                        "wait_id": wait_id,
+                    }
+
+    if mismatches:
+        print(f"=== seed-elsa-runs collected {len(mismatches)} mismatch(es) ===", file=sys.stderr)
+        for m in mismatches:
+            print(f"  - {m}", file=sys.stderr)
+        raise RuntimeError(f"seed-elsa-runs failed with {len(mismatches)} mismatch(es)")
 
     # Keep top-level step_run alias for verify-empty compatibility.
     if "upgrade" in state["sets"]:
@@ -1041,16 +1080,16 @@ def cmd_verify_elsa_runs(gateway_url: str, key_dir: Path, state_path: Path, set_
             retries=5,
         )
         assert_ok(f"[{phase}] fresh 1.1.0 start", st, fbody)
-        if fbody.get("workflow_version") != "1.1.0":
-            raise RuntimeError(f"[{phase}] expected fresh desktop-requirements@1.1.0, got {fbody.get('workflow_version')!r}")
-        print(f">>> [{phase}] 5. pinned_version: saved 1.0.0 advanced ask -> write; fresh start got 1.1.0")
+        if fbody.get("workflow_version") != "desktop-requirements@2":
+            raise RuntimeError(f"[{phase}] expected fresh desktop-requirements@2 (flow 1.1.0), got {fbody.get('workflow_version')!r}")
+        print(f">>> [{phase}] 5. pinned_version: saved @1 (1.0.0) advanced ask -> write; fresh start got @2 (1.1.0)")
     else:
-        print(f">>> [{phase}] 5. pinned_version: saved 1.0.0 advanced ask -> write")
+        print(f">>> [{phase}] 5. pinned_version: saved @1 (1.0.0) advanced ask -> write")
 
     # 6. Overdue timer: autonomous fire emits run.human_wait_expired + run.finished; late /respond -> halt
     ot = bucket["overdue_timer"]
     fired = False
-    for _ in range(90):
+    for _ in range(120):
         st, _, ev = c.request("POST", "/v1/workflows/events", {"run_token": ot["run_token"]}, caps=CAP_BY_RUN_ID, retries=3)
         assert_ok(f"[{phase}] overdue_timer events", st, ev)
         kinds = {e.get("kind") for e in ev.get("events", [])}
@@ -1059,7 +1098,7 @@ def cmd_verify_elsa_runs(gateway_url: str, key_dir: Path, state_path: Path, set_
             break
         time.sleep(0.5)
     if not fired:
-        raise RuntimeError(f"[{phase}] overdue_timer did not fire autonomously within 45s")
+        raise RuntimeError(f"[{phase}] overdue_timer did not fire autonomously within 60s")
     st, _, body = c.request(
         "POST",
         "/v1/workflows/respond",
@@ -1109,14 +1148,19 @@ def cmd_verify_916_repair(
 
 
 def cmd_dump_kill_sql(state_path: Path, sets_csv: str) -> None:
-    """Emit SQL to delete Elsa.Bookmarks rows for seeded kill targets (piped directly to psql, never logged)."""
+    """Emit SQL to delete Elsa.Bookmarks rows for seeded kill targets (matched via CorrelationId = run_id)."""
     state = json.loads(state_path.read_text(encoding="utf-8"))
     sets = [s.strip() for s in sets_csv.split(",") if s.strip()]
     for s in sets:
         rid = state["sets"][s]["kill_deleted_bookmark"]["run_id"]
         if not all(ch.isalnum() or ch in "-_" for ch in rid):
             raise RuntimeError("unexpected run_id character")
-        print(f"DELETE FROM \"Elsa\".\"Bookmarks\" WHERE \"WorkflowInstanceId\" = '{rid}';")
+        print(
+            "DELETE FROM \"Elsa\".\"Bookmarks\" "
+            "WHERE \"WorkflowInstanceId\" IN ("
+            f"SELECT \"Id\" FROM \"Elsa\".\"WorkflowInstances\" WHERE \"CorrelationId\" = '{rid}'"
+            ") RETURNING 1;"
+        )
 
 
 def main() -> None:

@@ -447,28 +447,35 @@ jobs:
 
   # Real end-to-end whole-pool move rehearsal using the exact production
   # upgrade-cell-pool.sh, PostgreSQL 16, shared Redis 7.4, real gateway, and
-  # two pools of two cells each (released cell image on both sides until
-  # Tam-ma/tamma#916 merges). Verifies closed-pool 503 CELL.UNAVAILABLE +
+  # two pools of two cells each (two genuinely different images: live
+  # sha-c9dc5e4 -> next sha-6ddd6c0). Verifies closed-pool 503 CELL.UNAVAILABLE +
   # Retry-After on start, next-step, respond, continue, /active, and /open,
   # TAMMA_BRAIN_CELL_RESUME_UNCLAIMED activation, failure at each step,
   # lost-connection retry, restore, and reset_empty while SaaS keeps working.
   cell-pool-move-rehearsal:
     name: Whole-pool cell move rehearsal
     runs-on: ubuntu-latest
-    timeout-minutes: 35
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
       - uses: actions/checkout@v4
         with:
           repository: Tam-ma/tamma
           ref: c9dc5e4a3c40d6edc0e7fff998dd8f7feed92bcf
-          path: elsa-released
+          path: elsa-live
+          sparse-checkout: apps/tamma-elsa
+      - uses: actions/checkout@v4
+        with:
+          repository: Tam-ma/tamma
+          ref: 6ddd6c0feb22758234daa322f442d2be3559a416
+          path: elsa-next
           sparse-checkout: apps/tamma-elsa
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - name: Rehearse whole-pool move, closed-pool 503s, failures, restore, and reset_empty
         env:
-          ELSA_RELEASED_DIR: elsa-released
+          ELSA_LIVE_DIR: elsa-live
+          ELSA_NEXT_DIR: elsa-next
         run: tests/cell-upgrade/rehearse.sh
 
   # Real end-to-end Elsa 3.5.3 -> 3.11.3 upgrade & restore rehearsal using the

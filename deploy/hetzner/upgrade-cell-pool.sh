@@ -60,7 +60,7 @@ if [ -n "${EXTRA_COMPOSE_FILES:-}" ]; then
 fi
 DC+=("${PROFILES[@]+"${PROFILES[@]}"}")
 CELL1="${POOL}-cell-1"; CELL2="${POOL}-cell-2"; DB_SVC="elsa-${POOL}-db"; POOL_STATE="open"
-t_drain=0 t_stop=0 t_backup=0 t_check=0 t_db=0 t_start=0 t_reopen=0
+t_drain=0 t_stop=0 t_backup=0 t_check=0 t_db=0 t_start=0 t_stuck=0 t_reopen=0
 
 fail_stop() {
   echo "::error title=Pool ${POOL} ${ACTION} failed ($1)::$2" >&2
@@ -123,7 +123,9 @@ all_cells = json.load(sys.stdin).get("cells", [])
 actual = {c["cell_id"]: c for c in all_cells if c.get("pool") == pool}
 assert set(actual.keys()) == {c1, c2}, "cell list mismatch"
 if mode == "check_open":
-    assert any(c.get("pool") == other and c.get("status") == "active" for c in all_cells), "other pool closed"
+    other_cells = {c["cell_id"]: c for c in all_cells if c.get("pool") == other}
+    assert set(other_cells.keys()) == {f"{other}-cell-1", f"{other}-cell-2"}, "other pool incomplete"
+    assert all(other_cells[cid].get("status") == "active" for cid in other_cells), "other pool not fully active"
     keep = ("cell_id", "pool", "base_url", "region", "weight", "max_tenants")
     json.dump([{k: actual[cid][k] for k in keep if k in actual[cid]} for cid in (c1, c2)], sys.stdout, indent=2)
 else:
@@ -170,6 +172,12 @@ assert_pool_stopped() {
   done
 }
 
+check_cell_healthy() {
+  local svc="$1" body=""
+  body="$("${DC[@]}" exec -T "$svc" curl --http2-prior-knowledge -sS --max-time 5 http://localhost:8080/internal/brain/v1/health </dev/null 2>>"$DETAIL_LOG" 9>&-)" || return 1
+  printf '%s' "$body" | python3 -c 'import json,sys; h=json.load(sys.stdin); assert h.get("ready") is True and h.get("ambiguous_runs",0)==0' 2>/dev/null
+}
+
 # Step 1: take single server-wide deploy lock, validate args / idempotent done, install staged files.
 if [ "$ACTION" = "restore" ] && [ -n "${TARGET_IMAGE:-}" ]; then echo "::error::Do not pass an image tag for restore." >&2; exit 2; fi
 if [ "$ACTION" != "restore" ] && [ -z "${TARGET_IMAGE:-}" ]; then echo "::error::TARGET_IMAGE is required for ${ACTION}." >&2; exit 2; fi
@@ -204,7 +212,16 @@ if [ -f "$MOVE_FILE" ]; then
       echo ">>> [${POOL}] Fixing forward to ${TARGET_IMAGE##*:} after reopening (re-closing & stopping; DB untouched)"
       MOVE_ACTION="upgrade"; NEW_IMAGE="$TARGET_IMAGE"; NEW_RESUME="true"; PHASE="fix_forward"
     else
-      fail_stop "reopening_locked" "Pool ${POOL} is already reopening; finish ${MOVE_ACTION} or fix forward with a new upgrade image without touching the database."
+      fail_stop "reopening_locked" "Pool ${POOL} already started reopening (database is locked; restore and reset_empty are refused). Re-run upgrade with the current or a fixed image tag."
+    fi
+  elif [ "$PHASE" = "db_done" ]; then
+    if [ "$ACTION" = "$MOVE_ACTION" ] && { [ "$ACTION" = "restore" ] || [ "$TARGET_IMAGE" = "$NEW_IMAGE" ]; }; then
+      echo ">>> [${POOL}] Resuming ${MOVE_ACTION} from phase=db_done (DB untouched)"
+    elif [ "$ACTION" = "upgrade" ]; then
+      echo ">>> [${POOL}] Fixing forward to ${TARGET_IMAGE##*:} after database step (DB untouched)"
+      MOVE_ACTION="upgrade"; NEW_IMAGE="$TARGET_IMAGE"; NEW_RESUME="true"; PHASE="fix_forward"
+    else
+      fail_stop "db_done_locked" "Database ${MOVE_ACTION} for ${POOL} already finished and cells may have started. Re-run ${MOVE_ACTION} (DB untouched) or run upgrade with a fixed image tag."
     fi
   elif [ -n "$DB_STATE" ] && [ "$ACTION" = "upgrade" ]; then
     fail_stop "db_unfinished" "Database ${DB_STATE} for ${POOL} did not finish; finish '${DB_STATE}' or run 'reset_empty' before running 'upgrade'."
@@ -214,8 +231,7 @@ if [ -f "$MOVE_FILE" ]; then
     MOVE_ACTION="restore"; NEW_IMAGE="$OLD_IMAGE"; NEW_RESUME="$OLD_RESUME"
   else
     echo ">>> [${POOL}] Taking over unfinished ${MOVE_ACTION} as ${ACTION} (${TARGET_IMAGE##*:})"
-    MOVE_ACTION="$ACTION"; NEW_IMAGE="$TARGET_IMAGE"
-    NEW_RESUME="$( [ "$ACTION" = "upgrade" ] && echo "true" || printf '%s' "$OLD_RESUME" )"
+    MOVE_ACTION="$ACTION"; NEW_IMAGE="$TARGET_IMAGE"; NEW_RESUME="true"
   fi
 else
   FRESH_MOVE=1
@@ -226,12 +242,21 @@ else
     [ -n "$BACKUP_FILE" ] && [ -n "$BACKUP_SHA256" ] && [ -n "$OLD_IMAGE" ] || fail_stop "restore_no_backup" "Done file has no saved backup."
     MOVE_ACTION="restore"; NEW_IMAGE="$OLD_IMAGE"; NEW_RESUME="$OLD_RESUME"
   else
-    MOVE_ACTION="$ACTION"; NEW_IMAGE="$TARGET_IMAGE"
+    MOVE_ACTION="$ACTION"; NEW_IMAGE="$TARGET_IMAGE"; NEW_RESUME="true"
     OLD_IMAGE="$(get_kv "$ENV_FILE" "TAMMA_ELSA_${POOL_UPPER}_IMAGE")"
     if [ -z "$OLD_IMAGE" ]; then OLD_IMAGE="$(get_kv "$ENV_FILE" "TAMMA_ELSA_SERVER_IMAGE")"; fi
     [ -n "$OLD_IMAGE" ] || fail_stop "preflight_env" "Could not read current image for ${POOL} from ${ENV_FILE}."
     OLD_RESUME="$(get_kv "$POOL_ENV_FILE" "TAMMA_BRAIN_CELL_RESUME_UNCLAIMED")"
-    NEW_RESUME="$( [ "$ACTION" = "upgrade" ] && echo "true" || printf '%s' "$OLD_RESUME" )"
+  fi
+fi
+
+if [ -f "${STATE_DIR}/move-${OTHER_POOL}.env" ]; then
+  fail_stop "other_pool_unfinished" "Pool ${OTHER_POOL} has an unfinished move; finish ${OTHER_POOL} before starting ${POOL}."
+fi
+if [ "$POOL" = "saas" ]; then
+  [ -f "${STATE_DIR}/done-desktop.env" ] || fail_stop "desktop_not_done" "Desktop pool move is not completed yet; finish desktop before starting saas."
+  if ! check_cell_healthy desktop-cell-1 || ! check_cell_healthy desktop-cell-2; then
+    fail_stop "desktop_unhealthy" "Both desktop cells must pass live health checks before starting saas."
   fi
 fi
 
@@ -281,6 +306,8 @@ if [ "$PHASE" != "reopening" ]; then
     read -r st ec oom <<<"$info"
     if [ "$st" = "created" ] || { [ "$st" = "exited" ] && [ "$ec" = "0" ] && [ "$oom" = "false" ]; }; then echo "${svc}: stopped cleanly"
     elif [ "$ACCEPT_UNCLEAN_STOP" = "1" ]; then echo "::warning title=Unclean cell stop accepted::${svc} exited with status=${st} exit=${ec} oom=${oom}."
+    elif [ "$PHASE" = "fix_forward" ]; then fail_stop "unclean_stop" "${svc} did not stop cleanly (status=${st}, exit=${ec}, oom=${oom}). Re-run upgrade with pool_upgrade_accept_unclean_stop=true (restore and reset_empty are refused after reopening)."
+    elif [ "$PHASE" = "db_done" ]; then fail_stop "unclean_stop" "${svc} did not stop cleanly (status=${st}, exit=${ec}, oom=${oom}). Re-run ${MOVE_ACTION} with pool_upgrade_accept_unclean_stop=true (database will not be touched again)."
     else fail_stop "unclean_stop" "${svc} did not stop cleanly (status=${st}, exit=${ec}, oom=${oom}). Re-run with pool_upgrade_accept_unclean_stop=true or run restore."; fi
   done
   t_stop=$((SECONDS - t0))
@@ -328,7 +355,7 @@ SQL
         || fail_stop "restore_load" "Failed loading backup into 'elsa'."
     fi
     run_psql "$DB_CID" elsa -c 'SELECT 1' >/dev/null || fail_stop "db_verify" "Database 'elsa' did not answer SELECT 1 after ${MOVE_ACTION}."
-    DB_STATE=""; write_move_file
+    DB_STATE=""; PHASE="db_done"; write_move_file
     t_db=$((SECONDS - t0))
   fi
   assert_pool_stopped
@@ -349,6 +376,8 @@ if [ "$MOVE_ACTION" = "upgrade" ] && [ "$PHASE" != "reopening" ]; then
   if [ "$nb_v" != "none" ] || [ "$db_v" != "none" ]; then
     if [ "$ACCEPT_UNEXPECTED_RUNS" = "1" ]; then
       echo "::warning title=Unexpected unfinished runs accepted::Continuing ${POOL} upgrade with non-brain=${nb_v}, disabled-brain=${db_v} (accepted via pool_upgrade_accept_unexpected_runs)."
+    elif [ "$PHASE" = "fix_forward" ]; then
+      fail_stop "unexpected_runs" "Unexpected unfinished runs found while ${POOL} is stopped (non-brain=${nb_v}, disabled-brain=${db_v}). Re-run upgrade with pool_upgrade_accept_unexpected_runs=true (restore and reset_empty are refused after reopening)."
     else
       fail_stop "unexpected_runs" "Unexpected unfinished runs found while ${POOL} is stopped (non-brain=${nb_v}, disabled-brain=${db_v}). Decide whether to continue (re-run upgrade with pool_upgrade_accept_unexpected_runs=true), roll back (run restore), or clear the database (run reset_empty)."
     fi
@@ -372,17 +401,17 @@ if [ "$PHASE" != "reopening" ] && [ "${TEST_KILL_AT:-}" = "after_one_started" ];
   test_hook "after_one_started"
 fi
 "${DC[@]}" up -d --wait --wait-timeout "$WAIT_TIMEOUT" "$CELL1" "$CELL2" </dev/null >>"$DETAIL_LOG" 2>&1 \
-  || fail_stop "start_cells" "New cells did not start healthy. Run restore, upgrade with a fixed tag, or reset_empty."
+  || { if [ "$PHASE" = "fix_forward" ] || [ "$PHASE" = "reopening" ]; then fail_stop "start_cells" "New cells did not start healthy. Re-run upgrade with the current or a fixed image tag (restore and reset_empty are refused after reopening)."
+       elif [ "$PHASE" = "db_done" ]; then fail_stop "start_cells" "Cells did not start healthy after database step. Re-run ${MOVE_ACTION} (database will not be touched again) or run upgrade with a fixed tag."
+       else fail_stop "start_cells" "New cells did not start healthy. Run restore, upgrade with a fixed tag, or reset_empty."; fi; }
 
 WANT_IMG_ID="$(docker image inspect --format '{{.Id}}' "$NEW_IMAGE" 2>>"$DETAIL_LOG")" || fail_stop "health_check" "Could not inspect target image ID."
 wait_cell_ready() {
-  local svc="$1" deadline=$(( SECONDS + WAIT_TIMEOUT )) cid got_id body=""
+  local svc="$1" deadline=$(( SECONDS + WAIT_TIMEOUT )) cid got_id
   while [ "$SECONDS" -lt "$deadline" ]; do
     cid="$("${DC[@]}" ps -q "$svc" 2>>"$DETAIL_LOG" | head -n1)"
     got_id="$( if [ -n "$cid" ]; then docker inspect --format '{{.Image}}' "$cid" 2>>"$DETAIL_LOG" || true; fi )"
-    if [ "$got_id" = "$WANT_IMG_ID" ] \
-       && body="$("${DC[@]}" exec -T "$svc" curl --http2-prior-knowledge -sS --max-time 5 http://localhost:8080/internal/brain/v1/health </dev/null 2>>"$DETAIL_LOG")" \
-       && printf '%s' "$body" | python3 -c 'import json,sys; h=json.load(sys.stdin); assert h.get("ready") is True and h.get("ambiguous_runs",0)==0' 2>/dev/null; then
+    if [ "$got_id" = "$WANT_IMG_ID" ] && check_cell_healthy "$svc"; then
       echo "${svc}: healthy"; return 0
     fi
     sleep 2
@@ -394,11 +423,13 @@ wait "$p1" || rc1=$?; wait "$p2" || rc2=$?
 [ "$rc1" -eq 0 ] && [ "$rc2" -eq 0 ] || fail_stop "health_check" "One or both ${POOL} cells failed health checks or image verification."
 t_start=$((SECONDS - t0))
 
+t0=$SECONDS
 if [ -f "$STUCK_RUNS_SCRIPT" ]; then
-  if [ -n "${COMPOSE_PROJECT:-}" ]; then stuck_out="$(COMPOSE_PROJECT_NAME="$COMPOSE_PROJECT" bash "$STUCK_RUNS_SCRIPT" "$COMPOSE_FILE" "$POOL" 2>>"$DETAIL_LOG")" || true
-  else stuck_out="$(bash "$STUCK_RUNS_SCRIPT" "$COMPOSE_FILE" "$POOL" 2>>"$DETAIL_LOG")" || true; fi
+  if [ -n "${COMPOSE_PROJECT:-}" ]; then stuck_out="$(COMPOSE_PROJECT_NAME="$COMPOSE_PROJECT" bash "$STUCK_RUNS_SCRIPT" "$COMPOSE_FILE" "$POOL" 2>>"$DETAIL_LOG" 9>&-)" || true
+  else stuck_out="$(bash "$STUCK_RUNS_SCRIPT" "$COMPOSE_FILE" "$POOL" 2>>"$DETAIL_LOG" 9>&-)" || true; fi
   printf '%s\n' "$(grep -m1 -E "^stuck runs: ${POOL} (none|some|unknown)$" <<<"$stuck_out" || echo "stuck runs: ${POOL} unknown")"
 else echo "stuck runs: ${POOL} unknown"; fi
+t_stuck=$((SECONDS - t0))
 
 # Step 7: write pin, then phase=reopening, then reopen both cells and read back.
 TAG="${NEW_IMAGE##*:}"
@@ -423,7 +454,7 @@ if [ "$reopen_failed" -ne 0 ]; then
 fi
 t_reopen=$((SECONDS - t0))
 POOL_STATE="reopened"; closed_s=$(( $(date +%s) - ${CLOSED_AT:-$(date +%s)} )); if [ "$closed_s" -lt 0 ]; then closed_s=0; fi
-echo ">>> [${POOL}] pool closed duration (${MOVE_ACTION}): ${closed_s}s (drain=${t_drain}s stop=${t_stop}s backup=${t_backup}s check=${t_check}s db=${t_db}s start_health=${t_start}s reopen=${t_reopen}s)"
+echo ">>> [${POOL}] pool closed duration (${MOVE_ACTION}): ${closed_s}s (drain=${t_drain}s stop=${t_stop}s backup=${t_backup}s check=${t_check}s db=${t_db}s start_health=${t_start}s stuck=${t_stuck}s reopen=${t_reopen}s)"
 if [ "$closed_s" -gt "$CLOSED_WARN_SECONDS" ]; then echo "::warning title=Pool ${POOL} closed duration::Pool ${POOL} was closed for ${closed_s}s (threshold ${CLOSED_WARN_SECONDS}s)."; fi
 
 # Step 8: rename move file to done file in one step, prune old backups (keep 2), print final line.
