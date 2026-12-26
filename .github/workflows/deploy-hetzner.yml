@@ -41,7 +41,7 @@ on:
         default: false
         type: boolean
       pool_upgrade_action:
-        description: "Single-pool Elsa upgrade action (workflow_dispatch only; empty = normal rolling deploy)"
+        description: "Whole-pool move action (workflow_dispatch only; empty = normal rolling deploy)"
         required: false
         default: ""
         type: choice
@@ -51,7 +51,7 @@ on:
           - restore
           - reset_empty
       pool_upgrade_pool:
-        description: "Pool to upgrade, restore, or reset empty (desktop before saas)"
+        description: "Pool to move, restore, or reset empty (desktop before saas)"
         required: false
         default: ""
         type: choice
@@ -60,10 +60,15 @@ on:
           - desktop
           - saas
       pool_upgrade_image_tag:
-        description: "Pinned tamma-elsa tag (sha-<commit> or semver) for pool_upgrade_action"
+        description: "Pinned tamma-elsa tag (sha-<commit> or semver) for upgrade or reset_empty (leave empty for restore)"
         required: false
         default: ""
         type: string
+      pool_upgrade_accept_unclean_stop:
+        description: "Allow continuing a whole-pool move if a cell did not stop cleanly (default false)"
+        required: false
+        default: false
+        type: boolean
   workflow_run:
     workflows: ["Release image"]
     types: [completed]
@@ -170,6 +175,7 @@ jobs:
           POOL_UPGRADE_ACTION: ${{ inputs.pool_upgrade_action || '' }}
           POOL_UPGRADE_POOL: ${{ inputs.pool_upgrade_pool || '' }}
           POOL_UPGRADE_IMAGE_TAG: ${{ inputs.pool_upgrade_image_tag || '' }}
+          POOL_UPGRADE_ACCEPT_UNCLEAN: ${{ inputs.pool_upgrade_accept_unclean_stop && '1' || '0' }}
         run: |
           set -euo pipefail
 
@@ -221,7 +227,7 @@ jobs:
           fi
           b64_or_empty() { if [ -n "$1" ]; then printf 'base64:%s' "$(printf '%s' "$1" | base64 -w0)"; fi; }
 
-          # Single-pool Elsa upgrade / restore / reset_empty (workflow_dispatch only,
+          # Whole-pool move / restore / reset_empty (workflow_dispatch only,
           # never automatic). Validates inputs and admin token before touching the host.
           if [ -n "$POOL_UPGRADE_ACTION" ]; then
             if [ "$EVENT_NAME" != "workflow_dispatch" ]; then
@@ -233,11 +239,15 @@ jobs:
             if [[ ! "$POOL_UPGRADE_POOL" =~ ^(desktop|saas)$ ]]; then
               echo "::error::pool_upgrade_pool must be desktop or saas when pool_upgrade_action is set."; exit 1
             fi
-            if [[ ! "$POOL_UPGRADE_IMAGE_TAG" =~ ^(sha-[0-9a-f]{7,40}|[0-9]+\.[0-9]+\.[0-9]+)$ ]]; then
+            if [ "$POOL_UPGRADE_ACTION" = "restore" ]; then
+              if [ -n "$POOL_UPGRADE_IMAGE_TAG" ]; then
+                echo "::error::Do not set pool_upgrade_image_tag for restore; restore always uses the saved old image."; exit 1
+              fi
+            elif [[ ! "$POOL_UPGRADE_IMAGE_TAG" =~ ^(sha-[0-9a-f]{7,40}|[0-9]+\.[0-9]+\.[0-9]+)$ ]]; then
               echo "::error::pool_upgrade_image_tag must be a pinned sha-<commit> or semver tag (never main/latest)."; exit 1
             fi
             if [ -z "$ADMIN_TOKEN" ]; then
-              echo "::error::Missing secret LITE_CONTRACT_ADMIN_TOKEN required for gateway admin drain/offline/register."; exit 1
+              echo "::error::Missing secret LITE_CONTRACT_ADMIN_TOKEN required for gateway admin offline/register."; exit 1
             fi
             echo "::add-mask::$ADMIN_TOKEN"
             if [ "$(printf '%s' "$ADMIN_TOKEN" | sha256sum | cut -d' ' -f1)" != "${TAMMA_BRAIN_ADMIN_TOKEN_SHA256,,}" ]; then
@@ -328,7 +338,7 @@ jobs:
             -o BatchMode=yes \
             -o StrictHostKeyChecking=yes \
             -o UserKnownHostsFile="$SSH_DIR/known_hosts" \
-            deploy/hetzner/upgrade-cell-pool.sh "${TARGET}:/opt/tamma-brain/deploy/upgrade-cell-pool.sh"
+            deploy/hetzner/apply-pool-pins.sh "${TARGET}:/opt/tamma-brain/deploy/apply-pool-pins.sh"
           # The paused-run count (a diagnostic) is copied on its own: if this
           # fails the deploy goes on, and the host says the count is unknown.
           PAUSED_RUNS_UPLOADED=""
@@ -423,11 +433,32 @@ jobs:
           fi
           CELL_ENV="$(bash deploy/hetzner/flow-store-env.sh)"
 
-          # Preserve per-pool TAMMA_BRAIN_CELL_RESUME_UNCLAIMED_* flags already enabled
-          # on the host by an earlier whole-pool move (defaults to false).
-          EXISTING_RESUME_ENV="$(ssh "${SSH_OPTS[@]}" "$TARGET" 'grep -E "^TAMMA_BRAIN_CELL_RESUME_UNCLAIMED_(DESKTOP|SAAS)=(true|false)$" /opt/tamma-brain/deploy/.env 2>/dev/null || true')"
+          # Optional GHCR auth for private images (e.g. tamma-elsa) over stdin.
+          if [ -n "$GHCR_PULL_TOKEN" ]; then
+            printf '%s' "$GHCR_PULL_TOKEN" | ssh "${SSH_OPTS[@]}" "$TARGET" "docker login ghcr.io -u '$GHCR_PULL_USER' --password-stdin >/dev/null"
+          fi
 
-          # Write 0600 .env atomically over SSH stdin (never printed or passed on CLI).
+          # Whole-pool move / restore / reset_empty path (workflow_dispatch only):
+          # Runs BEFORE normal .env overwrite so the move script reads the true
+          # pre-move image and switch from the host. Uses invoke-pool-move.sh
+          # (uploads scripts first, pipes ONLY the admin token on stdin, requires
+          # POOL_MOVE_DONE as the final line). Never touches the other pool.
+          if [ -n "$POOL_UPGRADE_ACTION" ]; then
+            UPGRADE_STATUS=0
+            ADMIN_TOKEN="$ADMIN_TOKEN" bash deploy/hetzner/invoke-pool-move.sh \
+              "$POOL_UPGRADE_ACTION" "$POOL_UPGRADE_POOL" "$POOL_UPGRADE_IMAGE_TAG" \
+              "$POOL_UPGRADE_ACCEPT_UNCLEAN" "$TARGET" "$SSH_PORT" "$SSH_DIR" || UPGRADE_STATUS=$?
+            for n in 1 2; do
+              svc="${POOL_UPGRADE_POOL}-cell-${n}"
+              bash deploy/hetzner/cell-log-summary.sh "$svc" -- ssh "${SSH_OPTS[@]}" "$TARGET" \
+                "cd /opt/tamma-brain/deploy && timeout --kill-after=5s 30s docker compose -f docker-compose.cells.yml logs --no-color --since 30m --tail 20000 '$svc'" \
+                || echo "log summary: $svc unknown"
+            done
+            exit "$UPGRADE_STATUS"
+          fi
+
+          # Write 0600 .env.incoming over SSH stdin (never printed or passed on CLI);
+          # reconciled against any unfinished move or post-move pin below before moving into .env.
           {
             printf 'TAMMA_BRAIN_IMAGE=ghcr.io/tam-ma/tamma-brain:%s\n' "$BRAIN_TAG"
             printf 'TAMMA_BRAIN_HOST_BIND=127.0.0.1:8080\n'
@@ -459,57 +490,8 @@ jobs:
             printf 'GH_APP_PRIVATE_KEY=%s\n' "$(b64_or_empty "$GH_APP_PRIVATE_KEY")"
             printf 'GH_APP_SLUG=%s\n' "$GH_APP_SLUG"
             printf 'GH_LINK_CLEANUP=%s\n' "$GH_LINK_CLEANUP"
-            if [ -n "$EXISTING_RESUME_ENV" ]; then
-              printf '%s\n' "$EXISTING_RESUME_ENV"
-            fi
             printf '%s\n' "$CELL_ENV"
-          } | ssh "${SSH_OPTS[@]}" "$TARGET" 'umask 077 && cat > /opt/tamma-brain/deploy/.env.tmp && mv /opt/tamma-brain/deploy/.env.tmp /opt/tamma-brain/deploy/.env'
-
-          # Optional GHCR auth for private images (e.g. tamma-elsa) over stdin.
-          if [ -n "$GHCR_PULL_TOKEN" ]; then
-            printf '%s' "$GHCR_PULL_TOKEN" | ssh "${SSH_OPTS[@]}" "$TARGET" "docker login ghcr.io -u '$GHCR_PULL_USER' --password-stdin >/dev/null"
-          fi
-
-          # Whole-pool move / restore / reset_empty path (workflow_dispatch only):
-          # stops BOTH cells of the chosen pool, backs up/restores/resets, enables
-          # TAMMA_BRAIN_CELL_RESUME_UNCLAIMED for that pool, verifies health +
-          # stuck-runs, and reopens. Never uses roll-cells.sh and never touches
-          # the other pool. (RUN_MIGRATE_ONLY stays 0 here; Elsa 3.11 turns it on.)
-          if [ -n "$POOL_UPGRADE_ACTION" ]; then
-            TARGET_IMAGE="ghcr.io/tam-ma/tamma-elsa:${POOL_UPGRADE_IMAGE_TAG}"
-            UPGRADE_STATUS=0
-            printf '%s' "$ADMIN_TOKEN" | ssh "${SSH_OPTS[@]}" "$TARGET" \
-              "POOL_UPGRADE_ACTION='$POOL_UPGRADE_ACTION' POOL_UPGRADE_POOL='$POOL_UPGRADE_POOL' TARGET_IMAGE='$TARGET_IMAGE' bash -s" <<'REMOTE_UPGRADE' || UPGRADE_STATUS=$?
-          set -euo pipefail
-          umask 077
-          cd /opt/tamma-brain/deploy
-          tok_file="$(mktemp /var/tmp/tamma-admin-tok.XXXXXX)"
-          chmod 600 "$tok_file"
-          trap 'shred -u "$tok_file" 2>/dev/null || rm -f "$tok_file"' EXIT
-          cat > "$tok_file"
-
-          PROFILES=(--profile shared-stores)
-          if grep -q '^CLOUDFLARE_TUNNEL_TOKEN=.' .env; then PROFILES+=(--profile tunnel); fi
-          for p in desktop saas; do
-            if grep -q "^FLOWS_${p^^}_RELAY_HOST=." .env; then PROFILES+=(--profile "flows-$p"); fi
-          done
-          docker pull "$TARGET_IMAGE"
-          RUN_MIGRATE_ONLY=0 ADMIN_TOKEN_FILE="$tok_file" TARGET_IMAGE="$TARGET_IMAGE" STATE_DIR="/opt/tamma-brain/upgrade-state" \
-            bash /opt/tamma-brain/deploy/upgrade-cell-pool.sh "$POOL_UPGRADE_ACTION" docker-compose.cells.yml "${PROFILES[@]}" -- "$POOL_UPGRADE_POOL"
-          REMOTE_UPGRADE
-
-            for n in 1 2; do
-              svc="${POOL_UPGRADE_POOL}-cell-${n}"
-              bash deploy/hetzner/cell-log-summary.sh "$svc" -- ssh "${SSH_OPTS[@]}" "$TARGET" \
-                "cd /opt/tamma-brain/deploy && timeout --kill-after=5s 30s docker compose -f docker-compose.cells.yml logs --no-color --since 30m --tail 20000 '$svc'" \
-                || echo "log summary: $svc unknown"
-            done
-            if [ "$UPGRADE_STATUS" -ne 0 ]; then
-              exit "$UPGRADE_STATUS"
-            fi
-            echo "::notice::Pool ${POOL_UPGRADE_POOL} ${POOL_UPGRADE_ACTION} succeeded on ${TARGET_IMAGE}. Update GitHub Environment variable TAMMA_ELSA_TAG_${POOL_UPGRADE_POOL^^}=${POOL_UPGRADE_IMAGE_TAG} before the next normal deploy."
-            exit 0
-          fi
+          } | ssh "${SSH_OPTS[@]}" "$TARGET" 'umask 077 && cat > /opt/tamma-brain/deploy/.env.incoming'
 
           USE_TUNNEL="false"
           if [ -n "$CLOUDFLARE_TUNNEL_TOKEN" ]; then
@@ -523,6 +505,12 @@ jobs:
             echo "::error::Unexpected Elsa cell services in deploy/docker-compose.cells.yml."
             exit 1
           fi
+
+          # Reconcile .env.incoming against any unfinished whole-pool move or post-move pin
+          # on the host: unfinished move leaves that pool's cells & settings untouched;
+          # pin overrides an older GitHub variable until the variable matches the pinned tag.
+          CELLS="$(ssh "${SSH_OPTS[@]}" "$TARGET" \
+            "bash /opt/tamma-brain/deploy/apply-pool-pins.sh /opt/tamma-brain/deploy/.env /opt/tamma-brain/deploy/.env.incoming /opt/tamma-brain/upgrade-state '$CELLS' && mv /opt/tamma-brain/deploy/.env.incoming /opt/tamma-brain/deploy/.env")"
 
           # Pull, roll out, and verify /readyz locally over loopback.
           DEPLOY_STATUS=0
@@ -658,15 +646,17 @@ jobs:
           # cannot use it, because old and new cells cannot share the migrated
           # database.
           FLOWS_ON_STR="${FLOWS_ON[*]:-}"
-          if ! CELL_FLOWS_ON="$FLOWS_ON_STR" CELL_ROLL_BUDGET=900 bash roll-cells.sh docker-compose.cells.yml "${PROFILES[@]}" -- $CELLS </dev/null; then
-            docker compose -f docker-compose.cells.yml "${PROFILES[@]}" ps
-            # A cell without flows answers 503 and says why: the runner prints
-            # each cell's known fields (collect_cell, above).
-            rm -f cell-health.tsv
-            for entry in $CELLS; do
-              collect_cell "$entry" 1
-            done
-            exit 1
+          if [ -n "${CELLS// /}" ]; then
+            if ! CELL_FLOWS_ON="$FLOWS_ON_STR" CELL_ROLL_BUDGET=900 bash roll-cells.sh docker-compose.cells.yml "${PROFILES[@]}" -- $CELLS </dev/null; then
+              docker compose -f docker-compose.cells.yml "${PROFILES[@]}" ps
+              # A cell without flows answers 503 and says why: the runner prints
+              # each cell's known fields (collect_cell, above).
+              rm -f cell-health.tsv
+              for entry in $CELLS; do
+                collect_cell "$entry" 1
+              done
+              exit 1
+            fi
           fi
 
           # Remove any orphaned containers without recreating or starting any cell
@@ -746,9 +736,11 @@ jobs:
           # Each collection is bounded by the deadline on the runner and by
           # 30s on the host; a failed or empty one fails the deploy. The rows
           # file is in SSH_DIR, removed on exit.
-          printf '%s\n' "$ROWS" > "$SSH_DIR/cell-health.tsv"
-          bash deploy/hetzner/cell-health-wait.sh "$SSH_DIR/cell-health.tsv" deploy/hetzner/cell-collect-again.sh "${CELL_LIST[@]}" -- \
-            ssh "${SSH_OPTS[@]}" "$TARGET" "CELLS='$CELLS' timeout --kill-after=5s 30s bash -s"
+          if [ "${#CELL_LIST[@]}" -gt 0 ]; then
+            printf '%s\n' "$ROWS" > "$SSH_DIR/cell-health.tsv"
+            bash deploy/hetzner/cell-health-wait.sh "$SSH_DIR/cell-health.tsv" deploy/hetzner/cell-collect-again.sh "${CELL_LIST[@]}" -- \
+              ssh "${SSH_OPTS[@]}" "$TARGET" "CELLS='$CELLS' timeout --kill-after=5s 30s bash -s"
+          fi
 
           # Read-only check per pool for stuck runs (saved state waits on a
           # client bookmark whose row in Elsa.Bookmarks is missing and nothing

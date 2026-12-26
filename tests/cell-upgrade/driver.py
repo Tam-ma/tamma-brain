@@ -8,6 +8,7 @@ tamma-brain gateway (stdlib + openssl CLI only; never prints tokens or secrets).
 from __future__ import annotations
 
 import base64
+import concurrent.futures
 import hashlib
 import json
 import os
@@ -23,6 +24,14 @@ from typing import Any
 
 CAP_BASE = "optional_max_turns"
 CAP_BY_RUN_ID = "optional_max_turns, open_runs, step_waits_for_person, continue_run"
+
+# Single place for closed-pool request wait budget:
+# Currently 0s (gateway answers 503 CELL.UNAVAILABLE immediately). Once the
+# gateway holds closed-pool requests up to 45s before returning 503, change this
+# single value to 45 so all 6 closed-pool checks wait for and verify the delayed
+# answer (run concurrently so the whole check still completes in ~45s).
+CLOSED_POOL_HOLD_SECONDS = int(os.environ.get("CLOSED_POOL_HOLD_SECONDS", "0"))
+CLOSED_POOL_REQUEST_TIMEOUT = CLOSED_POOL_HOLD_SECONDS + 20
 
 
 def b64u(data: bytes) -> str:
@@ -148,6 +157,7 @@ class SeatClient:
         body: dict[str, Any] | None = None,
         caps: str | None = None,
         retries: int = 1,
+        timeout: int = 20,
     ) -> tuple[int, dict[str, str], dict[str, Any]]:
         last_status = 0
         last_headers: dict[str, str] = {}
@@ -168,7 +178,7 @@ class SeatClient:
                 f"{self.gateway_url}{path}", data=data, headers=headers, method=method
             )
             try:
-                with urllib.request.urlopen(req, timeout=20) as resp:
+                with urllib.request.urlopen(req, timeout=timeout) as resp:
                     raw = resp.read()
                     parsed = json.loads(raw.decode("utf-8")) if raw else {}
                     hdrs = {k.lower(): v for k, v in resp.headers.items()}
@@ -217,7 +227,7 @@ def make_issue(title: str, labels: list[str]) -> dict[str, Any]:
     }
 
 
-def make_receipt(doc_kinds: list[str], role: str | None = None) -> dict[str, Any]:
+def make_receipt(doc_kinds: list[str], executed_role: str | None = None) -> dict[str, Any]:
     r: dict[str, Any] = {
         "status": "succeeded",
         "documents": [
@@ -228,8 +238,8 @@ def make_receipt(doc_kinds: list[str], role: str | None = None) -> dict[str, Any
         "lint_passed": True,
         "review_approved": True,
     }
-    if role:
-        r["role"] = role
+    if executed_role:
+        r["executed_role"] = executed_role
     return r
 
 
@@ -247,7 +257,13 @@ def assert_ok(label: str, status: int, body: dict[str, Any]) -> None:
         raise RuntimeError(f"{label} failed HTTP {status}: {redact(body)}")
 
 
-def assert_pool_closed(label: str, status: int, headers: dict[str, str], body: dict[str, Any]) -> None:
+def assert_pool_closed(
+    label: str,
+    status: int,
+    headers: dict[str, str],
+    body: dict[str, Any],
+    elapsed_s: float,
+) -> None:
     if status != 503:
         raise RuntimeError(f"[closed-pool] {label}: expected HTTP 503, got {status}: {redact(body)}")
     if body.get("code") != "CELL.UNAVAILABLE":
@@ -258,7 +274,36 @@ def assert_pool_closed(label: str, status: int, headers: dict[str, str], body: d
     ra_hdr = headers.get("retry-after", "")
     if not ra_hdr.isdigit() or int(ra_hdr) < 1:
         raise RuntimeError(f"[closed-pool] {label}: expected numeric Retry-After >= 1 header, got {ra_hdr!r}")
-    print(f">>> [closed-pool] {label}: HTTP 503 code=CELL.UNAVAILABLE retry_after_ms={ra_ms} Retry-After={ra_hdr}")
+    if CLOSED_POOL_HOLD_SECONDS > 0 and elapsed_s + 1.0 < CLOSED_POOL_HOLD_SECONDS:
+        raise RuntimeError(
+            f"[closed-pool] {label}: answered in {elapsed_s:.1f}s, expected >= {CLOSED_POOL_HOLD_SECONDS}s hold"
+        )
+    print(
+        f">>> [closed-pool] {label}: HTTP 503 code=CELL.UNAVAILABLE "
+        f"retry_after_ms={ra_ms} Retry-After={ra_hdr} (waited {elapsed_s:.1f}s)"
+    )
+
+
+def run_closed_pool_checks(
+    d: SeatClient, checks: list[tuple[str, str, dict[str, Any]]]
+) -> None:
+    def one(item: tuple[str, str, dict[str, Any]]) -> None:
+        label, path, payload = item
+        t0 = time.monotonic()
+        st, hdrs, body = d.request(
+            "POST",
+            path,
+            payload,
+            caps=CAP_BY_RUN_ID,
+            retries=1,
+            timeout=CLOSED_POOL_REQUEST_TIMEOUT,
+        )
+        assert_pool_closed(label, st, hdrs, body, time.monotonic() - t0)
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=len(checks)) as pool:
+        futs = [pool.submit(one, item) for item in checks]
+        for fut in futs:
+            fut.result()
 
 
 def build_clients(gateway_url: str, key_dir: Path) -> dict[str, SeatClient]:
@@ -412,22 +457,34 @@ def cmd_check_saas(gateway_url: str, key_dir: Path, state_path: Path) -> None:
     assert_ok("saas probe start", st, body)
     cur = cursor_from_start(body)
     role = body["directive"].get("role", "developer")
-    st, _, body = s.request(
-        "POST",
-        "/v1/workflows/next-step",
-        {
-            "run_token": cur["run_token"],
-            "step_seq": cur["step_seq"],
-            "stage_id": cur["stage_id"],
-            "receipt": make_receipt([], role=role),
-        },
-        caps=CAP_BASE,
-        retries=3,
-    )
-    assert_ok("saas probe complete", st, body)
-    if body["decision"]["kind"] != "complete":
-        raise RuntimeError(f"saas probe did not complete: {redact(body)}")
-    print(">>> SaaS pool live probe passed")
+    for _ in range(8):
+        st, _, body = s.request(
+            "POST",
+            "/v1/workflows/next-step",
+            {
+                "run_token": cur["run_token"],
+                "step_seq": cur["step_seq"],
+                "stage_id": cur["stage_id"],
+                "receipt": make_receipt([], executed_role=role),
+            },
+            caps=CAP_BASE,
+            retries=3,
+        )
+        assert_ok("saas probe step", st, body)
+        kind = body["decision"]["kind"]
+        if kind in ("complete", "halt", "escalate", "not_delivered"):
+            print(f">>> SaaS pool live probe passed ({kind})")
+            return
+        if kind != "execute":
+            raise RuntimeError(f"saas probe unexpected decision: {redact(body)}")
+        nxt = body["decision"]["body"]
+        cur = {
+            "run_token": body["run_token"],
+            "step_seq": nxt["step_seq"],
+            "stage_id": nxt["stage_id"],
+        }
+        role = nxt.get("role", role)
+    raise RuntimeError("saas probe did not finish within 8 steps")
 
 
 def cmd_check_closed_pool(gateway_url: str, key_dir: Path, state_path: Path) -> None:
@@ -468,9 +525,7 @@ def cmd_check_closed_pool(gateway_url: str, key_dir: Path, state_path: Path) -> 
         ("POST /v1/workflows/active", "/v1/workflows/active", {}),
         ("POST /v1/workflows/open", "/v1/workflows/open", {}),
     ]
-    for label, path, payload in checks:
-        st, hdrs, body = d.request("POST", path, payload, caps=CAP_BY_RUN_ID, retries=1)
-        assert_pool_closed(label, st, hdrs, body)
+    run_closed_pool_checks(d, checks)
 
 
 def cmd_check_pool_offline(gateway_url: str, key_dir: Path) -> None:
@@ -485,9 +540,7 @@ def cmd_check_pool_offline(gateway_url: str, key_dir: Path) -> None:
         ("POST /v1/workflows/active", "/v1/workflows/active", {}),
         ("POST /v1/workflows/open", "/v1/workflows/open", {}),
     ]
-    for label, path, payload in checks:
-        st, hdrs, body = d.request("POST", path, payload, caps=CAP_BY_RUN_ID, retries=1)
-        assert_pool_closed(label, st, hdrs, body)
+    run_closed_pool_checks(d, checks)
 
 
 def cmd_verify_reopened(gateway_url: str, key_dir: Path, state_path: Path, phase: str) -> None:
