@@ -57,7 +57,7 @@ async fn at_commit_approval(c: &Client<'_>, title: &str, caps: &str) -> (Cursor,
     assert_eq!(cur.stage, "implement", "after plan: {}", shown(&step));
 
     let needs_approval = json!({
-        "status": "needs_approval",
+        "status": "succeeded",
         "documents": [],
         "action_key": "commit",
         "action_outcome": "needs_approval"
@@ -65,16 +65,31 @@ async fn at_commit_approval(c: &Client<'_>, title: &str, caps: &str) -> (Cursor,
     let (kind, wait) = step_as(c, &mut cur, needs_approval, caps).await;
     assert_eq!(kind, "await_human", "commit approval: {}", shown(&wait));
     assert_eq!(wait["kind"], "action_approval", "{}", shown(&wait));
+    assert_eq!(wait["purpose"], "approval", "{}", shown(&wait));
+    assert_eq!(
+        wait["reason_code"],
+        "action_approval_required",
+        "{}",
+        shown(&wait)
+    );
     assert_eq!(wait["action_key"], "commit", "{}", shown(&wait));
-    let ids: Vec<&str> = wait["options"]
-        .as_array()
-        .expect("options")
+    let options = wait["options"].as_array().expect("options");
+    let ids: Vec<&str> = options.iter().filter_map(|o| o["id"].as_str()).collect();
+    assert_eq!(
+        ids,
+        vec!["approve", "request_changes", "deny"],
+        "{CHECK}: engine 26 commit approval options: {}",
+        shown(&wait)
+    );
+    let rc_opt = options
         .iter()
-        .filter_map(|o| o["id"].as_str())
-        .collect();
-    assert!(
-        ids.contains(&"request_changes"),
-        "{CHECK}: engine 26 commit approval must offer request_changes, got {ids:?}"
+        .find(|o| o["id"] == "request_changes")
+        .expect("request_changes option");
+    assert_ne!(
+        rc_opt.get("orchestrator"),
+        Some(&json!(true)),
+        "{CHECK}: request_changes must be person-only: {}",
+        shown(&wait)
     );
     (cur, wait)
 }
@@ -157,6 +172,7 @@ pub(super) async fn approval_changes_on_real_cells(c: &Client<'_>) {
 
     // Rework reports changed: false -> person is told and asked the same approval again.
     let mut unchanged = receipt(&["patch"]);
+    unchanged["action_outcome"] = json!("done");
     unchanged["changed"] = json!(false);
     let (kind, asked_again) = step_as(c, &mut cur, unchanged, WITH).await;
     assert_eq!(
@@ -165,11 +181,16 @@ pub(super) async fn approval_changes_on_real_cells(c: &Client<'_>) {
         "after changed:false: {}",
         shown(&asked_again)
     );
+    assert_ne!(
+        asked_again["wait_id"],
+        wait["wait_id"],
+        "{CHECK}: unchanged rework must open a new wait_id: {}",
+        shown(&asked_again)
+    );
+    let q = asked_again["question"].as_str().unwrap_or("");
     assert!(
-        asked_again["question"]
-            .as_str()
-            .unwrap_or("")
-            .contains("without a change"),
+        q.starts_with("The work came back without a change.")
+            && q.contains("What was tried and why nothing changed"),
         "{CHECK}: unchanged rework must tell the person: {}",
         shown(&asked_again)
     );
@@ -179,13 +200,18 @@ pub(super) async fn approval_changes_on_real_cells(c: &Client<'_>) {
         .iter()
         .filter_map(|o| o["id"].as_str())
         .collect();
-    assert!(ids.contains(&"request_changes"), "{ids:?}");
+    assert_eq!(ids, vec!["approve", "request_changes", "deny"], "{ids:?}");
 
-    // Person approves -> implement step re-emitted; cancel cleanly.
+    // Person approves -> implement step re-emitted without rework; cancel cleanly.
     let (kind, approved) =
         answered(c, &mut cur, &asked_again, ("approve", Some("user")), WITH).await;
     assert_eq!(kind, "execute", "after approve: {}", shown(&approved));
     assert_eq!(cur.stage, "implement", "{}", shown(&approved));
+    assert!(
+        approved.get("rework").is_none() || approved["rework"].is_null(),
+        "{CHECK}: approved implement step must not carry rework: {}",
+        shown(&approved)
+    );
     cancelled(c, CHECK, &cur).await;
     eprintln!(">>> {CHECK}: engine 26 (approval_changes) passed on real cells");
 }
