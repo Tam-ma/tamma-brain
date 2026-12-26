@@ -56,11 +56,6 @@ const PLAINTEXT_VERSION_V6: u8 = 6;
 /// v7 refuse it; no Full flow runs children until every replica reads v7,
 /// so a rolling deploy never meets one on an old pod.
 const PLAINTEXT_VERSION_V7: u8 = 7;
-/// v7 plus `step_accepts_checks_absent` (`u8` bitmask) when non-zero.
-const PLAINTEXT_VERSION_V8: u8 = 8;
-/// v8 plus a 16-byte `root_run_id` trailer when `depth >= 2`
-/// (so grandchildren and deeper runs always know their root run id).
-const PLAINTEXT_VERSION_V9: u8 = 9;
 /// Trailing flags byte in v5 plaintext: bit 0 = `optional_max_turns`, bit 1 = `protocol_v3`.
 const V5_FLAG_OPTIONAL_MAX_TURNS: u8 = 0x01;
 const V5_FLAG_PROTOCOL_V3: u8 = 0x02;
@@ -83,6 +78,11 @@ const V5_FLAG_CONTINUED: u8 = 0x80;
 /// steps that announce `accepts_checks_absent`, so every other token stays
 /// byte-for-byte identical to v2–v7 and older tokens decode with an empty list.
 const PLAINTEXT_VERSION_V8: u8 = 8;
+/// v5 plus, in order: `ran_stages` (u64) when [`V5_FLAG_TRACKS_RAN`] is set,
+/// pending child instances/spawns (`u8` count, may be 0), `continued_at_ms`
+/// (u64) when [`V5_FLAG_CONTINUED`] is set, `step_accepts_checks_absent` (`u8`
+/// bitmask, may be 0), and a 16-byte `root_run_id` trailer when `depth >= 2`.
+const PLAINTEXT_VERSION_V9: u8 = 9;
 const ABSENT_MASK_BUILD: u8 = 0x01;
 const ABSENT_MASK_LINT: u8 = 0x02;
 const ABSENT_MASK_TYPECHECK: u8 = 0x04;
@@ -746,7 +746,7 @@ fn encode_claims(c: &RunClaims) -> Vec<u8> {
         if needs_v6 || ((needs_v7 || needs_v8 || needs_v9) && c.tracks_ran) {
             w.u64(c.ran_stages);
         }
-        if needs_v7 || needs_v8 || needs_v9 {
+        if needs_v7 || needs_v9 {
             let n = if needs_v7 {
                 c.pending_child_instances.len()
             } else {
@@ -931,7 +931,7 @@ fn decode_claims(b: &[u8]) -> Option<RunClaims> {
     }
     let mut pending_child_instances = Vec::new();
     let mut pending_child_spawns = Vec::new();
-    if version >= PLAINTEXT_VERSION_V7 {
+    if version == PLAINTEXT_VERSION_V7 || version == PLAINTEXT_VERSION_V9 {
         let n = r.u8()? as usize;
         if (version == PLAINTEXT_VERSION_V7 && n == 0) || (n > 0 && n != pending_children.len()) {
             return None;
