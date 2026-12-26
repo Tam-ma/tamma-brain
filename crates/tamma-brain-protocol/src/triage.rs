@@ -358,13 +358,13 @@ fn check_step_receipt_with(
     } else if r.triage.is_some() {
         return Err("triage receipt fields are only valid for desktop-triage or lite-triage");
     }
-    if r.changed.is_some() && stage_id != SYNC_STAGE_ID {
-        if !allow_work_changed
+    if r.changed.is_some()
+        && stage_id != SYNC_STAGE_ID
+        && (!allow_work_changed
             || is_closed_vocabulary_workflow(workflow_id)
-            || !WORK_STAGES.contains(&stage_id)
-        {
-            return Err("changed is only valid on the sync stage");
-        }
+            || !WORK_STAGES.contains(&stage_id))
+    {
+        return Err("changed is only valid on the sync stage");
     }
     Ok(())
 }
