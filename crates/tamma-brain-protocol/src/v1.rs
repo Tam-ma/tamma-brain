@@ -4964,6 +4964,9 @@ pub mod internal {
         pub thread_id: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pub project_id: Option<String>,
+        /// As [`InternalCellNextStepRequest::approval_changes`].
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub approval_changes: Option<bool>,
     }
 
     /// One unfinished run as the cell reports it. The gateway strips the
@@ -5054,6 +5057,9 @@ pub mod internal {
         pub caller: InternalCaller,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pub after: Option<OpenRunsAfter>,
+        /// As [`InternalCellNextStepRequest::approval_changes`].
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub approval_changes: Option<bool>,
     }
 
     /// One open run as the cell reports it.

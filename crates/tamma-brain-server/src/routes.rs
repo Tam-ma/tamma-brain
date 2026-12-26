@@ -1430,8 +1430,10 @@ async fn active_runs(
 async fn open_runs(
     State(st): State<AppState>,
     Authed(ctx): Authed,
+    headers: HeaderMap,
     WireJson(req): WireJson<OpenRunsRequest>,
 ) -> Result<Response, ApiError> {
+    let declared = declared_capabilities(&headers)?;
     if let Some(after) = &req.after {
         if uuid::Uuid::parse_str(&after.run_id).is_err()
             || i64::try_from(after.waiting_since_ms).is_err()
@@ -1441,7 +1443,7 @@ async fn open_runs(
     }
     let resp = st
         .backend
-        .open_runs(&ctx, req.after, st.now(), &st.metrics)
+        .open_runs(&ctx, req.after, &declared, st.now(), &st.metrics)
         .await
         .inspect_err(|e| cell_failure(&st, e))?;
     Ok(Json(resp).into_response())

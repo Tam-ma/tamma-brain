@@ -4,7 +4,9 @@
 //! back from a client that does not declare the capability; and every request
 //! for a run tells the cell whether the client declares it.
 
-use tamma_brain_protocol::internal::{InternalAwaitHuman, InternalStep, PATH_CONTINUE};
+use tamma_brain_protocol::internal::{
+    InternalAwaitHuman, InternalStep, PATH_ACTIVE, PATH_CONTINUE, PATH_OPEN,
+};
 use tamma_brain_protocol::{CAPABILITY_APPROVAL_CHANGES, CLIENT_CAPABILITIES_HEADER};
 
 use super::*;
@@ -13,6 +15,7 @@ const NEXT: &str = "/v1/workflows/next-step";
 const RESPOND: &str = "/v1/workflows/respond";
 const CONTINUE: &str = "/v1/workflows/continue";
 const ACTIVE: &str = "/v1/workflows/active";
+const OPEN: &str = "/v1/workflows/open";
 const WITH: &str = "optional_max_turns, approval_changes";
 const WITHOUT: &str = "optional_max_turns, marked_answers";
 
@@ -516,4 +519,34 @@ async fn an_older_client_can_replay_when_the_cell_did_not_opt_in() {
         replay25.body
     );
     assert_eq!(replay25.raw, step25.raw);
+}
+
+/// Review 2 point 3 (gateway): both `/v1/workflows/active` and
+/// `/v1/workflows/open` explicitly tell the cell `approval_changes: true|false`
+/// from the client's declared capabilities.
+#[tokio::test]
+async fn active_and_open_runs_tell_the_cell_about_approval_changes() {
+    let t = topology(&["d-1"], &["s-1"]).await;
+    let c =
+        t.h.client_on("tenant-26p3", "seat-26p3", CellPool::Desktop)
+            .await;
+    let _ = c.start_v2("single-issue-cycle").await;
+
+    for (caps, expected) in [(WITH, true), (WITHOUT, false)] {
+        let a = post(&c, ACTIVE, json!({}), caps).await;
+        assert_eq!(a.status, StatusCode::OK, "{}", a.body);
+        assert_eq!(told(&t, PATH_ACTIVE), expected);
+
+        let o = post(&c, OPEN, json!({}), caps).await;
+        assert_eq!(o.status, StatusCode::OK, "{}", o.body);
+        assert_eq!(told(&t, PATH_OPEN), expected);
+    }
+
+    // No capability header at all still sends explicit `false`.
+    let a0 = c.post(ACTIVE, json!({})).await;
+    assert_eq!(a0.status, StatusCode::OK, "{}", a0.body);
+    assert_eq!(told(&t, PATH_ACTIVE), false);
+    let o0 = c.post(OPEN, json!({})).await;
+    assert_eq!(o0.status, StatusCode::OK, "{}", o0.body);
+    assert_eq!(told(&t, PATH_OPEN), false);
 }

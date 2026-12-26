@@ -4464,6 +4464,7 @@ impl ElsaCellBackend {
             device_id: req.device_id.clone(),
             thread_id: req.thread_id.clone(),
             project_id: req.project_id.clone(),
+            approval_changes: says_approval_changes(declared),
         };
         // A seat's runs live on whichever cells of its pool it was pinned
         // to over time, so ask every reachable cell of that pool only.
@@ -4538,12 +4539,14 @@ impl ElsaCellBackend {
         &self,
         ctx: &AuthContext,
         after: Option<OpenRunsAfter>,
+        declared: &[String],
         now_ms: u64,
         metrics: &crate::metrics::Metrics,
     ) -> CoreResult<OpenRunsResponse> {
         let body = InternalCellOpenRunsRequest {
             caller: caller(ctx),
             after,
+            approval_changes: says_approval_changes(declared),
         };
         let cells = self.cells_of(ctx.pool);
         if cells.is_empty() {
