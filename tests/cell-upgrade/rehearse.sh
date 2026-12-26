@@ -28,6 +28,7 @@ STATE_DIR="${WORK_DIR}/upgrade-state"
 SSH_DIR="${WORK_DIR}/ssh"
 BIN_DIR="${WORK_DIR}/bin"
 RUNS_JSON="${WORK_DIR}/runs.json"
+SEED_STATE_JSON="${WORK_DIR}/seed-state.json"
 mkdir -p "${WORK_DIR}/build-info" "$STATE_DIR" "$SSH_DIR" "$BIN_DIR"
 chmod 700 "$WORK_DIR" "$STATE_DIR" "$SSH_DIR"
 touch "${SSH_DIR}/id" "${SSH_DIR}/known_hosts"
@@ -89,13 +90,13 @@ export CELL_CONTRACT_STORE_DIR="$STORE_DIR"
 export FLOWS_CHANNEL=production
 export CLOSED_POOL_HOLD_SECONDS="${CLOSED_POOL_HOLD_SECONDS:-45}"
 
-store_key="$("$CELL_CONTRACT_RELAY_BIN" build \
-  --flows tests/cell-contract/flows \
-  --out "$STORE_DIR" \
-  --channel "$FLOWS_CHANNEL" \
-  --disable research \
-  --prompts tests/cell-contract/prompts \
-  --max-engine 25)"
+store_key="$(python3 tests/cell-upgrade/seed.py build-store \
+  "$CELL_CONTRACT_RELAY_BIN" \
+  tests/cell-contract/flows \
+  tests/cell-contract/prompts \
+  "$STORE_DIR" \
+  "$FLOWS_CHANNEL" \
+  25)"
 chmod -R a+rX "$STORE_DIR"
 
 docker build -q -t "$OLD_IMAGE" \
@@ -223,6 +224,8 @@ section_done "1. booted on main compose, applied new compose: all 4 container ID
 # 2. Seed Desktop runs (step, question, an interrupted resume, fan-out issue cycle,
 #    nested sub-flow, plus restore set) & SaaS live probe.
 python3 tests/cell-upgrade/driver.py seed       "$GATEWAY_URL" "$KEY_DIR" "$RUNS_JSON"
+python3 tests/cell-upgrade/driver.py check-saas "$GATEWAY_URL" "$KEY_DIR" "$RUNS_JSON"
+python3 tests/cell-upgrade/seed.py   seed-runs  "$PROJ" "$WORK_DIR" "$REPO_ROOT" "$RUNS_JSON" "$SEED_STATE_JSON"
 # An interrupted resume: delete its bookmark row from Elsa.Bookmarks while WorkflowInstances stays Suspended.
 resume_run_id="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["interrupted_resume_run"]["run_id"])' "$RUNS_JSON")"
 deleted_bm="$(dc exec -T elsa-desktop-db psql -X -q -t -A -U elsa -d elsa -v run_id="$resume_run_id" <<'SQL' | wc -l | tr -d ' '
@@ -573,6 +576,7 @@ SQL
 [ "$post_fin_row" = "$pre_fin_row" ] \
   || { echo "::error::finished_run DB row changed after replay/read: before='${pre_fin_row}' after='${post_fin_row}'" >&2; exit 1; }
 python3 tests/cell-upgrade/driver.py check-saas      "$GATEWAY_URL" "$KEY_DIR" "$RUNS_JSON"
+python3 tests/cell-upgrade/seed.py verify-after-move desktop "$PROJ" "$WORK_DIR" "$REPO_ROOT" "$GATEWAY_URL" "$KEY_DIR" "$SEED_STATE_JSON"
 section_done "4e. upgrade done + idempotency, Point 7 overdue timer (/events first, no /continue), Point 8 finished replay + upgraded-cell hit proof"
 
 # 4f. Explicit check (#167): requests sent while the pool is closed just before reopening
@@ -758,6 +762,7 @@ section_done "7c. clean saas upgrade & restore timings printed, hourly-analytics
 #    A starts reset_empty and is killed after one cell started -> fresh dispatch B finishes it ->
 #    fresh post-reset run starts -> stale "Re-run failed jobs" on A is REFUSED as superseded ->
 #    fresh post-B run is STILL THERE (DB was not dropped again)!
+python3 tests/cell-upgrade/seed.py verify-after-move saas "$PROJ" "$WORK_DIR" "$REPO_ROOT" "$GATEWAY_URL" "$KEY_DIR" "$SEED_STATE_JSON"
 rm -f "${WORK_DIR}/pool-desktop.env"
 OP_EMPTY_A="rehearsal-empty-A"
 OP_EMPTY_B="rehearsal-empty-B"
