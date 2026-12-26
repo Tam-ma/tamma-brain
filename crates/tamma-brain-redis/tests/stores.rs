@@ -449,11 +449,18 @@ mod suite {
             let t = format!("t-{sfx}-{i}");
             // Alternate which replica places the tenant first.
             let (first, second) = if i % 2 == 0 { (&ra, &rb) } else { (&rb, &ra) };
-            let c1 = first.assign_tenant(CellPool::Desktop, &t).expect("place");
-            let c2 = second.assign_tenant(CellPool::Desktop, &t).expect("sticky");
+            let c1 = first
+                .assign_tenant_for_seat(CellPool::Desktop, &t, "s")
+                .expect("place");
+            let c2 = second
+                .assign_tenant_for_seat(CellPool::Desktop, &t, "s")
+                .expect("sticky");
             assert_eq!(c1.cell_id, c2.cell_id, "replicas agree for {t}");
             assert_eq!(
-                second.assign_tenant(CellPool::Saas, &t).expect("saas").pool,
+                second
+                    .assign_tenant_for_seat(CellPool::Saas, &t, "s")
+                    .expect("saas")
+                    .pool,
                 CellPool::Saas
             );
             *counts.entry(c1.cell_id).or_default() += 1;
@@ -464,11 +471,20 @@ mod suite {
 
         // Draining a cell on both replicas moves new runs off it, identically.
         let t = format!("t-{sfx}-0");
-        let before = ra.assign_tenant(CellPool::Desktop, &t).expect("a").cell_id;
+        let before = ra
+            .assign_tenant_for_seat(CellPool::Desktop, &t, "s")
+            .expect("a")
+            .cell_id;
         ra.drain_cell(&before).expect("drain a");
         rb.drain_cell(&before).expect("drain b");
-        let after_a = ra.assign_tenant(CellPool::Desktop, &t).expect("a2").cell_id;
-        let after_b = rb.assign_tenant(CellPool::Desktop, &t).expect("b2").cell_id;
+        let after_a = ra
+            .assign_tenant_for_seat(CellPool::Desktop, &t, "s")
+            .expect("a2")
+            .cell_id;
+        let after_b = rb
+            .assign_tenant_for_seat(CellPool::Desktop, &t, "s")
+            .expect("b2")
+            .cell_id;
         assert_ne!(before, after_a);
         assert_eq!(after_a, after_b);
     }
@@ -500,7 +516,7 @@ mod suite {
         assert_eq!(rb.synced_version(), ra.synced_version());
         let t = format!("tenant-{}", hex::encode(rand::random::<[u8; 4]>()));
         assert_eq!(
-            rb.assign_tenant(CellPool::Desktop, &t)
+            rb.assign_tenant_for_seat(CellPool::Desktop, &t, "s")
                 .expect("place on B")
                 .cell_id,
             cell
@@ -511,11 +527,11 @@ mod suite {
         assert!(rb.sync_from_registry().expect("sync B"));
         let fresh = format!("{t}-new");
         assert!(matches!(
-            rb.assign_tenant(CellPool::Desktop, &fresh),
+            rb.assign_tenant_for_seat(CellPool::Desktop, &fresh, "s"),
             Err(CoreError::CellUnavailable { .. })
         ));
         assert!(matches!(
-            rb.assign_tenant(CellPool::Desktop, &t),
+            rb.assign_tenant_for_seat(CellPool::Desktop, &t, "s"),
             Err(CoreError::CellUnavailable { .. })
         ));
         assert_eq!(
@@ -700,7 +716,7 @@ fn concurrent_first_placement_from_many_threads_pins_once() {
         .map(|i| {
             let d = dirs[i % 2].clone();
             std::thread::spawn(move || {
-                d.assign_tenant(CellPool::Saas, "hot-tenant")
+                d.assign_tenant_for_seat(CellPool::Saas, "hot-tenant", "s")
                     .map(|c| c.cell_id)
             })
         })
@@ -936,7 +952,7 @@ fn outage_fails_closed_everywhere() {
         Err(CoreError::Internal(_))
     ));
     assert!(matches!(
-        dir.assign_tenant(CellPool::Desktop, "new-tenant"),
+        dir.assign_tenant_for_seat(CellPool::Desktop, "new-tenant", "s"),
         Err(CoreError::Conflict(_) | CoreError::CellUnavailable { .. })
     ));
 
@@ -945,7 +961,7 @@ fn outage_fails_closed_everywhere() {
     assert!(a.shared.ping());
     assert!(a.devices.get(tenant, "seat", "dev-1").is_some());
     assert_eq!(
-        dir.assign_tenant(CellPool::Desktop, tenant)
+        dir.assign_tenant_for_seat(CellPool::Desktop, tenant, "s")
             .expect("pinned")
             .cell_id,
         "c1"
@@ -3137,10 +3153,12 @@ fn client_list_requires_matching_numeric_client_id() {
     m.set_client_list_reply(Some(b"id=99 addr=127.0.0.1:99\n".to_vec()));
     assert_eq!(stores.idempotency.no_other_connected_clients(), Ok(false));
 
-    // Non-numeric id=, leading-zero id=01, or malformed token without '=' -> Err.
+    // Non-numeric id=, leading-zero id=01, duplicate id=, or malformed token without '=' -> Err.
     for bad in [
         &b"id=abc addr=127.0.0.1:1\n"[..],
         &b"id=01 addr=127.0.0.1:1\n"[..],
+        &b"id=1 id=2 addr=127.0.0.1:1\n"[..],
+        &b"id=1 id=1 addr=127.0.0.1:1\n"[..],
         &b"id=1 addr=127.0.0.1:1 broken_token\n"[..],
         &b"id=1 addr=\n"[..],
     ] {
@@ -3164,6 +3182,8 @@ fn foreign_other_root_member_never_expired_or_deleted() {
 
     let root_a: [u8; 16] = rand::random();
     let root_b: [u8; 16] = rand::random();
+    let child_b: [u8; 16] = rand::random();
+    let unknown_sc: [u8; 16] = rand::random();
     let own_a = tamma_brain_core::store::RunOwner {
         tenant: "t-or",
         seat: "seat-a",
@@ -3175,6 +3195,12 @@ fn foreign_other_root_member_never_expired_or_deleted() {
         seat: "seat-b",
         root_scope: root_b,
         is_root: true,
+    };
+    let own_child_b = tamma_brain_core::store::RunOwner {
+        tenant: "t-or",
+        seat: "seat-b",
+        root_scope: root_b,
+        is_root: false,
     };
     assert_eq!(
         stores
@@ -3188,26 +3214,65 @@ fn foreign_other_root_member_never_expired_or_deleted() {
             .head_start_for_seat(&root_b, "tok-b", 0, own_b),
         Ok(true)
     );
+    assert_eq!(
+        stores
+            .idempotency
+            .head_note_for_seat(&child_b, "tok-cb", 0, own_child_b),
+        Ok(true)
+    );
+    let head_unknown = keys.head(&unknown_sc);
+    let _: () = redis::cmd("SET")
+        .arg(&head_unknown)
+        .arg("0|tok-u")
+        .query(&mut conn)
+        .expect("set unknown");
 
-    // Inject root_b's head (valid key shape, same prefix, but belongs to root_b!) into root_keys:root_a.
     let rk_a = keys.root_keys(&root_a);
     let head_b = keys.head(&root_b);
-    let _: () = redis::cmd("SADD")
-        .arg(&rk_a)
-        .arg(&head_b)
-        .query(&mut conn)
-        .expect("sadd head_b");
+    let head_cb = keys.head(&child_b);
 
-    // close_root(root_a) must fail and leave head_b with NO expiry.
-    assert!(stores.idempotency.close_root(own_a, 1_000).is_err());
-    assert!(m.pttl(&head_b).is_none());
-
-    // erase_seat_runs(seat_a) must fail and NOT delete head_b.
-    assert!(stores
-        .idempotency
-        .erase_seat_runs("t-or", "seat-a")
-        .is_err());
-    assert!(stores.idempotency.head(&root_b).expect("head_b").is_some());
+    // Every foreign/unowned member (another root, another root's child, or an
+    // unknown scope) must fail both close_root and erase_seat_runs with 503
+    // and never expire or delete the target key.
+    for (label, foreign_key, check_scope) in [
+        ("other root", &head_b, root_b),
+        ("other root child", &head_cb, child_b),
+        ("unknown scope", &head_unknown, unknown_sc),
+    ] {
+        let _: () = redis::cmd("SADD")
+            .arg(&rk_a)
+            .arg(foreign_key)
+            .query(&mut conn)
+            .expect("sadd foreign");
+        assert!(
+            stores.idempotency.close_root(own_a, 1_000).is_err(),
+            "{label}: close_root must fail"
+        );
+        assert!(
+            m.pttl(foreign_key).is_none(),
+            "{label}: foreign key must not gain an expiry"
+        );
+        assert!(
+            stores
+                .idempotency
+                .erase_seat_runs("t-or", "seat-a")
+                .is_err(),
+            "{label}: erase_seat_runs must fail"
+        );
+        assert!(
+            stores
+                .idempotency
+                .head(&check_scope)
+                .expect("head")
+                .is_some(),
+            "{label}: foreign key must not be deleted"
+        );
+        let _: () = redis::cmd("SREM")
+            .arg(&rk_a)
+            .arg(foreign_key)
+            .query(&mut conn)
+            .expect("srem foreign");
+    }
 }
 
 #[test]
@@ -3244,13 +3309,14 @@ fn pin_cas_for_seat_refuses_erased_seat_in_redis_and_memory() {
 #[test]
 fn commit_continue_is_atomic_on_second_head_conflict_in_redis_and_memory() {
     use tamma_brain_core::store::{
-        ContinueCommitOutcome, ContinueHeadRenew, ContinuePosition, InMemoryIdempotencyStore,
-        RunOwner, RunPosition,
+        ContinueCommitOutcome, ContinueHeadRaise, ContinueHeadRenew, ContinuePosition,
+        InMemoryIdempotencyStore, RunOwner, RunPosition,
     };
 
     let run_case = |store: &dyn IdempotencyStore| {
         let root: [u8; 16] = rand::random();
         let child: [u8; 16] = rand::random();
+        let grand: [u8; 16] = rand::random();
         let own_r = RunOwner {
             tenant: "t-cc",
             seat: "s-cc",
@@ -3265,6 +3331,7 @@ fn commit_continue_is_atomic_on_second_head_conflict_in_redis_and_memory() {
         };
         assert_eq!(store.head_start_for_seat(&root, "p0", 0, own_r), Ok(true));
         assert_eq!(store.head_note_for_seat(&child, "c0", 0, own_c), Ok(true));
+        assert_eq!(store.head_note_for_seat(&grand, "g0", 0, own_c), Ok(true));
         // Advance child head to since_ms = 500 so renewing both at 400 fails on the 2nd head.
         assert_eq!(
             store.head_renew_for_seat(&child, "c500", 500, own_c),
@@ -3293,6 +3360,10 @@ fn commit_continue_is_atomic_on_second_head_conflict_in_redis_and_memory() {
                 token: "c400",
             },
         ];
+        let raises = [ContinueHeadRaise {
+            scope: grand,
+            since_ms: 900,
+        }];
         let out = store
             .commit_continue(
                 own_r,
@@ -3304,23 +3375,109 @@ fn commit_continue_is_atomic_on_second_head_conflict_in_redis_and_memory() {
                     position: &pos,
                 }),
                 &renews,
-                &[],
+                &raises,
                 400,
             )
             .expect("commit");
         assert_eq!(out, ContinueCommitOutcome::TokenReplaced);
-        // Neither position nor parent head may have been written!
+        // Neither position, parent head, nor raised grandchild head may have changed!
         assert_eq!(store.head(&root).expect("head").expect("some").token, "p0");
+        assert_eq!(
+            store.head(&grand).expect("grand").expect("some").since_ms,
+            0
+        );
         assert!(store.run_mark(&root, 400).expect("mark").position.is_none());
         assert_eq!(store.lookup(&pos_key, &[5u8; 32], 400), IdemOutcome::Miss);
+
+        // Now succeed with since_ms = 600 and per-raise grandchild since_ms = 900 (> 600).
+        let out_ok = store
+            .commit_continue(
+                own_r,
+                600,
+                Some(ContinuePosition {
+                    key: pos_key,
+                    fingerprint: [5u8; 32],
+                    body: Arc::from(&b"{}"[..]),
+                    position: &pos,
+                }),
+                &renews,
+                &raises,
+                600,
+            )
+            .expect("commit ok");
+        assert_eq!(out_ok, ContinueCommitOutcome::Committed);
+        assert_eq!(
+            store.head(&root).expect("head").expect("some").since_ms,
+            600
+        );
+        assert_eq!(
+            store.head(&grand).expect("grand").expect("some").since_ms,
+            900,
+            "per-descendant raised since_ms must be preserved, not clamped to parent since_ms"
+        );
     };
 
     let mem = InMemoryIdempotencyStore::new(60_000);
     run_case(&mem);
 
     let m = MockRedis::start().expect("mock");
-    let stores = replica(&m.url(), "tamma:test:cc");
+    let prefix = "tamma:test:cc";
+    let stores = replica(&m.url(), prefix);
     run_case(stores.idempotency.as_ref());
+
+    // Wrong-type raised head key must fail BEFORE the first write in Redis.
+    let keys = tamma_brain_redis::KeySpace::new(prefix).expect("keys");
+    let client = redis::Client::open(m.url()).expect("client");
+    let mut conn = client.get_connection().expect("conn");
+    let r_wt: [u8; 16] = rand::random();
+    let bad_raise: [u8; 16] = rand::random();
+    let own_wt = RunOwner {
+        tenant: "t-cc-wt",
+        seat: "s-cc-wt",
+        root_scope: r_wt,
+        is_root: true,
+    };
+    assert_eq!(
+        stores
+            .idempotency
+            .head_start_for_seat(&r_wt, "p0", 0, own_wt),
+        Ok(true)
+    );
+    let _: () = redis::cmd("SADD")
+        .arg(keys.head(&bad_raise))
+        .arg("not-a-string")
+        .query(&mut conn)
+        .expect("sadd wrong type");
+    assert!(
+        stores
+            .idempotency
+            .commit_continue(
+                own_wt,
+                100,
+                None,
+                &[ContinueHeadRenew {
+                    scope: r_wt,
+                    token: "p100",
+                }],
+                &[ContinueHeadRaise {
+                    scope: bad_raise,
+                    since_ms: 200,
+                }],
+                100,
+            )
+            .is_err(),
+        "wrong-type raised head must fail before any write"
+    );
+    assert_eq!(
+        stores
+            .idempotency
+            .head(&r_wt)
+            .expect("head")
+            .expect("some")
+            .token,
+        "p0",
+        "parent head must remain untouched when raised head type check fails"
+    );
 }
 
 #[test]
@@ -3580,5 +3737,75 @@ fn live_root_lifecycle_and_erase_parity() {
     stores
         .idempotency
         .erase_seat_runs("t-live-l6", "s-live-l6")
+        .expect("cleanup");
+
+    // 6. Real Lua continue_commit_script: atomic position + renews + per-descendant
+    // raised since_ms, and wrong-type raised head refused before first write.
+    let r6: [u8; 16] = rand::random();
+    let c6: [u8; 16] = rand::random();
+    let g6: [u8; 16] = rand::random();
+    let own6 = tamma_brain_core::store::RunOwner {
+        tenant: "t-live-cc",
+        seat: "s-live-cc",
+        root_scope: r6,
+        is_root: true,
+    };
+    let own6_c = tamma_brain_core::store::RunOwner {
+        tenant: "t-live-cc",
+        seat: "s-live-cc",
+        root_scope: r6,
+        is_root: false,
+    };
+    assert_eq!(
+        stores.idempotency.head_start_for_seat(&r6, "p0", 0, own6),
+        Ok(true)
+    );
+    assert_eq!(
+        stores.idempotency.head_note_for_seat(&c6, "c0", 0, own6_c),
+        Ok(true)
+    );
+    assert_eq!(
+        stores.idempotency.head_note_for_seat(&g6, "g0", 0, own6_c),
+        Ok(true)
+    );
+    let out6 = stores
+        .idempotency
+        .commit_continue(
+            own6,
+            600,
+            None,
+            &[
+                tamma_brain_core::store::ContinueHeadRenew {
+                    scope: r6,
+                    token: "p600",
+                },
+                tamma_brain_core::store::ContinueHeadRenew {
+                    scope: c6,
+                    token: "c600",
+                },
+            ],
+            &[tamma_brain_core::store::ContinueHeadRaise {
+                scope: g6,
+                since_ms: 900,
+            }],
+            600,
+        )
+        .expect("live commit_continue");
+    assert_eq!(
+        out6,
+        tamma_brain_core::store::ContinueCommitOutcome::Committed
+    );
+    assert_eq!(
+        stores
+            .idempotency
+            .head(&g6)
+            .expect("g6")
+            .expect("some")
+            .since_ms,
+        900
+    );
+    stores
+        .idempotency
+        .erase_seat_runs("t-live-cc", "s-live-cc")
         .expect("cleanup");
 }

@@ -219,7 +219,7 @@ async fn admin_cell_lifecycle_propagates_across_replicas() {
     assert_eq!(
         hb.state
             .cells
-            .assign_tenant(CellPool::Desktop, "tenant-x")
+            .assign_tenant_for_seat(CellPool::Desktop, "tenant-x", "s")
             .expect("place")
             .cell_id,
         cell
@@ -255,7 +255,7 @@ async fn admin_cell_lifecycle_propagates_across_replicas() {
     assert!(hb
         .state
         .cells
-        .assign_tenant(CellPool::Desktop, "tenant-y")
+        .assign_tenant_for_seat(CellPool::Desktop, "tenant-y", "s")
         .is_err());
 
     // Offline on B → A sees it after sync.

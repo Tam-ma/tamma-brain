@@ -780,28 +780,14 @@ impl CellDirectory {
         self.set_status(cell_id, CellStatus::Offline)
     }
 
-    /// Pick the cell for a **new** run of `tenant` in `pool`, pinning the
-    /// tenant if needed. Only ever returns a cell of `pool`.
-    pub fn assign_tenant(&self, pool: CellPool, tenant: &str) -> CoreResult<CellInfo> {
-        self.assign_tenant_inner(pool, tenant, None)
-    }
-
-    /// Like [`Self::assign_tenant`], but atomically refuses to create a pin if
-    /// `(tenant, seat)` is under erasure.
+    /// Pick the cell for a **new** run or catalog call of `(tenant, seat)` in
+    /// `pool`, pinning the tenant if needed and atomically refusing to create a
+    /// pin if `(tenant, seat)` is under erasure. Only ever returns a cell of `pool`.
     pub fn assign_tenant_for_seat(
         &self,
         pool: CellPool,
         tenant: &str,
         seat: &str,
-    ) -> CoreResult<CellInfo> {
-        self.assign_tenant_inner(pool, tenant, Some(seat))
-    }
-
-    fn assign_tenant_inner(
-        &self,
-        pool: CellPool,
-        tenant: &str,
-        seat: Option<&str>,
     ) -> CoreResult<CellInfo> {
         let snap = self.pool(pool).load();
         let mut expected = self.pins.get(pool, tenant);
@@ -814,20 +800,13 @@ impl CellDirectory {
                 }
             }
             let chosen = self.least_loaded(&snap, pool, tenant)?;
-            let res = match seat {
-                Some(s) => self.pins.compare_and_set_for_seat(
-                    pool,
-                    tenant,
-                    s,
-                    expected.as_deref(),
-                    &chosen.cell_id,
-                ),
-                None => self
-                    .pins
-                    .compare_and_set(pool, tenant, expected.as_deref(), &chosen.cell_id)
-                    .map_err(PinCasError::Mismatch),
-            };
-            match res {
+            match self.pins.compare_and_set_for_seat(
+                pool,
+                tenant,
+                seat,
+                expected.as_deref(),
+                &chosen.cell_id,
+            ) {
                 Ok(()) => return Self::checked(pool, chosen),
                 Err(PinCasError::Mismatch(current)) => expected = current,
                 Err(PinCasError::SeatErased) => {
@@ -1045,11 +1024,15 @@ mod tests {
         for i in 0..200 {
             let t = format!("tenant-{i}");
             assert_eq!(
-                d.assign_tenant(CellPool::Desktop, &t).expect("d").pool,
+                d.assign_tenant_for_seat(CellPool::Desktop, &t, "s")
+                    .expect("d")
+                    .pool,
                 CellPool::Desktop
             );
             assert_eq!(
-                d.assign_tenant(CellPool::Saas, &t).expect("s").cell_id,
+                d.assign_tenant_for_seat(CellPool::Saas, &t, "s")
+                    .expect("s")
+                    .cell_id,
                 "saas-cell-1"
             );
         }
@@ -1065,7 +1048,7 @@ mod tests {
             .register_cell(&reg("desktop-cell-1", CellPool::Desktop))
             .expect("d1");
         assert!(matches!(
-            only_desktop.assign_tenant(CellPool::Saas, "t"),
+            only_desktop.assign_tenant_for_seat(CellPool::Saas, "t", "s"),
             Err(CoreError::CellUnavailable { .. })
         ));
     }
@@ -1084,14 +1067,16 @@ mod tests {
     #[test]
     fn scale_out_keeps_existing_tenants_and_fills_new_cell() {
         let d = dir();
-        let first = d.assign_tenant(CellPool::Desktop, "tenant-a").expect("a");
+        let first = d
+            .assign_tenant_for_seat(CellPool::Desktop, "tenant-a", "s")
+            .expect("a");
         assert_eq!(first.cell_id, "desktop-cell-1");
         d.register_cell(&reg("desktop-cell-2", CellPool::Desktop))
             .expect("d2");
         // Existing tenant stays put.
         for _ in 0..10 {
             assert_eq!(
-                d.assign_tenant(CellPool::Desktop, "tenant-a")
+                d.assign_tenant_for_seat(CellPool::Desktop, "tenant-a", "s")
                     .expect("a")
                     .cell_id,
                 "desktop-cell-1"
@@ -1099,7 +1084,7 @@ mod tests {
         }
         // The next new tenant fills the empty cell.
         assert_eq!(
-            d.assign_tenant(CellPool::Desktop, "tenant-b")
+            d.assign_tenant_for_seat(CellPool::Desktop, "tenant-b", "s")
                 .expect("b")
                 .cell_id,
             "desktop-cell-2"
@@ -1107,7 +1092,7 @@ mod tests {
         // Load then balances across both.
         let mut on_two = 0;
         for i in 0..100 {
-            if d.assign_tenant(CellPool::Desktop, &format!("n-{i}"))
+            if d.assign_tenant_for_seat(CellPool::Desktop, &format!("n-{i}"), "s")
                 .expect("n")
                 .cell_id
                 == "desktop-cell-2"
@@ -1121,7 +1106,8 @@ mod tests {
     #[test]
     fn drain_moves_new_runs_but_pinned_runs_continue() {
         let d = dir();
-        d.assign_tenant(CellPool::Desktop, "tenant-a").expect("a");
+        d.assign_tenant_for_seat(CellPool::Desktop, "tenant-a", "s")
+            .expect("a");
         d.register_cell(&reg("desktop-cell-2", CellPool::Desktop))
             .expect("d2");
         d.drain_cell("desktop-cell-1").expect("drain");
@@ -1134,7 +1120,7 @@ mod tests {
         );
         // New runs for the same tenant migrate.
         assert_eq!(
-            d.assign_tenant(CellPool::Desktop, "tenant-a")
+            d.assign_tenant_for_seat(CellPool::Desktop, "tenant-a", "s")
                 .expect("a")
                 .cell_id,
             "desktop-cell-2"
@@ -1145,7 +1131,9 @@ mod tests {
             Err(CoreError::CellUnavailable { retry_after_ms }) if retry_after_ms > 0
         ));
         d.set_offline("desktop-cell-2").expect("offline");
-        assert!(d.assign_tenant(CellPool::Desktop, "tenant-z").is_err());
+        assert!(d
+            .assign_tenant_for_seat(CellPool::Desktop, "tenant-z", "s")
+            .is_err());
         assert!(d.drain_cell("nope").is_err());
     }
 
@@ -1177,7 +1165,7 @@ mod tests {
         );
         assert_eq!(b.synced_version(), a.synced_version());
         assert_eq!(
-            b.assign_tenant(CellPool::Desktop, "t1")
+            b.assign_tenant_for_seat(CellPool::Desktop, "t1", "s")
                 .expect("place")
                 .cell_id,
             "desktop-cell-1"
@@ -1186,7 +1174,7 @@ mod tests {
         a.drain_cell("desktop-cell-1").expect("drain");
         b.sync_from_registry().expect("sync");
         assert!(matches!(
-            b.assign_tenant(CellPool::Desktop, "t2"),
+            b.assign_tenant_for_seat(CellPool::Desktop, "t2", "s"),
             Err(CoreError::CellUnavailable { .. })
         ));
         assert_eq!(
@@ -1293,7 +1281,7 @@ mod tests {
         let mut counts = std::collections::HashMap::new();
         for i in 0..40 {
             let c = d
-                .assign_tenant(CellPool::Desktop, &format!("t{i}"))
+                .assign_tenant_for_seat(CellPool::Desktop, &format!("t{i}"), "s")
                 .expect("cell");
             *counts.entry(c.cell_id).or_insert(0) += 1;
         }

@@ -337,11 +337,28 @@ pub trait IdempotencyStore: Send + Sync {
     fn head_and_terminal(&self, scope: &[u8; 16]) -> Result<HeadAndTerminal, StoreUnavailable> {
         Ok((self.head(scope)?, self.terminal(scope).ok().flatten()))
     }
-    /// Idempotently closes a root run (drops its head and starts the closing
-    /// deadline on its index and indexed entries if still open). No proof is
-    /// required.
+    /// Idempotently closes a root run (keeps its head until the closing
+    /// deadline and starts the closing deadline on its index and indexed
+    /// entries if still open). No proof is required.
     fn close_root(&self, _owner: RunOwner<'_>, _now_ms: u64) -> Result<(), StoreUnavailable> {
         Ok(())
+    }
+    /// Reads the root's saved cancel-by-id metadata (`outcome`, `ended`,
+    /// `ended_code`, `done_actions`, `open_actions`), if recorded.
+    fn cancel_meta(&self, _scope: &[u8; 16]) -> Result<Option<Arc<[u8]>>, StoreUnavailable> {
+        Ok(None)
+    }
+    /// Atomically records the root's cancel-by-id metadata (clamped to the
+    /// root's 7-day closing deadline and indexed for erasure) and closes the
+    /// root if it is still open. Does nothing if the root is absent or expired
+    /// or the seat is under erasure.
+    fn close_root_with_cancel_meta(
+        &self,
+        owner: RunOwner<'_>,
+        _meta: Arc<[u8]>,
+        now_ms: u64,
+    ) -> Result<(), StoreUnavailable> {
+        self.close_root(owner, now_ms)
     }
     /// Deletes every run entry (heads, terminal records, positions, high-water
     /// marks, cached idempotency responses, and index entries) belonging to
@@ -368,7 +385,7 @@ pub trait IdempotencyStore: Send + Sync {
         since_ms: u64,
         position: Option<ContinuePosition<'_>>,
         renews: &[ContinueHeadRenew<'_>],
-        raises: &[[u8; 16]],
+        raises: &[ContinueHeadRaise],
         now_ms: u64,
     ) -> Result<ContinueCommitOutcome, StoreUnavailable> {
         if let Some(pos) = position {
@@ -404,12 +421,12 @@ pub trait IdempotencyStore: Send + Sync {
                 });
             }
         }
-        for sc in raises {
+        for r in raises {
             let child_owner = RunOwner {
                 is_root: false,
                 ..owner
             };
-            self.head_raise_for_seat(sc, since_ms, child_owner)?;
+            self.head_raise_for_seat(&r.scope, r.since_ms, child_owner)?;
         }
         Ok(ContinueCommitOutcome::Committed)
     }
@@ -427,6 +444,13 @@ pub struct ContinuePosition<'a> {
 pub struct ContinueHeadRenew<'a> {
     pub scope: [u8; 16],
     pub token: &'a str,
+}
+
+/// One descendant head raise included in [`IdempotencyStore::commit_continue`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ContinueHeadRaise {
+    pub scope: [u8; 16],
+    pub since_ms: u64,
 }
 
 /// Outcome of [`IdempotencyStore::commit_continue`].
@@ -454,6 +478,9 @@ struct RunEntry {
     /// The run's terminal record and optional expiry timestamp (`Some(deadline_ms)`
     /// once the root has closed; `None` for a finished child whose root is still open).
     terminal: Option<(Arc<[u8]>, Option<u64>)>,
+    /// Root cancel-by-id metadata (`outcome`, `done_actions`, `open_actions`),
+    /// clamped to the root's closing deadline.
+    cancel_meta: Option<(Arc<[u8]>, Option<u64>)>,
     head: Option<RunHead>,
     /// Optional expiry for `head` and `position` once the root has closed.
     head_expires_at: Option<u64>,
@@ -978,7 +1005,18 @@ impl IdempotencyStore for InMemoryIdempotencyStore {
             {
                 r.terminal = None;
             }
-            r.hwm.is_some() || r.position.is_some() || r.terminal.is_some() || r.head.is_some()
+            if r.cancel_meta
+                .as_ref()
+                .and_then(|(_, exp)| *exp)
+                .is_some_and(|exp| now_ms >= exp)
+            {
+                r.cancel_meta = None;
+            }
+            r.hwm.is_some()
+                || r.position.is_some()
+                || r.terminal.is_some()
+                || r.cancel_meta.is_some()
+                || r.head.is_some()
         });
         before - st.entries.len()
     }
@@ -1007,6 +1045,50 @@ impl IdempotencyStore for InMemoryIdempotencyStore {
             return Ok(());
         }
         st.close_root(owner, now_ms, now_ms.saturating_add(self.terminal_ttl_ms));
+        Ok(())
+    }
+
+    fn cancel_meta(&self, scope: &[u8; 16]) -> Result<Option<Arc<[u8]>>, StoreUnavailable> {
+        let now = self.current_now_ms();
+        let st = self.lock_state();
+        Ok(st
+            .runs
+            .get(scope)
+            .and_then(|r| r.cancel_meta.as_ref())
+            .filter(|(_, exp)| exp.map_or(true, |e| now < e))
+            .map(|(b, _)| b.clone()))
+    }
+
+    fn close_root_with_cancel_meta(
+        &self,
+        owner: RunOwner<'_>,
+        meta: Arc<[u8]>,
+        now_ms: u64,
+    ) -> Result<(), StoreUnavailable> {
+        self.observe_now(now_ms);
+        let mut st = self.lock_state();
+        if self.is_seat_erased(owner.tenant, owner.seat) {
+            return Ok(());
+        }
+        let Some(idx) = st.root_keys.get(&owner.root_scope) else {
+            return Ok(());
+        };
+        if idx.closes_at_ms.is_some_and(|at| now_ms >= at) {
+            return Ok(());
+        }
+        let deadline = idx
+            .closes_at_ms
+            .unwrap_or_else(|| now_ms.saturating_add(self.terminal_ttl_ms));
+        let run = st.runs.entry(owner.root_scope).or_default();
+        if run
+            .cancel_meta
+            .as_ref()
+            .map_or(true, |(_, exp)| exp.is_some_and(|e| now_ms >= e))
+        {
+            run.cancel_meta = Some((meta, Some(deadline)));
+            st.index_run(owner, owner.root_scope);
+        }
+        st.close_root(owner, now_ms, deadline);
         Ok(())
     }
 
@@ -1237,7 +1319,7 @@ impl IdempotencyStore for InMemoryIdempotencyStore {
         since_ms: u64,
         position: Option<ContinuePosition<'_>>,
         renews: &[ContinueHeadRenew<'_>],
-        raises: &[[u8; 16]],
+        raises: &[ContinueHeadRaise],
         now_ms: u64,
     ) -> Result<ContinueCommitOutcome, StoreUnavailable> {
         self.observe_now(now_ms);
@@ -1322,9 +1404,9 @@ impl IdempotencyStore for InMemoryIdempotencyStore {
             });
             st.index_run(owner, r.scope);
         }
-        for sc in raises {
-            if let Some(h) = st.runs.get_mut(sc).and_then(|r| r.head.as_mut()) {
-                h.since_ms = h.since_ms.max(since_ms);
+        for r in raises {
+            if let Some(h) = st.runs.get_mut(&r.scope).and_then(|e| e.head.as_mut()) {
+                h.since_ms = h.since_ms.max(r.since_ms);
             }
         }
         Ok(ContinueCommitOutcome::Committed)

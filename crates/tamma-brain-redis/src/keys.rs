@@ -102,9 +102,24 @@ impl KeySpace {
     }
 
     /// A run's newest token and since when the older ones are refused
-    /// (`RunHead`), no TTL: deleted when the run ends.
+    /// (`RunHead`), no TTL: kept until the root's closing deadline.
     pub fn head(&self, scope: &[u8; 16]) -> String {
         format!("{}:head:{{{}}}", self.prefix, hex::encode(scope))
+    }
+
+    /// Root cancel-by-id metadata (`outcome`, `ended`, `ended_code`,
+    /// `done_actions`, `open_actions`), kept until the root's closing deadline.
+    pub fn cancel_meta(&self, root_scope: &[u8; 16]) -> String {
+        format!(
+            "{}:cancel_meta:{{{}}}",
+            self.prefix,
+            hex::encode(root_scope)
+        )
+    }
+
+    /// Owning root scope hex for a non-root (child or request-id) scope.
+    pub fn scope_owner(&self, scope: &[u8; 16]) -> String {
+        format!("{}:scope_owner:{{{}}}", self.prefix, hex::encode(scope))
     }
 
     /// Per-seat index of open and kept root run scopes (opaque SHA-256 of

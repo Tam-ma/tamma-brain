@@ -950,6 +950,14 @@ fn run_script(db: &mut Db, kind: ScriptKind, keys: &[Vec<u8>], argv: &[Vec<u8>])
                     let is_root = argv
                         .get(12)
                         .is_none_or(|v| v.is_empty() || v.as_slice() == b"1");
+                    if let (Some(_sr), Some(_rk), Some(root_hex)) =
+                        (keys.get(5), keys.get(6), argv.get(11))
+                    {
+                        if !root_hex.is_empty() {
+                            let pfx = argv.get(14).map(Vec::as_slice).unwrap_or(b"");
+                            check_scope_owner_before_write_mock(db, pfx, root_hex, k(0)?)?;
+                        }
+                    }
                     if ends && is_root && rstate == -1 {
                         if let (Some(_sr), Some(rk), Some(root_hex)) =
                             (keys.get(5), keys.get(6), argv.get(11))
@@ -977,6 +985,7 @@ fn run_script(db: &mut Db, kind: ScriptKind, keys: &[Vec<u8>], argv: &[Vec<u8>])
                     {
                         if !root_hex.is_empty() {
                             let so = keys.get(7).map(Vec::as_slice);
+                            let pfx = argv.get(14).map(Vec::as_slice).unwrap_or(b"");
                             db.sadd(rk, k(0)?)?;
                             db.sadd(rk, k(1)?)?;
                             if !position.is_empty() && position.as_slice() != b"-" {
@@ -985,9 +994,9 @@ fn run_script(db: &mut Db, kind: ScriptKind, keys: &[Vec<u8>], argv: &[Vec<u8>])
                             if ends {
                                 db.sadd(rk, k(3)?)?;
                             }
+                            record_scope_owner_mock(db, pfx, rk, root_hex, k(0)?, rem)?;
                             if ends && is_root {
                                 let ttl = num(9)? as u64;
-                                let pfx = argv.get(14).map(Vec::as_slice).unwrap_or(b"");
                                 close_root_index_mock(db, sr, so, rk, root_hex, ttl, pfx)?;
                             } else {
                                 index_open_or_closed_mock(db, sr, so, rk, root_hex, rem)?;
@@ -995,6 +1004,14 @@ fn run_script(db: &mut Db, kind: ScriptKind, keys: &[Vec<u8>], argv: &[Vec<u8>])
                         }
                     }
                     return Ok(Reply::Array(vec![Reply::Int(0)]));
+                }
+                if let (Some(_sr), Some(_rk), Some(root_hex)) =
+                    (keys.get(5), keys.get(6), argv.get(11))
+                {
+                    if !root_hex.is_empty() {
+                        let pfx = argv.get(14).map(Vec::as_slice).unwrap_or(b"");
+                        check_scope_owner_before_write_mock(db, pfx, root_hex, k(0)?)?;
+                    }
                 }
                 let mut v = a(0)?.clone();
                 v.extend_from_slice(a(1)?);
@@ -1004,7 +1021,9 @@ fn run_script(db: &mut Db, kind: ScriptKind, keys: &[Vec<u8>], argv: &[Vec<u8>])
                 {
                     if !root_hex.is_empty() {
                         let so = keys.get(7).map(Vec::as_slice);
+                        let pfx = argv.get(14).map(Vec::as_slice).unwrap_or(b"");
                         db.sadd(rk, k(0)?)?;
+                        record_scope_owner_mock(db, pfx, rk, root_hex, k(0)?, rem)?;
                         index_open_or_closed_mock(db, sr, so, rk, root_hex, rem)?;
                     }
                 }
@@ -1032,6 +1051,14 @@ fn run_script(db: &mut Db, kind: ScriptKind, keys: &[Vec<u8>], argv: &[Vec<u8>])
                 let is_root = argv
                     .get(4)
                     .is_none_or(|v| v.is_empty() || v.as_slice() == b"1");
+                if let (Some(_sr), Some(_rk), Some(root_hex)) =
+                    (keys.get(3), keys.get(4), argv.get(3))
+                {
+                    if !root_hex.is_empty() {
+                        let pfx = argv.get(5).map(Vec::as_slice).unwrap_or(b"");
+                        check_scope_owner_before_write_mock(db, pfx, root_hex, k(0)?)?;
+                    }
+                }
                 if is_root && rstate == -1 {
                     if let (Some(_sr), Some(rk), Some(root_hex)) =
                         (keys.get(3), keys.get(4), argv.get(3))
@@ -1051,9 +1078,10 @@ fn run_script(db: &mut Db, kind: ScriptKind, keys: &[Vec<u8>], argv: &[Vec<u8>])
                 {
                     if !root_hex.is_empty() {
                         let so = keys.get(5).map(Vec::as_slice);
+                        let pfx = argv.get(5).map(Vec::as_slice).unwrap_or(b"");
                         db.sadd(rk, k(0)?)?;
+                        record_scope_owner_mock(db, pfx, rk, root_hex, k(0)?, rem)?;
                         if is_root {
-                            let pfx = argv.get(5).map(Vec::as_slice).unwrap_or(b"");
                             close_root_index_mock(db, sr, so, rk, root_hex, term_ttl, pfx)?;
                         } else {
                             index_open_or_closed_mock(db, sr, so, rk, root_hex, rem)?;
@@ -1100,6 +1128,14 @@ fn run_script(db: &mut Db, kind: ScriptKind, keys: &[Vec<u8>], argv: &[Vec<u8>])
                     }
                     since = a(2)?.clone();
                 }
+                if let (Some(_sr), Some(_rk), Some(root_hex)) =
+                    (keys.get(2), keys.get(3), argv.get(4))
+                {
+                    if !root_hex.is_empty() {
+                        let pfx = argv.get(5).map(Vec::as_slice).unwrap_or(b"");
+                        check_scope_owner_before_write_mock(db, pfx, root_hex, k(0)?)?;
+                    }
+                }
                 since.push(b'|');
                 since.extend_from_slice(&token);
                 db.set_str(k(0)?, since, None);
@@ -1108,10 +1144,11 @@ fn run_script(db: &mut Db, kind: ScriptKind, keys: &[Vec<u8>], argv: &[Vec<u8>])
                 {
                     if !root_hex.is_empty() {
                         let so = keys.get(4).map(Vec::as_slice);
+                        let pfx = argv.get(5).map(Vec::as_slice).unwrap_or(b"");
                         db.sadd(rk, k(0)?)?;
+                        record_scope_owner_mock(db, pfx, rk, root_hex, k(0)?, rem)?;
                         index_open_or_closed_mock(db, sr, so, rk, root_hex, rem)?;
                         if how == b"create" {
-                            let pfx = argv.get(5).map(Vec::as_slice).unwrap_or(b"");
                             prune_seat_runs_mock(db, sr, pfx);
                         }
                     }
@@ -1140,9 +1177,29 @@ fn run_script(db: &mut Db, kind: ScriptKind, keys: &[Vec<u8>], argv: &[Vec<u8>])
                     (keys.get(2), keys.get(3), argv.get(1))
                 {
                     if !root_hex.is_empty() {
+                        let rstate = root_state_mock(db, rk);
+                        if rstate == -2 {
+                            return Ok(Reply::Int(1));
+                        }
                         let so = keys.get(4).map(Vec::as_slice);
                         let ttl = num(2)? as u64;
                         let pfx = argv.get(3).map(Vec::as_slice).unwrap_or(b"");
+                        if rstate == -1 {
+                            validate_root_members_mock(db, rk, pfx, root_hex)?;
+                        }
+                        if let (Some(cm_key), Some(cm_val)) = (keys.get(5), argv.get(4)) {
+                            if !cm_key.is_empty()
+                                && !cm_val.is_empty()
+                                && db.get_str(cm_key)?.is_none()
+                            {
+                                let rem = (rstate > 0).then_some(rstate as u64);
+                                let meta_ttl = clamp_ttl_mock(Some(ttl), rem);
+                                if meta_ttl.is_some_and(|t| t > 0) {
+                                    db.set_str(cm_key, cm_val.clone(), meta_ttl);
+                                    db.sadd(rk, cm_key)?;
+                                }
+                            }
+                        }
                         close_root_index_mock(db, sr, so, rk, root_hex, ttl, pfx)?;
                     }
                 }
@@ -1187,23 +1244,27 @@ fn run_script(db: &mut Db, kind: ScriptKind, keys: &[Vec<u8>], argv: &[Vec<u8>])
                 if rstate != -1 {
                     return Ok(Reply::Array(vec![Reply::Int(2)]));
                 }
+                let root_hex = a(1)?;
                 let since_ms = num(2)?;
                 let has_pos = a(3)?.as_slice() == b"1";
                 let n_renews = usize::try_from(num(4)?).map_err(|_| bad())?;
                 let n_raises = usize::try_from(num(5)?).map_err(|_| bad())?;
+                let pfx = a(6)?;
                 let renew_key_start = if has_pos { 8 } else { 4 };
                 let raise_key_start = renew_key_start + n_renews;
-                let renew_tok_start = if has_pos { 11 } else { 6 };
+                let renew_tok_start = if has_pos { 12 } else { 7 };
+                let raise_since_start = renew_tok_start + n_renews;
 
                 let mut pos_next_hwm = 0i64;
                 if has_pos {
+                    check_scope_owner_before_write_mock(db, pfx, root_hex, k(4)?)?;
                     if db.get_str(k(4)?)?.is_some() {
                         return Ok(Reply::Array(vec![Reply::Int(4)]));
                     }
                     if db.get_str(k(7)?)?.is_some() {
                         return Ok(Reply::Array(vec![Reply::Int(2)]));
                     }
-                    let seq = num(8)?;
+                    let seq = num(9)?;
                     let mut cur = db.get_str(k(5)?)?.and_then(|v| int_arg(&v)).unwrap_or(-1);
                     if let Some(p) = db.get_str(k(6)?)?.filter(|p| p.len() >= 5) {
                         cur = cur.max(i64::from(u32::from_le_bytes([p[1], p[2], p[3], p[4]])));
@@ -1214,7 +1275,9 @@ fn run_script(db: &mut Db, kind: ScriptKind, keys: &[Vec<u8>], argv: &[Vec<u8>])
                     pos_next_hwm = seq;
                 }
                 for i in 0..n_renews {
-                    let cur = db.get_str(k(renew_key_start + i)?)?;
+                    let hk = k(renew_key_start + i)?;
+                    check_scope_owner_before_write_mock(db, pfx, root_hex, hk)?;
+                    let cur = db.get_str(hk)?;
                     let kept = cur
                         .as_deref()
                         .and_then(|v| v.split(|b| *b == b'|').next())
@@ -1224,17 +1287,37 @@ fn run_script(db: &mut Db, kind: ScriptKind, keys: &[Vec<u8>], argv: &[Vec<u8>])
                         return Ok(Reply::Array(vec![Reply::Int(3)]));
                     }
                 }
+                // Read and type-check every raised head before the first write.
+                let mut raise_updates: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
+                for i in 0..n_raises {
+                    let hk = k(raise_key_start + i)?;
+                    let target_bytes = a(raise_since_start + i)?;
+                    let target_num = int_arg(target_bytes).ok_or_else(bad)?;
+                    if let Some(cur) = db.get_str(hk)? {
+                        if let Some(sep) = cur.iter().position(|b| *b == b'|') {
+                            if let Some(s) = int_arg(&cur[..sep]) {
+                                if s < target_num {
+                                    let mut val = target_bytes.clone();
+                                    val.push(b'|');
+                                    val.extend_from_slice(&cur[sep + 1..]);
+                                    raise_updates.push((hk.clone(), val));
+                                }
+                            }
+                        }
+                    }
+                }
                 if has_pos {
-                    db.set_str(k(4)?, a(6)?.clone(), Some(num(7)? as u64));
+                    db.set_str(k(4)?, a(7)?.clone(), Some(num(8)? as u64));
                     db.set_str(
                         k(5)?,
                         pos_next_hwm.to_string().into_bytes(),
-                        Some(num(9)? as u64),
+                        Some(num(10)? as u64),
                     );
-                    db.set_str(k(6)?, a(10)?.clone(), None);
+                    db.set_str(k(6)?, a(11)?.clone(), None);
                     db.sadd(k(2)?, k(4)?)?;
                     db.sadd(k(2)?, k(5)?)?;
                     db.sadd(k(2)?, k(6)?)?;
+                    record_scope_owner_mock(db, pfx, k(2)?, root_hex, k(4)?, None)?;
                 }
                 for i in 0..n_renews {
                     let hk = k(renew_key_start + i)?;
@@ -1243,28 +1326,17 @@ fn run_script(db: &mut Db, kind: ScriptKind, keys: &[Vec<u8>], argv: &[Vec<u8>])
                     val.extend_from_slice(a(renew_tok_start + i)?);
                     db.set_str(hk, val, None);
                     db.sadd(k(2)?, hk)?;
+                    record_scope_owner_mock(db, pfx, k(2)?, root_hex, hk, None)?;
                 }
-                for i in 0..n_raises {
-                    let hk = k(raise_key_start + i)?;
-                    if let Some(cur) = db.get_str(hk)? {
-                        if let Some(sep) = cur.iter().position(|b| *b == b'|') {
-                            if let Some(s) = int_arg(&cur[..sep]) {
-                                if s < since_ms {
-                                    let mut val = a(2)?.clone();
-                                    val.push(b'|');
-                                    val.extend_from_slice(&cur[sep + 1..]);
-                                    db.set_str(hk, val, None);
-                                }
-                            }
-                        }
-                    }
+                for (hk, val) in raise_updates {
+                    db.set_str(&hk, val, None);
                 }
                 index_open_or_closed_mock(
                     db,
                     k(1)?,
                     keys.get(3).map(Vec::as_slice),
                     k(2)?,
-                    a(1)?,
+                    root_hex,
                     None,
                 )?;
                 Ok(Reply::Array(vec![Reply::Int(0)]))
@@ -1733,10 +1805,66 @@ fn assert_valid_member_for_root_mock(
     };
     let root_str = std::str::from_utf8(root_hex).unwrap_or("");
     if !root_str.is_empty() && inner != root_str {
-        let other_rk = format!("{pfx_str}:root_keys:{inner}").into_bytes();
-        if db.map.contains_key(&other_rk) {
-            return Err(Reply::Err("ERR member belongs to another root".into()));
+        let ow_key = format!("{pfx_str}:scope_owner:{{{inner}}}").into_bytes();
+        let ow = db.get_str(&ow_key)?;
+        if ow.as_deref() != Some(root_hex) {
+            return Err(Reply::Err("ERR member does not belong to this root".into()));
         }
+    }
+    Ok(())
+}
+
+fn check_scope_owner_before_write_mock(
+    db: &Db,
+    prefix: &[u8],
+    root_hex: &[u8],
+    key: &[u8],
+) -> Result<(), Reply> {
+    if prefix.is_empty() || root_hex.is_empty() {
+        return Ok(());
+    }
+    let pfx_str = std::str::from_utf8(prefix).unwrap_or("");
+    let Ok(ms) = std::str::from_utf8(key) else {
+        return Ok(());
+    };
+    let Some(inner) = crate::valid_run_member_scope(pfx_str, ms) else {
+        return Ok(());
+    };
+    let root_str = std::str::from_utf8(root_hex).unwrap_or("");
+    if inner != root_str {
+        let ow_key = format!("{pfx_str}:scope_owner:{{{inner}}}").into_bytes();
+        if let Some(ow) = db.get_str(&ow_key)? {
+            if ow.as_slice() != root_hex {
+                return Err(Reply::Err("ERR scope owned by another root".into()));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn record_scope_owner_mock(
+    db: &mut Db,
+    prefix: &[u8],
+    root_keys: &[u8],
+    root_hex: &[u8],
+    key: &[u8],
+    rem: Option<u64>,
+) -> Result<(), Reply> {
+    if prefix.is_empty() || root_hex.is_empty() || root_keys.is_empty() {
+        return Ok(());
+    }
+    let pfx_str = std::str::from_utf8(prefix).unwrap_or("");
+    let Ok(ms) = std::str::from_utf8(key) else {
+        return Ok(());
+    };
+    let Some(inner) = crate::valid_run_member_scope(pfx_str, ms) else {
+        return Ok(());
+    };
+    let root_str = std::str::from_utf8(root_hex).unwrap_or("");
+    if inner != root_str {
+        let ow_key = format!("{pfx_str}:scope_owner:{{{inner}}}").into_bytes();
+        db.set_str(&ow_key, root_hex.to_vec(), rem);
+        db.sadd(root_keys, &ow_key)?;
     }
     Ok(())
 }

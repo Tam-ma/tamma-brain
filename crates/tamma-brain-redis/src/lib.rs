@@ -45,9 +45,9 @@ use tamma_brain_core::{
     auth::{DeviceRegistry, ReplayStore, ERASED_SEAT_MARKER, SEAT_ERASE_GRACE_MS},
     cells::{CellRegistryStore, PinCasError, TenantCellStore},
     store::{
-        ContinueCommitOutcome, ContinueHeadRenew, ContinuePosition, IdemKey, IdemOutcome,
-        IdempotencyStore, Op, PositionWrite, RunHead, RunMark, RunPosition, StoreUnavailable,
-        DEFAULT_HIGH_WATER_TTL_MS,
+        ContinueCommitOutcome, ContinueHeadRaise, ContinueHeadRenew, ContinuePosition, IdemKey,
+        IdemOutcome, IdempotencyStore, Op, PositionWrite, RunHead, RunMark, RunPosition,
+        StoreUnavailable, DEFAULT_HIGH_WATER_TTL_MS,
     },
     util::{ct_eq, is_valid_id},
     CoreError, CoreResult,
@@ -460,6 +460,49 @@ impl RedisIdempotencyStore {
             })
     }
 
+    fn close_root_inner(
+        &self,
+        owner: tamma_brain_core::store::RunOwner<'_>,
+        cancel_meta: Option<&[u8]>,
+    ) -> Result<(), StoreUnavailable> {
+        let sh = &self.shared;
+        let (_, rev) = sh
+            .keys
+            .devices(owner.tenant, owner.seat)
+            .ok_or(StoreUnavailable)?;
+        let head = sh.keys.head(&owner.root_scope);
+        let seat_runs = sh.keys.seat_runs(owner.tenant, owner.seat);
+        let root_keys = sh.keys.root_keys(&owner.root_scope);
+        let seat_open = sh.keys.seat_open(owner.tenant, owner.seat);
+        let cancel_meta_key = cancel_meta.map(|_| sh.keys.cancel_meta(&owner.root_scope));
+        let root_hex = hex::encode(owner.root_scope);
+        sh.pool
+            .with_conn(|c| {
+                let mut inv = sh.root_close.prepare_invoke();
+                inv.key(&head)
+                    .key(&rev)
+                    .key(&seat_runs)
+                    .key(&root_keys)
+                    .key(&seat_open);
+                if let Some(ref cmk) = cancel_meta_key {
+                    inv.key(cmk);
+                }
+                inv.arg(ERASED_SEAT_MARKER)
+                    .arg(&root_hex)
+                    .arg(self.terminal_ttl_ms)
+                    .arg(sh.keys.prefix());
+                if let Some(cm) = cancel_meta {
+                    inv.arg(cm);
+                }
+                inv.invoke::<i64>(c)
+            })
+            .map(|_| ())
+            .map_err(|e| {
+                log_err("idempotency.close_root", &e);
+                StoreUnavailable
+            })
+    }
+
     /// Returns `Ok(true)` if `CLIENT LIST` on the same connection as `CLIENT ID`
     /// returns exactly one well-formed client entry whose numeric `id=` matches
     /// this connection's `CLIENT ID`, `Ok(false)` if another client is connected,
@@ -497,6 +540,10 @@ impl RedisIdempotencyStore {
                     return Err(StoreUnavailable);
                 };
                 if k == "id" {
+                    if line_id.is_some() {
+                        log_err("idempotency.client_list.unreadable", &protocol_error());
+                        return Err(StoreUnavailable);
+                    }
                     let Some(n) = v.parse::<u64>().ok().filter(|n| n.to_string() == v) else {
                         log_err("idempotency.client_list.unreadable", &protocol_error());
                         return Err(StoreUnavailable);
@@ -533,6 +580,8 @@ impl RedisIdempotencyStore {
         let p_pos = format!("{prefix}:pos:");
         let p_hwm = format!("{prefix}:hwm:");
         let p_idem = format!("{prefix}:idem:");
+        let p_cancel_meta = format!("{prefix}:cancel_meta:");
+        let p_scope_owner = format!("{prefix}:scope_owner:");
         let p_seat_runs = format!("{prefix}:seat_runs:");
         let p_seat_open = format!("{prefix}:seat_open:");
         let p_root_keys = format!("{prefix}:root_keys:");
@@ -595,6 +644,20 @@ impl RedisIdempotencyStore {
                 } else if let Some(rest) = k.strip_prefix(&p_idem) {
                     if is_exact_idem_suffix(rest) {
                         report.idem += 1;
+                        true
+                    } else {
+                        false
+                    }
+                } else if let Some(rest) = k.strip_prefix(&p_cancel_meta) {
+                    if is_braced_hex(rest, 32) {
+                        report.cancel_meta += 1;
+                        true
+                    } else {
+                        false
+                    }
+                } else if let Some(rest) = k.strip_prefix(&p_scope_owner) {
+                    if is_braced_hex(rest, 32) {
+                        report.scope_owner += 1;
                         true
                     } else {
                         false
@@ -919,35 +982,28 @@ impl IdempotencyStore for RedisIdempotencyStore {
         owner: tamma_brain_core::store::RunOwner<'_>,
         _now_ms: u64,
     ) -> Result<(), StoreUnavailable> {
-        let sh = &self.shared;
-        let (_, rev) = sh
-            .keys
-            .devices(owner.tenant, owner.seat)
-            .ok_or(StoreUnavailable)?;
-        let head = sh.keys.head(&owner.root_scope);
-        let seat_runs = sh.keys.seat_runs(owner.tenant, owner.seat);
-        let root_keys = sh.keys.root_keys(&owner.root_scope);
-        let seat_open = sh.keys.seat_open(owner.tenant, owner.seat);
-        let root_hex = hex::encode(owner.root_scope);
-        sh.pool
-            .with_conn(|c| {
-                sh.root_close
-                    .key(&head)
-                    .key(&rev)
-                    .key(&seat_runs)
-                    .key(&root_keys)
-                    .key(&seat_open)
-                    .arg(ERASED_SEAT_MARKER)
-                    .arg(&root_hex)
-                    .arg(self.terminal_ttl_ms)
-                    .arg(sh.keys.prefix())
-                    .invoke::<i64>(c)
-            })
-            .map(|_| ())
+        self.close_root_inner(owner, None)
+    }
+
+    fn cancel_meta(&self, scope: &[u8; 16]) -> Result<Option<Arc<[u8]>>, StoreUnavailable> {
+        let key = self.shared.keys.cancel_meta(scope);
+        self.shared
+            .pool
+            .with_conn(|c| redis::cmd("GET").arg(&key).query::<Option<Vec<u8>>>(c))
+            .map(|r| r.map(Arc::from))
             .map_err(|e| {
-                log_err("idempotency.close_root", &e);
+                log_err("idempotency.cancel_meta", &e);
                 StoreUnavailable
             })
+    }
+
+    fn close_root_with_cancel_meta(
+        &self,
+        owner: tamma_brain_core::store::RunOwner<'_>,
+        meta: Arc<[u8]>,
+        _now_ms: u64,
+    ) -> Result<(), StoreUnavailable> {
+        self.close_root_inner(owner, Some(&meta))
     }
 
     fn erase_seat_runs(
@@ -1036,7 +1092,7 @@ impl IdempotencyStore for RedisIdempotencyStore {
                     return Err(StoreUnavailable);
                 }
                 let mut valid_members: Vec<String> = Vec::with_capacity(members.len());
-                let mut other_roots_to_check: Vec<String> = Vec::new();
+                let mut scope_owners_to_check: Vec<String> = Vec::new();
                 for m in members {
                     if m == "__closed" {
                         continue;
@@ -1049,19 +1105,19 @@ impl IdempotencyStore for RedisIdempotencyStore {
                         return Err(StoreUnavailable);
                     };
                     if inner != root_hex.as_str() {
-                        other_roots_to_check.push(format!("{rk_prefix}{inner}"));
+                        scope_owners_to_check.push(format!("{prefix}:scope_owner:{{{inner}}}"));
                     }
                     valid_members.push(m);
                 }
                 if valid_members.len() > DEL_BATCH {
-                    // Validate non-root scopes before any chunked DEL runs.
-                    if !other_roots_to_check.is_empty() {
-                        let exists: Vec<i64> = sh
+                    // Validate non-root scopes' owning root before any chunked DEL runs.
+                    if !scope_owners_to_check.is_empty() {
+                        let owners: Vec<Option<String>> = sh
                             .pool
                             .with_conn(|c| {
                                 let mut pipe = redis::pipe();
-                                for other_rk in &other_roots_to_check {
-                                    pipe.cmd("EXISTS").arg(other_rk);
+                                for ow_key in &scope_owners_to_check {
+                                    pipe.cmd("GET").arg(ow_key);
                                 }
                                 pipe.query(c)
                             })
@@ -1069,7 +1125,10 @@ impl IdempotencyStore for RedisIdempotencyStore {
                                 log_err("idempotency.erase_seat_runs.check_member_owner", &e);
                                 StoreUnavailable
                             })?;
-                        if exists.into_iter().any(|e| e > 0) {
+                        if owners
+                            .iter()
+                            .any(|o| o.as_deref() != Some(root_hex.as_str()))
+                        {
                             log_err(
                                 "idempotency.erase_seat_runs.invalid_member",
                                 &protocol_error(),
@@ -1077,6 +1136,10 @@ impl IdempotencyStore for RedisIdempotencyStore {
                             return Err(StoreUnavailable);
                         }
                     }
+                    // Keep `scope_owner` keys in the final ERASE_ROOT call so retries
+                    // after a partial chunked DEL still verify ownership.
+                    let ow_prefix = format!("{prefix}:scope_owner:");
+                    valid_members.sort_by_key(|k| usize::from(!k.starts_with(&ow_prefix)));
                     let tail = valid_members.split_off(DEL_BATCH);
                     for extra in tail.chunks(DEL_BATCH) {
                         let n: i64 = sh
@@ -1116,7 +1179,7 @@ impl IdempotencyStore for RedisIdempotencyStore {
         since_ms: u64,
         position: Option<ContinuePosition<'_>>,
         renews: &[ContinueHeadRenew<'_>],
-        raises: &[[u8; 16]],
+        raises: &[ContinueHeadRaise],
         _now_ms: u64,
     ) -> Result<ContinueCommitOutcome, StoreUnavailable> {
         let sh = &self.shared;
@@ -1129,7 +1192,7 @@ impl IdempotencyStore for RedisIdempotencyStore {
         let seat_open = sh.keys.seat_open(owner.tenant, owner.seat);
         let root_hex = hex::encode(owner.root_scope);
         let renew_keys: Vec<String> = renews.iter().map(|r| sh.keys.head(&r.scope)).collect();
-        let raise_keys: Vec<String> = raises.iter().map(|sc| sh.keys.head(sc)).collect();
+        let raise_keys: Vec<String> = raises.iter().map(|r| sh.keys.head(&r.scope)).collect();
         let pos_payload = position.as_ref().map(|p| {
             let mut val = Vec::with_capacity(FP_LEN + p.body.len());
             val.extend_from_slice(&p.fingerprint);
@@ -1164,7 +1227,8 @@ impl IdempotencyStore for RedisIdempotencyStore {
                 .arg(since_ms)
                 .arg(if pos_payload.is_some() { "1" } else { "0" })
                 .arg(renews.len())
-                .arg(raises.len());
+                .arg(raises.len())
+                .arg(sh.keys.prefix());
             if let Some((_, _, _, _, ref val, step_seq, ref pos_bytes)) = pos_payload {
                 inv.arg(&val[..])
                     .arg(self.ttl_ms)
@@ -1174,6 +1238,9 @@ impl IdempotencyStore for RedisIdempotencyStore {
             }
             for r in renews {
                 inv.arg(r.token);
+            }
+            for r in raises {
+                inv.arg(r.since_ms);
             }
             inv.invoke::<Value>(c)
                 .and_then(|v| status_reply(v).ok_or_else(protocol_error))
@@ -1251,6 +1318,12 @@ pub(crate) fn valid_run_member_scope<'a>(prefix: &str, key: &'a str) -> Option<&
     if let Some(s) = rest.strip_prefix("hwm:") {
         return braced_hex_inner(s, 32);
     }
+    if let Some(s) = rest.strip_prefix("cancel_meta:") {
+        return braced_hex_inner(s, 32);
+    }
+    if let Some(s) = rest.strip_prefix("scope_owner:") {
+        return braced_hex_inner(s, 32);
+    }
     if let Some(s) = rest.strip_prefix("idem:") {
         return exact_idem_scope(s);
     }
@@ -1266,6 +1339,8 @@ pub struct RunKeyClearReport {
     pub pos: usize,
     pub hwm: usize,
     pub idem: usize,
+    pub cancel_meta: usize,
+    pub scope_owner: usize,
     pub seat_runs: usize,
     pub seat_open: usize,
     pub root_keys: usize,
@@ -1279,6 +1354,8 @@ impl RunKeyClearReport {
             + self.pos
             + self.hwm
             + self.idem
+            + self.cancel_meta
+            + self.scope_owner
             + self.seat_runs
             + self.seat_open
             + self.root_keys

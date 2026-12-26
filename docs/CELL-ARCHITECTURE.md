@@ -1339,18 +1339,20 @@ On the gateway it:
   the caller retries. Writes check the seat's erased marker atomically in the
   same script (including run writes, tenant pin placement, GitHub queue pushes,
   repo bindings, and installation links) so an in-flight request cannot recreate
-  entries after erasure. This release requires an empty gateway store or no open
+  entries after erasure. This release requires an empty gateway store and no open
   runs at the change-over; run entries from earlier versions are not migrated.
   The one-time cutover uses the offline `tamma-brain-server clear-run-keys --delete`
   command: stop the gateway first, run `clear-run-keys --delete` (which verifies
   via `CLIENT ID` and `CLIENT LIST` on the same connection that no other Redis
   client is connected and exits non-zero unless the remaining count is zero),
   verify the count is zero, then start the gateway. Running old and new gateway
-  versions side by side is not supported. If a root index ever contains an
-  unexpected member, a key belonging to another root, a wrong key type, or an
-  open root in `seat_open` whose `root_keys` set is missing, root close and seat
-  erasure fail closed (`503`), keep the affected root in the seat index,
-  increment `tamma_brain_seat_erases_failed_total` on erasure, and log
+  versions side by side is not supported. Closing a root whose `root_keys` index
+  is absent or already expired is a no-op (it never creates an index). If a root
+  index ever contains an unexpected member, a key whose scope does not belong to
+  that root, or a wrong key type, root close and seat erasure fail closed (`503`);
+  likewise, if seat erasure encounters an open root in `seat_open` whose
+  `root_keys` set is missing, it fails closed (`503`), keeps the root in the seat
+  index, increments `tamma_brain_seat_erases_failed_total`, and logs
   `idempotency.erase_seat_runs.invalid_member`,
   `idempotency.erase_seat_runs.missing_open_root_keys`, or
   `idempotency.close_root` (without tenant, seat, or run ids); an operator

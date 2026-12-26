@@ -1380,30 +1380,46 @@ async fn confirmed_cell_finished_closes_root_while_unknown_instance_never_does()
     let c = h.client("tenant-h2", "seat-h2").await;
 
     // 1. UnknownInstance NEVER closes the root on next_step, respond, continue, or cancel.
+    // Check both key existence AND pttl == None (distinguishing PTTL -1 persistent from -2 deleted).
     let s1 = c.start_v2("sample-main").await;
     assert_eq!(s1.status, StatusCode::OK);
     let rid1 = run_id_of(&s1);
     let rk1 = format!("tamma:brain:v1:root_keys:{}", hex::encode(scope_of(&rid1)));
+    let assert_root_open_persistent = |label: &str| {
+        assert!(
+            mock.key_names().contains(&rk1),
+            "{label}: root_keys must still exist (not deleted / PTTL -2)"
+        );
+        assert!(
+            mock.pttl(&rk1).is_none(),
+            "{label}: UnknownInstance must NEVER set a TTL on root_keys (must stay PTTL -1)"
+        );
+    };
     pools.desktop.fail_next_with_error(404, "unknown_instance");
     let r1_next = c
         .next(&s1.body["run_token"], 1, "plan", receipt(&["plan"]))
         .await;
     assert_eq!(r1_next.status, StatusCode::NOT_FOUND, "{}", r1_next.body);
     assert_eq!(r1_next.body["code"], "unknown_instance");
-    assert!(
-        mock.pttl(&rk1).is_none(),
-        "next_step UnknownInstance must NEVER close root"
-    );
+    assert_root_open_persistent("next_step");
+
+    pools.desktop.fail_next_with_error(404, "unknown_instance");
+    let r1_resp = c
+        .post(
+            "/v1/workflows/respond",
+            json!({"run_token": s1.body["run_token"], "resume_state": "interrupted"}),
+        )
+        .await;
+    assert_eq!(r1_resp.status, StatusCode::NOT_FOUND, "{}", r1_resp.body);
+    assert_eq!(r1_resp.body["code"], "unknown_instance");
+    assert_root_open_persistent("respond");
 
     pools.desktop.fail_next_with_error(404, "unknown_instance");
     let r1_cont = c
         .post("/v1/workflows/continue", json!({"run_id": rid1}))
         .await;
     assert_eq!(r1_cont.status, StatusCode::NOT_FOUND, "{}", r1_cont.body);
-    assert!(
-        mock.pttl(&rk1).is_none(),
-        "continue UnknownInstance must NEVER close root"
-    );
+    assert_root_open_persistent("continue");
 
     pools.desktop.fail_next_with_error(404, "unknown_instance");
     let r1_can = c
@@ -1413,10 +1429,7 @@ async fn confirmed_cell_finished_closes_root_while_unknown_instance_never_does()
         )
         .await;
     assert_eq!(r1_can.status, StatusCode::NOT_FOUND, "{}", r1_can.body);
-    assert!(
-        mock.pttl(&rk1).is_none(),
-        "cancel UnknownInstance must NEVER close root"
-    );
+    assert_root_open_persistent("cancel");
 
     // 2. Explicit InstanceFinished on cancel closes root (and returns 503 on store error).
     let s2 = c.start_v2("sample-main").await;
@@ -1455,8 +1468,9 @@ async fn confirmed_cell_finished_closes_root_while_unknown_instance_never_does()
         "cancel InstanceFinished must close root"
     );
 
-    // 3. events returning 409 instance_finished closes root, and a failed
-    // follow-up after next_step InstanceFinished does not undo the close.
+    // 3. events (409 instance_finished AND run.finished event), evaluate, and
+    // orc_decide all close the root; a failed follow-up after next_step
+    // InstanceFinished does not undo the close.
     let s3 = c.start_v2("sample-main").await;
     assert_eq!(s3.status, StatusCode::OK);
     let rk3 = format!(
@@ -1474,6 +1488,82 @@ async fn confirmed_cell_finished_closes_root_while_unknown_instance_never_does()
     assert!(
         mock.pttl(&rk3).is_some(),
         "events InstanceFinished must close root"
+    );
+
+    let s3b = c.start_v2("sample-main").await;
+    assert_eq!(s3b.status, StatusCode::OK);
+    let rid3b = run_id_of(&s3b);
+    let rk3b = format!("tamma:brain:v1:root_keys:{}", hex::encode(scope_of(&rid3b)));
+    pools.desktop.fail_next_with_body(
+        200,
+        json!({
+            "protocol_version": "v2",
+            "run_id": rid3b,
+            "workflow_version": "1",
+            "events": [{
+                "seq": 1,
+                "at_ms": h.now(),
+                "kind": "run.finished",
+                "outcome": "succeeded"
+            }]
+        }),
+    );
+    let ev_fin = c
+        .post(
+            "/v1/workflows/events",
+            json!({"run_token": s3b.body["run_token"]}),
+        )
+        .await;
+    assert_eq!(ev_fin.status, StatusCode::OK, "{}", ev_fin.body);
+    assert!(
+        mock.pttl(&rk3b).is_some(),
+        "events returning run.finished must close root"
+    );
+
+    let s3c = c.start_v2("sample-main").await;
+    assert_eq!(s3c.status, StatusCode::OK);
+    let rk3c = format!(
+        "tamma:brain:v1:root_keys:{}",
+        hex::encode(scope_of(&run_id_of(&s3c)))
+    );
+    pools.desktop.fail_next_with_error(409, "instance_finished");
+    let eval_fin = c
+        .post(
+            "/v1/workflows/evaluate",
+            json!({
+                "run_token": s3c.body["run_token"],
+                "kind": "ambiguity",
+                "autonomy": "supervised"
+            }),
+        )
+        .await;
+    assert_eq!(eval_fin.status, StatusCode::CONFLICT, "{}", eval_fin.body);
+    assert!(
+        mock.pttl(&rk3c).is_some(),
+        "evaluate InstanceFinished must close root"
+    );
+
+    let s3d = c.start_v2("sample-main").await;
+    assert_eq!(s3d.status, StatusCode::OK);
+    let rk3d = format!(
+        "tamma:brain:v1:root_keys:{}",
+        hex::encode(scope_of(&run_id_of(&s3d)))
+    );
+    pools.desktop.fail_next_with_error(409, "instance_finished");
+    let orc_fin = c
+        .post(
+            "/v1/orc/decide",
+            json!({
+                "run_token": s3d.body["run_token"],
+                "providers": [],
+                "budget": "standard"
+            }),
+        )
+        .await;
+    assert_eq!(orc_fin.status, StatusCode::CONFLICT, "{}", orc_fin.body);
+    assert!(
+        mock.pttl(&rk3d).is_some(),
+        "orc_decide InstanceFinished must close root"
     );
 
     let s4 = c.start_v2("sample-main").await;
@@ -1578,7 +1668,8 @@ async fn cancel_open_run_repeat_preserves_outcome_and_actions_on_v1_and_v2_and_r
         );
     }
 
-    // 2. Child run id on /v1/workflows/open/cancel (root-only route) is refused.
+    // 2. Child run id on /v1/workflows/open/cancel (root-only route) is refused
+    // BEFORE contacting any cell (injecting 500 on the cell proves 0 cell calls).
     let fan = c.start_v2("fanout-review").await;
     assert_eq!(fan.status, StatusCode::OK);
     let mut cur = Cursor::from_start(&fan);
@@ -1587,16 +1678,425 @@ async fn cancel_open_run_repeat_preserves_outcome_and_actions_on_v1_and_v2_and_r
     let child_id = spawned.body["decision"]["body"]["children"][0]["child_run_id"]
         .as_str()
         .expect("child_run_id");
+    pools.desktop.fail_next_with(500);
     let child_cancel = c
         .post("/v1/workflows/open/cancel", json!({"run_id": child_id}))
         .await;
     assert_eq!(
         child_cancel.status,
         StatusCode::NOT_FOUND,
-        "child run id on root-only open/cancel must be refused: {}",
+        "child run id on root-only open/cancel must be refused without calling cell: {}",
         child_cancel.body
     );
     assert_eq!(child_cancel.body["code"], "unknown_instance");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn erased_seat_between_auth_and_placement_refuses_start_and_catalog_without_pin() {
+    use tamma_brain_core::auth::AuthContext;
+    use tamma_brain_protocol::StartRunRequest;
+    for use_redis in [false, true] {
+        let mock = use_redis.then(|| MockRedis::start().expect("mock"));
+        let pools = cell::Pools::start();
+        let stores = mock
+            .as_ref()
+            .map(|m| redis_stores(&m.url(), DEFAULT_TERMINAL_TTL_MS));
+        if !use_redis {
+            let dev = Arc::new(InMemoryDeviceRegistry::new(4));
+            let pins = Arc::new(
+                tamma_brain_core::cells::InMemoryTenantCellStore::new().with_devices(dev.clone()),
+            );
+            let dir = Arc::new(tamma_brain_core::cells::CellDirectory::new(pins));
+            pools.join(&dir);
+            dev.erase_seat("t-m1-mem", "s-m1-mem", 1_000)
+                .expect("erase");
+            assert!(matches!(
+                dir.assign_tenant_for_seat(CellPool::Desktop, "t-m1-mem", "s-m1-mem"),
+                Err(tamma_brain_core::CoreError::Unauthorized(_))
+            ));
+            assert_eq!(dir.pinned_cell(CellPool::Desktop, "t-m1-mem"), None);
+            continue;
+        }
+        let s = stores.expect("redis");
+        let cells = Arc::new(tamma_brain_core::cells::CellDirectory::with_registry(
+            s.pins.clone(),
+            s.cells.clone(),
+        ));
+        cells.sync_from_registry().expect("sync");
+        let h = Harness::with(Options {
+            redis: Some(s),
+            cells,
+            pools: Some(pools.clone()),
+            ..Options::default()
+        });
+        // Erase the seat BEFORE calling backend.start and backend.catalog with
+        // an already-authenticated AuthContext (simulating erase between auth
+        // and tenant placement).
+        h.state
+            .auth
+            .devices
+            .erase_seat("t-m1-red", "s-m1-red", h.now())
+            .expect("erase");
+        let ctx = AuthContext {
+            tenant_id: "t-m1-red".into(),
+            seat_id: "s-m1-red".into(),
+            device_id: "dev-1".into(),
+            seat_tier: SeatTier::Pro,
+            pool: CellPool::Desktop,
+            test_seat: false,
+        };
+        let start_req = StartRunRequest {
+            workflow_id: "sample-main".into(),
+            issue: serde_json::from_value(issue()).expect("issue"),
+            protocol_version: Some("v2".into()),
+            capabilities: Some(vec!["optional_max_turns".into()]),
+            run_context: None,
+            inputs: None,
+            measured_failure: None,
+            client_request_id: None,
+        };
+        let start_res = h.state.backend.start(&ctx, &start_req, h.now()).await;
+        assert!(
+            matches!(start_res, Err(tamma_brain_core::CoreError::Unauthorized(_))),
+            "start for erased seat must return Unauthorized, got {start_res:?}"
+        );
+        let cat_res = h.state.backend.catalog(&ctx, &start_req, h.now()).await;
+        assert!(
+            matches!(cat_res, Err(tamma_brain_core::CoreError::Unauthorized(_))),
+            "catalog for erased seat must return Unauthorized, got {cat_res:?}"
+        );
+        assert_eq!(
+            h.state.cells.pinned_cell(CellPool::Desktop, "t-m1-red"),
+            None,
+            "neither start nor catalog may create a tenant pin for an erased seat"
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cancel_by_id_race_with_step_and_token_cancel_preserves_actions_and_erases() {
+    let mock = MockRedis::start().expect("mock");
+    let pools = cell::Pools::start();
+    let h = Harness::with(Options {
+        redis: Some(redis_stores(&mock.url(), DEFAULT_TERMINAL_TTL_MS)),
+        pools: Some(pools.clone()),
+        ..Options::default()
+    });
+    let c = h.client("tenant-m34", "seat-m34").await;
+
+    // 1. Cancel-by-id finishes, then a racing next-step gets a valid 200 JSON
+    // answer (no 500 in deliver) because `term` stays pure JSON.
+    let s1 = c.start_v2("sample-main").await;
+    assert_eq!(s1.status, StatusCode::OK);
+    let rid1 = run_id_of(&s1);
+    let scope1 = scope_of(&rid1);
+    let tok1 = s1.body["run_token"].clone();
+    let can1 = c
+        .post("/v1/workflows/open/cancel", json!({"run_id": rid1}))
+        .await;
+    assert_eq!(can1.status, StatusCode::OK, "{}", can1.body);
+    let racing_step = c.next(&tok1, 1, "plan", receipt(&["plan"])).await;
+    assert_eq!(
+        racing_step.status,
+        StatusCode::OK,
+        "racing step after cancel-by-id must not 500: {}",
+        racing_step.body
+    );
+    assert_eq!(racing_step.body["decision"]["kind"], "halt");
+    assert_eq!(racing_step.body["decision"]["body"]["code"], "cancelled");
+
+    // 2. Token cancel wins the proof while cancel-by-id gets the cell's action
+    // lists -> first AND repeated cancel-by-id both return done_actions and
+    // open_actions, and seat erase removes cancel_meta.
+    let s2 = c.start_v2("sample-main").await;
+    assert_eq!(s2.status, StatusCode::OK);
+    let rid2 = run_id_of(&s2);
+    let scope2 = scope_of(&rid2);
+    let tok2 = s2.body["run_token"].as_str().expect("token").to_string();
+
+    let tok_can = c
+        .post("/v1/workflows/cancel", json!({"run_token": tok2}))
+        .await;
+    assert_eq!(tok_can.status, StatusCode::OK, "{}", tok_can.body);
+    assert!(h.state.idem.terminal(&scope2).expect("term").is_some());
+    assert_eq!(h.state.idem.cancel_meta(&scope2), Ok(None));
+
+    // Persist cancel_meta onto the already-closed root (as when cancel-by-id
+    // returns from the cell after token cancel won the proof).
+    let meta = json!({
+        "outcome": "cancelled",
+        "done_actions": ["push"],
+        "open_actions": ["merge_pull_request"]
+    });
+    h.state
+        .idem
+        .close_root_with_cancel_meta(
+            RunOwner {
+                tenant: "tenant-m34",
+                seat: "seat-m34",
+                root_scope: scope2,
+                is_root: true,
+            },
+            Arc::from(serde_json::to_vec(&meta).expect("json")),
+            h.now(),
+        )
+        .expect("write cancel_meta after token cancel won");
+
+    let rep1 = c
+        .post("/v1/workflows/open/cancel", json!({"run_id": rid2}))
+        .await;
+    assert_eq!(rep1.status, StatusCode::OK, "{}", rep1.body);
+    assert_eq!(rep1.body["outcome"], "cancelled");
+    assert_eq!(rep1.body["done_actions"], json!(["push"]));
+    assert_eq!(rep1.body["open_actions"], json!(["merge_pull_request"]));
+
+    // Erase removes cancel_meta and scope_owner keys for both runs.
+    let erased = h
+        .admin(
+            Method::POST,
+            "/v1/seats/erase",
+            Some(json!({"tenant_id": "tenant-m34", "seat_id": "seat-m34"})),
+        )
+        .await;
+    assert_eq!(erased.status, StatusCode::OK, "{}", erased.body);
+    assert_eq!(h.state.idem.cancel_meta(&scope1), Ok(None));
+    assert_eq!(h.state.idem.cancel_meta(&scope2), Ok(None));
+    assert!(
+        !mock
+            .key_names()
+            .iter()
+            .any(|k| k.contains(":cancel_meta:") || k.contains(":scope_owner:")),
+        "erase must remove cancel_meta and scope_owner keys: {:?}",
+        mock.key_names()
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn resume_at_wait_terminal_without_ended_by_cell_closes_root_without_second_proof() {
+    let mock = MockRedis::start().expect("mock");
+    let pools = cell::Pools::start();
+    let h = Harness::with(Options {
+        redis: Some(redis_stores(&mock.url(), DEFAULT_TERMINAL_TTL_MS)),
+        pools: Some(pools.clone()),
+        ..Options::default()
+    });
+    let c = h.client("tenant-m5", "seat-m5").await;
+    let start = c
+        .post(
+            "/v1/workflows/start",
+            json!({
+                "workflow_id": "desktop-requirements",
+                "issue": issue(),
+                "protocol_version": "v2",
+                "run_context": {
+                    "device_id": c.device_id,
+                    "thread_id": "thr-m5",
+                    "project_id": "proj-m5",
+                    "origin": "chat",
+                },
+            }),
+        )
+        .await;
+    assert_eq!(start.status, StatusCode::OK, "{}", start.body);
+    let rid = run_id_of(&start);
+    let scope = scope_of(&rid);
+    let rk = format!("tamma:brain:v1:root_keys:{}", hex::encode(scope));
+    let mut cur = Cursor::from_start(&start);
+    let mut r = receipt(&["plan"]);
+    r["requirements"] = json!({"verdict": "clarify"});
+    let (d, wait_resp) = cur.step(&c, r).await;
+    assert_eq!(d, "await_human", "{}", wait_resp.body);
+    let wait_tok = cur.run_token.as_str().expect("token");
+    let claims = h
+        .state
+        .engine
+        .tokens()
+        .open_unchecked_expiry(wait_tok)
+        .expect("open");
+    let inst = claims
+        .cell
+        .as_ref()
+        .expect("cursor")
+        .elsa_instance_id
+        .clone();
+
+    // Cell returns a terminal directive WITHOUT `ended_by_cell` (e.g. an answer
+    // ended the run in the cell, but its reply never committed to the gateway).
+    pools.desktop.fail_next_with_body(
+        200,
+        json!({
+            "elsa_instance_id": inst,
+            "bookmark_token": format!("done:{inst}"),
+            "workflow_version": claims.workflow_version,
+            "pack_version": claims.pack_version,
+            "decision": {
+                "kind": "escalate",
+                "body": {
+                    "stage_id": "plan",
+                    "reason_code": "user_aborted",
+                    "message": "stopped"
+                }
+            }
+        }),
+    );
+    let res = c
+        .post(
+            "/v1/workflows/respond",
+            json!({"run_token": wait_tok, "resume_state": "interrupted"}),
+        )
+        .await;
+    assert_eq!(res.status, StatusCode::CONFLICT, "{}", res.body);
+    assert_eq!(h.state.idem.terminal(&scope), Ok(None));
+    assert!(
+        mock.pttl(&rk).is_some(),
+        "terminal directive at human wait without ended_by_cell must close the root"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn continue_with_clock_set_back_raises_child_and_grandchild_heads() {
+    let mock = MockRedis::start().expect("mock");
+    let pools = cell::Pools::start();
+    let h = Harness::with(Options {
+        redis: Some(redis_stores(&mock.url(), DEFAULT_TERMINAL_TTL_MS)),
+        pools: Some(pools.clone()),
+        ..Options::default()
+    });
+    let c = h.client("tenant-m2", "seat-m2").await;
+    let start = c.start_v2("subflow-parent").await;
+    assert_eq!(start.status, StatusCode::OK);
+    let parent_id = run_id_of(&start);
+    let parent_scope = scope_of(&parent_id);
+    let mut cur = Cursor::from_start(&start);
+    let (d, spawned) = cur.step(&c, receipt(&["plan"])).await;
+    assert_eq!(d, "spawn_sub_workflows", "{}", spawned.body);
+    let child_id = spawned.body["decision"]["body"]["children"][0]["child_run_id"]
+        .as_str()
+        .expect("child_run_id")
+        .to_string();
+    let child_tok = spawned.body["decision"]["body"]["children"][0]["child_run_token"]
+        .as_str()
+        .expect("child_run_token")
+        .to_string();
+    let child_scope = scope_of(&child_id);
+    let mut child_claims = h
+        .state
+        .engine
+        .tokens()
+        .open_unchecked_expiry(&child_tok)
+        .expect("open child");
+
+    // Seed a grandchild waiting under the child with a future `since_ms`
+    // (simulating the gateway clock being set back after the grandchild continued).
+    let grand_id = Uuid::new_v4();
+    let grand_scope = *grand_id.as_bytes();
+    let future_since = h.now() + 60_000;
+    let mut grand_claims = child_claims.clone();
+    grand_claims.run_id = grand_id;
+    grand_claims.parent_run_id = Some(Uuid::parse_str(&child_id).expect("uuid"));
+    grand_claims.root_run_id = Some(Uuid::parse_str(&parent_id).expect("uuid"));
+    grand_claims.depth = 2;
+    grand_claims.continued_at_ms = future_since;
+    let grand_old_tok = h.state.engine.tokens().seal(&grand_claims).expect("seal");
+
+    child_claims.pending_children = vec![grand_id];
+    child_claims.continued_at_ms = 0;
+    let child_with_grand_tok = h.state.engine.tokens().seal(&child_claims).expect("seal");
+    let child_owner = RunOwner {
+        tenant: "tenant-m2",
+        seat: "seat-m2",
+        root_scope: parent_scope,
+        is_root: false,
+    };
+    assert_eq!(
+        h.state
+            .idem
+            .head_note_for_seat(&child_scope, &child_with_grand_tok, 0, child_owner),
+        Ok(true)
+    );
+    assert_eq!(
+        h.state
+            .idem
+            .head_renew_for_seat(&grand_scope, &grand_old_tok, future_since, child_owner),
+        Ok(true)
+    );
+
+    let parent_head_tok = h
+        .state
+        .idem
+        .head(&parent_scope)
+        .expect("head")
+        .expect("some")
+        .token;
+    let parent_claims = h
+        .state
+        .engine
+        .tokens()
+        .open_unchecked_expiry(&parent_head_tok)
+        .expect("open parent");
+    let parent_cursor = parent_claims.cell.as_ref().expect("cursor");
+    pools.desktop.fail_next_with_body(
+        200,
+        json!({
+            "elsa_instance_id": parent_cursor.elsa_instance_id,
+            "bookmark_token": parent_cursor.bookmark_token,
+            "workflow_version": parent_claims.workflow_version,
+            "pack_version": parent_claims.pack_version,
+            "decision": {
+                "kind": "spawn_sub_workflows",
+                "body": {
+                    "stage_id": parent_cursor.stage_id,
+                    "await_all": true,
+                    "children": [],
+                    "child_states": [{
+                        "child_run_id": child_claims.cell.as_ref().expect("c").elsa_instance_id,
+                        "state": "running"
+                    }]
+                }
+            }
+        }),
+    );
+
+    let cont = c
+        .post("/v1/workflows/continue", json!({"run_id": parent_id}))
+        .await;
+    assert_eq!(cont.status, StatusCode::OK, "{}", cont.body);
+    assert_eq!(cont.body["outcome"], "continued");
+
+    let grand_head = h
+        .state
+        .idem
+        .head(&grand_scope)
+        .expect("grand head")
+        .expect("some");
+    assert!(
+        grand_head.since_ms > future_since,
+        "grandchild head since_ms ({}) must be raised past its prior future_since ({future_since})",
+        grand_head.since_ms
+    );
+    let old_child_req = c
+        .next(&json!(child_tok), 1, "review", receipt(&["review"]))
+        .await;
+    assert_eq!(
+        old_child_req.status,
+        StatusCode::CONFLICT,
+        "old child token must be refused: {}",
+        old_child_req.body
+    );
+    assert_eq!(old_child_req.body["code"], "conflict");
+    assert_eq!(old_child_req.body["reason"], "token_replaced");
+
+    let old_grand_req = c
+        .next(&json!(grand_old_tok), 1, "review", receipt(&["review"]))
+        .await;
+    assert_eq!(
+        old_grand_req.status,
+        StatusCode::CONFLICT,
+        "old grandchild token must be refused: {}",
+        old_grand_req.body
+    );
+    assert_eq!(old_grand_req.body["code"], "conflict");
+    assert_eq!(old_grand_req.body["reason"], "token_replaced");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

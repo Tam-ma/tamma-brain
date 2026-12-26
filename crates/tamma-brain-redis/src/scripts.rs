@@ -84,7 +84,8 @@ local function valid_run_member_scope_lua(prefix, key)
   local rest = string.sub(key, #pfx + 1)
   local kind, tail = string.match(rest, '^([^:]+):(.*)$')
   if not kind then return nil end
-  if kind == 'head' or kind == 'term' or kind == 'pos' or kind == 'hwm' then
+  if kind == 'head' or kind == 'term' or kind == 'pos' or kind == 'hwm'
+     or kind == 'cancel_meta' or kind == 'scope_owner' then
     local inner = string.match(tail, '^{(.*)}$')
     if is_hex32(inner) then return inner end
     return nil
@@ -106,9 +107,37 @@ local function assert_valid_member_for_root(prefix, root_hex, key)
     error('ERR foreign member in root_keys')
   end
   if prefix and prefix ~= '' and root_hex and root_hex ~= '' and inner ~= '' and inner ~= root_hex then
-    if redis.call('EXISTS', prefix .. ':root_keys:' .. inner) == 1 then
-      error('ERR member belongs to another root')
+    local ow = redis.call('GET', prefix .. ':scope_owner:{' .. inner .. '}')
+    if ow ~= root_hex then
+      error('ERR member does not belong to this root')
     end
+  end
+end
+
+local function check_scope_owner_before_write(prefix, root_hex, key)
+  if not prefix or prefix == '' or not root_hex or root_hex == '' then return end
+  local inner = valid_run_member_scope_lua(prefix, key)
+  if inner and inner ~= '' and inner ~= root_hex then
+    local ow = redis.call('GET', prefix .. ':scope_owner:{' .. inner .. '}')
+    if ow and ow ~= root_hex then
+      error('ERR scope owned by another root')
+    end
+  end
+end
+
+local function record_scope_owner(prefix, root_keys, root_hex, key, rem)
+  if not prefix or prefix == '' or not root_hex or root_hex == '' or not root_keys or root_keys == '' then
+    return
+  end
+  local inner = valid_run_member_scope_lua(prefix, key)
+  if inner and inner ~= '' and inner ~= root_hex then
+    local ow_key = prefix .. ':scope_owner:{' .. inner .. '}'
+    if rem > 0 then
+      redis.call('SET', ow_key, root_hex, 'PX', rem)
+    else
+      redis.call('SET', ow_key, root_hex)
+    end
+    redis.call('SADD', root_keys, ow_key)
   end
 end
 
@@ -265,7 +294,10 @@ if ARGV[5] == '1' then
   if next_hwm < seq then next_hwm = seq end
   local hwm_ttl = clamp_ttl(tonumber(ARGV[6]), rem)
   local is_root = not ARGV[13] or ARGV[13] == '' or ARGV[13] == '1'
-  -- Validate every existing member of root_keys BEFORE the first write when closing a root.
+  -- Validate scope ownership and existing root_keys members BEFORE the first write.
+  if KEYS[6] and KEYS[7] and ARGV[12] and ARGV[12] ~= '' then
+    check_scope_owner_before_write(ARGV[15], ARGV[12], KEYS[1])
+  end
   if ARGV[9] == '1' and is_root and KEYS[6] and KEYS[7] and ARGV[12] and ARGV[12] ~= '' and rem == -1 then
     validate_root_members(KEYS[7], ARGV[15], ARGV[12])
   end
@@ -292,6 +324,7 @@ if ARGV[5] == '1' then
     if ARGV[9] == '1' then
       redis.call('SADD', KEYS[7], KEYS[4])
     end
+    record_scope_owner(ARGV[15], KEYS[7], ARGV[12], KEYS[1], rem)
     if ARGV[9] == '1' and is_root then
       close_root_index(KEYS[6], KEYS[8], KEYS[7], ARGV[12], tonumber(ARGV[10]), ARGV[15])
     else
@@ -300,9 +333,13 @@ if ARGV[5] == '1' then
   end
   return {0}
 end
+if KEYS[6] and KEYS[7] and ARGV[12] and ARGV[12] ~= '' then
+  check_scope_owner_before_write(ARGV[15], ARGV[12], KEYS[1])
+end
 redis.call('SET', KEYS[1], ARGV[1] .. ARGV[2], 'PX', entry_ttl)
 if KEYS[6] and KEYS[7] and ARGV[12] and ARGV[12] ~= '' then
   redis.call('SADD', KEYS[7], KEYS[1])
+  record_scope_owner(ARGV[15], KEYS[7], ARGV[12], KEYS[1], rem)
   index_root_open_or_closed(KEYS[6], KEYS[8], KEYS[7], ARGV[12], rem)
 end
 return {0}
@@ -337,7 +374,10 @@ if KEYS[5] and KEYS[5] ~= '' and rem == -2 then
   return false
 end
 local is_root = not ARGV[5] or ARGV[5] == '' or ARGV[5] == '1'
--- Validate every existing member of root_keys BEFORE the first write when closing a root.
+-- Validate scope ownership and existing root_keys members BEFORE the first write.
+if KEYS[4] and KEYS[5] and ARGV[4] and ARGV[4] ~= '' then
+  check_scope_owner_before_write(ARGV[6], ARGV[4], KEYS[1])
+end
 if is_root and KEYS[4] and KEYS[5] and ARGV[4] and ARGV[4] ~= '' and rem == -1 then
   validate_root_members(KEYS[5], ARGV[6], ARGV[4])
 end
@@ -350,6 +390,7 @@ end
 redis.call('DEL', KEYS[2])
 if KEYS[4] and KEYS[5] and ARGV[4] and ARGV[4] ~= '' then
   redis.call('SADD', KEYS[5], KEYS[1])
+  record_scope_owner(ARGV[6], KEYS[5], ARGV[4], KEYS[1], rem)
   if is_root then
     close_root_index(KEYS[4], KEYS[6], KEYS[5], ARGV[4], tonumber(ARGV[2]), ARGV[6])
   else
@@ -405,9 +446,13 @@ else
     token = string.match(cur, '^%d+|(.*)$')
   end
 end
+if KEYS[3] and KEYS[4] and ARGV[5] and ARGV[5] ~= '' then
+  check_scope_owner_before_write(ARGV[6], ARGV[5], KEYS[1])
+end
 redis.call('SET', KEYS[1], since .. '|' .. token)
 if KEYS[3] and KEYS[4] and ARGV[5] and ARGV[5] ~= '' then
   redis.call('SADD', KEYS[4], KEYS[1])
+  record_scope_owner(ARGV[6], KEYS[4], ARGV[5], KEYS[1], rem)
   index_root_open_or_closed(KEYS[3], KEYS[5], KEYS[4], ARGV[5], rem)
   if ARGV[1] == 'create' then
     prune_seat_runs(KEYS[3], ARGV[6])
@@ -418,6 +463,13 @@ return 1
     )
 }
 
+/// Closes a root run and optionally writes its cancel-by-id metadata in one
+/// atomic script (with all validation before the first write).
+///
+/// * `KEYS[1]` head key, `KEYS[2]` revoked set, `KEYS[3]` `seat_runs`,
+///   `KEYS[4]` `root_keys`, `KEYS[5]` `seat_open`, optional `KEYS[6]` `cancel_meta`
+/// * `ARGV[1]` erased marker, `ARGV[2]` root hex, `ARGV[3]` ttl ms,
+///   `ARGV[4]` prefix, optional `ARGV[5]` cancel_meta bytes
 pub fn root_close_script() -> String {
     format!(
         "{LUA_ROOT_POLICY}{}",
@@ -426,6 +478,24 @@ if KEYS[2] and ARGV[1] and ARGV[1] ~= '' and redis.call('SISMEMBER', KEYS[2], AR
   return 0
 end
 check_index_types(KEYS[3], KEYS[5], KEYS[4])
+local rem = root_state(KEYS[4])
+if rem == -2 then
+  return 1
+end
+-- Validate existing root_keys members BEFORE any write (including cancel_meta).
+if rem == -1 then
+  validate_root_members(KEYS[4], ARGV[4], ARGV[2])
+end
+if KEYS[6] and KEYS[6] ~= '' and ARGV[5] and ARGV[5] ~= '' then
+  local existing = redis.call('GET', KEYS[6])
+  if not existing then
+    local meta_ttl = clamp_ttl(tonumber(ARGV[3]), rem)
+    if meta_ttl > 0 then
+      redis.call('SET', KEYS[6], ARGV[5], 'PX', meta_ttl)
+      redis.call('SADD', KEYS[4], KEYS[6])
+    end
+  end
+end
 close_root_index(KEYS[3], KEYS[5], KEYS[4], ARGV[2], tonumber(ARGV[3]), ARGV[4])
 return 1
 "#
@@ -471,10 +541,13 @@ return deleted
 ///   then `KEYS[9..9+n_renews-1]` renew heads, then `KEYS[9+n_renews..]` raise heads
 /// * If `ARGV[4] == '0'`: `KEYS[5..5+n_renews-1]` renew heads, then `KEYS[5+n_renews..]` raise heads
 /// * `ARGV[1]` erased marker, `ARGV[2]` root_hex, `ARGV[3]` since_ms,
-///   `ARGV[4]` `has_pos` (`0` or `1`), `ARGV[5]` `n_renews`, `ARGV[6]` `n_raises`
-/// * If `has_pos == '1'`: `ARGV[7]` fp..body, `ARGV[8]` entry_ttl, `ARGV[9]` step_seq,
-///   `ARGV[10]` hwm_ttl, `ARGV[11]` pos_bytes, then `ARGV[12..]` renew tokens
-/// * If `has_pos == '0'`: `ARGV[7..]` renew tokens
+///   `ARGV[4]` `has_pos` (`0` or `1`), `ARGV[5]` `n_renews`, `ARGV[6]` `n_raises`,
+///   `ARGV[7]` prefix
+/// * If `has_pos == '1'`: `ARGV[8]` fp..body, `ARGV[9]` entry_ttl, `ARGV[10]` step_seq,
+///   `ARGV[11]` hwm_ttl, `ARGV[12]` pos_bytes, then `ARGV[13..13+n_renews-1]` renew tokens,
+///   then `ARGV[13+n_renews..]` per-raise target `since_ms`
+/// * If `has_pos == '0'`: `ARGV[8..8+n_renews-1]` renew tokens,
+///   then `ARGV[8+n_renews..]` per-raise target `since_ms`
 ///
 /// Returns `{0}` committed, `{1}` seat erased, `{2}` root closed/ended,
 /// `{3}` token replaced (head since_ms >= target), `{4}` position conflict.
@@ -494,20 +567,23 @@ local since_ms = tonumber(ARGV[3])
 local has_pos = (ARGV[4] == '1')
 local n_renews = tonumber(ARGV[5])
 local n_raises = tonumber(ARGV[6])
+local prefix = ARGV[7]
 local renew_key_start = has_pos and 9 or 5
 local raise_key_start = renew_key_start + n_renews
-local renew_tok_start = has_pos and 12 or 7
+local renew_tok_start = has_pos and 13 or 8
+local raise_since_start = renew_tok_start + n_renews
 
 -- 1. Validate position claim (if present) before any write.
 local pos_next_hwm = nil
 if has_pos then
+  check_scope_owner_before_write(prefix, ARGV[2], KEYS[5])
   if redis.call('GET', KEYS[5]) then
     return {4}
   end
   if redis.call('GET', KEYS[8]) then
     return {2}
   end
-  local seq = tonumber(ARGV[9])
+  local seq = tonumber(ARGV[10])
   local hwm = tonumber(redis.call('GET', KEYS[6]) or '-1')
   local pos = redis.call('GET', KEYS[7])
   if pos and string.len(pos) >= 5 then
@@ -523,34 +599,46 @@ end
 
 -- 2. Validate every head renew before any write.
 for i = 0, n_renews - 1 do
-  local cur = redis.call('GET', KEYS[renew_key_start + i])
+  local k = KEYS[renew_key_start + i]
+  check_scope_owner_before_write(prefix, ARGV[2], k)
+  local cur = redis.call('GET', k)
   local since = cur and tonumber(string.match(cur, '^(%d+)|')) or 0
   if since >= since_ms then
     return {3}
   end
 end
 
--- 3. All checks passed: perform every write atomically.
+-- 3. Read and type-check every raised head before the first write.
+local raise_updates = {}
+for i = 0, n_raises - 1 do
+  local k = KEYS[raise_key_start + i]
+  local target_str = ARGV[raise_since_start + i]
+  local target_num = tonumber(target_str)
+  local cur = redis.call('GET', k)
+  if cur then
+    local s, tok = string.match(cur, '^(%d+)|(.*)$')
+    if s and tonumber(s) < target_num then
+      raise_updates[#raise_updates + 1] = {k, target_str .. '|' .. tok}
+    end
+  end
+end
+
+-- 4. All checks passed: perform every write atomically.
 if has_pos then
-  redis.call('SET', KEYS[5], ARGV[7], 'PX', tonumber(ARGV[8]))
-  redis.call('SET', KEYS[6], tostring(pos_next_hwm), 'PX', tonumber(ARGV[10]))
-  redis.call('SET', KEYS[7], ARGV[11])
+  redis.call('SET', KEYS[5], ARGV[8], 'PX', tonumber(ARGV[9]))
+  redis.call('SET', KEYS[6], tostring(pos_next_hwm), 'PX', tonumber(ARGV[11]))
+  redis.call('SET', KEYS[7], ARGV[12])
   redis.call('SADD', KEYS[3], KEYS[5], KEYS[6], KEYS[7])
+  record_scope_owner(prefix, KEYS[3], ARGV[2], KEYS[5], rem)
 end
 for i = 0, n_renews - 1 do
   local k = KEYS[renew_key_start + i]
   redis.call('SET', k, ARGV[3] .. '|' .. ARGV[renew_tok_start + i])
   redis.call('SADD', KEYS[3], k)
+  record_scope_owner(prefix, KEYS[3], ARGV[2], k, rem)
 end
-for i = 0, n_raises - 1 do
-  local k = KEYS[raise_key_start + i]
-  local cur = redis.call('GET', k)
-  if cur then
-    local s, tok = string.match(cur, '^(%d+)|(.*)$')
-    if s and tonumber(s) < since_ms then
-      redis.call('SET', k, ARGV[3] .. '|' .. tok)
-    end
-  end
+for _, upd in ipairs(raise_updates) do
+  redis.call('SET', upd[1], upd[2])
 end
 index_root_open_or_closed(KEYS[2], KEYS[4], KEYS[3], ARGV[2], rem)
 return {0}
