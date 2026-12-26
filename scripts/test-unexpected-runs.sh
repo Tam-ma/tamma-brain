@@ -464,29 +464,10 @@ python3 -c "import fcntl; fcntl.flock(9, fcntl.LOCK_EX | fcntl.LOCK_NB)" 9>&9
 echo "locked $(date +%s)" >> "$STUB_DIR/slow-remote.log"
 ( trap "" TERM; exec sleep 8 ) 9>&- &
 trap "" TERM
-sleep 30
+# As in the real command, what runs under the lock holder does not inherit the lock. It
+# matters: uutils' timeout (Ubuntu 26.04) kills only the command itself, GNU's its group.
+sleep 30 9>&-
 HOLDER
-
-# GNU timeout's SIGKILL goes to its whole process group, itself included, so it can be gone a
-# moment before the lock holder is. One second is inside what the runner's limit leaves
-# (5 s of 6 s used). Prints how long it took.
-lock_free_soon() {
-  python3 - "$1" <<'PYLOCK'
-import fcntl, sys, time
-t0 = time.monotonic()
-with open(sys.argv[1], "r+") as f:
-    while True:
-        try:
-            fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError:
-            if time.monotonic() - t0 >= 1:
-                sys.exit(1)
-            time.sleep(0.005)
-            continue
-        print(f"lock free after {(time.monotonic() - t0) * 1000:.0f} ms")
-        break
-PYLOCK
-}
 
 run_wf_case() {
   local label="$1" mode="$2" want="$3"
@@ -572,7 +553,7 @@ run_wf_case "slow SSH connection releases deploy.lock before runner timeout" slo
   CELLS="desktop-cell-1=desktop desktop-cell-2=desktop" UNEXPECTED_RUNS_SSH_TIMEOUT=6s UNEXPECTED_RUNS_BUDGET=20
 grep -q -- '-o ConnectTimeout=2 -o BatchMode=yes -o ConnectTimeout=15' "$stub/wf-ssh-argv" \
   || fail "[wf] slow connection did not override ConnectTimeout before SSH_OPTS: $(cat "$stub/wf-ssh-argv" 2>/dev/null || true)"
-if ! lock_free_soon "$stub/slow-deploy.lock"; then
+if ! python3 -c 'import fcntl, sys; fd=open(sys.argv[1],"r+"); fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)' "$stub/slow-deploy.lock" 2>/dev/null; then
   fail "[wf] deploy.lock remained held after slow SSH connection timed out!"
 fi
 grep -q '^locked ' "$stub/slow-remote.log" || fail "[wf] slow connection case never held the lock (it proves nothing)"
@@ -601,7 +582,7 @@ hang_s=$((SECONDS - t0))
 if [ "$rc_hang" -eq 0 ] || [ "$hang_s" -ge 10 ]; then
   fail "[wf] remote lock-holding hang was not killed promptly (rc=$rc_hang, ${hang_s}s)"
 fi
-if ! lock_free_soon "$lock_file"; then
+if ! python3 -c 'import fcntl, sys; fd=open(sys.argv[1],"r+"); fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)' "$lock_file" 2>/dev/null; then
   fail "[wf] deploy.lock remained held after hanging remote query timed out!"
 fi
 printf -- '--- [wf] hanging remote query released deploy.lock after %ss (rc=%s)\n' "$hang_s" "$rc_hang"
