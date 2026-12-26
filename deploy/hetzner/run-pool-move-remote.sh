@@ -42,7 +42,7 @@ for p in desktop saas; do
   if grep -q "^FLOWS_${p_up}_RELAY_HOST=." .env 2>/dev/null; then PROFILES+=(--profile "flows-$p"); fi
 done
 
-TARGET_IMAGE=""
+TARGET_IMAGE="" PULL_TARGET=0
 if [ "$ACTION" = "restore" ]; then
   if [ -n "$IMAGE_TAG" ]; then
     echo "::error::Do not specify pool_upgrade_image_tag for restore; restore uses the saved old image." >&2
@@ -77,9 +77,8 @@ else
   [[ "$IMAGE_TAG" =~ ^(sha-[0-9a-f]{7,40}|[0-9]+\.[0-9]+\.[0-9]+)$ ]] \
     || { echo "::error::Invalid pinned image tag." >&2; exit 2; }
   TARGET_IMAGE="${IMAGE_REPO}:${IMAGE_TAG}"
-  if [ "${SKIP_DOCKER_PULL:-0}" != "1" ]; then
-    docker pull "$TARGET_IMAGE" </dev/null >/dev/null
-  fi
+  # upgrade-cell-pool.sh pulls it once it holds the deploy lock.
+  if [ "${SKIP_DOCKER_PULL:-0}" != "1" ]; then PULL_TARGET=1; fi
 fi
 
 # Stdin still holds ONLY the admin token; upgrade-cell-pool.sh runs from STAGE_DIR,
@@ -90,6 +89,7 @@ exec env \
   RESTORE_MOVE_ID="$RESTORE_MOVE_ID" \
   STAGE_DIR="$STAGE_DIR" \
   TARGET_IMAGE="$TARGET_IMAGE" \
+  PULL_TARGET="$PULL_TARGET" \
   STATE_DIR="$STATE_DIR" \
   ACCEPT_UNCLEAN_STOP="$ACCEPT_UNCLEAN" \
   ACCEPT_UNEXPECTED_RUNS="$ACCEPT_UNEXPECTED" \

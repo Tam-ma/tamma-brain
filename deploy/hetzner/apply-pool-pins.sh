@@ -19,7 +19,9 @@
 #    deploy is refused before any container is touched; the whole-pool move is the only way.
 #    A tag can be published again, and .env can be missing, so what decides is the image ID of
 #    the pool's containers: the new image must be on this host already and be that very image.
-#    Only a pool with no containers and no recorded image is new and takes any image.
+#    A pool without cell containers can't be checked: it is refused if its database volume
+#    exists, and new otherwise. Containers and volumes are those of this Compose project
+#    (COMPOSE_PROJECT, by default the name in docker-compose.cells.yml).
 # (The TAMMA_BRAIN_CELL_RESUME_UNCLAIMED switch lives in optional ./pool-<pool>.env,
 # which normal deploys never touch.)
 #
@@ -34,6 +36,7 @@ OLD_ENV="$1"
 NEW_ENV="$2"
 STATE_DIR="$3"
 CELLS_IN="$4"
+PROJECT_LABEL="label=com.docker.compose.project=${COMPOSE_PROJECT:-tamma-cells}"
 
 get_kv() {
   local f="$1" k="$2"
@@ -70,7 +73,7 @@ pool_image_ids() {
   local entry cids cid
   for entry in $CELLS_IN; do
     if [ "${entry#*=}" != "$1" ]; then continue; fi
-    cids="$(docker ps -aq --no-trunc --filter "label=com.docker.compose.service=${entry%%=*}" --filter "label=com.docker.compose.oneoff=False" </dev/null)" || return 1
+    cids="$(docker ps -aq --no-trunc --filter "$PROJECT_LABEL" --filter "label=com.docker.compose.service=${entry%%=*}" --filter "label=com.docker.compose.oneoff=False" </dev/null)" || return 1
     for cid in $cids; do docker inspect --format '{{.Image}}' "$cid" </dev/null || return 1; done
   done
 }
@@ -126,6 +129,12 @@ for pool in desktop saas; do
     new_id="$(docker image inspect --format '{{.Id}}' "$new_img" </dev/null 2>/dev/null || true)"
     if [ "$run_ids" != "$new_id" ]; then
       refuse_engine "has cells that do not all run the image that ${new_img##*:} names on this host"
+    fi
+  else
+    db_vol="$(docker volume ls -q --filter "$PROJECT_LABEL" --filter "label=com.docker.compose.volume=elsa-${pool}-pg" </dev/null)" \
+      || refuse_engine "could not be asked whether it has a database"
+    if [ -n "$db_vol" ]; then
+      refuse_engine "has a database but no cells, so its engine image can't be checked; start its cells on their old image first"
     fi
   fi
 done

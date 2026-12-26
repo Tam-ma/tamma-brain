@@ -561,8 +561,8 @@ fn a_spawned_child_keeps_its_parents_prompts() {
         assert_eq!(pins_of(&t, id).as_ref(), Some(&parent_pins), "{id}");
         let first = Resp {
             status: 200,
-            body: json!({"run_token": c["child_run_token"],
-                         "decision": {"kind": "execute", "body": c["directive"]}}),
+            body: Body(json!({"run_token": c["child_run_token"],
+                              "decision": {"kind": "execute", "body": c["directive"]}})),
             replay: false,
         };
         assert_eq!(texts_of(&first), v1);
