@@ -11,7 +11,7 @@ usage() { echo "usage: upgrade-cell-pool.sh <upgrade|restore|reset_empty> <compo
 [ "$#" -ge 4 ] || usage
 ACTION="$1"; shift; [[ "$ACTION" =~ ^(upgrade|restore|reset_empty)$ ]] || usage
 COMPOSE_FILE="$1"; shift; [ -f "$COMPOSE_FILE" ] || { echo "compose file not found: $COMPOSE_FILE" >&2; exit 2; }
-COMPOSE_DIR="$(cd "$(dirname "$COMPOSE_FILE")" && pwd)"; ENV_FILE="${COMPOSE_DIR}/.env"
+COMPOSE_DIR="$(cd -P "$(dirname "$COMPOSE_FILE")" && pwd -P)"; ENV_FILE="${COMPOSE_DIR}/.env"
 
 PROFILES=()
 while [ "$#" -gt 0 ] && [ "$1" != "--" ]; do PROFILES+=("$1"); shift; done
@@ -46,11 +46,16 @@ STUCK_RUNS_SCRIPT="${STUCK_RUNS_SCRIPT:-${COMPOSE_DIR}/stuck-runs.sh}"
 UNEXPECTED_RUNS_SCRIPT="${UNEXPECTED_RUNS_SCRIPT:-${COMPOSE_DIR}/unexpected-runs.sh}"
 
 # Test kill hooks are forbidden in the production deployment or state directories.
+# Resolve both raw and physical paths (symlinks, relative paths, ..) before checking.
+resolve_physical_path() {
+  python3 -c 'import os,sys; print(os.path.realpath(sys.argv[1]))' "$1" 2>/dev/null || printf '%s' "$1"
+}
 is_prod_path() {
-  case "$1" in
-    /opt/tamma-brain|/opt/tamma-brain/*) return 0 ;;
-    *) return 1 ;;
-  esac
+  local raw="$1" phys
+  phys="$(resolve_physical_path "$raw")"
+  case "$raw" in /opt/tamma-brain|/opt/tamma-brain/*) return 0 ;; esac
+  case "$phys" in /opt/tamma-brain|/opt/tamma-brain/*) return 0 ;; esac
+  return 1
 }
 if [ -n "${TEST_KILL_AT:-}" ] || [ -n "${TEST_KILL_MARKER:-}" ]; then
   if is_prod_path "$COMPOSE_DIR" || is_prod_path "$STATE_DIR"; then
@@ -417,24 +422,24 @@ else
     OLD_RESUME="$(get_kv "$POOL_ENV_FILE" "TAMMA_BRAIN_CELL_RESUME_UNCLAIMED" | tr -d "\"'")"
     [[ "$OLD_RESUME" =~ ^(true|false)?$ ]] || fail_preflight "preflight_env" "TAMMA_BRAIN_CELL_RESUME_UNCLAIMED in ${POOL_ENV_FILE} must be true or false."
 
-    # Before closing the pool: inspect BOTH pool cell containers (ref and immutable image ID)
-    # and require that both match each other AND equal the saved image in .env.
+    # Before closing the pool: inspect BOTH running cell containers (ref and immutable image ID)
+    # and require that both are running, match each other, AND equal the saved image in .env.
     env_img_id="$(docker image inspect --format '{{.Id}}' "$OLD_IMAGE" 2>>"$DETAIL_LOG" || true)"
     [ -n "$env_img_id" ] || fail_preflight "preflight_old_image" "Saved image ${OLD_IMAGE} in ${ENV_FILE} is not present on the host."
-    cid1="$("${DC[@]}" ps -aq "$CELL1" 2>>"$DETAIL_LOG" | head -n1)"
-    cid2="$("${DC[@]}" ps -aq "$CELL2" 2>>"$DETAIL_LOG" | head -n1)"
-    [ -n "$cid1" ] && [ -n "$cid2" ] || fail_preflight "preflight_old_image" "Both ${CELL1} and ${CELL2} containers must exist before starting a fresh ${POOL} move."
+    cid1="$("${DC[@]}" ps -q "$CELL1" 2>>"$DETAIL_LOG" | head -n1)"
+    cid2="$("${DC[@]}" ps -q "$CELL2" 2>>"$DETAIL_LOG" | head -n1)"
+    [ -n "$cid1" ] && [ -n "$cid2" ] || fail_preflight "preflight_old_image" "Both ${CELL1} and ${CELL2} must be running before starting a fresh ${POOL} move."
     info1="$(docker inspect --format '{{.Config.Image}} {{.Image}}' "$cid1" 2>>"$DETAIL_LOG" || true)"
     info2="$(docker inspect --format '{{.Config.Image}} {{.Image}}' "$cid2" 2>>"$DETAIL_LOG" || true)"
     read -r ref1 id1 <<<"$info1"; read -r ref2 id2 <<<"$info2"
     if [ -z "$ref1" ] || [ -z "$id1" ] || [ -z "$ref2" ] || [ -z "$id2" ]; then
-      fail_preflight "preflight_old_image" "Could not inspect image identity of ${CELL1} and ${CELL2}."
+      fail_preflight "preflight_old_image" "Could not inspect running image identity of ${CELL1} and ${CELL2}."
     fi
     if [ "$ref1" != "$ref2" ] || [ "$id1" != "$id2" ]; then
-      fail_preflight "preflight_old_image_mismatch" "Pool ${CELL1} and ${CELL2} containers do not share the same image ref and immutable ID; refusing with nothing changed."
+      fail_preflight "preflight_old_image_mismatch" "Running ${CELL1} and ${CELL2} do not share the same image ref and immutable ID; refusing with nothing changed."
     fi
     if [ "$ref1" != "$OLD_IMAGE" ] || [ "$id1" != "$env_img_id" ]; then
-      fail_preflight "preflight_old_image_mismatch" "Saved image in ${ENV_FILE} differs from the ${POOL} cell containers; refusing with nothing changed."
+      fail_preflight "preflight_old_image_mismatch" "Saved image in ${ENV_FILE} differs from the running ${POOL} cell containers; refusing with nothing changed."
     fi
     OLD_IMAGE_ID="$id1"
     old_repo="${OLD_IMAGE%@*}"
@@ -448,16 +453,15 @@ else
   fi
 fi
 
-# Exact image ref to write/start: on restore, pin to the recorded immutable digest when present
-# and verify its immutable image ID matches OLD_IMAGE_ID before touching the pool or DB.
+# Always keep the release tag (repo:sha-<tag>) in .env and pins as everywhere else;
+# record ID and digest in the move state. On restore, require the exact recorded
+# OLD_IMAGE_ID locally before touching the pool or DB (read-only at preflight);
+# Step 6 binds the local release tag to OLD_IMAGE_ID before starting cells.
 START_IMAGE="$NEW_IMAGE"
 if [ "$MOVE_ACTION" = "restore" ]; then
-  if [ -n "$OLD_IMAGE_DIGEST" ]; then
-    START_IMAGE="$OLD_IMAGE_DIGEST"
-  fi
-  restore_img_id="$(docker image inspect --format '{{.Id}}' "$START_IMAGE" 2>>"$DETAIL_LOG" || true)"
-  if [ -z "$restore_img_id" ] || [ "$restore_img_id" != "$OLD_IMAGE_ID" ]; then
-    fail_preflight "preflight_restore_image_mismatch" "Host image for restore (${START_IMAGE}) does not match recorded immutable image ID; refusing without touching the database."
+  have_old_id="$(docker image inspect --format '{{.Id}}' "$OLD_IMAGE_ID" 2>>"$DETAIL_LOG" || true)"
+  if [ -z "$have_old_id" ] || [ "$have_old_id" != "$OLD_IMAGE_ID" ]; then
+    fail_preflight "preflight_restore_image_mismatch" "Recorded immutable image ID for restore is not present on the host; refusing without touching the database."
   fi
 fi
 
@@ -473,7 +477,9 @@ fi
 
 DB_CID="$("${DC[@]}" ps -q "$DB_SVC" 2>>"$DETAIL_LOG" | head -n1)"
 [ -n "$DB_CID" ] || fail_preflight "preflight_db" "Database container ${DB_SVC} is not running."
-docker image inspect "$START_IMAGE" >/dev/null 2>>"$DETAIL_LOG" || fail_preflight "preflight_image" "Target image ${START_IMAGE} is not present on the host."
+if [ "$MOVE_ACTION" != "restore" ]; then
+  docker image inspect "$START_IMAGE" >/dev/null 2>>"$DETAIL_LOG" || fail_preflight "preflight_image" "Target image ${START_IMAGE} is not present on the host."
+fi
 "${DC[@]}" config -q >/dev/null 2>>"$DETAIL_LOG" || fail_preflight "preflight_config" "Docker Compose config check failed."
 run_psql "$DB_CID" postgres -c 'SELECT 1' >/dev/null || fail_preflight "preflight_db" "Database ${DB_SVC} did not answer SELECT 1."
 if [ "$MOVE_ACTION" = "upgrade" ]; then
@@ -608,6 +614,14 @@ fi
 
 # Step 6: set image & switch, start both cells, check health & stuck runs (always, also during reopening).
 t0=$SECONDS
+if [ "$MOVE_ACTION" = "restore" ]; then
+  cur_tag_id="$(docker image inspect --format '{{.Id}}' "$START_IMAGE" 2>>"$DETAIL_LOG" || true)"
+  if [ "$cur_tag_id" != "$OLD_IMAGE_ID" ]; then
+    docker tag "$OLD_IMAGE_ID" "$START_IMAGE" >>"$DETAIL_LOG" 2>&1 \
+      && [ "$(docker image inspect --format '{{.Id}}' "$START_IMAGE" 2>>"$DETAIL_LOG" || true)" = "$OLD_IMAGE_ID" ] \
+      || fail_stop "start_cells" "Local tag ${START_IMAGE} does not point to recorded immutable image ID."
+  fi
+fi
 set_env_kv "TAMMA_ELSA_${POOL_UPPER}_IMAGE" "$START_IMAGE" || fail_stop "update_env" "Could not update pool image in .env."
 if [ "$NEW_RESUME" = "true" ] || [ "$NEW_RESUME" = "false" ]; then
   atomic_write "$POOL_ENV_FILE" "$(printf 'TAMMA_BRAIN_CELL_RESUME_UNCLAIMED=%s\n' "$NEW_RESUME")" || fail_stop "update_switch" "Could not write ${POOL_ENV_FILE}."

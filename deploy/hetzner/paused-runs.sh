@@ -92,7 +92,7 @@ image_engine() {
     image="$(grep -m1 "^$name=" "$(dirname "$compose_file")/.env" 2>/dev/null | cut -d= -f2-)"
     [ -n "$image" ] && break
   done
-  if [[ "$image" =~ :sha-([0-9a-f]{7})([0-9a-f]{33})?(@sha256:[0-9a-f]{64})?$ ]]; then engine_of "${BASH_REMATCH[1]}"; fi
+  if [[ "$image" =~ :sha-([0-9a-f]{7})([0-9a-f]{33})?$ ]]; then engine_of "${BASH_REMATCH[1]}"; fi
 }
 
 # ask <pool> <SQL>: the answer of the pool's database, or nothing.

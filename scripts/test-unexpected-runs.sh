@@ -319,9 +319,9 @@ fi
 
 wf_block="$(awk '
   /^          # Read-only report per pool for unexpected unfinished runs / { seen = 1 }
-  seen && /^          UNEXPECTED_RUNS_BUDGET=/ { on = 1 }
+  seen && /^          \{$/ { on = 1 }
   on { print substr($0, 11) }
-  on && /^          done$/ { exit }
+  on && /^          \} \|\| true$/ { exit }
 ' "$wf")"
 grep -qF '< deploy/hetzner/unexpected-runs.sh' <<<"$wf_block" \
   || fail "extracted workflow block missing stdin stream of deploy/hetzner/unexpected-runs.sh"
@@ -331,6 +331,12 @@ grep -qF 'flock -n 9' <<<"$wf_block" \
   || fail "extracted workflow block missing non-blocking deploy.lock check"
 grep -qF 'timeout --kill-after=2s ${remote_to}s bash -c' <<<"$wf_block" \
   || fail "extracted workflow block missing remote timeout wrapping deploy.lock"
+grep -qF -- '-o ConnectTimeout=' <<<"$wf_block" \
+  || fail "extracted workflow block missing per-call SSH ConnectTimeout bounded under pool_to"
+grep -qF 'bash -s -- docker-compose.cells.yml \"\$1\" 9>&-' <<<"$wf_block" \
+  || fail "extracted workflow block missing 9>&- to close deploy.lock FD in child processes"
+grep -qF '^[1-9][0-9]{0,2}$' <<<"$wf_block" \
+  || fail "extracted workflow block must refuse 0 and leading-zero timeouts (^[1-9][0-9]{0,2}$)"
 
 mkdir -p "$stub/wf-bin"
 # Use real timeout (or gtimeout, or a tiny Python fallback on macOS without coreutils)
@@ -359,6 +365,7 @@ fi
 
 cat > "$stub/wf-bin/ssh" <<'WFSSH'
 #!/usr/bin/env bash
+printf '%s\n' "$*" >> "$STUB_DIR/wf-ssh-argv"
 cmd="${*: -1}"
 case "$cmd" in
   *"'desktop'"*) pool="desktop" ;;
@@ -367,6 +374,22 @@ case "$cmd" in
 esac
 printf '%s\n' "$pool" >> "$STUB_DIR/wf-ssh-pools"
 case "${WF_SSH_MODE}" in
+  slow-connect-lock)
+    # Simulate a slow SSH connection (2s) followed by a remote process that
+    # holds deploy.lock, ignores SIGTERM, and runs under the remote timeout
+    # parsed from the actual command string.
+    cat >/dev/null
+    sleep 2
+    rto="$(sed -nE 's/.*timeout --kill-after=2s ([0-9]+)s bash.*/\1/p' <<<"$cmd" | head -n1)"
+    [ -n "$rto" ] || exit 2
+    exec "$STUB_DIR/wf-bin/timeout" --kill-after=2s "${rto}s" bash -c '
+      exec 9>"$1"
+      python3 -c "import fcntl; fcntl.flock(9, fcntl.LOCK_EX | fcntl.LOCK_NB)" 9>&9
+      ( trap "" TERM; sleep 30 ) 9>&- &
+      trap "" TERM
+      sleep 30
+    ' _ "$STUB_DIR/slow-deploy.lock"
+    ;;
   real-script)
     # Run the streamed script from stdin against our stub docker & .env!
     (
@@ -437,13 +460,13 @@ chmod +x "$stub/wf-bin/ssh"
 run_wf_case() {
   local label="$1" mode="$2" want="$3"
   shift 3
-  rm -f "$stub/wf-ssh-pools"
+  rm -f "$stub/wf-ssh-pools" "$stub/wf-ssh-argv"
   local out="" rc=0 t0=$SECONDS
   out="$(env PATH="$stub/wf-bin:$PATH" STUB_DIR="$stub" WF_SSH_MODE="$mode" \
-    UNEXPECTED_RUNS_SSH_TIMEOUT=2s UNEXPECTED_RUNS_BUDGET=20 \
+    UNEXPECTED_RUNS_SSH_TIMEOUT=6s UNEXPECTED_RUNS_BUDGET=30 \
     CELLS="desktop-cell-1=desktop desktop-cell-2=desktop saas-cell-1=saas saas-cell-2=saas" \
     "$@" \
-    bash -euo pipefail -c 'SSH_OPTS=(-o BatchMode=yes); TARGET="u@h"; '"$wf_block" 2>&1)" || rc=$?
+    bash -euo pipefail -c 'SSH_OPTS=(-o BatchMode=yes -o ConnectTimeout=15); TARGET="u@h"; '"$wf_block" 2>&1)" || rc=$?
   local elapsed=$((SECONDS - t0))
   printf -- '--- [wf] %s (%ss, rc=%s)\n%s\n' "$label" "$elapsed" "$rc" "$out"
   if [ "$rc" -ne 0 ]; then
@@ -452,7 +475,7 @@ run_wf_case() {
   if [ "$out" != "$want" ]; then
     fail "[wf] $label: got [$out] != want [$want]"
   fi
-  if [ "$mode" = "hang" ] && [ "$elapsed" -ge 10 ]; then
+  if [ "$mode" = "hang" ] && [ "$elapsed" -ge 18 ]; then
     fail "[wf] $label: hang was not killed by per-pool timeout (${elapsed}s)"
   fi
 }
@@ -489,6 +512,37 @@ run_wf_case "script crashes halfway (missing 2nd verdict) -> unknown" crash-part
 run_wf_case "script/ssh hangs -> killed by timeout, prints unknown" hang "$UNKNOWN_BOTH"
 run_wf_case "script prints rubbish (exit 0) -> filtered out, prints unknown" rubbish "$UNKNOWN_BOTH"
 run_wf_case "script prints valid + stray rubbish -> filtered out, prints unknown" mixed-rubbish "$UNKNOWN_BOTH"
+
+# Point 5: refuse 0 and leading-zero values (like 08, which breaks bash octal arithmetic)
+# without EVER failing the deploy; also missing script file must exit 0 with unknown!
+for bad_env in "UNEXPECTED_RUNS_BUDGET=0" "UNEXPECTED_RUNS_BUDGET=08" \
+               "UNEXPECTED_RUNS_SSH_TIMEOUT=0" "UNEXPECTED_RUNS_SSH_TIMEOUT=08" \
+               "UNEXPECTED_RUNS_BUDGET=abc" "UNEXPECTED_RUNS_SSH_TIMEOUT=00s"; do
+  run_wf_case "invalid timeout ${bad_env} falls back safely (never fails deploy)" real-script "$NONE_BOTH" \
+    "$bad_env" STUB_KV="$GOOD_INDEX" STUB_RUNS="D|desktop-issue-cycle\nEND|OK\n"
+done
+# Missing deploy/hetzner/unexpected-runs.sh in cwd must still exit 0 and print unknown.
+mkdir -p "$stub/empty-cwd"
+out_miss=""; rc_miss=0
+out_miss="$(cd "$stub/empty-cwd" && env PATH="$stub/wf-bin:$PATH" STUB_DIR="$stub" WF_SSH_MODE=real-script \
+  UNEXPECTED_RUNS_SSH_TIMEOUT=6s UNEXPECTED_RUNS_BUDGET=30 \
+  CELLS="desktop-cell-1=desktop saas-cell-1=saas" \
+  bash -euo pipefail -c 'SSH_OPTS=(-o BatchMode=yes); TARGET="u@h"; '"$wf_block" 2>&1)" || rc_miss=$?
+if [ "$rc_miss" -ne 0 ] || [ "$out_miss" != "$UNKNOWN_BOTH" ]; then
+  fail "[wf] missing unexpected-runs.sh failed deploy or wrong output: rc=$rc_miss out=[$out_miss]"
+fi
+
+# Point 5: slow SSH connection (2s connect + SIGTERM-ignoring remote lock holder with 9>&- child)
+# with pool_to=6s: ConnectTimeout=2 + remote_to=1 + kill_after=2 = 5s < 6s, so remote kills &
+# releases deploy.lock strictly before runner SSH timeout, and block exits 0!
+: > "$stub/slow-deploy.lock"
+run_wf_case "slow SSH connection releases deploy.lock before runner timeout" slow-connect-lock "$UNKNOWN_BOTH" \
+  CELLS="desktop-cell-1=desktop desktop-cell-2=desktop" UNEXPECTED_RUNS_SSH_TIMEOUT=6s UNEXPECTED_RUNS_BUDGET=20
+grep -q -- '-o ConnectTimeout=2 -o BatchMode=yes -o ConnectTimeout=15' "$stub/wf-ssh-argv" \
+  || fail "[wf] slow connection did not override ConnectTimeout before SSH_OPTS: $(cat "$stub/wf-ssh-argv" 2>/dev/null || true)"
+if ! python3 -c 'import fcntl, sys; fd=open(sys.argv[1],"r+"); fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)' "$stub/slow-deploy.lock" 2>/dev/null; then
+  fail "[wf] deploy.lock remained held after slow SSH connection timed out!"
+fi
 
 # Point 4: hanging remote query holding deploy.lock MUST be killed by the remote timeout
 # (shorter than the runner SSH limit) and MUST NOT leave deploy.lock held!

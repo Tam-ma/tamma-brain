@@ -489,6 +489,9 @@ SQL
     || { echo "::error::[timer ${phase_lbl}] expected '1|Running|NULL|1' (1 unfinished run + 1 Elsa.Delay bookmark), got '${row}'" >&2; exit 1; }
 }
 check_timer_stopped_db "before-deadline"
+after_before_query_ms="$(python3 -c 'import time; print(int(time.time()*1000))')"
+[ "$after_before_query_ms" -lt "$timer_exp_ms" ] \
+  || { echo "::error::timer deadline (${timer_exp_ms}) already passed by the time before-deadline DB check finished (${after_before_query_ms})!" >&2; exit 1; }
 python3 tests/cell-upgrade/driver.py check-closed-pool "$GATEWAY_URL" "$KEY_DIR" "$RUNS_JSON"
 # Wait relative to the stored deadline until strictly past expires_at_ms while both old cells stay stopped.
 python3 -c 'import sys,time; rem=(int(sys.argv[1])+2000-int(time.time()*1000))/1000.0; rem>0 and time.sleep(rem)' "$timer_exp_ms"
@@ -650,6 +653,15 @@ if [ "$rc" -eq 0 ] || ! grep -q "was not closed" <<<"$other_out"; then
   echo "::error::did not refuse closing desktop while saas was closed" >&2; exit 1
 fi
 
+# Point 4: fresh move with a stopped cell MUST be refused at preflight before closing anything.
+dc stop -t 10 desktop-cell-1 >/dev/null
+rc=0; fresh_stop_out="$(run_wrapper "rehearsal-fresh-stopped" upgrade "$NEW_TAG" 0 2>&1)" || rc=$?
+if [ "$rc" -eq 0 ] || ! grep -q "preflight_old_image" <<<"$fresh_stop_out" || [ -f "${STATE_DIR}/move-desktop.env" ]; then
+  echo "::error::fresh move with stopped cell was not refused at preflight" >&2; exit 1
+fi
+dc up -d --wait --wait-timeout 120 desktop-cell-1 >/dev/null
+# Resumed move with an uncleanly stopped cell MUST fail closed with unclean_stop until ALLOW_UNCLEAN_STOP=1.
+kill_pg_at "after_one_offline" "rehearsal-unclean" upgrade "$NEW_TAG"
 dc stop -t 0 desktop-cell-1 >/dev/null
 rc=0; unc_out="$(run_wrapper "rehearsal-unclean" upgrade "$NEW_TAG" 0 2>&1)" || rc=$?
 if [ "$rc" -eq 0 ] || ! grep -q "unclean_stop" <<<"$unc_out"; then

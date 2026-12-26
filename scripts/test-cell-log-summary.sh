@@ -213,14 +213,32 @@ run "25 distinct public skips" c "$tmp/many-skips.txt"
 grep -q '^skipped: c 5 x (5 more flows)$' <<<"$OUT" || fail "25 skips: rest not counted"
 grep -q '^log summary: c skipped=25 errors=0 errors_since_start=0 last start not in window$' <<<"$OUT" || fail "25 skips: total"
 
-# Exception types: only complete, listed .NET names, at the start of a
-# continuation line or right after a leading "---> ".
+# Exception types: only complete, exact names in the fixed allowlist, at the
+# start of a continuation line or right after a leading "---> ". Any unlisted
+# name (even under System. or Elsa.) becomes "<other exception>".
 run "adversarial exception types" c "$fixtures/exception-adversarial.txt"
-want "adversarial exception types" "errors (since last start): c 4 x other (unlisted type)
+want "adversarial exception types" "errors (since last start): c 4 x other (<other exception>)
 errors (since last start): c 2 x other (no type)
 errors (since last start): c 1 x other (Npgsql.PostgresException)
 errors (since last start): c 1 x other (TaskCanceledException)
 log summary: c skipped=0 errors=8 errors_since_start=8 last start not in window"
+
+# Private exception types inside Elsa.* or System.* namespaces must NOT pass
+# through; only exact allowlisted names are printed.
+cat > "$tmp/priv-exc.txt" <<'LOG'
+c  | [10:00:00 ERR] Failed executing step
+c  | Elsa.PrivateExampleException: secret details
+c  | [10:00:01 ERR] Another failure
+c  | System.PrivateExampleException: secret details
+c  | [10:00:02 ERR] Inner private exception
+c  |  ---> Elsa.Custom.InternalLeakException: secret details
+LOG
+run "private exception names under Elsa/System -> <other exception>" c "$tmp/priv-exc.txt"
+want "private exception names under Elsa/System -> <other exception>" "errors (since last start): c 3 x other (<other exception>)
+log summary: c skipped=0 errors=3 errors_since_start=3 last start not in window"
+if grep -qE 'PrivateExampleException|InternalLeakException' <<<"$OUT"; then
+  fail "private exception name leaked into cell-log-summary output: [$OUT]"
+fi
 
 # Only a full INF header starts the app: not a continuation line, not the
 # text inside a message, not another level.
@@ -254,18 +272,19 @@ grep -q '^errors (since last start): c 1 x HTTP 5xx other-route 513$' <<<"$OUT" 
 grep -q '^errors (since last start): c 4 x (4 more labels)$' <<<"$OUT" || fail "18 labels: rest not counted"
 grep -q '^errors (since last start): c 1 x HTTP 5xx other-route 514$' <<<"$OUT" && fail "18 labels: 15th label shown"
 
-# 10,000 distinct labels over 20,000 lines: bounded work, well under 2s.
+# 10,000 unlisted System.Type<N>Exception entries over 20,000 lines: bounded work,
+# well under 2.5s, and every unlisted name collapses into "<other exception>".
 for i in $(seq 1 10000); do
   printf 'c  | [10:00:00 ERR] Distinct %s\nc  | System.Type%sException: x\n' "$i" "$i"
 done > "$tmp/distinct.txt"
 t0="$(now_ms)"
 OUT="$(bash "$script" c < "$tmp/distinct.txt")"
 ms=$(( $(now_ms) - t0 ))
-printf -- '--- 10,000 labels (%sms)\n%s\n' "$ms" "$(tail -n 2 <<<"$OUT")"
-[ "$ms" -lt 2500 ] || fail "10,000 labels: ${ms}ms"
-[ "$(grep -c '^errors (since last start): ' <<<"$OUT")" -eq 15 ] || fail "10,000 labels: section not 15 lines"
-grep -q '^errors (since last start): c 9986 x (9986 more labels)$' <<<"$OUT" || fail "10,000 labels: rest"
-grep -q '^log summary: c skipped=0 errors=10000 errors_since_start=10000 last start not in window$' <<<"$OUT" || fail "10,000 labels: summary"
+printf -- '--- 10,000 unlisted exception entries (%sms)\n%s\n' "$ms" "$(tail -n 2 <<<"$OUT")"
+[ "$ms" -lt 2500 ] || fail "10,000 unlisted exceptions: ${ms}ms"
+[ "$(grep -c '^errors (since last start): ' <<<"$OUT")" -eq 1 ] || fail "10,000 unlisted exceptions: expected 1 collapsed line"
+grep -q '^errors (since last start): c 10000 x other (<other exception>)$' <<<"$OUT" || fail "10,000 unlisted exceptions: missing <other exception>"
+grep -q '^log summary: c skipped=0 errors=10000 errors_since_start=10000 last start not in window$' <<<"$OUT" || fail "10,000 unlisted exceptions: summary"
 
 # 20k lines through a pipe under pipefail: the writer must not get SIGPIPE.
 {

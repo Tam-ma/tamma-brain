@@ -133,12 +133,10 @@ BEGIN {
   pat[4] = "TenantCleanupRequestedTrigger"; label[4] = "TenantCleanupRequestedTrigger"
   pat[5] = "TenantDeleteRequestedTrigger";  label[5] = "TenantDeleteRequestedTrigger"
   pat[6] = "nalytics rollup";               label[6] = "analytics rollup"
-  # Exception types that may be printed: these names, or a type name in
-  # these namespaces.
-  split("TaskCanceledException OperationCanceledException TimeoutException InvalidOperationException ArgumentException NullReferenceException HttpRequestException DbUpdateException NpgsqlException PostgresException", t, " ")
-  for (i in t) bare[t[i]] = 1
-  split("System. Npgsql. Microsoft.EntityFrameworkCore. System.Net.Http. System.Text.Json. Elsa.", t, " ")
-  for (i in t) nspace[t[i]] = 1
+  # Fixed list of exact exception type names allowed in public log summaries.
+  # No namespace wildcards; any other exception type becomes "<other exception>".
+  split("TaskCanceledException OperationCanceledException TimeoutException InvalidOperationException ArgumentException ArgumentNullException NullReferenceException HttpRequestException DbUpdateException DbUpdateConcurrencyException NpgsqlException PostgresException IOException SocketException JsonException FormatException NotSupportedException ObjectDisposedException UnauthorizedAccessException AggregateException System.TaskCanceledException System.Threading.Tasks.TaskCanceledException System.OperationCanceledException System.TimeoutException System.InvalidOperationException System.ArgumentException System.ArgumentNullException System.NullReferenceException System.AggregateException System.FormatException System.NotSupportedException System.ObjectDisposedException System.UnauthorizedAccessException System.IO.IOException System.Net.Http.HttpRequestException System.Net.Sockets.SocketException System.Text.Json.JsonException Microsoft.EntityFrameworkCore.DbUpdateException Microsoft.EntityFrameworkCore.DbUpdateConcurrencyException Npgsql.NpgsqlException Npgsql.PostgresException Elsa.Workflows.Exceptions.WorkflowGraphNotFoundException Elsa.Workflows.Exceptions.TypeConversionException", t, " ")
+  for (i in t) allowed_exc[t[i]] = 1
 }
 # skip_line(line): the allowed definition ID (or "<other>") if line matches the
 # exact cell format, or "" otherwise. Never returns version, hash, or reason text.
@@ -188,22 +186,10 @@ function poller_known(i,    j) {
   }
   return 0
 }
-# listed(t): t is a complete .NET exception type name we may print.
-function listed(t,    ns, rest) {
-  if (length(t) > 120) return 0
-  if (t in bare) return 1
-  for (ns in nspace) {
-    if (index(t, ns) == 1) {
-      rest = substr(t, length(ns) + 1)
-      if (rest ~ /^([A-Z][A-Za-z0-9]*\.)*[A-Z][A-Za-z0-9]*Exception$/) return 1
-    }
-  }
-  return 0
-}
 # exc_type(i): for the 5 lines after line i, in the same entry: the first
 # token ending in "Exception" at the start of a trimmed line (or right after
-# a leading "---> "), followed by a boundary. Its name if listed,
-# "unlisted type" if not, "no type" if there is none.
+# a leading "---> "), followed by a boundary. Its exact name if in the fixed
+# allowlist, "<other exception>" if not, "no type" if there is none.
 function exc_type(i,    j, t, tok) {
   for (j = i + 1; j <= i + 5 && j <= NR; j++) {
     if (is_entry(j, "[A-Z][A-Z][A-Z]")) break
@@ -213,7 +199,7 @@ function exc_type(i,    j, t, tok) {
     if (!match(t, /^[A-Za-z0-9_.]+/)) continue
     tok = substr(t, 1, RLENGTH)
     if (tok !~ /.Exception$/) continue
-    return listed(tok) ? tok : "unlisted type"
+    return (tok in allowed_exc) ? tok : "<other exception>"
   }
   return "no type"
 }
