@@ -1282,6 +1282,11 @@ async fn next_step(
             return Err(CoreError::Conflict(tamma_brain_core::error::DIFFERENT_RECEIPT).into());
         }
     }
+    if !claims.is_terminal() {
+        if let Some(ended) = recorded_ending(&st, &claims)? {
+            return Ok(ended);
+        }
+    }
     if st
         .idem
         .high_water(&key.scope, now)
@@ -1332,6 +1337,11 @@ async fn next_step(
     if waited || contended {
         if let Some(ended) = check_after_wait(&st, &auth, WaitTokenCheck::Step(&claims), now)? {
             return Ok(ended);
+        }
+        if !claims.is_terminal() {
+            if let Some(ended) = recorded_ending(&st, &claims)? {
+                return Ok(ended);
+            }
         }
         if st
             .idem

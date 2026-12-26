@@ -86,8 +86,8 @@ before the gateway was rolled back, and its answer was lost. The body is contrac
 Match it **only as the answer to your own resend without the field or value**. Anywhere else it means
 that two different receipts were sent for one step, which is a fault in the client.
 The stored answer is kept for 15 minutes. After that, the resend gets `409` `stale_step` if the
-run is still going (treat it like the `409` above), the ending if the run has ended, or
-`401` once the step's token has expired.
+run is still going (treat it like the `409` above), or the ending if the run has ended (on Lite,
+`401` once the step's token has expired).
 
 Don't send more changed receipts. Send one resume, `respond {run_token, resume_state}`, with the step's token:
 
@@ -286,10 +286,12 @@ All are `POST` with a JSON body.
    see how it ended. If the run is still going at a later step (another device answered
    the step), it is `409` with no token: ask again with the newest token you hold, or
    read the run's `events`.
-   A `next-step` receipt for a run that has ended gets the same ending. Once its token has
-   expired, it gets the ending only if the gateway has one on record; otherwise it is
-   `401`, as before. Another receipt for a step that was already answered is still `409`
-   within the replay window, as before.
+   A `next-step` receipt for a run that has ended gets the same ending, whatever the
+   token's age on a full (cell) run. On a full run, an open step's token does not expire on
+   age (`next-step`, `evaluate`, and `orc/decide` accept it past `expires_at_ms`, and
+   `respond {run_token, resume_state}` still renews it for clients that ask). On Lite, a
+   token past its expiry gets `401`. Another receipt for a step that was already answered is
+   still `409` within the replay window, as before.
    On Lite, a resume of a run that is not at a wait re-issues the step it is at, with a
    higher `step_seq` and a new token, and is cached like an answer (a repeat with the same
    token replays it). On Lite, a resume of a run stopped at a wait (the Desktop after a restart) gives back
@@ -319,7 +321,8 @@ All are `POST` with a JSON body.
    included; keep any newer tokens you have. The same
    receipt for the same step, sent again within the replay window (15 min), is answered
    even if its token has expired since (`next-step` has no request id: the step and the
-   receipt are the key); any other call needs a live token.
+   receipt are the key); on Lite, any other call needs a live token (on full cell runs, an
+   open step's token does not expire on age).
 
 A wait lasts until its `expires_at_ms`, which is capped at the run's own time limit;
 `expires_at_ms: 0` means the wait has no deadline (on next-step and on `/active` alike).
@@ -422,8 +425,8 @@ Full Brain only (Desktop pool).
     above it then wait too. Nothing else is sent: no text, and not what is asked.
   - While it waits, the run is never closed or deleted. When it is over, the 24 hours start again.
   - The answer is that of any resume: the same step, with a fresh token. Go on with the newest.
-    A step token is good for an hour. After a longer card without a `false` that arrived,
-    resume first, and send the receipt with the token from that answer.
+    On full (cell) runs, the step token stays valid past an hour without needing a resume first,
+    though `respond {resume_state}` still renews it if desired.
   - Send them one after the other, and repeat only the newest: a late `true` that arrives after
     `false` marks the step again, until its receipt.
   - Both can be sent twice: the first `true` sets the time. The step's receipt ends the wait

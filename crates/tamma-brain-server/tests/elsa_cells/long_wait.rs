@@ -1,14 +1,15 @@
-//! A client step that lasts days: engine 18's `tracker_action
-//! forge.pr.checks.wait` (Tamma #853) runs on the computer for hours or
-//! days, much longer than the step's run token (one hour). Desktop then
-//! asks for a fresh token for the same step (`respond` with only
-//! `resume_state`) and sends the step's receipt with it (`next-step`).
+//! A client step that lasts hours or days: engine 18's `tracker_action
+//! forge.pr.checks.wait` (Tamma #853) or a sleeping computer can keep a step
+//! open much longer than `step_ttl_ms` (one hour). For cell runs, the
+//! gateway no longer rejects an open step's token on age alone — the receipt
+//! is accepted directly, and `respond {resume_state}` still renews it for
+//! clients that ask.
 //!
-//! These tests hold the gateway to that plan, with every expiry on the path
-//! passed: the token's own, the gateway's maintenance sweep, the Redis
-//! TTLs, a skewed client clock and a gateway clock that jumps. The cell
-//! here is the stand-in; whether a real cell still has the run after that
-//! long is the cell's own rule (Tamma's parked-run sweep), not the
+//! These tests hold the gateway to that rule across maintenance sweeps,
+//! Redis TTLs, skewed client clocks, clock jumps, duplicate/concurrent
+//! submissions, and every refusal that must still hold for an old token. The
+//! cell here is the stand-in; whether a real cell still has the run after
+//! that long is the cell's own rule (Tamma's parked-run sweep), not the
 //! gateway's, and is not modelled.
 
 use tamma_brain_core::{
@@ -79,9 +80,9 @@ fn assert_same_step_fresh_token(h: &Harness, before: &Cursor, resumed: &Resp) {
 }
 
 /// Parked at a client step for 1 and for 3 days, with the gateway's
-/// maintenance sweep running meanwhile: the old token's receipt is
-/// `run_token_expired` (and never reaches the cell), a resume gives the
-/// same step with a fresh token, and the receipt on it completes the step.
+/// maintenance sweep running meanwhile: `respond {resume_state}` still works
+/// and gives the same step with a fresh token, and the receipt on it
+/// completes the step.
 #[tokio::test]
 async fn a_client_step_resumed_days_later_gets_a_fresh_token_and_its_receipt_completes() {
     for days in [1, 3] {
@@ -111,24 +112,6 @@ async fn a_client_step_resumed_days_later_gets_a_fresh_token_and_its_receipt_com
         sweep.abort();
         // The client refreshes its bearer (it lives at most an hour).
         let owner = owner.refreshed();
-
-        let sent = t.desktop[0].hits_on(PATH_NEXT_STEP).len();
-        let late = owner
-            .next(
-                &cur.run_token,
-                cur.step_seq,
-                &cur.stage,
-                receipt(&["patch"]),
-            )
-            .await;
-        assert_eq!(
-            late.status,
-            StatusCode::UNAUTHORIZED,
-            "{days}d: {}",
-            late.body
-        );
-        assert_eq!(late.body["code"], "run_token_expired", "{days}d");
-        assert_eq!(t.desktop[0].hits_on(PATH_NEXT_STEP).len(), sent);
 
         let resumed = owner.respond(resume(&cur)).await;
         assert_same_step_fresh_token(&t.h, &cur, &resumed);
@@ -275,10 +258,9 @@ async fn a_skewed_client_clock_only_meets_the_dpop_window() {
     assert_eq!(done.body["decision"]["kind"], "complete", "{}", done.body);
 }
 
-/// The gateway's clock jumps: ahead past the step token (the receipt is
-/// `run_token_expired`, the resume mends it), then back by a day (a token
-/// sealed at the later time still answers its step, and the bearer and the
-/// proofs of the corrected time pass).
+/// The gateway's clock jumps ahead past `step_ttl_ms`, then back by a day:
+/// a cell step token still answers directly without expiring, and `respond`
+/// still renews it cleanly across both jumps.
 #[tokio::test]
 async fn a_gateway_clock_jump_is_mended_by_a_resume() {
     let t = topology(&["desktop-cell-1"], &[]).await;
@@ -289,23 +271,14 @@ async fn a_gateway_clock_jump_is_mended_by_a_resume() {
 
     t.h.advance(2 * HOUR_MS);
     let owner = owner.refreshed();
-    let late = owner
-        .next(
-            &cur.run_token,
-            cur.step_seq,
-            &cur.stage,
-            receipt(&["patch"]),
-        )
-        .await;
-    assert_eq!(late.status, StatusCode::UNAUTHORIZED, "{}", late.body);
-    assert_eq!(late.body["code"], "run_token_expired");
     let resumed = owner.respond(resume(&cur)).await;
     assert_same_step_fresh_token(&t.h, &cur, &resumed);
     cur.apply(&resumed);
 
     // Corrected back past where it started: the fresh token was sealed
-    // "in the future" and still lives a step from then.
+    // "in the future" and still works.
     t.h.set_back(DAY_MS);
+    let owner = owner.refreshed();
     let again = owner.respond(resume(&cur)).await;
     assert_same_step_fresh_token(&t.h, &cur, &again);
     let (kind, done) = cur.step(&owner, receipt(&["patch"])).await;
@@ -413,4 +386,544 @@ async fn runs_parked_for_days_never_block_a_start_or_a_resume() {
     oldest.apply(&resumed);
     let (kind, done) = oldest.step(&owner, receipt(&["patch"])).await;
     assert_eq!(kind, "complete", "{}", done.body);
+}
+
+/// On a cell run, a step receipt sent after 2 hours, 1 day, or 3 days is
+/// accepted directly (without renewing through `respond`), moves the run on
+/// once, and a repeat of the same receipt replays from the idempotency cache.
+/// `evaluate` and `orc/decide` also accept the old step token.
+#[tokio::test]
+async fn a_client_step_receipt_after_hours_or_days_advances_once_without_renewing() {
+    for delay in [2 * HOUR_MS, DAY_MS, 3 * DAY_MS] {
+        let t = topology(&["desktop-cell-1"], &["saas-cell-1"]).await;
+        let owner =
+            t.h.client_on("tenant-age", "seat-age", CellPool::Desktop)
+                .await;
+        let cur = at_a_client_step(&owner).await;
+        // `expires_at_ms` stays on the wire unchanged.
+        assert_eq!(
+            claims_of(&t.h, &cur.run_token).expires_at_ms,
+            t.h.now() + STEP_TTL_MS
+        );
+
+        t.h.advance(delay);
+        let owner = owner.refreshed();
+
+        // Read-only step-token endpoints also accept the >1h token.
+        let eval = owner
+            .post(
+                "/v1/workflows/evaluate",
+                json!({
+                    "run_token": cur.run_token,
+                    "kind": "gate",
+                    "autonomy": "autonomous",
+                    "receipt": receipt(&["patch"]),
+                }),
+            )
+            .await;
+        assert_eq!(eval.status, StatusCode::OK, "delay={delay}: {}", eval.body);
+
+        let decide = owner
+            .post(
+                "/v1/orc/decide",
+                json!({
+                    "run_token": cur.run_token,
+                    "providers": [
+                        {"provider": "anthropic", "models": [{"model_id": "m-fast", "tier": "fast"}]}
+                    ],
+                }),
+            )
+            .await;
+        assert_eq!(
+            decide.status,
+            StatusCode::OK,
+            "delay={delay}: {}",
+            decide.body
+        );
+
+        let before_hits = t.desktop[0].hits_on(PATH_NEXT_STEP).len();
+        let first = owner
+            .next(
+                &cur.run_token,
+                cur.step_seq,
+                &cur.stage,
+                receipt(&["patch"]),
+            )
+            .await;
+        assert_eq!(
+            first.status,
+            StatusCode::OK,
+            "delay={delay}: {}",
+            first.body
+        );
+        assert_eq!(first.body["decision"]["kind"], "complete");
+        assert_eq!(t.desktop[0].hits_on(PATH_NEXT_STEP).len(), before_hits + 1);
+
+        // Sending the exact same receipt again replays the stored result without
+        // hitting the cell a second time.
+        let again = owner
+            .next(
+                &cur.run_token,
+                cur.step_seq,
+                &cur.stage,
+                receipt(&["patch"]),
+            )
+            .await;
+        assert_eq!(
+            again.status,
+            StatusCode::OK,
+            "delay={delay}: {}",
+            again.body
+        );
+        assert!(
+            again
+                .headers
+                .contains_key(tamma_brain_protocol::IDEMPOTENT_REPLAY_HEADER),
+            "delay={delay}: expected idempotent replay"
+        );
+        assert_eq!(again.raw, first.raw);
+        assert_eq!(t.desktop[0].hits_on(PATH_NEXT_STEP).len(), before_hits + 1);
+    }
+}
+
+/// Two identical receipts arriving at the same time for an >1h step token
+/// advance the cell at most once.
+#[tokio::test]
+async fn concurrent_late_receipts_advance_a_step_once() {
+    let t = topology(&["desktop-cell-1"], &[]).await;
+    let owner =
+        t.h.client_on("tenant-conc", "seat-conc", CellPool::Desktop)
+            .await;
+    let cur = at_a_client_step(&owner).await;
+
+    t.h.advance(2 * HOUR_MS);
+    let owner = owner.refreshed();
+    let before_hits = t.desktop[0].hits_on(PATH_NEXT_STEP).len();
+
+    let f1 = owner.next(
+        &cur.run_token,
+        cur.step_seq,
+        &cur.stage,
+        receipt(&["patch"]),
+    );
+    let f2 = owner.next(
+        &cur.run_token,
+        cur.step_seq,
+        &cur.stage,
+        receipt(&["patch"]),
+    );
+    let (r1, r2) = tokio::join!(f1, f2);
+    assert_eq!(
+        t.desktop[0].hits_on(PATH_NEXT_STEP).len(),
+        before_hits + 1,
+        "cell must only see the step once (r1={}, r2={})",
+        r1.status,
+        r2.status
+    );
+    assert!(
+        r1.status == StatusCode::OK || r2.status == StatusCode::OK,
+        "at least one concurrent receipt must succeed: r1={} r2={}",
+        r1.status,
+        r2.status
+    );
+    for r in [&r1, &r2] {
+        assert!(
+            r.status == StatusCode::OK || r.status == StatusCode::SERVICE_UNAVAILABLE,
+            "unexpected status {}: {}",
+            r.status,
+            r.body
+        );
+    }
+}
+
+/// Over Redis: an earlier step's token is refused right away AND after 3 days
+/// (when the 48-hour `:hwm:` and 15-minute `:idem:` entries are gone) because
+/// the kept `:pos:` has no TTL. Once the run ends and another 3 days pass
+/// (again with `:hwm:` and `:idem:` expired), the old token returns the
+/// recorded ending without touching the cell.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn answered_step_and_ended_run_hold_after_48h_redis_expiry() {
+    use tamma_brain_redis::{mock::MockRedis, RedisConfig, RedisStores, StoreSettings};
+    let m = MockRedis::start().expect("mock redis");
+    let cfg = RedisConfig::new(m.url())
+        .with_pool_size(4)
+        .with_timeout(Duration::from_millis(2_000));
+    let stores = RedisStores::connect(&cfg, StoreSettings::default()).expect("redis");
+    let cells = Arc::new(CellDirectory::with_registry(
+        stores.pins.clone(),
+        stores.cells.clone(),
+    ));
+    let t = topology_on(&["desktop-cell-1"], &[], None, cells, Some(stores)).await;
+    let owner =
+        t.h.client_on("tenant-hwm", "seat-hwm", CellPool::Desktop)
+            .await;
+
+    // Start run: step 1 (`plan`), keep its token.
+    let s = owner
+        .post(
+            "/v1/workflows/start",
+            json!({"workflow_id": "single-issue-cycle", "issue": issue(), "protocol_version": "v2"}),
+        )
+        .await;
+    assert_eq!(s.status, StatusCode::OK, "{}", s.body);
+    let step1 = Cursor::from_start(&s);
+    let mut step2 = Cursor::from_start(&s);
+    let (kind, _) = step2.step(&owner, receipt(&["plan"])).await;
+    assert_eq!(kind, "execute");
+    assert_eq!(step2.stage, "implement");
+
+    // 1. Right away: an earlier-step token with a different receipt is 409,
+    //    and never reaches the cell.
+    let before_hits = t.desktop[0].hits_on(PATH_NEXT_STEP).len();
+    let early_dup = owner
+        .next(
+            &step1.run_token,
+            step1.step_seq,
+            &step1.stage,
+            receipt(&["summary"]),
+        )
+        .await;
+    assert_eq!(early_dup.status, StatusCode::CONFLICT, "{}", early_dup.body);
+    assert_eq!(t.desktop[0].hits_on(PATH_NEXT_STEP).len(), before_hits);
+
+    // 2. 3 days later: expire every TTL key (`:hwm:`, `:idem:`, `:dpop:`).
+    t.h.advance(3 * DAY_MS);
+    for k in m.key_names() {
+        if m.pttl(&k).is_some() {
+            m.expire_now(&k);
+        }
+    }
+    let owner = owner.refreshed();
+
+    // Re-sending step 1's old token (same receipt OR different receipt) is
+    // still refused with 409 `stale_step` via the kept `:pos:`, never hitting
+    // the cell.
+    for doc in ["plan", "other"] {
+        let stale = owner
+            .next(
+                &step1.run_token,
+                step1.step_seq,
+                &step1.stage,
+                receipt(&[doc]),
+            )
+            .await;
+        assert_eq!(stale.status, StatusCode::CONFLICT, "{doc}: {}", stale.body);
+        assert_eq!(stale.body["code"], "stale_step", "{doc}: {}", stale.body);
+    }
+    assert_eq!(t.desktop[0].hits_on(PATH_NEXT_STEP).len(), before_hits);
+
+    // 3. Step 2's 3-day-old token is still open, so its receipt completes the run.
+    let done = owner
+        .next(
+            &step2.run_token,
+            step2.step_seq,
+            &step2.stage,
+            receipt(&["patch"]),
+        )
+        .await;
+    assert_eq!(done.status, StatusCode::OK, "{}", done.body);
+    assert_eq!(done.body["decision"]["kind"], "complete");
+    let after_complete_hits = t.desktop[0].hits_on(PATH_NEXT_STEP).len();
+    assert_eq!(after_complete_hits, before_hits + 1);
+
+    // 4. Another 3 days later: expire every TTL key (`:hwm:`, `:idem:`, `:dpop:`)
+    //    again. The run has ended (`:pos:` was cleared, `:term:` remains).
+    //    Re-sending step 2's old token returns the recorded ending without
+    //    calling the cell.
+    t.h.advance(3 * DAY_MS);
+    for k in m.key_names() {
+        if m.pttl(&k).is_some() {
+            m.expire_now(&k);
+        }
+    }
+    let owner = owner.refreshed();
+    let replay_ending = owner
+        .next(
+            &step2.run_token,
+            step2.step_seq,
+            &step2.stage,
+            receipt(&["patch"]),
+        )
+        .await;
+    assert_eq!(
+        replay_ending.status,
+        StatusCode::OK,
+        "{}",
+        replay_ending.body
+    );
+    assert_eq!(replay_ending.raw, done.raw);
+    assert_eq!(
+        t.desktop[0].hits_on(PATH_NEXT_STEP).len(),
+        after_complete_hits,
+        "ended run must answer from recorded terminal without calling cell"
+    );
+}
+
+/// With tokens older than an hour, every lifecycle refusal still holds:
+/// finished run, cancelled run, run deleted on the cell, and a run continued
+/// elsewhere (`require_not_replaced`).
+#[tokio::test]
+async fn an_old_token_still_refuses_ended_cancelled_deleted_and_replaced_runs() {
+    let t = topology(&["desktop-cell-1"], &[]).await;
+    let owner =
+        t.h.client_on("tenant-lc", "seat-lc", CellPool::Desktop)
+            .await;
+
+    // 1. Finished run: old step token gets the recorded ending; terminal token gets 409.
+    let cur_done = at_a_client_step(&owner).await;
+    let done = owner
+        .next(
+            &cur_done.run_token,
+            cur_done.step_seq,
+            &cur_done.stage,
+            receipt(&["patch"]),
+        )
+        .await;
+    assert_eq!(done.status, StatusCode::OK, "{}", done.body);
+    assert_eq!(done.body["decision"]["kind"], "complete");
+    let term_token = done.body["run_token"].clone();
+
+    t.h.advance(3 * DAY_MS);
+    let owner = owner.refreshed();
+    let hits_before = t.desktop[0].hits_on(PATH_NEXT_STEP).len();
+    let from_old = owner
+        .next(
+            &cur_done.run_token,
+            cur_done.step_seq,
+            &cur_done.stage,
+            receipt(&["patch"]),
+        )
+        .await;
+    assert_eq!(from_old.status, StatusCode::OK, "{}", from_old.body);
+    assert_eq!(from_old.raw, done.raw);
+    assert_eq!(t.desktop[0].hits_on(PATH_NEXT_STEP).len(), hits_before);
+
+    let from_term = owner
+        .next(
+            &term_token,
+            cur_done.step_seq + 1,
+            "done",
+            receipt(&["patch"]),
+        )
+        .await;
+    assert_eq!(from_term.status, StatusCode::CONFLICT, "{}", from_term.body);
+    assert_eq!(from_term.body["code"], "conflict", "{}", from_term.body);
+
+    // 2. Cancelled run: 3 days later, old step token gets the recorded cancelled ending.
+    let cur_cancel = at_a_client_step(&owner).await;
+    let cancelled = owner
+        .post(
+            "/v1/workflows/cancel",
+            json!({"run_token": cur_cancel.run_token}),
+        )
+        .await;
+    assert_eq!(cancelled.status, StatusCode::OK, "{}", cancelled.body);
+    assert_eq!(cancelled.body["decision"]["kind"], "halt");
+
+    t.h.advance(3 * DAY_MS);
+    let owner = owner.refreshed();
+    let hits_before = t.desktop[0].hits_on(PATH_NEXT_STEP).len();
+    let after_cancel = owner
+        .next(
+            &cur_cancel.run_token,
+            cur_cancel.step_seq,
+            &cur_cancel.stage,
+            receipt(&["patch"]),
+        )
+        .await;
+    assert_eq!(after_cancel.status, StatusCode::OK, "{}", after_cancel.body);
+    assert_eq!(after_cancel.raw, cancelled.raw);
+    assert_eq!(t.desktop[0].hits_on(PATH_NEXT_STEP).len(), hits_before);
+
+    // 3. Run continued elsewhere (`require_not_replaced`): old token gets 409 token_replaced.
+    let cur_cont = at_a_client_step(&owner).await;
+    let run_id = claims_of(&t.h, &cur_cont.run_token).run_id.to_string();
+    let continued = owner
+        .post("/v1/workflows/continue", json!({"run_id": run_id}))
+        .await;
+    assert_eq!(continued.status, StatusCode::OK, "{}", continued.body);
+
+    t.h.advance(2 * HOUR_MS);
+    let owner = owner.refreshed();
+    let hits_before = t.desktop[0].hits_on(PATH_NEXT_STEP).len();
+    let replaced = owner
+        .next(
+            &cur_cont.run_token,
+            cur_cont.step_seq,
+            &cur_cont.stage,
+            receipt(&["patch"]),
+        )
+        .await;
+    assert_eq!(replaced.status, StatusCode::CONFLICT, "{}", replaced.body);
+    assert_eq!(replaced.body["code"], "conflict", "{}", replaced.body);
+    assert_eq!(
+        replaced.body["reason"], "token_replaced",
+        "{}",
+        replaced.body
+    );
+    assert_eq!(t.desktop[0].hits_on(PATH_NEXT_STEP).len(), hits_before);
+
+    // 4. Run deleted on the cell: 2 hours later, old token gets 404 unknown_instance.
+    let cur_del = at_a_client_step(&owner).await;
+    t.desktop[0].prune_instances();
+    t.h.advance(2 * HOUR_MS);
+    let owner = owner.refreshed();
+    let gone = owner
+        .next(
+            &cur_del.run_token,
+            cur_del.step_seq,
+            &cur_del.stage,
+            receipt(&["patch"]),
+        )
+        .await;
+    assert_eq!(gone.status, StatusCode::NOT_FOUND, "{}", gone.body);
+    assert_eq!(gone.body["code"], "unknown_instance", "{}", gone.body);
+}
+
+/// With a token older than an hour, every caller/auth refusal still holds:
+/// expired or missing login, another person (tenant or seat), another device,
+/// other pool, revoked device, and deleted/erased seat.
+#[tokio::test]
+async fn an_old_token_still_refuses_bad_auth_revoked_erased_and_wrong_caller() {
+    let t = topology(&["desktop-cell-1"], &["saas-cell-1"]).await;
+    let owner =
+        t.h.client_on("tenant-auth", "seat-1", CellPool::Desktop)
+            .await;
+    let cur = at_a_client_step(&owner).await;
+
+    // Register a second device on the same seat (authorized by `owner`),
+    // another seat, another tenant, and a SaaS-pool client before advancing time.
+    let second_device = second_device(&owner, "dev-seat-1-second").await;
+    let other_seat =
+        t.h.client_on("tenant-auth", "seat-2", CellPool::Desktop)
+            .await;
+    let other_tenant =
+        t.h.client_on("tenant-other", "seat-1", CellPool::Desktop)
+            .await;
+    let saas_caller =
+        t.h.client_on("tenant-saas", "seat-saas", CellPool::Saas)
+            .await;
+
+    // Advance past both the 1-hour step TTL and the bearer TTL.
+    t.h.advance(2 * HOUR_MS);
+    let hits_before = t.desktop[0].hits_on(PATH_NEXT_STEP).len();
+
+    let next_body = json!({
+        "run_token": cur.run_token,
+        "step_seq": cur.step_seq,
+        "stage_id": cur.stage,
+        "receipt": receipt(&["patch"]),
+    });
+
+    // 1. Expired login (bearer not refreshed): 401 unauthorized.
+    let expired_login = owner
+        .post("/v1/workflows/next-step", next_body.clone())
+        .await;
+    assert_eq!(
+        expired_login.status,
+        StatusCode::UNAUTHORIZED,
+        "{}",
+        expired_login.body
+    );
+    assert_eq!(expired_login.body["code"], "unauthorized");
+
+    // 2. Missing login: 401 unauthorized.
+    let missing_login =
+        t.h.send(
+            axum::http::Request::builder()
+                .method(axum::http::Method::POST)
+                .uri("/v1/workflows/next-step")
+                .header(axum::http::header::CONTENT_TYPE, "application/json")
+                .body(axum::body::Body::from(next_body.to_string()))
+                .expect("req"),
+        )
+        .await;
+    assert_eq!(missing_login.status, StatusCode::UNAUTHORIZED);
+    assert_eq!(missing_login.body["code"], "unauthorized");
+
+    // 3. Another device of the same seat: 403 forbidden.
+    let r = second_device
+        .refreshed()
+        .post("/v1/workflows/next-step", next_body.clone())
+        .await;
+    assert_eq!(r.status, StatusCode::FORBIDDEN, "{}", r.body);
+    assert_eq!(r.body["code"], "forbidden");
+
+    // 4. Another seat in the same tenant: 403 forbidden.
+    let r = other_seat
+        .refreshed()
+        .post("/v1/workflows/next-step", next_body.clone())
+        .await;
+    assert_eq!(r.status, StatusCode::FORBIDDEN, "{}", r.body);
+    assert_eq!(r.body["code"], "forbidden");
+
+    // 5. Another tenant: 403 forbidden.
+    let r = other_tenant
+        .refreshed()
+        .post("/v1/workflows/next-step", next_body.clone())
+        .await;
+    assert_eq!(r.status, StatusCode::FORBIDDEN, "{}", r.body);
+    assert_eq!(r.body["code"], "forbidden");
+
+    // 6. Other pool (SaaS caller presenting Desktop token): 403 CELL.POOL_MISMATCH.
+    let r = saas_caller
+        .refreshed()
+        .post("/v1/workflows/next-step", next_body.clone())
+        .await;
+    assert_eq!(r.status, StatusCode::FORBIDDEN, "{}", r.body);
+    assert_eq!(r.body["code"], "CELL.POOL_MISMATCH");
+
+    // 7. Revoked device: 401 unauthorized.
+    let owner = owner.refreshed();
+    let rev =
+        t.h.admin(
+            axum::http::Method::POST,
+            "/v1/devices/revoke",
+            Some(json!({
+                "tenant_id": "tenant-auth",
+                "seat_id": "seat-1",
+                "device_id": owner.device_id,
+            })),
+        )
+        .await;
+    assert_eq!(rev.status, StatusCode::OK, "{}", rev.body);
+    let r = owner
+        .post("/v1/workflows/next-step", next_body.clone())
+        .await;
+    assert_eq!(r.status, StatusCode::UNAUTHORIZED, "{}", r.body);
+    assert_eq!(r.body["code"], "unauthorized");
+    assert_eq!(t.desktop[0].hits_on(PATH_NEXT_STEP).len(), hits_before);
+
+    // 8. Deleted account / erased seat: 401 unauthorized.
+    let victim =
+        t.h.client_on("tenant-erase", "seat-erase", CellPool::Desktop)
+            .await;
+    let cur_erase = at_a_client_step(&victim).await;
+    let victim_hits_before = t.desktop[0].hits_on(PATH_NEXT_STEP).len();
+    t.h.advance(2 * HOUR_MS);
+    let victim = victim.refreshed();
+    let erased =
+        t.h.admin(
+            axum::http::Method::POST,
+            "/v1/seats/erase",
+            Some(json!({"tenant_id": "tenant-erase", "seat_id": "seat-erase"})),
+        )
+        .await;
+    assert_eq!(erased.status, StatusCode::OK, "{}", erased.body);
+    let r = victim
+        .next(
+            &cur_erase.run_token,
+            cur_erase.step_seq,
+            &cur_erase.stage,
+            receipt(&["patch"]),
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::UNAUTHORIZED, "{}", r.body);
+    assert_eq!(r.body["code"], "unauthorized");
+
+    // None of the refused calls ever reached the cell.
+    assert_eq!(
+        t.desktop[0].hits_on(PATH_NEXT_STEP).len(),
+        victim_hits_before
+    );
 }
