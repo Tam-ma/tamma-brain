@@ -1,33 +1,31 @@
 #!/usr/bin/env bash
 # Runner-side workflow wrapper for whole-pool moves (.github/workflows/deploy-hetzner.yml).
 # Uploads upgrade-cell-pool.sh and run-pool-move-remote.sh first, then pipes ONLY the
-# gateway admin token on stdin over SSH (no heredoc). Succeeds ONLY when the remote
-# command exits 0 AND its final non-empty line reports the finished action, pool, and tag.
+# gateway admin token on stdin over SSH (never written to disk, no heredoc).
+# Succeeds ONLY when the remote command exits 0 AND its final non-empty line reports
+# POOL_MOVE_DONE with the expected action, pool, and tag.
 #
 # Usage:
-#   invoke-pool-move.sh <action> <pool> <image_tag_or_empty> <accept_unclean_0_or_1> <target> <ssh_port> <ssh_dir>
-# Environment:
-#   ADMIN_TOKEN          Plaintext admin bearer token (required).
-#   SSH_BIN              Optional override for ssh (default: ssh; used by CI wrapper test).
-#   SCP_BIN              Optional override for scp (default: scp; used by CI wrapper test).
-#   REMOTE_DEPLOY_DIR    Remote deploy dir (default: /opt/tamma-brain/deploy).
+#   invoke-pool-move.sh <op_id> <action> <pool> <image_tag_or_empty> <accept_unclean_0_or_1> <target> <ssh_port> <ssh_dir>
 set -euo pipefail
 umask 077
 
-[ "$#" -eq 7 ] || { echo "usage: invoke-pool-move.sh <action> <pool> <image_tag_or_empty> <accept_unclean> <target> <ssh_port> <ssh_dir>" >&2; exit 2; }
-ACTION="$1"
-POOL="$2"
-IMAGE_TAG="$3"
-ACCEPT_UNCLEAN="$4"
-TARGET="$5"
-SSH_PORT="$6"
-SSH_DIR="$7"
+[ "$#" -eq 8 ] || { echo "usage: invoke-pool-move.sh <op_id> <action> <pool> <image_tag_or_empty> <accept_unclean> <target> <ssh_port> <ssh_dir>" >&2; exit 2; }
+OP_ID="$1"
+ACTION="$2"
+POOL="$3"
+IMAGE_TAG="$4"
+ACCEPT_UNCLEAN="$5"
+TARGET="$6"
+SSH_PORT="$7"
+SSH_DIR="$8"
 
 : "${ADMIN_TOKEN:?ADMIN_TOKEN is required}"
 SSH_BIN="${SSH_BIN:-ssh}"
 SCP_BIN="${SCP_BIN:-scp}"
 REMOTE_DEPLOY_DIR="${REMOTE_DEPLOY_DIR:-/opt/tamma-brain/deploy}"
 
+[[ "$OP_ID" =~ ^[A-Za-z0-9._-]+$ ]] || { echo "::error::Invalid operation id." >&2; exit 2; }
 [[ "$ACTION" =~ ^(upgrade|restore|reset_empty)$ ]] || { echo "::error::Invalid pool_upgrade_action." >&2; exit 2; }
 [[ "$POOL" =~ ^(desktop|saas)$ ]] || { echo "::error::Invalid pool_upgrade_pool." >&2; exit 2; }
 [[ "$ACCEPT_UNCLEAN" =~ ^(0|1)$ ]] || { echo "::error::Invalid accept_unclean_stop." >&2; exit 2; }
@@ -48,7 +46,6 @@ COMMON_SSH_OPTS=(
   -o UserKnownHostsFile="$SSH_DIR/known_hosts"
 )
 
-# Upload both scripts before executing (never inline via heredoc with piped stdin).
 "$SCP_BIN" -P "$SSH_PORT" "${COMMON_SSH_OPTS[@]}" \
   deploy/hetzner/upgrade-cell-pool.sh "${TARGET}:${REMOTE_DEPLOY_DIR}/upgrade-cell-pool.sh"
 "$SCP_BIN" -P "$SSH_PORT" "${COMMON_SSH_OPTS[@]}" \
@@ -59,7 +56,7 @@ trap 'rm -f "$out_file"' EXIT
 
 rc=0
 printf '%s' "$ADMIN_TOKEN" | "$SSH_BIN" -p "$SSH_PORT" "${COMMON_SSH_OPTS[@]}" -o ConnectTimeout=15 "$TARGET" \
-  "bash '${REMOTE_DEPLOY_DIR}/run-pool-move-remote.sh' '${ACTION}' '${POOL}' '${IMAGE_TAG}' '${ACCEPT_UNCLEAN}'" \
+  "bash '${REMOTE_DEPLOY_DIR}/run-pool-move-remote.sh' '${OP_ID}' '${ACTION}' '${POOL}' '${IMAGE_TAG}' '${ACCEPT_UNCLEAN}'" \
   | tee "$out_file" || rc=$?
 
 if [ "$rc" -ne 0 ]; then

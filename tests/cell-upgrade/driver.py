@@ -559,14 +559,14 @@ def cmd_verify_reopened(gateway_url: str, key_dir: Path, state_path: Path, phase
     st, _, body = d.request("POST", "/v1/workflows/active", {}, caps=CAP_BY_RUN_ID, retries=5)
     assert_ok(f"[{phase}] /v1/workflows/active", st, body)
     if len(body.get("runs", [])) < 2:
-        raise RuntimeError(f"[{phase}] expected >=2 active runs, got {len(body.get('runs', []))}")
+        raise RuntimeError(f"[{phase}] /v1/workflows/active returned fewer runs than expected")
     print(f">>> [{phase}] POST /v1/workflows/active: HTTP 200")
 
     # 2. /v1/workflows/open
     st, _, body = d.request("POST", "/v1/workflows/open", {}, caps=CAP_BY_RUN_ID, retries=5)
     assert_ok(f"[{phase}] /v1/workflows/open", st, body)
     if len(body.get("runs", [])) < 2:
-        raise RuntimeError(f"[{phase}] expected >=2 open runs, got {len(body.get('runs', []))}")
+        raise RuntimeError(f"[{phase}] /v1/workflows/open returned fewer runs than expected")
     print(f">>> [{phase}] POST /v1/workflows/open: HTTP 200")
 
     # 3. /v1/workflows/continue (fresh on after-move; also works on restore_step_run)

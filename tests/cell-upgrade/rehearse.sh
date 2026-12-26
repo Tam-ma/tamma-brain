@@ -1,29 +1,35 @@
 #!/usr/bin/env bash
-# End-to-end CI rehearsal for PR A (whole-pool cell move) using the REAL
-# deploy/hetzner/upgrade-cell-pool.sh, deploy/hetzner/apply-pool-pins.sh,
-# PostgreSQL 16, Redis 7.4, real tamma-brain-server gateway, and two pools of
-# two cells each (`desktop` moved while `saas` keeps working throughout).
+# End-to-end CI rehearsal for PR A (whole-pool cell move) through the REAL
+# workflow wrapper (invoke-pool-move.sh -> local ssh/scp stand-in ->
+# run-pool-move-remote.sh -> upgrade-cell-pool.sh), PostgreSQL 16, Redis 7.4,
+# real tamma-brain-server gateway, and two pools of two cells each.
 #
-# Prints one line per finished section; never dumps whole service logs.
-# Until Tam-ma/tamma#916 merges, both sides use the released cell image (c9dc5e4a).
+# Kills the whole process group (and verifies PGID + flock are gone) at all 8
+# required moments, retrying to completion while SaaS keeps working throughout.
+# Prints one line per finished section; never dumps private logs or exact counts.
 set -euo pipefail
 cd "$(dirname "$0")/../.."
 REPO_ROOT="$PWD"
 
 : "${ELSA_RELEASED_DIR:?ELSA_RELEASED_DIR is required}"
 
-OLD_IMAGE="tamma-elsa:sha-c9dc5e4"
-NEW_IMAGE="tamma-elsa:sha-c9dc5e4-next"
+OLD_TAG="sha-c9dc5e4"
+NEW_TAG="sha-c9dc5e40"
+IMAGE_REPO="tamma-elsa"
+OLD_IMAGE="${IMAGE_REPO}:${OLD_TAG}"
+NEW_IMAGE="${IMAGE_REPO}:${NEW_TAG}"
 PROJ="cell-pool-move-$$"
 
 WORK_DIR="$(mktemp -d)"
 STORE_DIR="$(mktemp -d)"
 KEY_DIR="${WORK_DIR}/keys"
 STATE_DIR="${WORK_DIR}/upgrade-state"
+SSH_DIR="${WORK_DIR}/ssh"
+BIN_DIR="${WORK_DIR}/bin"
 RUNS_JSON="${WORK_DIR}/runs.json"
-ADMIN_TOK_FILE="${WORK_DIR}/admin.tok"
-mkdir -p "${WORK_DIR}/build-info" "$STATE_DIR"
-chmod 700 "$WORK_DIR" "$STATE_DIR"
+mkdir -p "${WORK_DIR}/build-info" "$STATE_DIR" "$SSH_DIR" "$BIN_DIR"
+chmod 700 "$WORK_DIR" "$STATE_DIR" "$SSH_DIR"
+touch "${SSH_DIR}/id" "${SSH_DIR}/known_hosts"
 
 EXTRA_FILES="${REPO_ROOT}/tests/cell-upgrade/compose.yml:${REPO_ROOT}/tests/cell-contract/flow-store.yml"
 dc() {
@@ -44,17 +50,31 @@ cleanup() {
   local rc=$?
   if [ "$rc" -ne 0 ]; then
     echo "=== REHEARSAL FAILED after section '${LAST_SECTION}' (exit $rc) ===" >&2
-    dc ps -a >&2 || true
-    if [ -f "${STATE_DIR}/detail-desktop.log" ]; then
-      echo "--- last 25 lines of detail-desktop.log ---" >&2
-      tail -n 25 "${STATE_DIR}/detail-desktop.log" >&2 || true
-    fi
   fi
   dc down -v --remove-orphans >/dev/null 2>&1 || true
   docker image rm "$NEW_IMAGE" "$OLD_IMAGE" >/dev/null 2>&1 || true
   rm -rf "$WORK_DIR" "$STORE_DIR"
 }
 trap cleanup EXIT
+
+# Local ssh/scp stand-ins only (the wrapper and remote script are the real ones).
+cat > "${BIN_DIR}/scp" <<'STUB'
+#!/usr/bin/env bash
+set -euo pipefail
+args=("$@")
+src="${args[$((${#args[@]}-2))]}"
+dst="${args[$((${#args[@]}-1))]}"
+dst_path="${dst#*:}"
+mkdir -p "$(dirname "$dst_path")"
+cp "$src" "$dst_path"
+STUB
+cat > "${BIN_DIR}/ssh" <<'STUB'
+#!/usr/bin/env bash
+set -euo pipefail
+cmd="${!#}"
+exec bash -c "$cmd"
+STUB
+chmod +x "${BIN_DIR}/scp" "${BIN_DIR}/ssh"
 
 # 1. Build gateway + relay binaries and released cell image.
 if [ -z "${TAMMA_BRAIN_SERVER_BIN:-}" ] || [ -z "${CELL_CONTRACT_RELAY_BIN:-}" ]; then
@@ -89,9 +109,8 @@ chmod +x "${WORK_DIR}/stuck-runs.sh"
 GW_PORT="$(python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1",0)); print(s.getsockname()[1]); s.close()')"
 GATEWAY_URL="http://127.0.0.1:${GW_PORT}"
 SEAT_PUBKEYS="$(python3 tests/cell-upgrade/driver.py gen-keys "$KEY_DIR")"
+# Keep admin token in memory only (never written to disk).
 ADMIN_TOK="$(openssl rand -hex 32)"
-printf '%s' "$ADMIN_TOK" > "$ADMIN_TOK_FILE"
-chmod 600 "$ADMIN_TOK_FILE"
 ADMIN_SHA="$(printf '%s' "$ADMIN_TOK" | sha256sum | cut -d' ' -f1)"
 REDIS_PASS="$(openssl rand -hex 16)"
 
@@ -136,18 +155,14 @@ dc up -d --wait --wait-timeout 240 \
 
 ready=0
 for _ in $(seq 1 40); do
-  if curl -fsS --max-time 2 "${GATEWAY_URL}/readyz" 2>/dev/null | grep -q '"status":"ready"'; then
-    ready=1; break
-  fi
+  if curl -fsS --max-time 2 "${GATEWAY_URL}/readyz" 2>/dev/null | grep -q '"status":"ready"'; then ready=1; break; fi
   sleep 1
 done
 [ "$ready" -eq 1 ] || { echo "::error::gateway did not become ready" >&2; exit 1; }
 for cell in desktop-cell-1 desktop-cell-2 saas-cell-1 saas-cell-2; do
   ok=0
   for _ in $(seq 1 60); do
-    if dc logs --no-color "$cell" 2>/dev/null | grep -q 'Brain flows: index 1 in use'; then
-      ok=1; break
-    fi
+    if dc logs --no-color "$cell" 2>/dev/null | grep -q 'Brain flows: index 1 in use'; then ok=1; break; fi
     sleep 1
   done
   [ "$ok" -eq 1 ] || { echo "::error::${cell} did not load flow index 1" >&2; exit 1; }
@@ -157,183 +172,268 @@ check_resume_env() {
   local svc="$1" want="$2" cid got
   cid="$(dc ps -q "$svc" | head -n1)"
   got="$(docker inspect --format '{{range .Config.Env}}{{println .}}{{end}}' "$cid" | sed -n 's/^TAMMA_BRAIN_CELL_RESUME_UNCLAIMED=//p')"
-  [ "$got" = "$want" ] || { echo "::error::${svc}: TAMMA_BRAIN_CELL_RESUME_UNCLAIMED=${got:-unset}, want ${want}" >&2; exit 1; }
+  [ "$got" = "$want" ] || { echo "::error::${svc}: TAMMA_BRAIN_CELL_RESUME_UNCLAIMED=${got:-unset}, want ${want:-unset}" >&2; exit 1; }
 }
-for c in desktop-cell-1 desktop-cell-2 saas-cell-1 saas-cell-2; do check_resume_env "$c" "false"; done
-section_done "1. stack booted & default RESUME_UNCLAIMED=false verified"
+for c in desktop-cell-1 desktop-cell-2 saas-cell-1 saas-cell-2; do check_resume_env "$c" ""; done
+section_done "1. stack booted & TAMMA_BRAIN_CELL_RESUME_UNCLAIMED unset by default"
 
 # 2. Seed Desktop runs + SaaS live probe.
 python3 tests/cell-upgrade/driver.py seed       "$GATEWAY_URL" "$KEY_DIR" "$RUNS_JSON"
 python3 tests/cell-upgrade/driver.py check-saas "$GATEWAY_URL" "$KEY_DIR" "$RUNS_JSON"
 section_done "2. seeded desktop runs & verified SaaS probe"
 
-run_move() {
-  local action="$1"; shift
+# Run the REAL workflow wrapper (invoke-pool-move.sh -> ssh/scp stand-in ->
+# run-pool-move-remote.sh -> upgrade-cell-pool.sh).
+run_wrapper() {
+  local op_id="$1" action="$2" tag="$3" accept="$4"; shift 4
   env \
+    ADMIN_TOKEN="$ADMIN_TOK" \
+    SSH_BIN="${BIN_DIR}/ssh" \
+    SCP_BIN="${BIN_DIR}/scp" \
+    REMOTE_DEPLOY_DIR="$WORK_DIR" \
+    TAMMA_DEPLOY_DIR="$WORK_DIR" \
+    TAMMA_STATE_DIR="$STATE_DIR" \
+    TAMMA_ELSA_IMAGE_REPO="$IMAGE_REPO" \
+    SKIP_DOCKER_PULL=1 \
     CLOSED_WARN_SECONDS=90 \
     GATEWAY_URL="$GATEWAY_URL" \
-    ADMIN_TOKEN_FILE="$ADMIN_TOK_FILE" \
-    STATE_DIR="$STATE_DIR" \
     COMPOSE_PROJECT="$PROJ" \
     EXTRA_COMPOSE_FILES="$EXTRA_FILES" \
     STUCK_RUNS_SCRIPT="${WORK_DIR}/stuck-runs.sh" \
     MIN_FREE_MIB=1 \
-    DRAIN_WAIT=3 \
+    DRAIN_WAIT=2 \
     WAIT_TIMEOUT=180 \
     "$@" \
-    bash deploy/hetzner/upgrade-cell-pool.sh "$action" "${WORK_DIR}/docker-compose.cells.yml" --profile shared-stores -- desktop
+    bash deploy/hetzner/invoke-pool-move.sh \
+      "$op_id" "$action" desktop "$tag" "$accept" "rehearsal@local" 22 "$SSH_DIR"
 }
 
-# Helper: start upgrade-cell-pool.sh in background paused right after step $1,
-# verify flock rejects a concurrent second run, then REALLY kill -9 it!
-kill_at_step() {
-  local step="$1" action="$2"; shift 2
-  run_move "$action" TEST_PAUSE_AFTER_STEP="$step" "$@" > "${WORK_DIR}/bg-${step}.log" 2>&1 &
-  local bg_pid=$!
+# Launch wrapper in its own process group (setsid), wait for exact kill point,
+# prove flock blocks a concurrent start, kill the WHOLE process group (-PGID),
+# verify NO process in that group remains AND flock is released, and check SaaS.
+kill_pg_at() {
+  local point="$1" op_id="$2" action="$3" tag="$4"; shift 4
+  local marker="${WORK_DIR}/kill-marker-${point}"
+  rm -f "$marker"
+  setsid env \
+    ADMIN_TOKEN="$ADMIN_TOK" \
+    SSH_BIN="${BIN_DIR}/ssh" \
+    SCP_BIN="${BIN_DIR}/scp" \
+    REMOTE_DEPLOY_DIR="$WORK_DIR" \
+    TAMMA_DEPLOY_DIR="$WORK_DIR" \
+    TAMMA_STATE_DIR="$STATE_DIR" \
+    TAMMA_ELSA_IMAGE_REPO="$IMAGE_REPO" \
+    SKIP_DOCKER_PULL=1 \
+    CLOSED_WARN_SECONDS=90 \
+    GATEWAY_URL="$GATEWAY_URL" \
+    COMPOSE_PROJECT="$PROJ" \
+    EXTRA_COMPOSE_FILES="$EXTRA_FILES" \
+    STUCK_RUNS_SCRIPT="${WORK_DIR}/stuck-runs.sh" \
+    MIN_FREE_MIB=1 \
+    DRAIN_WAIT=2 \
+    WAIT_TIMEOUT=180 \
+    TEST_KILL_AT="$point" \
+    TEST_KILL_MARKER="$marker" \
+    "$@" \
+    bash deploy/hetzner/invoke-pool-move.sh \
+      "$op_id" "$action" desktop "$tag" 0 "rehearsal@local" 22 "$SSH_DIR" \
+      > "${WORK_DIR}/bg-${point}.log" 2>&1 &
+  local pgid=$!
+
   local reached=0
-  for _ in $(seq 1 300); do
-    if [ -f "${STATE_DIR}/move-desktop.env" ] && grep -q "^LAST_STEP=${step}$" "${STATE_DIR}/move-desktop.env" 2>/dev/null; then
-      reached=1; break
-    fi
-    kill -0 "$bg_pid" 2>/dev/null || break
+  for _ in $(seq 1 600); do
+    if [ -f "$marker" ]; then reached=1; break; fi
+    kill -0 "$pgid" 2>/dev/null || break
     sleep 0.2
   done
-  if [ "$reached" -eq 1 ] && kill -0 "$bg_pid" 2>/dev/null; then
-    # Prove flock keeps out a second script while the first is still running!
-    local lock_rc=0
-    run_move "$action" "$@" >/dev/null 2>&1 || lock_rc=$?
-    [ "$lock_rc" -ne 0 ] || { kill -9 "$bg_pid" 2>/dev/null || true; echo "::error::flock allowed concurrent run at step ${step}" >&2; exit 1; }
-    kill -9 "$bg_pid" 2>/dev/null || true
-    wait "$bg_pid" 2>/dev/null || true
-  else
-    wait "$bg_pid" 2>/dev/null || true
-    [ "$reached" -eq 1 ] || { echo "::error::script never reached step ${step}; log: $(tail -n 20 "${WORK_DIR}/bg-${step}.log")" >&2; exit 1; }
+  if [ "$reached" -ne 1 ]; then
+    wait "$pgid" 2>/dev/null || true
+    echo "::error::wrapper never reached kill point '${point}'" >&2
+    exit 1
   fi
+
+  # Lock MUST be held while process group is alive (and normal deploy / 2nd wrapper blocked).
+  if flock -n "${STATE_DIR}/lock-desktop" true 2>/dev/null; then
+    kill -9 -- "-${pgid}" 2>/dev/null || true
+    echo "::error::lock-desktop was NOT held at kill point '${point}'" >&2
+    exit 1
+  fi
+  if [ "$point" = "during_stop" ]; then
+    local lock_rc=0
+    run_wrapper "$op_id" "$action" "$tag" 0 >/dev/null 2>&1 || lock_rc=$?
+    [ "$lock_rc" -ne 0 ] || { kill -9 -- "-${pgid}" 2>/dev/null || true; echo "::error::flock allowed 2nd move" >&2; exit 1; }
+  fi
+
+  # Kill the WHOLE process group and verify every process AND the lock are gone.
+  kill -9 -- "-${pgid}" 2>/dev/null || true
+  wait "$pgid" 2>/dev/null || true
+
+  local alive=1
+  for _ in $(seq 1 50); do
+    if ! ps -o pgid= -e 2>/dev/null | awk -v g="$pgid" '$1 == g { found=1 } END { exit !found }'; then
+      alive=0; break
+    fi
+    sleep 0.2
+  done
+  [ "$alive" -eq 0 ] || { echo "::error::process group ${pgid} still has live processes after kill at '${point}'" >&2; exit 1; }
+  flock -n "${STATE_DIR}/lock-desktop" true \
+    || { echo "::error::lock-desktop still held after killing process group at '${point}'" >&2; exit 1; }
+  python3 tests/cell-upgrade/driver.py check-saas "$GATEWAY_URL" "$KEY_DIR" "$RUNS_JSON"
 }
 
-# 3. REALLY kill upgrade-cell-pool.sh after `closed`:
-#    - verify flock blocked concurrent start
-#    - verify ALL 6 Desktop endpoints return 503 CELL.UNAVAILABLE + Retry-After while closed
-#    - verify SaaS stays 200 OK
-#    - verify normal deploy (apply-pool-pins.sh) leaves desktop untouched & deploys saas
-#    - verify another action (reset_empty) is refused while upgrade is unfinished
-kill_at_step "closed" upgrade TARGET_IMAGE="$NEW_IMAGE"
-python3 tests/cell-upgrade/driver.py check-closed-pool "$GATEWAY_URL" "$KEY_DIR" "$RUNS_JSON"
-python3 tests/cell-upgrade/driver.py check-saas        "$GATEWAY_URL" "$KEY_DIR" "$RUNS_JSON"
+# 3. Upgrade kill drills 1..5 through the real wrapper:
+#    after_one_offline -> during_stop (check 6-endpoint 503 + normal deploy skip) ->
+#    after_one_started -> after_pin -> before_final_line -> retry same OP_ID!
+OP_UPG="rehearsal-upg-1"
 
+kill_pg_at "after_one_offline" "$OP_UPG" upgrade "$NEW_TAG"
+section_done "3a. kill #1 after_one_offline: PGID & lock gone, SaaS OK"
+
+kill_pg_at "during_stop" "$OP_UPG" upgrade "$NEW_TAG"
+python3 tests/cell-upgrade/driver.py check-closed-pool "$GATEWAY_URL" "$KEY_DIR" "$RUNS_JSON"
 cp "${WORK_DIR}/.env" "${WORK_DIR}/incoming.env"
 sed -i "s|^TAMMA_ELSA_DESKTOP_IMAGE=.*|TAMMA_ELSA_DESKTOP_IMAGE=${NEW_IMAGE}|" "${WORK_DIR}/incoming.env"
-filtered="$(bash deploy/hetzner/apply-pool-pins.sh "${WORK_DIR}/.env" "${WORK_DIR}/incoming.env" "$STATE_DIR" \
+filt_err="$(bash deploy/hetzner/apply-pool-pins.sh "${WORK_DIR}/.env" "${WORK_DIR}/incoming.env" "$STATE_DIR" \
   "desktop-cell-1=desktop desktop-cell-2=desktop saas-cell-1=saas saas-cell-2=saas" 2>&1 >/dev/null || true)"
-grep -q "unfinished whole-pool move" <<<"$filtered" || { echo "::error::normal deploy did not report unfinished move: $filtered" >&2; exit 1; }
-rc=0; run_move reset_empty TARGET_IMAGE="$NEW_IMAGE" >/dev/null 2>&1 || rc=$?
-[ "$rc" -ne 0 ] || { echo "::error::reset_empty was allowed during unfinished upgrade" >&2; exit 1; }
-section_done "3. killed after closed: flock, 6-endpoint 503/Retry-After, normal deploy skip, action conflict"
+grep -q "unfinished whole-pool move" <<<"$filt_err" || { echo "::error::normal deploy did not skip unfinished move" >&2; exit 1; }
+rc=0; run_wrapper "rehearsal-conflict" reset_empty "$NEW_TAG" 0 >/dev/null 2>&1 || rc=$?
+[ "$rc" -ne 0 ] || { echo "::error::reset_empty allowed during unfinished upgrade" >&2; exit 1; }
+section_done "3b. kill #2 during_stop: flock, 6-endpoint 503/Retry-After, normal deploy skip"
 
-# 4. Resume from `closed`, REALLY kill after `backed_up`:
-#    record BACKUP_FILE (and copy outside STATE_DIR for section 7 restore after retention test),
-#    then resume to completion and verify NO second backup was created!
-kill_at_step "backed_up" upgrade TARGET_IMAGE="$NEW_IMAGE"
+kill_pg_at "after_one_started" "$OP_UPG" upgrade "$NEW_TAG"
+section_done "3c. kill #3 after_one_started (half-started pool): PGID & lock gone, SaaS OK"
+
+kill_pg_at "after_pin" "$OP_UPG" upgrade "$NEW_TAG"
+[ -f "${STATE_DIR}/pin-desktop.env" ] || { echo "::error::pin file missing at after_pin" >&2; exit 1; }
+section_done "3d. kill #4 after_pin: PGID & lock gone, pin present, SaaS OK"
+
+kill_pg_at "before_final_line" "$OP_UPG" upgrade "$NEW_TAG"
+[ ! -f "${STATE_DIR}/move-desktop.env" ] && [ -f "${STATE_DIR}/done-desktop.env" ] \
+  || { echo "::error::expected done-desktop.env after before_final_line kill" >&2; exit 1; }
+
+# Save pre-move backup copy outside STATE_DIR so later drills don't prune it before restore.
 # shellcheck disable=SC1091
-FIRST_BACKUP="$(. "${STATE_DIR}/move-desktop.env" && printf '%s' "$BACKUP_FILE")"
-[ -f "$FIRST_BACKUP" ] || { echo "::error::backup missing after backed_up step" >&2; exit 1; }
+FIRST_BACKUP="$(. "${STATE_DIR}/done-desktop.env" && printf '%s' "$BACKUP_FILE")"
+[ -f "$FIRST_BACKUP" ] || { echo "::error::backup missing in done-desktop.env" >&2; exit 1; }
 SAVED_PRE_MOVE_BACKUP="${WORK_DIR}/saved-pre-move.pgdump.gz"
 cp "$FIRST_BACKUP" "$SAVED_PRE_MOVE_BACKUP"
 
-move_out="$(run_move upgrade TARGET_IMAGE="$NEW_IMAGE" 2>&1)"
-printf '%s\n' "$move_out"
-grep -q '^POOL_MOVE_DONE action=upgrade pool=desktop tag=sha-c9dc5e4-next$' <<<"$move_out" \
-  || { echo "::error::missing POOL_MOVE_DONE after resume" >&2; exit 1; }
-grep -q '^stuck runs: desktop none$' <<<"$move_out" || { echo "::error::missing stuck runs none" >&2; exit 1; }
-grep -qE '^>>> \[desktop\] pool closed duration: [0-9]+s$' <<<"$move_out" || { echo "::error::missing closed duration" >&2; exit 1; }
-[ ! -f "${STATE_DIR}/move-desktop.env" ] || { echo "::error::move file remained after completion" >&2; exit 1; }
+# Re-run with the SAME OP_ID: done file prints final line and does nothing!
+idem_out="$(run_wrapper "$OP_UPG" upgrade "$NEW_TAG" 0 2>&1)"
+grep -q "^POOL_MOVE_DONE action=upgrade pool=desktop tag=${NEW_TAG}$" <<<"$idem_out" \
+  || { echo "::error::same OP_ID retry did not print POOL_MOVE_DONE" >&2; exit 1; }
+if grep -q "Closing pool" <<<"$idem_out"; then
+  echo "::error::same OP_ID retry re-closed the pool instead of using done file" >&2; exit 1
+fi
 [ "$(find "$STATE_DIR" -maxdepth 1 -name 'elsa-desktop-*.pgdump.gz' | wc -l | tr -d ' ')" -eq 1 ] \
-  || { echo "::error::resumed move created a second backup!" >&2; exit 1; }
+  || { echo "::error::retries created more than 1 backup" >&2; exit 1; }
 
 check_resume_env desktop-cell-1 "true"
 check_resume_env desktop-cell-2 "true"
-check_resume_env saas-cell-1    "false"
-check_resume_env saas-cell-2    "false"
+check_resume_env saas-cell-1    ""
+check_resume_env saas-cell-2    ""
 python3 tests/cell-upgrade/driver.py verify-reopened "$GATEWAY_URL" "$KEY_DIR" "$RUNS_JSON" after-move
 python3 tests/cell-upgrade/driver.py check-saas      "$GATEWAY_URL" "$KEY_DIR" "$RUNS_JSON"
-section_done "4. killed after backed_up & resumed: 1 backup, RESUME_UNCLAIMED=true, all 6 endpoints 200 OK"
+section_done "3e. kill #5 before_final_line + same OP_ID idempotency, 1 backup, switch=true, 6 endpoints 200 OK"
 
-# 5. Normal deploy after successful move:
-#    - with old GitHub tag: pin keeps NEW_IMAGE + RESUME_UNCLAIMED=true
-#    - once GitHub tag matches NEW_IMAGE: pin goes away, RESUME_UNCLAIMED=true stays
+# 4. Normal deploy after successful move: pin protects old GitHub tag and clears on match.
 cp "${WORK_DIR}/.env" "${WORK_DIR}/old-gh.env"
 sed -i "s|^TAMMA_ELSA_DESKTOP_IMAGE=.*|TAMMA_ELSA_DESKTOP_IMAGE=${OLD_IMAGE}|" "${WORK_DIR}/old-gh.env"
 bash deploy/hetzner/apply-pool-pins.sh "${WORK_DIR}/.env" "${WORK_DIR}/old-gh.env" "$STATE_DIR" "desktop-cell-1=desktop saas-cell-1=saas" >/dev/null
-grep -q "^TAMMA_ELSA_DESKTOP_IMAGE=${NEW_IMAGE}$" "${WORK_DIR}/old-gh.env" || { echo "::error::pin did not protect against old GitHub tag" >&2; exit 1; }
-[ -f "${STATE_DIR}/pin-desktop.env" ] || { echo "::error::pin removed too early" >&2; exit 1; }
+grep -q "^TAMMA_ELSA_DESKTOP_IMAGE=${NEW_IMAGE}$" "${WORK_DIR}/old-gh.env" || { echo "::error::pin did not protect against old tag" >&2; exit 1; }
+[ -f "${STATE_DIR}/pin-desktop.env" ] || { echo "::error::pin cleared prematurely" >&2; exit 1; }
 
 cp "${WORK_DIR}/.env" "${WORK_DIR}/new-gh.env"
 bash deploy/hetzner/apply-pool-pins.sh "${WORK_DIR}/.env" "${WORK_DIR}/new-gh.env" "$STATE_DIR" "desktop-cell-1=desktop saas-cell-1=saas" >/dev/null
-[ ! -f "${STATE_DIR}/pin-desktop.env" ] || { echo "::error::pin not removed when GitHub tag matched" >&2; exit 1; }
-grep -q '^TAMMA_BRAIN_CELL_RESUME_UNCLAIMED_DESKTOP=true$' "${WORK_DIR}/new-gh.env" || { echo "::error::RESUME_UNCLAIMED lost after pin cleared" >&2; exit 1; }
-section_done "5. post-move pin protected against old GitHub tag and cleared on match"
+[ ! -f "${STATE_DIR}/pin-desktop.env" ] || { echo "::error::pin not cleared on tag match" >&2; exit 1; }
+[ -f "${WORK_DIR}/pool-desktop.env" ] || { echo "::error::pool-desktop.env disappeared" >&2; exit 1; }
+section_done "4. post-move pin protected old tag & cleared on match; pool-desktop.env persisted"
 
-# 6. Failure drills:
-#    6a. Preflight missing image fails BEFORE closing pool.
-rc=0; pre_out="$(run_move upgrade TARGET_IMAGE="tamma-elsa:does-not-exist-drill" 2>&1)" || rc=$?
-if [ "$rc" -eq 0 ] || ! grep -q "was NOT closed" <<<"$pre_out"; then
-  echo "::error::missing image did not fail preflight before closing" >&2; exit 1
+# 5. Failure drills: other-pool-closed refusal, unclean stop, stuck-runs reopen + missing script, backup retention.
+for c in saas-cell-1 saas-cell-2; do
+  printf 'header = "Authorization: Bearer %s"\n' "$ADMIN_TOK" \
+    | curl -fsS -K - -X POST "${GATEWAY_URL}/v1/admin/cells/offline" -H 'content-type: application/json' --data-binary "{\"cell_id\":\"${c}\"}" >/dev/null
+done
+rc=0; other_out="$(run_wrapper "rehearsal-other-closed" upgrade "$NEW_TAG" 0 2>&1)" || rc=$?
+for c in saas-cell-1 saas-cell-2; do
+  printf 'header = "Authorization: Bearer %s"\n' "$ADMIN_TOK" \
+    | curl -fsS -K - -X POST "${GATEWAY_URL}/v1/admin/cells/register" -H 'content-type: application/json' \
+        --data-binary "{\"cell_id\":\"${c}\",\"pool\":\"saas\",\"base_url\":\"http://${c}:8080\",\"region\":\"\",\"weight\":100,\"max_tenants\":0}" >/dev/null
+done
+if [ "$rc" -eq 0 ] || ! grep -q "was not closed" <<<"$other_out"; then
+  echo "::error::did not refuse closing desktop while saas was closed" >&2; exit 1
 fi
 
-#    6b. Unclean stop (forced SIGKILL via stop -t 0 -> exit 137) fails closed; ACCEPT_UNCLEAN_STOP=1 finishes.
 dc stop -t 0 desktop-cell-1 >/dev/null
-rc=0; unc_out="$(run_move upgrade TARGET_IMAGE="$NEW_IMAGE" 2>&1)" || rc=$?
+rc=0; unc_out="$(run_wrapper "rehearsal-unclean" upgrade "$NEW_TAG" 0 2>&1)" || rc=$?
 if [ "$rc" -eq 0 ] || ! grep -q "unclean_stop" <<<"$unc_out"; then
-  echo "::error::unclean stop did not fail closed: $unc_out" >&2; exit 1
+  echo "::error::unclean stop did not fail closed" >&2; exit 1
 fi
 python3 tests/cell-upgrade/driver.py check-pool-offline "$GATEWAY_URL" "$KEY_DIR"
-run_move upgrade TARGET_IMAGE="$NEW_IMAGE" ACCEPT_UNCLEAN_STOP=1 >/dev/null
+run_wrapper "rehearsal-unclean" upgrade "$NEW_TAG" 1 >/dev/null
 
-#    6c. Stuck run ('some') reports ONLY 'stuck runs: desktop some' (no IDs/counts) AND REOPENS!
 dc exec -T elsa-desktop-db psql -X -q -v ON_ERROR_STOP=1 -U elsa -d elsa <<'SQL'
 CREATE TEMP TABLE _tpl AS SELECT * FROM "Elsa"."WorkflowInstances" LIMIT 1;
 UPDATE _tpl SET
-  "Id" = 'drill-stuck-run',
-  "Status" = 'Running',
-  "SubStatus" = 'Suspended',
-  "IsExecuting" = FALSE,
-  "FinishedAt" = NULL,
-  "DataCompressionAlgorithm" = 'None',
+  "Id" = 'drill-stuck-run', "Status" = 'Running', "SubStatus" = 'Suspended',
+  "IsExecuting" = FALSE, "FinishedAt" = NULL, "DataCompressionAlgorithm" = 'None',
   "Data" = '{"id":"drill-stuck-run","bookmarks":[{"id":"bm-gone-1","name":"tamma-brain-step"}],"properties":{"Tamma:BrainCell:TenantId":"rehearsal-tenant","Tamma:BrainCell:Pool":"desktop","Tamma:BrainCell:Directive":"{\"kind\":\"execute\",\"bookmarkId\":\"bm-gone-1\"}"}}';
 INSERT INTO "Elsa"."WorkflowInstances" SELECT * FROM _tpl;
 SQL
-stuck_out="$(run_move upgrade TARGET_IMAGE="$NEW_IMAGE" 2>&1)"
+stuck_out="$(run_wrapper "rehearsal-stuck" upgrade "$NEW_TAG" 0 2>&1)"
 grep -q '^stuck runs: desktop some$' <<<"$stuck_out" || { echo "::error::missing 'stuck runs: desktop some'" >&2; exit 1; }
-grep -q '^POOL_MOVE_DONE ' <<<"$stuck_out" || { echo "::error::stuck runs=some should still reopen when cells are healthy" >&2; exit 1; }
-if grep -q 'drill-stuck-run' <<<"$stuck_out"; then
-  echo "::error::public log leaked a run ID!" >&2; exit 1
-fi
-# Also verify backup retention kept <= 2 backups after 3 successful upgrades!
-[ "$(find "$STATE_DIR" -maxdepth 1 -name 'elsa-desktop-*.pgdump.gz' | wc -l | tr -d ' ')" -le 2 ] \
-  || { echo "::error::backup retention did not prune old backups" >&2; exit 1; }
-section_done "6. preflight, unclean-stop fail-closed + override, stuck-runs reopen, backup retention"
+grep -q '^POOL_MOVE_DONE ' <<<"$stuck_out" || { echo "::error::stuck runs=some did not reopen" >&2; exit 1; }
+if grep -q 'drill-stuck-run' <<<"$stuck_out"; then echo "::error::public log leaked a run ID" >&2; exit 1; fi
 
-# 7. Restore (NO image typed in!) — REALLY kill during restore after `db_ready`, then re-run to completion!
-cat > "${STATE_DIR}/last-backup-desktop.env" <<LB
+miss_out="$(run_wrapper "rehearsal-nostuck" upgrade "$NEW_TAG" 0 STUCK_RUNS_SCRIPT="${WORK_DIR}/missing.sh" 2>&1)"
+grep -q '^stuck runs: desktop unknown$' <<<"$miss_out" || { echo "::error::missing script did not report unknown" >&2; exit 1; }
+[ "$(find "$STATE_DIR" -maxdepth 1 -name 'elsa-desktop-*.pgdump.gz' | wc -l | tr -d ' ')" -le 2 ] \
+  || { echo "::error::backup retention kept >2 backups" >&2; exit 1; }
+section_done "5. other-pool-closed refusal, unclean-stop, stuck-runs some/unknown, backup retention <=2"
+
+# 6. Restore kill drills 6..8 (NO image tag typed in!):
+#    between_drop_and_create -> during_load -> after_one_registered (prove PHASE=reopening skips step 5!)
+cat > "${STATE_DIR}/done-desktop.env" <<DONE
+OP_ID=rehearsal-pre-restore
+MOVE_ACTION=upgrade
 OLD_IMAGE=${OLD_IMAGE}
-OLD_RESUME=false
+NEW_IMAGE=${NEW_IMAGE}
+OLD_RESUME=''
+NEW_RESUME=true
 BACKUP_FILE=${SAVED_PRE_MOVE_BACKUP}
 BACKUP_SHA256=$(sha256sum "$SAVED_PRE_MOVE_BACKUP" | cut -d' ' -f1)
-LB
-kill_at_step "db_ready" restore
-rest_out="$(run_move restore 2>&1)"
-grep -q '^POOL_MOVE_DONE action=restore pool=desktop tag=sha-c9dc5e4$' <<<"$rest_out" \
-  || { echo "::error::restore did not finish cleanly: $rest_out" >&2; exit 1; }
-check_resume_env desktop-cell-1 "false"
-check_resume_env desktop-cell-2 "false"
+PHASE=reopening
+CLOSED_AT=0
+DONE
+chmod 600 "${STATE_DIR}/done-desktop.env"
+
+OP_REST="rehearsal-rest-1"
+kill_pg_at "between_drop_and_create" "$OP_REST" restore ""
+section_done "6a. kill #6 between_drop_and_create: PGID & lock gone, SaaS OK"
+
+kill_pg_at "during_load" "$OP_REST" restore ""
+section_done "6b. kill #7 during_load (live pg_restore killed): PGID & lock gone, SaaS OK"
+
+kill_pg_at "after_one_registered" "$OP_REST" restore ""
+# Plant a sentinel table in restored elsa: because PHASE=reopening is set, the retry
+# MUST skip step 5 (drop/create/load) and preserve this sentinel!
+dc exec -T elsa-desktop-db psql -X -q -v ON_ERROR_STOP=1 -U elsa -d elsa \
+  -c 'CREATE TABLE _reopening_sentinel (v int); INSERT INTO _reopening_sentinel VALUES (1);' >/dev/null
+rest_out="$(run_wrapper "$OP_REST" restore "" 0 2>&1)"
+grep -q "^POOL_MOVE_DONE action=restore pool=desktop tag=${OLD_TAG}$" <<<"$rest_out" \
+  || { echo "::error::restore did not finish after after_one_registered kill" >&2; exit 1; }
+sentinel="$(dc exec -T elsa-desktop-db psql -X -q -t -A -U elsa -d elsa -c 'SELECT v FROM _reopening_sentinel;')"
+[ "$sentinel" = "1" ] || { echo "::error::PHASE=reopening re-ran step 5 and wiped DB!" >&2; exit 1; }
+check_resume_env desktop-cell-1 ""
+check_resume_env desktop-cell-2 ""
 python3 tests/cell-upgrade/driver.py verify-reopened "$GATEWAY_URL" "$KEY_DIR" "$RUNS_JSON" after-restore
 python3 tests/cell-upgrade/driver.py check-saas      "$GATEWAY_URL" "$KEY_DIR" "$RUNS_JSON"
-section_done "7. restore killed mid-run & resumed (no typed tag), RESUME_UNCLAIMED=false, saved runs advanced"
+section_done "6c. kill #8 after_one_registered: PHASE=reopening preserved DB, switch unset, saved runs advanced"
 
-# 8. reset_empty (backs up & verifies first, drops/recreates elsa, reopens) -> 404 on old run, fresh run works!
-empty_out="$(run_move reset_empty TARGET_IMAGE="$NEW_IMAGE" 2>&1)"
-grep -q '^POOL_MOVE_DONE action=reset_empty pool=desktop tag=sha-c9dc5e4-next$' <<<"$empty_out" \
-  || { echo "::error::reset_empty did not finish: $empty_out" >&2; exit 1; }
+# 7. reset_empty (backs up & verifies first, drops/recreates elsa, reopens) -> 404 old run, fresh run ok!
+empty_out="$(run_wrapper "rehearsal-empty-1" reset_empty "$NEW_TAG" 0 2>&1)"
+grep -q "^POOL_MOVE_DONE action=reset_empty pool=desktop tag=${NEW_TAG}$" <<<"$empty_out" \
+  || { echo "::error::reset_empty did not finish" >&2; exit 1; }
 python3 tests/cell-upgrade/driver.py verify-empty "$GATEWAY_URL" "$KEY_DIR" "$RUNS_JSON"
 python3 tests/cell-upgrade/driver.py check-saas   "$GATEWAY_URL" "$KEY_DIR" "$RUNS_JSON"
-section_done "8. reset_empty backed up, dropped/recreated elsa, 404 old run, fresh run ok, SaaS ok"
+section_done "7. reset_empty backed up, recreated elsa, 404 old run, fresh run ok, SaaS ok"

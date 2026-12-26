@@ -1,20 +1,22 @@
 #!/usr/bin/env bash
 # Remote entry point uploaded to /opt/tamma-brain/deploy/run-pool-move-remote.sh
-# and executed by .github/workflows/deploy-hetzner.yml with the gateway admin
-# token piped on stdin (NEVER via heredoc, so stdin is exclusively the token).
+# and executed over SSH with the gateway admin token piped on stdin (NEVER written
+# to disk; inherited directly on stdin by upgrade-cell-pool.sh).
 #
 # Usage:
 #   printf '%s' "$ADMIN_TOKEN" | ssh ... bash /opt/tamma-brain/deploy/run-pool-move-remote.sh \
-#     <action> <pool> <image_tag_or_empty> <accept_unclean_stop_0_or_1>
+#     <op_id> <action> <pool> <image_tag_or_empty> <accept_unclean_stop_0_or_1>
 set -euo pipefail
 umask 077
 
-[ "$#" -eq 4 ] || { echo "usage: run-pool-move-remote.sh <action> <pool> <image_tag_or_empty> <accept_unclean_stop>" >&2; exit 2; }
-ACTION="$1"
-POOL="$2"
-IMAGE_TAG="$3"
-ACCEPT_UNCLEAN="$4"
+[ "$#" -eq 5 ] || { echo "usage: run-pool-move-remote.sh <op_id> <action> <pool> <image_tag_or_empty> <accept_unclean_stop>" >&2; exit 2; }
+OP_ID="$1"
+ACTION="$2"
+POOL="$3"
+IMAGE_TAG="$4"
+ACCEPT_UNCLEAN="$5"
 
+[[ "$OP_ID" =~ ^[A-Za-z0-9._-]+$ ]] || { echo "invalid op_id" >&2; exit 2; }
 [[ "$ACTION" =~ ^(upgrade|restore|reset_empty)$ ]] || { echo "invalid action" >&2; exit 2; }
 [[ "$POOL" =~ ^(desktop|saas)$ ]] || { echo "invalid pool" >&2; exit 2; }
 [[ "$ACCEPT_UNCLEAN" =~ ^(0|1)$ ]] || { echo "invalid accept_unclean_stop" >&2; exit 2; }
@@ -24,12 +26,6 @@ STATE_DIR="${TAMMA_STATE_DIR:-/opt/tamma-brain/upgrade-state}"
 IMAGE_REPO="${TAMMA_ELSA_IMAGE_REPO:-ghcr.io/tam-ma/tamma-elsa}"
 
 cd "$DEPLOY_DIR"
-
-tok_file="$(mktemp /var/tmp/tamma-admin-tok.XXXXXX)"
-chmod 600 "$tok_file"
-trap 'shred -u "$tok_file" 2>/dev/null || rm -f "$tok_file"' EXIT
-cat > "$tok_file"
-[ -s "$tok_file" ] || { echo "::error::Admin token was not received on stdin." >&2; exit 1; }
 
 PROFILES=(--profile shared-stores)
 if grep -q '^CLOUDFLARE_TUNNEL_TOKEN=.' .env 2>/dev/null; then PROFILES+=(--profile tunnel); fi
@@ -43,9 +39,9 @@ if [ "$ACTION" = "restore" ]; then
     echo "::error::Do not specify pool_upgrade_image_tag for restore; restore uses the saved old image." >&2
     exit 2
   fi
-  # Pull saved OLD_IMAGE before closing the pool if we can read it from the move or backup file.
+  # Pre-pull saved OLD_IMAGE before closing the pool (keep stdin untouched for the token!).
   pull_img=""
-  for f in "${STATE_DIR}/move-${POOL}.env" "${STATE_DIR}/last-backup-${POOL}.env"; do
+  for f in "${STATE_DIR}/move-${POOL}.env" "${STATE_DIR}/done-${POOL}.env"; do
     if [ -f "$f" ]; then
       # shellcheck disable=SC1090
       pull_img="$(. "$f" && printf '%s' "${OLD_IMAGE:-}")"
@@ -53,19 +49,20 @@ if [ "$ACTION" = "restore" ]; then
     fi
   done
   if [ -n "$pull_img" ] && [ "${SKIP_DOCKER_PULL:-0}" != "1" ]; then
-    docker pull "$pull_img" >/dev/null
+    docker pull "$pull_img" </dev/null >/dev/null
   fi
 else
   [[ "$IMAGE_TAG" =~ ^(sha-[0-9a-f]{7,40}|[0-9]+\.[0-9]+\.[0-9]+)$ ]] \
     || { echo "::error::Invalid pinned image tag." >&2; exit 2; }
   TARGET_IMAGE="${IMAGE_REPO}:${IMAGE_TAG}"
   if [ "${SKIP_DOCKER_PULL:-0}" != "1" ]; then
-    docker pull "$TARGET_IMAGE" >/dev/null
+    docker pull "$TARGET_IMAGE" </dev/null >/dev/null
   fi
 fi
 
+# Stdin still holds ONLY the admin token; pass it directly to upgrade-cell-pool.sh.
 exec env \
-  ADMIN_TOKEN_FILE="$tok_file" \
+  OP_ID="$OP_ID" \
   TARGET_IMAGE="$TARGET_IMAGE" \
   STATE_DIR="$STATE_DIR" \
   ACCEPT_UNCLEAN_STOP="$ACCEPT_UNCLEAN" \

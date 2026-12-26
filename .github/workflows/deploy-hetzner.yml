@@ -446,7 +446,7 @@ jobs:
           if [ -n "$POOL_UPGRADE_ACTION" ]; then
             UPGRADE_STATUS=0
             ADMIN_TOKEN="$ADMIN_TOKEN" bash deploy/hetzner/invoke-pool-move.sh \
-              "$POOL_UPGRADE_ACTION" "$POOL_UPGRADE_POOL" "$POOL_UPGRADE_IMAGE_TAG" \
+              "${GITHUB_RUN_ID}" "$POOL_UPGRADE_ACTION" "$POOL_UPGRADE_POOL" "$POOL_UPGRADE_IMAGE_TAG" \
               "$POOL_UPGRADE_ACCEPT_UNCLEAN" "$TARGET" "$SSH_PORT" "$SSH_DIR" || UPGRADE_STATUS=$?
             for n in 1 2; do
               svc="${POOL_UPGRADE_POOL}-cell-${n}"
@@ -506,18 +506,30 @@ jobs:
             exit 1
           fi
 
-          # Reconcile .env.incoming against any unfinished whole-pool move or post-move pin
-          # on the host: unfinished move leaves that pool's cells & settings untouched;
-          # pin overrides an older GitHub variable until the variable matches the pinned tag.
-          CELLS="$(ssh "${SSH_OPTS[@]}" "$TARGET" \
-            "bash /opt/tamma-brain/deploy/apply-pool-pins.sh /opt/tamma-brain/deploy/.env /opt/tamma-brain/deploy/.env.incoming /opt/tamma-brain/upgrade-state '$CELLS' && mv /opt/tamma-brain/deploy/.env.incoming /opt/tamma-brain/deploy/.env")"
-
           # Pull, roll out, and verify /readyz locally over loopback.
+          # Holds each pool's whole-pool move lock (flock) for the entire deploy work on
+          # that pool; if a pool is locked or has an unfinished move, leaves its settings
+          # and cells untouched, records the deployed cells in deploy-cells.txt, and the
+          # runner skips retiring the old relay key while any pool is left out.
           DEPLOY_STATUS=0
           ssh "${SSH_OPTS[@]}" "$TARGET" "USE_TUNNEL='$USE_TUNNEL' CELLS='$CELLS' PAUSED_RUNS_UPLOADED='$PAUSED_RUNS_UPLOADED' bash -s" <<'REMOTE_DEPLOY' || DEPLOY_STATUS=$?
           set -euo pipefail
           cd /opt/tamma-brain/deploy
-          rm -f cell-health.tsv cell-collect.sh
+          rm -f cell-health.tsv cell-collect.sh deploy-cells.txt
+
+          STATE_DIR=/opt/tamma-brain/upgrade-state
+          mkdir -p "$STATE_DIR" && chmod 700 "$STATE_DIR"
+          LOCKED_POOLS=""
+          exec 7>"${STATE_DIR}/lock-desktop"
+          if ! flock -n 7; then LOCKED_POOLS="${LOCKED_POOLS} desktop"; fi
+          exec 8>"${STATE_DIR}/lock-saas"
+          if ! flock -n 8; then LOCKED_POOLS="${LOCKED_POOLS} saas"; fi
+
+          CELLS="$(LOCKED_POOLS="$LOCKED_POOLS" bash /opt/tamma-brain/deploy/apply-pool-pins.sh \
+            /opt/tamma-brain/deploy/.env /opt/tamma-brain/deploy/.env.incoming "$STATE_DIR" "$CELLS")"
+          mv /opt/tamma-brain/deploy/.env.incoming /opt/tamma-brain/deploy/.env
+          printf '%s\n' "$CELLS" > deploy-cells.txt
+
           PROFILES=(--profile shared-stores)
           if [ "$USE_TUNNEL" = "true" ]; then
             PROFILES+=(--profile tunnel)
@@ -529,11 +541,12 @@ jobs:
             docker compose -f docker-compose.cells.yml --profile tunnel up -d --no-deps cloudflared
           fi
 
-          # A pool that reads the flow store needs its forwarder. The other
-          # pools' forwarders are removed below, once no cell uses them.
+          # A pool that reads the flow store needs its forwarder. Never touch a skipped
+          # pool's forwarder or cells while it is locked or mid-move.
           FLOWS_ON=()
           FLOWS_OFF=()
           for pool in desktop saas; do
+            if [[ " ${CELLS} " != *"=${pool}"* ]]; then continue; fi
             if grep -q "^FLOWS_${pool^^}_RELAY_HOST=." .env; then
               PROFILES+=(--profile "flows-$pool")
               FLOWS_ON+=("$pool")
@@ -542,7 +555,10 @@ jobs:
             fi
           done
 
-          docker compose -f docker-compose.cells.yml "${PROFILES[@]}" pull
+          PULL_SVCS=(redis redis-aof-compactor elsa-desktop-db elsa-saas-db gateway)
+          for pool in "${FLOWS_ON[@]}"; do PULL_SVCS+=("flow-store-$pool"); done
+          for entry in $CELLS; do PULL_SVCS+=("${entry%%=*}"); done
+          docker compose -f docker-compose.cells.yml "${PROFILES[@]}" pull "${PULL_SVCS[@]}"
 
           # Before the cells, which read the store as they start. Stops here if
           # a forwarder does not find the store's address.
@@ -701,6 +717,15 @@ jobs:
           { declare -p PROFILES FLOWS_ON; declare -f b64 collect_cell; } > cell-collect.sh
           REMOTE_DEPLOY
 
+          ALL_CELLS="$CELLS"
+          POOLS_SKIPPED=""
+          if ssh "${SSH_OPTS[@]}" "$TARGET" "test -f /opt/tamma-brain/deploy/deploy-cells.txt" 2>/dev/null; then
+            CELLS="$(ssh "${SSH_OPTS[@]}" "$TARGET" "cat /opt/tamma-brain/deploy/deploy-cells.txt" || true)"
+          fi
+          if [ "${CELLS// /}" != "${ALL_CELLS// /}" ]; then
+            POOLS_SKIPPED=1
+          fi
+
           # One line per cell: cell_id, pool, ready, its flows, its image and digest,
           # from the rows the host collected. Fails for a cell that is missing,
           # not ready or, where it reports a flow store, has no seq, a failed
@@ -757,10 +782,13 @@ jobs:
           fi
 
           # Every cell is healthy with the key: make it current and drop the old.
-          if [ -n "$RELAY_DIR" ] && [ -z "${RELAY_SKIPPED:-}" ]; then
+          # Never retire a relay key while any pool was left out of this deploy.
+          if [ -n "$RELAY_DIR" ] && [ -z "${RELAY_SKIPPED:-}" ] && [ -z "${POOLS_SKIPPED:-}" ]; then
             if ! bash deploy/hetzner/flow-relay-keys.sh finish "$RELAY_DIR/out"; then
               # The cells are fine either way: the Worker still takes both keys.
               if [ -n "$RELAY_NEEDED" ]; then exit 1; fi
               echo "::warning::Could not finish the relay key; the next deploy does."
             fi
+          elif [ -n "$RELAY_DIR" ] && [ -z "${RELAY_SKIPPED:-}" ] && [ -n "${POOLS_SKIPPED:-}" ]; then
+            echo "::notice::Skipped retiring the old flow-relay key because a cell pool was left out of this deploy."
           fi

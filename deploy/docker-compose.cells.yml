@@ -296,11 +296,13 @@ services:
     <<: *cell
     image: ${TAMMA_ELSA_DESKTOP_IMAGE:-${TAMMA_ELSA_SERVER_IMAGE:-ghcr.io/tam-ma/tamma-elsa:sha-65fa001}}
     networks: [cells-desktop, db-desktop, store-desktop]
+    env_file:
+      - path: ./pool-desktop.env
+        required: false
     environment:
       <<: *cell-env
       CELL_ID: desktop-cell-1
       CELL_POOL: desktop
-      TAMMA_BRAIN_CELL_RESUME_UNCLAIMED: ${TAMMA_BRAIN_CELL_RESUME_UNCLAIMED_DESKTOP:-false}
       TAMMA_BRAIN_FLOWS_RELAY_URL: ${FLOWS_DESKTOP_RELAY_URL:-}
       TAMMA_BRAIN_FLOWS_RELAY_KEY_ID: ${FLOWS_DESKTOP_RELAY_KEY_ID:-}
       TAMMA_BRAIN_FLOWS_RELAY_KEY: ${FLOWS_DESKTOP_RELAY_KEY:-}
@@ -319,11 +321,13 @@ services:
     <<: *cell
     image: ${TAMMA_ELSA_DESKTOP_IMAGE:-${TAMMA_ELSA_SERVER_IMAGE:-ghcr.io/tam-ma/tamma-elsa:sha-65fa001}}
     networks: [cells-desktop, db-desktop, store-desktop]
+    env_file:
+      - path: ./pool-desktop.env
+        required: false
     environment:
       <<: *cell-env
       CELL_ID: desktop-cell-2
       CELL_POOL: desktop
-      TAMMA_BRAIN_CELL_RESUME_UNCLAIMED: ${TAMMA_BRAIN_CELL_RESUME_UNCLAIMED_DESKTOP:-false}
       TAMMA_BRAIN_FLOWS_RELAY_URL: ${FLOWS_DESKTOP_RELAY_URL:-}
       TAMMA_BRAIN_FLOWS_RELAY_KEY_ID: ${FLOWS_DESKTOP_RELAY_KEY_ID:-}
       TAMMA_BRAIN_FLOWS_RELAY_KEY: ${FLOWS_DESKTOP_RELAY_KEY:-}
@@ -369,11 +373,13 @@ services:
     <<: *cell
     image: ${TAMMA_ELSA_SAAS_IMAGE:-${TAMMA_ELSA_SERVER_IMAGE:-ghcr.io/tam-ma/tamma-elsa:sha-65fa001}}
     networks: [cells-saas, db-saas, store-saas]
+    env_file:
+      - path: ./pool-saas.env
+        required: false
     environment:
       <<: *cell-env
       CELL_ID: saas-cell-1
       CELL_POOL: saas
-      TAMMA_BRAIN_CELL_RESUME_UNCLAIMED: ${TAMMA_BRAIN_CELL_RESUME_UNCLAIMED_SAAS:-false}
       TAMMA_BRAIN_FLOWS_RELAY_URL: ${FLOWS_SAAS_RELAY_URL:-}
       TAMMA_BRAIN_FLOWS_RELAY_KEY_ID: ${FLOWS_SAAS_RELAY_KEY_ID:-}
       TAMMA_BRAIN_FLOWS_RELAY_KEY: ${FLOWS_SAAS_RELAY_KEY:-}
@@ -392,11 +398,13 @@ services:
     <<: *cell
     image: ${TAMMA_ELSA_SAAS_IMAGE:-${TAMMA_ELSA_SERVER_IMAGE:-ghcr.io/tam-ma/tamma-elsa:sha-65fa001}}
     networks: [cells-saas, db-saas, store-saas]
+    env_file:
+      - path: ./pool-saas.env
+        required: false
     environment:
       <<: *cell-env
       CELL_ID: saas-cell-2
       CELL_POOL: saas
-      TAMMA_BRAIN_CELL_RESUME_UNCLAIMED: ${TAMMA_BRAIN_CELL_RESUME_UNCLAIMED_SAAS:-false}
       TAMMA_BRAIN_FLOWS_RELAY_URL: ${FLOWS_SAAS_RELAY_URL:-}
       TAMMA_BRAIN_FLOWS_RELAY_KEY_ID: ${FLOWS_SAAS_RELAY_KEY_ID:-}
       TAMMA_BRAIN_FLOWS_RELAY_KEY: ${FLOWS_SAAS_RELAY_KEY:-}
