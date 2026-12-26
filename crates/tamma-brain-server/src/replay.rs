@@ -125,6 +125,7 @@ pub fn replay(
     devices: &dyn DeviceRegistry,
     github: Option<&dyn tamma_brain_core::github::GitHubStore>,
     pins: Option<&dyn tamma_brain_core::cells::TenantCellStore>,
+    idempotency: Option<&dyn tamma_brain_core::store::IdempotencyStore>,
     sel: &Selection,
     now_ms: u64,
 ) -> Report {
@@ -161,7 +162,10 @@ pub fn replay(
             .into_iter()
             .all(|pool| p.forget(pool, &e.tenant_id).is_ok())
         });
-        if !gh_ok || !pins_ok {
+        let runs_ok = idempotency.map_or(true, |i| {
+            i.erase_seat_runs(&e.tenant_id, &e.seat_id).is_ok()
+        });
+        if !gh_ok || !pins_ok || !runs_ok {
             r.failed += 1;
             continue;
         }
@@ -278,7 +282,7 @@ mod tests {
             T0,
         )
         .expect("select");
-        let r = replay(&reg, None, None, &sel, T0 + DAY_MS);
+        let r = replay(&reg, None, None, None, &sel, T0 + DAY_MS);
         assert_eq!(
             r,
             Report {
@@ -293,7 +297,7 @@ mod tests {
         assert!(reg.get("t", "erased", "d1").is_none());
         assert!(reg.get("t", "old", "d1").is_some());
         // Idempotent: a second run removes nothing more and still succeeds.
-        let again = replay(&reg, None, None, &sel, T0 + DAY_MS);
+        let again = replay(&reg, None, None, None, &sel, T0 + DAY_MS);
         assert_eq!((again.erased, again.devices_removed), (1, 0));
         // And the erased seat cannot enrol during the grace period.
         assert!(reg.register("t", "erased", "d3", key, false).is_err());
@@ -308,7 +312,7 @@ mod tests {
         use tamma_brain_core::github::GitHubStore;
         gh.bind_repo(1, 2, &seat, T0).expect("bind");
         gh.push(&seat, "x", T0).expect("push");
-        let r = replay(&reg, Some(&gh), None, &sel, T0 + DAY_MS);
+        let r = replay(&reg, Some(&gh), None, None, &sel, T0 + DAY_MS);
         assert_eq!(r.failed, 0);
         assert!(gh.repo_seats(1, 2, T0).expect("seats").is_empty());
         assert!(gh.read(&seat, 0, 10, T0).expect("read").events.is_empty());
@@ -320,7 +324,7 @@ mod tests {
         gh.bind_repo(1, 2, &stays, T0).expect("bind");
         let off = erasure_log::entry_key(Kind::GitHubDisconnect, T0 + 1, "t", "stays");
         let only = select(&list(&[off.expect("key")]), T0).expect("select");
-        let r = replay(&reg, Some(&gh), None, &only, T0 + DAY_MS);
+        let r = replay(&reg, Some(&gh), None, None, &only, T0 + DAY_MS);
         assert_eq!((r.disconnected, r.erased, r.failed), (1, 0, 0));
         assert_eq!(gh.repo_seats(1, 2, T0).expect("seats"), vec![seat.clone()]);
         assert!(reg.get("t", "stays", "d1").is_some());
@@ -339,7 +343,7 @@ mod tests {
             };
             gh.link_installation(1, &link).expect("link");
             gh.bind_repo(1, 2, &stays, T0).expect("bind");
-            let r = replay(&reg, Some(&gh), None, &last, T0 + DAY_MS);
+            let r = replay(&reg, Some(&gh), None, None, &last, T0 + DAY_MS);
             assert_eq!((r.selected, r.disconnected, r.failed), (1, 1, 0));
             assert_eq!(gh.is_linked(1, "t").expect("linked"), connected);
             let bound = gh.repo_seats(1, 2, T0).expect("seats");
@@ -355,7 +359,7 @@ mod tests {
             pins.compare_and_set(pool, tenant, None, "cell-1")
                 .expect("pin");
         }
-        let r = replay(&reg, None, Some(&pins), &sel, T0 + DAY_MS);
+        let r = replay(&reg, None, Some(&pins), None, &sel, T0 + DAY_MS);
         assert_eq!(r.failed, 0);
         for pool in [CellPool::Desktop, CellPool::Saas] {
             assert_eq!(pins.get(pool, tenant), None);

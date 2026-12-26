@@ -597,7 +597,44 @@ impl Db {
                 let by = int_arg(&a[2]).ok_or_else(|| Reply::Err("ERR not an integer".into()))?;
                 Ok(Reply::Int(self.hincrby(&a[0], &a[1], by)?))
             }
-            "SADD" if arity(2) => Ok(Reply::Int(i64::from(self.sadd(&a[0], &a[1])?))),
+            "SADD" if a.len() >= 2 => {
+                let mut added = 0i64;
+                for member in &a[1..] {
+                    if self.sadd(&a[0], member)? {
+                        added += 1;
+                    }
+                }
+                Ok(Reply::Int(added))
+            }
+            "SMEMBERS" if arity(1) => Ok(Reply::Array(
+                self.set(&a[0])?
+                    .map(|s| s.iter().cloned().map(Reply::Bulk).collect())
+                    .unwrap_or_default(),
+            )),
+            "SREM" if a.len() >= 2 => {
+                let mut removed = 0i64;
+                if let Some(e) = self.map.get_mut(&a[0]) {
+                    match &mut e.data {
+                        Data::Set(s) => {
+                            for member in &a[1..] {
+                                if s.remove(member) {
+                                    removed += 1;
+                                }
+                            }
+                        }
+                        _ => return Err(wrong_type()),
+                    }
+                }
+                Ok(Reply::Int(removed))
+            }
+            "PERSIST" if arity(1) => {
+                if let Some(e) = self.map.get_mut(&a[0]) {
+                    let had = e.expires.take().is_some();
+                    Ok(Reply::Int(i64::from(had)))
+                } else {
+                    Ok(Reply::Int(0))
+                }
+            }
             "SISMEMBER" if arity(2) => Ok(Reply::Int(i64::from(
                 self.set(&a[0])?.is_some_and(|s| s.contains(&a[1])),
             ))),
@@ -759,15 +796,63 @@ fn run_script(db: &mut Db, kind: ScriptKind, keys: &[Vec<u8>], argv: &[Vec<u8>])
                     } else if !position.is_empty() {
                         db.set_str(k(2)?, position.clone(), None);
                     }
+                    let is_root = argv
+                        .get(12)
+                        .is_none_or(|v| v.is_empty() || v.as_slice() == b"1");
                     if ends {
                         let term_ttl = num(9)? as u64;
-                        db.set_str(k(3)?, a(1)?.clone(), Some(term_ttl));
+                        db.set_str(
+                            k(3)?,
+                            a(1)?.clone(),
+                            if is_root { Some(term_ttl) } else { None },
+                        );
+                    }
+                    if let (Some(sr), Some(rk), Some(root_hex)) =
+                        (keys.get(5), keys.get(6), argv.get(11))
+                    {
+                        if !root_hex.is_empty() {
+                            db.sadd(sr, root_hex)?;
+                            db.sadd(rk, k(0)?)?;
+                            db.sadd(rk, k(1)?)?;
+                            if !position.is_empty() && position.as_slice() != b"-" {
+                                db.sadd(rk, k(2)?)?;
+                            }
+                            if ends {
+                                db.sadd(rk, k(3)?)?;
+                            }
+                            if ends && is_root {
+                                let ttl = num(9)? as u64;
+                                let rk_prefix = argv.get(13).map(Vec::as_slice).unwrap_or(b"");
+                                finish_root_ttl_mock(db, sr, rk, ttl, rk_prefix)?;
+                            } else {
+                                if let Some(e) = db.map.get_mut(sr) {
+                                    e.expires = None;
+                                }
+                                if let Some(e) = db.map.get_mut(rk) {
+                                    e.expires = None;
+                                }
+                            }
+                        }
                     }
                     return Ok(Reply::Array(vec![Reply::Int(0)]));
                 }
                 let mut v = a(0)?.clone();
                 v.extend_from_slice(a(1)?);
                 db.set_str(k(0)?, v, Some(num(2)? as u64));
+                if let (Some(sr), Some(rk), Some(root_hex)) =
+                    (keys.get(5), keys.get(6), argv.get(11))
+                {
+                    if !root_hex.is_empty() {
+                        db.sadd(sr, root_hex)?;
+                        db.sadd(rk, k(0)?)?;
+                        if let Some(e) = db.map.get_mut(sr) {
+                            e.expires = None;
+                        }
+                        if let Some(e) = db.map.get_mut(rk) {
+                            e.expires = None;
+                        }
+                    }
+                }
                 Ok(Reply::Array(vec![Reply::Int(0)]))
             }
             ScriptKind::TerminalClaim => {
@@ -779,9 +864,35 @@ fn run_script(db: &mut Db, kind: ScriptKind, keys: &[Vec<u8>], argv: &[Vec<u8>])
                 if let Some(cur) = db.get_str(k(0)?)? {
                     return Ok(Reply::Bulk(cur));
                 }
+                let is_root = argv
+                    .get(4)
+                    .is_none_or(|v| v.is_empty() || v.as_slice() == b"1");
                 let term_ttl = num(1)? as u64;
-                db.set_str(k(0)?, a(0)?.clone(), Some(term_ttl));
+                db.set_str(
+                    k(0)?,
+                    a(0)?.clone(),
+                    if is_root { Some(term_ttl) } else { None },
+                );
                 db.map.remove(k(1)?);
+                if let (Some(sr), Some(rk), Some(root_hex)) =
+                    (keys.get(3), keys.get(4), argv.get(3))
+                {
+                    if !root_hex.is_empty() {
+                        db.sadd(sr, root_hex)?;
+                        db.sadd(rk, k(0)?)?;
+                        if is_root {
+                            let rk_prefix = argv.get(5).map(Vec::as_slice).unwrap_or(b"");
+                            finish_root_ttl_mock(db, sr, rk, term_ttl, rk_prefix)?;
+                        } else {
+                            if let Some(e) = db.map.get_mut(sr) {
+                                e.expires = None;
+                            }
+                            if let Some(e) = db.map.get_mut(rk) {
+                                e.expires = None;
+                            }
+                        }
+                    }
+                }
                 Ok(Reply::Bulk(a(0)?.clone()))
             }
             ScriptKind::HeadWrite => {
@@ -815,6 +926,20 @@ fn run_script(db: &mut Db, kind: ScriptKind, keys: &[Vec<u8>], argv: &[Vec<u8>])
                 since.push(b'|');
                 since.extend_from_slice(&token);
                 db.set_str(k(0)?, since, None);
+                if let (Some(sr), Some(rk), Some(root_hex)) =
+                    (keys.get(2), keys.get(3), argv.get(4))
+                {
+                    if !root_hex.is_empty() {
+                        db.sadd(sr, root_hex)?;
+                        db.sadd(rk, k(0)?)?;
+                        if let Some(e) = db.map.get_mut(sr) {
+                            e.expires = None;
+                        }
+                        if let Some(e) = db.map.get_mut(rk) {
+                            e.expires = None;
+                        }
+                    }
+                }
                 Ok(Reply::Int(1))
             }
             ScriptKind::DeviceRegister => {
@@ -953,4 +1078,75 @@ fn run_script(db: &mut Db, kind: ScriptKind, keys: &[Vec<u8>], argv: &[Vec<u8>])
         }
     })();
     res.unwrap_or_else(|e| e)
+}
+
+fn finish_root_ttl_mock(
+    db: &mut Db,
+    seat_runs: &[u8],
+    root_keys: &[u8],
+    ttl_ms: u64,
+    rk_prefix: &[u8],
+) -> Result<(), Reply> {
+    let now = Instant::now();
+    let deadline = now + Duration::from_millis(ttl_ms);
+    let members: Vec<Vec<u8>> = db
+        .set(root_keys)?
+        .map(|s| s.iter().cloned().collect())
+        .unwrap_or_default();
+    for mk in members {
+        if let Some(e) = db.map.get_mut(&mk) {
+            if e.expires.is_none() {
+                e.expires = Some(deadline);
+            }
+        }
+    }
+    if let Some(e) = db.map.get_mut(root_keys) {
+        e.expires = Some(deadline);
+    }
+    let roots: Vec<Vec<u8>> = db
+        .set(seat_runs)?
+        .map(|s| s.iter().cloned().collect())
+        .unwrap_or_default();
+    let mut has_open = false;
+    let mut max_pttl: Option<Duration> = None;
+    let mut dead: Vec<Vec<u8>> = Vec::new();
+    for r in roots {
+        let mut rk = rk_prefix.to_vec();
+        rk.extend_from_slice(&r);
+        match db.map.get(&rk) {
+            None => dead.push(r),
+            Some(e) => match e.expires {
+                None => has_open = true,
+                Some(exp) => {
+                    if exp <= now {
+                        dead.push(r);
+                    } else {
+                        let rem = exp.saturating_duration_since(now);
+                        max_pttl = Some(max_pttl.map_or(rem, |m| m.max(rem)));
+                    }
+                }
+            },
+        }
+    }
+    if !dead.is_empty() {
+        if let Some(e) = db.map.get_mut(seat_runs) {
+            if let Data::Set(s) = &mut e.data {
+                for r in dead {
+                    s.remove(&r);
+                }
+            }
+        }
+    }
+    if has_open {
+        if let Some(e) = db.map.get_mut(seat_runs) {
+            e.expires = None;
+        }
+    } else if let Some(rem) = max_pttl {
+        if let Some(e) = db.map.get_mut(seat_runs) {
+            e.expires = Some(now + rem);
+        }
+    } else {
+        db.map.remove(seat_runs);
+    }
+    Ok(())
 }

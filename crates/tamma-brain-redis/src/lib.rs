@@ -265,24 +265,30 @@ impl RedisIdempotencyStore {
         how: &str,
         token: &str,
         since_ms: u64,
-        seat: Option<(&str, &str)>,
+        owner: Option<tamma_brain_core::store::RunOwner<'_>>,
     ) -> Result<bool, StoreUnavailable> {
         let sh = &self.shared;
         let key = sh.keys.head(scope);
-        let revoked = match seat {
-            Some((t, s)) => Some(sh.keys.devices(t, s).ok_or(StoreUnavailable)?.1),
+        let owner_keys = match owner {
+            Some(o) => {
+                let (_, rev) = sh.keys.devices(o.tenant, o.seat).ok_or(StoreUnavailable)?;
+                let seat_runs = sh.keys.seat_runs(o.tenant, o.seat);
+                let root_keys = sh.keys.root_keys(&o.root_scope);
+                let root_hex = hex::encode(o.root_scope);
+                Some((rev, seat_runs, root_keys, root_hex))
+            }
             None => None,
         };
         sh.pool
             .with_conn(|c| {
                 let mut inv = sh.head_write.prepare_invoke();
                 inv.key(&key);
-                if let Some(ref rev) = revoked {
-                    inv.key(rev);
+                if let Some((ref rev, ref sr, ref rk, _)) = owner_keys {
+                    inv.key(rev).key(sr).key(rk);
                 }
                 inv.arg(how).arg(token).arg(since_ms);
-                if revoked.is_some() {
-                    inv.arg(ERASED_SEAT_MARKER);
+                if let Some((_, _, _, ref root_hex)) = owner_keys {
+                    inv.arg(ERASED_SEAT_MARKER).arg(root_hex);
                 }
                 inv.invoke::<i64>(c)
             })
@@ -299,16 +305,23 @@ impl RedisIdempotencyStore {
         fingerprint: [u8; 32],
         body: Arc<[u8]>,
         position: PositionWrite<'_>,
-        seat: Option<(&str, &str)>,
+        owner: Option<tamma_brain_core::store::RunOwner<'_>>,
     ) -> IdemOutcome {
         let sh = &self.shared;
         let entry = sh.keys.idem(&key.scope, key.op, key.step_seq);
         let hwm = sh.keys.hwm(&key.scope);
         let pos = sh.keys.pos(&key.scope);
         let term = sh.keys.term(&key.scope);
-        let revoked = match seat {
-            Some((t, s)) => match sh.keys.devices(t, s) {
-                Some((_, rev)) => Some(rev),
+        let owner_keys = match owner {
+            Some(o) => match sh.keys.devices(o.tenant, o.seat) {
+                Some((_, rev)) => Some((
+                    rev,
+                    sh.keys.seat_runs(o.tenant, o.seat),
+                    sh.keys.root_keys(&o.root_scope),
+                    hex::encode(o.root_scope),
+                    if o.is_root { "1" } else { "0" },
+                    sh.keys.root_keys_prefix(),
+                )),
                 None => return IdemOutcome::Unavailable,
             },
             None => None,
@@ -337,8 +350,8 @@ impl RedisIdempotencyStore {
         let res = sh.pool.with_conn(|c| {
             let mut inv = sh.idem_store.prepare_invoke();
             inv.key(&entry).key(&hwm).key(&pos).key(&term);
-            if let Some(ref rev) = revoked {
-                inv.key(rev);
+            if let Some((ref rev, ref sr, ref rk, _, _, _)) = owner_keys {
+                inv.key(rev).key(sr).key(rk);
             }
             inv.arg(&fingerprint[..])
                 .arg(&body[..])
@@ -350,8 +363,11 @@ impl RedisIdempotencyStore {
                 .arg(&position[..])
                 .arg(ends)
                 .arg(self.terminal_ttl_ms);
-            if revoked.is_some() {
-                inv.arg(ERASED_SEAT_MARKER);
+            if let Some((_, _, _, ref root_hex, is_root, ref rk_prefix)) = owner_keys {
+                inv.arg(ERASED_SEAT_MARKER)
+                    .arg(root_hex)
+                    .arg(is_root)
+                    .arg(rk_prefix);
             }
             inv.invoke::<Value>(c)
                 .and_then(|v| status_reply(v).ok_or_else(protocol_error))
@@ -377,24 +393,37 @@ impl RedisIdempotencyStore {
         &self,
         scope: &[u8; 16],
         record: Arc<[u8]>,
-        seat: Option<(&str, &str)>,
+        owner: Option<tamma_brain_core::store::RunOwner<'_>>,
     ) -> Result<Option<Arc<[u8]>>, StoreUnavailable> {
         let sh = &self.shared;
         let (term, pos) = (sh.keys.term(scope), sh.keys.pos(scope));
-        let revoked = match seat {
-            Some((t, s)) => Some(sh.keys.devices(t, s).ok_or(StoreUnavailable)?.1),
+        let owner_keys = match owner {
+            Some(o) => {
+                let (_, rev) = sh.keys.devices(o.tenant, o.seat).ok_or(StoreUnavailable)?;
+                Some((
+                    rev,
+                    sh.keys.seat_runs(o.tenant, o.seat),
+                    sh.keys.root_keys(&o.root_scope),
+                    hex::encode(o.root_scope),
+                    if o.is_root { "1" } else { "0" },
+                    sh.keys.root_keys_prefix(),
+                ))
+            }
             None => None,
         };
         sh.pool
             .with_conn(|c| {
                 let mut inv = sh.terminal_claim.prepare_invoke();
                 inv.key(&term).key(&pos);
-                if let Some(ref rev) = revoked {
-                    inv.key(rev);
+                if let Some((ref rev, ref sr, ref rk, _, _, _)) = owner_keys {
+                    inv.key(rev).key(sr).key(rk);
                 }
                 inv.arg(&record[..]).arg(self.terminal_ttl_ms);
-                if revoked.is_some() {
-                    inv.arg(ERASED_SEAT_MARKER);
+                if let Some((_, _, _, ref root_hex, is_root, ref rk_prefix)) = owner_keys {
+                    inv.arg(ERASED_SEAT_MARKER)
+                        .arg(root_hex)
+                        .arg(is_root)
+                        .arg(rk_prefix);
                 }
                 inv.invoke::<Option<Vec<u8>>>(c)
             })
@@ -403,6 +432,97 @@ impl RedisIdempotencyStore {
                 log_err("idempotency.claim_terminal", &e);
                 StoreUnavailable
             })
+    }
+
+    /// One-time maintenance pass over all gateway run entries under this
+    /// prefix (`head`, `term`, `pos`, `hwm`, `idem`, `seat_runs`, `root_keys`).
+    /// Counts per kind without modifying anything when `delete` is `false`;
+    /// deletes matched keys in batches when `delete` is `true`. Never touches
+    /// devices, erasure markers, pins, cell registry, GitHub state, or DPoP.
+    pub fn clear_run_keys(&self, delete: bool) -> Result<RunKeyClearReport, StoreUnavailable> {
+        const SCAN_COUNT: u64 = 500;
+        let sh = &self.shared;
+        let prefix = sh.keys.prefix();
+        let pattern = format!("{prefix}:*");
+        let p_head = format!("{prefix}:head:");
+        let p_term = format!("{prefix}:term:");
+        let p_pos = format!("{prefix}:pos:");
+        let p_hwm = format!("{prefix}:hwm:");
+        let p_idem = format!("{prefix}:idem:");
+        let p_seat_runs = format!("{prefix}:seat_runs:");
+        let p_root_keys = format!("{prefix}:root_keys:");
+
+        let mut report = RunKeyClearReport {
+            dry_run: !delete,
+            ..RunKeyClearReport::default()
+        };
+        let mut seen = std::collections::HashSet::new();
+        let mut cursor: u64 = 0;
+        loop {
+            let (next_cursor, keys): (u64, Vec<String>) = sh
+                .pool
+                .with_conn(|c| {
+                    redis::cmd("SCAN")
+                        .arg(cursor)
+                        .arg("MATCH")
+                        .arg(&pattern)
+                        .arg("COUNT")
+                        .arg(SCAN_COUNT)
+                        .query(c)
+                })
+                .map_err(|e| {
+                    log_err("idempotency.clear_run_keys.scan", &e);
+                    StoreUnavailable
+                })?;
+            let mut batch: Vec<String> = Vec::new();
+            for k in keys {
+                if !seen.insert(k.clone()) {
+                    continue;
+                }
+                let matched = if k.starts_with(&p_head) {
+                    report.head += 1;
+                    true
+                } else if k.starts_with(&p_term) {
+                    report.term += 1;
+                    true
+                } else if k.starts_with(&p_pos) {
+                    report.pos += 1;
+                    true
+                } else if k.starts_with(&p_hwm) {
+                    report.hwm += 1;
+                    true
+                } else if k.starts_with(&p_idem) {
+                    report.idem += 1;
+                    true
+                } else if k.starts_with(&p_seat_runs) {
+                    report.seat_runs += 1;
+                    true
+                } else if k.starts_with(&p_root_keys) {
+                    report.root_keys += 1;
+                    true
+                } else {
+                    false
+                };
+                if matched && delete {
+                    batch.push(k);
+                }
+            }
+            if delete && !batch.is_empty() {
+                let n: i64 = sh
+                    .pool
+                    .with_conn(|c| redis::cmd("DEL").arg(&batch).query(c))
+                    .map_err(|e| {
+                        log_err("idempotency.clear_run_keys.del", &e);
+                        StoreUnavailable
+                    })?;
+                report.deleted += usize::try_from(n).unwrap_or(0);
+            }
+            cursor = next_cursor;
+            if cursor == 0 {
+                break;
+            }
+        }
+        Ok(report)
     }
 
     /// Compare a stored `fingerprint ‖ body` against `fingerprint`.
@@ -453,10 +573,10 @@ impl IdempotencyStore for RedisIdempotencyStore {
         fingerprint: [u8; 32],
         body: Arc<[u8]>,
         position: PositionWrite<'_>,
-        seat: (&str, &str),
+        owner: tamma_brain_core::store::RunOwner<'_>,
         _now_ms: u64,
     ) -> IdemOutcome {
-        self.store_at_inner(key, fingerprint, body, position, Some(seat))
+        self.store_at_inner(key, fingerprint, body, position, Some(owner))
     }
 
     fn high_water(&self, scope: &[u8; 16], now_ms: u64) -> Result<Option<u32>, StoreUnavailable> {
@@ -549,9 +669,9 @@ impl IdempotencyStore for RedisIdempotencyStore {
         scope: &[u8; 16],
         token: &str,
         since_ms: u64,
-        seat: (&str, &str),
+        owner: tamma_brain_core::store::RunOwner<'_>,
     ) -> Result<bool, StoreUnavailable> {
-        self.head_write(scope, "note", token, since_ms, Some(seat))
+        self.head_write(scope, "note", token, since_ms, Some(owner))
     }
 
     fn head_renew(
@@ -568,9 +688,9 @@ impl IdempotencyStore for RedisIdempotencyStore {
         scope: &[u8; 16],
         token: &str,
         since_ms: u64,
-        seat: (&str, &str),
+        owner: tamma_brain_core::store::RunOwner<'_>,
     ) -> Result<bool, StoreUnavailable> {
-        self.head_write(scope, "renew", token, since_ms, Some(seat))
+        self.head_write(scope, "renew", token, since_ms, Some(owner))
     }
 
     fn head_raise(&self, scope: &[u8; 16], since_ms: u64) -> Result<(), StoreUnavailable> {
@@ -582,9 +702,9 @@ impl IdempotencyStore for RedisIdempotencyStore {
         &self,
         scope: &[u8; 16],
         since_ms: u64,
-        seat: (&str, &str),
+        owner: tamma_brain_core::store::RunOwner<'_>,
     ) -> Result<(), StoreUnavailable> {
-        self.head_write(scope, "raise", "", since_ms, Some(seat))
+        self.head_write(scope, "raise", "", since_ms, Some(owner))
             .map(|_| ())
     }
 
@@ -630,198 +750,88 @@ impl IdempotencyStore for RedisIdempotencyStore {
         &self,
         scope: &[u8; 16],
         record: Arc<[u8]>,
-        seat: (&str, &str),
+        owner: tamma_brain_core::store::RunOwner<'_>,
         _now_ms: u64,
     ) -> Result<Option<Arc<[u8]>>, StoreUnavailable> {
-        self.claim_terminal_inner(scope, record, Some(seat))
+        self.claim_terminal_inner(scope, record, Some(owner))
     }
 
     fn erase_seat_runs(
         &self,
         tenant: &str,
         seat: &str,
-        _now_ms: u64,
-        classify: tamma_brain_core::store::RunTokenClassifier<'_>,
     ) -> Result<tamma_brain_core::store::SeatRunEraseReport, StoreUnavailable> {
-        const SCAN_COUNT: u64 = 500;
+        const ROOT_BATCH: usize = 100;
+        const DEL_BATCH: usize = 500;
         let sh = &self.shared;
+        let seat_runs_key = sh.keys.seat_runs(tenant, seat);
+        let roots: Vec<String> = sh
+            .pool
+            .with_conn(|c| redis::cmd("SMEMBERS").arg(&seat_runs_key).query(c))
+            .map_err(|e| {
+                log_err("idempotency.erase_seat_runs.smembers_seat", &e);
+                StoreUnavailable
+            })?;
+        if roots.is_empty() {
+            return Ok(tamma_brain_core::store::SeatRunEraseReport::default());
+        }
+        let rk_prefix = sh.keys.root_keys_prefix();
         let mut report = tamma_brain_core::store::SeatRunEraseReport::default();
-
-        // Pass 1: SCAN all `head` keys in batches.
-        let head_pat = sh.keys.head_pattern();
-        let mut cursor: u64 = 0;
-        loop {
-            let (next_cursor, keys): (u64, Vec<String>) = sh
+        for chunk in roots.chunks(ROOT_BATCH) {
+            let root_keys_names: Vec<String> =
+                chunk.iter().map(|r| format!("{rk_prefix}{r}")).collect();
+            let member_lists: Vec<Vec<String>> = sh
                 .pool
                 .with_conn(|c| {
-                    redis::cmd("SCAN")
-                        .arg(cursor)
-                        .arg("MATCH")
-                        .arg(&head_pat)
-                        .arg("COUNT")
-                        .arg(SCAN_COUNT)
-                        .query(c)
+                    let mut pipe = redis::pipe();
+                    for rk in &root_keys_names {
+                        pipe.cmd("SMEMBERS").arg(rk);
+                    }
+                    pipe.query(c)
                 })
                 .map_err(|e| {
-                    log_err("idempotency.erase_seat_runs.scan_head", &e);
+                    log_err("idempotency.erase_seat_runs.smembers_roots", &e);
                     StoreUnavailable
                 })?;
-            if !keys.is_empty() {
-                let vals: Vec<Option<String>> = sh
+            let mut to_del: Vec<String> = Vec::new();
+            for (rk, members) in root_keys_names.into_iter().zip(member_lists) {
+                to_del.extend(members);
+                to_del.push(rk);
+            }
+            for del_chunk in to_del.chunks(DEL_BATCH) {
+                let n: i64 = sh
                     .pool
-                    .with_conn(|c| redis::cmd("MGET").arg(&keys).query(c))
+                    .with_conn(|c| redis::cmd("DEL").arg(del_chunk).query(c))
                     .map_err(|e| {
-                        log_err("idempotency.erase_seat_runs.mget_head", &e);
+                        log_err("idempotency.erase_seat_runs.del", &e);
                         StoreUnavailable
                     })?;
-                let mut del_keys: Vec<String> = Vec::new();
-                for (k, val) in keys.iter().zip(vals.iter()) {
-                    let Some(raw) = val else {
-                        continue; // vanished concurrently
-                    };
-                    let Some((_, tok)) = raw.split_once('|') else {
-                        tracing::warn!(store_op = "erase_seat_runs", "unreadable head key value");
-                        return Err(StoreUnavailable);
-                    };
-                    let Ok((t, s)) = classify(tok) else {
-                        tracing::warn!(store_op = "erase_seat_runs", "cannot classify head token");
-                        return Err(StoreUnavailable);
-                    };
-                    if t == tenant && s == seat {
-                        let Some(scope) = KeySpace::parse_run_scope(k) else {
-                            tracing::warn!(store_op = "erase_seat_runs", "unparseable head scope");
-                            return Err(StoreUnavailable);
-                        };
-                        del_keys.push(sh.keys.head(&scope));
-                        del_keys.push(sh.keys.term(&scope));
-                        del_keys.push(sh.keys.pos(&scope));
-                        del_keys.push(sh.keys.hwm(&scope));
-                        report.heads_deleted += 1;
-                    }
-                }
-                if !del_keys.is_empty() {
-                    sh.pool
-                        .with_conn(|c| redis::cmd("DEL").arg(&del_keys).query::<i64>(c))
-                        .map_err(|e| {
-                            log_err("idempotency.erase_seat_runs.del_head", &e);
-                            StoreUnavailable
-                        })?;
-                }
+                report.keys_deleted += usize::try_from(n).unwrap_or(0);
             }
-            cursor = next_cursor;
-            if cursor == 0 {
-                break;
-            }
+            report.roots_deleted += chunk.len();
         }
-
-        // Pass 2: SCAN all `term` keys in batches. Also backfill TTL on
-        // pre-TTL `term` keys belonging to other seats.
-        let term_pat = sh.keys.term_pattern();
-        let mut cursor: u64 = 0;
-        loop {
-            let (next_cursor, keys): (u64, Vec<String>) = sh
-                .pool
-                .with_conn(|c| {
-                    redis::cmd("SCAN")
-                        .arg(cursor)
-                        .arg("MATCH")
-                        .arg(&term_pat)
-                        .arg("COUNT")
-                        .arg(SCAN_COUNT)
-                        .query(c)
-                })
-                .map_err(|e| {
-                    log_err("idempotency.erase_seat_runs.scan_term", &e);
-                    StoreUnavailable
-                })?;
-            if !keys.is_empty() {
-                let vals: Vec<Option<Vec<u8>>> = sh
-                    .pool
-                    .with_conn(|c| redis::cmd("MGET").arg(&keys).query(c))
-                    .map_err(|e| {
-                        log_err("idempotency.erase_seat_runs.mget_term", &e);
-                        StoreUnavailable
-                    })?;
-                let mut del_keys: Vec<String> = Vec::new();
-                let mut other_keys: Vec<&String> = Vec::new();
-                for (k, val) in keys.iter().zip(vals.iter()) {
-                    let Some(raw) = val else {
-                        continue; // expired or deleted concurrently
-                    };
-                    let Some(tok) = tamma_brain_core::store::terminal_run_token(raw) else {
-                        tracing::warn!(store_op = "erase_seat_runs", "unreadable term key value");
-                        return Err(StoreUnavailable);
-                    };
-                    let Ok((t, s)) = classify(&tok) else {
-                        tracing::warn!(store_op = "erase_seat_runs", "cannot classify term token");
-                        return Err(StoreUnavailable);
-                    };
-                    if t == tenant && s == seat {
-                        let Some(scope) = KeySpace::parse_run_scope(k) else {
-                            tracing::warn!(store_op = "erase_seat_runs", "unparseable term scope");
-                            return Err(StoreUnavailable);
-                        };
-                        del_keys.push(sh.keys.head(&scope));
-                        del_keys.push(sh.keys.term(&scope));
-                        del_keys.push(sh.keys.pos(&scope));
-                        del_keys.push(sh.keys.hwm(&scope));
-                        report.terminals_deleted += 1;
-                    } else {
-                        other_keys.push(k);
-                    }
-                }
-                if !del_keys.is_empty() {
-                    sh.pool
-                        .with_conn(|c| redis::cmd("DEL").arg(&del_keys).query::<i64>(c))
-                        .map_err(|e| {
-                            log_err("idempotency.erase_seat_runs.del_term", &e);
-                            StoreUnavailable
-                        })?;
-                }
-                if !other_keys.is_empty() {
-                    let ttls: Vec<i64> = sh
-                        .pool
-                        .with_conn(|c| {
-                            let mut pipe = redis::pipe();
-                            for k in &other_keys {
-                                pipe.cmd("PTTL").arg(*k);
-                            }
-                            pipe.query(c)
-                        })
-                        .map_err(|e| {
-                            log_err("idempotency.erase_seat_runs.pttl_term", &e);
-                            StoreUnavailable
-                        })?;
-                    let needs_ttl: Vec<&String> = other_keys
-                        .iter()
-                        .zip(ttls.iter())
-                        .filter_map(|(k, &ttl)| (ttl == -1).then_some(*k))
-                        .collect();
-                    if !needs_ttl.is_empty() {
-                        sh.pool
-                            .with_conn(|c| {
-                                let mut pipe = redis::pipe();
-                                for k in &needs_ttl {
-                                    pipe.cmd("PEXPIRE").arg(*k).arg(self.terminal_ttl_ms);
-                                }
-                                pipe.query::<Vec<i64>>(c)
-                            })
-                            .map_err(|e| {
-                                log_err("idempotency.erase_seat_runs.pexpire_term", &e);
-                                StoreUnavailable
-                            })?;
-                        report.terminals_ttl_set += needs_ttl.len();
-                    }
-                }
-            }
-            cursor = next_cursor;
-            if cursor == 0 {
-                break;
-            }
-        }
-
+        sh.pool
+            .with_conn(|c| redis::cmd("DEL").arg(&seat_runs_key).query::<i64>(c))
+            .map_err(|e| {
+                log_err("idempotency.erase_seat_runs.del_seat", &e);
+                StoreUnavailable
+            })?;
         Ok(report)
     }
+}
+
+/// Counts returned by [`RedisIdempotencyStore::clear_run_keys`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize)]
+pub struct RunKeyClearReport {
+    pub dry_run: bool,
+    pub head: usize,
+    pub term: usize,
+    pub pos: usize,
+    pub hwm: usize,
+    pub idem: usize,
+    pub seat_runs: usize,
+    pub root_keys: usize,
+    pub deleted: usize,
 }
 
 // ---------------------------------------------------------------------------
@@ -846,6 +856,21 @@ impl RedisDeviceRegistry {
 }
 
 impl DeviceRegistry for RedisDeviceRegistry {
+    fn seat_erased(&self, tenant: &str, seat: &str) -> bool {
+        let Some((_, revoked)) = self.shared.keys.devices(tenant, seat) else {
+            return false;
+        };
+        self.shared
+            .pool
+            .with_conn(|c| {
+                redis::cmd("SISMEMBER")
+                    .arg(&revoked)
+                    .arg(ERASED_SEAT_MARKER)
+                    .query::<i64>(c)
+            })
+            .is_ok_and(|v| v == 1)
+    }
+
     fn get(&self, tenant: &str, seat: &str, device_id: &str) -> Option<VerifyingKey> {
         if !is_valid_id(device_id) {
             return None;

@@ -1429,217 +1429,502 @@ fn live_head() {
     head_conformance(&a, &b);
 }
 
-#[test]
-fn erase_seat_runs_scans_ten_thousand_keys_and_backfills_term_ttl() {
-    let m = MockRedis::start().expect("mock");
-    let prefix = unique_prefix();
-    let stores = replica(&m.url(), &prefix);
-
-    let total = 10_000usize;
-    let erased_count = 37usize;
-    let mut erased_heads = Vec::new();
-    let mut erased_terms = Vec::new();
-    let mut other_head = [0u8; 16];
-    let mut other_pre_ttl_term = [0u8; 16];
-
-    let keys = tamma_brain_redis::KeySpace::new(&prefix).expect("keys");
-    for i in 0..total {
-        let mut scope = [0u8; 16];
-        scope[..8].copy_from_slice(&(i as u64).to_be_bytes());
-        let is_erased = i < erased_count;
-        let seat = if is_erased { "seat-gone" } else { "seat-keep" };
-        if i % 2 == 0 {
-            let tok = format!("tok:{seat}:{i}");
-            let raw = format!("0|{tok}");
-            let key = keys.head(&scope);
-            m.set_raw_no_ttl(&key, raw.into_bytes());
-            if is_erased {
-                erased_heads.push(scope);
-            } else if other_head == [0u8; 16] {
-                other_head = scope;
-            }
-        } else {
-            let tok = format!("tok:{seat}:{i}");
-            let body = format!(r#"{{"run_token":"{tok}"}}"#);
-            let key = keys.term(&scope);
-            m.set_raw_no_ttl(&key, body.into_bytes());
-            if is_erased {
-                erased_terms.push(scope);
-            } else if other_pre_ttl_term == [0u8; 16] {
-                other_pre_ttl_term = scope;
-            }
-        }
-    }
-
-    let classify = |tok: &str| -> Result<(String, String), ()> {
-        let mut parts = tok.split(':');
-        if parts.next() != Some("tok") {
-            return Err(());
-        }
-        let seat = parts.next().ok_or(())?;
-        Ok(("tenant-a".to_string(), seat.to_string()))
-    };
-
-    let report = stores
-        .idempotency
-        .erase_seat_runs("tenant-a", "seat-gone", 1_000, &classify)
-        .expect("erase_seat_runs");
-    assert_eq!(report.heads_deleted, erased_heads.len());
-    assert_eq!(report.terminals_deleted, erased_terms.len());
-    assert!(
-        report.terminals_ttl_set > 0,
-        "pre-TTL term keys of other seats must be backfilled"
-    );
-
-    for scope in &erased_heads {
-        assert_eq!(stores.idempotency.head(scope), Ok(None));
-    }
-    for scope in &erased_terms {
-        assert_eq!(stores.idempotency.terminal(scope), Ok(None));
-    }
-    assert!(stores
-        .idempotency
-        .head(&other_head)
-        .expect("head")
-        .is_some());
-    assert!(stores
-        .idempotency
-        .terminal(&other_pre_ttl_term)
-        .expect("term")
-        .is_some());
-
-    // Verify PTTL directly: other seat's pre-TTL term now has a TTL; other seat's head still has none (-1).
-    let mut conn = redis::Client::open(m.url())
+fn seat_erase_run_keys_conformance(url: &str, prefix: &str, a: &RedisStores, b: &RedisStores) {
+    use tamma_brain_core::store::{RunOwner, RunPosition};
+    let keys = tamma_brain_redis::KeySpace::new(prefix).expect("keys");
+    let mut conn = redis::Client::open(url)
         .expect("client")
         .get_connection()
         .expect("conn");
-    let term_pttl: i64 = redis::cmd("PTTL")
-        .arg(keys.term(&other_pre_ttl_term))
-        .query(&mut conn)
-        .expect("pttl");
-    assert!(
-        term_pttl > 0,
-        "expected positive PTTL on backfilled term, got {term_pttl}"
-    );
-    let head_pttl: i64 = redis::cmd("PTTL")
-        .arg(keys.head(&other_head))
-        .query(&mut conn)
-        .expect("pttl");
-    assert_eq!(head_pttl, -1, "heads of open runs must keep no TTL");
-}
 
-#[test]
-fn erase_seat_runs_fails_closed_on_unreadable_key_and_retries_after_redis_failure() {
-    let m = MockRedis::start().expect("mock");
-    let prefix = unique_prefix();
-    let stores = replica(&m.url(), &prefix);
+    // 1. Same seat id in two tenants ("tenant-a" vs "tenant-b"): erasing tenant-a/seat-1
+    //    must leave tenant-b/seat-1 completely untouched.
+    let root_a: [u8; 16] = rand::random();
+    let child_a: [u8; 16] = rand::random();
+    let start_cid_a: [u8; 16] = rand::random();
+    let respond_cid_a: [u8; 16] = rand::random();
+    let root_b: [u8; 16] = rand::random();
+    let corrupt_other: [u8; 16] = rand::random();
 
-    let s1: [u8; 16] = [1; 16];
-    let s2: [u8; 16] = [2; 16];
-    let bad: [u8; 16] = [3; 16];
-
-    stores
-        .idempotency
-        .head_note(&s1, "tok:gone:1", 10)
-        .expect("head 1");
-    stores
-        .idempotency
-        .claim_terminal(&s2, Arc::from(&br#"{"run_token":"tok:gone:2"}"#[..]))
-        .expect("term 2");
-    stores
-        .idempotency
-        .head_note(&bad, "corrupt-token", 10)
-        .expect("head bad");
-
-    let classify = |tok: &str| -> Result<(String, String), ()> {
-        let mut parts = tok.split(':');
-        if parts.next() != Some("tok") {
-            return Err(());
-        }
-        let seat = parts.next().ok_or(())?;
-        Ok(("tenant-a".to_string(), seat.to_string()))
+    let own_a_root = RunOwner {
+        tenant: "tenant-a",
+        seat: "seat-1",
+        root_scope: root_a,
+        is_root: true,
+    };
+    let own_a_child = RunOwner {
+        tenant: "tenant-a",
+        seat: "seat-1",
+        root_scope: root_a,
+        is_root: false,
+    };
+    let own_b_root = RunOwner {
+        tenant: "tenant-b",
+        seat: "seat-1",
+        root_scope: root_b,
+        is_root: true,
     };
 
-    // Unreadable token: must fail closed and never delete the unreadable key.
-    assert!(stores
-        .idempotency
-        .erase_seat_runs("tenant-a", "gone", 1_000, &classify)
-        .is_err());
-    assert!(stores.idempotency.head(&bad).expect("head").is_some());
+    // Unreadable / corrupt head belonging to nobody/another seat must never block erase.
+    let _: () = redis::cmd("SET")
+        .arg(keys.head(&corrupt_other))
+        .arg("0|corrupt-unreadable-token")
+        .query(&mut conn)
+        .expect("set corrupt");
 
-    // Remove the corrupt key, then simulate Redis failing halfway through the erase.
-    stores.idempotency.head_drop(&bad).expect("drop bad");
-    m.fail_after_commands(2);
-    assert!(stores
-        .idempotency
-        .erase_seat_runs("tenant-a", "gone", 1_000, &classify)
-        .is_err());
-
-    // Recover and retry: remaining keys are deleted cleanly.
-    m.set_failing(false);
-    let report = stores
-        .idempotency
-        .erase_seat_runs("tenant-a", "gone", 1_000, &classify)
-        .expect("retry succeeds");
-    assert_eq!(stores.idempotency.head(&s1), Ok(None));
-    assert_eq!(stores.idempotency.terminal(&s2), Ok(None));
-    assert!(report.heads_deleted + report.terminals_deleted >= 1);
-}
-
-#[test]
-fn late_writes_after_seat_erase_are_refused_in_redis() {
-    let m = MockRedis::start().expect("mock");
-    let prefix = unique_prefix();
-    let stores = replica(&m.url(), &prefix);
-
-    let scope: [u8; 16] = rand::random();
-    let fp: [u8; 32] = rand::random();
-    stores
-        .devices
-        .erase_seat("tenant-a", "seat-gone", 1_000)
-        .expect("erase seat");
-
+    // Open root + child + request-id START/RESPOND idem entries for tenant-a/seat-1.
     assert_eq!(
-        stores
-            .idempotency
-            .head_note_for_seat(&scope, "tok", 0, ("tenant-a", "seat-gone")),
-        Ok(false)
+        a.idempotency
+            .head_note_for_seat(&root_a, "tok-a-root", 0, own_a_root),
+        Ok(true)
     );
-    assert_eq!(stores.idempotency.head(&scope), Ok(None));
-
     assert_eq!(
-        stores
-            .idempotency
-            .head_renew_for_seat(&scope, "tok", 10, ("tenant-a", "seat-gone")),
-        Ok(false)
+        a.idempotency
+            .head_note_for_seat(&child_a, "tok-a-child", 0, own_a_child),
+        Ok(true)
     );
-    assert_eq!(stores.idempotency.head(&scope), Ok(None));
-
+    let pos = RunPosition {
+        answered: 1,
+        step_seq: 2,
+        prev_receipt_hash: [3u8; 32],
+        total_steps: 1,
+        run_started_ms: 1_000,
+        bookmark: [4u8; 16],
+    };
+    let fp = [9u8; 32];
+    let body: Arc<[u8]> = Arc::from(&br#"{"ok":true}"#[..]);
     assert_eq!(
-        stores.idempotency.claim_terminal_for_seat(
-            &scope,
-            Arc::from(&br#"{"run_token":"tok"}"#[..]),
-            ("tenant-a", "seat-gone"),
+        a.idempotency.store_at_for_seat(
+            IdemKey {
+                scope: start_cid_a,
+                step_seq: 0,
+                op: Op::Start,
+            },
+            fp,
+            body.clone(),
+            PositionWrite::Keep,
+            own_a_root,
             1_000,
         ),
-        Ok(None)
+        IdemOutcome::Miss
     );
-    assert_eq!(stores.idempotency.terminal(&scope), Ok(None));
-
     assert_eq!(
-        stores.idempotency.store_at_for_seat(
+        a.idempotency.store_at_for_seat(
             IdemKey {
-                scope,
+                scope: respond_cid_a,
+                step_seq: 0,
+                op: Op::Respond,
+            },
+            fp,
+            body.clone(),
+            PositionWrite::Keep,
+            own_a_root,
+            1_000,
+        ),
+        IdemOutcome::Miss
+    );
+    assert_eq!(
+        a.idempotency.store_at_for_seat(
+            IdemKey {
+                scope: child_a,
                 step_seq: 1,
                 op: Op::NextStep,
             },
             fp,
-            Arc::from(&br#"{"ok":true}"#[..]),
-            PositionWrite::Keep,
-            ("tenant-a", "seat-gone"),
+            body.clone(),
+            PositionWrite::Set(&pos),
+            own_a_child,
             1_000,
+        ),
+        IdemOutcome::Miss
+    );
+    // Child finishes while root is still open: child's `term` must keep NO TTL (-1) until root ends!
+    assert_eq!(
+        a.idempotency.store_at_for_seat(
+            IdemKey {
+                scope: child_a,
+                step_seq: 2,
+                op: Op::NextStep,
+            },
+            fp,
+            Arc::from(&br#"{"child":"done"}"#[..]),
+            PositionWrite::End,
+            own_a_child,
+            1_000,
+        ),
+        IdemOutcome::Miss
+    );
+    let child_term_pttl: i64 = redis::cmd("PTTL")
+        .arg(keys.term(&child_a))
+        .query(&mut conn)
+        .expect("pttl");
+    assert_eq!(
+        child_term_pttl, -1,
+        "finished child's terminal record must stay without TTL while root is open"
+    );
+
+    // Same seat id in tenant-b: open root + finished child, then root ends -> both get 7-day TTL.
+    let child_b: [u8; 16] = rand::random();
+    let own_b_child = RunOwner {
+        tenant: "tenant-b",
+        seat: "seat-1",
+        root_scope: root_b,
+        is_root: false,
+    };
+    assert_eq!(
+        b.idempotency
+            .head_note_for_seat(&root_b, "tok-b-root", 0, own_b_root),
+        Ok(true)
+    );
+    assert_eq!(
+        b.idempotency.claim_terminal_for_seat(
+            &child_b,
+            Arc::from(&br#"{"child_b":"done"}"#[..]),
+            own_b_child,
+            1_000,
+        ),
+        Ok(Some(Arc::from(&br#"{"child_b":"done"}"#[..])))
+    );
+    let child_b_pttl_open: i64 = redis::cmd("PTTL")
+        .arg(keys.term(&child_b))
+        .query(&mut conn)
+        .expect("pttl");
+    assert_eq!(child_b_pttl_open, -1);
+
+    // Now root_b ends: both root_b's term AND child_b's term AND root_keys + seat_runs get TTL!
+    assert_eq!(
+        b.idempotency.store_at_for_seat(
+            IdemKey {
+                scope: root_b,
+                step_seq: 1,
+                op: Op::NextStep,
+            },
+            fp,
+            Arc::from(&br#"{"root_b":"done"}"#[..]),
+            PositionWrite::End,
+            own_b_root,
+            1_000,
+        ),
+        IdemOutcome::Miss
+    );
+    for k in [
+        keys.term(&root_b),
+        keys.term(&child_b),
+        keys.root_keys(&root_b),
+        keys.seat_runs("tenant-b", "seat-1"),
+    ] {
+        let pttl: i64 = redis::cmd("PTTL").arg(&k).query(&mut conn).expect("pttl");
+        assert!(
+            pttl > 0,
+            "expected positive TTL on {k} after root ended, got {pttl}"
+        );
+    }
+
+    // Erase tenant-a/seat-1 on replica A.
+    a.devices
+        .erase_seat("tenant-a", "seat-1", 2_000)
+        .expect("erase devices");
+    let report = a
+        .idempotency
+        .erase_seat_runs("tenant-a", "seat-1")
+        .expect("erase runs");
+    assert_eq!(report.roots_deleted, 1);
+    assert!(report.keys_deleted >= 5);
+
+    // Every key of tenant-a/seat-1 is gone (heads, child term, pos, hwm, START/RESPOND idem, indexes).
+    assert_eq!(b.idempotency.head(&root_a), Ok(None));
+    assert_eq!(b.idempotency.head(&child_a), Ok(None));
+    assert_eq!(b.idempotency.terminal(&child_a), Ok(None));
+    assert_eq!(b.idempotency.high_water(&child_a, 2_000), Ok(None));
+    assert_eq!(
+        b.idempotency.lookup(
+            &IdemKey {
+                scope: start_cid_a,
+                step_seq: 0,
+                op: Op::Start,
+            },
+            &fp,
+            2_000,
+        ),
+        IdemOutcome::Miss
+    );
+    assert_eq!(
+        b.idempotency.lookup(
+            &IdemKey {
+                scope: respond_cid_a,
+                step_seq: 0,
+                op: Op::Respond,
+            },
+            &fp,
+            2_000,
+        ),
+        IdemOutcome::Miss
+    );
+
+    // tenant-b/seat-1 and the corrupt unrelated key are completely untouched.
+    assert!(b.idempotency.terminal(&root_b).expect("term b").is_some());
+    assert!(b.idempotency.terminal(&child_b).expect("term cb").is_some());
+    assert!(b
+        .idempotency
+        .head(&corrupt_other)
+        .expect("corrupt")
+        .is_some());
+
+    // Two gateways on one Redis: late writes from replica B after A erased are refused.
+    assert_eq!(
+        b.idempotency
+            .head_note_for_seat(&root_a, "late", 0, own_a_root),
+        Ok(false)
+    );
+    assert_eq!(
+        b.idempotency
+            .head_renew_for_seat(&root_a, "late", 10, own_a_root),
+        Ok(false)
+    );
+    assert_eq!(
+        b.idempotency
+            .claim_terminal_for_seat(&root_a, body.clone(), own_a_root, 2_000),
+        Ok(None)
+    );
+    assert_eq!(
+        b.idempotency.store_at_for_seat(
+            IdemKey {
+                scope: root_a,
+                step_seq: 1,
+                op: Op::NextStep,
+            },
+            fp,
+            body.clone(),
+            PositionWrite::Keep,
+            own_a_root,
+            2_000,
         ),
         IdemOutcome::SeatErased
     );
-    assert_eq!(stores.idempotency.high_water(&scope, 1_000), Ok(None));
+    assert_eq!(b.idempotency.head(&root_a), Ok(None));
+    assert_eq!(b.idempotency.terminal(&root_a), Ok(None));
+
+    // clear_run_keys: dry-run counts without deleting; --delete removes only run keys
+    // and preserves devices, pins, GitHub, DPoP and erasure markers.
+    let dev_key = SigningKey::generate(&mut OsRng);
+    b.devices
+        .register(
+            "tenant-b",
+            "seat-1",
+            "dev-keep",
+            dev_key.verifying_key(),
+            false,
+        )
+        .expect("register dev-keep");
+    let dry = a.idempotency.clear_run_keys(false).expect("dry run");
+    assert!(dry.dry_run);
+    assert_eq!(dry.deleted, 0);
+    assert!(dry.head >= 1 && dry.term >= 2);
+    assert!(b
+        .idempotency
+        .terminal(&root_b)
+        .expect("still there")
+        .is_some());
+
+    let cleared = a.idempotency.clear_run_keys(true).expect("delete");
+    assert!(!cleared.dry_run);
+    assert!(cleared.deleted >= 3);
+    assert_eq!(b.idempotency.terminal(&root_b), Ok(None));
+    assert_eq!(b.idempotency.head(&corrupt_other), Ok(None));
+    // Devices and erasure marker survive clear_run_keys.
+    assert!(b.devices.get("tenant-b", "seat-1", "dev-keep").is_some());
+    assert!(b.devices.seat_erased("tenant-a", "seat-1"));
+}
+
+#[test]
+fn seat_erase_run_keys_index_works_across_replicas() {
+    let m = MockRedis::start().expect("mock");
+    let prefix = unique_prefix();
+    let (a, b) = pair(&m.url(), &prefix);
+    seat_erase_run_keys_conformance(&m.url(), &prefix, &a, &b);
+}
+
+#[test]
+#[ignore = "requires TEST_REDIS_URL"]
+fn live_seat_erase_run_keys() {
+    let Ok(url) = std::env::var("TEST_REDIS_URL") else {
+        return;
+    };
+    let prefix = unique_prefix();
+    let (a, b) = pair(&url, &prefix);
+    seat_erase_run_keys_conformance(&url, &prefix, &a, &b);
+}
+
+#[test]
+fn erase_seat_runs_with_100k_other_keys_is_fast() {
+    use std::time::Instant;
+    use tamma_brain_core::store::RunOwner;
+
+    let m = MockRedis::start().expect("mock");
+    let prefix = unique_prefix();
+    let stores = replica(&m.url(), &prefix);
+    let keys = tamma_brain_redis::KeySpace::new(&prefix).expect("keys");
+
+    // Seed 100,000 unrelated keys directly into the mock DB.
+    for i in 0..100_000u64 {
+        let mut sc = [0u8; 16];
+        sc[..8].copy_from_slice(&i.to_be_bytes());
+        m.set_raw_no_ttl(&keys.head(&sc), b"0|other-tok".to_vec());
+    }
+
+    // Add 3 roots for the erased seat.
+    let mut target_roots = Vec::new();
+    for _ in 0..3 {
+        let root: [u8; 16] = rand::random();
+        let owner = RunOwner {
+            tenant: "tenant-fast",
+            seat: "seat-fast",
+            root_scope: root,
+            is_root: true,
+        };
+        stores
+            .idempotency
+            .head_note_for_seat(&root, "tok-fast", 0, owner)
+            .expect("note");
+        target_roots.push(root);
+    }
+
+    let started = Instant::now();
+    let report = stores
+        .idempotency
+        .erase_seat_runs("tenant-fast", "seat-fast")
+        .expect("erase");
+    let elapsed = started.elapsed();
+    assert_eq!(report.roots_deleted, 3);
+    assert!(
+        elapsed < Duration::from_secs(1),
+        "indexed erase with 100k unrelated keys must finish well under 1s, took {elapsed:?}"
+    );
+    for r in target_roots {
+        assert_eq!(stores.idempotency.head(&r), Ok(None));
+    }
+}
+
+#[test]
+fn erase_seat_runs_mid_failure_retries_cleanly() {
+    use tamma_brain_core::store::RunOwner;
+
+    let m = MockRedis::start().expect("mock");
+    let prefix = unique_prefix();
+    let stores = replica(&m.url(), &prefix);
+
+    let r1: [u8; 16] = rand::random();
+    let r2: [u8; 16] = rand::random();
+    for r in [r1, r2] {
+        let owner = RunOwner {
+            tenant: "tenant-retry",
+            seat: "seat-retry",
+            root_scope: r,
+            is_root: true,
+        };
+        stores
+            .idempotency
+            .head_note_for_seat(&r, "tok", 0, owner)
+            .expect("note");
+    }
+
+    // Fail after 2 commands (mid-erase, before DEL of seat_runs).
+    m.fail_after_commands(2);
+    assert!(stores
+        .idempotency
+        .erase_seat_runs("tenant-retry", "seat-retry")
+        .is_err());
+
+    // Recover and retry: all remaining keys are deleted.
+    m.set_failing(false);
+    stores
+        .idempotency
+        .erase_seat_runs("tenant-retry", "seat-retry")
+        .expect("retry succeeds");
+    assert_eq!(stores.idempotency.head(&r1), Ok(None));
+    assert_eq!(stores.idempotency.head(&r2), Ok(None));
+}
+
+#[test]
+fn guarded_writes_add_zero_redis_round_trips() {
+    use tamma_brain_core::store::RunOwner;
+
+    let m = MockRedis::start().expect("mock");
+    let prefix = unique_prefix();
+    let stores = replica(&m.url(), &prefix);
+    let fp = [5u8; 32];
+    let body: Arc<[u8]> = Arc::from(&br#"{"ok":true}"#[..]);
+
+    // Warm scripts once (SCRIPT LOAD happens on first call only).
+    let warm: [u8; 16] = rand::random();
+    let warm_own = RunOwner {
+        tenant: "t-rt",
+        seat: "s-rt",
+        root_scope: warm,
+        is_root: true,
+    };
+    let _ = stores
+        .idempotency
+        .head_note_for_seat(&warm, "t", 0, warm_own);
+    let _ = stores.idempotency.store_at_for_seat(
+        IdemKey {
+            scope: warm,
+            step_seq: 1,
+            op: Op::NextStep,
+        },
+        fp,
+        body.clone(),
+        PositionWrite::Keep,
+        warm_own,
+        1_000,
+    );
+    let _ = stores
+        .idempotency
+        .claim_terminal_for_seat(&warm, body.clone(), warm_own, 1_000);
+
+    // Measure round trips on a fresh run: each guarded write is exactly 1 Redis command (EVALSHA).
+    let s1: [u8; 16] = rand::random();
+    let own = RunOwner {
+        tenant: "t-rt",
+        seat: "s-rt",
+        root_scope: s1,
+        is_root: true,
+    };
+    let c0 = m.command_count();
+    assert_eq!(
+        stores.idempotency.head_note_for_seat(&s1, "t1", 0, own),
+        Ok(true)
+    );
+    let c1 = m.command_count();
+    assert_eq!(c1 - c0, 1, "head_note_for_seat must be 1 Redis round trip");
+
+    assert_eq!(
+        stores.idempotency.store_at_for_seat(
+            IdemKey {
+                scope: s1,
+                step_seq: 1,
+                op: Op::NextStep,
+            },
+            fp,
+            body.clone(),
+            PositionWrite::Keep,
+            own,
+            1_000,
+        ),
+        IdemOutcome::Miss
+    );
+    let c2 = m.command_count();
+    assert_eq!(c2 - c1, 1, "store_at_for_seat must be 1 Redis round trip");
+
+    assert!(stores
+        .idempotency
+        .claim_terminal_for_seat(&s1, body, own, 1_000)
+        .expect("claim")
+        .is_some());
+    let c3 = m.command_count();
+    assert_eq!(
+        c3 - c2,
+        1,
+        "claim_terminal_for_seat must be 1 Redis round trip"
+    );
 }
