@@ -688,8 +688,8 @@ impl<'a> Seat<'a> {
     fn send_when_allowed(&self, path: &str, make: impl Fn() -> LiteRequest) -> Resp {
         for _ in 0..8 {
             let r = to_resp(self.t.send(make()));
-            let retry = r.body["retry_after_ms"].as_u64().unwrap_or(0);
-            if r.status == 429 && r.body["code"] == "rate_limited" && retry <= 5_000 {
+            let retry = r.body["retry_after_ms"].as_u64().unwrap_or(u64::MAX);
+            if r.status == 429 && r.body["code"] == "rate_limited" && (1..=5_000).contains(&retry) {
                 self.t.wait(retry + 50);
                 continue;
             }
@@ -985,9 +985,9 @@ pub fn run_contract(t: &dyn Transport, k: &ClientKeys) -> Vec<&'static str> {
     let r = b.register();
     assert_eq!(r.status, 201, "register seat-b: {}", r.body);
     let r = b.events(&run.run_token, 0);
-    assert_ne!(r.status, 200, "another seat read events: {}", r.body);
+    assert_eq!(r.status, 403, "another seat read events: {}", r.body);
     let r = b.next(&run, action_receipt("push", "done"));
-    assert_ne!(r.status, 200, "another seat drove a run: {}", r.body);
+    assert_eq!(r.status, 403, "another seat drove a run: {}", r.body);
     done.push("seat isolation");
 
     // -- denied delivery ends not_delivered ----------------------------------
@@ -1022,6 +1022,7 @@ pub fn run_contract(t: &dyn Transport, k: &ClientKeys) -> Vec<&'static str> {
     let first = send();
     assert_eq!(first.status, 200, "{}", first.body);
     let replayed = send();
+    assert_eq!(replayed.status, 403, "replayed proof: {}", replayed.body);
     assert_eq!(
         replayed.body["code"], "replay_detected",
         "replayed proof: {}",
@@ -1037,12 +1038,18 @@ pub fn run_contract(t: &dyn Transport, k: &ClientKeys) -> Vec<&'static str> {
     done.push("Tamma AI flag required");
 
     // -- revocation --------------------------------------------------------------
-    let r = b.post("/v1/devices/revoke", json!({"device_id": b.device_id}));
+    // A seat of its own, well below the rate limit: the router sends a revoke
+    // to both engines and answers a 429 from Lite with Hetzner's 401.
+    let d = Seat::new(t, k, &tenant, "seat-d");
+    assert_eq!(d.register().status, 201);
+    let s = d.start_v2(&k.other_flow);
+    assert_eq!(s.status, 200, "{}", s.body);
+    let r = d.post("/v1/devices/revoke", json!({"device_id": d.device_id}));
     assert_eq!(r.status, 200, "{}", r.body);
     assert_eq!(r.body["revoked"], true);
-    let r = b.events(&s1.body["run_token"], 0);
+    let r = d.events(&s.body["run_token"], 0);
     assert_eq!(r.status, 401, "revoked device still works: {}", r.body);
-    let r = b.register();
+    let r = d.register();
     assert_eq!(r.status, 403, "revoked device re-registered: {}", r.body);
     done.push("seat revokes its device; tombstone holds");
 

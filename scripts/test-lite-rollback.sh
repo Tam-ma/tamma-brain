@@ -205,6 +205,8 @@ esac
 case "\$a" in
   down) echo "internal [code: 10013]" >&2; exit 1 ;;
   missing) echo "This Worker does not exist on your account. [code: 10007]" >&2; exit 1 ;;
+  moves*) # another deploy: <first>|<after it>
+    a="\${a#moves}"; if [ "\$(wc -l <"$T/version-calls")" -gt 1 ]; then a="\${a#*|}"; else a="\${a%%|*}"; fi ;;
   flaky*) [ "\$(wc -l <"$T/version-calls")" -gt 1 ] || exit 1; a="\${a#flaky}" ;;
 esac
 printf '%s\n' "\$a"
@@ -226,10 +228,14 @@ newest "after a rollback" 1 "Nothing was changed" "$(at "$V1")" "[$(v "$V1" 11:0
 newest "split traffic" 1 "$V2@90" "$(at "$V2" 90)" "[$(v "$V2" 12:00)]"
 newest "no Worker yet" 0 "no deployment yet" missing down
 newest "one failed read is tried again" 0 "is active ($V2)" "flaky$(at "$V2")" "[$(v "$V2" 12:00)]"
-newest "Cloudflare cannot be read" 3 "Could not read" down down
-newest "the list cannot be read" 3 "Could not read" "$(at "$V2")" down
-newest "not JSON" 3 "Could not read" "$(at "$V2")" "no list"
-newest "an empty list" 3 "Could not read" "$(at "$V2")" "[]"
+newest "Cloudflare cannot be read" 3 "no clear answer" down down
+newest "the list cannot be read" 3 "no clear answer" "$(at "$V2")" down
+newest "not JSON" 3 "no clear answer" "$(at "$V2")" "no list"
+newest "a Lite deploy between the two reads" 0 "is active ($V2)" "moves$(at "$V1")|$(at "$V2")" "[$(v "$V1" 11:00),$(v "$V2" 12:00)]"
+newest "a deployment without fields" 3 "no clear answer" '{"versions":[{}]}' "[$(v "$V2" 12:00)]"
+newest "a deployment without versions" 3 "no clear answer" '{"versions":[]}' "[$(v "$V2" 12:00)]"
+newest "a version without its time" 3 "no clear answer" "$(at "$V1")" "[$(v "$V2" 12:00),{\"id\":\"$V1\"}]"
+newest "an empty list" 3 "no clear answer" "$(at "$V2")" "[]"
 hw=.github/workflows/deploy-hetzner.yml
 [ "$(grep -n 'newest-is-active.sh tamma-brain-lite' "$hw" | cut -d: -f1)" -lt "$(grep -n 'name: Validate inputs and deploy via SSH' "$hw" | cut -d: -f1)" ] \
   || fail "$hw: Lite's version is not checked before the deploy"
