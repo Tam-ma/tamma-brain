@@ -760,28 +760,32 @@ STUB
   grep -q '^POOL_MOVE_DONE action=upgrade pool=desktop tag=sha-next604$' <<<"$out" || fail "Point 2b cleanup missing POOL_MOVE_DONE"
 
   # ── Final 5-point Astra review tests (each fails without its fix) ────
-  # F1: Strict load_state_file — renamed, doubled, or missing key, or unknown PHASE/DB_STATE:
-  #     refused on BOTH attempt 1 AND attempt 2, with ZERO database calls!
-  cp "$stub/u/state/done-desktop.env" "$stub/u/state/done-desktop.env.f1"
-  for kind in renamed doubled missing bad_phase bad_db_state; do
-    cp "$stub/u/state/done-desktop.env.f1" "$stub/u/state/move-desktop.env"
-    sed -i.bak 's/^OP_ID=.*/OP_ID=op-f1-bad/' "$stub/u/state/move-desktop.env" && rm -f "$stub/u/state/move-desktop.env.bak"
-    case "$kind" in
-      renamed)      sed -i.bak 's/^PHASE=/PHAS=/' "$stub/u/state/move-desktop.env" && rm -f "$stub/u/state/move-desktop.env.bak" ;;
-      doubled)      printf 'PHASE=reopening\n' >> "$stub/u/state/move-desktop.env" ;;
-      missing)      grep -v '^PHASE=' "$stub/u/state/move-desktop.env" > "$stub/u/state/move-desktop.env.tmp" && mv "$stub/u/state/move-desktop.env.tmp" "$stub/u/state/move-desktop.env" ;;
-      bad_phase)    sed -i.bak 's/^PHASE=.*/PHASE=bogus/' "$stub/u/state/move-desktop.env" && rm -f "$stub/u/state/move-desktop.env.bak" ;;
-      bad_db_state) sed -i.bak 's/^DB_STATE=.*/DB_STATE=bogus/' "$stub/u/state/move-desktop.env" && rm -f "$stub/u/state/move-desktop.env.bak" ;;
-    esac
+  # F1: a damaged state file is refused on attempt 1 AND 2 with ZERO database calls. The file names this very
+  #     operation, a reset that already reopened: without the check, attempt 2 would drop the database again.
+  f1="$stub/u/state/move-desktop.env"
+  f1_set() { sed -i.bak "s|^${1}=.*|${2}|" "$f1" && rm -f "$f1.bak"; }
+  for kind in renamed doubled missing space_phase bare_phase bad_phase bad_db_state; do
     for att in 1 2; do
+      cp "$stub/u/state/done-desktop.env" "$f1"
+      f1_set OP_ID "OP_ID=op-f1-bad"; f1_set MOVE_ACTION "MOVE_ACTION=reset_empty"; f1_set PHASE "PHASE=reopening"
+      f1_set NEW_IMAGE "NEW_IMAGE=ghcr.io/tam-ma/tamma-elsa:sha-next701"
+      case "$kind" in
+        renamed)      f1_set PHASE "PHAS=reopening" ;;
+        doubled)      printf '\nPHASE=%s\n' "''" >> "$f1" ;;
+        missing)      f1_set PHASE "" ;;
+        space_phase)  f1_set PHASE "PHASE= reopening" ;;
+        bare_phase)   f1_set PHASE "PHASE=" ;;
+        bad_phase)    f1_set PHASE "PHASE=bogus" ;;
+        bad_db_state) f1_set PHASE "PHASE=''"; f1_set DB_STATE "DB_STATE=bogus" ;;
+      esac
       : > "$stub/u/log"
+      if [ "$att" = 1 ]; then why="is unreadable"; else why="This job can't continue: start a new dispatch."; fi
       rc=0; out="$(run_u op-f1-bad reset_empty TARGET_IMAGE="ghcr.io/tam-ma/tamma-elsa:sha-next701" RUN_ATTEMPT="$att" 2>&1)" || rc=$?
-      if [ "$rc" -eq 0 ]; then fail "F1 (${kind}, att=${att}): damaged state file was accepted! out=$out"; fi
+      if [ "$rc" -eq 0 ] || ! grep -qF "$why" <<<"$out"; then fail "F1 (${kind}, att=${att}): damaged state file was not refused as such! rc=$rc out=$out"; fi
       if grep -q '^db_' "$stub/u/log"; then fail "F1 (${kind}, att=${att}): ran DB command on damaged state file! log=$(cat "$stub/u/log")"; fi
     done
   done
-  rm -f "$stub/u/state/move-desktop.env"
-  mv "$stub/u/state/done-desktop.env.f1" "$stub/u/state/done-desktop.env"
+  rm -f "$f1"
 
   # F2: Offline POSTs succeed, but read-back fails OR shows a cell still active ->
   #     no further step (no compose stop, no db_dump) and state is UNKNOWN!
@@ -849,11 +853,11 @@ STUB
     [ "$p_sha_before" = "$p_sha_after" ] || fail "F5b: apply-pool-pins.sh corrupted unreadable .env!"
   fi
 
-  # F6: Preflight failure with both cells already offline says unknown (or closed after read-back), NEVER "was not closed"!
+  # F6: Preflight failure with both cells already offline says closed after the read-back, unknown without one, NEVER "was not closed"!
   echo "offline" > "$stub/u/status.desktop-cell-1"; echo "offline" > "$stub/u/status.desktop-cell-2"
   rc=0; out_off="$(run_u op-f6-off upgrade TARGET_IMAGE="ghcr.io/tam-ma/tamma-elsa:sha-next706" STUB_MISSING_IMAGE=1 2>&1)" || rc=$?
-  if [ "$rc" -eq 0 ] || grep -q "was not closed" <<<"$out_off" || ! grep -qE "state is UNKNOWN|remains CLOSED" <<<"$out_off"; then
-    fail "F6 (offline preflight): falsely said 'was not closed' or lacked closed/unknown! rc=$rc out=$out_off"
+  if [ "$rc" -eq 0 ] || grep -q "was not closed" <<<"$out_off" || ! grep -q "remains CLOSED" <<<"$out_off"; then
+    fail "F6 (offline preflight): did not say CLOSED after the read-back! rc=$rc out=$out_off"
   fi
   rc=0; out_gw="$(run_u op-f6-gw upgrade TARGET_IMAGE="ghcr.io/tam-ma/tamma-elsa:sha-next706" STUB_MISSING_IMAGE=1 STUB_GATEWAY_DOWN=1 2>&1)" || rc=$?
   echo "active" > "$stub/u/status.desktop-cell-1"; echo "active" > "$stub/u/status.desktop-cell-2"

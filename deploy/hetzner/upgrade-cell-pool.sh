@@ -115,24 +115,22 @@ load_state_file() {
   [ -r "$f" ] && bash -n "$f" 2>/dev/null || return 1
   python3 -c '
 import re, sys
-want = {"OP_ID","MOVE_ACTION","OLD_IMAGE","NEW_IMAGE","OLD_RESUME","NEW_RESUME","BACKUP_FILE","BACKUP_SHA256","PHASE","DB_STATE","CLOSED_AT"}
-seen = []
+# Exactly what write_move_file writes: nothing else may reach the shell below.
+sq = chr(39) * 2
+flag, word = sq + "|true|false", sq + r"|(?:[\w./:@=+,%~-]|\\.)+"
+want = {
+    "OP_ID": r"[A-Za-z0-9._-]+", "MOVE_ACTION": "upgrade|restore|reset_empty", "OLD_IMAGE": word, "NEW_IMAGE": word,
+    "OLD_RESUME": flag, "NEW_RESUME": flag, "BACKUP_FILE": word, "BACKUP_SHA256": word,
+    "PHASE": sq + "|db_done|reopening|fix_forward", "DB_STATE": sq + "|restore|reset_empty", "CLOSED_AT": sq + "|[0-9]+",
+}
 with open(sys.argv[1], encoding="utf-8") as fh:
-    for line in fh:
-        s = line.rstrip("\r\n")
-        if not s: continue
-        m = re.match(r"^([A-Z0-9_]+)=", s)
-        if not m: sys.exit(1)
-        seen.append(m.group(1))
-sys.exit(0 if len(seen) == len(want) and set(seen) == want else 1)
+    lines = [ln.partition("=") for ln in fh.read().split("\n") if ln]
+ok = sorted(k for k, _, _ in lines) == sorted(want) and all(re.fullmatch(want[k], v, re.ASCII) for k, _, v in lines)
+sys.exit(0 if ok else 1)
 ' "$f" 2>>"$DETAIL_LOG" || return 1
   # shellcheck disable=SC1090
   . "$f" 2>/dev/null || return 1
-  [[ "${OP_ID:-}" =~ ^[A-Za-z0-9._-]+$ ]] && [[ "${MOVE_ACTION:-}" =~ ^(upgrade|restore|reset_empty)$ ]] \
-    && [ -n "${OLD_IMAGE:-}" ] && [ -n "${NEW_IMAGE:-}" ] \
-    && [[ "${PHASE:-}" =~ ^(db_done|reopening|fix_forward)?$ ]] \
-    && [[ "${DB_STATE:-}" =~ ^(restore|reset_empty)?$ ]] \
-    && [[ "${OLD_RESUME:-}" =~ ^(true|false)?$ ]] && [[ "${NEW_RESUME:-}" =~ ^(true|false)?$ ]]
+  [ -n "$OLD_IMAGE" ] && [ -n "$NEW_IMAGE" ]
 }
 
 write_move_file() {
@@ -348,7 +346,8 @@ else
     OLD_IMAGE="$(get_kv "$ENV_FILE" "TAMMA_ELSA_${POOL_UPPER}_IMAGE")"
     if [ -z "$OLD_IMAGE" ]; then OLD_IMAGE="$(get_kv "$ENV_FILE" "TAMMA_ELSA_SERVER_IMAGE")"; fi
     [ -n "$OLD_IMAGE" ] || fail_preflight "preflight_env" "Could not read current image for ${POOL} from ${ENV_FILE}."
-    OLD_RESUME="$(get_kv "$POOL_ENV_FILE" "TAMMA_BRAIN_CELL_RESUME_UNCLAIMED")"
+    OLD_RESUME="$(get_kv "$POOL_ENV_FILE" "TAMMA_BRAIN_CELL_RESUME_UNCLAIMED" | tr -d "\"'")"
+    [[ "$OLD_RESUME" =~ ^(true|false)?$ ]] || fail_preflight "preflight_env" "TAMMA_BRAIN_CELL_RESUME_UNCLAIMED in ${POOL_ENV_FILE} must be true or false."
   fi
 fi
 
@@ -406,7 +405,7 @@ if [ "$PHASE" != "reopening" ]; then
     elif [ "$ACCEPT_UNCLEAN_STOP" = "1" ]; then echo "::warning title=Unclean cell stop accepted::${svc} exited with status=${st} exit=${ec} oom=${oom}."
     elif [ "$PHASE" = "fix_forward" ]; then fail_stop "unclean_stop" "${svc} did not stop cleanly (status=${st}, exit=${ec}, oom=${oom}). Re-run upgrade with pool_upgrade_accept_unclean_stop=true (restore and reset_empty are refused after reopening)."
     elif [ "$PHASE" = "db_done" ]; then fail_stop "unclean_stop" "${svc} did not stop cleanly (status=${st}, exit=${ec}, oom=${oom}). Re-run ${MOVE_ACTION} with pool_upgrade_accept_unclean_stop=true (database will not be touched again)."
-    elif [ -n "$BACKUP_FILE" ] && [ -n "$BACKUP_SHA256" ]; then fail_stop "unclean_stop" "${svc} did not stop cleanly (status=${st}, exit=${ec}, oom=${oom}). Start a new dispatch with pool_upgrade_accept_unclean_stop=true or run restore."
+    elif [ -n "$BACKUP_FILE" ] && [ -n "$BACKUP_SHA256" ]; then fail_stop "unclean_stop" "${svc} did not stop cleanly (status=${st}, exit=${ec}, oom=${oom}). After investigating the unclean stop, start a new dispatch with pool_upgrade_accept_unclean_stop=true. You may also choose restore with an empty tag and the same acceptance flag if you intend to roll back to the checked backup."
     else fail_stop "unclean_stop" "${svc} did not stop cleanly (status=${st}, exit=${ec}, oom=${oom}). Start a new dispatch with pool_upgrade_accept_unclean_stop=true (no checked backup exists yet, so restore is not available)."; fi
   done
   t_stop=$((SECONDS - t0))
