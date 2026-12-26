@@ -195,6 +195,9 @@ struct Inner {
     /// The next resume (`true`) or answer (`false`) is done at once, and
     /// its reply held back until the test opens the gate.
     respond_gate: Mutex<Option<(bool, RespondGate)>>,
+    /// The next verified request (any path) runs in the cell and its reply is
+    /// held back until the test opens the gate.
+    request_gate: Mutex<Option<RespondGate>>,
     /// Requests still to hold at the rendezvous, and the barrier they meet
     /// at: each waits there until all have arrived, so they provably run
     /// at the same time.
@@ -205,6 +208,8 @@ struct Inner {
     duplicate_instance_id: Mutex<Option<String>>,
     /// `delivers_changes` on every start answer (left out when `None`).
     start_delivers_changes: Mutex<Option<bool>>,
+    /// When true, behaves as an engine-25 cell that never enables `approval_changes` on start.
+    engine_25: std::sync::atomic::AtomicBool,
     /// How `/workflows/catalog` answers: `(status, body)`. `None`: `404`
     /// with no body, as a cell image without the route.
     catalog_reply: Mutex<Option<(u16, Value)>>,
@@ -317,10 +322,12 @@ impl MockCell {
             ended_by_cell: Mutex::new(std::collections::HashSet::new()),
             respond_reply_delay_ms: AtomicU64::new(0),
             respond_gate: Mutex::new(None),
+            request_gate: Mutex::new(None),
             rendezvous: Mutex::new(None),
             not_delivered_body: Mutex::new(None),
             duplicate_instance_id: Mutex::new(None),
             start_delivers_changes: Mutex::new(None),
+            engine_25: std::sync::atomic::AtomicBool::new(false),
             catalog_reply: Mutex::new(None),
             catalog_text: Mutex::new(None),
             catalog_by_tenant: Mutex::new(HashMap::new()),
@@ -394,6 +401,11 @@ impl MockCell {
 
     pub fn fail_next_with_body(&self, status: u16, body: Value) {
         *self.inner.fail_error.lock().expect("lock") = Some((status, body));
+    }
+
+    /// Behave as an engine-25 cell that never enables `approval_changes` on start.
+    pub fn engine_25(&self) {
+        self.inner.engine_25.store(true, Ordering::Relaxed);
     }
 
     /// The next answer is `text` as sent, byte for byte (such as JSON with
@@ -558,6 +570,14 @@ impl MockCell {
     /// The same for the next answer to a wait; resumes pass it by.
     pub fn hold_next_answer_reply(&self) -> RespondGate {
         self.hold_reply(false)
+    }
+
+    /// The next request on any route executes in the cell, and its HTTP reply
+    /// is held back until the returned gate is opened.
+    pub fn hold_next_request(&self) -> RespondGate {
+        let gate = RespondGate::default();
+        *self.inner.request_gate.lock().expect("lock") = Some(gate.clone());
+        gate
     }
 
     fn hold_reply(&self, resume: bool) -> RespondGate {
@@ -749,8 +769,15 @@ async fn verify(State(inner): State<Arc<Inner>>, req: Request, next: Next) -> Re
         return reject(&inner, StatusCode::UNAUTHORIZED);
     }
     parts.extensions.insert(VerifiedTenant(tenant));
-    next.run(Request::from_parts(parts, Body::from(bytes)))
-        .await
+    let resp = next
+        .run(Request::from_parts(parts, Body::from(bytes)))
+        .await;
+    let gate = inner.request_gate.lock().expect("lock").take();
+    if let Some(gate) = gate {
+        gate.held.notify_one();
+        gate.opened.notified().await;
+    }
+    resp
 }
 
 /// Record a verified, typed request; returns an injected failure if armed.
@@ -943,6 +970,7 @@ fn directive(
         pack_version: "tamma-elsa@46".into(),
         decision,
         delivers_changes: None,
+        approval_changes: None,
         ended_by_cell: None,
         accepted_open_findings: None,
         done_actions: Vec::new(),
@@ -1014,8 +1042,25 @@ async fn start(
         step("plan", &req.issue.title)
     };
     let delivers_changes = *inner.start_delivers_changes.lock().expect("lock");
+    let asks_approvals = matches!(
+        req.workflow_id.as_str(),
+        "single-issue-cycle"
+            | "desktop-issue-cycle"
+            | "desktop-issue-subtask"
+            | "desktop-coding"
+            | "desktop-debug"
+    );
+    let approval_changes = (!inner.engine_25.load(Ordering::Relaxed)
+        && asks_approvals
+        && req.protocol_version.as_deref() != Some("v1")
+        && tamma_brain_protocol::client_declares(
+            req.capabilities.as_deref(),
+            tamma_brain_protocol::CAPABILITY_APPROVAL_CHANGES,
+        ))
+    .then_some(true);
     Json(InternalCellDirectiveResponse {
         delivers_changes,
+        approval_changes,
         ..directive(
             id,
             bookmark,
@@ -2524,6 +2569,7 @@ async fn cancel(
                     pack_version: "tamma-elsa@46".into(),
                     decision: d,
                     delivers_changes: None,
+                    approval_changes: None,
                     ended_by_cell: None,
                     accepted_open_findings: None,
                     done_actions: Vec::new(),

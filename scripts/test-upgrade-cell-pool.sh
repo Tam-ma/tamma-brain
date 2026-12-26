@@ -165,6 +165,8 @@ cat > "$stub/u/unexpected-runs.sh" <<'STUB'
 #!/usr/bin/env bash
 nb="${STUB_UNEXP_NB:-none}"
 db="${STUB_UNEXP_DB:-none}"
+if [ -n "${STUB_UNEXP_REASON:-}" ]; then echo "unexpected runs reason: ${STUB_UNEXP_REASON}" >&2; fi
+if [ -n "${STUB_UNEXP_RAW_ERR:-}" ]; then echo "${STUB_UNEXP_RAW_ERR}" >&2; fi
 echo "unexpected runs (non-brain): $2 ${nb}"
 echo "unexpected runs (disabled-brain): $2 ${db}"
 [ "$nb" = "none" ] && [ "$db" = "none" ] && exit 0
@@ -345,8 +347,8 @@ STUB
   if grep -q '/v1/admin/cells/drain' "$stub/u/log"; then fail "must NEVER call /drain"; fi
   grep -q '^compose up -d --wait --wait-timeout 2 desktop-cell-1 desktop-cell-2$' "$stub/u/log" || fail "did not start both cells together"
   grep -q '^POOL_MOVE_DONE action=upgrade pool=desktop tag=sha-next111$' <<<"$out" || fail "missing POOL_MOVE_DONE"
-  grep -qE '^>>> \[desktop\] pool closed duration \(upgrade\): [0-9]+s \(drain=[0-9]+s stop=[0-9]+s backup=[0-9]+s check=[0-9]+s db=[0-9]+s start_health=[0-9]+s stuck=[0-9]+s reopen=[0-9]+s\)$' <<<"$out" \
-    || fail "missing per-phase closed duration line (with stuck): $out"
+  grep -qE '^>>> \[desktop\] pool closed duration \(upgrade\): [0-9]+s \(drain=[0-9]+s stop=[0-9]+s backup=[0-9]+s check=[0-9]+s db=[0-9]+s start_health=[0-9]+s stuck=[0-9]+s reopen=[0-9]+s\); a Desktop is refused only when closed longer than 45s$' <<<"$out" \
+    || fail "missing per-phase closed duration line (with stuck & 45s note): $out"
   grep -q '^TAMMA_BRAIN_CELL_RESUME_UNCLAIMED=true$' "$stub/u/pool-desktop.env" || fail "pool-desktop.env not written"
   [ ! -f "$stub/u/state/move-desktop.env" ] && [ -f "$stub/u/state/done-desktop.env" ] || fail "move not renamed to done"
   : > "$stub/u/log"
@@ -462,6 +464,10 @@ STUB
   bak_unexp_after="$(. "$stub/u/state/done-desktop.env" && printf '%s' "$BACKUP_FILE")"
   [ "$bak_unexp" = "$bak_unexp_after" ] || fail "accepting unexpected runs created a second backup"
 
+  rc=0; out="$(run_u op-unexp-reason upgrade TARGET_IMAGE="ghcr.io/tam-ma/tamma-elsa:sha-next341" STUB_UNEXP_NB=unknown STUB_UNEXP_DB=unknown STUB_UNEXP_REASON="database" STUB_UNEXP_RAW_ERR="FATAL: secret_table" 2>&1)" || rc=$?
+  if [ "$rc" -eq 0 ] || ! grep -q '^unexpected runs reason: database$' <<<"$out" || grep -q 'secret_table' <<<"$out"; then
+    fail "fixed-word unknown reason not forwarded cleanly: $out"
+  fi
   rc=0; out="$(run_u op-unexp-unk upgrade TARGET_IMAGE="ghcr.io/tam-ma/tamma-elsa:sha-next341" UNEXPECTED_RUNS_SCRIPT="$stub/nope.sh" 2>&1)" || rc=$?
   if [ "$rc" -eq 0 ] || ! grep -q '^unexpected runs (non-brain): desktop unknown$' <<<"$out"; then
     fail "missing unexpected-runs script did not stop with unknown: $out"

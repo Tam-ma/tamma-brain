@@ -26,12 +26,11 @@ CAP_BASE = "optional_max_turns"
 CAP_BY_RUN_ID = "optional_max_turns, open_runs, step_waits_for_person, continue_run"
 
 # Single place for closed-pool request wait budget:
-# Currently 0s (gateway answers 503 CELL.UNAVAILABLE immediately). Once the
-# gateway holds closed-pool requests up to 45s before returning 503, change this
-# single value to 45 so all 6 closed-pool checks wait for and verify the delayed
-# answer (run concurrently so the whole check still completes in ~45s).
-CLOSED_POOL_HOLD_SECONDS = int(os.environ.get("CLOSED_POOL_HOLD_SECONDS", "0"))
-CLOSED_POOL_REQUEST_TIMEOUT = CLOSED_POOL_HOLD_SECONDS + 20
+# Gateway holds requests to an intentionally closed pool for up to 45s before
+# answering 503 CELL.UNAVAILABLE (#167). Keep concurrent requests per seat <= 8
+# (per-seat waiter cap is 8; above 8 the gateway answers 503 immediately).
+CLOSED_POOL_HOLD_SECONDS = int(os.environ.get("CLOSED_POOL_HOLD_SECONDS", "45"))
+CLOSED_POOL_REQUEST_TIMEOUT = CLOSED_POOL_HOLD_SECONDS + 25
 
 
 def b64u(data: bytes) -> str:
@@ -140,14 +139,14 @@ class SeatClient:
         sig = b64u(sign_ed25519(self.issuer_pem, signing_input))
         return f"{header}.{payload}.{sig}"
 
-    def _dpop(self, method: str, path: str) -> str:
+    def _dpop(self, method: str, path: str, bearer: str) -> str:
         claims = {
             "htm": method,
             "htu": path,
             "iat_ms": int(time.time() * 1000),
             "jti": uuid.uuid4().hex,
             "device_id": self.device_id,
-            "ath": b64u(sha256_bytes(self.bearer.encode("ascii"))),
+            "ath": b64u(sha256_bytes(bearer.encode("ascii"))),
         }
         payload = b64u(json.dumps(claims, separators=(",", ":")).encode())
         sig = b64u(sign_ed25519(self.device_pem, payload.encode("ascii")))
@@ -166,10 +165,10 @@ class SeatClient:
         last_headers: dict[str, str] = {}
         last_body: dict[str, Any] = {}
         for attempt in range(retries):
-            self.bearer = self._mint_bearer()
+            bearer = self._mint_bearer()
             headers = {
-                "Authorization": f"Bearer {self.bearer}",
-                "X-Tamma-DPoP": self._dpop(method, path),
+                "Authorization": f"Bearer {bearer}",
+                "X-Tamma-DPoP": self._dpop(method, path, bearer),
             }
             if caps is not None:
                 headers["X-Tamma-Client-Capabilities"] = caps
@@ -546,6 +545,38 @@ def cmd_check_pool_offline(gateway_url: str, key_dir: Path) -> None:
     run_closed_pool_checks(d, checks)
 
 
+def cmd_check_hold_succeeds(gateway_url: str, key_dir: Path) -> None:
+    """Verify requests sent just before reopening are held while closed and return HTTP 200 on reopen."""
+    d = build_clients(gateway_url, key_dir)["desktop"]
+    checks = [
+        ("POST /v1/workflows/active", "/v1/workflows/active", {}),
+        ("POST /v1/workflows/open", "/v1/workflows/open", {}),
+    ]
+
+    def one(item: tuple[str, str, dict[str, Any]]) -> None:
+        label, path, payload = item
+        t0 = time.monotonic()
+        st, _, body = d.request(
+            "POST",
+            path,
+            payload,
+            caps=CAP_BY_RUN_ID,
+            retries=1,
+            timeout=CLOSED_POOL_REQUEST_TIMEOUT,
+        )
+        elapsed = time.monotonic() - t0
+        assert_ok(f"[hold-reopen] {label}", st, body)
+        if elapsed < 1.5:
+            raise RuntimeError(f"[hold-reopen] {label}: answered in {elapsed:.1f}s (expected >= 1.5s hold)")
+        if len(body.get("runs", [])) < 1:
+            raise RuntimeError(f"[hold-reopen] {label}: returned empty runs list")
+        print(f">>> [hold-reopen] {label}: held {elapsed:.1f}s -> HTTP 200")
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=len(checks)) as pool:
+        for fut in [pool.submit(one, item) for item in checks]:
+            fut.result()
+
+
 def cmd_verify_reopened(gateway_url: str, key_dir: Path, state_path: Path, phase: str) -> None:
     """Verify Desktop requests succeed after reopening (or restoring) the pool."""
     state = json.loads(state_path.read_text(encoding="utf-8"))
@@ -675,7 +706,7 @@ def cmd_verify_empty(gateway_url: str, key_dir: Path, state_path: Path) -> None:
 
 def main() -> None:
     if len(sys.argv) < 3:
-        raise SystemExit("usage: driver.py <gen-keys|seed|check-saas|check-closed-pool|verify-reopened|verify-empty> ...")
+        raise SystemExit("usage: driver.py <gen-keys|seed|check-saas|check-closed-pool|check-pool-offline|check-hold-succeeds|verify-reopened|verify-empty> ...")
     cmd = sys.argv[1]
     if cmd == "gen-keys":
         cmd_gen_keys(Path(sys.argv[2]))
@@ -687,6 +718,8 @@ def main() -> None:
         cmd_check_closed_pool(sys.argv[2], Path(sys.argv[3]), Path(sys.argv[4]))
     elif cmd == "check-pool-offline":
         cmd_check_pool_offline(sys.argv[2], Path(sys.argv[3]))
+    elif cmd == "check-hold-succeeds":
+        cmd_check_hold_succeeds(sys.argv[2], Path(sys.argv[3]))
     elif cmd == "verify-reopened":
         cmd_verify_reopened(sys.argv[2], Path(sys.argv[3]), Path(sys.argv[4]), sys.argv[5])
     elif cmd == "verify-empty":

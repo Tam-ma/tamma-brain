@@ -12,8 +12,8 @@ use std::{collections::HashSet, sync::Arc};
 use tamma_brain_protocol::{
     limits as L,
     triage::{
-        answers_stay_local, check_receipt_fields, is_closed_vocabulary_workflow,
-        labels_for_decision, TriageClarity, LITE_TRIAGE_WORKFLOW_ID,
+        answer_may_cross, check_receipt_fields, is_closed_vocabulary_workflow, labels_for_decision,
+        TriageClarity, LITE_TRIAGE_WORKFLOW_ID,
     },
     ActionOutcome, AnsweredBy, AutonomyLevel, AwaitHumanDirective, BudgetHint, ChildOutcome,
     ChildState, Decision, EscalationDirective, EvaluateKind, EvaluateRequest, EvaluateResponse,
@@ -37,7 +37,10 @@ use crate::{
         FLAG_ESCALATED, FLAG_HALTED, FLAG_NOT_DELIVERED, FLAG_PROTOCOL_V2, FLAG_TERMINAL,
         MAX_TOKEN_CHARS, MAX_TOKEN_USER_ENTRIES,
     },
-    util::{ct_eq, is_hex_sha256, is_valid_id, sanitize_line, sanitize_text, sha256},
+    util::{
+        check_direction_answer, ct_eq, is_hex_sha256, is_valid_id, sanitize_line, sanitize_text,
+        sha256,
+    },
     watermark::Watermarker,
     CoreError, CoreResult,
 };
@@ -1327,6 +1330,12 @@ impl Engine {
             {
                 return Err(bad(tamma_brain_protocol::CELL_ERROR_APPROVAL_REQUIRES_USER));
             }
+            check_direction_answer(
+                &claims.workflow_id,
+                Some(choice),
+                req.answered_by,
+                req.answer.as_deref(),
+            )?;
             // An automatic retry / resume at a wait not raised because a
             // limit is spent keeps the stage's retry count (#125): it adds to
             // it as a failed attempt does, and gets an attempt only while the
@@ -1340,13 +1349,14 @@ impl Engine {
                     "retries_exhausted" | "loop_budget_exhausted"
                 );
             let auto_spent = auto_reissue && claims.retry_count >= stage.max_retries;
-            let entry = if answers_stay_local(&claims.workflow_id) {
-                format!("{}:{choice}", stage.stage_id)
-            } else {
-                match req.answer.as_deref().map(|a| sanitize_line(a, 200)) {
-                    Some(ans) if !ans.is_empty() => format!("{}:{choice}: {ans}", stage.stage_id),
-                    _ => format!("{}:{choice}", stage.stage_id),
-                }
+            let entry = match req
+                .answer
+                .as_deref()
+                .filter(|a| answer_may_cross(&claims.workflow_id, Some(choice), a))
+                .map(|a| sanitize_line(a, 200))
+            {
+                Some(ans) if !ans.is_empty() => format!("{}:{choice}: {ans}", stage.stage_id),
+                _ => format!("{}:{choice}", stage.stage_id),
             };
             // Only an answer that is carried out goes into the brief.
             if !auto_spent {
@@ -1413,7 +1423,7 @@ impl Engine {
         if let Some(ans) = req
             .answer
             .as_deref()
-            .filter(|_| claims.is_v2() && !answers_stay_local(&claims.workflow_id))
+            .filter(|a| claims.is_v2() && answer_may_cross(&claims.workflow_id, None, a))
             .map(|a| sanitize_line(a, 200))
         {
             if !ans.is_empty() {

@@ -29,12 +29,16 @@ limit="${UNEXPECTED_RUNS_TIMEOUT:-25s}" kill_after="${UNEXPECTED_RUNS_KILL_AFTER
 [[ "$kill_after" =~ ^[0-9]{1,3}s$ ]] || kill_after=5s
 
 if [[ ! "$pool" =~ ^[a-z0-9]+$ ]]; then
+  echo "unexpected runs reason: runs query" >&2
   echo "unexpected runs (non-brain): <invalid> unknown"
   echo "unexpected runs (disabled-brain): <invalid> unknown"
   exit 1
 fi
 
 emit() {
+  if [ -n "${3:-}" ]; then
+    echo "unexpected runs reason: $3" >&2
+  fi
   echo "unexpected runs (non-brain): ${pool} $1"
   echo "unexpected runs (disabled-brain): ${pool} $2"
   [ "$1" = "none" ] && [ "$2" = "none" ] && exit 0
@@ -53,7 +57,7 @@ get_env() {
 
 channel="$(get_env FLOWS_CHANNEL)"
 [ -n "$channel" ] || channel="production"
-[[ "$channel" =~ ^[a-z0-9-]+$ ]] || emit unknown unknown
+[[ "$channel" =~ ^[a-z0-9-]+$ ]] || emit unknown unknown "flow list unreadable"
 
 relay_url="$(get_env "FLOWS_${pool_upper}_RELAY_URL")"
 relay_kid="$(get_env "FLOWS_${pool_upper}_RELAY_KEY_ID")"
@@ -72,11 +76,11 @@ ask_db() {
 
 # 1. Read the flow store index the cells use:
 #    - Host-reachable signed relay (https://... or http://127.0.0.1:...) when configured
-#    - Otherwise the cell's kept verified index in "Elsa"."KeyValuePairs"
+#    - Otherwise the cell's kept verified index in "Elsa"."KeyValuePairs" (PK column "Id" since Elsa 3.3)
 index_raw=""
 if [[ "$relay_url" =~ ^https://[a-z0-9.-]+(:[0-9]+)?/v1/lite/flow-store$ ]] \
    || [[ "$relay_url" =~ ^http://127\.0\.0\.1:[0-9]+/v1/lite/flow-store$ ]]; then
-  [ -n "$relay_kid" ] && [ -n "$relay_key" ] || emit unknown unknown
+  [ -n "$relay_kid" ] && [ -n "$relay_key" ] || emit unknown unknown "relay"
   index_raw="$(printf '%s:%s' "$relay_kid" "$relay_key" | RELAY_URL="$relay_url" CHANNEL="$channel" python3 -c '
 import base64, hashlib, hmac, os, re, sys, time, urllib.request
 m = re.match(r"^([a-z0-9-]{1,32}):([A-Za-z0-9_-]{43})$", sys.stdin.read().strip())
@@ -103,12 +107,12 @@ with urllib.request.build_opener(NoRedirect).open(req, timeout=10) as r:
     if len(data) > 1024 * 1024:
         sys.exit(1)
     sys.stdout.write(data.decode("utf-8"))
-' 2>/dev/null 9>&-)" || emit unknown unknown
+' 2>/dev/null 9>&-)" || emit unknown unknown "relay"
 else
-  kv_sql="SELECT \"SerializedValue\" FROM \"Elsa\".\"KeyValuePairs\" WHERE \"Key\" IN ('tamma:brain-flows:${channel}:index', 'tamma:brain-flows:test-store:${channel}:index') ORDER BY CASE WHEN \"Key\" = 'tamma:brain-flows:${channel}:index' THEN 0 ELSE 1 END LIMIT 1;"
-  index_raw="$(ask_db "$kv_sql")" || emit unknown unknown
+  kv_sql="SELECT \"SerializedValue\" FROM \"Elsa\".\"KeyValuePairs\" WHERE \"Id\" IN ('tamma:brain-flows:${channel}:index', 'tamma:brain-flows:test-store:${channel}:index') ORDER BY CASE WHEN \"Id\" = 'tamma:brain-flows:${channel}:index' THEN 0 ELSE 1 END LIMIT 1;"
+  index_raw="$(ask_db "$kv_sql")" || emit unknown unknown "database"
 fi
-[ -n "$index_raw" ] || emit unknown unknown
+[ -n "$index_raw" ] || emit unknown unknown "flow list missing"
 
 # 2. Query ALL unfinished workflow instances (roots AND children, so a switched-off
 #    child under an unfinished enabled parent is caught as disabled-brain).
@@ -120,7 +124,7 @@ FROM (
 ) AS u
 UNION ALL
 SELECT '\''END|OK'\'';'
-runs_raw="$(ask_db "$runs_sql")" || emit unknown unknown
+runs_raw="$(ask_db "$runs_sql")" || emit unknown unknown "runs query"
 
 # 3. Validate index + classify unfinished DefinitionIds strictly in Python.
 verdicts="$(
@@ -154,13 +158,13 @@ try:
         if not enabled:
             disabled_flows.add(fid)
 except Exception:
-    print("unknown unknown")
+    print("unknown unknown flow list unreadable")
     sys.exit(0)
 
 raw = os.environ["RUNS_RAW"]
 lines = [ln.rstrip("\r") for ln in raw.splitlines() if ln.strip() != ""]
 if not lines:
-    print("unknown unknown")
+    print("unknown unknown runs query")
     sys.exit(0)
 
 seen_end = 0
@@ -176,22 +180,24 @@ for ln in lines:
         else:
             defs.append(d)
     else:
-        print("unknown unknown")
+        print("unknown unknown runs query")
         sys.exit(0)
 
 if seen_end != 1:
-    print("unknown unknown")
+    print("unknown unknown runs query")
     sys.exit(0)
 
 has_non_brain = any(d not in brain_flows for d in defs)
 has_disabled = any(d in disabled_flows for d in defs)
 nb = "some" if has_non_brain else ("unknown" if unreadable else "none")
 db = "some" if has_disabled else ("unknown" if unreadable else "none")
-print(f"{nb} {db}")
+reason = "runs query" if (nb == "unknown" or db == "unknown") else ""
+print(f"{nb} {db}" + (f" {reason}" if reason else ""))
 PY
-)" || emit unknown unknown
+)" || emit unknown unknown "runs query"
 
-read -r nb_v db_v <<<"$verdicts"
-[[ "$nb_v" =~ ^(none|some|unknown)$ ]] || nb_v=unknown
-[[ "$db_v" =~ ^(none|some|unknown)$ ]] || db_v=unknown
-emit "$nb_v" "$db_v"
+read -r nb_v db_v reason_v <<<"$verdicts"
+if [[ ! "$nb_v" =~ ^(none|some|unknown)$ ]] || [[ ! "$db_v" =~ ^(none|some|unknown)$ ]]; then
+  nb_v=unknown; db_v=unknown; reason_v="runs query"
+fi
+emit "$nb_v" "$db_v" "$reason_v"

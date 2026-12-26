@@ -239,6 +239,25 @@ for good_v in "2.24.0" "2.29.2" "v2.29.7" "5.6.1"; do
   run_roll 0 "$stub/docker-compose.cells.yml" -- desktop-cell-1=desktop
 done
 
+# Accept a remaining wait timeout in 230..240s on default-budget checks (so a
+# clock tick across sequential cells cannot flake while wrong values like 60 or
+# empty still fail). Every other field and line order stays an exact match.
+wt_range_re='(23[0-9]|240)'
+normalize_wt_events() {
+  sed -E "s/(^up d=1 no_deps=0 t=60 wait=1 )wt=${wt_range_re}( [a-z0-9-]+)$/\1wt=230..240\3/"
+}
+# Self-test the matcher: 230..240 pass; 60, empty, 229, and 241 must fail.
+for ok_wt in 230 239 240; do
+  got_norm="$(printf 'up d=1 no_deps=0 t=60 wait=1 wt=%s saas-cell-2\n' "$ok_wt" | normalize_wt_events)"
+  [ "$got_norm" = "up d=1 no_deps=0 t=60 wait=1 wt=230..240 saas-cell-2" ] \
+    || fail "wt matcher rejected valid wt=${ok_wt}: [$got_norm]"
+done
+for bad_wt in "" "60" "229" "241"; do
+  got_norm="$(printf 'up d=1 no_deps=0 t=60 wait=1 wt=%s saas-cell-2\n' "$bad_wt" | normalize_wt_events)"
+  [ "$got_norm" != "up d=1 no_deps=0 t=60 wait=1 wt=230..240 saas-cell-2" ] \
+    || fail "wt matcher accepted invalid wt='${bad_wt}'"
+done
+
 # 2. Unchanged deploy: no `--no-deps` (keeps Compose < 2.29.3 config hash identical),
 #    leaves all 4 cells untouched (no events check, no stop/recreate).
 reset_stub
@@ -248,8 +267,8 @@ printf -- '--- unchanged deploy\n%s\n' "$OUT"
 if grep -q '^events ' "$stub/events"; then
   fail "unchanged deploy checked die events: [$(cat "$stub/events")]"
 fi
-[ "$(grep -c '^up d=1 no_deps=0 t=60 wait=1 wt=240 ' "$stub/events")" -eq 4 ] \
-  || fail "unchanged deploy must run up WITHOUT --no-deps and WITH -t 60: [$(cat "$stub/events")]"
+[ "$(normalize_wt_events < "$stub/events" | grep -c '^up d=1 no_deps=0 t=60 wait=1 wt=230\.\.240 ')" -eq 4 ] \
+  || fail "unchanged deploy must run up WITHOUT --no-deps and WITH -t 60 and wt in 230..240: [$(cat "$stub/events")]"
 want_unchanged='desktop-cell-1: unchanged
 desktop-cell-2: unchanged
 saas-cell-1: unchanged
@@ -263,13 +282,13 @@ printf '1' > "$stub/state/up-change.saas-cell-2"
 run_roll 0 "$stub/docker-compose.cells.yml" -- \
   desktop-cell-1=desktop saas-cell-1=saas desktop-cell-2=desktop saas-cell-2=saas
 printf -- '--- saas-only change\n%s\n' "$OUT"
-want_saas_events='up d=1 no_deps=0 t=60 wait=1 wt=240 desktop-cell-1
-up d=1 no_deps=0 t=60 wait=1 wt=240 desktop-cell-2
-up d=1 no_deps=0 t=60 wait=1 wt=240 saas-cell-1
+want_saas_events='up d=1 no_deps=0 t=60 wait=1 wt=230..240 desktop-cell-1
+up d=1 no_deps=0 t=60 wait=1 wt=230..240 desktop-cell-2
+up d=1 no_deps=0 t=60 wait=1 wt=230..240 saas-cell-1
 events cid-saas-cell-1-v1
-up d=1 no_deps=0 t=60 wait=1 wt=240 saas-cell-2
+up d=1 no_deps=0 t=60 wait=1 wt=230..240 saas-cell-2
 events cid-saas-cell-2-v1'
-[ "$(cat "$stub/events")" = "$want_saas_events" ] \
+[ "$(normalize_wt_events < "$stub/events")" = "$want_saas_events" ] \
   || fail "saas-only order wrong: [$(cat "$stub/events")]"
 want_saas_out='desktop-cell-1: unchanged
 desktop-cell-2: unchanged
@@ -373,10 +392,10 @@ printf '1' > "$stub/state/up-change.desktop-cell-1"
 printf '1' > "$stub/state/up-change.desktop-cell-2"
 run_roll 0 "$stub/docker-compose.cells.yml" -- desktop-cell-1=desktop desktop-cell-2=desktop
 printf -- '--- repair down neighbour first\n%s\n' "$OUT"
-want_repair='up d=1 no_deps=0 t=60 wait=1 wt=240 desktop-cell-2
-up d=1 no_deps=0 t=60 wait=1 wt=240 desktop-cell-1
+want_repair='up d=1 no_deps=0 t=60 wait=1 wt=230..240 desktop-cell-2
+up d=1 no_deps=0 t=60 wait=1 wt=230..240 desktop-cell-1
 events cid-desktop-cell-1-v1'
-[ "$(cat "$stub/events")" = "$want_repair" ] \
+[ "$(normalize_wt_events < "$stub/events")" = "$want_repair" ] \
   || fail "did not repair down cell-2 before touching healthy cell-1: [$(cat "$stub/events")]"
 
 # 7. Interrupted deploy: down neighbour CANNOT be made healthy -> stop there, healthy cell-1 untouched!
@@ -413,7 +432,7 @@ reset_stub
 printf 'missing' > "$stub/state/inspect-fail.desktop-cell-2"
 printf '1' > "$stub/state/up-change.desktop-cell-1"
 run_roll 0 "$stub/docker-compose.cells.yml" -- desktop-cell-1=desktop desktop-cell-2=desktop
-[ "$(cat "$stub/events")" = "$want_repair" ] \
+[ "$(normalize_wt_events < "$stub/events")" = "$want_repair" ] \
   || fail "No-such-object container was not repaired before healthy cell-1: [$(cat "$stub/events")]"
 
 # 9. Fresh installation (no containers yet): brings up every cell one by one with -t 60.
@@ -421,7 +440,7 @@ reset_stub
 printf 'missing' > "$stub/state/cid.desktop-cell-1"
 printf 'missing' > "$stub/state/cid.desktop-cell-2"
 run_roll 0 "$stub/docker-compose.cells.yml" -- desktop-cell-1=desktop desktop-cell-2=desktop
-[ "$(grep -c '^up d=1 no_deps=0 t=60 wait=1 wt=240 ' "$stub/events")" -eq 2 ] \
+[ "$(normalize_wt_events < "$stub/events" | grep -c '^up d=1 no_deps=0 t=60 wait=1 wt=230\.\.240 ')" -eq 2 ] \
   || fail "fresh install did not bring up both cells: [$(cat "$stub/events")]"
 
 # 10. Overall deadline (CELL_ROLL_BUDGET) clamps --wait-timeout.
@@ -447,7 +466,7 @@ CELL_FLOWS_ON="saas" CELL_WAIT_RETRY_SLEEP=1 run_roll 1 "$stub/docker-compose.ce
 reset_stub
 CELL_STOP_TIMEOUT="bad" CELL_WAIT_TIMEOUT="1;rm" CELL_ROLL_BUDGET="0" \
   run_roll 0 "$stub/docker-compose.cells.yml" -- desktop-cell-1=desktop
-grep -q '^up d=1 no_deps=0 t=60 wait=1 wt=240 desktop-cell-1$' "$stub/events" \
+normalize_wt_events < "$stub/events" | grep -q '^up d=1 no_deps=0 t=60 wait=1 wt=230\.\.240 desktop-cell-1$' \
   || fail "bad env timeouts were used: [$(cat "$stub/events")]"
 
 reset_stub

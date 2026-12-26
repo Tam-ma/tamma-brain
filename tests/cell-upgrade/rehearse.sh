@@ -87,6 +87,7 @@ if [ -z "${TAMMA_BRAIN_SERVER_BIN:-}" ] || [ -z "${CELL_CONTRACT_RELAY_BIN:-}" ]
 fi
 export CELL_CONTRACT_STORE_DIR="$STORE_DIR"
 export FLOWS_CHANNEL=production
+export CLOSED_POOL_HOLD_SECONDS="${CLOSED_POOL_HOLD_SECONDS:-45}"
 
 store_key="$("$CELL_CONTRACT_RELAY_BIN" build \
   --flows tests/cell-contract/flows \
@@ -210,6 +211,13 @@ check_resume_env() {
   [ "$got" = "$want" ] || { echo "::error::${svc}: TAMMA_BRAIN_CELL_RESUME_UNCLAIMED=${got:-unset}, want ${want:-unset}" >&2; exit 1; }
 }
 for c in desktop-cell-1 desktop-cell-2 saas-cell-1 saas-cell-2; do check_resume_env "$c" ""; done
+# Proof on real Elsa DB: print KeyValuePairs column names and whether flow-index row exists (no values).
+kv_cols="$(dc exec -T elsa-desktop-db psql -X -q -t -A -U elsa -d elsa \
+  -c "SELECT string_agg(column_name, ',' ORDER BY ordinal_position) FROM information_schema.columns WHERE table_schema='Elsa' AND table_name='KeyValuePairs';")"
+kv_has="$(dc exec -T elsa-desktop-db psql -X -q -t -A -U elsa -d elsa \
+  -c "SELECT CASE WHEN EXISTS (SELECT 1 FROM \"Elsa\".\"KeyValuePairs\" WHERE \"Id\" IN ('tamma:brain-flows:${FLOWS_CHANNEL}:index', 'tamma:brain-flows:test-store:${FLOWS_CHANNEL}:index')) THEN 'yes' ELSE 'no' END;")"
+echo ">>> [proof] Elsa.KeyValuePairs columns=${kv_cols} flow_index_row=${kv_has}"
+[ "$kv_has" = "yes" ] || { echo "::error::flow index row missing in Elsa.KeyValuePairs" >&2; exit 1; }
 section_done "1. booted on main compose, applied new compose: all 4 container IDs unchanged, switch unset"
 
 # 2. Seed Desktop runs + SaaS live probe.
@@ -400,6 +408,23 @@ python3 tests/cell-upgrade/driver.py verify-reopened "$GATEWAY_URL" "$KEY_DIR" "
 python3 tests/cell-upgrade/driver.py check-saas      "$GATEWAY_URL" "$KEY_DIR" "$RUNS_JSON"
 section_done "3e. kill #5 before_final_line + same OP_ID idempotency, 1 backup, switch=true, 6 endpoints 200 OK"
 
+# 3f. Explicit check (#167): requests sent while the pool is closed just before reopening
+#     are held by the gateway and return HTTP 200 as soon as the pool opens again.
+for c in desktop-cell-1 desktop-cell-2; do
+  printf 'header = "Authorization: Bearer %s"\n' "$ADMIN_TOK" \
+    | curl -fsS -K - -X POST "${GATEWAY_URL}/v1/admin/cells/offline" -H 'content-type: application/json' --data-binary "{\"cell_id\":\"${c}\"}" >/dev/null
+done
+python3 tests/cell-upgrade/driver.py check-hold-succeeds "$GATEWAY_URL" "$KEY_DIR" &
+hold_pid=$!
+sleep 3
+for c in desktop-cell-1 desktop-cell-2; do
+  printf 'header = "Authorization: Bearer %s"\n' "$ADMIN_TOK" \
+    | curl -fsS -K - -X POST "${GATEWAY_URL}/v1/admin/cells/register" -H 'content-type: application/json' \
+        --data-binary "{\"cell_id\":\"${c}\",\"pool\":\"desktop\",\"base_url\":\"http://${c}:8080\",\"region\":\"\",\"weight\":100,\"max_tenants\":0}" >/dev/null
+done
+wait "$hold_pid"
+section_done "3f. closed-pool hold: requests sent before reopen were held and returned HTTP 200 on reopen"
+
 # 4. Normal deploy after successful move:
 #    - one-off elsa_image_tag matching PIN_TAG while saved var is old MUST keep pin
 #    - old GitHub var gets overridden by pin
@@ -466,7 +491,7 @@ section_done "5d. restore finished on real backup from done-desktop.env: marker 
 #    using the real 10s drain, measuring per-phase & total downtime on one line.
 extract_timing() {
   local pool="$1" action="$2" out="$3" line
-  line="$(grep -m1 -E "^>>> \[${pool}\] pool closed duration \(${action}\): [0-9]+s \(drain=[0-9]+s stop=[0-9]+s backup=[0-9]+s check=[0-9]+s db=[0-9]+s start_health=[0-9]+s stuck=[0-9]+s reopen=[0-9]+s\)$" <<<"$out" || true)"
+  line="$(grep -m1 -E "^>>> \[${pool}\] pool closed duration \(${action}\): [0-9]+s \(drain=[0-9]+s stop=[0-9]+s backup=[0-9]+s check=[0-9]+s db=[0-9]+s start_health=[0-9]+s stuck=[0-9]+s reopen=[0-9]+s\); a Desktop is refused only when closed longer than 45s$" <<<"$out" || true)"
   [ -n "$line" ] || { echo "::error::missing per-phase closed duration line for ${pool} ${action}" >&2; exit 1; }
   echo "$line"
 }
@@ -478,7 +503,7 @@ echo "$desk_upg_line"
 desk_rest_out="$(run_wrapper "rehearsal-time-desk-rest" restore "" 0 2>&1)"
 desk_rest_line="$(extract_timing desktop restore "$desk_rest_out")"
 echo "$desk_rest_line"
-echo "DOWNTIME_SUMMARY pool=desktop upgrade=$(total_of "$desk_upg_line")s restore=$(total_of "$desk_rest_line")s"
+echo "DOWNTIME_SUMMARY pool=desktop upgrade=$(total_of "$desk_upg_line")s restore=$(total_of "$desk_rest_line")s (a Desktop is refused only when closed longer than 45s)"
 # Upgrade desktop back onto NEW_TAG so desktop is finished on NEW_TAG before SaaS drills.
 run_wrapper "rehearsal-desk-final-upg" upgrade "$NEW_TAG" 0 >/dev/null
 section_done "6. clean desktop upgrade (${OLD_TAG}->${NEW_TAG}) & restore timings with 10s drain"
@@ -586,7 +611,7 @@ echo "$saas_upg_line"
 saas_rest_out="$(MOVE_POOL=saas run_wrapper "rehearsal-time-saas-rest" restore "" 0 2>&1)"
 saas_rest_line="$(extract_timing saas restore "$saas_rest_out")"
 echo "$saas_rest_line"
-echo "DOWNTIME_SUMMARY pool=saas upgrade=$(total_of "$saas_upg_line")s restore=$(total_of "$saas_rest_line")s"
+echo "DOWNTIME_SUMMARY pool=saas upgrade=$(total_of "$saas_upg_line")s restore=$(total_of "$saas_rest_line")s (a Desktop is refused only when closed longer than 45s)"
 python3 tests/cell-upgrade/driver.py check-saas "$GATEWAY_URL" "$KEY_DIR" "$RUNS_JSON"
 section_done "7c. saas hourly-analytics-rollup blocked as (a), clean saas upgrade & restore timings printed"
 
