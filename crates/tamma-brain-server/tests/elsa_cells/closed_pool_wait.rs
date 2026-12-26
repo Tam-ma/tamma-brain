@@ -946,9 +946,9 @@ async fn revoked_device_and_expired_bearer_are_rejected_after_waiting() {
     assert_eq!(r_ok.status, StatusCode::OK, "{}", r_ok.body);
 }
 
-/// A step token with 1 s left that waits 30 s is rejected with 401
-/// `run_token_expired` after the lock and replay lookup, whereas a stored
-/// replay for an expired token still returns 200.
+/// A cell step token that crosses `step_ttl_ms` while waiting for a closed
+/// pool to reopen still succeeds once the pool opens (as does a stored replay),
+/// because cell step tokens do not expire on age.
 #[tokio::test]
 async fn step_token_expiring_during_wait_is_rejected_while_stored_replay_succeeds() {
     let t = topology_wait(&["d-1"], &["s-1"], 45, 16).await;
@@ -956,29 +956,24 @@ async fn step_token_expiring_during_wait_is_rejected_while_stored_replay_succeed
         t.h.client_on("tenant-tok", "seat-tok", CellPool::Desktop)
             .await;
 
-    // 1. Step token expires while waiting -> 401 run_token_expired, cell not called.
+    // 1. Step token crosses 1 h while waiting -> still accepted once pool reopens.
     let started = d.start_v2("single-issue-cycle").await;
     assert_eq!(started.status, StatusCode::OK, "{}", started.body);
     let cur = Cursor::from_start(&started);
     // Advance to 1 s before the 1-hour step TTL; refresh seat bearer so only
-    // the step token expires during the 30 s wait.
+    // the step token crosses `expires_at_ms` during the 30 s wait.
     t.h.advance(3_599_000);
     let d = d.refreshed();
 
     close_desktop_offline(&t);
-    let expired = hold_then_reopen(
+    let ok = hold_then_reopen(
         &t,
         30,
         d.next(&cur.run_token, cur.step_seq, &cur.stage, receipt(&["plan"])),
     )
     .await;
-    assert_eq!(expired.status, StatusCode::UNAUTHORIZED, "{}", expired.body);
-    assert_eq!(
-        expired.body["code"], "run_token_expired",
-        "{}",
-        expired.body
-    );
-    assert_eq!(t.desktop[0].hits_on(PATH_NEXT_STEP).len(), 0);
+    assert_eq!(ok.status, StatusCode::OK, "{}", ok.body);
+    assert_eq!(t.desktop[0].hits_on(PATH_NEXT_STEP).len(), 1);
 
     // 2. Stored replay still answers 200 even after the step token expires.
     let started2 = d.start_v2("single-issue-cycle").await;

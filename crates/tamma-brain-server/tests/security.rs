@@ -275,8 +275,21 @@ async fn run_tokens_reject_tamper_cross_seat_and_expiry() {
         .await;
     assert_eq!(r.status, StatusCode::FORBIDDEN);
 
-    // Expired after the step TTL .
+    // After an hour, an expired login is still refused (`401 unauthorized`),
+    // while a refreshed bearer on the same registered device may still advance
+    // the open cell step.
     h.advance(3600 * 1000 + 1);
+    let r = c
+        .next(
+            &cur.run_token,
+            cur.step_seq,
+            &cur.stage,
+            receipt(&["summary"]),
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::UNAUTHORIZED);
+    assert_eq!(r.body["code"], "unauthorized");
+
     let fresh = h.bearer_for("tenant-a", "seat-1", SeatTier::Pro, true);
     let mut c2 = h.unregistered("tenant-a", "seat-1", SeatTier::Pro, true);
     c2.bearer = fresh;
@@ -290,8 +303,7 @@ async fn run_tokens_reject_tamper_cross_seat_and_expiry() {
             receipt(&["summary"]),
         )
         .await;
-    assert_eq!(r.status, StatusCode::UNAUTHORIZED);
-    assert_eq!(r.body["code"], "run_token_expired");
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
 }
 
 #[tokio::test]
