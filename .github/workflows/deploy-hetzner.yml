@@ -127,6 +127,29 @@ jobs:
             echo "ready=true" >> "$GITHUB_OUTPUT"
           fi
 
+      # The deploy sets the Lite Worker's relay key; Cloudflare refuses that while
+      # Lite's newest version is not the active one. Not for a pool move, which
+      # sets no key, nor for pools that need no relay.
+      - name: Check that Lite's newest version is active
+        if: >-
+          steps.creds.outputs.ready == 'true' &&
+          (inputs.environment || 'production') == 'production' &&
+          !inputs.pool_upgrade_action
+        env:
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          ELSA_TAG_DESKTOP: ${{ inputs.elsa_image_tag || vars.TAMMA_ELSA_TAG_DESKTOP || 'sha-65fa001' }}
+          ELSA_TAG_SAAS: ${{ inputs.elsa_image_tag || vars.TAMMA_ELSA_TAG_SAAS || 'sha-65fa001' }}
+        run: |
+          set -euo pipefail
+          if [ "$ELSA_TAG_DESKTOP $ELSA_TAG_SAAS" = "sha-65fa001 sha-65fa001" ]; then
+            echo "No pool needs the relay."; exit 0
+          fi
+          status=0
+          bash deploy/lite/newest-is-active.sh tamma-brain-lite -- npx --yes wrangler@4.169.1 || status=$?
+          # 3: Cloudflare could not be read; the step that sets the key decides.
+          [ "$status" = 3 ] || exit "$status"
+
       - name: Validate inputs and deploy via SSH
         if: steps.creds.outputs.ready == 'true'
         env:

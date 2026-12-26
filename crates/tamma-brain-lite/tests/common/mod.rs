@@ -681,10 +681,15 @@ impl<'a> Seat<'a> {
 
     /// POST with a fresh proof; waits out short rate limits.
     pub fn post(&self, path: &str, body: Value) -> Resp {
+        self.send_when_allowed(path, || self.request(path, &body))
+    }
+
+    /// Sends what `make` gives, and again after a short rate limit.
+    fn send_when_allowed(&self, path: &str, make: impl Fn() -> LiteRequest) -> Resp {
         for _ in 0..8 {
-            let r = to_resp(self.t.send(self.request(path, &body)));
+            let r = to_resp(self.t.send(make()));
             let retry = r.body["retry_after_ms"].as_u64().unwrap_or(0);
-            if r.status == 429 && r.body["code"] == "RATE_LIMITED" && retry <= 5_000 {
+            if r.status == 429 && r.body["code"] == "rate_limited" && retry <= 5_000 {
                 self.t.wait(retry + 50);
                 continue;
             }
@@ -898,6 +903,7 @@ pub fn run_contract(t: &dyn Transport, k: &ClientKeys) -> Vec<&'static str> {
     let r = a.post("/v1/workflows/cancel", json!({"run_token": lost.run_token}));
     assert_eq!(r.status, 200, "cancel: {}", r.body);
     let r = a.post(LITE_CONTINUE_PATH, json!({"run_id": id}));
+    assert_eq!(r.status, 200, "continue an ended run: {}", r.body);
     assert_eq!(r.body["outcome"], "already_ended", "{}", r.body);
     done.push("continue by run id → same step, old token refused, ended run says so");
 
@@ -970,6 +976,7 @@ pub fn run_contract(t: &dyn Transport, k: &ClientKeys) -> Vec<&'static str> {
     );
     let last = *seqs.last().expect("last");
     let tail = a.events(&run.run_token, last);
+    assert_eq!(tail.status, 200, "events after the last: {}", tail.body);
     assert_eq!(tail.body["events"], json!([]));
     done.push("run events: ordered, gap-free, paged by after_seq");
 
@@ -1011,9 +1018,10 @@ pub fn run_contract(t: &dyn Transport, k: &ClientKeys) -> Vec<&'static str> {
         "/v1/workflows/events",
         &json!({"run_token": s1.body["run_token"]}),
     );
-    let first = t.send(req.clone());
-    assert_eq!(first.status, 200);
-    let replayed = to_resp(t.send(req));
+    let send = || b.send_when_allowed("/v1/workflows/events", || req.clone());
+    let first = send();
+    assert_eq!(first.status, 200, "{}", first.body);
+    let replayed = send();
     assert_eq!(
         replayed.body["code"], "replay_detected",
         "replayed proof: {}",

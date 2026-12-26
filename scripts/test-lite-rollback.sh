@@ -6,6 +6,8 @@
 #                                   401 "invalid bearer", within its budget
 #   deploy/lite/record-version.sh   the clean version a failed deploy goes
 #                                   back to
+#   deploy/lite/newest-is-active.sh the Hetzner deploy's first step: may Lite's
+#                                   secrets be set?
 #   deploy/lite/rollback.sh         roll back, check through the route, and
 #                                   say whether the route stays
 #   deploy/lite/relay-secrets.sh    the relay's secrets, which no Lite deploy
@@ -185,6 +187,52 @@ record "Lite: no SEAT_PUBKEYS: nothing" 0 "" one no-seat --lite
 record "Lite: two SEAT_PUBKEYS: nothing" 0 "" one two-seat --lite
 record "Lite: versions view fails: the deploy stops" 1 "" one fail --lite
 record "Lite: never deployed: nothing" 0 "" none clean --lite
+
+# ---------------------------------------------------------------------------
+# newest-is-active.sh
+# ---------------------------------------------------------------------------
+# FAKE_ACTIVE: the deployment's versions; FAKE_LIST: the version list. "down"
+# fails; "flaky" fails the first time.
+cat >"$T/bin/fake-versions" <<EOF
+#!/usr/bin/env bash
+echo "▲ [WARNING] something" >&2
+echo x >>"$T/version-calls"
+case "\$*" in
+  "deployments status --name w --json") a="\$FAKE_ACTIVE" ;;
+  "versions list --name w --json") a="\$FAKE_LIST" ;;
+  *) echo "bad args: \$*" >&2; exit 2 ;;
+esac
+case "\$a" in
+  down) echo "internal [code: 10013]" >&2; exit 1 ;;
+  missing) echo "This Worker does not exist on your account. [code: 10007]" >&2; exit 1 ;;
+  flaky*) [ "\$(wc -l <"$T/version-calls")" -gt 1 ] || exit 1; a="\${a#flaky}" ;;
+esac
+printf '%s\n' "\$a"
+EOF
+chmod +x "$T/bin/fake-versions"
+newest() { # <name> <want exit> <want text> <active> <list>
+  local status=0 out
+  : >"$T/version-calls"
+  out="$(FAKE_ACTIVE="$4" FAKE_LIST="$5" NEWEST_SLEEP=true bash deploy/lite/newest-is-active.sh w -- "$T/bin/fake-versions" 2>&1)" || status=$?
+  printf -- '--- newest: %s (exit %s) %s\n' "$1" "$status" "$out"
+  [ "$status" = "$2" ] || fail "newest $1: exit $status, want $2"
+  grep -qF -- "$3" <<<"$out" || fail "newest $1: does not say [$3]"
+}
+at() { printf '{"versions":[{"version_id":"%s","percentage":%s}]}' "$1" "${2:-100}"; }
+v() { printf '{"id":"%s","metadata":{"created_on":"2026-12-26T%s:00.000Z"}}' "$1" "$2"; }
+newest "the newest is active" 0 "is active ($V2)" "$(at "$V2")" "[$(v "$V1" 11:00),$(v "$V2" 12:00)]"
+newest "the order of the list does not matter" 0 "is active ($V2)" "$(at "$V2")" "[$(v "$V2" 12:00),$(v "$V1" 11:00)]"
+newest "after a rollback" 1 "Nothing was changed" "$(at "$V1")" "[$(v "$V1" 11:00),$(v "$V2" 12:00)]"
+newest "split traffic" 1 "$V2@90" "$(at "$V2" 90)" "[$(v "$V2" 12:00)]"
+newest "no Worker yet" 0 "no deployment yet" missing down
+newest "one failed read is tried again" 0 "is active ($V2)" "flaky$(at "$V2")" "[$(v "$V2" 12:00)]"
+newest "Cloudflare cannot be read" 3 "Could not read" down down
+newest "the list cannot be read" 3 "Could not read" "$(at "$V2")" down
+newest "not JSON" 3 "Could not read" "$(at "$V2")" "no list"
+newest "an empty list" 3 "Could not read" "$(at "$V2")" "[]"
+hw=.github/workflows/deploy-hetzner.yml
+[ "$(grep -n 'newest-is-active.sh tamma-brain-lite' "$hw" | cut -d: -f1)" -lt "$(grep -n 'name: Validate inputs and deploy via SSH' "$hw" | cut -d: -f1)" ] \
+  || fail "$hw: Lite's version is not checked before the deploy"
 
 # ---------------------------------------------------------------------------
 # rollback.sh
@@ -611,7 +659,7 @@ bulk="$(grep -nE "'\{TOKEN_KEYS: " .github/workflows/deploy-lite.yml || true)"
 [ -n "$bulk" ] || fail "deploy-lite.yml: the secret bulk file was not found"
 if grep -q FLOW_RELAY <<<"$bulk"; then fail "deploy-lite.yml: the secret bulk file sets a relay secret"; fi
 # shellcheck disable=SC2016 # the pattern matches a literal $api
-for f in deploy/lite/contract-retry.sh deploy/lite/record-version.sh deploy/lite/relay-secrets.sh deploy/lite/rollback.sh; do
+for f in deploy/lite/contract-retry.sh deploy/lite/newest-is-active.sh deploy/lite/record-version.sh deploy/lite/relay-secrets.sh deploy/lite/rollback.sh; do
   if grep -nE 'secret[[:space:]]+(put|bulk|delete)|/secrets' "$f" | grep -vE '^[0-9]+:[[:space:]]*#|cf GET "\$api/\$LITE_SCRIPT/secrets"'; then
     fail "$f may write a secret"
   fi

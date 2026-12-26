@@ -61,6 +61,18 @@ fn contract_in_process_across_many_instances() {
     run_contract(&t, &t.fixture.keys);
 }
 
+/// A run faster than the seat's rate limit waits as told and goes on.
+#[test]
+fn contract_waits_out_the_rate_limit() {
+    let f = Fixture::with(|v| {
+        v.insert("RATE_BURST".into(), "4".into());
+        v.insert("RATE_PER_SECOND".into(), "2".into());
+    });
+    let mut t = InProcess::new(f, 1);
+    t.tick_ms = 1;
+    run_contract(&t, &t.fixture.keys);
+}
+
 /// The deploy runs this contract against whatever the flow store makes
 /// active, so it must pass on the newest pack too.
 #[test]
