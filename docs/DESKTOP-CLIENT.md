@@ -834,7 +834,7 @@ so a client that sends none of them works as before.
   `crates/tamma-brain-protocol/src/v1.rs`: the header ones below, engine 20's
   `marked_answers` and engine 21's `git_branch_delete_local`, `forge_pr_comment`,
   `forge_pr_review_comment` and `red_tests_edited`, and engine 22's `refusal_dispute` and
-  `refusal_flows`, engine 25's `requirements_settled_by` and engine 26's `approval_changes` (header or body), `acceptance`,
+  `refusal_flows`, engine 25's `requirements_settled_by`, engine 26's `approval_changes` and `settle_choices` (header or body), `acceptance`,
   `file_issue` and `full_v3`), spelled exactly so, in the client's order, once each. Any other, from the
   body or the header, is left out, and the client is treated as if it had not declared it.
   A capability says the client keeps to fields the gateway must pass on; a gateway that does
