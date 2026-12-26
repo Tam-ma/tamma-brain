@@ -1,0 +1,368 @@
+#!/usr/bin/env bash
+# Tests deploy/hetzner/unexpected-runs.sh with a stub docker (and with real
+# postgres:16-alpine when --postgres is passed in CI):
+# - read-only psql over the pool's database container socket (no password)
+# - hard timeout cap (25s SIGTERM, 5s SIGKILL)
+# - reads Brain flow list & enabled/disabled flags from the flow store index
+#   (live signed relay when host-reachable, or kept copy in "Elsa"."KeyValuePairs")
+# - reports ONLY "unexpected runs (non-brain): <pool> none|some|unknown" and
+#   "unexpected runs (disabled-brain): <pool> none|some|unknown" (no IDs, names,
+#   counts, or DB/relay error text)
+# - covers: none, some of (a) non-brain, some of (b) disabled-brain, switched-off
+#   child under an unfinished enabled parent, both (a) & (b), unreadable DB,
+#   unreadable flow list, live loopback relay HMAC auth.
+#
+#   test-unexpected-runs.sh [--postgres]
+set -euo pipefail
+cd "$(dirname "$0")/.."
+
+script="deploy/hetzner/unexpected-runs.sh"
+failures=0
+fail() { echo "FAIL: $1"; failures=$((failures + 1)); }
+
+stub="$(mktemp -d)"
+trap 'rm -rf "$stub"' EXIT
+mkdir -p "$stub/bin"
+
+# Helper to build a valid signed-format tamma.signed-flow-index.v1 envelope JSON.
+make_index() {
+  local channel="$1" flows_json="$2"
+  CHANNEL="$channel" FLOWS_JSON="$flows_json" python3 - <<'PY'
+import base64, json, os
+payload = {
+    "schema": "tamma.flow-index.v1",
+    "target": "brain",
+    "channel": os.environ["CHANNEL"],
+    "seq": 1,
+    "commit": "0" * 40,
+    "flows": json.loads(os.environ["FLOWS_JSON"]),
+}
+b64 = base64.urlsafe_b64encode(json.dumps(payload).encode()).rstrip(b"=").decode()
+print(json.dumps({
+    "schema": "tamma.signed-flow-index.v1",
+    "payload": b64,
+    "signatures": [{"key_id": "test-store", "sig": "stub"}],
+}))
+PY
+}
+
+GOOD_FLOWS='{"desktop-issue-cycle":{"active":"1.0.0","versions":{}},"desktop-subtask":{"active":"1.0.0","versions":{}},"desktop-coding":{"active":"1.0.0","versions":{}},"desktop-debug":{"active":"1.0.0","versions":{}},"desktop-requirements":{"active":"1.0.0","versions":{}},"desktop-triage":{"active":"1.0.0","versions":{}},"git-commit-push":{"enabled":false,"active":"1.0.0","versions":{}},"repo-hygiene":{"enabled":false,"active":"1.0.0","versions":{}},"plan":{"active":"1.0.0","versions":{}},"research":{"enabled":false,"active":"1.0.0","versions":{}}}'
+GOOD_INDEX="$(make_index production "$GOOD_FLOWS")"
+
+cat > "$stub/bin/docker" <<'STUB'
+#!/usr/bin/env bash
+printf '%s\n' "$@" > "$STUB_DIR/argv"
+sql="$(cat)"
+printf '%s' "$sql" > "$STUB_DIR/stdin"
+if grep -q '"KeyValuePairs"' <<<"$sql"; then
+  case "${STUB_KV:-}" in
+    fail) echo "db error" >&2; exit 1 ;;
+    hang) sleep 1; exit 124 ;;
+    empty) exit 0 ;;
+    *) printf '%s\n' "${STUB_KV:-}" ;;
+  esac
+else
+  case "${STUB_RUNS:-}" in
+    fail) echo "service elsa-desktop-db is not running" >&2; exit 1 ;;
+    hang) sleep 1; exit 124 ;;
+    ignore-term) trap '' TERM; exec sleep 60 ;;
+    *) printf '%b' "${STUB_RUNS:-}" ;;
+  esac
+fi
+STUB
+cat > "$stub/bin/timeout" <<'STUB'
+#!/usr/bin/env bash
+printf '%s\n' "$1" "$2" > "$STUB_DIR/timeout-argv"
+shift 2
+exec "$@"
+STUB
+chmod +x "$stub/bin/docker" "$stub/bin/timeout"
+touch "$stub/docker-compose.cells.yml"
+printf 'FLOWS_CHANNEL=production\n' > "$stub/.env"
+
+run_case() {
+  local label="$1" want_rc="$2" want_a="$3" want_b="$4" want_reason="$5" want_a_defs="$6" want_b_defs="$7"
+  shift 7
+  rm -f "$stub/argv" "$stub/stdin" "$stub/timeout-argv" "$stub/err"
+  local rc=0 out="" err=""
+  out="$(env PATH="$stub/bin:$PATH" STUB_DIR="$stub" "$@" bash "$script" "$stub/docker-compose.cells.yml" desktop 2>"$stub/err")" || rc=$?
+  err="$(cat "$stub/err")"
+  printf -- '--- %s\n%s\n' "$label" "$out"
+  if [ -n "$err" ]; then printf '  stderr: %s\n' "$err"; fi
+  if [ "$rc" -ne "$want_rc" ]; then
+    fail "$label: exit $rc, want $want_rc"
+  fi
+  local expected="unexpected runs (non-brain): desktop ${want_a}"
+  if [ -n "$want_a_defs" ]; then
+    expected="${expected}"$'\n'"unexpected runs (non-brain) definitions: desktop ${want_a_defs}"
+  fi
+  expected="${expected}"$'\n'"unexpected runs (disabled-brain): desktop ${want_b}"
+  if [ -n "$want_b_defs" ]; then
+    expected="${expected}"$'\n'"unexpected runs (disabled-brain) definitions: desktop ${want_b_defs}"
+  fi
+  if [ "$out" != "$expected" ]; then
+    fail "$label: stdout [$out] != expected [$expected]"
+  fi
+  if [ -n "$want_reason" ]; then
+    local want_err="unexpected runs reason: ${want_reason}"
+    if [ "$err" != "$want_err" ]; then
+      fail "$label: stderr [$err] != expected [$want_err]"
+    fi
+  elif [ -n "$err" ]; then
+    fail "$label: expected empty stderr, got [$err]"
+  fi
+  # Ensure zero leaks of enabled flow names, raw DB errors, run IDs, or counts.
+  if grep -qE 'desktop-issue-cycle|is not running|KeyValuePairs|Secret Custom|[0-9]' <<<"$out"$'\n'"$err"; then
+    fail "$label: output leaked forbidden detail: out=[$out] err=[$err]"
+  fi
+}
+
+# 1. None: enabled catalog + ALL coded Brain flows and child flows.
+run_case "none (enabled catalog + coded Brain runs)" 0 none none "" "" "" \
+  STUB_KV="$GOOD_INDEX" STUB_RUNS="D|desktop-issue-cycle\nD|desktop-subtask\nD|desktop-coding\nD|desktop-debug\nD|desktop-requirements\nD|desktop-triage\nD|plan\nEND|OK\n"
+# Verify read-only PGOPTIONS, timeout flags, and no ParentWorkflowInstanceId filter!
+grep -qx -- 'default_transaction_read_only=on' "$stub/argv" 2>/dev/null \
+  || grep -q 'default_transaction_read_only=on' "$stub/argv" || fail "missing read-only transaction"
+grep -q 'statement_timeout=15000' "$stub/argv" || fail "missing statement_timeout"
+grep -q '^--kill-after=5s$' "$stub/timeout-argv" || fail "missing --kill-after=5s"
+grep -q '^25s$' "$stub/timeout-argv" || fail "missing 25s timeout"
+if grep -qi 'ParentWorkflowInstanceId' "$stub/stdin"; then
+  fail "SQL must NOT filter out child instances (ParentWorkflowInstanceId)"
+fi
+
+# 2. None: empty database (0 unfinished runs -> END|OK only).
+run_case "none (zero unfinished runs)" 0 none none "" "" "" \
+  STUB_KV="$GOOD_INDEX" STUB_RUNS="END|OK\n"
+
+# 3. Some of (a): unfinished non-Brain Elsa workflow (create-issues, triage-item-cycle) + non-slug sanitized to <other>.
+run_case "some of (a): non-brain workflow" 1 some none "" "create-issues" "" \
+  STUB_KV="$GOOD_INDEX" STUB_RUNS="D|desktop-issue-cycle\nD|create-issues\nEND|OK\n"
+run_case "some of (a): non-slug definition id sanitized to <other>" 1 some none "" "<other>,create-issues" "" \
+  STUB_KV="$GOOD_INDEX" STUB_RUNS="D|create-issues\nD|Secret Custom Name\nEND|OK\n"
+
+  # 3b. Some of (a) in saas pool: unfinished hourly-analytics-rollup (timer-started old Elsa workflow).
+  out_saas="" ; rc_saas=0
+  out_saas="$(env PATH="$stub/bin:$PATH" STUB_DIR="$stub" STUB_KV="$GOOD_INDEX" STUB_RUNS="D|hourly-analytics-rollup\nEND|OK\n" \
+    bash "$script" "$stub/docker-compose.cells.yml" saas 2>&1)" || rc_saas=$?
+  printf -- '--- some of (a) in saas: hourly-analytics-rollup\n%s\n' "$out_saas"
+  want_saas="$(printf 'unexpected runs (non-brain): saas some\nunexpected runs (non-brain) definitions: saas hourly-analytics-rollup\nunexpected runs (disabled-brain): saas none')"
+  if [ "$rc_saas" -ne 1 ] || [ "$out_saas" != "$want_saas" ]; then
+    fail "saas hourly-analytics-rollup: rc=$rc_saas out=[$out_saas]"
+  fi
+  if grep -qE '[0-9]' <<<"$out_saas"; then
+    fail "saas hourly-analytics-rollup leaked digits/counts: [$out_saas]"
+  fi
+
+# 4. Some of (b): unfinished switched-off Brain flow (research, git-commit-push).
+run_case "some of (b): disabled brain flow" 1 none some "" "" "research" \
+  STUB_KV="$GOOD_INDEX" STUB_RUNS="D|research\nEND|OK\n"
+run_case "some of (b): disabled coded repo.git flow" 1 none some "" "" "git-commit-push" \
+  STUB_KV="$GOOD_INDEX" STUB_RUNS="D|git-commit-push\nEND|OK\n"
+
+# 5. Some of (b): switched-off child under an unfinished enabled parent (both rows present).
+run_case "some of (b): switched-off child under enabled parent" 1 none some "" "" "research" \
+  STUB_KV="$GOOD_INDEX" STUB_RUNS="D|desktop-issue-cycle\nD|research\nEND|OK\n"
+
+# 6. Both (a) and (b).
+run_case "both (a) and (b)" 1 some some "" "triage-item-cycle" "research" \
+  STUB_KV="$GOOD_INDEX" STUB_RUNS="D|triage-item-cycle\nD|research\nEND|OK\n"
+
+# 7. Unreadable database / runs query cases -> unknown + exact fixed-word reason on stderr.
+run_case "unreadable DB (runs query docker exec fails)" 1 unknown unknown "runs query" "" "" \
+  STUB_KV="$GOOD_INDEX" STUB_RUNS="fail"
+run_case "unreadable DB (runs query timeout)" 1 unknown unknown "runs query" "" "" \
+  STUB_KV="$GOOD_INDEX" STUB_RUNS="hang"
+run_case "unreadable DB (runs query empty output)" 1 unknown unknown "runs query" "" "" \
+  STUB_KV="$GOOD_INDEX" STUB_RUNS=""
+run_case "unreadable DB (runs query missing END|OK)" 1 unknown unknown "runs query" "" "" \
+  STUB_KV="$GOOD_INDEX" STUB_RUNS="D|plan\n"
+run_case "unreadable DB (runs query SQL error on stdout)" 1 unknown unknown "runs query" "" "" \
+  STUB_KV="$GOOD_INDEX" STUB_RUNS="ERROR: relation does not exist\n"
+run_case "unreadable DB (NULL/empty DefinitionId)" 1 unknown unknown "runs query" "" "" \
+  STUB_KV="$GOOD_INDEX" STUB_RUNS="D|\nEND|OK\n"
+
+# 8. Unreadable flow list cases -> unknown + exact fixed-word reason on stderr.
+run_case "unreadable flow list (missing KV row)" 1 unknown unknown "flow list missing" "" "" \
+  STUB_KV="empty" STUB_RUNS="END|OK\n"
+run_case "unreadable flow list (KV query fails)" 1 unknown unknown "database" "" "" \
+  STUB_KV="fail" STUB_RUNS="END|OK\n"
+run_case "unreadable flow list (invalid JSON)" 1 unknown unknown "flow list unreadable" "" "" \
+  STUB_KV="{not json" STUB_RUNS="END|OK\n"
+run_case "unreadable flow list (wrong channel)" 1 unknown unknown "flow list unreadable" "" "" \
+  STUB_KV="$(make_index staging "$GOOD_FLOWS")" STUB_RUNS="END|OK\n"
+run_case "unreadable flow list (empty flows object)" 1 unknown unknown "flow list unreadable" "" "" \
+  STUB_KV="$(make_index production '{}')" STUB_RUNS="END|OK\n"
+run_case "unreadable flow list (non-bool enabled)" 1 unknown unknown "flow list unreadable" "" "" \
+  STUB_KV="$(make_index production '{"plan":{"enabled":"no","active":"1.0.0","versions":{}}}')" STUB_RUNS="END|OK\n"
+
+# 9. Live loopback relay read (HMAC-SHA256 signed tamma-flow-relay:v1):
+#    verify script reads from host-reachable relay and fails closed if relay returns 500!
+RELAY_KEY_B64="$(python3 -c 'import base64; print(base64.urlsafe_b64encode(b"k"*32).decode().rstrip("="))')"
+RELAY_PORT="$(python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1",0)); print(s.getsockname()[1]); s.close()')"
+cat > "$stub/relay.py" <<'PY'
+import base64, hashlib, hmac, http.server, os, sys
+port = int(sys.argv[1])
+key = base64.urlsafe_b64decode(sys.argv[2] + "=")
+body = sys.argv[3].encode()
+mode_file = sys.argv[4]
+class H(http.server.BaseHTTPRequestHandler):
+    def do_GET(self):
+        mode = open(mode_file).read().strip() if os.path.exists(mode_file) else "ok"
+        if mode == "500":
+            self.send_response(500); self.end_headers(); return
+        kid = self.headers.get("x-tamma-flow-relay-kid", "")
+        ts = self.headers.get("x-tamma-flow-relay-ts", "")
+        sig = self.headers.get("x-tamma-flow-relay-sig", "")
+        msg = f"tamma-flow-relay:v1\nGET\n{self.path}\n{ts}\n{kid}\n".encode()
+        want = hmac.new(key, msg, hashlib.sha256).hexdigest()
+        if kid != "kid-1" or not hmac.compare_digest(sig, want):
+            self.send_response(403); self.end_headers(); return
+        self.send_response(200)
+        self.send_header("content-type", "application/json")
+        self.end_headers()
+        self.wfile.write(body)
+    def log_message(self, *args): pass
+http.server.HTTPServer(("127.0.0.1", port), H).serve_forever()
+PY
+printf 'ok\n' > "$stub/relay-mode"
+python3 "$stub/relay.py" "$RELAY_PORT" "$RELAY_KEY_B64" "$GOOD_INDEX" "$stub/relay-mode" &
+relay_pid=$!
+trap 'kill "$relay_pid" 2>/dev/null || true; wait "$relay_pid" 2>/dev/null || true; rm -rf "$stub"' EXIT
+for _ in $(seq 1 20); do
+  if python3 -c "import socket; s=socket.create_connection(('127.0.0.1',$RELAY_PORT),0.2); s.close()" 2>/dev/null; then break; fi
+  sleep 0.1
+done
+cat > "$stub/.env" <<ENV
+FLOWS_CHANNEL=production
+FLOWS_DESKTOP_RELAY_URL=http://127.0.0.1:${RELAY_PORT}/v1/lite/flow-store
+FLOWS_DESKTOP_RELAY_KEY_ID=kid-1
+FLOWS_DESKTOP_RELAY_KEY=${RELAY_KEY_B64}
+ENV
+# Relay succeeds (even if KV is empty -> proves relay was actually read!).
+run_case "live loopback relay (HMAC ok, disabled detected)" 1 none some "" "" "research" \
+  STUB_KV="empty" STUB_RUNS="D|research\nEND|OK\n"
+# Relay returns 500 -> fails closed to unknown (reason: relay) even if KV has a kept copy!
+printf '500\n' > "$stub/relay-mode"
+run_case "live loopback relay (HTTP 500 fails closed)" 1 unknown unknown "relay" "" "" \
+  STUB_KV="$GOOD_INDEX" STUB_RUNS="END|OK\n"
+kill "$relay_pid" 2>/dev/null || true
+wait "$relay_pid" 2>/dev/null || true
+
+# 10. Real PostgreSQL 16 test (CI: --postgres).
+if [ "${1:-}" = "--postgres" ]; then
+  pg="unexpected-runs-pg-$$"
+  docker run -d --name "$pg" -e POSTGRES_USER=elsa -e POSTGRES_DB=elsa -e POSTGRES_PASSWORD=test postgres:16-alpine >/dev/null
+  trap 'docker rm -f "$pg" >/dev/null 2>&1 || true; rm -rf "$stub"' EXIT
+  pg_ready=0
+  for _ in $(seq 1 30); do
+    if docker exec -e PGPASSWORD=test "$pg" psql -h 127.0.0.1 -X -q -U elsa -d elsa -c 'SELECT 1' >/dev/null 2>&1; then
+      pg_ready=1
+      break
+    fi
+    sleep 1
+  done
+  if [ "$pg_ready" -ne 1 ]; then
+    echo "FAIL: postgres container did not become ready on database 'elsa' over TCP within 30s" >&2
+    exit 1
+  fi
+  docker exec -i "$pg" psql -X -q -v ON_ERROR_STOP=1 -U elsa -d elsa <<SQL
+CREATE SCHEMA "Elsa";
+CREATE TABLE "Elsa"."WorkflowInstances" (
+  "Id" text PRIMARY KEY,
+  "DefinitionId" text NOT NULL,
+  "Status" text NOT NULL,
+  "SubStatus" text NOT NULL,
+  "ParentWorkflowInstanceId" text NULL
+);
+CREATE TABLE "Elsa"."KeyValuePairs" (
+  "Id" text NOT NULL,
+  "SerializedValue" text NOT NULL,
+  "TenantId" text NULL,
+  CONSTRAINT "PK_KeyValuePairs" PRIMARY KEY ("Id")
+);
+INSERT INTO "Elsa"."KeyValuePairs" ("Id", "SerializedValue", "TenantId")
+VALUES ('tamma:brain-flows:production:index', '${GOOD_INDEX}', NULL);
+SQL
+
+  mkdir -p "$stub/pgbin"
+  cat > "$stub/pgbin/docker" <<PGWRAP
+#!/usr/bin/env bash
+if [ "\$1" = "compose" ]; then
+  shift
+  while [ "\$#" -gt 0 ] && [ "\$1" != "exec" ]; do shift; done
+  shift # exec
+  args=()
+  while [ "\$#" -gt 0 ]; do
+    case "\$1" in
+      -T) shift ;;
+      -e) args+=(-e "\$2"); shift 2 ;;
+      elsa-desktop-db) shift; break ;;
+      *) args+=("\$1"); shift ;;
+    esac
+  done
+  exec "$(command -v docker)" exec -i "\${args[@]}" "$pg" "\$@"
+fi
+exec "$(command -v docker)" "\$@"
+PGWRAP
+  chmod +x "$stub/pgbin/docker"
+  printf 'FLOWS_CHANNEL=production\n' > "$stub/.env"
+
+  run_pg() {
+    local label="$1" want_rc="$2" want_a="$3" want_b="$4" want_reason="${5:-}" want_a_defs="${6:-}" want_b_defs="${7:-}"
+    local rc=0 out="" err=""
+    rm -f "$stub/pg-err"
+    out="$(PATH="$stub/pgbin:$PATH" bash "$script" "$stub/docker-compose.cells.yml" desktop 2>"$stub/pg-err")" || rc=$?
+    err="$(cat "$stub/pg-err")"
+    printf -- '--- [pg] %s\n%s\n' "$label" "$out"
+    [ "$rc" -eq "$want_rc" ] || fail "[pg] $label: exit $rc, want $want_rc"
+    local expected="unexpected runs (non-brain): desktop ${want_a}"
+    if [ -n "$want_a_defs" ]; then expected="${expected}"$'\n'"unexpected runs (non-brain) definitions: desktop ${want_a_defs}"; fi
+    expected="${expected}"$'\n'"unexpected runs (disabled-brain): desktop ${want_b}"
+    if [ -n "$want_b_defs" ]; then expected="${expected}"$'\n'"unexpected runs (disabled-brain) definitions: desktop ${want_b_defs}"; fi
+    [ "$out" = "$expected" ] || fail "[pg] $label: [$out] != [$expected]"
+    if [ -n "$want_reason" ]; then
+      [ "$err" = "unexpected runs reason: ${want_reason}" ] || fail "[pg] $label: stderr [$err] != [unexpected runs reason: ${want_reason}]"
+    elif [ -n "$err" ]; then
+      fail "[pg] $label: expected empty stderr, got [$err]"
+    fi
+  }
+
+  # Enabled Brain run + finished non-Brain + finished disabled-Brain -> none / none!
+  docker exec -i "$pg" psql -X -q -v ON_ERROR_STOP=1 -U elsa -d elsa <<'SQL'
+INSERT INTO "Elsa"."WorkflowInstances" VALUES
+  ('r-enabled', 'desktop-issue-cycle', 'Running', 'Suspended', NULL),
+  ('r-fin-a',   'create-issues',       'Finished', 'Finished', NULL),
+  ('r-fin-b',   'research',            'Finished', 'Finished', NULL);
+SQL
+  run_pg "enabled + finished old/disabled" 0 none none "" "" ""
+
+  # Switched-off child under unfinished enabled parent -> none / some!
+  docker exec -i "$pg" psql -X -q -v ON_ERROR_STOP=1 -U elsa -d elsa <<'SQL'
+INSERT INTO "Elsa"."WorkflowInstances" VALUES
+  ('r-child-off', 'research', 'Running', 'Suspended', 'r-enabled');
+SQL
+  run_pg "switched-off child under enabled parent" 1 none some "" "" "research"
+
+  # Add unfinished non-Brain workflow -> some / some!
+  docker exec -i "$pg" psql -X -q -v ON_ERROR_STOP=1 -U elsa -d elsa <<'SQL'
+INSERT INTO "Elsa"."WorkflowInstances" VALUES
+  ('r-nonbrain', 'create-issues', 'Running', 'Suspended', NULL);
+SQL
+  run_pg "non-brain + switched-off child" 1 some some "" "create-issues" "research"
+
+  # Delete disabled child, keep only non-Brain -> some / none!
+  docker exec -i "$pg" psql -X -q -v ON_ERROR_STOP=1 -U elsa -d elsa \
+    -c "DELETE FROM \"Elsa\".\"WorkflowInstances\" WHERE \"Id\" = 'r-child-off';"
+  run_pg "non-brain only" 1 some none "" "create-issues" ""
+
+  # Delete KeyValuePairs row -> flow list missing -> unknown / unknown!
+  docker exec -i "$pg" psql -X -q -v ON_ERROR_STOP=1 -U elsa -d elsa \
+    -c 'DELETE FROM "Elsa"."KeyValuePairs";'
+  run_pg "missing flow index in KeyValuePairs" 1 unknown unknown "flow list missing" "" ""
+fi
+
+if [ "$failures" -gt 0 ]; then
+  echo "test-unexpected-runs.sh: $failures failure(s)" >&2
+  exit 1
+fi
+echo "all unexpected-runs checks passed"

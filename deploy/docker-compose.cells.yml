@@ -300,6 +300,9 @@ services:
     <<: *cell
     image: ${TAMMA_ELSA_DESKTOP_IMAGE:-${TAMMA_ELSA_SERVER_IMAGE:-ghcr.io/tam-ma/tamma-elsa:sha-65fa001}}
     networks: [cells-desktop, db-desktop, store-desktop]
+    env_file:
+      - path: ./pool-desktop.env
+        required: false
     environment:
       <<: *cell-env
       CELL_ID: desktop-cell-1
@@ -322,6 +325,9 @@ services:
     <<: *cell
     image: ${TAMMA_ELSA_DESKTOP_IMAGE:-${TAMMA_ELSA_SERVER_IMAGE:-ghcr.io/tam-ma/tamma-elsa:sha-65fa001}}
     networks: [cells-desktop, db-desktop, store-desktop]
+    env_file:
+      - path: ./pool-desktop.env
+        required: false
     environment:
       <<: *cell-env
       CELL_ID: desktop-cell-2
@@ -371,6 +377,9 @@ services:
     <<: *cell
     image: ${TAMMA_ELSA_SAAS_IMAGE:-${TAMMA_ELSA_SERVER_IMAGE:-ghcr.io/tam-ma/tamma-elsa:sha-65fa001}}
     networks: [cells-saas, db-saas, store-saas]
+    env_file:
+      - path: ./pool-saas.env
+        required: false
     environment:
       <<: *cell-env
       CELL_ID: saas-cell-1
@@ -393,6 +402,9 @@ services:
     <<: *cell
     image: ${TAMMA_ELSA_SAAS_IMAGE:-${TAMMA_ELSA_SERVER_IMAGE:-ghcr.io/tam-ma/tamma-elsa:sha-65fa001}}
     networks: [cells-saas, db-saas, store-saas]
+    env_file:
+      - path: ./pool-saas.env
+        required: false
     environment:
       <<: *cell-env
       CELL_ID: saas-cell-2
