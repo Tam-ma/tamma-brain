@@ -17600,8 +17600,8 @@ fn active_entry(run_id: &str, stage: &str, updated_at_ms: u64) -> Value {
 
 /// A run of a cell's active list that does not decode (a decision `kind`,
 /// a strict type's key or a child state this gateway does not know) drops
-/// only that run, and a bad child only that child; each is counted. A list
-/// without them would say they have ended, so there is no answer then.
+/// only that run, and a bad child only that child; each is counted, and
+/// there is no list without them.
 #[tokio::test]
 async fn an_active_run_that_does_not_decode_is_counted_and_fails_the_list() {
     let f = contract_fixture();
@@ -17656,9 +17656,8 @@ fn assert_incomplete(what: &str, r: &Resp) {
     assert!(r.body.get("runs").is_none(), "{what}: {}", r.body);
 }
 
-/// A client takes a run that is missing from the list for one that has
-/// ended. So the list has every open run or there is none; only one past its
-/// size says `more`, and the list of one thread not even then.
+/// The list has every open run or there is none; only one past its size says
+/// `more`, and the list of one thread not even then.
 #[tokio::test]
 async fn the_active_list_has_every_open_run_or_is_no_answer() {
     let t = topology(&["desktop-cell-1", "desktop-cell-2"], &["saas-cell-1"]).await;
@@ -17684,6 +17683,12 @@ async fn the_active_list_has_every_open_run_or_is_no_answer() {
     damaged[0]["run_id"] = json!("broken");
     let mut twice = runs(49);
     twice.push(twice[0].clone());
+    let spelled = |spell: fn(uuid::Uuid) -> String| {
+        let mut run = entry();
+        let id: uuid::Uuid = run["run_id"].as_str().expect("id").parse().expect("uuid");
+        run["run_id"] = json!(spell(id));
+        json!({"runs": [run], "more": false})
+    };
 
     let ask = |body: Value| owner.post("/v1/workflows/active", body);
     let thread = || json!({"thread_id": "thread-1"});
@@ -17724,6 +17729,18 @@ async fn the_active_list_has_every_open_run_or_is_no_answer() {
         (
             "a root id that no start gave",
             json!({"runs": damaged, "more": false}),
+            None,
+            None,
+        ),
+        (
+            "an id without hyphens",
+            spelled(|id| id.simple().to_string()),
+            None,
+            None,
+        ),
+        (
+            "an id in upper case",
+            spelled(|id| id.to_string().to_uppercase()),
             None,
             None,
         ),

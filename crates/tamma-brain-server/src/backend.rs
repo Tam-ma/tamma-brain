@@ -1575,9 +1575,9 @@ fn public_run(
     else {
         return out_of_bounds("waiting_for");
     };
-    // A start gives every run a UUID; under another id the client could not
-    // find its run, and the children would have no id.
-    if run_id.is_none()
+    // A start gives every run a UUID, and only in this spelling is it the
+    // id that the client holds.
+    if run_id.map(|id| id.to_string()).as_deref() != Some(r.run_id.as_str())
         || !is_valid_id(&r.workflow_id)
         || !opaque_ok(&r.workflow_version, MAX_VERSION_CHARS)
         || !is_valid_id(&r.stage_id)
@@ -4542,9 +4542,8 @@ impl ElsaCellBackend {
         let mut seen = std::collections::HashSet::new();
         runs.retain(|r: &ActiveRun| seen.insert(r.run_id.clone()));
         more |= runs.len() > L::MAX_ACTIVE_RUNS;
-        // Released clients take a run that is missing here for an ended one.
-        // Only a full list may say `more`: they then ask for the run's own
-        // thread, and do not read `more` there.
+        // An incomplete answer fails. Only a full list may say `more`, and
+        // the list of one thread never does.
         if incomplete || (more && req.thread_id.is_some()) {
             return Err(unavailable());
         }
