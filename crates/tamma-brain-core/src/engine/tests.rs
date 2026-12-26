@@ -3931,12 +3931,281 @@ fn nothing_to_do_is_refused_and_never_a_delivery() {
 }
 
 #[test]
+fn old_lite_cursor_without_announcement_behaves_unchanged_with_checks_absent() {
+    use tamma_brain_protocol::AbsentCheck;
+    let e = engine();
+    let (mut run, _) = start_with(&e, "sample-main", Some("v2"));
+    assert_eq!(run.stage, "outline");
+    step(&e, &mut run, ok(&[DocumentKind::Plan]));
+    assert_eq!(run.stage, "build");
+    step(&e, &mut run, ok(&[DocumentKind::Patch]));
+    assert_eq!(run.stage, "probe");
+
+    // Simulate a cursor sealed before checks_absent existed (no announcement saved).
+    let mut old_claims = e.open_bound(&auth(), &run.sealed, NOW + 1).expect("open");
+    assert_eq!(
+        old_claims.step_accepts_checks_absent,
+        vec![AbsentCheck::Lint]
+    );
+    old_claims.step_accepts_checks_absent.clear();
+    let old_token = e.tokens().seal(&old_claims).expect("seal");
+
+    // Old cursor + lint missing + checks_absent ["lint"] -> fails back to build as before.
+    let missing_lint = StepReceipt {
+        tests_passed: Some(true),
+        lint_passed: None,
+        checks_absent: vec![AbsentCheck::Lint],
+        ..ok(&[])
+    };
+    let out_missing = e
+        .advance(
+            e.open_bound(&auth(), &old_token, NOW + 2).expect("open"),
+            &NextStepRequest {
+                run_token: old_token.clone(),
+                step_seq: run.seq,
+                stage_id: "probe".into(),
+                receipt: missing_lint,
+            },
+            NOW + 2,
+        )
+        .expect("advance");
+    assert_eq!(
+        stage_of(&out_missing.response.decision),
+        "build",
+        "old cursor without announcement must not accept absent lint"
+    );
+
+    // Old cursor + lint_passed=true + checks_absent ["lint"] -> passes to look as before.
+    let lint_passed_with_absent = StepReceipt {
+        tests_passed: Some(true),
+        lint_passed: Some(true),
+        checks_absent: vec![AbsentCheck::Lint],
+        ..ok(&[])
+    };
+    let out_passed = e
+        .advance(
+            e.open_bound(&auth(), &old_token, NOW + 2).expect("open"),
+            &NextStepRequest {
+                run_token: old_token,
+                step_seq: run.seq,
+                stage_id: "probe".into(),
+                receipt: lint_passed_with_absent,
+            },
+            NOW + 2,
+        )
+        .expect("advance");
+    assert_eq!(
+        stage_of(&out_passed.response.decision),
+        "look",
+        "old cursor without announcement must not treat lint_passed=true + checks_absent as contradiction"
+    );
+}
+
+#[test]
+fn lite_prior_summary_mentions_only_announced_and_accepted_absent_checks() {
+    use tamma_brain_protocol::AbsentCheck;
+    let e = engine();
+
+    // outline announces nothing: checks_absent ["lint"] produces no sentence and no "lint absent".
+    let (mut run_outline, _) = start_with(&e, "sample-main", Some("v2"));
+    assert_eq!(run_outline.stage, "outline");
+    let dec_build = step(
+        &e,
+        &mut run_outline,
+        StepReceipt {
+            tests_passed: None,
+            lint_passed: None,
+            checks_absent: vec![AbsentCheck::Lint],
+            ..ok(&[DocumentKind::Plan])
+        },
+    );
+    let Decision::Execute(build_dir) = dec_build else {
+        panic!("expected build execute: {dec_build:?}");
+    };
+    assert_eq!(build_dir.stage_id, "build");
+    assert!(
+        !build_dir.compiled_brief.contains("This project has no"),
+        "outline did not announce checks_absent: {}",
+        build_dir.compiled_brief
+    );
+    assert!(
+        !build_dir.compiled_brief.contains("lint absent"),
+        "outline did not announce checks_absent: {}",
+        build_dir.compiled_brief
+    );
+
+    // probe announces only ["lint"]: receipt naming ["typecheck"] produces no sentence.
+    let (mut run_probe, _) = start_with(&e, "sample-main", Some("v2"));
+    step(&e, &mut run_probe, ok(&[DocumentKind::Plan]));
+    step(&e, &mut run_probe, ok(&[DocumentKind::Patch]));
+    assert_eq!(run_probe.stage, "probe");
+    let dec_look = step(
+        &e,
+        &mut run_probe,
+        StepReceipt {
+            tests_passed: Some(true),
+            lint_passed: Some(true),
+            checks_absent: vec![AbsentCheck::Typecheck],
+            ..ok(&[])
+        },
+    );
+    let Decision::Execute(look_dir) = dec_look else {
+        panic!("expected look execute: {dec_look:?}");
+    };
+    assert_eq!(look_dir.stage_id, "look");
+    assert!(
+        !look_dir.compiled_brief.contains("This project has no"),
+        "unannounced typecheck must not appear in summary: {}",
+        look_dir.compiled_brief
+    );
+
+    // probe announces ["lint"]: contradictory lint_passed=true + ["lint"] produces no sentence.
+    let (mut run_contra, _) = start_with(&e, "sample-main", Some("v2"));
+    step(&e, &mut run_contra, ok(&[DocumentKind::Plan]));
+    step(&e, &mut run_contra, ok(&[DocumentKind::Patch]));
+    let dec_retry = step(
+        &e,
+        &mut run_contra,
+        StepReceipt {
+            tests_passed: Some(true),
+            lint_passed: Some(true),
+            checks_absent: vec![AbsentCheck::Lint],
+            ..ok(&[])
+        },
+    );
+    let Decision::Execute(retry_dir) = dec_retry else {
+        panic!("expected build execute: {dec_retry:?}");
+    };
+    assert_eq!(retry_dir.stage_id, "build");
+    assert!(
+        !retry_dir.compiled_brief.contains("This project has no"),
+        "contradictory lint report must not produce an absent-check sentence: {}",
+        retry_dir.compiled_brief
+    );
+}
+
+#[test]
+fn lint_passed_false_with_accepted_absent_lint_routes_to_on_revise() {
+    use tamma_brain_protocol::AbsentCheck;
+    let pack_json = serde_json::json!({
+        "pack_id": "revise-lint",
+        "version": "1.0.0",
+        "workflows": [
+            {
+                "workflow_id": "split-routes",
+                "title": "Split routes",
+                "version": "1.0.0",
+                "entry": "verify",
+                "limits": {
+                    "max_total_steps": 16,
+                    "max_loops": 4,
+                    "run_ttl_ms": 3600000,
+                    "step_ttl_ms": 300000
+                },
+                "gates": {
+                    "ambiguity": {"pass_at": 0.7, "revise_at": 0.4},
+                    "plan": {"pass_at": 0.7, "revise_at": 0.4},
+                    "gate": {"pass_at": 0.7, "revise_at": 0.4},
+                    "autonomy": {"guided": 0.5, "autonomous": 0.8}
+                },
+                "stages": [
+                    {
+                        "stage_id": "repair",
+                        "title": "Repair",
+                        "role": "implementer",
+                        "tier": "balanced",
+                        "kind": "work",
+                        "template": "Fix {{issue.title}}.",
+                        "max_retries": 0,
+                        "on_pass": {"goto": "verify"},
+                        "on_fail": "escalate"
+                    },
+                    {
+                        "stage_id": "verify",
+                        "title": "Verify",
+                        "role": "tester",
+                        "tier": "balanced",
+                        "kind": "verify",
+                        "template": "Verify {{issue.title}}.",
+                        "max_retries": 0,
+                        "requires": {
+                            "tests_pass": true,
+                            "lint_pass": true
+                        },
+                        "on_pass": "complete",
+                        "on_revise": {"goto": "repair"},
+                        "on_fail": "escalate"
+                    }
+                ]
+            }
+        ]
+    });
+    let compiled = CompiledPack::compile(&pack_json.to_string(), &|_| None).expect("compile");
+    let reg = Arc::new(PlaybookRegistry::new(compiled, NOW));
+    let e = Engine::new(reg, TokenCodec::generate(1), Watermarker::generate());
+
+    // lint_passed=false alone -> on_revise (repair)
+    let (mut run1, _) = start_with(&e, "split-routes", Some("v1"));
+    assert_eq!(run1.stage, "verify");
+    let d1 = step(
+        &e,
+        &mut run1,
+        StepReceipt {
+            tests_passed: Some(true),
+            lint_passed: Some(false),
+            checks_absent: Vec::new(),
+            ..ok(&[])
+        },
+    );
+    assert_eq!(stage_of(&d1), "repair", "lint_passed=false takes on_revise");
+
+    // lint_passed=false + accepted absent lint -> same route (on_revise -> repair)
+    let (mut run2, _) = start_with(&e, "split-routes", Some("v1"));
+    let d2 = step(
+        &e,
+        &mut run2,
+        StepReceipt {
+            tests_passed: Some(true),
+            lint_passed: Some(false),
+            checks_absent: vec![AbsentCheck::Lint],
+            ..ok(&[])
+        },
+    );
+    assert_eq!(
+        stage_of(&d2),
+        "repair",
+        "lint_passed=false + absent lint takes on_revise"
+    );
+
+    // lint_passed=true + accepted absent lint -> contradiction stays on_fail (escalate)
+    let (mut run3, _) = start_with(&e, "split-routes", Some("v1"));
+    let d3 = step(
+        &e,
+        &mut run3,
+        StepReceipt {
+            tests_passed: Some(true),
+            lint_passed: Some(true),
+            checks_absent: vec![AbsentCheck::Lint],
+            ..ok(&[])
+        },
+    );
+    assert!(
+        matches!(d3, Decision::Escalate(_)),
+        "contradiction stays on_fail: {d3:?}"
+    );
+}
+
+#[test]
 fn accepts_checks_absent_changes_directive_hash_only_when_non_empty() {
     use tamma_brain_protocol::{AbsentCheck, StepExtras};
     let e = engine();
     let run = main_at_send(&e);
-    let claims = e.open_bound(&auth(), &run.sealed, NOW + 5).expect("open");
-    let wm = Watermarker::generate();
+    let mut claims = e.open_bound(&auth(), &run.sealed, NOW + 5).expect("open");
+    claims.tenant_id = "tenant-a".into();
+    claims.seat_id = "seat-1".into();
+    claims.step_seq = 3;
+    claims.expires_at_ms = NOW + 60_000;
+    let wm = Watermarker::new(&[7u8; 32]).expect("wm");
     let make = |extras: &StepExtras| {
         crate::engine::finalize_directive(
             &wm,
@@ -3969,6 +4238,10 @@ fn accepts_checks_absent_changes_directive_hash_only_when_non_empty() {
         accepts_checks_absent: vec![AbsentCheck::Lint],
         ..StepExtras::default()
     });
-    assert_eq!(none.directive_hash, empty.directive_hash);
-    assert_ne!(none.directive_hash, with_lint.directive_hash);
+    // Directive hash of this exact step on origin/main (before accepts_checks_absent).
+    const ORIGIN_MAIN_HASH: &str =
+        "b31bc5756ca0e8e78101aab3c7b7cb89bb8b6ffd9cdbe13f2be6e40eb8282242";
+    assert_eq!(none.directive_hash, ORIGIN_MAIN_HASH);
+    assert_eq!(empty.directive_hash, ORIGIN_MAIN_HASH);
+    assert_ne!(with_lint.directive_hash, ORIGIN_MAIN_HASH);
 }

@@ -3533,6 +3533,7 @@ impl ElsaCellBackend {
                 tracks_ran: false,
                 sealed_capabilities: parent.sealed_capabilities,
                 continued_at_ms: parent.continued_at_ms,
+                step_accepts_checks_absent: Vec::new(),
             };
             // A child the parent already waits for may have gone on since
             // its first token: its token is minted where it is, or not at
@@ -3819,6 +3820,7 @@ impl ElsaCellBackend {
             sealed_capabilities: tamma_brain_core::token::seal_capabilities(
                 req.capabilities.as_deref(),
             ),
+            step_accepts_checks_absent: Vec::new(),
         };
         claims.expires_at_ms = self.expiry(&claims, now_ms);
         let directive = self.directive(&claims, step, now_ms)?;

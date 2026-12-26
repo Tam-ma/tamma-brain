@@ -203,7 +203,6 @@ Before it, both pools ran `sha-4f6b6f9`. CI's cell contract job "live sha-314d8b
 |---|---|
 | #892: `approves: true` on the option that approves an action. A catalog flow's wait that an older cell opened has no mark until it is asked again. | every client |
 | #893: a commit step lists `nothing_to_do` in `accepts_action_outcomes`. A client that sends it ends the step as a failure with the reason `git_action.nothing_to_commit`, or on the flow's own route. A commit step that an older cell had already handed out announces nothing. | a client that sends it |
-| Engine 28: verify steps list `build` or `lint` in `accepts_checks_absent` and accept `checks_absent` (`build`, `lint`, `typecheck`, up to 16 entries) for a check the project does not define (a defined check whose command is missing or cannot run is failed or a missing tool, not absent). Older cells ignore unknown receipt fields and emit no `accepts_checks_absent`, so they keep working unchanged. | every client |
 
 **Rollback** to `sha-4f6b6f9`, Desktop first if both pools moved. Nothing has to be ended before it because of engine 24.
 
@@ -330,6 +329,16 @@ Choose a quiet time. In the rehearsal, with very small databases, a pool was clo
   - Once `reopening` has begun (or after a move has finished — `done-<pool>.env` is never restored by workflow dispatch).
 - **What to do after reopening or after a finished move:** **fix forward** with a corrected newer image (`pool_upgrade_action=upgrade` with the fixed pinned `pool_upgrade_image_tag`). Restoring a pre-move backup after reopening would delete every run started since reopening and set other runs back to an older step while the gateway's Redis still holds newer positions; if an operator explicitly decides to discard work done since reopening, follow the manual recovery procedure below.
 - **Do not downgrade only the image on the current database:** going back to `sha-6ddd6c0` on the current database is not a way out, because `sha-6ddd6c0` cannot finish a step the new engine (`sha-7b9904a`) accepted and did not complete. Do not run a rolling downgrade with `TAMMA_BRAIN_CELL_RESUME_UNCLAIMED=true`.
+
+#### Moving the cells from engine 27 to engine 28
+
+Deploy in this order:
+
+1. **Gateway first**, so `accepts_checks_absent` on steps and `checks_absent` on receipts pass through and invalid values return `400 invalid_checks_absent`. Older cells ignore unknown receipt fields and emit no `accepts_checks_absent`, so they keep working unchanged.
+2. **Whole-pool cell move** (SaaS first, then Desktop) to the engine 28 cell image. Verify steps then announce `build` or `lint` in `accepts_checks_absent` and accept `checks_absent` (`build`, `lint`, `typecheck`, up to 16 entries) for a check the project does not define (a defined check whose command is missing or cannot run is failed or a missing tool, not absent). Steps issued before the move carry no `accepts_checks_absent` and behave unchanged.
+3. **Desktop app last**, to report `checks_absent` when a step announces it.
+
+**Restore** goes back to engine 27 (`sha-7b9904a`): engine 28 bookmarks keep plain engine 27 required flags, and older cells ignore `checks_absent` and emit no `accepts_checks_absent`.
 
 **Rolling the gateway back.** Don't roll it back past the merge of #142 while a `desktop-requirements` with `untilAnswered` is in the store: a gateway from before it answers a receipt with `settled_by` with `400`, and the runs that need it cannot say what settled a question. Don't roll it back past the merge of #138 while the cells announce `nothing_to_do` (Tamma #893): roll the cells back to an image that does not announce it first. An older gateway answers such a receipt with `400`. It records nothing and the step stays open, so a Desktop with the fallback ([`DESKTOP-CLIENT.md`](DESKTOP-CLIENT.md), "What this gateway takes") sends the step again as `failed`, but one without it is stuck at the commit. `sha-4f6b6f9` and older cells do not announce it.
 
