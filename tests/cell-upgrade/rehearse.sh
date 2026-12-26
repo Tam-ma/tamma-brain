@@ -270,6 +270,7 @@ run_wrapper() {
   : > "$log_file"
   env \
     ADMIN_TOKEN="$ADMIN_TOK" \
+    RUN_ATTEMPT="${RUN_ATTEMPT:-1}" \
     SSH_BIN="${BIN_DIR}/ssh" \
     SCP_BIN="${BIN_DIR}/scp" \
     REMOTE_DEPLOY_DIR="$WORK_DIR" \
@@ -449,6 +450,7 @@ kill_pg_at() {
   rm -f "$marker"
   setsid env \
     ADMIN_TOKEN="$ADMIN_TOK" \
+    RUN_ATTEMPT="${RUN_ATTEMPT:-1}" \
     SSH_BIN="${BIN_DIR}/ssh" \
     SCP_BIN="${BIN_DIR}/scp" \
     REMOTE_DEPLOY_DIR="$WORK_DIR" \
@@ -820,9 +822,9 @@ grep -q "^POOL_MOVE_DONE action=reset_empty pool=desktop tag=${NEW_TAG}$" <<<"$e
 check_resume_env desktop-cell-1 "true"
 check_resume_env desktop-cell-2 "true"
 python3 tests/cell-upgrade/driver.py verify-empty "$GATEWAY_URL" "$KEY_DIR" "$RUNS_JSON"
-rc=0; stale_out="$(run_wrapper "$OP_EMPTY_A" reset_empty "$NEW_TAG" 0 2>&1)" || rc=$?
-if [ "$rc" -eq 0 ] || ! grep -q "superseded by a later operation; nothing done" <<<"$stale_out"; then
-  echo "::error::stale retry of reset_empty A was not refused as superseded!" >&2; exit 1
+rc=0; stale_out="$(RUN_ATTEMPT=2 run_wrapper "$OP_EMPTY_A" reset_empty "$NEW_TAG" 0 2>&1)" || rc=$?
+if [ "$rc" -eq 0 ] || ! grep -q "This job can't continue: start a new dispatch." <<<"$stale_out"; then
+  echo "::error::stale retry of reset_empty A was not refused!" >&2; exit 1
 fi
 python3 tests/cell-upgrade/driver.py verify-post-empty-survived "$GATEWAY_URL" "$KEY_DIR" "$RUNS_JSON"
 python3 tests/cell-upgrade/driver.py check-saas                 "$GATEWAY_URL" "$KEY_DIR" "$RUNS_JSON"

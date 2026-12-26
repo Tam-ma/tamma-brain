@@ -22,6 +22,7 @@ OTHER_POOL="$( [ "$POOL" = desktop ] && echo saas || echo desktop )"
 
 : "${OP_ID:?OP_ID is required}"; [[ "$OP_ID" =~ ^[A-Za-z0-9._-]+$ ]] || { echo "invalid OP_ID" >&2; exit 2; }
 IN_OP_ID="$OP_ID"
+IS_FRESH_ATTEMPT=0; if [ "${RUN_ATTEMPT:-}" = "1" ]; then IS_FRESH_ATTEMPT=1; fi
 
 # Clean up per-run staging dir (if invoked from one) on exit without touching shared files.
 STAGE_DIR="${STAGE_DIR:-}"
@@ -48,8 +49,8 @@ UNEXPECTED_RUNS_SCRIPT="${UNEXPECTED_RUNS_SCRIPT:-${COMPOSE_DIR}/unexpected-runs
 mkdir -p "$STATE_DIR" && chmod 700 "$STATE_DIR"
 LOCK_FILE="${STATE_DIR}/deploy.lock"; MOVE_FILE="${STATE_DIR}/move-${POOL}.env"
 DONE_FILE="${STATE_DIR}/done-${POOL}.env"; PIN_FILE="${STATE_DIR}/pin-${POOL}.env"
-OPS_FILE="${STATE_DIR}/ops.log"
 CELLS_FILE="${STATE_DIR}/cells-${POOL}.json"; POOL_ENV_FILE="${COMPOSE_DIR}/pool-${POOL}.env"
+CLOSE_RETRY_WAIT="${CLOSE_RETRY_WAIT:-1}"
 DETAIL_LOG="${STATE_DIR}/detail-${POOL}.log"; : >> "$DETAIL_LOG" && chmod 600 "$DETAIL_LOG"
 
 DC=(docker compose)
@@ -87,47 +88,34 @@ path, data = sys.argv[1], sys.argv[2].encode("utf-8")
 tmp = f"{path}.tmp.{os.getpid()}"
 fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
 try:
-    os.write(fd, data)
+    view = memoryview(data)
+    while view:
+        n = os.write(fd, view)
+        if n <= 0:
+            raise OSError("short write")
+        view = view[n:]
     os.fsync(fd)
-finally:
+except BaseException:
     os.close(fd)
+    try: os.unlink(tmp)
+    except OSError: pass
+    raise
+os.close(fd)
 os.replace(tmp, path)
 dfd = os.open(os.path.dirname(path) or ".", os.O_RDONLY)
-try:
-    os.fsync(dfd)
-finally:
-    os.close(dfd)
+try: os.fsync(dfd)
+finally: os.close(dfd)
 ' "$1" "$2" 2>>"$DETAIL_LOG"
 }
 
-lookup_op() {
-  if [ ! -f "$OPS_FILE" ]; then return 0; fi
-  awk -v id="$1" '$1 == id { print $2, $3, $4, $5; exit }' "$OPS_FILE" 2>/dev/null || true
-}
-
-record_op() {
-  local id="$1" st="$2" p="$3" act="$4" tag="${5:-unknown}" updated
-  updated="$(python3 -c '
-import os, sys
-path, oid, st, p, act, tag = sys.argv[1:7]
-lines = []
-if os.path.exists(path):
-    with open(path, encoding="utf-8") as fh:
-        lines = [ln.rstrip("\n") for ln in fh if ln.strip() and ln.split(" ", 1)[0] != oid]
-lines.append(f"{oid} {st} {p} {act} {tag}")
-sys.stdout.write("\n".join(lines) + "\n")
-' "$OPS_FILE" "$id" "$st" "$p" "$act" "$tag")" || fail_stop "write_ops_file" "Could not format operation ledger."
-  atomic_write "$OPS_FILE" "$updated" || fail_stop "write_ops_file" "Could not durably write operation ledger on disk."
-}
-
-OP_CLAIMED=0
-claim_op() {
-  if [ "$OP_CLAIMED" = "1" ]; then return 0; fi
-  if [ -n "${SUPERSEDED_OP:-}" ]; then
-    record_op "$SUPERSEDED_OP" "superseded" "$POOL" "${SUPERSEDED_ACTION:-unknown}" "${SUPERSEDED_TAG:-unknown}"
-  fi
-  record_op "$IN_OP_ID" "active" "$POOL" "$MOVE_ACTION" "${NEW_IMAGE##*:}"
-  OP_CLAIMED=1
+load_state_file() {
+  local f="$1"
+  OP_ID="" MOVE_ACTION="" OLD_IMAGE="" NEW_IMAGE="" OLD_RESUME="" NEW_RESUME="" BACKUP_FILE="" BACKUP_SHA256="" PHASE="" DB_STATE="" CLOSED_AT=""
+  [ -r "$f" ] && bash -n "$f" 2>/dev/null && grep -q '^CLOSED_AT=' "$f" 2>/dev/null || return 1
+  # shellcheck disable=SC1090
+  . "$f" 2>/dev/null || return 1
+  [[ "${OP_ID:-}" =~ ^[A-Za-z0-9._-]+$ ]] && [[ "${MOVE_ACTION:-}" =~ ^(upgrade|restore|reset_empty)$ ]] \
+    && [ -n "${OLD_IMAGE:-}" ] && [ -n "${NEW_IMAGE:-}" ]
 }
 
 write_move_file() {
@@ -186,6 +174,35 @@ else:
   else rm -f "${CELLS_FILE}.tmp.$$"; fi
 }
 
+detect_pool_state() {
+  local raw st
+  raw="$(admin_req GET /v1/admin/cells)" || { POOL_STATE="unknown"; return 0; }
+  st="$(printf '%s' "$raw" | POOL="$POOL" C1="$CELL1" C2="$CELL2" python3 -c '
+import json, os, sys
+pool, c1, c2 = os.environ["POOL"], os.environ["C1"], os.environ["C2"]
+cs = {c["cell_id"]: c.get("status") for c in json.load(sys.stdin).get("cells", []) if c.get("pool") == pool}
+if set(cs) == {c1, c2} and all(v == "active" for v in cs.values()): print("open")
+elif set(cs) == {c1, c2} and all(v == "offline" for v in cs.values()): print("closed")
+else: print("unknown")
+' 2>>"$DETAIL_LOG" || echo unknown)"
+  POOL_STATE="${st:-unknown}"
+}
+
+close_pool() {
+  local first="${1:-$CELL1}" second c try
+  second="$( [ "$first" = "$CELL1" ] && echo "$CELL2" || echo "$CELL1" )"
+  POOL_STATE="unknown"
+  for c in "$first" "$second"; do
+    for try in 1 2 3; do
+      if admin_req POST /v1/admin/cells/offline "{\"cell_id\":\"${c}\"}" >/dev/null; then break; fi
+      if [ "$try" -lt 3 ] && [ "$CLOSE_RETRY_WAIT" -gt 0 ]; then sleep "$CLOSE_RETRY_WAIT"; fi
+    done
+    if [ "$c" = "$first" ]; then test_hook "after_one_offline"; fi
+  done
+  if gateway_cells "offline"; then POOL_STATE="closed"; return 0; fi
+  POOL_STATE="unknown"; return 1
+}
+
 verify_backup() {
   [ -n "$2" ] && [ -f "$2" ] && [ -n "$3" ] && [ "$(sha256sum "$2" | cut -d' ' -f1)" = "$3" ] \
     && gunzip -c "$2" 2>>"$DETAIL_LOG" 9>&- | docker exec -i "$1" pg_restore -f /dev/null >/dev/null 2>>"$DETAIL_LOG" 9>&-
@@ -231,52 +248,32 @@ check_cell_live() {
   [ "$got_id" = "$WANT_IMG_ID" ] && check_cell_healthy "$svc"
 }
 
-# Step 1: take single server-wide deploy lock, validate args / op-id ledger / idempotent done, install staged files.
+# Step 1: take single server-wide deploy lock, validate args & retry rule, install staged files.
 if [ "$ACTION" = "restore" ] && [ -n "${TARGET_IMAGE:-}" ]; then echo "::error::Do not pass an image tag for restore." >&2; exit 2; fi
 if [ "$ACTION" != "restore" ] && [ -z "${TARGET_IMAGE:-}" ]; then echo "::error::TARGET_IMAGE is required for ${ACTION}." >&2; exit 2; fi
 exec 9>"$LOCK_FILE"
 flock -n 9 || { echo "::error title=Deploy locked::Another deploy or cell move is already running; try again afterwards." >&2; exit 1; }
 
-fail_superseded() {
-  if [ -f "$MOVE_FILE" ]; then POOL_STATE="unknown"; fi
-  fail_stop "op_superseded" "Operation id ${IN_OP_ID} was superseded by a later operation; nothing done."
+refuse_retry() {
+  detect_pool_state
+  fail_stop "retry_refused" "This job can't continue: start a new dispatch. Pool '${POOL}' is ${POOL_STATE}."
 }
 
-PREV_OP_STATE="" PREV_OP_POOL=""
-read -r PREV_OP_STATE PREV_OP_POOL _ _ <<<"$(lookup_op "$IN_OP_ID")"
-if [ -n "$PREV_OP_STATE" ]; then
-  if [ "$PREV_OP_STATE" = "done" ]; then
-    if [ ! -f "$MOVE_FILE" ] && [ -f "$DONE_FILE" ]; then
-      OP_ID="" MOVE_ACTION="" NEW_IMAGE=""
-      # shellcheck disable=SC1090
-      . "$DONE_FILE"
-      if [ "$OP_ID" = "$IN_OP_ID" ] && [ "$PREV_OP_POOL" = "$POOL" ]; then
-        [ "$MOVE_ACTION" = "$ACTION" ] || fail_stop "op_id_conflict" "Operation id already finished for ${MOVE_ACTION}."
-        printf 'POOL_MOVE_DONE action=%s pool=%s tag=%s\n' "$MOVE_ACTION" "$POOL" "${NEW_IMAGE##*:}"; exit 0
-      fi
-    fi
-    fail_superseded
-  elif [ "$PREV_OP_STATE" = "superseded" ]; then
-    fail_superseded
-  elif [ "$PREV_OP_STATE" = "active" ]; then
-    cur_owner=""
-    # shellcheck disable=SC1090
-    if [ -f "$MOVE_FILE" ]; then cur_owner="$(. "$MOVE_FILE" && printf '%s' "${OP_ID:-}")"; fi
-    if [ "$PREV_OP_POOL" != "$POOL" ] || [ "$cur_owner" != "$IN_OP_ID" ]; then
-      fail_superseded
-    fi
-  else
-    fail_superseded
-  fi
-elif [ ! -f "$MOVE_FILE" ] && [ -f "$DONE_FILE" ]; then
-  OP_ID="" MOVE_ACTION="" NEW_IMAGE=""
-  # shellcheck disable=SC1090
-  . "$DONE_FILE"
-  if [ "$OP_ID" = "$IN_OP_ID" ]; then
+if [ "$IS_FRESH_ATTEMPT" -eq 0 ]; then
+  if [ -f "$MOVE_FILE" ]; then
+    load_state_file "$MOVE_FILE" && [ "$OP_ID" = "$IN_OP_ID" ] || refuse_retry
+  elif [ -f "$DONE_FILE" ]; then
+    load_state_file "$DONE_FILE" && [ "$OP_ID" = "$IN_OP_ID" ] || refuse_retry
     [ "$MOVE_ACTION" = "$ACTION" ] || fail_stop "op_id_conflict" "Operation id already finished for ${MOVE_ACTION}."
     printf 'POOL_MOVE_DONE action=%s pool=%s tag=%s\n' "$MOVE_ACTION" "$POOL" "${NEW_IMAGE##*:}"; exit 0
+  else
+    refuse_retry
   fi
+elif [ ! -f "$MOVE_FILE" ] && [ -f "$DONE_FILE" ] && load_state_file "$DONE_FILE" && [ "$OP_ID" = "$IN_OP_ID" ]; then
+  [ "$MOVE_ACTION" = "$ACTION" ] || fail_stop "op_id_conflict" "Operation id already finished for ${MOVE_ACTION}."
+  printf 'POOL_MOVE_DONE action=%s pool=%s tag=%s\n' "$MOVE_ACTION" "$POOL" "${NEW_IMAGE##*:}"; exit 0
 fi
+
 if [ -n "$STAGE_DIR" ] && [ -d "$STAGE_DIR" ]; then
   for sf in docker-compose.cells.yml stuck-runs.sh unexpected-runs.sh; do
     if [ -f "${STAGE_DIR}/${sf}" ]; then
@@ -284,15 +281,11 @@ if [ -n "$STAGE_DIR" ] && [ -d "$STAGE_DIR" ]; then
     fi
   done
 fi
-FRESH_MOVE=0 SUPERSEDED_OP="" SUPERSEDED_ACTION="" SUPERSEDED_TAG=""
+FRESH_MOVE=0
 OP_ID="$IN_OP_ID" MOVE_ACTION="" OLD_IMAGE="" NEW_IMAGE="" OLD_RESUME="" NEW_RESUME="" BACKUP_FILE="" BACKUP_SHA256="" PHASE="" DB_STATE="" CLOSED_AT=""
 if [ -f "$MOVE_FILE" ]; then
   POOL_STATE="unknown"
-  # shellcheck disable=SC1090
-  . "$MOVE_FILE"
-  if [ -n "${OP_ID:-}" ] && [ "$OP_ID" != "$IN_OP_ID" ]; then
-    SUPERSEDED_OP="$OP_ID"; SUPERSEDED_ACTION="${MOVE_ACTION:-unknown}"; SUPERSEDED_TAG="${NEW_IMAGE##*:}"
-  fi
+  load_state_file "$MOVE_FILE" || { detect_pool_state; fail_stop "move_file_unreadable" "Move file for ${POOL} is unreadable; inspect host state before dispatching again. Pool '${POOL}' is ${POOL_STATE}."; }
   OP_ID="$IN_OP_ID"
   if [ "$PHASE" = "reopening" ] || [ "$PHASE" = "fix_forward" ]; then
     if [ "$PHASE" = "reopening" ] && [ "$ACTION" = "$MOVE_ACTION" ] && { [ "$ACTION" = "restore" ] || [ "$TARGET_IMAGE" = "$NEW_IMAGE" ]; }; then
@@ -325,9 +318,8 @@ if [ -f "$MOVE_FILE" ]; then
 else
   FRESH_MOVE=1
   if [ "$ACTION" = "restore" ]; then
-    [ -f "$DONE_FILE" ] || fail_stop "restore_no_backup" "No finished move file found for ${POOL}; cannot restore."
-    # shellcheck disable=SC1090
-    . "$DONE_FILE"; OP_ID="$IN_OP_ID"; PHASE=""; DB_STATE=""; CLOSED_AT=""
+    load_state_file "$DONE_FILE" || fail_stop "restore_no_backup" "No readable finished move file found for ${POOL}; cannot restore."
+    OP_ID="$IN_OP_ID"; PHASE=""; DB_STATE=""; CLOSED_AT=""
     [ -n "$BACKUP_FILE" ] && [ -n "$BACKUP_SHA256" ] && [ -n "$OLD_IMAGE" ] || fail_stop "restore_no_backup" "Done file has no saved backup."
     MOVE_ACTION="restore"; NEW_IMAGE="$OLD_IMAGE"; NEW_RESUME="$OLD_RESUME"
   else
@@ -364,16 +356,11 @@ if [ "$PHASE" != "reopening" ]; then
     check_space "$DB_CID" || fail_stop "preflight_disk" "Not enough free space (need >= 3x DB size and >= ${MIN_FREE_MIB} MiB at backup dir and DB volume)."
     if [ -n "$BACKUP_FILE" ]; then verify_backup "$DB_CID" "$BACKUP_FILE" "$BACKUP_SHA256" || fail_stop "preflight_backup" "Saved backup failed verification."; fi
   fi
-  claim_op
   write_move_file
 
-  # Step 2: set both cells offline directly and read back.
-  echo ">>> [${POOL}] Closing pool in gateway"; POOL_STATE="unknown"
-  admin_req POST /v1/admin/cells/offline "{\"cell_id\":\"${CELL1}\"}" >/dev/null || fail_stop "close_pool" "Could not mark ${CELL1} offline."
-  test_hook "after_one_offline"
-  admin_req POST /v1/admin/cells/offline "{\"cell_id\":\"${CELL2}\"}" >/dev/null || fail_stop "close_pool" "Could not mark ${CELL2} offline."
-  gateway_cells "offline" || fail_stop "verify_closed" "Gateway readback did not confirm both ${POOL} cells are offline."
-  POOL_STATE="closed"
+  # Step 2: set both cells offline directly (retrying up to 3x each) and read back.
+  echo ">>> [${POOL}] Closing pool in gateway"
+  close_pool "$CELL1" || fail_stop "close_pool" "Could not confirm both ${POOL} cells are offline."
   if [ -z "$CLOSED_AT" ] || [ "$PHASE" = "fix_forward" ]; then CLOSED_AT="$(date +%s)"; write_move_file; fi
   t0=$SECONDS
   if [ "$DRAIN_WAIT" -gt 0 ] && [ -n "$("${DC[@]}" ps -q --status running "$CELL1" "$CELL2" 2>/dev/null)" ]; then sleep "$DRAIN_WAIT"; fi
@@ -403,8 +390,9 @@ if [ "$PHASE" != "reopening" ]; then
   t_stop=$((SECONDS - t0))
 else
   [ -f "$CELLS_FILE" ] || fail_stop "preflight_gateway" "Saved registrations missing during reopening."
-  claim_op
   write_move_file
+  echo ">>> [${POOL}] Ensuring pool is closed before retrying reopening"
+  close_pool "$CELL1" || fail_stop "close_pool" "Could not confirm both ${POOL} cells are offline before retrying reopening."
 fi
 
 if [ -z "$PHASE" ]; then
@@ -541,34 +529,32 @@ fi
 if [ "$PHASE" != "reopening" ]; then PHASE="reopening"; write_move_file; fi
 
 t0=$SECONDS
-echo ">>> [${POOL}] Reopening pool in gateway"; POOL_STATE="unknown"; reopen_failed=0; reg_idx=0
+echo ">>> [${POOL}] Reopening pool in gateway"; POOL_STATE="unknown"; reopen_failed=0; failed_cell="$CELL1"; reg_idx=0
 while IFS= read -r payload; do
   if [ -z "$payload" ]; then continue; fi
-  if ! admin_req POST /v1/admin/cells/register "$payload" >/dev/null; then reopen_failed=1; break; fi
-  reg_idx=$((reg_idx + 1)); if [ "$reg_idx" -eq 1 ]; then test_hook "after_one_registered"; fi
+  reg_idx=$((reg_idx + 1)); cur_cell="$( [ "$reg_idx" -eq 1 ] && echo "$CELL1" || echo "$CELL2" )"
+  if ! admin_req POST /v1/admin/cells/register "$payload" >/dev/null; then reopen_failed=1; failed_cell="$cur_cell"; break; fi
+  if [ "$reg_idx" -eq 1 ]; then test_hook "after_one_registered"; fi
 done < <(python3 -c 'import json,sys; [print(json.dumps(c)) for c in json.load(open(sys.argv[1]))]' "$CELLS_FILE")
 [ "$reopen_failed" -eq 0 ] && gateway_cells "active" || reopen_failed=1
 
 if [ "$reopen_failed" -ne 0 ]; then
-  closed_back=1
-  for c in "$CELL1" "$CELL2"; do admin_req POST /v1/admin/cells/offline "{\"cell_id\":\"${c}\"}" >/dev/null || closed_back=0; done
-  if [ "$closed_back" -eq 1 ] && gateway_cells "offline"; then POOL_STATE="closed"; fail_stop "reopen" "Reopening ${POOL} failed; closed both cells again. Re-run ${ACTION}."; fi
-  POOL_STATE="unknown"; fail_stop "reopen" "Reopening ${POOL} failed and closing back could not be confirmed. Inspect gateway and re-run ${ACTION}."
+  if close_pool "$failed_cell"; then fail_stop "reopen" "Reopening ${POOL} failed; closed both cells again. Re-run ${ACTION}."; fi
+  fail_stop "reopen" "Reopening ${POOL} failed and closing back could not be confirmed. Inspect gateway and re-run ${ACTION}."
 fi
-if ! check_cell_live "$CELL1" || ! check_cell_live "$CELL2"; then
-  closed_back=1
-  for c in "$CELL1" "$CELL2"; do admin_req POST /v1/admin/cells/offline "{\"cell_id\":\"${c}\"}" >/dev/null || closed_back=0; done
-  if [ "$closed_back" -eq 1 ] && gateway_cells "offline"; then POOL_STATE="closed"; fail_stop "post_reopen_health" "One or both ${POOL} cells failed the live health check right after reopening; closed both cells again. Re-run ${ACTION} or fix forward."; fi
-  POOL_STATE="unknown"; fail_stop "post_reopen_health" "One or both ${POOL} cells failed the live health check right after reopening and closing back could not be confirmed. Inspect gateway and re-run ${ACTION}."
+sick_cell=""
+if ! check_cell_live "$CELL1"; then sick_cell="$CELL1"; elif ! check_cell_live "$CELL2"; then sick_cell="$CELL2"; fi
+if [ -n "$sick_cell" ]; then
+  if close_pool "$sick_cell"; then fail_stop "post_reopen_health" "One or both ${POOL} cells failed the live health check right after reopening; closed both cells again. Re-run ${ACTION} or fix forward."; fi
+  fail_stop "post_reopen_health" "One or both ${POOL} cells failed the live health check right after reopening and closing back could not be confirmed. Inspect gateway and re-run ${ACTION}."
 fi
 t_reopen=$((SECONDS - t0))
 POOL_STATE="reopened"; closed_s=$(( $(date +%s) - ${CLOSED_AT:-$(date +%s)} )); if [ "$closed_s" -lt 0 ]; then closed_s=0; fi
 echo ">>> [${POOL}] pool closed duration (${MOVE_ACTION}): ${closed_s}s (drain=${t_drain}s stop=${t_stop}s backup=${t_backup}s check=${t_check}s db=${t_db}s start_health=${t_start}s stuck=${t_stuck}s reopen=${t_reopen}s); the gateway holds requests up to 45s while closed unless waiter limits are reached"
 if [ "$closed_s" -gt "$CLOSED_WARN_SECONDS" ]; then echo "::warning title=Pool ${POOL} closed duration::Pool ${POOL} was closed for ${closed_s}s (threshold ${CLOSED_WARN_SECONDS}s)."; fi
 
-# Step 8: rename move file to done file in one step, record op done, prune old backups (keep 2), print final line.
+# Step 8: rename move file to done file in one step, prune old backups (keep 2), print final line.
 mv "$MOVE_FILE" "$DONE_FILE" || fail_stop "finish_move" "Could not rename move file to done file."
-record_op "$IN_OP_ID" "done" "$POOL" "$MOVE_ACTION" "$TAG"
 kept=0
 while IFS= read -r f; do
   if [ -z "$f" ]; then continue; fi
