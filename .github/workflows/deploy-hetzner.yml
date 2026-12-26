@@ -951,6 +951,7 @@ jobs:
           UNEXPECTED_RUNS_PER_POOL="${UNEXPECTED_RUNS_PER_POOL%s}"
           [[ "$UNEXPECTED_RUNS_PER_POOL" =~ ^[1-9][0-9]{0,2}$ ]] || UNEXPECTED_RUNS_PER_POOL=20
           report_deadline=$(( SECONDS + UNEXPECTED_RUNS_BUDGET ))
+          unexp_err="$(mktemp)"
           for pool in desktop saas; do
             if [[ " ${CELLS} " != *"=${pool}"* ]]; then
               echo "unexpected runs (non-brain): $pool unknown"
@@ -983,7 +984,7 @@ jobs:
             out=""
             out="$(timeout --kill-after=5s "${pool_to}s" ssh -o ConnectTimeout="${ssh_ct}" "${SSH_OPTS[@]}" "$TARGET" \
               "left=\$(( ${expires_at} - \$(date +%s) - 2 )); if [ \$left -gt ${remote_to} ]; then left=${remote_to}; fi; [ \$left -ge 1 ] || exit 75; inner=1; if [ \$left -gt 3 ]; then inner=\$(( left - 2 )); fi; exec timeout --kill-after=2s \${left}s bash -c 'cd /opt/tamma-brain/deploy && mkdir -p /opt/tamma-brain/upgrade-state && chmod 700 /opt/tamma-brain/upgrade-state && exec 9>/opt/tamma-brain/upgrade-state/deploy.lock && flock -n 9 || exit 75; [ ! -e \"/opt/tamma-brain/upgrade-state/move-\$1.env\" ] || exit 75; UNEXPECTED_RUNS_TIMEOUT=\"\$2\" bash -s -- docker-compose.cells.yml \"\$1\" 9>&-' _ '$pool' \${inner}s" \
-              < deploy/hetzner/unexpected-runs.sh 2>/dev/null)" || rc=$?
+              < deploy/hetzner/unexpected-runs.sh 2>"$unexp_err")" || rc=$?
             POOL="$pool" SSH_RC="$rc" UNEXP_OUT="$out" UNEXP_SRC="deploy/hetzner/unexpected-runs.sh" python3 - <<'PY' || {
           import os, re, sys
 
@@ -1084,7 +1085,10 @@ jobs:
               echo "unexpected runs (non-brain): $pool unknown"
               echo "unexpected runs (disabled-brain): $pool unknown"
             }
+            # Why it is unknown: only one of the script's fixed lines, nothing else from stderr.
+            grep -m1 -xE 'unexpected runs reason: (relay|database|flow list missing|flow list unreadable|runs query)' "$unexp_err" || true
           done
+          rm -f "$unexp_err"
           } || true
 
           # Which `timeout` the host has, and that it ends a command as the reports above

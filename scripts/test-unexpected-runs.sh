@@ -463,6 +463,14 @@ case "${WF_SSH_MODE}" in
     echo "FATAL: unexpected rubbish output with private-name"
     exit 0
     ;;
+  unknown-reason)
+    cat >/dev/null
+    echo "Warning: private-name on the host" >&2
+    echo "unexpected runs reason: relay" >&2
+    echo "unexpected runs (non-brain): ${pool} unknown"
+    echo "unexpected runs (disabled-brain): ${pool} unknown"
+    exit 1
+    ;;
   mixed-rubbish)
     cat >/dev/null
     echo "unexpected runs (non-brain): ${pool} none"
@@ -534,6 +542,8 @@ run_wf_case "budget exhausted skips remaining pool -> unknown" real-script "$UNK
 if [ -s "$stub/wf-ssh-pools" ]; then
   fail "[wf] exhausted budget still called ssh!"
 fi
+REASON_BOTH="$(for p in desktop saas; do printf 'unexpected runs (non-brain): %s unknown\nunexpected runs (disabled-brain): %s unknown\nunexpected runs reason: relay\n' "$p" "$p"; done)"
+run_wf_case "unknown says why, with the fixed line only" unknown-reason "$REASON_BOTH"
 run_wf_case "script/ssh crashes (empty output) -> unknown" crash-empty "$UNKNOWN_BOTH"
 run_wf_case "script crashes halfway (missing 2nd verdict) -> unknown" crash-partial "$UNKNOWN_BOTH"
 run_wf_case "script/ssh hangs -> killed by timeout, prints unknown" hang "$UNKNOWN_BOTH"

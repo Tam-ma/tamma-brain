@@ -139,9 +139,10 @@ UNION ALL
 SELECT '\''END|OK'\'';'
 runs_raw="$(ask_db "$runs_sql")" || emit unknown unknown "runs query"
 
-# 3. Validate index + classify unfinished DefinitionIds strictly in Python.
-verdicts="$(
-  INDEX_RAW="$index_raw" RUNS_RAW="$runs_raw" CHANNEL="$channel" python3 - <<'PY' 2>/dev/null
+# 3. Validate index + classify unfinished DefinitionIds strictly in Python. The index and
+#    the runs go in on stdin with a NUL between them: Linux takes no single argument or
+#    environment value over 128 KiB, and the production index is larger.
+classify="$(cat <<'PY'
 import base64, json, os, sys
 
 # Fixed allowlist of definition IDs that are already public:
@@ -284,8 +285,9 @@ def fmt_defs(items):
         cleaned = cleaned[:20] + ["<more>"]
     return ",".join(cleaned)
 
+index_raw, _, runs_raw = sys.stdin.buffer.read().decode("utf-8", "replace").partition("\0")
 try:
-    env = json.loads(os.environ["INDEX_RAW"])
+    env = json.loads(index_raw)
     if not isinstance(env, dict) or env.get("schema") != "tamma.signed-flow-index.v1":
         raise ValueError("bad envelope")
     b64 = env.get("payload")
@@ -315,8 +317,7 @@ except Exception:
     print("unknown|unknown|flow list unreadable||")
     sys.exit(0)
 
-raw = os.environ["RUNS_RAW"]
-lines = [ln.rstrip("\r") for ln in raw.splitlines() if ln.strip() != ""]
+lines = [ln.rstrip("\r") for ln in runs_raw.splitlines() if ln.strip() != ""]
 if not lines:
     print("unknown|unknown|runs query||")
     sys.exit(0)
@@ -348,7 +349,9 @@ db = "some" if disabled_defs else ("unknown" if unreadable else "none")
 reason = "runs query" if (nb == "unknown" or db == "unknown") else ""
 print(f"{nb}|{db}|{reason}|{fmt_defs(non_brain_defs)}|{fmt_defs(disabled_defs)}")
 PY
-)" || emit unknown unknown "runs query"
+)"
+verdicts="$(printf '%s\0%s' "$index_raw" "$runs_raw" | CHANNEL="$channel" python3 -c "$classify" 2>/dev/null 9>&-)" \
+  || emit unknown unknown "runs query"
 
 IFS='|' read -r nb_v db_v reason_v nb_defs db_defs <<<"$verdicts"
 if [[ ! "$nb_v" =~ ^(none|some|unknown)$ ]] || [[ ! "$db_v" =~ ^(none|some|unknown)$ ]]; then
