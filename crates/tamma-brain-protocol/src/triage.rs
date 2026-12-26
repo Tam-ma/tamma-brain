@@ -423,6 +423,14 @@ pub fn answers_stay_local(workflow_id: &str) -> bool {
 /// the cell a direction document exists on the computer (Tamma #918).
 const DIRECTION_DOCUMENT_HASH_PREFIX: &str = "direction document sha256:";
 
+/// Whether `answer` is an exact `direction document sha256:<64 lowercase hex>`
+/// marker (no extra whitespace, no different case, no surrounding text).
+pub fn is_direction_document_hash(answer: &str) -> bool {
+    answer
+        .strip_prefix(DIRECTION_DOCUMENT_HASH_PREFIX)
+        .is_some_and(crate::is_sha256_hex)
+}
+
 /// Whether `answer` on a `respond` for `workflow_id` and `choice` may cross to
 /// the cell or engine.
 ///
@@ -436,9 +444,7 @@ pub fn answer_may_cross(workflow_id: &str, choice: Option<&str>, answer: &str) -
     }
     workflow_id == DESKTOP_DEBUG_WORKFLOW_ID
         && choice == Some("retry")
-        && answer
-            .strip_prefix(DIRECTION_DOCUMENT_HASH_PREFIX)
-            .is_some_and(crate::is_sha256_hex)
+        && is_direction_document_hash(answer)
 }
 
 /// Workflow whose receipts may carry `coding` (Tamma #628). It runs as a

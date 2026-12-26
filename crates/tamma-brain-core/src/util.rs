@@ -70,6 +70,57 @@ pub fn is_hex_sha256(s: &str) -> bool {
     s.len() == 64 && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
 
+const DIRECTION_DOCUMENT_MARKER: &str = "direction document";
+
+/// Refuses a malformed automatic direction marker on the raw answer before
+/// filtering, sanitising, or calling the cell (Tamma #918).
+///
+/// Applies only when:
+/// - `workflow_id` is `desktop-debug` or `desktop-coding`,
+/// - `choice` is `"retry"`,
+/// - `answered_by` is not `Some(AnsweredBy::User)`,
+/// - `raw_answer`, after [`sanitize_text`] and trimming, starts with
+///   `"direction document"` (ASCII case-insensitive), and
+/// - `raw_answer` itself is not an exact
+///   `direction document sha256:<64 lowercase hex>` marker.
+///
+/// Never puts the answer in the error or logs.
+pub fn check_direction_answer(
+    workflow_id: &str,
+    choice: Option<&str>,
+    answered_by: Option<tamma_brain_protocol::AnsweredBy>,
+    raw_answer: Option<&str>,
+) -> crate::CoreResult<()> {
+    use tamma_brain_protocol::{
+        triage::{
+            is_direction_document_hash, DESKTOP_CODING_WORKFLOW_ID, DESKTOP_DEBUG_WORKFLOW_ID,
+        },
+        AnsweredBy, CELL_ERROR_INVALID_DIRECTION_ANSWER,
+    };
+    let Some(raw) = raw_answer else {
+        return Ok(());
+    };
+    if !matches!(
+        workflow_id,
+        DESKTOP_DEBUG_WORKFLOW_ID | DESKTOP_CODING_WORKFLOW_ID
+    ) || choice != Some("retry")
+        || answered_by == Some(AnsweredBy::User)
+    {
+        return Ok(());
+    }
+    let cleaned = sanitize_text(raw, tamma_brain_protocol::limits::MAX_ANSWER_CHARS);
+    let trimmed = cleaned.trim();
+    let looks_like_marker = trimmed
+        .get(..DIRECTION_DOCUMENT_MARKER.len())
+        .is_some_and(|p| p.eq_ignore_ascii_case(DIRECTION_DOCUMENT_MARKER));
+    if looks_like_marker && !is_direction_document_hash(raw) {
+        return Err(crate::CoreError::BadRequest(
+            CELL_ERROR_INVALID_DIRECTION_ANSWER.into(),
+        ));
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -112,6 +163,69 @@ mod tests {
                 tamma_brain_protocol::erasure_log::is_valid_id(s),
                 "{s:?}"
             );
+        }
+    }
+
+    #[test]
+    fn direction_answer_validation() {
+        use tamma_brain_protocol::{
+            triage::{DESKTOP_CODING_WORKFLOW_ID, DESKTOP_DEBUG_WORKFLOW_ID},
+            AnsweredBy, CELL_ERROR_INVALID_DIRECTION_ANSWER,
+        };
+        let hex64 = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+        let exact = format!("direction document sha256:{hex64}");
+        let malformed = [
+            format!("direction document sha256:{}", hex64.to_ascii_uppercase()),
+            format!("Direction Document sha256:{hex64}"),
+            format!("direction document sha256:{hex64} extra"),
+            format!("direction document sha256:{hex64}\r"),
+            format!("direction\u{200B} document sha256:{hex64}"),
+            format!("direction document sha256:{hex64}\u{200B}"),
+            format!("\u{FEFF} direction document sha256:{hex64}"),
+            format!("direction document sha256:{}", &hex64[..63]),
+        ];
+
+        for wf in [DESKTOP_DEBUG_WORKFLOW_ID, DESKTOP_CODING_WORKFLOW_ID] {
+            for by in [Some(AnsweredBy::Auto), None] {
+                assert!(check_direction_answer(wf, Some("retry"), by, Some(&exact)).is_ok());
+                assert!(check_direction_answer(wf, Some("retry"), by, None).is_ok());
+                assert!(check_direction_answer(wf, Some("retry"), by, Some("")).is_ok());
+                assert!(check_direction_answer(wf, Some("retry"), by, Some("plain note")).is_ok());
+                for bad in &malformed {
+                    let err = check_direction_answer(wf, Some("retry"), by, Some(bad))
+                        .expect_err("malformed direction marker must fail");
+                    assert_eq!(
+                        err,
+                        crate::CoreError::BadRequest(CELL_ERROR_INVALID_DIRECTION_ANSWER.into())
+                    );
+                    assert!(check_direction_answer(wf, Some("abort"), by, Some(bad)).is_ok());
+                }
+            }
+            for bad in &malformed {
+                assert!(check_direction_answer(
+                    wf,
+                    Some("retry"),
+                    Some(AnsweredBy::User),
+                    Some(bad)
+                )
+                .is_ok());
+            }
+        }
+        for bad in &malformed {
+            assert!(check_direction_answer(
+                "desktop-issue-cycle",
+                Some("retry"),
+                Some(AnsweredBy::Auto),
+                Some(bad),
+            )
+            .is_ok());
+            assert!(check_direction_answer(
+                "desktop-requirements",
+                Some("retry"),
+                Some(AnsweredBy::Auto),
+                Some(bad),
+            )
+            .is_ok());
         }
     }
 }

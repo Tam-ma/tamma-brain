@@ -24,7 +24,10 @@ use tamma_brain_core::{
         CellCursor, CompactIssue, PendingWait, RunClaims, FLAG_AWAITING_HUMAN, FLAG_COMPLETED,
         FLAG_ESCALATED, FLAG_HALTED, FLAG_PROTOCOL_V2, FLAG_TERMINAL, MAX_PENDING_CHILDREN,
     },
-    util::{ct_eq, is_hex_sha256, is_valid_id, sanitize_line, sanitize_text, sha256},
+    util::{
+        check_direction_answer, ct_eq, is_hex_sha256, is_valid_id, sanitize_line, sanitize_text,
+        sha256,
+    },
     CoreError, CoreResult,
 };
 use tamma_brain_protocol::{
@@ -4020,6 +4023,14 @@ impl ElsaCellBackend {
             }
             (Some(w.to_string()), choice.map(str::to_string), false)
         };
+        // Checked on the raw answer before filtering, sanitising, or calling
+        // the cell (Tamma #918).
+        check_direction_answer(
+            &claims.workflow_id,
+            choice.as_deref(),
+            req.answered_by,
+            req.answer.as_deref(),
+        )?;
         let (cell, cursor) = self.pinned_cell(&claims)?;
         let next_step_seq = claims
             .step_seq

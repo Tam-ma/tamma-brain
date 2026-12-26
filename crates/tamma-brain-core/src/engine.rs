@@ -37,7 +37,10 @@ use crate::{
         FLAG_ESCALATED, FLAG_HALTED, FLAG_NOT_DELIVERED, FLAG_PROTOCOL_V2, FLAG_TERMINAL,
         MAX_TOKEN_CHARS, MAX_TOKEN_USER_ENTRIES,
     },
-    util::{ct_eq, is_hex_sha256, is_valid_id, sanitize_line, sanitize_text, sha256},
+    util::{
+        check_direction_answer, ct_eq, is_hex_sha256, is_valid_id, sanitize_line, sanitize_text,
+        sha256,
+    },
     watermark::Watermarker,
     CoreError, CoreResult,
 };
@@ -1327,6 +1330,12 @@ impl Engine {
             {
                 return Err(bad(tamma_brain_protocol::CELL_ERROR_APPROVAL_REQUIRES_USER));
             }
+            check_direction_answer(
+                &claims.workflow_id,
+                Some(choice),
+                req.answered_by,
+                req.answer.as_deref(),
+            )?;
             // An automatic retry / resume at a wait not raised because a
             // limit is spent keeps the stage's retry count (#125): it adds to
             // it as a failed attempt does, and gets an attempt only while the
