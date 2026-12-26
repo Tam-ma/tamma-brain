@@ -99,11 +99,11 @@ jobs:
       contents: read
       packages: read
     runs-on: ubuntu-latest
-    # Normal deploy: 80m, above the sum of bounded pull/up/roll/check steps:
-    #   cloudflared pull+up (310s+130s) + shared/DB/gw pull (610s) + cells pull (610s)
+    # Normal deploy: 95m, above the bounded lock wait (15m = 900s) plus pull/up/roll/check steps:
+    #   lock wait (900s) + cloudflared pull+up (310s+130s) + shared/DB/gw pull (610s) + cells pull (610s)
     #   + flow-store up x2 (380s) + shared/DB/gw up (610s) + roll-cells (900s)
     #   + gateway remove-orphans up (610s) + flow-store rm x2 (140s) + readyz/checks (~120s)
-    #   = ~4420s (~73.7m) + checkout/SSH margin -> 80m.
+    #   = ~5320s (~88.7m) + checkout/SSH margin -> 95m.
     # Whole-pool move/restore/reset_empty: 180m, above the complete worst-case sum of all
     # bounded steps (including +10s timeout -k grace, two checksum passes per dump, repeated
     # space checks, history reads, foreign backup checks, second stopped check, repeated
@@ -113,7 +113,7 @@ jobs:
     #     + second stopped/post-stop checks 390s + settings/move writes 80s)
     #   + go-back 2604s (re-stop 130s + checks 600s + up 310s + wait_ready 400s + open/live/fallback/report 1164s)
     #   = 9892s (~164.9m) <= RUN_DEADLINE_SECONDS=10200s (170m) + 10m checkout/SSH/upload margin -> 180m.
-    timeout-minutes: ${{ inputs.pool_upgrade_action != '' && 180 || 80 }}
+    timeout-minutes: ${{ inputs.pool_upgrade_action != '' && 180 || 95 }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
@@ -445,9 +445,11 @@ jobs:
             exit "$UPGRADE_STATUS"
           fi
 
-          # Check the single server-wide deploy lock early before staging or relay work.
-          ssh "${SSH_OPTS[@]}" "$TARGET" 'mkdir -p /opt/tamma-brain/upgrade-state && chmod 700 /opt/tamma-brain/upgrade-state && exec 9>/opt/tamma-brain/upgrade-state/deploy.lock && flock -n 9' \
-            || { echo "::error title=Cell move in progress::a cell move is running, start this deploy again afterwards"; exit 1; }
+          # Wait up to 15 minutes (shared budget across early check and REMOTE_DEPLOY) for
+          # deploy.lock so a normal deploy rides out a nightly backup instead of failing immediately.
+          DEPLOY_LOCK_DEADLINE=$(( $(date +%s) + 900 ))
+          ssh "${SSH_OPTS[@]}" "$TARGET" 'mkdir -p /opt/tamma-brain/upgrade-state && chmod 700 /opt/tamma-brain/upgrade-state && exec 9>/opt/tamma-brain/upgrade-state/deploy.lock && flock -w 900 9' \
+            || { echo "::error title=Deploy locked::Another deploy, backup, or cell move is still running after waiting up to 15 minutes; start this deploy again afterwards."; exit 1; }
 
           # Upload ALL deploy files to a per-run staging folder; copied into
           # /opt/tamma-brain/deploy only AFTER deploy.lock is held inside REMOTE_DEPLOY.
@@ -614,13 +616,13 @@ jobs:
           fi
 
           # Pull, roll out, and verify /readyz locally over loopback.
-          # Takes the single server-wide deploy lock (non-blocking) BEFORE reading or
-          # writing shared deploy state; if a whole-pool move holds it, stops at once
-          # and changes nothing. An unfinished move whose process is gone still leaves
-          # that pool (settings, DB, forwarder, cells) untouched and skips relay-key
-          # retirement.
+          # Takes the single server-wide deploy lock (bounded by the remaining 15-minute
+          # wait budget) BEFORE reading or writing shared deploy state; if a backup or
+          # whole-pool move still holds it past the wait, stops and changes nothing.
+          DEPLOY_LOCK_REM=$(( DEPLOY_LOCK_DEADLINE - $(date +%s) ))
+          if [ "$DEPLOY_LOCK_REM" -lt 0 ]; then DEPLOY_LOCK_REM=0; fi
           DEPLOY_STATUS=0
-          ssh "${SSH_OPTS[@]}" "$TARGET" "STAGE_DIR='$STAGE_DIR' USE_TUNNEL='$USE_TUNNEL' CELLS='$CELLS' SAVED_ELSA_TAG_DESKTOP='$SAVED_ELSA_TAG_DESKTOP' SAVED_ELSA_TAG_SAAS='$SAVED_ELSA_TAG_SAAS' PAUSED_RUNS_UPLOADED='$PAUSED_RUNS_UPLOADED' bash -s" <<'REMOTE_DEPLOY' || DEPLOY_STATUS=$?
+          ssh "${SSH_OPTS[@]}" "$TARGET" "STAGE_DIR='$STAGE_DIR' USE_TUNNEL='$USE_TUNNEL' CELLS='$CELLS' SAVED_ELSA_TAG_DESKTOP='$SAVED_ELSA_TAG_DESKTOP' SAVED_ELSA_TAG_SAAS='$SAVED_ELSA_TAG_SAAS' DEPLOY_LOCK_REM='$DEPLOY_LOCK_REM' PAUSED_RUNS_UPLOADED='$PAUSED_RUNS_UPLOADED' bash -s" <<'REMOTE_DEPLOY' || DEPLOY_STATUS=$?
           set -euo pipefail
           trap 'if [ -n "${STAGE_DIR:-}" ] && [[ "$STAGE_DIR" == /opt/tamma-brain/deploy/.stage-* ]]; then rm -rf "$STAGE_DIR"; fi' EXIT
           cd /opt/tamma-brain/deploy
@@ -628,8 +630,13 @@ jobs:
           STATE_DIR=/opt/tamma-brain/upgrade-state
           mkdir -p "$STATE_DIR" && chmod 700 "$STATE_DIR"
           exec 9>"${STATE_DIR}/deploy.lock"
-          if ! flock -n 9; then
-            echo "::error title=Cell move in progress::a cell move is running, start this deploy again afterwards" >&2
+          if [ "${DEPLOY_LOCK_REM:-0}" -gt 0 ]; then
+            if ! flock -w "$DEPLOY_LOCK_REM" 9; then
+              echo "::error title=Deploy locked::Another deploy, backup, or cell move is still running after waiting up to 15 minutes; start this deploy again afterwards." >&2
+              exit 1
+            fi
+          elif ! flock -n 9; then
+            echo "::error title=Deploy locked::Another deploy, backup, or cell move is still running after waiting up to 15 minutes; start this deploy again afterwards." >&2
             exit 1
           fi
 
