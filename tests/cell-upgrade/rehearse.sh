@@ -16,7 +16,18 @@ REPO_ROOT="$PWD"
 
 OLD_TAG="${OLD_TAG:-sha-$(git -C "$ELSA_LIVE_DIR" rev-parse --short=7 HEAD 2>/dev/null || echo 6ddd6c0)}"
 NEW_TAG="${NEW_TAG:-sha-$(git -C "$ELSA_NEXT_DIR" rev-parse --short=7 HEAD 2>/dev/null || echo 7b9904a)}"
-NEW2_TAG="${NEW2_TAG:-sha-next222}"
+NEW2_TAG="${NEW2_TAG:-sha-abcdef2}"
+# Validate image tags against invoke-pool-move.sh before building any images.
+for _t in "$OLD_TAG" "$NEW_TAG" "$NEW2_TAG"; do
+  if ! [[ "$_t" =~ ^(sha-[0-9a-f]{7,40}|[0-9]+\.[0-9]+\.[0-9]+)$ ]]; then
+    echo "::error::Invalid rehearsal image tag '${_t}' (expected sha-<hex> or X.Y.Z)" >&2
+    exit 1
+  fi
+done
+if [ "$NEW2_TAG" = "$OLD_TAG" ] || [ "$NEW2_TAG" = "$NEW_TAG" ]; then
+  echo "::error::NEW2_TAG (${NEW2_TAG}) must be distinct from OLD_TAG and NEW_TAG" >&2
+  exit 1
+fi
 IMAGE_REPO="tamma-elsa"
 OLD_IMAGE="${IMAGE_REPO}:${OLD_TAG}"
 NEW_IMAGE="${IMAGE_REPO}:${NEW_TAG}"

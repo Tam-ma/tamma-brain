@@ -696,16 +696,15 @@ def cmd_verify_timer(gateway_url: str, key_dir: Path, state_path: Path, stop_con
         raise RuntimeError("[after-move] timer_run expiry wait_id mismatch")
     if not isinstance(exp_ev.get("at_ms"), int) or exp_ev["at_ms"] < stop_confirmed_ms:
         raise RuntimeError(
-            f"[after-move] timer_run expiry at_ms={exp_ev.get('at_ms')!r} < stop_confirmed_ms={stop_confirmed_ms}"
+            "[after-move] timer_run expiry timestamp missing or earlier than stop confirmation"
         )
     if fin_ev.get("outcome") != "halted" or fin_ev.get("reason_code") != "wait_expired":
         raise RuntimeError(
-            f"[after-move] timer_run finish unexpected outcome={fin_ev.get('outcome')!r} "
-            f"reason_code={fin_ev.get('reason_code')!r}"
+            "[after-move] timer_run finish did not have expected outcome halted/wait_expired"
         )
     if not isinstance(fin_ev.get("at_ms"), int) or fin_ev["at_ms"] < stop_confirmed_ms:
         raise RuntimeError(
-            f"[after-move] timer_run finish at_ms={fin_ev.get('at_ms')!r} < stop_confirmed_ms={stop_confirmed_ms}"
+            "[after-move] timer_run finish timestamp missing or earlier than stop confirmation"
         )
 
     # Re-read /events 3s later to confirm no second firing occurred across the two cells.

@@ -862,7 +862,7 @@ def verify_open_rows_directive_bookmarks(
 
         if row.get("status") != "Running" or row.get("sub_status") != "Suspended":
             raise RuntimeError(
-                f"{label}: row expected Running/Suspended, got {row.get('status')!r}/{row.get('sub_status')!r}"
+                f"{label}: open row did not have expected Running/Suspended state"
             )
         if row.get("parent_id") is not None:
             raise RuntimeError(f"{label}: open root clone unexpectedly has ParentWorkflowInstanceId set")
@@ -2037,6 +2037,77 @@ def cmd_self_test(repo_root: Path, relay_bin: str | None = None) -> None:
                 raise AssertionError("expected run_id mismatch to fail")
             except RuntimeError as exc:
                 assert "SECRET_RUN_ID_Q12" not in str(exc), f"driver.py:749 leaked run_id: {exc!r}"
+
+        # 7c) R10: driver.py:699,703,708 (at_ms, outcome, reason_code) and seed.py:865 (status/sub_status)
+        #     must never print raw response or DB values.
+        for bad_ev, secret in [
+            (
+                [
+                    {"kind": "run.human_wait_expired", "wait_id": "expected-wait-id", "at_ms": "SECRET_EXP_AT_R10"},
+                    {"kind": "run.finished", "outcome": "halted", "reason_code": "wait_expired", "at_ms": 2001},
+                ],
+                "SECRET_EXP_AT_R10",
+            ),
+            (
+                [
+                    {"kind": "run.human_wait_expired", "wait_id": "expected-wait-id", "at_ms": 2000},
+                    {"kind": "run.finished", "outcome": "SECRET_OUTCOME_R10", "reason_code": "SECRET_REASON_R10", "at_ms": 2001},
+                ],
+                "SECRET_OUTCOME_R10",
+            ),
+            (
+                [
+                    {"kind": "run.human_wait_expired", "wait_id": "expected-wait-id", "at_ms": 2000},
+                    {"kind": "run.finished", "outcome": "halted", "reason_code": "wait_expired", "at_ms": "SECRET_FIN_AT_R10"},
+                ],
+                "SECRET_FIN_AT_R10",
+            ),
+        ]:
+            fake_r10 = _FakeClient([(200, {"events": bad_ev})])
+            with mock.patch.object(driver, "build_clients", return_value={"desktop": fake_r10}):
+                try:
+                    driver.cmd_verify_timer("http://127.0.0.1:1", Path(q12_tmp), st_path, 1000)
+                    raise AssertionError(f"expected timer check to fail for {secret}")
+                except RuntimeError as exc:
+                    assert secret not in str(exc), f"driver.py leaked {secret}: {exc!r}"
+                    assert "SECRET_REASON_R10" not in str(exc), f"driver.py leaked reason_code: {exc!r}"
+
+    try:
+        verify_open_rows_directive_bookmarks(
+            [
+                {
+                    "wi_id": "aaaaaaaaaaaa1111",
+                    "status": "SECRET_STATUS_R10",
+                    "sub_status": "SECRET_SUBSTATUS_R10",
+                    "parent_id": None,
+                    "algo": "None",
+                    "data": "{}",
+                    "bookmark_ids": [],
+                }
+            ],
+            {"aaaaaaaaaaaa1111"},
+            "self-test-r10-status",
+        )
+        raise AssertionError("expected bad status/sub_status to fail")
+    except RuntimeError as exc:
+        assert "SECRET_STATUS_R10" not in str(exc) and "SECRET_SUBSTATUS_R10" not in str(exc), (
+            f"seed.py:865 leaked status/sub_status: {exc!r}"
+        )
+
+    # R5 & R10 (rehearse.sh + ci.yml): NEW2_TAG is valid hex matching invoke-pool-move.sh:49,
+    # validated before build, rehearse.sh does not print ${t_st}, and ci.yml runs seed.py self-test.
+    import re
+
+    reh_src = (repo_root / "tests/cell-upgrade/rehearse.sh").read_text(encoding="utf-8")
+    m_tag = re.search(r'^NEW2_TAG="\$\{NEW2_TAG:-([^}]+)\}"', reh_src, re.M)
+    assert m_tag, "NEW2_TAG default not found in rehearse.sh"
+    assert re.fullmatch(r"(sha-[0-9a-f]{7,40}|[0-9]+\.[0-9]+\.[0-9]+)", m_tag.group(1)), (
+        f"R5: NEW2_TAG default {m_tag.group(1)!r} does not match invoke-pool-move.sh tag regex"
+    )
+    assert "sha-[0-9a-f]{7,40}" in reh_src, "R5: rehearse.sh does not validate tag form before building"
+    assert "status=${t_st}" not in reh_src, "R10: rehearse.sh still prints raw DB status=${t_st}"
+    ci_src = (repo_root / ".github/workflows/ci.yml").read_text(encoding="utf-8")
+    assert "tests/cell-upgrade/seed.py self-test" in ci_src, "R10: ci.yml does not run seed.py self-test"
 
     seed_prod_src = Path(__file__).read_text(encoding="utf-8").split("def cmd_self_test", 1)[0]
     assert "workflow_id={entry.get('workflow_id')!r}" not in seed_prod_src, "seed.py:1387 prints actual workflow_id"
