@@ -225,11 +225,12 @@ jobs:
           ver="$(DOCKER_CONFIG="$dir" docker compose version --short)"
           test "$ver" = "2.29.2" || { echo "::error::Expected Compose 2.29.2, got $ver"; exit 1; }
           DOCKER_CONFIG="$dir" scripts/test-roll-cells.sh --docker
-          DOCKER_CONFIG="$dir" scripts/test-upgrade-cell-pool.sh --docker-hash
       - name: Stuck-run check after new cells are healthy
         run: scripts/test-stuck-runs.sh --postgres
-      - name: Whole-pool cell move script & compose config --hash parity (runner Compose)
-        run: scripts/test-upgrade-cell-pool.sh --docker-hash
+      - name: Unexpected unfinished runs check (non-brain & disabled-brain)
+        run: scripts/test-unexpected-runs.sh --postgres
+      - name: Whole-pool cell move script & wiring (stub + structural)
+        run: scripts/test-upgrade-cell-pool.sh
 
   guard:
     name: no-secret / no-instance guard

@@ -23,8 +23,8 @@
 #       lines at Serilog level ERR or FTL, split at the last start of the app
 #       in the window ("Now listening on:" or "Application started."), by a
 #       fixed label (see category() below: HTTP 5xx with the checked status,
-#       Brain cell, sweeps, flow store, seeding, the known platform_events
-#       poller), else "other (<exception type>)" from the next 5 lines of the
+#       Brain cell, sweeps, flow store, seeding, startup/background services,
+#       the known platform_events poller), else "other (<exception type>)" from the next 5 lines of the
 #       entry: only a listed .NET type name (listed() below), else
 #       "other (unlisted type)" or "other (no type)". The start is a full
 #       "[HH:MM:SS INF] Now listening on:" or "Application started." header.
@@ -52,10 +52,42 @@ max_bytes="${CELL_LOG_MAX_BYTES:-4194304}"
 limit="${CELL_LOG_TIMEOUT:-45s}"
 [[ "$limit" =~ ^[0-9]{1,3}s$ ]] || limit=45s
 
+run_with_timeout() {
+  local secs="${1%s}"; shift
+  if command -v timeout >/dev/null 2>&1; then
+    timeout --kill-after=5s "${secs}s" "$@" </dev/null 2>/dev/null
+    return $?
+  elif command -v gtimeout >/dev/null 2>&1; then
+    gtimeout --kill-after=5s "${secs}s" "$@" </dev/null 2>/dev/null
+    return $?
+  elif command -v python3 >/dev/null 2>&1; then
+    python3 -c '
+import os, signal, subprocess, sys
+secs = int(sys.argv[1])
+p = subprocess.Popen(sys.argv[2:], stdin=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+try:
+    sys.exit(p.wait(timeout=secs))
+except subprocess.TimeoutExpired:
+    try: os.killpg(p.pid, signal.SIGTERM)
+    except ProcessLookupError: pass
+    try: p.wait(timeout=5)
+    except subprocess.TimeoutExpired:
+        try: os.killpg(p.pid, signal.SIGKILL)
+        except ProcessLookupError: pass
+        p.wait()
+    sys.exit(124)
+' "$secs" "$@"
+    return $?
+  else
+    echo "cell-log-summary: needs timeout (GNU coreutils) or python3" >&2
+    return 127
+  fi
+}
+
 if [ "${1:-}" = "--" ]; then
   shift
   [ "$#" -gt 0 ] || unknown
-  log="$(timeout --kill-after=5s "$limit" "$@" </dev/null 2>/dev/null)" || unknown
+  log="$(run_with_timeout "$limit" "$@")" || unknown
 elif [ "$#" -eq 0 ]; then
   log="$(cat)" || unknown
 else
@@ -192,6 +224,15 @@ function category(i, msg,    rest, st, k) {
   if (index(msg, "Workflow seeding failed after") == 1) return "workflow seeding"
   if (index(msg, "Failed to seed JSON workflow from") == 1) return "JSON workflow seed"
   for (k = 2; k <= ncat; k++) if (index(msg, pat[k])) return label[k]
+  if (msg ~ /^analytics\.rollup\.disabled_missing_data_seam( |$)/) return "analytics rollup missing data seam"
+  if (msg ~ /^adl\.loop\.stalled( |$)/) return "ADL loop stalled"
+  if (msg ~ /^adl\.loop\.rearm_skipped( |$)/) return "ADL loop rearm skipped"
+  if (msg ~ /^adl\.loop\.rearm_failed( |$)/) return "ADL loop rearm failed"
+  if (msg ~ /^adl\.cycle\.orphaned( |$)/) return "orphaned ADL cycle"
+  if (index(msg, "Failed to terminate orphaned instance ") == 1) return "orphaned cycle terminate failed"
+  if (msg ~ /^Scheduled task .+ failed \([A-Za-z][A-Za-z0-9_]*\)(; it will be tried again)?$/) return "scheduled task failed"
+  if (msg ~ /^pg\.advisory_lock\.connection_string_malformed( |$)/) return "advisory lock connection string malformed"
+  if (msg ~ /^pg\.advisory_lock\.lost( |$)/) return "advisory lock lost"
   return "other (" exc_type(i) ")"
 }
 # report(which, cnt): "errors (<which>): ..." lines, most frequent first,

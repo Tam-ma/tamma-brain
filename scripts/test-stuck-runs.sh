@@ -206,7 +206,7 @@ fi
 # Deploy workflow wiring: guarded upload, runs AFTER cell-health-wait.sh, never fails deploy.
 # shellcheck disable=SC2016 # literal ${TARGET}
 [ "$(grep -c 'stuck-runs\.sh "\${TARGET}' "$wf")" = 1 ] || fail "stuck-runs.sh is not copied exactly once"
-grep -qE '^ +deploy/hetzner/stuck-runs\.sh "\$\{TARGET\}:/opt/tamma-brain/deploy/stuck-runs\.sh"; then$' "$wf" \
+grep -qE '^ +deploy/hetzner/stuck-runs\.sh "\$\{TARGET\}:(\$\{STAGE_DIR\}|/opt/tamma-brain/deploy)/stuck-runs\.sh"; then$' "$wf" \
   || fail "copy of stuck-runs.sh is not guarded"
 health_wait_line="$(grep -n 'deploy/hetzner/cell-health-wait\.sh' "$wf" | head -n1 | cut -d: -f1 || true)"
 stuck_line="$(grep -n 'bash stuck-runs\.sh docker-compose\.cells\.yml desktop saas' "$wf" | head -n1 | cut -d: -f1 || true)"

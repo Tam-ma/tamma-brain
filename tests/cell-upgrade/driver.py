@@ -24,6 +24,7 @@ from typing import Any
 
 CAP_BASE = "optional_max_turns"
 CAP_BY_RUN_ID = "optional_max_turns, open_runs, step_waits_for_person, continue_run"
+CAP_PLAN = "optional_max_turns, calls_and_fill, open_runs, step_waits_for_person, continue_run"
 CAP_FOR_EACH = "optional_max_turns, for_each, for_each_flows"
 CAP_CODING = "optional_max_turns, file_issue"
 CAP_REQ = "optional_max_turns, reads_stages, marked_answers, requirements_settled_by"
@@ -86,15 +87,18 @@ def sign_ed25519(pem_path: Path, message: bytes) -> bytes:
         os.unlink(msg_path)
 
 
-def redact(obj: Any) -> Any:
-    if isinstance(obj, dict):
-        return {
-            k: ("<redacted>" if "token" in k.lower() else redact(v))
-            for k, v in obj.items()
-        }
-    if isinstance(obj, list):
-        return [redact(x) for x in obj]
-    return obj
+def err_code(obj: Any) -> str:
+    """Return ONLY a short error/decision code, never the full response body."""
+    if not isinstance(obj, dict):
+        return "none"
+    for k in ("code", "error"):
+        v = obj.get(k)
+        if isinstance(v, str) and v:
+            return v
+    dec = obj.get("decision")
+    if isinstance(dec, dict) and isinstance(dec.get("kind"), str):
+        return f"decision={dec['kind']}"
+    return "none"
 
 
 class SeatClient:
@@ -218,7 +222,7 @@ class SeatClient:
             retries=5,
         )
         if st not in (200, 201):
-            raise RuntimeError(f"register_device({self.seat}) failed HTTP {st}: {redact(body)}")
+            raise RuntimeError(f"register_device({self.seat}) failed HTTP {st} code={err_code(body)}")
 
 
 def make_issue(title: str, labels: list[str]) -> dict[str, Any]:
@@ -257,7 +261,7 @@ def cursor_from_start(body: dict[str, Any]) -> dict[str, Any]:
 
 def assert_ok(label: str, status: int, body: dict[str, Any]) -> None:
     if status != 200:
-        raise RuntimeError(f"{label} failed HTTP {status}: {redact(body)}")
+        raise RuntimeError(f"{label} failed HTTP {status} code={err_code(body)}")
 
 
 def assert_pool_closed(
@@ -268,12 +272,12 @@ def assert_pool_closed(
     elapsed_s: float,
 ) -> None:
     if status != 503:
-        raise RuntimeError(f"[closed-pool] {label}: expected HTTP 503, got {status}: {redact(body)}")
+        raise RuntimeError(f"[closed-pool] {label}: expected HTTP 503, got HTTP {status} code={err_code(body)}")
     if body.get("code") != "CELL.UNAVAILABLE":
-        raise RuntimeError(f"[closed-pool] {label}: expected code CELL.UNAVAILABLE, got {redact(body)}")
+        raise RuntimeError(f"[closed-pool] {label}: expected code CELL.UNAVAILABLE, got code={err_code(body)}")
     ra_ms = body.get("retry_after_ms")
     if not isinstance(ra_ms, int) or ra_ms <= 0:
-        raise RuntimeError(f"[closed-pool] {label}: expected positive retry_after_ms, got {redact(body)}")
+        raise RuntimeError(f"[closed-pool] {label}: expected positive retry_after_ms, got code={err_code(body)}")
     ra_hdr = headers.get("retry-after", "")
     if not ra_hdr.isdigit() or int(ra_hdr) < 1:
         raise RuntimeError(f"[closed-pool] {label}: expected numeric Retry-After >= 1 header, got {ra_hdr!r}")
@@ -383,7 +387,7 @@ def cmd_seed(gateway_url: str, key_dir: Path, state_path: Path) -> None:
     )
     assert_ok("seed human_run step", st, body)
     if body["decision"]["kind"] != "await_human":
-        raise RuntimeError(f"expected await_human, got {redact(body)}")
+        raise RuntimeError(f"expected await_human, got {err_code(body)}")
     state["human_run"] = {
         "run_id": hr["run_id"],
         "run_token": body["run_token"],
@@ -436,7 +440,7 @@ def cmd_seed(gateway_url: str, key_dir: Path, state_path: Path) -> None:
     )
     assert_ok("seed restore_human_run step", st, body)
     if body["decision"]["kind"] != "await_human":
-        raise RuntimeError(f"expected await_human for restore_human_run, got {redact(body)}")
+        raise RuntimeError(f"expected await_human for restore_human_run, got {err_code(body)}")
     state["restore_human_run"] = {
         "run_id": rhr["run_id"],
         "run_token": body["run_token"],
@@ -479,7 +483,7 @@ def cmd_check_saas(gateway_url: str, key_dir: Path, state_path: Path) -> None:
             print(f">>> SaaS pool live probe passed ({kind})")
             return
         if kind != "execute":
-            raise RuntimeError(f"saas probe unexpected decision: {redact(body)}")
+            raise RuntimeError(f"saas probe unexpected {err_code(body)}")
         nxt = body["decision"]["body"]
         cur = {
             "run_token": body["run_token"],
@@ -578,7 +582,7 @@ def cmd_verify_reopened(gateway_url: str, key_dir: Path, state_path: Path, phase
         st, _, body = d.request("POST", "/v1/workflows/continue", {"run_id": cont_id}, caps=CAP_BY_RUN_ID, retries=5)
         assert_ok(f"[{phase}] /v1/workflows/continue", st, body)
         if body.get("outcome") != "continued":
-            raise RuntimeError(f"[{phase}] /continue unexpected outcome: {redact(body)}")
+            raise RuntimeError(f"[{phase}] /continue unexpected outcome={body.get('outcome')!r} code={err_code(body)}")
         print(f">>> [{phase}] POST /v1/workflows/continue: HTTP 200 outcome=continued")
 
     # 4. /v1/workflows/next-step
@@ -596,7 +600,7 @@ def cmd_verify_reopened(gateway_url: str, key_dir: Path, state_path: Path, phase
     )
     assert_ok(f"[{phase}] /v1/workflows/next-step", st, body)
     if body["decision"]["kind"] != "execute":
-        raise RuntimeError(f"[{phase}] /next-step expected execute, got {redact(body)}")
+        raise RuntimeError(f"[{phase}] /next-step expected execute, got {err_code(body)}")
     print(f">>> [{phase}] POST /v1/workflows/next-step: HTTP 200 -> {body['decision']['body']['stage_id']}")
 
     # 5. /v1/workflows/respond
@@ -614,7 +618,7 @@ def cmd_verify_reopened(gateway_url: str, key_dir: Path, state_path: Path, phase
     )
     assert_ok(f"[{phase}] /v1/workflows/respond", st, body)
     if body["decision"]["kind"] != "execute":
-        raise RuntimeError(f"[{phase}] /respond expected execute, got {redact(body)}")
+        raise RuntimeError(f"[{phase}] /respond expected execute, got {err_code(body)}")
     print(f">>> [{phase}] POST /v1/workflows/respond: HTTP 200 -> {body['decision']['body']['stage_id']}")
 
     # 6. /v1/workflows/start
@@ -643,7 +647,7 @@ def cmd_verify_empty(gateway_url: str, key_dir: Path, state_path: Path) -> None:
         retries=3,
     )
     if st != 404:
-        raise RuntimeError(f"[reset_empty] expected 404 unknown_instance for old run, got HTTP {st}: {redact(body)}")
+        raise RuntimeError(f"[reset_empty] expected 404 unknown_instance for old run, got HTTP {st} code={err_code(body)}")
     print(">>> [reset_empty] Old run token returned HTTP 404 (unknown_instance)")
 
     st, _, body = d.request(
@@ -669,7 +673,7 @@ def cmd_verify_empty(gateway_url: str, key_dir: Path, state_path: Path) -> None:
     )
     assert_ok("[reset_empty] fresh step", st, body)
     if body["decision"]["kind"] != "execute":
-        raise RuntimeError(f"[reset_empty] fresh run did not advance: {redact(body)}")
+        raise RuntimeError(f"[reset_empty] fresh run did not advance, got {err_code(body)}")
     print(f">>> [reset_empty] Fresh run started and advanced -> {body['decision']['body']['stage_id']}")
 
 
@@ -733,12 +737,12 @@ def cmd_seed_elsa_runs(gateway_url: str, key_dir: Path, state_path: Path, sets_c
             state["sets"][set_name] = bucket
             continue
 
-        # 1. Waiting for a step (catalog `plan`)
+        # 1. Waiting for a step (catalog `plan` requires `calls_and_fill`)
         st, _, body = c.request(
             "POST",
             "/v1/workflows/start",
             {"workflow_id": "plan", "issue": make_issue(f"Step wait ({set_name})", []), "protocol_version": "v2"},
-            caps=CAP_BY_RUN_ID,
+            caps=CAP_PLAN,
         )
         assert_ok(f"seed {set_name} step_wait", st, body)
         cur = cursor_from_start(body)
@@ -762,7 +766,7 @@ def cmd_seed_elsa_runs(gateway_url: str, key_dir: Path, state_path: Path, sets_c
         )
         assert_ok(f"seed {set_name} person_wait step", st, body)
         if body["decision"]["kind"] != "await_human":
-            raise RuntimeError(f"seed {set_name} person_wait expected await_human: {redact(body)}")
+            raise RuntimeError(f"seed {set_name} person_wait expected await_human: {err_code(body)}")
         bucket["person_wait"] = {"run_id": pw["run_id"], "run_token": body["run_token"], "wait_id": body["decision"]["body"]["wait_id"]}
 
         # 3. Coded flow (`desktop-coding` at design)
@@ -779,7 +783,7 @@ def cmd_seed_elsa_runs(gateway_url: str, key_dir: Path, state_path: Path, sets_c
         )
         assert_ok(f"seed {set_name} coded_flow", st, body)
         if body["directive"]["stage_id"] != "design":
-            raise RuntimeError(f"seed {set_name} coded_flow expected design stage: {redact(body)}")
+            raise RuntimeError(f"seed {set_name} coded_flow expected design stage: {err_code(body)}")
         bucket["coded_flow"] = cursor_from_start(body)
 
         # 4. Parent waiting on subtasks (`split-work` + 2 `contract-part` children)
@@ -802,7 +806,7 @@ def cmd_seed_elsa_runs(gateway_url: str, key_dir: Path, state_path: Path, sets_c
         )
         assert_ok(f"seed {set_name} parent spawn", st, body)
         if body["decision"]["kind"] != "spawn_sub_workflows":
-            raise RuntimeError(f"seed {set_name} parent expected spawn_sub_workflows: {redact(body)}")
+            raise RuntimeError(f"seed {set_name} parent expected spawn_sub_workflows: {err_code(body)}")
         dec_body = body["decision"]["body"]
         children_raw = dec_body.get("children", [])
         if len(children_raw) != 2:
@@ -856,7 +860,7 @@ def cmd_seed_elsa_runs(gateway_url: str, key_dir: Path, state_path: Path, sets_c
         )
         assert_ok(f"seed {set_name} pinned_version clarify", st, body)
         if body["decision"]["kind"] != "execute" or body["decision"]["body"]["stage_id"] != "ask":
-            raise RuntimeError(f"seed {set_name} pinned_version expected ask stage: {redact(body)}")
+            raise RuntimeError(f"seed {set_name} pinned_version expected ask stage: {err_code(body)}")
         bucket["pinned_version"] = {
             "run_id": req_cur["run_id"],
             "run_token": body["run_token"],
@@ -900,7 +904,7 @@ def cmd_seed_elsa_runs(gateway_url: str, key_dir: Path, state_path: Path, sets_c
         )
         assert_ok(f"seed {set_name} overdue_timer step", st, body)
         if body["decision"]["kind"] != "await_human":
-            raise RuntimeError(f"seed {set_name} overdue_timer expected await_human: {redact(body)}")
+            raise RuntimeError(f"seed {set_name} overdue_timer expected await_human: {err_code(body)}")
         state["sets"][set_name]["overdue_timer"] = {
             "run_id": ot["run_id"],
             "run_token": body["run_token"],
@@ -930,12 +934,12 @@ def cmd_verify_elsa_runs(gateway_url: str, key_dir: Path, state_path: Path, set_
         "POST",
         "/v1/workflows/next-step",
         {"run_token": sw["run_token"], "step_seq": sw["step_seq"], "stage_id": sw["stage_id"], "receipt": plan_rcpt},
-        caps=CAP_BY_RUN_ID,
+        caps=CAP_PLAN,
         retries=5,
     )
     assert_ok(f"[{phase}] step_wait", st, body)
     if body["decision"]["kind"] != "complete":
-        raise RuntimeError(f"[{phase}] step_wait expected complete: {redact(body)}")
+        raise RuntimeError(f"[{phase}] step_wait expected complete: {err_code(body)}")
     print(f">>> [{phase}] 1. step_wait (plan): advanced -> complete")
 
     # 2. Person wait (`desktop-issue-cycle` /respond approve -> execute)
@@ -949,7 +953,7 @@ def cmd_verify_elsa_runs(gateway_url: str, key_dir: Path, state_path: Path, set_
     )
     assert_ok(f"[{phase}] person_wait", st, body)
     if body["decision"]["kind"] != "execute":
-        raise RuntimeError(f"[{phase}] person_wait expected execute: {redact(body)}")
+        raise RuntimeError(f"[{phase}] person_wait expected execute: {err_code(body)}")
     print(f">>> [{phase}] 2. person_wait: advanced -> {body['decision']['body']['stage_id']}")
 
     # 3. Coded flow (`desktop-coding` design -> red)
@@ -963,7 +967,7 @@ def cmd_verify_elsa_runs(gateway_url: str, key_dir: Path, state_path: Path, set_
     )
     assert_ok(f"[{phase}] coded_flow", st, body)
     if body["decision"]["kind"] != "execute" or body["decision"]["body"]["stage_id"] != "red":
-        raise RuntimeError(f"[{phase}] coded_flow expected execute(red): {redact(body)}")
+        raise RuntimeError(f"[{phase}] coded_flow expected execute(red): {err_code(body)}")
     print(f">>> [{phase}] 3. coded_flow (desktop-coding): advanced design -> red")
 
     # 4. Parent waiting on subtasks (`split-work`: 2 children complete -> parent fan-in complete)
@@ -985,7 +989,7 @@ def cmd_verify_elsa_runs(gateway_url: str, key_dir: Path, state_path: Path, set_
         )
         assert_ok(f"[{phase}] subtask[{idx}]", st, body)
         if body["decision"]["kind"] != "complete":
-            raise RuntimeError(f"[{phase}] subtask[{idx}] expected complete: {redact(body)}")
+            raise RuntimeError(f"[{phase}] subtask[{idx}] expected complete: {err_code(body)}")
         summaries.append({"child_run_id": ch["child_run_id"], "outcome": "completed", "completion_proof": body["run_token"]})
         items.append({"id": ch["target"], "status": "succeeded"})
     fan_in = make_receipt([])
@@ -1001,7 +1005,7 @@ def cmd_verify_elsa_runs(gateway_url: str, key_dir: Path, state_path: Path, set_
     )
     assert_ok(f"[{phase}] parent fan-in", st, body)
     if body["decision"]["kind"] != "complete":
-        raise RuntimeError(f"[{phase}] parent fan-in expected complete: {redact(body)}")
+        raise RuntimeError(f"[{phase}] parent fan-in expected complete: {err_code(body)}")
     print(f">>> [{phase}] 4. parent_subtasks (split-work + 2 children): advanced -> complete")
 
     # 5. Pinned older version (`desktop-requirements@1.0.0` advances ask -> write on 1.0.0 semantics;
@@ -1021,7 +1025,7 @@ def cmd_verify_elsa_runs(gateway_url: str, key_dir: Path, state_path: Path, set_
     )
     assert_ok(f"[{phase}] pinned_version", st, body)
     if body["decision"]["kind"] != "execute" or body["decision"]["body"]["stage_id"] != "write":
-        raise RuntimeError(f"[{phase}] pinned_version expected execute(write): {redact(body)}")
+        raise RuntimeError(f"[{phase}] pinned_version expected execute(write): {err_code(body)}")
     if phase == "after-upgrade":
         fresh_c = seat_client(gateway_url, key_dir, "elsa-req-fresh")
         st, _, fbody = fresh_c.request(
@@ -1065,7 +1069,7 @@ def cmd_verify_elsa_runs(gateway_url: str, key_dir: Path, state_path: Path, set_
     )
     assert_ok(f"[{phase}] overdue_timer late respond", st, body)
     if body["decision"]["kind"] != "halt":
-        raise RuntimeError(f"[{phase}] overdue_timer late respond expected halt: {redact(body)}")
+        raise RuntimeError(f"[{phase}] overdue_timer late respond expected halt: {err_code(body)}")
     print(f">>> [{phase}] 6. overdue_timer: fired autonomously & late respond -> halt")
 
 
@@ -1095,12 +1099,12 @@ def cmd_verify_916_repair(
     )
     if expect_stuck:
         if st != 409:
-            raise RuntimeError(f"[verify-916 --expect-stuck] expected HTTP 409, got HTTP {st}: {redact(body)}")
+            raise RuntimeError(f"[verify-916 --expect-stuck] expected HTTP 409, got HTTP {st}: {err_code(body)}")
         print(">>> [verify-916] pre-#916 deleted-bookmark run rejected with HTTP 409 as expected")
         return
     assert_ok("[verify-916] repaired next-step", st, body)
     if body["decision"]["kind"] not in ("execute", "await_human", "complete"):
-        raise RuntimeError(f"[verify-916] repaired run did not advance: {redact(body)}")
+        raise RuntimeError(f"[verify-916] repaired run did not advance: {err_code(body)}")
     print(f">>> [verify-916] repaired deleted-bookmark run advanced -> {body['decision']['kind']}")
 
 
