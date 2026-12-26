@@ -3,7 +3,7 @@
 
 mod common;
 
-use std::{sync::Arc, time::Duration};
+use std::{collections::BTreeSet, sync::Arc, time::Duration};
 
 use axum::http::{Method, StatusCode};
 use common::*;
@@ -22,6 +22,14 @@ use tamma_brain_protocol::{
 };
 use tamma_brain_redis::{mock::MockRedis, RedisConfig, RedisStores, StoreSettings};
 use tamma_brain_server::client_version::PlainVersion;
+
+fn stable_desktop() -> BTreeSet<CellPool> {
+    [CellPool::Desktop].into_iter().collect()
+}
+
+fn stable_both() -> BTreeSet<CellPool> {
+    [CellPool::Desktop, CellPool::Saas].into_iter().collect()
+}
 
 fn redis_stores(url: &str) -> RedisStores {
     let cfg = RedisConfig::new(url)
@@ -79,6 +87,7 @@ async fn repeat_after_20_minutes_gateway_restart_and_redis_flush_reuses_single_r
             redis: Some(redis_stores_with_ttl(&m.url(), 5)),
             pools: Some(pools.clone()),
             initial_ms,
+            stable_starts: stable_desktop(),
             ..Options::default()
         })
     };
@@ -173,6 +182,7 @@ async fn repeat_after_step_1_and_after_continue_takeover_without_moving_clock() 
     let h = Harness::with(Options {
         pools: Some(pools.clone()),
         idempotency: Some(idem.clone()),
+        stable_starts: stable_desktop(),
         ..Options::default()
     });
     let dev_a = h.client("tenant-fresh", "seat-1").await;
@@ -225,6 +235,7 @@ async fn first_directive_await_human_and_spawn_sub_workflows_save_continuable_he
     let pools = cell::Pools::start();
     let h = Harness::with(Options {
         pools: Some(pools.clone()),
+        stable_starts: stable_desktop(),
         ..Options::default()
     });
     let c = h.client("tenant-first", "seat-1").await;
@@ -347,6 +358,7 @@ async fn record_without_head_recovers_after_5xx_after_create_and_when_cell_never
     let h = Harness::with(Options {
         pools: Some(pools.clone()),
         idempotency: Some(idem.clone()),
+        stable_starts: stable_desktop(),
         ..Options::default()
     });
     let c = h.client("tenant-crash", "seat-1").await;
@@ -399,6 +411,7 @@ async fn concurrent_identical_starts_one_gateway_and_two_gateways_with_barrier()
     let pools1 = cell::Pools::start();
     let h1 = Arc::new(Harness::with(Options {
         pools: Some(pools1.clone()),
+        stable_starts: stable_desktop(),
         ..Options::default()
     }));
     let c1 = h1.client("tenant-conc1", "seat-1").await;
@@ -461,12 +474,14 @@ async fn concurrent_identical_starts_one_gateway_and_two_gateways_with_barrier()
         replica: Some(id.clone()),
         redis: Some(redis_stores(&m.url())),
         pools: Some(pools2.clone()),
+        stable_starts: stable_desktop(),
         ..Options::default()
     }));
     let hb = Arc::new(Harness::with(Options {
         replica: Some(id),
         redis: Some(redis_stores(&m.url())),
         pools: Some(pools2.clone()),
+        stable_starts: stable_desktop(),
         ..Options::default()
     }));
     let ca = ha.client("tenant-conc2", "seat-1").await;
@@ -514,6 +529,7 @@ async fn repeat_after_step_advanced_wait_children_ended_cancelled_open_cancel_an
     let h = Harness::with(Options {
         pools: Some(pools.clone()),
         idempotency: Some(idem.clone()),
+        stable_starts: stable_desktop(),
         ..Options::default()
     });
     pools.desktop.set_clock(h.clock());
@@ -637,38 +653,58 @@ async fn repeat_after_step_advanced_wait_children_ended_cancelled_open_cancel_an
 async fn forget_start_failure_on_ended_run_answers_retryable_503() {
     let m = MockRedis::start().expect("mock redis");
     let pools = cell::Pools::start();
-    let h = Harness::with(Options {
+    let h = Arc::new(Harness::with(Options {
         redis: Some(redis_stores(&m.url())),
         pools: Some(pools.clone()),
+        stable_starts: stable_desktop(),
         ..Options::default()
-    });
+    }));
     let c = h.client("tenant-503", "seat-1").await;
     let b = start_body("sample-main", Some("req-forget-503"), "Forget");
     let s = c.post("/v1/workflows/start", b).await;
     assert_eq!(s.status, StatusCode::OK);
     let rid = s.body["run_id"].as_str().expect("run_id").to_string();
 
-    // Fail Redis on the next call while open/cancel runs: forget_start fails
-    // -> retryable 503.
+    // Hold the cell reply to `open/cancel`, fail Redis before releasing the
+    // cell reply, and verify the HTTP endpoint itself answers retryable 503.
     let gate = pools.desktop.hold_next_request();
-    let t = tokio::spawn({
+    let cancel_task = {
+        let h = h.clone();
         let bearer = c.bearer.clone();
         let device = c.device.clone();
         let device_id = c.device_id.clone();
         let rid = rid.clone();
-        async move {
-            // Re-send via h below; instead test forget_start directly via store.
-            (bearer, device, device_id, rid)
-        }
-    });
-    drop(t);
-    gate.open();
-    // Simulate Redis down during forget_start:
-    let scope = *uuid::Uuid::parse_str(&rid).expect("uuid").as_bytes();
+        tokio::spawn(async move {
+            let cl = Client {
+                h: &h,
+                bearer,
+                device,
+                device_id,
+            };
+            cl.post("/v1/workflows/open/cancel", json!({"run_id": rid}))
+                .await
+        })
+    };
+    gate.held().await;
     m.set_failing(true);
-    assert!(h.state.idem.forget_start(&scope).is_err());
+    gate.open();
+
+    let res = cancel_task.await.expect("cancel task");
+    assert_eq!(
+        res.status,
+        StatusCode::SERVICE_UNAVAILABLE,
+        "expected retryable 503 when forget_start fails on open/cancel: {}",
+        res.body
+    );
+
+    // Recover Redis and retry open/cancel: cell says unknown/ended, gateway
+    // clears head cleanly and answers 200.
     m.set_failing(false);
-    assert!(h.state.idem.forget_start(&scope).is_ok());
+    let retry = c
+        .post("/v1/workflows/open/cancel", json!({"run_id": rid}))
+        .await;
+    assert_eq!(retry.status, StatusCode::OK, "{}", retry.body);
+    let scope = *uuid::Uuid::parse_str(&rid).expect("uuid").as_bytes();
     assert!(h.state.idem.head(&scope).expect("head").is_none());
 }
 
@@ -679,6 +715,7 @@ async fn other_device_sign_out_re_signin_and_continue_plus_pool_and_seat_isolati
     let h = Harness::with(Options {
         pools: Some(pools.clone()),
         idempotency: Some(idem.clone()),
+        stable_starts: stable_desktop(),
         ..Options::default()
     });
     pools.desktop.set_clock(h.clock());
@@ -717,15 +754,17 @@ async fn other_device_sign_out_re_signin_and_continue_plus_pool_and_seat_isolati
     assert_eq!(pools.desktop.instances_of("tenant-dev", "seat-1"), 1);
 
     // (2) Gateway stopped before storing head, then another device of the same
-    //     seat sends the same START -> saves a continuable head, returns 409
-    //     run_owned_by_other_device with run_id, and `continue` succeeds.
+    //     seat sends the same START -> never writes an unknown real owner into
+    //     the head, returns 409 run_owned_by_other_device with run_id; the
+    //     owning device (dev1) can still recover via START (which saves the
+    //     head under dev1), and then dev2 can take over via `continue`.
     pools.desktop.fail_after_creating_start_once(500);
     let body2 = start_body("sample-main", Some("req-no-head-other-dev"), "No head");
     let f2 = dev1.post("/v1/workflows/start", body2.clone()).await;
     assert!(f2.status.is_server_error());
     assert_eq!(pools.desktop.instances_of("tenant-dev", "seat-1"), 2);
 
-    let d2_no_head = dev2.post("/v1/workflows/start", body2).await;
+    let d2_no_head = dev2.post("/v1/workflows/start", body2.clone()).await;
     assert_eq!(
         d2_no_head.status,
         StatusCode::CONFLICT,
@@ -738,7 +777,17 @@ async fn other_device_sign_out_re_signin_and_continue_plus_pool_and_seat_isolati
         .expect("run_id")
         .to_string();
     assert!(d2_no_head.body.get("run_token").is_none());
+    let scope2 = *uuid::Uuid::parse_str(&rid2).expect("uuid").as_bytes();
+    assert!(
+        idem.head(&scope2).expect("head").is_none(),
+        "must never write an unknown real owner into the head"
+    );
 
+    // Original owner recovers with START -> writes head under dev1 -> dev2 can
+    // then take over via `continue`.
+    let d1_rec = dev1.post("/v1/workflows/start", body2).await;
+    assert_eq!(d1_rec.status, StatusCode::OK, "{}", d1_rec.body);
+    assert_eq!(d1_rec.body["run_id"], rid2);
     let cont2 = dev2
         .post("/v1/workflows/continue", json!({"run_id": rid2}))
         .await;
@@ -803,6 +852,7 @@ async fn different_body_and_check_order_hash_then_ended_then_device() {
     let h = Harness::with(Options {
         pools: Some(pools.clone()),
         idempotency: Some(idem.clone()),
+        stable_starts: stable_desktop(),
         ..Options::default()
     });
     pools.desktop.set_clock(h.clock());
@@ -850,6 +900,7 @@ async fn merged_body_and_header_capabilities_on_repeat_and_downgraded_422() {
     let h = Harness::with(Options {
         pools: Some(pools.clone()),
         idempotency: Some(idem.clone()),
+        stable_starts: stable_desktop(),
         ..Options::default()
     });
     pools.desktop.set_clock(h.clock());
@@ -944,6 +995,7 @@ async fn start_version_gate_allows_known_start_even_after_short_lived_cache_expi
         pools: Some(pools.clone()),
         idempotency: Some(idem.clone()),
         min_desktop_version_start: Some(PlainVersion::new(0, 1, 85)),
+        stable_starts: stable_desktop(),
         ..Options::default()
     });
     pools.desktop.set_clock(h.clock());
@@ -1008,6 +1060,7 @@ async fn refused_start_leaves_no_record_then_same_id_accepted() {
     let pools = cell::Pools::start();
     let h = Harness::with(Options {
         pools: Some(pools.clone()),
+        stable_starts: stable_desktop(),
         ..Options::default()
     });
     let c = h.client("tenant-ref", "seat-1").await;
@@ -1037,6 +1090,7 @@ async fn pre_deploy_stored_answer_still_replays_and_blocks_other_device() {
     let h = Harness::with(Options {
         pools: Some(pools.clone()),
         idempotency: Some(idem.clone()),
+        stable_starts: stable_desktop(),
         ..Options::default()
     });
     let dev1 = h.client("tenant-pre", "seat-1").await;
@@ -1084,6 +1138,7 @@ async fn closed_pool_repeat_waits_then_one_run_and_no_cid_stays_random() {
             max_wait: Duration::from_secs(10),
             ..tamma_brain_server::state::ClosedPoolWaitConfig::default()
         },
+        stable_starts: stable_desktop(),
         ..Options::default()
     }));
     let c = h.client("tenant-pool", "seat-1").await;
@@ -1164,40 +1219,505 @@ async fn interrupted_start_instance_faulted_503_then_replaces_and_counts_once() 
     let pools = cell::Pools::start();
     let h = Harness::with(Options {
         pools: Some(pools.clone()),
+        stable_starts: stable_desktop(),
         ..Options::default()
     });
     let c = h.client("tenant-faulted", "seat-1").await;
     let body = start_body("sample-main", Some("req-half-made"), "Half made");
 
-    // 1. Cell answers 500 `instance_faulted` twice (interrupted start before cell fix):
-    //    gateway answers retryable 503 CELL.UNAVAILABLE, same run_id throughout.
-    for attempt in 1..=2 {
-        pools.desktop.fail_next_with_error(500, "instance_faulted");
-        let r = c.post("/v1/workflows/start", body.clone()).await;
-        assert_eq!(
-            r.status,
-            StatusCode::SERVICE_UNAVAILABLE,
-            "attempt {attempt}: {}",
-            r.body
-        );
-        assert_eq!(r.body["code"], "CELL.UNAVAILABLE");
-    }
+    // 1. First try gets 500 `instance_faulted` -> retryable 503 with retry_after_ms.
+    pools.desktop.fail_next_with_error(500, "instance_faulted");
+    let r1 = c.post("/v1/workflows/start", body.clone()).await;
+    assert_eq!(r1.status, StatusCode::SERVICE_UNAVAILABLE, "{}", r1.body);
+    assert_eq!(r1.body["code"], "CELL.UNAVAILABLE");
+    assert!(r1.body["retry_after_ms"].as_u64().is_some());
 
-    // 2. Once the cell replaces the interrupted (`Creating`) start, it answers
-    //    200 with `repeated: false`, counted once, same run_id throughout!
+    // Seed an actual `Creating` start-ledger record in the cell (as left by a
+    // cell killed mid-start) using the exact derived run_id / start_hash /
+    // start_device from attempt 1.
+    let hit0 = &pools.desktop.hits_on(PATH_START)[0];
+    let seeded_rid = hit0.body["run_id"].as_str().expect("run_id").to_string();
+    let seeded_hash = hit0.body["start_hash"]
+        .as_str()
+        .expect("start_hash")
+        .to_string();
+    let seeded_dev = hit0.body["start_device"]
+        .as_str()
+        .expect("start_device")
+        .to_string();
+    pools.desktop.seed_creating_start(
+        "tenant-faulted",
+        "seat-1",
+        &seeded_rid,
+        &seeded_hash,
+        &seeded_dev,
+    );
+
+    // 2. Second try while cell still answers 500 `instance_faulted` -> retryable 503.
+    pools.desktop.fail_next_with_error(500, "instance_faulted");
+    let r2 = c.post("/v1/workflows/start", body.clone()).await;
+    assert_eq!(r2.status, StatusCode::SERVICE_UNAVAILABLE, "{}", r2.body);
+    assert_eq!(r2.body["code"], "CELL.UNAVAILABLE");
+    assert_eq!(h.state.metrics.runs_started_total(), 0);
+
+    // 3. Once the cell replaces the `Creating` record, it answers 200 with
+    //    `repeated: false`, counted once, same run_id throughout!
     let ok = c.post("/v1/workflows/start", body).await;
     assert_eq!(ok.status, StatusCode::OK, "{}", ok.body);
     assert_eq!(ok.body["directive"]["step_seq"], 1);
+    assert_eq!(ok.body["run_id"], seeded_rid);
     assert_eq!(h.state.metrics.runs_started_total(), 1);
-    let run_id = ok.body["run_id"].as_str().expect("run_id");
 
     let start_hits = pools.desktop.hits_on(PATH_START);
     assert_eq!(start_hits.len(), 3);
     for hit in &start_hits {
         assert_eq!(
-            hit.body["run_id"], run_id,
+            hit.body["run_id"], seeded_rid,
             "every retry must send the exact same run_id"
         );
     }
     assert_eq!(pools.desktop.instances_of("tenant-faulted", "seat-1"), 1);
+}
+
+#[tokio::test]
+async fn switch_off_pool_uses_random_run_id_and_omits_start_ledger_fields() {
+    let pools = cell::Pools::start();
+    // Default `stable_starts` is empty (off for both pools).
+    let h = Harness::with(Options {
+        pools: Some(pools.clone()),
+        ..Options::default()
+    });
+    let c = h.client("tenant-off", "seat-1").await;
+    let body = start_body("sample-main", Some("req-off-1"), "Off");
+
+    let first = c.post("/v1/workflows/start", body.clone()).await;
+    assert_eq!(first.status, StatusCode::OK, "{}", first.body);
+    let hit = &pools.desktop.hits_on(PATH_START)[0];
+    assert!(
+        hit.body.get("start_hash").is_none(),
+        "switch off must not send start_hash: {}",
+        hit.body
+    );
+    assert!(
+        hit.body.get("start_device").is_none(),
+        "switch off must not send start_device: {}",
+        hit.body
+    );
+    assert!(
+        hit.body.get("only_existing").is_none(),
+        "switch off must not send only_existing: {}",
+        hit.body
+    );
+
+    // Repeat within the legacy cache window replays from Redis with header and
+    // zero extra cell calls.
+    let rep = c.post("/v1/workflows/start", body).await;
+    assert_eq!(rep.status, StatusCode::OK, "{}", rep.body);
+    assert_eq!(rep.headers[IDEMPOTENT_REPLAY_HEADER], "true");
+    assert_eq!(rep.body["run_id"], first.body["run_id"]);
+    assert_eq!(pools.desktop.hits_on(PATH_START).len(), 1);
+}
+
+#[tokio::test]
+async fn missing_repeated_flag_with_switch_on_returns_retryable_503() {
+    let pools = cell::Pools::start();
+    let h = Harness::with(Options {
+        pools: Some(pools.clone()),
+        stable_starts: stable_desktop(),
+        ..Options::default()
+    });
+    let c = h.client("tenant-no-rep", "seat-1").await;
+    pools.desktop.omit_repeated_next_start();
+
+    let res = c
+        .post(
+            "/v1/workflows/start",
+            start_body("sample-main", Some("req-no-rep"), "NoRep"),
+        )
+        .await;
+    assert_eq!(res.status, StatusCode::SERVICE_UNAVAILABLE, "{}", res.body);
+    assert_eq!(res.body["code"], "CELL.UNAVAILABLE");
+    assert!(res.body["retry_after_ms"].as_u64().is_some());
+    assert!(res.body.get("run_token").is_none());
+    assert_eq!(h.state.metrics.runs_started_total(), 0);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn start_version_gate_sends_only_existing_and_works_even_after_redis_flush() {
+    let m = MockRedis::start().expect("mock redis");
+    let pools = cell::Pools::start();
+    let h = Harness::with(Options {
+        redis: Some(redis_stores(&m.url())),
+        pools: Some(pools.clone()),
+        min_desktop_version_start: Some(PlainVersion::new(0, 1, 85)),
+        stable_starts: stable_desktop(),
+        ..Options::default()
+    });
+    let c = h.client("tenant-oe", "seat-1").await;
+
+    // 1. Unknown start from 0.1.80 sends `only_existing: true` -> cell answers
+    //    404 unknown_start -> gateway maps to 426 PROTOCOL.UPDATE_REQUIRED and
+    //    creates zero runs.
+    let unknown = c
+        .post_with_headers(
+            "/v1/workflows/start",
+            start_body("sample-main", Some("req-oe-unknown"), "Unknown"),
+            &[
+                ("user-agent", "tamma-desktop/0.1.80"),
+                (CLIENT_CAPABILITIES_HEADER, CAPABILITY_OPTIONAL_MAX_TURNS),
+            ],
+        )
+        .await;
+    assert_eq!(
+        unknown.status,
+        StatusCode::UPGRADE_REQUIRED,
+        "{}",
+        unknown.body
+    );
+    assert_eq!(unknown.body["code"], "PROTOCOL.UPDATE_REQUIRED");
+    assert_eq!(pools.desktop.instances_of("tenant-oe", "seat-1"), 0);
+    assert_eq!(
+        pools.desktop.hits_on(PATH_START)[0].body["only_existing"],
+        json!(true)
+    );
+
+    // 2. Start on 0.1.85, then completely flush Redis (lose head + cache) and
+    //    re-register device: repeat from 0.1.80 sends `only_existing: true`,
+    //    cell finds the existing start and returns 200 OK!
+    let body = start_body("sample-main", Some("req-oe-known"), "Known");
+    let first = c
+        .post_with_headers(
+            "/v1/workflows/start",
+            body.clone(),
+            &[
+                ("user-agent", "tamma-desktop/0.1.85"),
+                (CLIENT_CAPABILITIES_HEADER, CAPABILITY_OPTIONAL_MAX_TURNS),
+            ],
+        )
+        .await;
+    assert_eq!(first.status, StatusCode::OK, "{}", first.body);
+    let rid = first.body["run_id"].as_str().expect("run_id").to_string();
+
+    m.flush_all();
+    assert_eq!(c.register().await.status, StatusCode::CREATED);
+
+    let rep = c
+        .post_with_headers(
+            "/v1/workflows/start",
+            body,
+            &[
+                ("user-agent", "tamma-desktop/0.1.80"),
+                (CLIENT_CAPABILITIES_HEADER, CAPABILITY_OPTIONAL_MAX_TURNS),
+            ],
+        )
+        .await;
+    assert_eq!(rep.status, StatusCode::OK, "{}", rep.body);
+    assert_eq!(rep.body["run_id"], rid);
+    assert_eq!(pools.desktop.instances_of("tenant-oe", "seat-1"), 1);
+}
+
+#[tokio::test]
+async fn run_context_device_id_ignored_in_start_hash_returns_other_device_not_mismatch() {
+    let pools = cell::Pools::start();
+    let h = Harness::with(Options {
+        pools: Some(pools.clone()),
+        stable_starts: stable_desktop(),
+        ..Options::default()
+    });
+    let dev1 = h.client("tenant-rc", "seat-1").await;
+    let dev2 = second_device(&dev1, "dev-rc-2").await;
+
+    let mut b1 = start_body("desktop-requirements", Some("req-rc-dev"), "Req");
+    b1["run_context"] = req_ctx(&dev1.device_id);
+    let s1 = dev1.post("/v1/workflows/start", b1).await;
+    assert_eq!(s1.status, StatusCode::OK, "{}", s1.body);
+    let rid = s1.body["run_id"].as_str().expect("run_id").to_string();
+
+    // Device 2 repeats the same start after re-sign-in with its own
+    // `run_context.device_id`: must get 409 run_owned_by_other_device with
+    // `run_id`, NOT 409 start_request_mismatch!
+    let mut b2 = start_body("desktop-requirements", Some("req-rc-dev"), "Req");
+    b2["run_context"] = req_ctx(&dev2.device_id);
+    let s2 = dev2.post("/v1/workflows/start", b2).await;
+    assert_eq!(s2.status, StatusCode::CONFLICT, "{}", s2.body);
+    assert_eq!(s2.body["code"], "run_owned_by_other_device");
+    assert_eq!(s2.body["run_id"], rid);
+    assert!(s2.body.get("run_token").is_none());
+}
+
+#[tokio::test]
+async fn uncertain_start_outcomes_map_to_503_with_retry_after_and_429_stays_429() {
+    let pools = cell::Pools::start();
+    let h = Harness::with(Options {
+        pools: Some(pools.clone()),
+        stable_starts: stable_desktop(),
+        ..Options::default()
+    });
+    let c = h.client("tenant-uncertain", "seat-1").await;
+    let body = start_body("sample-main", Some("req-uncertain"), "Uncertain");
+
+    // 500 -> 503 with retry_after_ms
+    pools.desktop.fail_next_with(500);
+    let r500 = c.post("/v1/workflows/start", body.clone()).await;
+    assert_eq!(
+        r500.status,
+        StatusCode::SERVICE_UNAVAILABLE,
+        "{}",
+        r500.body
+    );
+    assert_eq!(r500.body["code"], "CELL.UNAVAILABLE");
+    assert!(r500.body["retry_after_ms"].as_u64().is_some());
+
+    // Undecodable 200 body -> 503 with retry_after_ms
+    pools
+        .desktop
+        .fail_next_with_text(200, "not-valid-json".into());
+    let rbad = c.post("/v1/workflows/start", body.clone()).await;
+    assert_eq!(
+        rbad.status,
+        StatusCode::SERVICE_UNAVAILABLE,
+        "{}",
+        rbad.body
+    );
+    assert_eq!(rbad.body["code"], "CELL.UNAVAILABLE");
+    assert!(rbad.body["retry_after_ms"].as_u64().is_some());
+
+    // 429 -> stays 429
+    pools.desktop.fail_next_with(429);
+    let r429 = c.post("/v1/workflows/start", body).await;
+    assert_eq!(r429.status, StatusCode::TOO_MANY_REQUESTS, "{}", r429.body);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn receipt_accepted_at_cell_with_lost_reply_then_start_repeat_returns_already_advanced() {
+    let m = MockRedis::start().expect("mock redis");
+    let pools = cell::Pools::start();
+    let h = Arc::new(Harness::with(Options {
+        redis: Some(redis_stores(&m.url())),
+        pools: Some(pools.clone()),
+        stable_starts: stable_desktop(),
+        ..Options::default()
+    }));
+    let c = h.client("tenant-lost-rcpt", "seat-1").await;
+    let body = start_body("sample-main", Some("req-lost-rcpt"), "LostRcpt");
+    let s1 = c.post("/v1/workflows/start", body.clone()).await;
+    assert_eq!(s1.status, StatusCode::OK, "{}", s1.body);
+    let rid = s1.body["run_id"].as_str().expect("run_id").to_string();
+    let tok = s1.body["run_token"].clone();
+
+    // Send next-step, hold its reply at the cell AFTER the cell has accepted
+    // the receipt and advanced, and fail Redis so the gateway cannot save the
+    // new head (simulating a gateway crash before saving the receipt reply).
+    let gate = pools.desktop.hold_next_request();
+    let step_task = {
+        let h = h.clone();
+        let bearer = c.bearer.clone();
+        let device = c.device.clone();
+        let device_id = c.device_id.clone();
+        tokio::spawn(async move {
+            let cl = Client {
+                h: &h,
+                bearer,
+                device,
+                device_id,
+            };
+            cl.next(&tok, 1, "plan", receipt(&["plan"])).await
+        })
+    };
+    gate.held().await;
+    m.set_failing(true);
+    gate.open();
+    let _ = step_task.await.expect("step task");
+
+    // Recover Redis: gateway still only had step-1 head, yet repeating START
+    // asks the cell, which sees the accepted receipt and answers 409
+    // run_already_advanced with `run_id`.
+    m.set_failing(false);
+    let rep = c.post("/v1/workflows/start", body).await;
+    assert_eq!(rep.status, StatusCode::CONFLICT, "{}", rep.body);
+    assert_eq!(rep.body["code"], "run_already_advanced");
+    assert_eq!(rep.body["run_id"], rid);
+    assert!(rep.body.get("run_token").is_none());
+}
+
+#[tokio::test]
+async fn other_device_finishes_interrupted_creating_start_then_owner_recovers() {
+    let pools = cell::Pools::start();
+    let h = Harness::with(Options {
+        pools: Some(pools.clone()),
+        stable_starts: stable_desktop(),
+        ..Options::default()
+    });
+    let dev_a = h.client("tenant-int-b", "seat-1").await;
+    let dev_b = second_device(&dev_a, "dev-int-b").await;
+    let body = start_body("sample-main", Some("req-int-owner"), "IntOwner");
+
+    // Device A's start gets interrupted (cell left a `Creating` record).
+    pools.desktop.fail_next_with_error(500, "instance_faulted");
+    let r1 = dev_a.post("/v1/workflows/start", body.clone()).await;
+    assert_eq!(r1.status, StatusCode::SERVICE_UNAVAILABLE, "{}", r1.body);
+    let hit0 = &pools.desktop.hits_on(PATH_START)[0];
+    let rid = hit0.body["run_id"].as_str().expect("run_id").to_string();
+    let shash = hit0.body["start_hash"]
+        .as_str()
+        .expect("start_hash")
+        .to_string();
+    let sdev = hit0.body["start_device"]
+        .as_str()
+        .expect("start_device")
+        .to_string();
+    pools
+        .desktop
+        .seed_creating_start("tenant-int-b", "seat-1", &rid, &shash, &sdev);
+
+    // Device B repeats the same START: cell finishes creation of A's record
+    // (`repeated: false`, `start_device: dev_a`). Gateway checks owner even on
+    // `repeated: false`, refuses B with 409 run_owned_by_other_device (no token,
+    // no unknown owner written to head).
+    let rb = dev_b.post("/v1/workflows/start", body.clone()).await;
+    assert_eq!(rb.status, StatusCode::CONFLICT, "{}", rb.body);
+    assert_eq!(rb.body["code"], "run_owned_by_other_device");
+    assert_eq!(rb.body["run_id"], rid);
+    assert!(rb.body.get("run_token").is_none());
+
+    // Device A retries START and gets 200 OK with a usable token!
+    let ra = dev_a.post("/v1/workflows/start", body).await;
+    assert_eq!(ra.status, StatusCode::OK, "{}", ra.body);
+    assert_eq!(ra.body["run_id"], rid);
+    let mut cur = Cursor::from_start(&ra);
+    let (_, adv) = cur.step(&dev_a, receipt(&["plan"])).await;
+    assert_eq!(adv.status, StatusCode::OK, "{}", adv.body);
+    assert_eq!(pools.desktop.instances_of("tenant-int-b", "seat-1"), 1);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn takeover_during_in_flight_start_cell_call_returns_other_device() {
+    let pools = cell::Pools::start();
+    let h = Arc::new(Harness::with(Options {
+        pools: Some(pools.clone()),
+        stable_starts: stable_desktop(),
+        ..Options::default()
+    }));
+    let dev_a = h.client("tenant-race", "seat-1").await;
+    let dev_b = second_device(&dev_a, "dev-race-b").await;
+    let body = start_body("sample-main", Some("req-race-takeover"), "Race");
+
+    let s1 = dev_a.post("/v1/workflows/start", body.clone()).await;
+    assert_eq!(s1.status, StatusCode::OK, "{}", s1.body);
+    let rid = s1.body["run_id"].as_str().expect("run_id").to_string();
+
+    // Device A repeats START; hold its cell reply at the gate.
+    let gate = pools.desktop.hold_next_request();
+    let rep_a_task = {
+        let h = h.clone();
+        let bearer = dev_a.bearer.clone();
+        let device = dev_a.device.clone();
+        let device_id = dev_a.device_id.clone();
+        let body = body.clone();
+        tokio::spawn(async move {
+            let cl = Client {
+                h: &h,
+                bearer,
+                device,
+                device_id,
+            };
+            cl.post("/v1/workflows/start", body).await
+        })
+    };
+    gate.held().await;
+
+    // While A's cell call is in flight, advance clock by 1ms and have Device B
+    // take over via `continue` (raises head `since_ms` with owner = dev_b).
+    h.advance(10);
+    let cont_b = dev_b
+        .post("/v1/workflows/continue", json!({"run_id": rid}))
+        .await;
+    assert_eq!(cont_b.status, StatusCode::OK, "{}", cont_b.body);
+    assert_eq!(cont_b.body["outcome"], "continued");
+
+    // Release A's cell reply: saving the head fails because B took over ->
+    // gateway returns 409 run_owned_by_other_device with `run_id`, not 200!
+    gate.open();
+    let rep_a = rep_a_task.await.expect("rep_a");
+    assert_eq!(rep_a.status, StatusCode::CONFLICT, "{}", rep_a.body);
+    assert_eq!(rep_a.body["code"], "run_owned_by_other_device");
+    assert_eq!(rep_a.body["run_id"], rid);
+    assert!(rep_a.body.get("run_token").is_none());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn old_and_new_gateways_side_by_side_both_orders_never_create_second_run() {
+    let m = MockRedis::start().expect("mock redis");
+    let id = ReplicaIdentity::generate();
+    let pools = cell::Pools::start();
+
+    // Old gateway: stable_starts empty (legacy behavior).
+    let gw_old = Harness::with(Options {
+        replica: Some(id.clone()),
+        redis: Some(redis_stores(&m.url())),
+        pools: Some(pools.clone()),
+        stable_starts: BTreeSet::new(),
+        ..Options::default()
+    });
+    // New gateway: stable_starts enabled for Desktop + Saas.
+    let gw_new = Harness::with(Options {
+        replica: Some(id),
+        redis: Some(redis_stores(&m.url())),
+        pools: Some(pools.clone()),
+        stable_starts: stable_both(),
+        ..Options::default()
+    });
+
+    let c_old = gw_old.client("tenant-mix", "seat-1").await;
+    let c_new = Client {
+        h: &gw_new,
+        bearer: c_old.bearer.clone(),
+        device: c_old.device.clone(),
+        device_id: c_old.device_id.clone(),
+    };
+    let dev2_new = second_device(&c_new, "dev-mix-2").await;
+
+    // Order 1: Old gateway starts first -> new gateway repeats same START ->
+    // hits legacy key (run_id != derived_run_id), replays old step-1 answer
+    // without creating a second run.
+    let b_old_first = start_body("sample-main", Some("req-old-first"), "OldFirst");
+    let r_old1 = c_old.post("/v1/workflows/start", b_old_first.clone()).await;
+    assert_eq!(r_old1.status, StatusCode::OK, "{}", r_old1.body);
+    let rid_old1 = r_old1.body["run_id"].as_str().expect("run_id").to_string();
+
+    let r_new1 = c_new.post("/v1/workflows/start", b_old_first.clone()).await;
+    assert_eq!(r_new1.status, StatusCode::OK, "{}", r_new1.body);
+    assert_eq!(r_new1.body["run_id"], rid_old1);
+    assert_eq!(r_new1.headers[IDEMPOTENT_REPLAY_HEADER], "true");
+    assert_eq!(pools.desktop.instances_of("tenant-mix", "seat-1"), 1);
+
+    // Other device on new gateway gets 409 run_owned_by_other_device with old run_id.
+    let r_other = dev2_new
+        .post("/v1/workflows/start", b_old_first.clone())
+        .await;
+    assert_eq!(r_other.status, StatusCode::CONFLICT, "{}", r_other.body);
+    assert_eq!(r_other.body["code"], "run_owned_by_other_device");
+    assert_eq!(r_other.body["run_id"], rid_old1);
+
+    // Once advanced, new gateway returns 409 run_already_advanced with old run_id.
+    let mut cur = Cursor::from_start(&r_old1);
+    let _ = cur.step(&c_old, receipt(&["plan"])).await;
+    let r_adv = c_new.post("/v1/workflows/start", b_old_first).await;
+    assert_eq!(r_adv.status, StatusCode::CONFLICT, "{}", r_adv.body);
+    assert_eq!(r_adv.body["code"], "run_already_advanced");
+    assert_eq!(r_adv.body["run_id"], rid_old1);
+    assert_eq!(pools.desktop.instances_of("tenant-mix", "seat-1"), 1);
+
+    // Order 2: New gateway starts first (writes legacy key) -> old gateway
+    // repeats same START -> hits legacy key, returns same run_id, zero extra runs.
+    let b_new_first = start_body("sample-main", Some("req-new-first"), "NewFirst");
+    let r_new2 = c_new.post("/v1/workflows/start", b_new_first.clone()).await;
+    assert_eq!(r_new2.status, StatusCode::OK, "{}", r_new2.body);
+    let rid_new2 = r_new2.body["run_id"].as_str().expect("run_id").to_string();
+
+    let r_old2 = c_old.post("/v1/workflows/start", b_new_first).await;
+    assert_eq!(r_old2.status, StatusCode::OK, "{}", r_old2.body);
+    assert_eq!(r_old2.body["run_id"], rid_new2);
+    assert_eq!(r_old2.headers[IDEMPOTENT_REPLAY_HEADER], "true");
+    assert_eq!(pools.desktop.instances_of("tenant-mix", "seat-1"), 2);
 }

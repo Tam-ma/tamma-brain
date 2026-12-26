@@ -315,10 +315,15 @@ All are `POST` with a JSON body.
    the run's next event. It may look like an empty history; the run is not affected.
 5. `start`, `next-step` and `respond` return a new `run_token`; always send the latest one.
    The exception is a resume at a wait on Lite (see 3), which returns the token you sent.
-   `events` returns none, so keep the current token. Repeating one of those three calls,
+   `events` returns none, so keep the current token. Repeating `next-step` or `respond`,
    with a fresh proof and the same `client_request_id` or the same `next-step` receipt,
    replays the original answer and sets `x-tamma-idempotent-replay: true` (except a
-   resume on the cells and a resume at a wait on Lite, see 3). A replayed answer to a wait is the answer as it was, child tokens
+   resume on the cells and a resume at a wait on Lite, see 3). Repeating `start` with the
+   same `client_request_id` replays the original answer with `x-tamma-idempotent-replay: true`
+   on pools without stable starts enabled; on pools with `TAMMA_BRAIN_STABLE_STARTS` enabled,
+   a repeated `start` always asks the cell and either returns `200` (step 1, no replay header)
+   or `409` (`start_request_mismatch`, `run_owned_by_other_device`, `run_already_advanced`,
+   or `instance_finished`; see "Repeating `POST /v1/workflows/start`" below). A replayed answer to a wait is the answer as it was, child tokens
    included; keep any newer tokens you have. The same
    receipt for the same step, sent again within the replay window (15 min), is answered
    even if its token has expired since (`next-step` has no request id: the step and the

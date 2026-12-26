@@ -146,6 +146,8 @@ struct Inner {
     /// If set, the next `start` produces this first directive instead of `Execute`
     /// (e.g. `AwaitHuman` or `SpawnSubWorkflows`).
     start_first_directive: Mutex<Option<InternalCellDecision>>,
+    /// If true, the next `start` omits `repeated` from its JSON response.
+    omit_repeated_start: std::sync::atomic::AtomicBool,
     /// Per instance: since when its step waits for a person, as reported.
     step_waits: Mutex<HashMap<String, u64>>,
     /// More runs for every `/workflows/open`.
@@ -360,6 +362,7 @@ impl MockCell {
             fail_after_start_create: Mutex::new(None),
             start_ledger: Mutex::new(HashMap::new()),
             start_first_directive: Mutex::new(None),
+            omit_repeated_start: std::sync::atomic::AtomicBool::new(false),
         });
         let app = Router::new()
             .route(PATH_START, post(start))
@@ -435,6 +438,14 @@ impl MockCell {
     /// `continue` returns the same directive.
     pub fn start_next_with(&self, decision: InternalCellDecision) {
         *self.inner.start_first_directive.lock().expect("lock") = Some(decision);
+    }
+
+    /// Omit `repeated` on the next `start` response (simulates a cell that
+    /// does not yet support the start-ledger response fields).
+    pub fn omit_repeated_next_start(&self) {
+        self.inner
+            .omit_repeated_start
+            .store(true, Ordering::Relaxed);
     }
 
     /// Seed an interrupted (`Creating`) start-ledger entry with no usable run
@@ -1068,8 +1079,8 @@ async fn start(
     if let Some(fail) = record(&inner, PATH_START, &tenant, &req) {
         return fail;
     }
-    // Mirror `/Volumes/Big/tmp/start-ledger/contract.md`:
-    // Permanent start ledger keyed by `(tenant_id, run_id)` under the start lock.
+    // Start ledger keyed by `(tenant_id, run_id)`. Hold the ledger lock across
+    // lookup and creation so concurrent starts for the same run_id serialize.
     let db = database_of(&inner);
     let inner = &*inner;
     if req.caller.tenant_id != tenant || req.caller.pool != inner.pool {
@@ -1082,14 +1093,10 @@ async fn start(
         return StatusCode::BAD_REQUEST.into_response();
     }
 
+    let omit_repeated = inner.omit_repeated_start.swap(false, Ordering::Relaxed);
     let ledger_key = (req.caller.tenant_id.clone(), req.run_id.clone());
-    let existing_entry = db
-        .start_ledger
-        .lock()
-        .expect("lock")
-        .get(&ledger_key)
-        .cloned();
-    if let Some(entry) = existing_entry {
+    let mut ledger = db.start_ledger.lock().expect("lock");
+    if let Some(entry) = ledger.get(&ledger_key).cloned() {
         // 1. Other seat of the same tenant -> 409 run_id_conflict.
         if entry.seat_id != req.caller.seat_id {
             return (
@@ -1122,7 +1129,7 @@ async fn start(
                 .as_deref()
                 .and_then(|iid| db.instances.lock().expect("lock").get(iid).cloned());
             let Some(inst) = inst_opt else {
-                if let Some(e) = db.start_ledger.lock().expect("lock").get_mut(&ledger_key) {
+                if let Some(e) = ledger.get_mut(&ledger_key) {
                     e.state = MockStartState::Ended;
                 }
                 return (
@@ -1132,7 +1139,7 @@ async fn start(
                     .into_response();
             };
             if inst.finished {
-                if let Some(e) = db.start_ledger.lock().expect("lock").get_mut(&ledger_key) {
+                if let Some(e) = ledger.get_mut(&ledger_key) {
                     e.state = MockStartState::Ended;
                 }
                 return (
@@ -1143,7 +1150,7 @@ async fn start(
             }
             let iid = entry.instance_id.clone().expect("instance_id");
             let (_, _, _, ctx) = inst.root.as_ref().expect("root");
-            // 6. Moved on past first directive -> 409 run_already_advanced with repeated + start_device.
+            // 6. Moved on past first directive -> 409 run_already_advanced.
             if entry.first_bookmark.as_deref() != Some(inst.bookmark.as_str()) {
                 return (
                     StatusCode::CONFLICT,
@@ -1155,16 +1162,16 @@ async fn start(
                 )
                     .into_response();
             }
-            // 5. Still at its first directive -> 200 with repeated: true, start_device, delivers_changes.
+            // 5. Still at its first directive -> 200 with repeated: true.
             let decision = if inst.pending_wait.is_some() {
                 InternalCellDecision::AwaitHuman(inst.last_wait.expect("open wait"))
             } else if inst.stage == "fan" {
-                let r = if inst.each.is_some() {
-                    each_answer(&db, iid.clone(), inst.bookmark.clone())
+                drop(ledger);
+                return if inst.each.is_some() {
+                    each_answer(&db, iid, inst.bookmark)
                 } else {
-                    subflow_answer(&db, iid.clone(), inst.bookmark.clone())
+                    subflow_answer(&db, iid, inst.bookmark)
                 };
-                return r;
             } else {
                 let replay_step = if inst.stage == "triage.mark" {
                     InternalStep {
@@ -1188,17 +1195,23 @@ async fn start(
             };
             return Json(InternalCellDirectiveResponse {
                 delivers_changes: entry.delivers_changes,
-                repeated: Some(true),
+                repeated: (!omit_repeated).then_some(true),
                 start_device: entry.start_device.clone(),
                 ..directive(iid, inst.bookmark, decision, ctx.clone())
             })
             .into_response();
         }
-        // 4. state == Creating without a usable run: fall through to create/replace
-        //    under the same run_id and answer repeated: false!
+        // 4. state == Creating without a usable run: fall through under the
+        //    same lock to finish/replace and answer repeated: false.
     } else {
-        // Write `creating` before creating the instance.
-        db.start_ledger.lock().expect("lock").insert(
+        if req.only_existing == Some(true) {
+            return (
+                StatusCode::NOT_FOUND,
+                Json(serde_json::json!({"error": "unknown_start"})),
+            )
+                .into_response();
+        }
+        ledger.insert(
             ledger_key.clone(),
             MockStartLedger {
                 seat_id: req.caller.seat_id.clone(),
@@ -1272,7 +1285,6 @@ async fn start(
     };
     let delivers_changes = *inner.start_delivers_changes.lock().expect("lock");
     let record_device = {
-        let mut ledger = db.start_ledger.lock().expect("lock");
         let e = ledger.get_mut(&ledger_key).expect("ledger entry");
         e.instance_id = Some(id.clone());
         e.state = MockStartState::Created;
@@ -1280,6 +1292,7 @@ async fn start(
         e.delivers_changes = delivers_changes;
         e.start_device.clone()
     };
+    drop(ledger);
     if let Some(status) = inner.fail_after_start_create.lock().expect("lock").take() {
         return StatusCode::from_u16(status)
             .unwrap_or(StatusCode::INTERNAL_SERVER_ERROR)
@@ -1304,7 +1317,9 @@ async fn start(
     Json(InternalCellDirectiveResponse {
         delivers_changes,
         approval_changes,
-        repeated: req.start_hash.as_ref().map(|_| false),
+        repeated: (!omit_repeated)
+            .then_some(false)
+            .filter(|_| req.start_hash.is_some()),
         start_device: record_device,
         ..directive(id, bookmark, decision, req.run_context)
     })

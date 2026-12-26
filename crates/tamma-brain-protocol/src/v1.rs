@@ -4522,6 +4522,11 @@ pub mod internal {
         /// ownership even when no Redis head exists.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pub start_device: Option<String>,
+        /// When `true`, the cell answers only for an already-known start
+        /// (including an interrupted `creating` start) and returns
+        /// `404 {"error": "unknown_start"}` without writing anything otherwise.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub only_existing: Option<bool>,
     }
 
     /// What a start from this caller could pin: the start's caller, protocol

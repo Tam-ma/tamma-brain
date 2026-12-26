@@ -954,60 +954,74 @@ async fn workflow_catalog(
 }
 
 /// Hashes a `StartRunRequest` as sent, stripping negotiated fields
-/// (`capabilities` and `protocol_version`) so an updated Desktop retrying the
-/// same start with newer capabilities/protocol matches the original start.
+/// (`capabilities` and `protocol_version`) and `run_context.device_id`
+/// (covered by the opaque `start_device` tag).
 fn start_request_hash(req: &StartRunRequest) -> Result<[u8; 32], ApiError> {
     let mut canonical = req.clone();
     canonical.capabilities = None;
     canonical.protocol_version = None;
+    if let Some(rc) = &mut canonical.run_context {
+        rc.device_id.clear();
+    }
     Ok(sha256(&[&encode(&canonical)?]))
 }
 
-/// Validates a short-lived `Op::Start` cached response before returning it.
-/// Used on both `lookup` hits and `store` hits so pool, tenant, seat, device,
-/// ended state, first-directive state, and merged capabilities are ALWAYS
-/// verified.
-fn validate_short_start_hit(
+/// Checks the legacy short-lived `Op::Start` key ONLY for an entry whose
+/// `run_id` differs from `derived_run_id` (written by an older gateway or
+/// before `TAMMA_BRAIN_STABLE_STARTS` was enabled for this pool).
+#[allow(clippy::too_many_arguments)]
+fn check_legacy_pre_switch_start(
     st: &AppState,
     ctx: &tamma_brain_core::auth::AuthContext,
-    body: Arc<[u8]>,
+    legacy_key: &IdemKey,
+    derived_run_id: uuid::Uuid,
+    start_fp: &[u8; 32],
+    legacy_fp: &[u8; 32],
     merged_caps: &[String],
     now: u64,
 ) -> Result<Option<Response>, ApiError> {
+    let outcome = match st.idem.lookup(legacy_key, legacy_fp, now) {
+        IdemOutcome::Conflict if start_fp != legacy_fp => st.idem.lookup(legacy_key, start_fp, now),
+        other => other,
+    };
+    let body = match outcome {
+        IdemOutcome::Hit(body) => body,
+        IdemOutcome::Unavailable => return Err(store_unavailable().into()),
+        IdemOutcome::Conflict | IdemOutcome::Miss => return Ok(None),
+    };
     let stored: tamma_brain_protocol::StartRunResponse =
         serde_json::from_slice(&body).map_err(|_| store_unavailable())?;
     let claims = st
         .engine
         .tokens()
         .open_unchecked_expiry(&stored.run_token)?;
+    // Written by a new gateway for old gateways to read: ignore and ask the cell.
+    if claims.run_id == derived_run_id {
+        return Ok(None);
+    }
+    // Check pool, tenant, and seat first.
     if claims.pool != ctx.pool || claims.tenant_id != ctx.tenant_id || claims.seat_id != ctx.seat_id
     {
         return Ok(None);
     }
-    let scope = *claims.run_id.as_bytes();
+    let old_scope = *claims.run_id.as_bytes();
     if st
         .idem
-        .terminal(&scope)
+        .terminal(&old_scope)
         .map_err(|_| store_unavailable())?
         .is_some()
     {
-        st.idem
-            .forget_start(&scope)
-            .map_err(|_| store_unavailable())?;
         return Err(CoreError::InstanceFinished.into());
     }
-    let head = st.idem.head(&scope).map_err(|_| store_unavailable())?;
+    let head = st.idem.head(&old_scope).map_err(|_| store_unavailable())?;
     let head_claims = head
         .as_ref()
         .map(|h| st.engine.open_for_seat(ctx, &h.token))
         .transpose()?;
-    // Current owner is the head's device (e.g. after `continue` takeover),
-    // falling back to the stored response's device when no head is present.
-    let other_device = match &head_claims {
-        Some(hc) => hc.device_id != ctx.device_id,
-        None => claims.device_id != ctx.device_id,
-    };
-    if other_device {
+    let owner = head_claims
+        .as_ref()
+        .map_or(claims.device_id.as_str(), |hc| hc.device_id.as_str());
+    if owner != ctx.device_id {
         return Err(CoreError::RunOwnedByOtherDevice {
             run_id: stored.run_id,
         }
@@ -1015,7 +1029,7 @@ fn validate_short_start_hit(
     }
     let mark = st
         .idem
-        .run_mark(&scope, now)
+        .run_mark(&old_scope, now)
         .map_err(|_| store_unavailable())?;
     if mark.position.is_some() || mark.high_water.is_some() {
         return Err(CoreError::RunAlreadyAdvanced {
@@ -1029,52 +1043,17 @@ fn validate_short_start_hit(
             || !hc.pending_children.is_empty()
             || hc.cell.as_ref().map(|c| &c.bookmark_token)
                 != claims.cell.as_ref().map(|c| &c.bookmark_token)
+            || h.since_ms > claims.continued_at_ms
         {
             return Err(CoreError::RunAlreadyAdvanced {
                 run_id: stored.run_id,
             }
             .into());
         }
-        // A same-device `continue` replaced the stored token; do not replay it.
-        if h.since_ms > claims.continued_at_ms {
-            return Ok(None);
-        }
     }
     tamma_brain_core::engine::require_sealed_capabilities(&claims, merged_caps)?;
     st.metrics.idempotent_replay();
     Ok(Some(json_bytes(body, true)))
-}
-
-/// Looks up the short-lived `Op::Start` cache: checks the pool-scoped
-/// `new_key` (derived `run_id`) first, falling back to `legacy_key` only for
-/// answers stored before the deploy.
-#[allow(clippy::too_many_arguments)]
-fn lookup_short_start(
-    st: &AppState,
-    ctx: &tamma_brain_core::auth::AuthContext,
-    new_key: &IdemKey,
-    legacy_key: &IdemKey,
-    start_fp: &[u8; 32],
-    legacy_fp: &[u8; 32],
-    merged_caps: &[String],
-    now: u64,
-) -> Result<Option<Response>, ApiError> {
-    let check_one = |key: &IdemKey| -> Result<Option<Response>, ApiError> {
-        let outcome = match st.idem.lookup(key, start_fp, now) {
-            IdemOutcome::Conflict if legacy_fp != start_fp => st.idem.lookup(key, legacy_fp, now),
-            other => other,
-        };
-        match outcome {
-            IdemOutcome::Hit(body) => validate_short_start_hit(st, ctx, body, merged_caps, now),
-            IdemOutcome::Unavailable => Err(store_unavailable().into()),
-            IdemOutcome::Conflict => Err(CoreError::StartRequestMismatch.into()),
-            IdemOutcome::Miss => Ok(None),
-        }
-    };
-    if let Some(resp) = check_one(new_key)? {
-        return Ok(Some(resp));
-    }
-    check_one(legacy_key)
 }
 
 fn record_run_started(
@@ -1103,6 +1082,139 @@ fn record_run_started(
     });
 }
 
+fn check_start_limit(st: &AppState, seat: &str, now: u64) -> Result<(), ApiError> {
+    st.anomaly
+        .check_signal(seat, Signal::RunStarted, now)
+        .map_err(|ms| {
+            st.metrics.anomaly_blocked();
+            ApiError::rate_limited(ms)
+        })
+}
+
+/// Legacy `start_run` path used when `TAMMA_BRAIN_STABLE_STARTS` does not
+/// include `ctx.pool`: exact pre-change behaviour (random run_id, legacy
+/// short-lived store, no new fields sent to the cell).
+async fn start_run_legacy(
+    st: AppState,
+    auth: WaitAuthed,
+    deadline: Option<Extension<WaitDeadline>>,
+    headers: HeaderMap,
+    req: StartRunRequest,
+) -> Result<Response, ApiError> {
+    let ctx = &auth.ctx;
+    let mut now = st.now();
+    let seat = ctx.seat_key();
+    let idem = match &req.client_request_id {
+        Some(cid) => {
+            if cid.is_empty() || cid.len() > 128 {
+                return Err(CoreError::BadRequest("invalid client_request_id".into()).into());
+            }
+            let scope_full = sha256(&[
+                ctx.tenant_id.as_bytes(),
+                b"\0",
+                ctx.seat_id.as_bytes(),
+                b"\0",
+                cid.as_bytes(),
+            ]);
+            let mut scope = [0u8; 16];
+            scope.copy_from_slice(&scope_full[..16]);
+            let key = IdemKey {
+                scope,
+                step_seq: 0,
+                op: Op::Start,
+            };
+            let fp = sha256(&[&encode(&req)?]);
+            match st.idem.lookup(&key, &fp, now) {
+                IdemOutcome::Hit(body) => {
+                    st.metrics.idempotent_replay();
+                    return Ok(json_bytes(body, true));
+                }
+                IdemOutcome::Unavailable => return Err(store_unavailable().into()),
+                IdemOutcome::Conflict => {
+                    return Err(CoreError::Conflict(
+                        "client_request_id reused with a different request",
+                    )
+                    .into())
+                }
+                IdemOutcome::Miss => Some((key, fp)),
+            }
+        }
+        None => None,
+    };
+    client_version::check_start(&st, &headers)?;
+    let waited = wait_pool(
+        &st,
+        ctx.pool,
+        PoolNeed::Active,
+        &seat,
+        deadline.as_ref().map(|Extension(d)| d),
+    )
+    .await?;
+    let (_inflight, contended) = match idem {
+        Some((key, _)) => {
+            let (g, c) =
+                acquire_inflight(&st, &auth, key, deadline.as_ref().map(|Extension(d)| d)).await?;
+            (Some(g), c)
+        }
+        None => (None, false),
+    };
+    if waited || contended {
+        now = st.now();
+        check_after_wait(&st, &auth, WaitTokenCheck::None, now)?;
+    }
+    if let Some((key, fp)) = idem {
+        match st.idem.lookup(&key, &fp, now) {
+            IdemOutcome::Hit(body) => {
+                st.metrics.idempotent_replay();
+                return Ok(json_bytes(body, true));
+            }
+            IdemOutcome::Unavailable => return Err(store_unavailable().into()),
+            IdemOutcome::Conflict => {
+                return Err(CoreError::Conflict(
+                    "client_request_id reused with a different request",
+                )
+                .into())
+            }
+            IdemOutcome::Miss => {
+                if contended {
+                    return Err(inflight_retry_shortly());
+                }
+            }
+        }
+    }
+    signal(&st, &seat, Signal::RunStarted, now)?;
+    let resp = st
+        .backend
+        .start(ctx, &req, now)
+        .await
+        .inspect_err(|e| cell_failure(&st, e))?;
+    st.backend.note_heads(&resp.run_token, &[])?;
+    let body = encode(&resp)?;
+    if let Some((key, fp)) = idem {
+        match st.idem.store(key, fp, body.clone(), now) {
+            IdemOutcome::Miss => {}
+            IdemOutcome::Hit(existing) => return Ok(json_bytes(existing, true)),
+            IdemOutcome::Unavailable => return Err(store_unavailable().into()),
+            IdemOutcome::Conflict => {
+                return Err(CoreError::Conflict(
+                    "client_request_id reused with a different request",
+                )
+                .into());
+            }
+        }
+    }
+    record_run_started(
+        &st,
+        ctx,
+        &resp.run_id,
+        Some(resp.directive.step_seq),
+        Some(resp.directive.stage_id.clone()),
+        Some(resp.directive.watermark_id.clone()),
+        now,
+    );
+    Ok(json_bytes(body, false))
+}
+
 async fn start_run(
     State(st): State<AppState>,
     auth: WaitAuthed,
@@ -1115,12 +1227,18 @@ async fn start_run(
     let seat = ctx.seat_key();
     let start_fp = start_request_hash(&req)?;
     negotiate(&headers, &mut req)?;
-    let merged_caps: Vec<String> = req.capabilities.clone().unwrap_or_default();
     // Before any replay, limit or count.
     tamma_brain_core::engine::require_current_client(&req)?;
 
+    // Point 1: when `TAMMA_BRAIN_STABLE_STARTS` does not include `ctx.pool`,
+    // behave identically to before this change.
+    if !st.stable_starts.contains(&ctx.pool) {
+        return start_run_legacy(st, auth, deadline, headers, req).await;
+    }
+
+    let merged_caps: Vec<String> = req.capabilities.clone().unwrap_or_default();
     let Some(cid) = req.client_request_id.clone() else {
-        // No client_request_id: random run_id, unchanged from before.
+        // No client_request_id: random run_id, unchanged.
         client_version::check_start(&st, &headers)?;
         st.backend.validate_start_request(&req)?;
         let waited = wait_pool(
@@ -1141,6 +1259,7 @@ async fn start_run(
             .start(ctx, &req, now)
             .await
             .inspect_err(|e| cell_failure(&st, e))?;
+        st.backend.note_heads(&resp.run_token, &[])?;
         let body = encode(&resp)?;
         record_run_started(
             &st,
@@ -1159,11 +1278,6 @@ async fn start_run(
     }
     let run_id = derive_start_run_id(ctx.pool, &ctx.tenant_id, &ctx.seat_id, &cid);
     let scope = *run_id.as_bytes();
-    let new_key = IdemKey {
-        scope,
-        step_seq: 0,
-        op: Op::Start,
-    };
     let legacy_full = sha256(&[
         ctx.tenant_id.as_bytes(),
         b"\0",
@@ -1180,12 +1294,13 @@ async fn start_run(
     };
     let legacy_fp = sha256(&[&encode(&req)?]);
 
-    // 1. Short-lived Op::Start lookup (new pool-scoped key, then legacy key).
-    if let Some(resp) = lookup_short_start(
+    // Point 3: check legacy key ONLY for pre-switch / old-gateway entries
+    // whose run_id != derived_run_id. Never start a new run while one exists.
+    if let Some(resp) = check_legacy_pre_switch_start(
         &st,
         ctx,
-        &new_key,
         &legacy_key,
+        run_id,
         &start_fp,
         &legacy_fp,
         &merged_caps,
@@ -1194,27 +1309,15 @@ async fn start_run(
         return Ok(resp);
     }
 
-    // 2. Known-start check (terminal / head) BEFORE #173's version check so a
-    //    repeat after the short-lived cache expires is never refused for its version.
-    if st
-        .idem
-        .terminal(&scope)
-        .map_err(|_| store_unavailable())?
-        .is_some()
-    {
-        st.idem
-            .forget_start(&scope)
-            .map_err(|_| store_unavailable())?;
-        return Err(CoreError::InstanceFinished.into());
-    }
-    let known_head = st.idem.head(&scope).map_err(|_| store_unavailable())?;
-    if known_head.is_none() {
-        client_version::check_start(&st, &headers)?;
-    }
+    // Point 6: below start minimum -> send `only_existing: true` to the cell;
+    // `404 unknown_start` maps to the usual `426 PROTOCOL.UPDATE_REQUIRED`.
+    let version_err = client_version::check_start(&st, &headers).err();
+    let only_existing = version_err.is_some();
 
-    // 3. Validate request before pool wait and cell call.
+    // Validate before pool wait and cell call.
     st.backend.validate_start_request(&req)?;
 
+    let known_head = st.idem.head(&scope).map_err(|_| store_unavailable())?;
     let pinned_cell_id = known_head
         .as_ref()
         .and_then(|h| st.engine.open_for_seat(ctx, &h.token).ok())
@@ -1231,66 +1334,58 @@ async fn start_run(
         deadline.as_ref().map(|Extension(d)| d),
     )
     .await?;
-    let (_inflight, contended) =
-        acquire_inflight(&st, &auth, new_key, deadline.as_ref().map(|Extension(d)| d)).await?;
-    if waited || contended {
+    if waited {
         now = st.now();
         check_after_wait(&st, &auth, WaitTokenCheck::None, now)?;
     }
-    if let Some(resp) = lookup_short_start(
-        &st,
-        ctx,
-        &new_key,
-        &legacy_key,
-        &start_fp,
-        &legacy_fp,
-        &merged_caps,
-        now,
-    )? {
-        return Ok(resp);
-    }
-    if contended {
-        return Err(inflight_retry_shortly());
-    }
 
-    // 4. Rate limit / harvesting check before calling the cell.
-    signal(&st, &seat, Signal::RunStarted, now)?;
+    // Point 8: check start limit before calling the cell; record only on `repeated: false`.
+    check_start_limit(&st, &seat, now)?;
 
-    // 5. Call cell PATH_START with derived run_id + start_hash + opaque start_device.
+    // Point 2: always ask the cell when stable starts is enabled.
     let outcome = st
         .backend
-        .start_with_id(ctx, &req, run_id, Some(start_fp), &merged_caps, now)
+        .start_with_id(
+            ctx,
+            &req,
+            run_id,
+            start_fp,
+            only_existing,
+            &merged_caps,
+            now,
+        )
         .await
         .inspect_err(|e| cell_failure(&st, e))?;
     match outcome {
+        StartOutcome::UnknownStart => Err(version_err.unwrap_or_else(|| {
+            ApiError::new(
+                StatusCode::UPGRADE_REQUIRED,
+                ErrorCode::ProtocolUpdateRequired,
+                "Update Tamma Desktop to keep using Tamma AI.",
+            )
+        })),
         StartOutcome::Ended => Err(CoreError::InstanceFinished.into()),
         StartOutcome::OtherDevice { run_id, is_new } => {
             if is_new {
+                let _ = st.anomaly.record(&seat, Signal::RunStarted, now);
                 record_run_started(&st, ctx, &run_id, None, None, None, now);
             }
             Err(CoreError::RunOwnedByOtherDevice { run_id }.into())
         }
         StartOutcome::AlreadyAdvanced { run_id, is_new } => {
             if is_new {
+                let _ = st.anomaly.record(&seat, Signal::RunStarted, now);
                 record_run_started(&st, ctx, &run_id, None, None, None, now);
             }
             Err(CoreError::RunAlreadyAdvanced { run_id }.into())
         }
         StartOutcome::Started { response, is_new } => {
             let body = encode(&response)?;
-            match st.idem.store(new_key, start_fp, body.clone(), now) {
-                IdemOutcome::Miss => {}
-                IdemOutcome::Hit(existing) => {
-                    if let Some(validated) =
-                        validate_short_start_hit(&st, ctx, existing, &merged_caps, now)?
-                    {
-                        return Ok(validated);
-                    }
-                }
-                IdemOutcome::Unavailable => return Err(store_unavailable().into()),
-                IdemOutcome::Conflict => return Err(CoreError::StartRequestMismatch.into()),
-            }
+            // Point 3: also write under the legacy key (best-effort) so an old
+            // gateway running side-by-side can read it during a rolling update.
+            let _ = st.idem.store(legacy_key, legacy_fp, body.clone(), now);
             if is_new {
+                let _ = st.anomaly.record(&seat, Signal::RunStarted, now);
                 record_run_started(
                     &st,
                     ctx,
@@ -2141,16 +2236,24 @@ async fn cancel_open_run(
     if waited {
         check_after_wait(&st, &auth, WaitTokenCheck::None, now)?;
     }
-    let resp = st
-        .backend
-        .cancel_open_run(ctx, run_id, now)
-        .await
-        .inspect_err(|e| cell_failure(&st, e))?;
-    // Atomically remove head and cached start answer once the cell reports the
-    // run ended/cancelled/unknown; fail with retryable 503 if the store fails.
-    st.idem
-        .forget_start(run_id.as_bytes())
-        .map_err(|_| store_unavailable())?;
+    let resp = match st.backend.cancel_open_run(ctx, run_id, now).await {
+        Ok(r) => {
+            st.idem
+                .forget_start(run_id.as_bytes())
+                .map_err(|_| store_unavailable())?;
+            r
+        }
+        Err(CoreError::UnknownInstance) => {
+            st.idem
+                .forget_start(run_id.as_bytes())
+                .map_err(|_| store_unavailable())?;
+            return Err(CoreError::UnknownInstance.into());
+        }
+        Err(e) => {
+            cell_failure(&st, &e);
+            return Err(e.into());
+        }
+    };
     if resp.outcome == CancelOpenRunOutcome::Cancelled {
         st.audit(AuditEvent {
             test_seat: ctx.test_seat,

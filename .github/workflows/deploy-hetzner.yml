@@ -143,6 +143,7 @@ jobs:
           MIN_DESKTOP_VERSION: ${{ vars.TAMMA_BRAIN_MIN_DESKTOP_VERSION || '' }}
           MIN_DESKTOP_VERSION_START: ${{ vars.TAMMA_BRAIN_MIN_DESKTOP_VERSION_START || '' }}
           DESKTOP_PAUSE_VERSION: ${{ vars.TAMMA_BRAIN_DESKTOP_PAUSE_VERSION || '' }}
+          STABLE_STARTS: ${{ vars.TAMMA_BRAIN_STABLE_STARTS || '' }}
           DEPLOY_ENV: ${{ inputs.environment || 'production' }}
           HETZNER_HOST: ${{ secrets.HETZNER_HOST }}
           HETZNER_SSH_USER: ${{ secrets.HETZNER_SSH_USER }}
@@ -485,6 +486,7 @@ jobs:
             printf 'TAMMA_BRAIN_MIN_DESKTOP_VERSION=%s\n' "$MIN_DESKTOP_VERSION"
             printf 'TAMMA_BRAIN_MIN_DESKTOP_VERSION_START=%s\n' "$MIN_DESKTOP_VERSION_START"
             printf 'TAMMA_BRAIN_DESKTOP_PAUSE_VERSION=%s\n' "$DESKTOP_PAUSE_VERSION"
+            printf 'TAMMA_BRAIN_STABLE_STARTS=%s\n' "$STABLE_STARTS"
             printf 'TAMMA_BRAIN_SEAT_ISSUER=%s\n' "$SEAT_ISSUER"
             printf 'TAMMA_BRAIN_SEAT_AUDIENCE=%s\n' "$SEAT_AUDIENCE"
             printf 'TAMMA_BRAIN_SEAT_PUBKEYS=%s\n' "$TAMMA_BRAIN_SEAT_PUBKEYS"

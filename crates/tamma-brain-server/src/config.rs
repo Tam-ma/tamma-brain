@@ -25,6 +25,7 @@
 //! | `TAMMA_BRAIN_MIN_DESKTOP_VERSION` | Hard minimum Tamma Desktop version `x.y.z` (empty or unset = off; raising it cuts off running runs and needs an explicit decision) |
 //! | `TAMMA_BRAIN_MIN_DESKTOP_VERSION_START` | Lowest Tamma Desktop version `x.y.z` allowed to start new runs (empty or unset = off; existing runs finish) |
 //! | `TAMMA_BRAIN_DESKTOP_PAUSE_VERSION` | First Tamma Desktop version `x.y.z` that can pause a run for an update (empty or unset = nobody refused mid-run) |
+//! | `TAMMA_BRAIN_STABLE_STARTS` | Comma-separated pools (`desktop`, `saas`) that use stable `run_id` derivation and cell-ledger deduplication (empty = off) |
 //! | `TAMMA_BRAIN_CLOSED_POOL_WAIT_SECS` | Hold requests while a pool or pinned cell is intentionally offline/closed (default 45, 0 = off, clamped to at most 45) |
 //! | `TAMMA_BRAIN_CLOSED_POOL_MAX_WAITERS` | Max concurrent requests waiting for a closed pool (default 256; above it, 503 at once) |
 //! | `GH_APP_*` | The Tamma Desktop GitHub App; see [`crate::github`] (each endpoint answers 503 until its secrets are set) |
@@ -437,6 +438,7 @@ impl ServerConfig {
         let min_desktop_version_start =
             parse_plain_version("TAMMA_BRAIN_MIN_DESKTOP_VERSION_START")?;
         let desktop_pause_version = parse_plain_version("TAMMA_BRAIN_DESKTOP_PAUSE_VERSION")?;
+        let stable_starts = parse_stable_starts()?;
 
         Ok(Self {
             addr,
@@ -462,12 +464,46 @@ impl ServerConfig {
                 min_desktop_version,
                 min_desktop_version_start,
                 desktop_pause_version,
+                stable_starts,
                 closed_pool_wait,
             },
             shared_stores,
             cell_sync_every,
         })
     }
+}
+
+fn parse_stable_starts() -> Result<std::collections::BTreeSet<CellPool>, String> {
+    parse_stable_starts_val(std::env::var("TAMMA_BRAIN_STABLE_STARTS").ok().as_deref())
+}
+
+fn parse_stable_starts_val(
+    raw: Option<&str>,
+) -> Result<std::collections::BTreeSet<CellPool>, String> {
+    let mut pools = std::collections::BTreeSet::new();
+    let Some(raw) = raw else {
+        return Ok(pools);
+    };
+    for part in raw.split(',') {
+        let p = part.trim();
+        if p.is_empty() {
+            continue;
+        }
+        match p {
+            "desktop" => {
+                pools.insert(CellPool::Desktop);
+            }
+            "saas" => {
+                pools.insert(CellPool::Saas);
+            }
+            _ => {
+                return Err(format!(
+                    "TAMMA_BRAIN_STABLE_STARTS: unknown pool '{p}' (expected comma-separated 'desktop' and/or 'saas')"
+                ));
+            }
+        }
+    }
+    Ok(pools)
 }
 
 #[cfg(test)]
@@ -498,5 +534,25 @@ mod tests {
         assert!(parse_closed_pool_max_waiters(Some("0")).is_err());
         assert!(parse_closed_pool_max_waiters(Some("-5")).is_err());
         assert!(parse_closed_pool_max_waiters(Some("nope")).is_err());
+    }
+
+    #[test]
+    fn stable_starts_parsing() {
+        assert_eq!(parse_stable_starts_val(None), Ok(Default::default()));
+        assert_eq!(parse_stable_starts_val(Some("")), Ok(Default::default()));
+        assert_eq!(
+            parse_stable_starts_val(Some("  ,  ")),
+            Ok(Default::default())
+        );
+        assert_eq!(
+            parse_stable_starts_val(Some("desktop")),
+            Ok([CellPool::Desktop].into_iter().collect())
+        );
+        assert_eq!(
+            parse_stable_starts_val(Some(" desktop , saas ")),
+            Ok([CellPool::Desktop, CellPool::Saas].into_iter().collect())
+        );
+        assert!(parse_stable_starts_val(Some("unknown")).is_err());
+        assert!(parse_stable_starts_val(Some("desktop,bogus")).is_err());
     }
 }

@@ -1434,6 +1434,7 @@ fn a_head_is_shared_across_replicas() {
 }
 
 #[test]
+#[ignore = "requires TEST_REDIS_URL"]
 fn live_head() {
     let Some((a, b)) = live() else { return };
     head_conformance(&a, &b);

@@ -47,6 +47,13 @@
         }
       ]
     },
+    "only_existing": {
+      "description": "When `true`, the cell answers only for an already-known start (including an interrupted `creating` start) and returns `404 {\"error\": \"unknown_start\"}` without writing anything otherwise.",
+      "type": [
+        "boolean",
+        "null"
+      ]
+    },
     "protocol_version": {
       "description": "Negotiated wire protocol version (`\"v1\"` or `\"v2\"`, omitted = `\"v1\"`).",
       "type": [

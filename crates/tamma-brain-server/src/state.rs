@@ -353,6 +353,9 @@ pub struct BrainSettings {
     pub min_desktop_version_start: Option<PlainVersion>,
     /// First Tamma Desktop version that can pause a run for an update (`None` = off).
     pub desktop_pause_version: Option<PlainVersion>,
+    /// Cell pools where stable start-id deduplication is enabled (`TAMMA_BRAIN_STABLE_STARTS`).
+    /// Empty by default (every pool uses the legacy start path until switched on).
+    pub stable_starts: std::collections::BTreeSet<tamma_brain_protocol::CellPool>,
     /// Hold requests when their pool is intentionally closed (cell move).
     pub closed_pool_wait: ClosedPoolWaitConfig,
 }
@@ -377,6 +380,7 @@ pub struct Inner {
     pub min_desktop_version: Option<PlainVersion>,
     pub min_desktop_version_start: Option<PlainVersion>,
     pub desktop_pause_version: Option<PlainVersion>,
+    pub stable_starts: std::collections::BTreeSet<tamma_brain_protocol::CellPool>,
     pub closed_pool_wait: ClosedPoolWait,
     pub inflight: InFlightLocks,
     shutdown: watch::Sender<bool>,
@@ -440,6 +444,7 @@ impl AppState {
             min_desktop_version: s.min_desktop_version,
             min_desktop_version_start: s.min_desktop_version_start,
             desktop_pause_version: s.desktop_pause_version,
+            stable_starts: s.stable_starts,
             closed_pool_wait: ClosedPoolWait::new(s.closed_pool_wait),
             inflight: InFlightLocks::default(),
             shutdown: watch::channel(false).0,
