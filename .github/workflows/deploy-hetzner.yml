@@ -99,21 +99,23 @@ jobs:
       contents: read
       packages: read
     runs-on: ubuntu-latest
-    # Normal deploy: 95m, above the bounded lock wait (15m = 900s) plus pull/up/roll/check steps:
-    #   lock wait (900s) + cloudflared pull+up (310s+130s) + shared/DB/gw pull (610s) + cells pull (610s)
-    #   + flow-store up x2 (380s) + shared/DB/gw up (610s) + roll-cells (900s)
-    #   + gateway remove-orphans up (610s) + flow-store rm x2 (140s) + readyz/checks (~120s)
-    #   = ~5320s (~88.7m) + checkout/SSH margin -> 95m.
+    # Normal deploy: 120m, above the bounded lock wait (15m = 900s) plus all bounded deploy & check steps:
+    #   lock wait (900s) + cloudflared pull+up (310s+130s=440s) + shared/DB/gw/flow-store pull (610s)
+    #   + cells pull (610s) + flow-store up x2 (380s) + build-info inspect x2 (80s) + shared/DB/gw up (610s)
+    #   + roll-cells (900s) + gateway remove-orphans up (610s) + flow-store rm x2 (140s) + /readyz (120s)
+    #   + collect_cell health/manifest polling for 4 cells (4 x [15 x (5s+5s) + 14 x 2s] = 712s)
+    #   + post-deploy log summaries x4 (180s) + cell-health-wait (95s) + stuck-runs (95s) + unexpected-runs (50s)
+    #   = 6532s (~108.9m) + ~11m checkout/SSH/upload/relay margin -> 120m.
     # Whole-pool move/restore/reset_empty: 180m, above the complete worst-case sum of all
     # bounded steps (including +10s timeout -k grace, two checksum passes per dump, repeated
-    # space checks, history reads, foreign backup checks, second stopped check, repeated
+    # space checks, history reads, foreign backup/network checks, second stopped check, repeated
     # session checks, inspections, state writes, and final state report) + go-back (upgrade-cell-pool.sh):
-    #   pre-close 3820s (history/backup-checks/stage 360s + pull 910s + preflight/space 1080s + trial dump 1360s + checks 110s)
-    #   + close-to-new 3468s (close/drain 454s + stop/studio/inspect 620s + backup/sessions 1924s
+    #   pre-close 3900s (history/backup/network-checks/stage 440s + pull 910s + preflight/space 1080s + trial dump 1360s + checks 110s)
+    #   + close-to-new 3508s (close/drain 454s + stop/studio/inspect 620s + backup/network/sessions 1964s
     #     + second stopped/post-stop checks 390s + settings/move writes 80s)
     #   + go-back 2604s (re-stop 130s + checks 600s + up 310s + wait_ready 400s + open/live/fallback/report 1164s)
-    #   = 9892s (~164.9m) <= RUN_DEADLINE_SECONDS=10200s (170m) + 10m checkout/SSH/upload margin -> 180m.
-    timeout-minutes: ${{ inputs.pool_upgrade_action != '' && 180 || 95 }}
+    #   = 10012s (~166.9m) <= RUN_DEADLINE_SECONDS=10200s (170m) + 10m checkout/SSH/upload margin -> 180m.
+    timeout-minutes: ${{ inputs.pool_upgrade_action != '' && 180 || 120 }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
@@ -447,9 +449,17 @@ jobs:
 
           # Wait up to 15 minutes (shared budget across early check and REMOTE_DEPLOY) for
           # deploy.lock so a normal deploy rides out a nightly backup instead of failing immediately.
+          # Exit 75 specifically signals a held lock; any other non-zero exit is an SSH or host error.
           DEPLOY_LOCK_DEADLINE=$(( $(date +%s) + 900 ))
-          ssh "${SSH_OPTS[@]}" "$TARGET" 'mkdir -p /opt/tamma-brain/upgrade-state && chmod 700 /opt/tamma-brain/upgrade-state && exec 9>/opt/tamma-brain/upgrade-state/deploy.lock && flock -w 900 9' \
-            || { echo "::error title=Deploy locked::Another deploy, backup, or cell move is still running after waiting up to 15 minutes; start this deploy again afterwards."; exit 1; }
+          LOCK_RC=0
+          ssh "${SSH_OPTS[@]}" "$TARGET" 'set -e; mkdir -p /opt/tamma-brain/upgrade-state; chmod 700 /opt/tamma-brain/upgrade-state; exec 9>/opt/tamma-brain/upgrade-state/deploy.lock; flock -w 900 9 || exit 75' || LOCK_RC=$?
+          if [ "$LOCK_RC" -eq 75 ]; then
+            echo "::error title=Deploy locked::Another deploy, backup, or cell move is still running after waiting up to 15 minutes; start this deploy again afterwards." >&2
+            exit 75
+          elif [ "$LOCK_RC" -ne 0 ]; then
+            echo "::error title=Deploy lock SSH failed::Could not acquire deploy.lock over SSH (exit ${LOCK_RC}); check host connectivity and permissions." >&2
+            exit "$LOCK_RC"
+          fi
 
           # Upload ALL deploy files to a per-run staging folder; copied into
           # /opt/tamma-brain/deploy only AFTER deploy.lock is held inside REMOTE_DEPLOY.
@@ -633,11 +643,11 @@ jobs:
           if [ "${DEPLOY_LOCK_REM:-0}" -gt 0 ]; then
             if ! flock -w "$DEPLOY_LOCK_REM" 9; then
               echo "::error title=Deploy locked::Another deploy, backup, or cell move is still running after waiting up to 15 minutes; start this deploy again afterwards." >&2
-              exit 1
+              exit 75
             fi
           elif ! flock -n 9; then
             echo "::error title=Deploy locked::Another deploy, backup, or cell move is still running after waiting up to 15 minutes; start this deploy again afterwards." >&2
-            exit 1
+            exit 75
           fi
 
           # Install staged files into shared /opt/tamma-brain/deploy only while holding deploy.lock.
@@ -922,6 +932,9 @@ jobs:
           done
 
           if [ "$DEPLOY_STATUS" -ne 0 ]; then
+            if [ "$DEPLOY_STATUS" -eq 255 ]; then
+              echo "::error title=Deploy SSH failed::SSH connection to host failed during deploy (exit 255)." >&2
+            fi
             if [ -n "$ROWS" ]; then
               printf '%s\n' "$ROWS" | bash deploy/hetzner/cell-health-check.sh "${CELL_LIST[@]}" || true
             fi
