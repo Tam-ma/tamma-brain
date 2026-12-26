@@ -26,6 +26,13 @@
         }
       ]
     },
+    "approval_changes": {
+      "description": "As [`InternalCellNextStepRequest::approval_changes`].",
+      "type": [
+        "boolean",
+        "null"
+      ]
+    },
     "bookmark_token": {
       "type": "string"
     },

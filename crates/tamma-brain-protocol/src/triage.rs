@@ -27,6 +27,9 @@ pub const PENTESTER_REVIEW_STAGE: &str = "decision.review.pentester";
 
 /// Stage id whose receipt may carry `changed`.
 pub const SYNC_STAGE_ID: &str = "sync";
+/// The stages that do the work, so may do it again for a change the person
+/// asked for ([`crate::StepRework`]) and say so with `changed`.
+pub const WORK_STAGES: [&str; 6] = ["implement", "repair", "red", "green", "refactor", "fix"];
 
 /// Every `desktop-triage` stage id (including canonical v3 stages and the
 /// legacy `decision.review.security` alias).
@@ -315,6 +318,15 @@ pub fn check_step_receipt(
     stage_id: &str,
     r: &StepReceipt,
 ) -> Result<(), &'static str> {
+    check_step_receipt_with(workflow_id, stage_id, r, false)
+}
+
+fn check_step_receipt_with(
+    workflow_id: &str,
+    stage_id: &str,
+    r: &StepReceipt,
+    allow_work_changed: bool,
+) -> Result<(), &'static str> {
     if workflow_id == DESKTOP_TRIAGE_WORKFLOW_ID {
         if !DESKTOP_TRIAGE_STAGES.contains(&stage_id) {
             return Err("stage is not a desktop-triage stage");
@@ -346,7 +358,12 @@ pub fn check_step_receipt(
     } else if r.triage.is_some() {
         return Err("triage receipt fields are only valid for desktop-triage or lite-triage");
     }
-    if r.changed.is_some() && stage_id != SYNC_STAGE_ID {
+    if r.changed.is_some()
+        && stage_id != SYNC_STAGE_ID
+        && (!allow_work_changed
+            || is_closed_vocabulary_workflow(workflow_id)
+            || !WORK_STAGES.contains(&stage_id))
+    {
         return Err("changed is only valid on the sync stage");
     }
     Ok(())
@@ -419,6 +436,40 @@ pub fn answers_stay_local(workflow_id: &str) -> bool {
         || workflow_id == LITE_TRIAGE_WORKFLOW_ID
 }
 
+/// Prefix of the salted hash a `desktop-debug` client sends on `retry` to tell
+/// the cell a direction document exists on the computer (Tamma #918).
+const DIRECTION_DOCUMENT_HASH_PREFIX: &str = "direction document sha256:";
+
+/// Whether `answer` is an exact `direction document sha256:<64 lowercase hex>`
+/// marker (no extra whitespace, no different case, no surrounding text).
+pub fn is_direction_document_hash(answer: &str) -> bool {
+    answer
+        .strip_prefix(DIRECTION_DOCUMENT_HASH_PREFIX)
+        .is_some_and(crate::is_sha256_hex)
+}
+
+/// Whether `choice` is `retry` the way the cell reads it: trimmed and in any
+/// case.
+pub fn is_retry_choice(choice: Option<&str>) -> bool {
+    choice.is_some_and(|c| c.trim().eq_ignore_ascii_case("retry"))
+}
+
+/// Whether `answer` on a `respond` for `workflow_id` and `choice` may cross to
+/// the cell or engine.
+///
+/// Workflows where [`answers_stay_local`] holds drop answer text, with one
+/// exception (Tamma #918): on `desktop-debug`, choice `retry` with an answer
+/// of exactly `direction document sha256:<64 lowercase hex>` passes on
+/// unchanged.
+pub fn answer_may_cross(workflow_id: &str, choice: Option<&str>, answer: &str) -> bool {
+    if !answers_stay_local(workflow_id) {
+        return true;
+    }
+    workflow_id == DESKTOP_DEBUG_WORKFLOW_ID
+        && is_retry_choice(choice)
+        && is_direction_document_hash(answer)
+}
+
 /// Workflow whose receipts may carry `coding` (Tamma #628). It runs as a
 /// root or as a child of `desktop-issue-cycle`.
 pub const DESKTOP_CODING_WORKFLOW_ID: &str = "desktop-coding";
@@ -479,8 +530,27 @@ pub fn check_receipt_fields(
     stage_id: &str,
     r: &StepReceipt,
 ) -> Result<(), &'static str> {
+    check_receipt_fields_with(workflow_id, stage_id, r, false)
+}
+
+/// As [`check_receipt_fields`], allowing `changed` on [`WORK_STAGES`] for a
+/// rework step of a run that opted into `approval_changes`.
+pub fn check_receipt_fields_for_rework(
+    workflow_id: &str,
+    stage_id: &str,
+    r: &StepReceipt,
+) -> Result<(), &'static str> {
+    check_receipt_fields_with(workflow_id, stage_id, r, true)
+}
+
+fn check_receipt_fields_with(
+    workflow_id: &str,
+    stage_id: &str,
+    r: &StepReceipt,
+    allow_work_changed: bool,
+) -> Result<(), &'static str> {
     crate::repo_hygiene::check_step_receipt(workflow_id, stage_id, r)?;
-    check_step_receipt(workflow_id, stage_id, r)?;
+    check_step_receipt_with(workflow_id, stage_id, r, allow_work_changed)?;
     check_requirements(workflow_id, r)?;
     check_debug(workflow_id, stage_id, r)?;
     check_coding(workflow_id, r)?;

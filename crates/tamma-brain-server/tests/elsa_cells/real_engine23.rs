@@ -355,7 +355,7 @@ fn hash_is_listed(r: &Resp) {
     eprintln!(">>> {CHECK}: the gateway's capabilities: {list:?}");
     assert_eq!(
         list,
-        "refusal_tool_hash,requirements_settled_by,open_runs,step_waits_for_person,continue_run"
+        "refusal_tool_hash,requirements_settled_by,open_runs,step_waits_for_person,continue_run,approval_changes"
     );
 }
 

@@ -46,7 +46,7 @@ print(json.dumps({
 PY
 }
 
-GOOD_FLOWS='{"desktop-issue-cycle":{"active":"1.0.0","versions":{}},"desktop-subtask":{"active":"1.0.0","versions":{}},"plan":{"active":"1.0.0","versions":{}},"research":{"enabled":false,"active":"1.0.0","versions":{}}}'
+GOOD_FLOWS='{"desktop-issue-cycle":{"active":"1.0.0","versions":{}},"desktop-subtask":{"active":"1.0.0","versions":{}},"desktop-coding":{"active":"1.0.0","versions":{}},"desktop-debug":{"active":"1.0.0","versions":{}},"desktop-requirements":{"active":"1.0.0","versions":{}},"desktop-triage":{"active":"1.0.0","versions":{}},"git-commit-push":{"enabled":false,"active":"1.0.0","versions":{}},"repo-hygiene":{"enabled":false,"active":"1.0.0","versions":{}},"plan":{"active":"1.0.0","versions":{}},"research":{"enabled":false,"active":"1.0.0","versions":{}}}'
 GOOD_INDEX="$(make_index production "$GOOD_FLOWS")"
 
 cat > "$stub/bin/docker" <<'STUB'
@@ -81,12 +81,14 @@ touch "$stub/docker-compose.cells.yml"
 printf 'FLOWS_CHANNEL=production\n' > "$stub/.env"
 
 run_case() {
-  local label="$1" want_rc="$2" want_a="$3" want_b="$4"
-  shift 4
-  rm -f "$stub/argv" "$stub/stdin" "$stub/timeout-argv"
-  local rc=0 out=""
-  out="$(env PATH="$stub/bin:$PATH" STUB_DIR="$stub" "$@" bash "$script" "$stub/docker-compose.cells.yml" desktop 2>&1)" || rc=$?
+  local label="$1" want_rc="$2" want_a="$3" want_b="$4" want_reason="$5"
+  shift 5
+  rm -f "$stub/argv" "$stub/stdin" "$stub/timeout-argv" "$stub/err"
+  local rc=0 out="" err=""
+  out="$(env PATH="$stub/bin:$PATH" STUB_DIR="$stub" "$@" bash "$script" "$stub/docker-compose.cells.yml" desktop 2>"$stub/err")" || rc=$?
+  err="$(cat "$stub/err")"
   printf -- '--- %s\n%s\n' "$label" "$out"
+  if [ -n "$err" ]; then printf '  stderr: %s\n' "$err"; fi
   if [ "$rc" -ne "$want_rc" ]; then
     fail "$label: exit $rc, want $want_rc"
   fi
@@ -95,15 +97,23 @@ run_case() {
   if [ "$out" != "$expected" ]; then
     fail "$label: stdout [$out] != expected [$expected]"
   fi
-  # Ensure zero leaks of workflow names, IDs, counts, or raw error text.
-  if grep -qE 'create-issues|triage-item-cycle|research|desktop-issue-cycle|is not running|KeyValuePairs|[0-9]' <<<"$out"; then
-    fail "$label: stdout leaked forbidden detail: [$out]"
+  if [ -n "$want_reason" ]; then
+    local want_err="unexpected runs reason: ${want_reason}"
+    if [ "$err" != "$want_err" ]; then
+      fail "$label: stderr [$err] != expected [$want_err]"
+    fi
+  elif [ -n "$err" ]; then
+    fail "$label: expected empty stderr, got [$err]"
+  fi
+  # Ensure zero leaks of workflow names, IDs, counts, or raw error text on stdout or stderr.
+  if grep -qE 'create-issues|triage-item-cycle|research|desktop-issue-cycle|is not running|KeyValuePairs|[0-9]' <<<"$out"$'\n'"$err"; then
+    fail "$label: output leaked forbidden detail: out=[$out] err=[$err]"
   fi
 }
 
-# 1. None: only enabled Brain runs.
-run_case "none (enabled Brain runs only)" 0 none none \
-  STUB_KV="$GOOD_INDEX" STUB_RUNS="D|desktop-issue-cycle\nD|plan\nEND|OK\n"
+# 1. None: enabled catalog + ALL coded Brain flows and child flows.
+run_case "none (enabled catalog + coded Brain runs)" 0 none none "" \
+  STUB_KV="$GOOD_INDEX" STUB_RUNS="D|desktop-issue-cycle\nD|desktop-subtask\nD|desktop-coding\nD|desktop-debug\nD|desktop-requirements\nD|desktop-triage\nD|plan\nEND|OK\n"
 # Verify read-only PGOPTIONS, timeout flags, and no ParentWorkflowInstanceId filter!
 grep -qx -- 'default_transaction_read_only=on' "$stub/argv" 2>/dev/null \
   || grep -q 'default_transaction_read_only=on' "$stub/argv" || fail "missing read-only transaction"
@@ -115,11 +125,11 @@ if grep -qi 'ParentWorkflowInstanceId' "$stub/stdin"; then
 fi
 
 # 2. None: empty database (0 unfinished runs -> END|OK only).
-run_case "none (zero unfinished runs)" 0 none none \
+run_case "none (zero unfinished runs)" 0 none none "" \
   STUB_KV="$GOOD_INDEX" STUB_RUNS="END|OK\n"
 
 # 3. Some of (a): unfinished non-Brain Elsa workflow (create-issues, triage-item-cycle).
-run_case "some of (a): non-brain workflow" 1 some none \
+run_case "some of (a): non-brain workflow" 1 some none "" \
   STUB_KV="$GOOD_INDEX" STUB_RUNS="D|desktop-issue-cycle\nD|create-issues\nEND|OK\n"
 
   # 3b. Some of (a) in saas pool: unfinished hourly-analytics-rollup (timer-started old Elsa workflow).
@@ -135,44 +145,46 @@ run_case "some of (a): non-brain workflow" 1 some none \
     fail "saas hourly-analytics-rollup leaked detail: [$out_saas]"
   fi
 
-# 4. Some of (b): unfinished switched-off Brain flow (research).
-run_case "some of (b): disabled brain flow" 1 none some \
+# 4. Some of (b): unfinished switched-off Brain flow (research, git-commit-push).
+run_case "some of (b): disabled brain flow" 1 none some "" \
   STUB_KV="$GOOD_INDEX" STUB_RUNS="D|research\nEND|OK\n"
+run_case "some of (b): disabled coded repo.git flow" 1 none some "" \
+  STUB_KV="$GOOD_INDEX" STUB_RUNS="D|git-commit-push\nEND|OK\n"
 
 # 5. Some of (b): switched-off child under an unfinished enabled parent (both rows present).
-run_case "some of (b): switched-off child under enabled parent" 1 none some \
+run_case "some of (b): switched-off child under enabled parent" 1 none some "" \
   STUB_KV="$GOOD_INDEX" STUB_RUNS="D|desktop-issue-cycle\nD|research\nEND|OK\n"
 
 # 6. Both (a) and (b).
-run_case "both (a) and (b)" 1 some some \
+run_case "both (a) and (b)" 1 some some "" \
   STUB_KV="$GOOD_INDEX" STUB_RUNS="D|triage-item-cycle\nD|research\nEND|OK\n"
 
-# 7. Unreadable database cases -> unknown for both.
-run_case "unreadable DB (docker exec fails)" 1 unknown unknown \
+# 7. Unreadable database / runs query cases -> unknown + exact fixed-word reason on stderr.
+run_case "unreadable DB (runs query docker exec fails)" 1 unknown unknown "runs query" \
   STUB_KV="$GOOD_INDEX" STUB_RUNS="fail"
-run_case "unreadable DB (timeout)" 1 unknown unknown \
+run_case "unreadable DB (runs query timeout)" 1 unknown unknown "runs query" \
   STUB_KV="$GOOD_INDEX" STUB_RUNS="hang"
-run_case "unreadable DB (empty output)" 1 unknown unknown \
+run_case "unreadable DB (runs query empty output)" 1 unknown unknown "runs query" \
   STUB_KV="$GOOD_INDEX" STUB_RUNS=""
-run_case "unreadable DB (missing END|OK sentinel)" 1 unknown unknown \
+run_case "unreadable DB (runs query missing END|OK)" 1 unknown unknown "runs query" \
   STUB_KV="$GOOD_INDEX" STUB_RUNS="D|plan\n"
-run_case "unreadable DB (SQL error on stdout)" 1 unknown unknown \
+run_case "unreadable DB (runs query SQL error on stdout)" 1 unknown unknown "runs query" \
   STUB_KV="$GOOD_INDEX" STUB_RUNS="ERROR: relation does not exist\n"
-run_case "unreadable DB (NULL/empty DefinitionId)" 1 unknown unknown \
+run_case "unreadable DB (NULL/empty DefinitionId)" 1 unknown unknown "runs query" \
   STUB_KV="$GOOD_INDEX" STUB_RUNS="D|\nEND|OK\n"
 
-# 8. Unreadable flow list cases -> unknown for both (even when DB has 0 unfinished runs!).
-run_case "unreadable flow list (missing KV row)" 1 unknown unknown \
+# 8. Unreadable flow list cases -> unknown + exact fixed-word reason on stderr.
+run_case "unreadable flow list (missing KV row)" 1 unknown unknown "flow list missing" \
   STUB_KV="empty" STUB_RUNS="END|OK\n"
-run_case "unreadable flow list (KV query fails)" 1 unknown unknown \
+run_case "unreadable flow list (KV query fails)" 1 unknown unknown "database" \
   STUB_KV="fail" STUB_RUNS="END|OK\n"
-run_case "unreadable flow list (invalid JSON)" 1 unknown unknown \
+run_case "unreadable flow list (invalid JSON)" 1 unknown unknown "flow list unreadable" \
   STUB_KV="{not json" STUB_RUNS="END|OK\n"
-run_case "unreadable flow list (wrong channel)" 1 unknown unknown \
+run_case "unreadable flow list (wrong channel)" 1 unknown unknown "flow list unreadable" \
   STUB_KV="$(make_index staging "$GOOD_FLOWS")" STUB_RUNS="END|OK\n"
-run_case "unreadable flow list (empty flows object)" 1 unknown unknown \
+run_case "unreadable flow list (empty flows object)" 1 unknown unknown "flow list unreadable" \
   STUB_KV="$(make_index production '{}')" STUB_RUNS="END|OK\n"
-run_case "unreadable flow list (non-bool enabled)" 1 unknown unknown \
+run_case "unreadable flow list (non-bool enabled)" 1 unknown unknown "flow list unreadable" \
   STUB_KV="$(make_index production '{"plan":{"enabled":"no","active":"1.0.0","versions":{}}}')" STUB_RUNS="END|OK\n"
 
 # 9. Live loopback relay read (HMAC-SHA256 signed tamma-flow-relay:v1):
@@ -219,11 +231,11 @@ FLOWS_DESKTOP_RELAY_KEY_ID=kid-1
 FLOWS_DESKTOP_RELAY_KEY=${RELAY_KEY_B64}
 ENV
 # Relay succeeds (even if KV is empty -> proves relay was actually read!).
-run_case "live loopback relay (HMAC ok, disabled detected)" 1 none some \
+run_case "live loopback relay (HMAC ok, disabled detected)" 1 none some "" \
   STUB_KV="empty" STUB_RUNS="D|research\nEND|OK\n"
-# Relay returns 500 -> fails closed to unknown even if KV has a kept copy!
+# Relay returns 500 -> fails closed to unknown (reason: relay) even if KV has a kept copy!
 printf '500\n' > "$stub/relay-mode"
-run_case "live loopback relay (HTTP 500 fails closed)" 1 unknown unknown \
+run_case "live loopback relay (HTTP 500 fails closed)" 1 unknown unknown "relay" \
   STUB_KV="$GOOD_INDEX" STUB_RUNS="END|OK\n"
 kill "$relay_pid" 2>/dev/null || true
 wait "$relay_pid" 2>/dev/null || true
@@ -255,11 +267,13 @@ CREATE TABLE "Elsa"."WorkflowInstances" (
   "ParentWorkflowInstanceId" text NULL
 );
 CREATE TABLE "Elsa"."KeyValuePairs" (
-  "Key" text PRIMARY KEY,
-  "SerializedValue" text NOT NULL
+  "Id" text NOT NULL,
+  "SerializedValue" text NOT NULL,
+  "TenantId" text NULL,
+  CONSTRAINT "PK_KeyValuePairs" PRIMARY KEY ("Id")
 );
-INSERT INTO "Elsa"."KeyValuePairs" ("Key", "SerializedValue")
-VALUES ('tamma:brain-flows:production:index', '${GOOD_INDEX}');
+INSERT INTO "Elsa"."KeyValuePairs" ("Id", "SerializedValue", "TenantId")
+VALUES ('tamma:brain-flows:production:index', '${GOOD_INDEX}', NULL);
 SQL
 
   mkdir -p "$stub/pgbin"
@@ -286,14 +300,21 @@ PGWRAP
   printf 'FLOWS_CHANNEL=production\n' > "$stub/.env"
 
   run_pg() {
-    local label="$1" want_rc="$2" want_a="$3" want_b="$4"
-    local rc=0 out=""
-    out="$(PATH="$stub/pgbin:$PATH" bash "$script" "$stub/docker-compose.cells.yml" desktop 2>&1)" || rc=$?
+    local label="$1" want_rc="$2" want_a="$3" want_b="$4" want_reason="${5:-}"
+    local rc=0 out="" err=""
+    rm -f "$stub/pg-err"
+    out="$(PATH="$stub/pgbin:$PATH" bash "$script" "$stub/docker-compose.cells.yml" desktop 2>"$stub/pg-err")" || rc=$?
+    err="$(cat "$stub/pg-err")"
     printf -- '--- [pg] %s\n%s\n' "$label" "$out"
     [ "$rc" -eq "$want_rc" ] || fail "[pg] $label: exit $rc, want $want_rc"
     local expected
     expected="$(printf 'unexpected runs (non-brain): desktop %s\nunexpected runs (disabled-brain): desktop %s' "$want_a" "$want_b")"
     [ "$out" = "$expected" ] || fail "[pg] $label: [$out] != [$expected]"
+    if [ -n "$want_reason" ]; then
+      [ "$err" = "unexpected runs reason: ${want_reason}" ] || fail "[pg] $label: stderr [$err] != [unexpected runs reason: ${want_reason}]"
+    elif [ -n "$err" ]; then
+      fail "[pg] $label: expected empty stderr, got [$err]"
+    fi
   }
 
   # Enabled Brain run + finished non-Brain + finished disabled-Brain -> none / none!
@@ -303,31 +324,31 @@ INSERT INTO "Elsa"."WorkflowInstances" VALUES
   ('r-fin-a',   'create-issues',       'Finished', 'Finished', NULL),
   ('r-fin-b',   'research',            'Finished', 'Finished', NULL);
 SQL
-  run_pg "enabled + finished old/disabled" 0 none none
+  run_pg "enabled + finished old/disabled" 0 none none ""
 
   # Switched-off child under unfinished enabled parent -> none / some!
   docker exec -i "$pg" psql -X -q -v ON_ERROR_STOP=1 -U elsa -d elsa <<'SQL'
 INSERT INTO "Elsa"."WorkflowInstances" VALUES
   ('r-child-off', 'research', 'Running', 'Suspended', 'r-enabled');
 SQL
-  run_pg "switched-off child under enabled parent" 1 none some
+  run_pg "switched-off child under enabled parent" 1 none some ""
 
   # Add unfinished non-Brain workflow -> some / some!
   docker exec -i "$pg" psql -X -q -v ON_ERROR_STOP=1 -U elsa -d elsa <<'SQL'
 INSERT INTO "Elsa"."WorkflowInstances" VALUES
   ('r-nonbrain', 'create-issues', 'Running', 'Suspended', NULL);
 SQL
-  run_pg "non-brain + switched-off child" 1 some some
+  run_pg "non-brain + switched-off child" 1 some some ""
 
   # Delete disabled child, keep only non-Brain -> some / none!
   docker exec -i "$pg" psql -X -q -v ON_ERROR_STOP=1 -U elsa -d elsa \
     -c "DELETE FROM \"Elsa\".\"WorkflowInstances\" WHERE \"Id\" = 'r-child-off';"
-  run_pg "non-brain only" 1 some none
+  run_pg "non-brain only" 1 some none ""
 
-  # Delete KeyValuePairs row -> unreadable flow list -> unknown / unknown!
+  # Delete KeyValuePairs row -> flow list missing -> unknown / unknown!
   docker exec -i "$pg" psql -X -q -v ON_ERROR_STOP=1 -U elsa -d elsa \
     -c 'DELETE FROM "Elsa"."KeyValuePairs";'
-  run_pg "missing flow index in KeyValuePairs" 1 unknown unknown
+  run_pg "missing flow index in KeyValuePairs" 1 unknown unknown "flow list missing"
 fi
 
 if [ "$failures" -gt 0 ]; then

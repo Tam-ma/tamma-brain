@@ -321,6 +321,93 @@ async fn a_part_that_ended_gives_its_proof_with_the_parent() {
     assert_eq!(joined.body["decision"]["kind"], "complete");
 }
 
+/// A part that ended with its answer lost, and its parent gone on with: the
+/// parent's id, its cursor, the part's id and the proof the parent was given.
+async fn proof_after_a_lost_end(t: &Topology, c: &Client<'_>) -> (String, Cursor, Value, Value) {
+    let (parent, child_id, mut child) = child_one_step_on(t, c).await;
+    let tokens = t.h.state.engine.tokens();
+    let id = tokens
+        .open_unchecked_expiry(parent.run_token.as_str().expect("token"))
+        .expect("claims")
+        .run_id
+        .to_string();
+    let (kind, done) = child.step(c, receipt(&["test_report"])).await;
+    assert_eq!(kind, "complete", "{}", done.body);
+    let (again, next) = goes_on(c, &id).await;
+    let proof = next["decision"]["body"]["child_states"][0]["completion_proof"].clone();
+    assert!(proof.is_string(), "{next}");
+    (id, again, child_id, proof)
+}
+
+/// The part's last answer is lost, and then the parent's too. The same receipt
+/// gets the same answer, and the parent's own id says that it is over.
+#[tokio::test]
+async fn the_parents_lost_answer_is_given_again_for_the_same_proof() {
+    let t = topology(&["d-1"], &["s-1"]).await;
+    let c =
+        t.h.client_on("tenant-pl", "seat-pl", CellPool::Desktop)
+            .await;
+    let (id, parent, child_id, proof) = proof_after_a_lost_end(&t, &c).await;
+    let lost = fan_in(&c, &parent, &child_id, &proof).await;
+    assert_eq!(lost.status, StatusCode::OK, "{}", lost.body);
+    assert_eq!(lost.body["decision"]["kind"], "complete");
+
+    let again = fan_in(&c, &parent, &child_id, &proof).await;
+    assert_eq!(again.status, StatusCode::OK, "{}", again.body);
+    assert!(again.raw == lost.raw, "{} {}", again.body, lost.body);
+
+    let over = go_on(&c, &id).await;
+    assert_eq!(over.body["outcome"], "already_ended", "{}", over.body);
+    assert_eq!(over.body["ended"], "complete", "{}", over.body);
+    assert!(!over.body.to_string().contains("completion_proof"));
+}
+
+/// The proof counts for that part of that parent of that account, as the end
+/// it was, and a parent that was cancelled takes nothing in.
+#[tokio::test]
+async fn a_proof_from_elsewhere_or_for_a_cancelled_parent_is_refused() {
+    let t = topology(&["d-1"], &["s-1"]).await;
+    let c =
+        t.h.client_on("tenant-pf", "seat-pf", CellPool::Desktop)
+            .await;
+    let other =
+        t.h.client_on("tenant-pg", "seat-pg", CellPool::Desktop)
+            .await;
+    let (_, parent, child_id, proof) = proof_after_a_lost_end(&t, &c).await;
+    let (_, second, second_id, second_proof) = proof_after_a_lost_end(&t, &c).await;
+    let (_, _, their_id, their_proof) = proof_after_a_lost_end(&t, &other).await;
+    for (id, bad) in [
+        (&second_id, &second_proof),
+        (&child_id, &second_proof),
+        (&their_id, &their_proof),
+        (&child_id, &their_proof),
+        (&child_id, &parent.run_token),
+    ] {
+        let r = fan_in(&c, &parent, id, bad).await;
+        assert_eq!(r.status, StatusCode::BAD_REQUEST, "{}", r.body);
+    }
+    let lie = fan_in_as(&c, &parent, &child_id, "escalated", &proof).await;
+    assert_eq!(lie.status, StatusCode::BAD_REQUEST, "{}", lie.body);
+
+    // None of it moved the parent.
+    let joined = fan_in(&c, &parent, &child_id, &proof).await;
+    assert_eq!(
+        joined.body["decision"]["kind"], "complete",
+        "{}",
+        joined.body
+    );
+
+    let stopped = cancel(&c, &second.run_token).await;
+    assert_eq!(stopped.status, StatusCode::OK, "{}", stopped.body);
+    let late = fan_in(&c, &second, &second_id, &second_proof).await;
+    assert_ne!(late.body["decision"]["kind"], "complete", "{}", late.body);
+    assert!(
+        late.status != StatusCode::OK || late.body["decision"]["body"]["code"] == "cancelled",
+        "{}",
+        late.body
+    );
+}
+
 /// A record that is not that part's end gives no proof, and keeps nobody
 /// from going on with the parent.
 #[tokio::test]
@@ -349,6 +436,157 @@ async fn a_parts_bad_record_gives_no_proof_and_keeps_nobody() {
         let (_, next) = goes_on(&c, &id).await;
         assert!(!next.to_string().contains("completion_proof"), "{next}");
     }
+}
+
+/// A part that ended after `continue` prepared its new token (so the cell
+/// still returned it in `children`) but before `give_proofs` ran is taken out
+/// of `children`: it appears only in `child_states` as ended with its proof,
+/// other children stay unchanged, and an empty `children` list still works for
+/// fan-in with that proof.
+#[tokio::test]
+async fn a_part_with_a_proof_is_taken_out_of_children() {
+    use tamma_brain_core::token;
+    use tamma_brain_protocol::{
+        ContinueRunResponse, Decision, NextStepResponse, RunOutcome, RunSummary,
+        PROTOCOL_VERSION_V2,
+    };
+
+    let terminal_record =
+        |tokens: &token::TokenCodec, child_token: &Value| -> (String, Arc<[u8]>) {
+            let mut ended = tokens
+                .open_unchecked_expiry(child_token.as_str().expect("child token"))
+                .expect("child claims");
+            ended.flags |= token::FLAG_TERMINAL | token::FLAG_COMPLETED;
+            let proof = tokens.seal(&ended).expect("seal terminal");
+            let resp = NextStepResponse {
+                protocol_version: PROTOCOL_VERSION_V2.into(),
+                run_token: proof.clone(),
+                decision: Decision::Complete(RunSummary {
+                    run_id: ended.run_id.to_string(),
+                    parent_run_id: ended.parent_run_id.map(|p| p.to_string()),
+                    steps_executed: ended.total_steps,
+                    receipt_chain_hash: hex::encode(ended.prev_receipt_hash),
+                    outcome: Some(RunOutcome::Succeeded),
+                    reason_code: None,
+                    document: None,
+                    assumed: None,
+                    next_workflow_id: None,
+                    stage_id: None,
+                    next_flow: None,
+                    fix: None,
+                    regression_test: None,
+                    coding: None,
+                    assumptions: None,
+                }),
+                run_context: None,
+                accepted_open_findings: None,
+            };
+            (
+                proof,
+                Arc::from(
+                    serde_json::to_vec(&resp)
+                        .expect("serialize")
+                        .into_boxed_slice(),
+                ),
+            )
+        };
+
+    // Case 1: one child, still in `children`, has a stored terminal record ->
+    // `children` becomes empty, response is valid, and fan-in completes with the proof.
+    let store = ScriptedStore::new();
+    let t = scripted_topology(&store, None).await;
+    let c =
+        t.h.client_on("tenant-pr1", "seat-pr1", CellPool::Desktop)
+            .await;
+    let (parent, child_id, child) = child_one_step_on(&t, &c).await;
+    let tokens = t.h.state.engine.tokens();
+    let parent_id = tokens
+        .open_unchecked_expiry(parent.run_token.as_str().expect("token"))
+        .expect("claims")
+        .run_id
+        .to_string();
+    let child_uuid = child_id
+        .as_str()
+        .expect("id")
+        .parse::<uuid::Uuid>()
+        .expect("uuid");
+    let (proof, record) = terminal_record(tokens, &child.run_token);
+    *store.terminal_as.lock().expect("lock") = Some((*child_uuid.as_bytes(), record));
+
+    let raw = go_on(&c, &parent_id).await;
+    assert_eq!(raw.status, StatusCode::OK, "{}", raw.body);
+    let decoded: ContinueRunResponse =
+        serde_json::from_value(raw.body.clone()).unwrap_or_else(|e| {
+            panic!(
+                "continue response with empty children must decode: {e}: {}",
+                raw.body
+            )
+        });
+    assert!(decoded.next.is_some());
+    let next = &raw.body["next"];
+    let body = &next["decision"]["body"];
+    assert_eq!(
+        body["children"],
+        json!([]),
+        "ended child must be removed from children: {next}"
+    );
+    assert_eq!(
+        body["child_states"],
+        json!([{"child_run_id": child_id, "state": "ended", "outcome": "completed",
+                "completion_proof": proof}])
+    );
+
+    let again = Cursor {
+        run_token: next["run_token"].clone(),
+        step_seq: body["step_seq"].as_u64().expect("seq"),
+        stage: body["stage_id"].as_str().expect("stage").into(),
+    };
+    let joined = fan_in(&c, &again, &child_id, &json!(proof)).await;
+    assert_eq!(joined.status, StatusCode::OK, "{}", joined.body);
+    assert_eq!(joined.body["decision"]["kind"], "complete");
+
+    // Case 2: two children in `children`, only the first has a stored terminal record ->
+    // first is only in `child_states` as ended with its proof; second is unchanged in both.
+    let store2 = ScriptedStore::new();
+    let t2 = scripted_topology(&store2, None).await;
+    let c2 =
+        t2.h.client_on("tenant-pr2", "seat-pr2", CellPool::Desktop)
+            .await;
+    let start2 = c2.start_v2("each-parallel").await;
+    assert_eq!(start2.status, StatusCode::OK, "{}", start2.body);
+    let parent2 = Cursor::from_start(&start2);
+    let mut plan = receipt(&["plan"]);
+    plan["targets"] = json!(2);
+    let spawn2 = c2
+        .next(&parent2.run_token, parent2.step_seq, &parent2.stage, plan)
+        .await;
+    assert_eq!(spawn2.status, StatusCode::OK, "{}", spawn2.body);
+    let spawned = spawn2.body["decision"]["body"]["children"]
+        .as_array()
+        .expect("children");
+    assert_eq!(spawned.len(), 2, "{}", spawn2.body);
+    let c0_id = spawned[0]["child_run_id"].as_str().expect("c0").to_string();
+    let c1_id = spawned[1]["child_run_id"].as_str().expect("c1").to_string();
+    let tokens2 = t2.h.state.engine.tokens();
+    let (proof0, record0) = terminal_record(tokens2, &spawned[0]["child_run_token"]);
+    let c0_uuid = c0_id.parse::<uuid::Uuid>().expect("uuid");
+    *store2.terminal_as.lock().expect("lock") = Some((*c0_uuid.as_bytes(), record0));
+
+    let (_, next2) = goes_on(&c2, &run_id(&start2)).await;
+    let body2 = &next2["decision"]["body"];
+    let remaining = body2["children"].as_array().expect("children");
+    assert_eq!(remaining.len(), 1, "{next2}");
+    assert_eq!(remaining[0]["child_run_id"], c1_id);
+    assert_eq!(remaining[0]["target"], "target-1");
+    assert_eq!(
+        body2["child_states"],
+        json!([
+            {"child_run_id": c0_id, "state": "ended", "outcome": "completed",
+             "target": "target-0", "completion_proof": proof0},
+            {"child_run_id": c1_id, "state": "running", "target": "target-1"},
+        ]),
+        "{next2}"
+    );
 }
 
 /// The cell took a receipt and the gateway stopped before it kept the answer:
