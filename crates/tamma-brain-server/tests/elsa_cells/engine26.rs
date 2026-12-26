@@ -274,7 +274,8 @@ async fn a_replayed_ordinary_step_is_held_back_from_an_older_client_when_run_opt
     assert_eq!(old_replay.status, StatusCode::OK, "{}", old_replay.body);
     assert_eq!(old_replay.raw, old_step.raw);
 
-    // 4. Legacy unmarked stored answer (stored before this change) for an opted-in run still replays as today.
+    // 4. Legacy stored answer from before this change (token minted by 61250298
+    // without FLAG_APPROVAL_CHANGES, plain JSON in idem) still replays as today.
     let legacy_start = post(&c, "/v1/workflows/start", start, WITH).await;
     assert_eq!(legacy_start.status, StatusCode::OK, "{}", legacy_start.body);
     let legacy_cur = Cursor::from_start(&legacy_start);
@@ -282,8 +283,6 @@ async fn a_replayed_ordinary_step_is_held_back_from_an_older_client_when_run_opt
         "stage_id": legacy_cur.stage, "receipt": receipt(&["plan"])});
     let legacy_ans = post(&c, NEXT, legacy_req.clone(), WITH).await;
     assert_eq!(legacy_ans.status, StatusCode::OK, "{}", legacy_ans.body);
-    // Simulate an entry stored before the `!approval_changes\n` mark existed by
-    // seeding the idempotency cache with plain JSON bytes on a fresh step_seq key.
     let legacy_claims =
         t.h.state
             .engine
@@ -299,6 +298,7 @@ async fn a_replayed_ordinary_step_is_held_back_from_an_older_client_when_run_opt
         op: tamma_brain_core::store::Op::NextStep,
     };
     let mut legacy_token_claims = legacy_claims.clone();
+    legacy_token_claims.flags &= !tamma_brain_core::token::FLAG_APPROVAL_CHANGES;
     legacy_token_claims.step_seq += 100;
     let legacy_token =
         t.h.state
@@ -329,6 +329,83 @@ async fn a_replayed_ordinary_step_is_held_back_from_an_older_client_when_run_opt
         legacy_replay.body
     );
     assert_eq!(legacy_replay.raw, legacy_ans.raw);
+}
+
+/// Review 2 point 1: stored answers of an opted-in run remain plain JSON so a
+/// rollback to 61250298 (which parses stored bytes directly as NextStepResponse)
+/// never returns 500 on replay.
+#[tokio::test]
+async fn stored_answer_of_opted_in_run_is_plain_json_for_rollback() {
+    let t = topology(&["d-1"], &["s-1"]).await;
+    let c =
+        t.h.client_on("tenant-26rb", "seat-26rb", CellPool::Desktop)
+            .await;
+
+    let start = json!({"workflow_id": "single-issue-cycle", "issue": issue(), "protocol_version": "v2",
+        "run_context": {"device_id": "dev-1", "thread_id": "t-1", "origin": "chat"}});
+    let r = post(&c, "/v1/workflows/start", start, WITH).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    let mut cur = Cursor::from_start(&r);
+
+    // 1. next-step stored answer parses directly as NextStepResponse (as 61250298 does).
+    let next_req = json!({"run_token": cur.run_token, "step_seq": cur.step_seq,
+        "stage_id": cur.stage, "receipt": receipt(&["plan"])});
+    let step1 = post(&c, NEXT, next_req.clone(), WITH).await;
+    assert_eq!(step1.status, StatusCode::OK, "{}", step1.body);
+    let claims1 =
+        t.h.state
+            .engine
+            .tokens()
+            .open_unchecked_expiry(cur.run_token.as_str().expect("token"))
+            .expect("claims");
+    let parsed_next: tamma_brain_protocol::NextStepRequest =
+        serde_json::from_value(next_req).expect("req");
+    let fp1 = tamma_brain_core::util::sha256(&[&serde_json::to_vec(&parsed_next).expect("enc")]);
+    let key1 = tamma_brain_core::store::IdemKey {
+        scope: *claims1.run_id.as_bytes(),
+        step_seq: cur.step_seq as u32,
+        op: tamma_brain_core::store::Op::NextStep,
+    };
+    let tamma_brain_core::store::IdemOutcome::Hit(raw1) =
+        t.h.state.idem.lookup(&key1, &fp1, t.h.now())
+    else {
+        panic!("expected cached next-step answer");
+    };
+    let decoded1: tamma_brain_protocol::NextStepResponse = serde_json::from_slice(&raw1)
+        .expect("stored next-step bytes must be plain JSON for 61250298");
+    assert_eq!(decoded1.run_token, step1.body["run_token"]);
+
+    // 2. respond stored answer parses directly as NextStepResponse too.
+    cur.apply(&step1);
+    t.desktop[0].next_step_with(wait());
+    let asked = next(&c, &cur, receipt(&["test_report"]), WITH).await;
+    assert_eq!(cur.apply(&asked), "await_human");
+    let ans = json!({"run_token": cur.run_token, "wait_id": "wait-push-7",
+        "choice": "approve", "answered_by": "user", "client_request_id": "cid-rb-1"});
+    let resp = post(&c, RESPOND, ans.clone(), WITH).await;
+    assert_eq!(resp.status, StatusCode::OK, "{}", resp.body);
+    let claims2 =
+        t.h.state
+            .engine
+            .tokens()
+            .open_unchecked_expiry(cur.run_token.as_str().expect("token"))
+            .expect("claims");
+    let parsed_ans: tamma_brain_protocol::RespondRequest =
+        serde_json::from_value(ans).expect("ans");
+    let fp2 = tamma_brain_core::util::sha256(&[&serde_json::to_vec(&parsed_ans).expect("enc")]);
+    let key2 = tamma_brain_core::store::IdemKey {
+        scope: *claims2.run_id.as_bytes(),
+        step_seq: claims2.step_seq,
+        op: tamma_brain_core::store::Op::Respond,
+    };
+    let tamma_brain_core::store::IdemOutcome::Hit(raw2) =
+        t.h.state.idem.lookup(&key2, &fp2, t.h.now())
+    else {
+        panic!("expected cached respond answer");
+    };
+    let decoded2: tamma_brain_protocol::NextStepResponse = serde_json::from_slice(&raw2)
+        .expect("stored respond bytes must be plain JSON for 61250298");
+    assert_eq!(decoded2.run_token, resp.body["run_token"]);
 }
 
 /// Point 7: `changed: false` on a work stage is refused on ordinary steps

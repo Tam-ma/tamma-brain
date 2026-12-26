@@ -649,41 +649,21 @@ fn declared_capabilities(headers: &HeaderMap) -> Result<Vec<String>, ApiError> {
 /// unchecked: `500`, as for any answer the gateway cannot read back.
 ///
 /// `workflow_id`: the run's.
-/// Internal prefix kept with a cached non-terminal answer when the run opted
-/// into `approval_changes`. Never sent on the wire; answers stored before this
-/// change begin with `{` and replay without requiring the capability.
-const STORED_APPROVAL_CHANGES_PREFIX: &[u8] = b"!approval_changes\n";
-
-fn pack_stored_answer(body: Arc<[u8]>, opted_in: bool, decision: &Decision) -> Arc<[u8]> {
-    let terminal = matches!(
-        decision,
-        Decision::Complete(_) | Decision::Escalate(_) | Decision::Halt(_)
-    );
-    if !opted_in || terminal {
-        return body;
-    }
-    let mut marked = Vec::with_capacity(STORED_APPROVAL_CHANGES_PREFIX.len() + body.len());
-    marked.extend_from_slice(STORED_APPROVAL_CHANGES_PREFIX);
-    marked.extend_from_slice(&body);
-    Arc::from(marked)
-}
-
-fn unpack_stored_answer(raw: Arc<[u8]>) -> (bool, Arc<[u8]>) {
-    if let Some(rest) = raw.strip_prefix(STORED_APPROVAL_CHANGES_PREFIX) {
-        (true, Arc::from(rest))
-    } else {
-        (false, raw)
-    }
-}
-
 fn deliver(
     body: Arc<[u8]>,
     replay: bool,
     workflow_id: &str,
     declared: &[String],
+    opted_in: bool,
 ) -> Result<Response, ApiError> {
-    let (needs_approval_changes, body) = unpack_stored_answer(body);
-    if needs_approval_changes
+    let resp = serde_json::from_slice::<tamma_brain_protocol::NextStepResponse>(&body)
+        .map_err(|e| CoreError::Internal(format!("stored answer does not read back: {e}")))?;
+    let terminal = matches!(
+        resp.decision,
+        Decision::Complete(_) | Decision::Escalate(_) | Decision::Halt(_)
+    );
+    if opted_in
+        && !terminal
         && !tamma_brain_protocol::client_declares(
             Some(declared),
             tamma_brain_protocol::CAPABILITY_APPROVAL_CHANGES,
@@ -694,8 +674,6 @@ fn deliver(
         ))
         .into());
     }
-    let resp = serde_json::from_slice::<tamma_brain_protocol::NextStepResponse>(&body)
-        .map_err(|e| CoreError::Internal(format!("stored answer does not read back: {e}")))?;
     refuse_lacking(&resp, workflow_id, declared)?;
     Ok(json_bytes(body, replay))
 }
@@ -1045,6 +1023,7 @@ async fn next_step(
     st.backend.require_not_replaced(&claims)?;
     tamma_brain_core::engine::require_sealed_capabilities(&claims, &declared)?;
     let workflow_id = claims.workflow_id.clone();
+    let opted_in = claims.has_approval_changes();
     let key = IdemKey {
         scope: *claims.run_id.as_bytes(),
         step_seq: req.step_seq,
@@ -1054,7 +1033,7 @@ async fn next_step(
     let cached = st.idem.lookup(&key, &fp, now);
     if let IdemOutcome::Hit(body) = cached {
         st.metrics.idempotent_replay();
-        return deliver(body, true, &workflow_id, &declared);
+        return deliver(body, true, &workflow_id, &declared, opted_in);
     }
     if let Err(e) = tamma_brain_core::engine::Engine::check_step_expiry(&claims, now) {
         // A receipt for a run that has ended gets its ending, whatever
@@ -1088,7 +1067,6 @@ async fn next_step(
     }
     let run_id = claims.run_id.to_string();
     let is_cell = claims.cell.is_some();
-    let opted_in = claims.has_approval_changes();
     let advanced = match st.backend.advance(&ctx, claims, &req, &declared, now).await {
         Ok(a) => a,
         Err(e) => {
@@ -1103,24 +1081,21 @@ async fn next_step(
         Some(record) => record.clone(),
         None => encode(&advanced.response)?,
     };
-    let stored_body = if advanced.stored.is_some() {
-        body.clone()
-    } else {
-        pack_stored_answer(body.clone(), opted_in, &advanced.response.decision)
-    };
     let scope = key.scope;
     let own = !is_cell || advanced.stored.is_some() || note_heads(&st, &advanced.response)?;
     let position = child_position(&st, is_cell, &advanced, req.step_seq);
     let written = st
         .idem
-        .store_at(key, fp, stored_body, position.as_write(), now);
+        .store_at(key, fp, body.clone(), position.as_write(), now);
     if !own {
         // The run went on elsewhere while the cell had this receipt.
         return Err(CoreError::TokenReplaced.into());
     }
     match written {
         IdemOutcome::Miss => over(&st, &scope, &position),
-        IdemOutcome::Hit(existing) => return deliver(existing, true, &workflow_id, &declared),
+        IdemOutcome::Hit(existing) => {
+            return deliver(existing, true, &workflow_id, &declared, opted_in)
+        }
         IdemOutcome::Unavailable => return Err(store_unavailable().into()),
         IdemOutcome::Conflict => {
             return Err(CoreError::Conflict(tamma_brain_core::error::DIFFERENT_RECEIPT).into())
@@ -1146,7 +1121,7 @@ async fn next_step(
         watermark_id: advanced.watermark_ids.first().cloned(),
         ..event(kind, &ctx.tenant_id, &ctx.seat_id, now, detail)
     });
-    deliver(body, false, &workflow_id, &declared)
+    deliver(body, false, &workflow_id, &declared, opted_in)
 }
 
 async fn respond(
@@ -1183,6 +1158,7 @@ async fn respond(
     // the cell for a request without a capability the run keeps.
     tamma_brain_core::engine::require_sealed_capabilities(&claims, &declared)?;
     let workflow_id = claims.workflow_id.clone();
+    let opted_in = claims.has_approval_changes();
     let mut cid_conflict = false;
     // A resume (only `resume_state`) does not move the run on, and a
     // `step_waits_for_person` with it can be repeated. So it is never cached
@@ -1217,7 +1193,7 @@ async fn respond(
                     // The answer as it was, child tokens included: the
                     // client keeps any newer tokens it has since.
                     st.metrics.idempotent_replay();
-                    return deliver(body, true, &workflow_id, &declared);
+                    return deliver(body, true, &workflow_id, &declared, opted_in);
                 }
                 IdemOutcome::Unavailable => return Err(store_unavailable().into()),
                 IdemOutcome::Conflict => {
@@ -1239,7 +1215,7 @@ async fn respond(
     match st.idem.lookup(&key, &fp, now) {
         IdemOutcome::Hit(body) => {
             st.metrics.idempotent_replay();
-            return deliver(body, true, &workflow_id, &declared);
+            return deliver(body, true, &workflow_id, &declared, opted_in);
         }
         IdemOutcome::Unavailable => return Err(store_unavailable().into()),
         IdemOutcome::Conflict => {
@@ -1287,7 +1263,6 @@ async fn respond(
     }
     let run_id = claims.run_id.to_string();
     let is_cell = claims.cell.is_some();
-    let opted_in = claims.has_approval_changes();
     let advanced = match st.backend.respond(&ctx, claims, &req, &declared, now).await {
         Ok(a) => a,
         Err(e) => {
@@ -1301,11 +1276,6 @@ async fn respond(
     let body = match &advanced.stored {
         Some(record) => record.clone(),
         None => encode(&advanced.response)?,
-    };
-    let stored_body = if advanced.stored.is_some() {
-        body.clone()
-    } else {
-        pack_stored_answer(body.clone(), opted_in, &advanced.response.decision)
     };
     // The cell answered a resume with the step it was at, under the same
     // bookmark: nothing moved, so nothing is claimed. The step stays open
@@ -1327,14 +1297,14 @@ async fn respond(
             let position = child_position(&st, is_cell, &advanced, step_seq);
             let written = st
                 .idem
-                .store_at(key, fp, stored_body.clone(), position.as_write(), now);
+                .store_at(key, fp, body.clone(), position.as_write(), now);
             if !own {
                 return Err(CoreError::TokenReplaced.into());
             }
             match written {
                 IdemOutcome::Miss => over(&st, &scope, &position),
                 IdemOutcome::Hit(existing) => {
-                    return deliver(existing, true, &workflow_id, &declared)
+                    return deliver(existing, true, &workflow_id, &declared, opted_in)
                 }
                 IdemOutcome::Unavailable => return Err(store_unavailable().into()),
                 IdemOutcome::Conflict => {
@@ -1348,11 +1318,11 @@ async fn respond(
         // Two requests with one request id can both miss the cache: the
         // one whose write loses answers with what was stored.
         if let Some(cid_key) = cid_idem {
-            match st.idem.store(cid_key, fp, stored_body, now) {
+            match st.idem.store(cid_key, fp, body.clone(), now) {
                 IdemOutcome::Miss => {}
                 IdemOutcome::Hit(stored) => {
                     st.metrics.idempotent_replay();
-                    return deliver(stored, true, &workflow_id, &declared);
+                    return deliver(stored, true, &workflow_id, &declared, opted_in);
                 }
                 IdemOutcome::Conflict => {
                     return Err(CoreError::Conflict(
@@ -1384,7 +1354,7 @@ async fn respond(
         watermark_id: advanced.watermark_ids.first().cloned(),
         ..event(kind, &ctx.tenant_id, &ctx.seat_id, now, detail)
     });
-    deliver(body, false, &workflow_id, &declared)
+    deliver(body, false, &workflow_id, &declared, opted_in)
 }
 
 async fn run_events(
