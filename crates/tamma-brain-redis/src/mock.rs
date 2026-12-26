@@ -34,6 +34,9 @@ const MAX_BULK: usize = 1 << 20;
 enum ScriptKind {
     IdemStore,
     TerminalClaim,
+    StartClaim,
+    StartRelease,
+    StartMarkEnded,
     HeadWrite,
     DeviceRegister,
     DeviceRevoke,
@@ -143,6 +146,9 @@ impl MockRedis {
         let scripts = [
             (scripts::IDEM_STORE, ScriptKind::IdemStore),
             (scripts::TERMINAL_CLAIM, ScriptKind::TerminalClaim),
+            (scripts::START_CLAIM, ScriptKind::StartClaim),
+            (scripts::START_RELEASE, ScriptKind::StartRelease),
+            (scripts::START_MARK_ENDED, ScriptKind::StartMarkEnded),
             (scripts::HEAD_WRITE, ScriptKind::HeadWrite),
             (scripts::DEVICE_REGISTER, ScriptKind::DeviceRegister),
             (scripts::DEVICE_REVOKE, ScriptKind::DeviceRevoke),
@@ -635,6 +641,14 @@ fn run_script(db: &mut Db, kind: ScriptKind, keys: &[Vec<u8>], argv: &[Vec<u8>])
                     }
                     if ends {
                         db.set_str(k(3)?, a(1)?.clone(), None);
+                        if let Some(sk) = keys.get(4) {
+                            if let Some(mut s) = db.get_str(sk)? {
+                                if s.len() >= 2 && s[1] == 0 {
+                                    s[1] = 1;
+                                    db.set_str(sk, s, None);
+                                }
+                            }
+                        }
                     }
                     return Ok(Reply::Array(vec![Reply::Int(0)]));
                 }
@@ -644,12 +658,49 @@ fn run_script(db: &mut Db, kind: ScriptKind, keys: &[Vec<u8>], argv: &[Vec<u8>])
                 Ok(Reply::Array(vec![Reply::Int(0)]))
             }
             ScriptKind::TerminalClaim => {
+                if let Some(sk) = keys.get(2) {
+                    if let Some(mut s) = db.get_str(sk)? {
+                        if s.len() >= 2 && s[1] == 0 {
+                            s[1] = 1;
+                            db.set_str(sk, s, None);
+                        }
+                    }
+                }
                 if let Some(cur) = db.get_str(k(0)?)? {
                     return Ok(Reply::Bulk(cur));
                 }
                 db.set_str(k(0)?, a(0)?.clone(), None);
                 db.map.remove(k(1)?);
                 Ok(Reply::Bulk(a(0)?.clone()))
+            }
+            ScriptKind::StartClaim => {
+                if let Some(cur) = db.get_str(k(0)?)? {
+                    return Ok(Reply::Array(vec![Reply::Int(1), Reply::Bulk(cur)]));
+                }
+                db.set_str(k(0)?, a(0)?.clone(), None);
+                Ok(Reply::Array(vec![Reply::Int(0)]))
+            }
+            ScriptKind::StartRelease => {
+                if db.get_str(k(1)?)?.is_some() || db.get_str(k(2)?)?.is_some() {
+                    return Ok(Reply::Int(0));
+                }
+                match db.get_str(k(0)?)? {
+                    Some(cur) if cur == *a(0)? => {
+                        db.map.remove(k(0)?);
+                        Ok(Reply::Int(1))
+                    }
+                    _ => Ok(Reply::Int(0)),
+                }
+            }
+            ScriptKind::StartMarkEnded => {
+                if let Some(mut s) = db.get_str(k(0)?)? {
+                    if s.len() >= 2 && s[1] == 0 {
+                        s[1] = 1;
+                        db.set_str(k(0)?, s, None);
+                        return Ok(Reply::Int(1));
+                    }
+                }
+                Ok(Reply::Int(0))
             }
             ScriptKind::HeadWrite => {
                 let cur = db.get_str(k(0)?)?;

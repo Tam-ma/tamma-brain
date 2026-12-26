@@ -82,6 +82,7 @@ impl LiteResponse {
                 needs_gateway: None,
                 missing_capability: None,
                 reason: None,
+                run_id: None,
             },
         )
     }

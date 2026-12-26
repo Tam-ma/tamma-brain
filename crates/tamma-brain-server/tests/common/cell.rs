@@ -138,6 +138,8 @@ struct Inner {
     fail_error: Mutex<Option<(u16, Value)>>,
     /// The next answer as raw JSON text, escaped as the test wrote it.
     fail_text: Mutex<Option<(u16, String)>>,
+    /// If set, `start` creates the instance first and then fails with this HTTP status.
+    fail_after_start_create: Mutex<Option<u16>>,
     /// Per instance: since when its step waits for a person, as reported.
     step_waits: Mutex<HashMap<String, u64>>,
     /// More runs for every `/workflows/open`.
@@ -331,6 +333,7 @@ impl MockCell {
             catalog_reply: Mutex::new(None),
             catalog_text: Mutex::new(None),
             catalog_by_tenant: Mutex::new(HashMap::new()),
+            fail_after_start_create: Mutex::new(None),
         });
         let app = Router::new()
             .route(PATH_START, post(start))
@@ -393,6 +396,12 @@ impl MockCell {
 
     pub fn fail_next_with(&self, status: u16) {
         self.inner.fail_with.store(status, Ordering::Relaxed);
+    }
+
+    /// Create the root instance on the next `start`, then answer with `status`
+    /// (simulates a 5xx or dropped reply after the cell committed the run).
+    pub fn fail_after_creating_start_once(&self, status: u16) {
+        *self.inner.fail_after_start_create.lock().expect("lock") = Some(status);
     }
 
     pub fn fail_next_with_error(&self, status: u16, error: &str) {
@@ -999,6 +1008,7 @@ async fn start(
     if let Some(fail) = record(&inner, PATH_START, &tenant, &req) {
         return fail;
     }
+    let db = database_of(&inner);
     let inner = &*inner;
     if req.caller.tenant_id != tenant || req.caller.pool != inner.pool {
         return StatusCode::BAD_REQUEST.into_response();
@@ -1009,19 +1019,92 @@ async fn start(
     if req.workflow_id == "desktop-requirements" && req.run_context.is_none() {
         return StatusCode::BAD_REQUEST.into_response();
     }
+    // Mirror `BrainCellBridgeService.StartAsync`: idempotent per (tenant, run_id).
+    let existing = {
+        let m = db.instances.lock().expect("lock");
+        m.iter()
+            .find(|(_, inst)| {
+                inst.root
+                    .as_ref()
+                    .is_some_and(|(rid, t, _, _)| rid == &req.run_id && t == &req.caller.tenant_id)
+            })
+            .map(|(id, inst)| (id.clone(), inst.clone()))
+    };
+    if let Some((id, inst)) = existing {
+        let (_, _, seat, ctx) = inst.root.as_ref().expect("root");
+        if inst.workflow_id != req.workflow_id || seat != &req.caller.seat_id {
+            return (
+                StatusCode::CONFLICT,
+                Json(serde_json::json!({"error": "run_id_conflict"})),
+            )
+                .into_response();
+        }
+        if inst.finished {
+            return (
+                StatusCode::CONFLICT,
+                Json(serde_json::json!({"error": "instance_finished"})),
+            )
+                .into_response();
+        }
+        if inst.pending_wait.is_some() {
+            let wait = inst.last_wait.expect("open wait");
+            return respond_ctx(
+                id,
+                inst.bookmark,
+                InternalCellDecision::AwaitHuman(wait),
+                ctx.clone(),
+            );
+        }
+        if inst.stage == "fan" {
+            return if inst.each.is_some() {
+                each_answer(&db, id, inst.bookmark)
+            } else {
+                subflow_answer(&db, id, inst.bookmark)
+            };
+        }
+        let replay_step = if inst.stage == "triage.mark" {
+            InternalStep {
+                stage_id: "triage.mark".into(),
+                role: Role::Orchestrator,
+                recommended_tier: ModelTier::Fast,
+                brief: "Add tamma:triaging.".into(),
+                acceptance_checks: vec!["label added".into()],
+                exact_calls: vec![],
+                max_retries: 2,
+                output_schema: None,
+                review_vote: None,
+                labels: None,
+                reads_stages: None,
+                extras: Default::default(),
+            }
+        } else {
+            step(&inst.stage, &req.issue.title)
+        };
+        return respond_ctx(
+            id,
+            inst.bookmark,
+            InternalCellDecision::Execute(replay_step),
+            ctx.clone(),
+        );
+    }
     let first_stage = if req.workflow_id == "desktop-triage" {
         "triage.mark"
     } else {
         "plan"
     };
-    let (id, bookmark) = new_instance(inner, &req.workflow_id, first_stage);
-    if let Some(i) = inner.instances.lock().expect("lock").get_mut(&id) {
+    let (id, bookmark) = new_instance(&db, &req.workflow_id, first_stage);
+    if let Some(i) = db.instances.lock().expect("lock").get_mut(&id) {
         i.root = Some((
             req.run_id.clone(),
             req.caller.tenant_id.clone(),
             req.caller.seat_id.clone(),
             req.run_context.clone(),
         ));
+    }
+    if let Some(status) = inner.fail_after_start_create.lock().expect("lock").take() {
+        return StatusCode::from_u16(status)
+            .unwrap_or(StatusCode::INTERNAL_SERVER_ERROR)
+            .into_response();
     }
     let first_step = if req.workflow_id == "desktop-triage" {
         InternalStep {

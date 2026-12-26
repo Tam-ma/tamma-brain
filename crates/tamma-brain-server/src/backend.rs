@@ -2440,6 +2440,74 @@ fn public_catalog(
     })
 }
 
+/// Domain-separated deterministic `run_id` for a `START` carrying a
+/// `client_request_id`.
+///
+/// Joins `(pool, tenant_id, seat_id, client_request_id)` with 4-byte big-endian
+/// length prefixes under a fixed domain label, hashes with SHA-256, and formats
+/// the first 16 bytes as a valid RFC 9562 v5 UUID. `device_id` is deliberately
+/// excluded so a repeated start from another device of the same seat resolves
+/// to the same run id and is refused with `409 run_owned_by_other_device`.
+pub fn derive_start_run_id(
+    pool: CellPool,
+    tenant_id: &str,
+    seat_id: &str,
+    client_request_id: &str,
+) -> Uuid {
+    let mut parts: Vec<&[u8]> = Vec::with_capacity(9);
+    let pool_s = pool.as_str();
+    let l0 = (pool_s.len() as u32).to_be_bytes();
+    let l1 = (tenant_id.len() as u32).to_be_bytes();
+    let l2 = (seat_id.len() as u32).to_be_bytes();
+    let l3 = (client_request_id.len() as u32).to_be_bytes();
+    parts.push(b"tamma-brain:start-run-id:v1");
+    parts.push(&l0);
+    parts.push(pool_s.as_bytes());
+    parts.push(&l1);
+    parts.push(tenant_id.as_bytes());
+    parts.push(&l2);
+    parts.push(seat_id.as_bytes());
+    parts.push(&l3);
+    parts.push(client_request_id.as_bytes());
+    let digest = sha256(&parts);
+    let mut bytes = [0u8; 16];
+    bytes.copy_from_slice(&digest[..16]);
+    bytes[6] = (bytes[6] & 0x0f) | 0x50;
+    bytes[8] = (bytes[8] & 0x3f) | 0x80;
+    Uuid::from_bytes(bytes)
+}
+
+/// Whether a cell/backend error on `START` is a definite 4xx refusal where no
+/// run was created on the cell (so the pre-claimed start record may be released).
+/// Unclear failures (timeouts, 5xx, `CellUnavailable`, `CellUpstream`,
+/// `StoreUnavailable`, `InstanceFinished`, `Conflict`) keep the start record.
+pub fn is_definite_start_refusal(e: &CoreError) -> bool {
+    matches!(
+        e,
+        CoreError::BadRequest(_)
+            | CoreError::Unauthorized(_)
+            | CoreError::Forbidden(_)
+            | CoreError::EntitlementRequired
+            | CoreError::VersionRetired
+            | CoreError::UpdateRequired
+            | CoreError::ClientUpdateRequired
+            | CoreError::ClientLacks(_)
+            | CoreError::NotAvailable(_)
+            | CoreError::NotFound(_)
+            | CoreError::UnsupportedInPool
+            | CoreError::CellClientUpdateRequired
+            | CoreError::StepNeedsClientUpdate(_)
+            | CoreError::PoolMismatch
+    )
+}
+
+/// Outcome of calling cell `PATH_START` with a specific `run_id`.
+pub enum StartOutcome {
+    Started(Box<StartRunResponse>),
+    AlreadyAdvanced,
+    Ended,
+}
+
 impl ElsaCellBackend {
     /// Total run TTL (ms) enforced for client-suspended resumes and completion proofs.
     pub fn run_ttl_ms(&self) -> u64 {
@@ -2575,6 +2643,23 @@ impl ElsaCellBackend {
             502 | 504 => {
                 tracing::warn!(cell_id = %cell.cell_id, status, "elsa cell unavailable");
                 return Err(unavailable());
+            }
+            500 if path == PATH_START => {
+                let faulted = read_cell_error_body(&mut resp)
+                    .await
+                    .is_some_and(|b| b.has_code("instance_faulted"));
+                tracing::warn!(
+                    cell_id = %cell.cell_id,
+                    endpoint = path,
+                    status,
+                    faulted,
+                    "elsa cell error status"
+                );
+                return Err(upstream(if faulted {
+                    "instance_faulted"
+                } else {
+                    "cell returned an error status"
+                }));
             }
             _ => {
                 tracing::warn!(
@@ -3668,35 +3753,27 @@ impl ElsaCellBackend {
         }
     }
 
-    pub async fn start(
-        &self,
-        ctx: &AuthContext,
-        req: &StartRunRequest,
-        now_ms: u64,
-    ) -> CoreResult<StartRunResponse> {
+    /// Validates a `StartRunRequest` before any start record is claimed or any
+    /// cell is called, so refused starts leave no record.
+    pub fn validate_start_request(&self, req: &StartRunRequest) -> CoreResult<()> {
         if !is_valid_id(&req.workflow_id) {
             return Err(CoreError::BadRequest("invalid workflow_id".into()));
         }
         require_current_client(req)?;
-        let (is_v2, is_v3, negotiated) = match req.protocol_version.as_deref() {
-            None | Some(PROTOCOL_VERSION) => (false, false, PROTOCOL_VERSION),
-            Some(PROTOCOL_VERSION_V2) => (true, false, PROTOCOL_VERSION_V2),
-            Some(PROTOCOL_VERSION_V3) => (true, true, PROTOCOL_VERSION_V3),
+        let is_v2 = match req.protocol_version.as_deref() {
+            None | Some(PROTOCOL_VERSION) => false,
+            Some(PROTOCOL_VERSION_V2 | PROTOCOL_VERSION_V3) => true,
             Some(_) => {
                 return Err(CoreError::BadRequest(
                     "protocol_version must be 'v1', 'v2', or 'v3'".into(),
                 ))
             }
         };
-        let issue = compact_issue(&req.issue)?;
+        let _ = compact_issue(&req.issue)?;
         check_capabilities(req).map_err(|m| CoreError::BadRequest(m.into()))?;
-        // The cell's own bounds (`AreWellFormedInputs`); whether the flow
-        // declares them is the cell's to say (`missing_inputs`, …).
         if req.inputs.as_ref().is_some_and(|i| !inputs_ok(i)) {
             return Err(CoreError::BadRequest("invalid_inputs".into()));
         }
-        // Engine 22: a measured failure in the cell's shape. Whether the
-        // flow takes one, and whether something failed, is the cell's to say.
         if req.measured_failure.as_ref().is_some_and(|f| !f.is_valid()) {
             return Err(CoreError::BadRequest(
                 if req.workflow_id == DESKTOP_DEBUG_WORKFLOW_ID {
@@ -3722,9 +3799,63 @@ impl ElsaCellBackend {
                 return Err(CoreError::BadRequest("invalid run_context".into()));
             }
         }
+        Ok(())
+    }
+
+    /// Assigns (or reads) the tenant's cell in `ctx.pool` for a new start.
+    pub fn assign_cell_for_start(&self, ctx: &AuthContext) -> CoreResult<CellInfo> {
+        self.cells.assign_tenant(ctx.pool, &ctx.tenant_id)
+    }
+
+    pub async fn start(
+        &self,
+        ctx: &AuthContext,
+        req: &StartRunRequest,
+        now_ms: u64,
+    ) -> CoreResult<StartRunResponse> {
+        match self
+            .start_with_id(ctx, req, Uuid::new_v4(), None, None, false, now_ms)
+            .await?
+        {
+            StartOutcome::Started(resp) => Ok(*resp),
+            StartOutcome::AlreadyAdvanced | StartOutcome::Ended => {
+                Err(upstream("cell start must return an execute decision"))
+            }
+        }
+    }
+
+    /// Starts (or replays on a cell when no head exists yet) a run with an
+    /// explicit `run_id`, optionally pinned to `pinned_cell_id` (which survives
+    /// pool moves) and sealed for `seal_for_device` (when another device asks
+    /// before a head was stored).
+    #[allow(clippy::too_many_arguments)]
+    pub async fn start_with_id(
+        &self,
+        ctx: &AuthContext,
+        req: &StartRunRequest,
+        run_id: Uuid,
+        pinned_cell_id: Option<&str>,
+        seal_for_device: Option<&str>,
+        retry_faulted_as_unavailable: bool,
+        now_ms: u64,
+    ) -> CoreResult<StartOutcome> {
+        self.validate_start_request(req)?;
+        let (is_v2, is_v3, negotiated) = match req.protocol_version.as_deref() {
+            None | Some(PROTOCOL_VERSION) => (false, false, PROTOCOL_VERSION),
+            Some(PROTOCOL_VERSION_V2) => (true, false, PROTOCOL_VERSION_V2),
+            Some(PROTOCOL_VERSION_V3) => (true, true, PROTOCOL_VERSION_V3),
+            Some(_) => {
+                return Err(CoreError::BadRequest(
+                    "protocol_version must be 'v1', 'v2', or 'v3'".into(),
+                ))
+            }
+        };
+        let issue = compact_issue(&req.issue)?;
         // Strict pool isolation: placement only ever looks at ctx.pool.
-        let cell = self.cells.assign_tenant(ctx.pool, &ctx.tenant_id)?;
-        let run_id = Uuid::new_v4();
+        let cell = match pinned_cell_id {
+            Some(cell_id) => self.cells.route_pinned(ctx.pool, cell_id)?,
+            None => self.cells.assign_tenant(ctx.pool, &ctx.tenant_id)?,
+        };
         let body = InternalCellStartRequest {
             // Only the capabilities this gateway knows: one it does not
             // may cover fields it would drop.
@@ -3744,18 +3875,31 @@ impl ElsaCellBackend {
             inputs: req.inputs.clone(),
             measured_failure: req.measured_failure.clone(),
         };
-        let resp: InternalCellDirectiveResponse = self
+        let resp: InternalCellDirectiveResponse = match self
             .call(&cell, ctx.pool, PATH_START, &ctx.tenant_id, &body, now_ms)
-            .await?;
+            .await
+        {
+            Ok(r) => r,
+            Err(CoreError::InstanceFinished) => return Ok(StartOutcome::Ended),
+            Err(CoreError::CellUpstream(ref m))
+                if retry_faulted_as_unavailable && m == "instance_faulted" =>
+            {
+                return Err(unavailable());
+            }
+            Err(e) => return Err(e),
+        };
         validate_envelope(&resp)?;
+        if is_ending(&resp.decision) {
+            return Ok(StartOutcome::Ended);
+        }
         let InternalCellDecision::Execute(step) = &resp.decision else {
-            return Err(upstream("cell start must return an execute decision"));
+            return Ok(StartOutcome::AlreadyAdvanced);
         };
         let mut claims = RunClaims {
             run_id,
             tenant_id: ctx.tenant_id.clone(),
             seat_id: ctx.seat_id.clone(),
-            device_id: ctx.device_id.clone(),
+            device_id: seal_for_device.unwrap_or(&ctx.device_id).to_string(),
             workflow_id: req.workflow_id.clone(),
             workflow_version: resp.workflow_version.clone(),
             pack_version: resp.pack_version.clone(),
@@ -3813,7 +3957,7 @@ impl ElsaCellBackend {
         };
         claims.expires_at_ms = self.expiry(&claims, now_ms);
         let directive = self.directive(&claims, step, now_ms)?;
-        Ok(StartRunResponse {
+        Ok(StartOutcome::Started(Box::new(StartRunResponse {
             run_context: bounded_context(resp.run_context.clone()).filter(|_| is_v2),
             protocol_version: negotiated.into(),
             run_id: run_id.to_string(),
@@ -3822,6 +3966,108 @@ impl ElsaCellBackend {
             run_token: self.engine.tokens().seal(&claims)?,
             directive,
             // As the cell says; left out when it does not.
+            delivers_changes: resp.delivers_changes,
+        })))
+    }
+
+    /// Replays a `START` when a head already exists without calling cell
+    /// `PATH_START` (which could resurrect a swept run). Reads the run via
+    /// `PATH_CONTINUE` on its pinned cell:
+    /// - still at step 1 -> `200 OK` with `step_seq: 1` and original `run_started_ms`;
+    /// - moved on / waiting / children -> `409 run_already_advanced` with `run_id`;
+    /// - ended / cancelled / swept -> marks start record ended, drops head, returns `409 instance_finished`.
+    pub async fn replay_start_from_head(
+        &self,
+        ctx: &AuthContext,
+        run_id: Uuid,
+        head: &tamma_brain_core::store::RunHead,
+        declared: &[String],
+        now_ms: u64,
+    ) -> CoreResult<StartRunResponse> {
+        let scope = *run_id.as_bytes();
+        let mut claims = self.engine.open_for_seat(ctx, &head.token)?;
+        tamma_brain_core::engine::require_current_run(&claims)?;
+        tamma_brain_core::engine::require_sealed_capabilities(&claims, declared)?;
+        let (cell, cursor) = self.pinned_cell(&claims)?;
+        let body = InternalCellContinueRequest {
+            run_id: run_id.to_string(),
+            caller: caller(ctx),
+            elsa_instance_id: cursor.elsa_instance_id.clone(),
+            approval_changes: says_approval_changes(declared),
+        };
+        let resp = match self
+            .call(
+                &cell,
+                claims.pool,
+                PATH_CONTINUE,
+                &ctx.tenant_id,
+                &body,
+                now_ms,
+            )
+            .await
+        {
+            Err(CoreError::NotFound(_)) => return Err(unavailable()),
+            Err(CoreError::InstanceFinished) => {
+                let _ = self.positions.start_mark_ended(&scope);
+                let _ = self.positions.head_drop(&scope);
+                return Err(CoreError::InstanceFinished);
+            }
+            Err(CoreError::UnknownInstance) => {
+                let _ = self.positions.start_mark_ended(&scope);
+                let _ = self.positions.head_drop(&scope);
+                return Err(CoreError::InstanceFinished);
+            }
+            r => r?,
+        };
+        validate_envelope(&resp)?;
+        if is_ending(&resp.decision) {
+            let _ = self.positions.start_mark_ended(&scope);
+            let _ = self.positions.head_drop(&scope);
+            return Err(CoreError::InstanceFinished);
+        }
+        let mark = self
+            .positions
+            .run_mark(&scope, now_ms)
+            .map_err(|_| store_retry())?;
+        let here = bookmark_tag(&resp.bookmark_token);
+        let still_step_one = mark.position.is_none()
+            && mark.high_water.is_none()
+            && bookmark_tag(&cursor.bookmark_token) == here;
+        let InternalCellDecision::Execute(step) = &resp.decision else {
+            return Err(CoreError::RunAlreadyAdvanced {
+                run_id: run_id.to_string(),
+            });
+        };
+        if !still_step_one || claims.step_seq != 1 {
+            return Err(CoreError::RunAlreadyAdvanced {
+                run_id: run_id.to_string(),
+            });
+        }
+        let is_v2 = claims.is_v2();
+        let negotiated = if claims.protocol_v3 {
+            PROTOCOL_VERSION_V3
+        } else if is_v2 {
+            PROTOCOL_VERSION_V2
+        } else {
+            PROTOCOL_VERSION
+        };
+        claims.device_id = ctx.device_id.clone();
+        claims.issued_at_ms = now_ms;
+        claims.expires_at_ms = self.expiry(&claims, now_ms);
+        claims.cell = Some(CellCursor {
+            elsa_instance_id: resp.elsa_instance_id.clone(),
+            bookmark_token: resp.bookmark_token.clone(),
+            stage_id: step.stage_id.clone(),
+        });
+        let directive = self.directive(&claims, step, now_ms)?;
+        Ok(StartRunResponse {
+            run_context: bounded_context(resp.run_context.clone()).filter(|_| is_v2),
+            protocol_version: negotiated.into(),
+            run_id: run_id.to_string(),
+            pack_version: claims.pack_version.clone(),
+            workflow_version: claims.workflow_version.clone(),
+            run_token: self.engine.tokens().seal(&claims)?,
+            directive,
             delivers_changes: resp.delivers_changes,
         })
     }
@@ -4811,15 +5057,20 @@ impl ElsaCellBackend {
         let resp = match resp {
             // A cell from before the call.
             Err(CoreError::NotFound(_)) => return Err(unavailable()),
-            Err(CoreError::InstanceFinished) => return Ok(already_ended(run_id, (None, None))),
+            Err(CoreError::InstanceFinished) => {
+                let _ = self.positions.start_mark_ended(&scope);
+                return Ok(already_ended(run_id, (None, None)));
+            }
             Err(CoreError::UnknownInstance) => {
                 // The cell deleted it.
+                let _ = self.positions.start_mark_ended(&scope);
                 let _ = self.positions.head_drop(&scope);
                 return Err(CoreError::UnknownInstance);
             }
             r => r?,
         };
         if is_ending(&resp.decision) {
+            let _ = self.positions.start_mark_ended(&scope);
             return Ok(already_ended(run_id, how_it_ended(&resp.decision)));
         }
 

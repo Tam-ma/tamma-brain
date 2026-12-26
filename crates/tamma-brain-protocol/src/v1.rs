@@ -4211,8 +4211,21 @@ pub enum ErrorCode {
     /// the message names the type. HTTP 502.
     #[serde(rename = "CELL.UNKNOWN_CALL_TYPE")]
     CellUnknownCallType,
-    /// `cancel`: the run has already finished. HTTP 409.
+    /// `cancel` or repeated `start`: the run has already finished (or was
+    /// cancelled / swept). HTTP 409.
     InstanceFinished,
+    /// Repeated `start`: `client_request_id` was already used for a different
+    /// start request. HTTP 409.
+    StartRequestMismatch,
+    /// Repeated `start`: the run for this `client_request_id` was started by
+    /// another device of the same seat. `BrainError.run_id` names the run so
+    /// the caller may resume it via `/v1/workflows/continue`. HTTP 409.
+    RunOwnedByOtherDevice,
+    /// Repeated `start`: the run for this `client_request_id` has already
+    /// moved past its first step (or waits for a person or child runs).
+    /// `BrainError.run_id` names the run so the caller may resume it via
+    /// `/v1/workflows/continue`. HTTP 409.
+    RunAlreadyAdvanced,
     /// Upstream workflow instance was pruned or does not exist. HTTP 404.
     UnknownInstance,
     /// Unused since child runs became cancellable (Tamma #633); kept so
@@ -5152,4 +5165,10 @@ pub struct BrainError {
     /// [`UnreadableReason`]; left out in the same way.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
+    /// Set with `run_owned_by_other_device` and `run_already_advanced` (HTTP 409):
+    /// the existing run's id for the same seat, tenant, pool, and matching start
+    /// request so the client may call `/v1/workflows/continue`. Never set on
+    /// `start_request_mismatch` or cross-seat/tenant errors.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub run_id: Option<String>,
 }

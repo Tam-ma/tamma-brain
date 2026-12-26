@@ -46,7 +46,7 @@ use tamma_brain_core::{
     cells::{CellRegistryStore, TenantCellStore},
     store::{
         IdemKey, IdemOutcome, IdempotencyStore, Op, PositionWrite, RunHead, RunMark, RunPosition,
-        StoreUnavailable, DEFAULT_HIGH_WATER_TTL_MS,
+        StartClaim, StartRecord, StoreUnavailable, DEFAULT_HIGH_WATER_TTL_MS,
     },
     util::{ct_eq, is_valid_id},
     CoreError, CoreResult,
@@ -77,6 +77,9 @@ pub struct RedisShared {
     keys: KeySpace,
     idem_store: Script,
     terminal_claim: Script,
+    start_claim: Script,
+    start_release: Script,
+    start_mark_ended: Script,
     dev_register: Script,
     dev_revoke: Script,
     head_write: Script,
@@ -104,6 +107,9 @@ impl RedisShared {
             keys: KeySpace::new(&cfg.prefix)?,
             idem_store: Script::new(scripts::IDEM_STORE),
             terminal_claim: Script::new(scripts::TERMINAL_CLAIM),
+            start_claim: Script::new(scripts::START_CLAIM),
+            start_release: Script::new(scripts::START_RELEASE),
+            start_mark_ended: Script::new(scripts::START_MARK_ENDED),
             head_write: Script::new(scripts::HEAD_WRITE),
             dev_register: Script::new(scripts::DEVICE_REGISTER),
             dev_revoke: Script::new(scripts::DEVICE_REVOKE),
@@ -333,12 +339,14 @@ impl IdempotencyStore for RedisIdempotencyStore {
         } else {
             key.step_seq
         };
+        let start_key = sh.keys.start(&key.scope);
         let res = sh.pool.with_conn(|c| {
             sh.idem_store
                 .key(&entry)
                 .key(&hwm)
                 .key(&pos)
                 .key(&term)
+                .key(&start_key)
                 .arg(&fingerprint[..])
                 .arg(&body[..])
                 .arg(self.ttl_ms)
@@ -503,18 +511,110 @@ impl IdempotencyStore for RedisIdempotencyStore {
         record: Arc<[u8]>,
     ) -> Result<Arc<[u8]>, StoreUnavailable> {
         let sh = &self.shared;
-        let (term, pos) = (sh.keys.term(scope), sh.keys.pos(scope));
+        let (term, pos, start_key) = (
+            sh.keys.term(scope),
+            sh.keys.pos(scope),
+            sh.keys.start(scope),
+        );
         sh.pool
             .with_conn(|c| {
                 sh.terminal_claim
                     .key(&term)
                     .key(&pos)
+                    .key(&start_key)
                     .arg(&record[..])
                     .invoke::<Vec<u8>>(c)
             })
             .map(Arc::from)
             .map_err(|e| {
                 log_err("idempotency.claim_terminal", &e);
+                StoreUnavailable
+            })
+    }
+
+    fn start_record(&self, scope: &[u8; 16]) -> Result<Option<StartRecord>, StoreUnavailable> {
+        let key = self.shared.keys.start(scope);
+        let stored = self
+            .shared
+            .pool
+            .with_conn(|c| redis::cmd("GET").arg(&key).query::<Option<Vec<u8>>>(c))
+            .map_err(|e| {
+                log_err("idempotency.start_record", &e);
+                StoreUnavailable
+            })?;
+        stored
+            .map(|b| StartRecord::decode(&b).ok_or(StoreUnavailable))
+            .transpose()
+    }
+
+    fn start_claim(
+        &self,
+        scope: &[u8; 16],
+        record: &StartRecord,
+    ) -> Result<StartClaim, StoreUnavailable> {
+        let sh = &self.shared;
+        let key = sh.keys.start(scope);
+        let encoded = record.encode();
+        let res = sh.pool.with_conn(|c| {
+            sh.start_claim
+                .key(&key)
+                .arg(&encoded[..])
+                .invoke::<Value>(c)
+                .and_then(|v| status_reply(v).ok_or_else(protocol_error))
+        });
+        match res {
+            Ok((0, _)) => Ok(StartClaim::Claimed),
+            Ok((1, Some(raw))) => {
+                let existing = StartRecord::decode(&raw).ok_or(StoreUnavailable)?;
+                Ok(StartClaim::Existing(existing))
+            }
+            Ok(_) => {
+                log_err("idempotency.start_claim", &protocol_error());
+                Err(StoreUnavailable)
+            }
+            Err(e) => {
+                log_err("idempotency.start_claim", &e);
+                Err(StoreUnavailable)
+            }
+        }
+    }
+
+    fn start_release(
+        &self,
+        scope: &[u8; 16],
+        expected: &StartRecord,
+    ) -> Result<(), StoreUnavailable> {
+        let sh = &self.shared;
+        let (start_key, head, term) = (
+            sh.keys.start(scope),
+            sh.keys.head(scope),
+            sh.keys.term(scope),
+        );
+        let encoded = expected.encode();
+        sh.pool
+            .with_conn(|c| {
+                sh.start_release
+                    .key(&start_key)
+                    .key(&head)
+                    .key(&term)
+                    .arg(&encoded[..])
+                    .invoke::<i64>(c)
+            })
+            .map(|_| ())
+            .map_err(|e| {
+                log_err("idempotency.start_release", &e);
+                StoreUnavailable
+            })
+    }
+
+    fn start_mark_ended(&self, scope: &[u8; 16]) -> Result<(), StoreUnavailable> {
+        let sh = &self.shared;
+        let key = sh.keys.start(scope);
+        sh.pool
+            .with_conn(|c| sh.start_mark_ended.key(&key).invoke::<i64>(c))
+            .map(|_| ())
+            .map_err(|e| {
+                log_err("idempotency.start_mark_ended", &e);
                 StoreUnavailable
             })
     }

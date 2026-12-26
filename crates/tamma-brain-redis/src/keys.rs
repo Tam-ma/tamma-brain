@@ -103,6 +103,12 @@ impl KeySpace {
         format!("{}:head:{{{}}}", self.prefix, hex::encode(scope))
     }
 
+    /// Permanent start record for a `client_request_id` run (no TTL, same
+    /// hash slot as `term`/`pos`/`head`).
+    pub fn start(&self, scope: &[u8; 16]) -> String {
+        format!("{}:start:{{{}}}", self.prefix, hex::encode(scope))
+    }
+
     /// `(active, revoked)` keys of a seat; `None` for ids that fail
     /// validation.
     pub fn devices(&self, tenant: &str, seat: &str) -> Option<(String, String)> {
