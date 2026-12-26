@@ -1365,16 +1365,14 @@ fn complete_body(b: InternalCompleteBody) -> CoreResult<CompleteParts> {
 }
 
 /// A cell's `/workflows/active` answer with each run left as JSON, so that
-/// one run that does not decode drops only that run. The envelope is as
-/// strict as
-/// [`tamma_brain_protocol::internal::InternalActiveRunsResponse`]: not an object, or `runs` not an
-/// array, refuses the whole answer.
+/// each run that does not decode is counted. The envelope is as strict as
+/// [`tamma_brain_protocol::internal::InternalActiveRunsResponse`]: not an object, or `runs` missing
+/// or not an array, refuses the whole answer.
 #[derive(serde::Deserialize, schemars::JsonSchema)]
 struct ActiveRunsWire {
     #[serde(default)]
     #[allow(dead_code)]
     protocol_version: String,
-    #[serde(default)]
     runs: Vec<serde_json::Value>,
     #[serde(default)]
     more: Option<bool>,
@@ -1577,7 +1575,9 @@ fn public_run(
     else {
         return out_of_bounds("waiting_for");
     };
-    if !is_valid_id(&r.run_id)
+    // A start gives every run a UUID; under another id the client could not
+    // find its run, and the children would have no id.
+    if run_id.is_none()
         || !is_valid_id(&r.workflow_id)
         || !opaque_ok(&r.workflow_version, MAX_VERSION_CHARS)
         || !is_valid_id(&r.stage_id)
@@ -4509,7 +4509,15 @@ impl ElsaCellBackend {
                     .filter_map(|run| public_active_run(run, &self.engine, can, &mut drops))
                     .collect::<Vec<_>>()
             });
-            let (incomplete, cut) = (drops.incomplete, drops.cut);
+            // A cut list names 50 runs; with one twice, it lost another.
+            let distinct = |runs: &Vec<ActiveRun>| {
+                let ids: std::collections::HashSet<_> = runs.iter().map(|r| &r.run_id).collect();
+                ids.len()
+            };
+            let short = runs
+                .as_ref()
+                .is_ok_and(|r| drops.cut && distinct(r) < L::MAX_ACTIVE_RUNS);
+            let (incomplete, cut) = (drops.incomplete || short, drops.cut);
             drops.finish();
             runs.map(|runs| (runs, incomplete, cut))
         }))

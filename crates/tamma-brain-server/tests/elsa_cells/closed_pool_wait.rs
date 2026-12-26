@@ -429,7 +429,9 @@ async fn one_usable_cell_never_waits() {
         .expect("offline pinned");
 
     // Free requests (`start`, `/active`, `/open`) never wait while `other_id`
-    // is active.
+    // is active. In a pool both cells are on one database, so the other
+    // answers for the run too; these mocks share none, so only that there is
+    // an answer at once is checked here.
     let ok = d.start_v2("single-issue-cycle").await;
     assert_eq!(ok.status, StatusCode::OK, "{}", ok.body);
     assert_eq!(d.post(ACTIVE, json!({})).await.status, StatusCode::OK);

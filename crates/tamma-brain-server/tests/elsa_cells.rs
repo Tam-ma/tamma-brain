@@ -17680,6 +17680,11 @@ async fn the_active_list_has_every_open_run_or_is_no_answer() {
     let mut unknown_child = entry();
     unknown_child["waiting_for"] = json!("made_up");
 
+    let mut damaged = with_child(entry());
+    damaged[0]["run_id"] = json!("broken");
+    let mut twice = runs(49);
+    twice.push(twice[0].clone());
+
     let ask = |body: Value| owner.post("/v1/workflows/active", body);
     let thread = || json!({"thread_id": "thread-1"});
     let all = || json!({"runs": [], "more": false});
@@ -17708,6 +17713,18 @@ async fn the_active_list_has_every_open_run_or_is_no_answer() {
             "cut by the cell",
             json!({"runs": runs(50), "more": true}),
             Some((50, true)),
+            None,
+        ),
+        (
+            "cut by the cell, with one twice",
+            json!({"runs": twice, "more": true}),
+            None,
+            None,
+        ),
+        (
+            "a root id that no start gave",
+            json!({"runs": damaged, "more": false}),
+            None,
             None,
         ),
         (
@@ -17755,7 +17772,9 @@ async fn the_active_list_has_every_open_run_or_is_no_answer() {
     ] {
         for (asked, want) in [(json!({}), full), (thread(), of_thread)] {
             t.desktop[0].fail_next_with_body(200, body.clone());
-            t.desktop[1].fail_next_with_body(200, all());
+            // Runs of another cell never make up for a missing one.
+            let other = json!({"runs": runs(1), "more": false});
+            t.desktop[1].fail_next_with_body(200, if want.is_some() { all() } else { other });
             let r = ask(asked.clone()).await;
             let what = format!("{what}, {asked}");
             let Some((listed, more)) = want else {
@@ -17771,15 +17790,46 @@ async fn the_active_list_has_every_open_run_or_is_no_answer() {
             assert_eq!(r.body["more"], more, "{what}");
         }
     }
-    // One cell that cannot say what it has, beside one that can.
-    for status in [404, 500, 503] {
-        for asked in [json!({}), thread()] {
-            t.desktop[0].fail_next_with_body(200, json!({"runs": runs(1), "more": false}));
-            t.desktop[1].fail_next_with_body(status, json!({}));
-            let r = ask(asked.clone()).await;
-            assert!(r.status.is_server_error(), "{status}, {asked}: {}", r.body);
-            assert!(r.body.get("runs").is_none(), "{status}: {}", r.body);
+    // Two cells with 51 runs between them.
+    for asked in [json!({}), thread()] {
+        t.desktop[0].fail_next_with_body(200, json!({"runs": runs(26), "more": false}));
+        t.desktop[1].fail_next_with_body(200, json!({"runs": runs(25), "more": false}));
+        let r = ask(asked.clone()).await;
+        if asked.get("thread_id").is_some() {
+            assert_incomplete("26 and 25, by thread", &r);
+            continue;
         }
+        assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+        assert_eq!(r.body["runs"].as_array().expect("runs").len(), 50);
+        assert_eq!(r.body["more"], true);
+    }
+    // One cell that cannot say what it has, beside one that can.
+    let one = || json!({"runs": runs(1), "more": false});
+    for (status, body, want) in [
+        (404, json!({}), 503),
+        (500, json!({}), 502),
+        (503, json!({}), 503),
+        (200, json!({"more": false}), 502),
+        (200, json!({}), 502),
+        (200, json!({"runs": null, "more": false}), 502),
+    ] {
+        for asked in [json!({}), thread()] {
+            t.desktop[0].fail_next_with_body(200, one());
+            t.desktop[1].fail_next_with_body(status, body.clone());
+            let r = ask(asked.clone()).await;
+            let what = format!("{status} {body}, {asked}");
+            assert_eq!(r.status.as_u16(), want, "{what}: {}", r.body);
+            assert!(r.body.get("runs").is_none(), "{what}: {}", r.body);
+            if want == 503 {
+                assert_incomplete(&what, &r);
+            }
+        }
+    }
+    // One that does not answer in time.
+    t.desktop[1].slow_down(Duration::from_secs(4));
+    for asked in [json!({}), thread()] {
+        t.desktop[0].fail_next_with_body(200, one());
+        assert_incomplete(&format!("no answer, {asked}"), &ask(asked.clone()).await);
     }
 }
 
