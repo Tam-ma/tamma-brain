@@ -292,6 +292,7 @@ Use a **whole-pool move** (Desktop first, then SaaS) so `TAMMA_BRAIN_CELL_RESUME
 **Move checklist:**
 
 - **Before the move:**
+  - Confirm no unfinished move (`move-desktop.env` or `move-saas.env`) exists on the host before rolling out this script version; if an unfinished move was written by an older script version (without `MOVE_ID` and image identity), finish it with the script version that started it first (this version refuses legacy move files and changes nothing).
   - Read both normal-deploy reports (`paused runs` / `running runs` / `runs needing a newer engine`, `stuck runs`, and `unexpected runs` for `desktop` and `saas`) and confirm no `unknown` and no unexpected `some`.
   - Verify the target image digest (`ghcr.io/tam-ma/tamma-elsa:sha-7b9904a`).
   - Check free disk space on **both** filesystems: the backup/state directory (`/opt/tamma-brain/upgrade-state`) AND the PostgreSQL data volume (`/var/lib/postgresql/data`) each need at least **3× the `elsa` database size** (or 3× the backup size) **and at least 512 MiB** free (the script refuses to start below that).
@@ -313,7 +314,7 @@ Use a **whole-pool move** (Desktop first, then SaaS) so `TAMMA_BRAIN_CELL_RESUME
 
 **Rollback:**
 
-- **When `pool_upgrade_action=restore` works:** ONLY for the **current unfinished move** that has already written `move-<pool>.env` with its own verified backup (`elsa-<pool>-<move_id>.pgdump.gz`), and **before reopening has begun** (`PHASE` is not `reopening` or `fix_forward`). Dispatch `Deploy to Hetzner` with `pool_upgrade_action=restore`, `pool_upgrade_pool=<pool>`, an empty `pool_upgrade_image_tag`, and `pool_upgrade_restore_move_id=<move_id>` (the exact Move ID printed by the unfinished upgrade and recorded in `move-<pool>.env` and the backup filename). The script checks that `pool_upgrade_restore_move_id` matches the current unfinished move's `MOVE_ID`, pool, `OLD_IMAGE`, backup filename, and SHA-256 checksum, then reloads that backup and restores `sha-6ddd6c0` and the earlier `TAMMA_BRAIN_CELL_RESUME_UNCLAIMED` setting.
+- **When `pool_upgrade_action=restore` works:** ONLY for the **current unfinished move** that has already written `move-<pool>.env` with its own verified backup (`elsa-<pool>-<move_id>.pgdump.gz`) and immutable pre-move image identity (`OLD_IMAGE_ID` / `OLD_IMAGE_DIGEST`, verified equal across both running cells and `.env` before closing), and **before reopening has begun** (`PHASE` is not `reopening` or `fix_forward`). Dispatch `Deploy to Hetzner` with `pool_upgrade_action=restore`, `pool_upgrade_pool=<pool>`, an empty `pool_upgrade_image_tag`, and `pool_upgrade_restore_move_id=<move_id>` (the exact Move ID printed by the unfinished upgrade and recorded in `move-<pool>.env` and the backup filename). The script checks that `pool_upgrade_restore_move_id` matches the current unfinished move's `MOVE_ID`, pool, `OLD_IMAGE`, immutable `OLD_IMAGE_ID` / `OLD_IMAGE_DIGEST`, backup filename, and SHA-256 checksum, then reloads that backup and starts and verifies that exact immutable image with the earlier `TAMMA_BRAIN_CELL_RESUME_UNCLAIMED` setting.
 - **When `pool_upgrade_action=restore` is refused (database untouched):**
   - No `pool_upgrade_restore_move_id`, a wrong ID, or an earlier move's ID.
   - A move that failed in preflight before writing `move-<pool>.env` or before completing its verified backup.

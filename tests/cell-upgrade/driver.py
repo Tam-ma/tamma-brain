@@ -587,8 +587,11 @@ def cmd_seed(gateway_url: str, key_dir: Path, state_path: Path) -> None:
     )
     assert_ok("seed finished_run /events", st_ev, pre_ev)
     fin_evs = [e for e in pre_ev.get("events", []) if isinstance(e, dict) and e.get("kind") == "run.finished"]
-    if len(fin_evs) != 1 or fin_evs[0].get("outcome") != "complete":
-        raise RuntimeError(f"seed finished_run expected 1 complete run.finished event, got {len(fin_evs)}")
+    if len(fin_evs) != 1 or fin_evs[0].get("outcome") != "completed":
+        got_outcomes = [e.get("outcome") for e in fin_evs]
+        raise RuntimeError(
+            f"seed finished_run expected 1 completed run.finished event, got {len(fin_evs)} (outcomes={got_outcomes!r})"
+        )
     state["finished_run"] = {
         "run_id": fr["run_id"],
         "last_run_token": s1["run_token"],
@@ -696,7 +699,7 @@ def cmd_verify_timer(gateway_url: str, key_dir: Path, state_path: Path, stop_con
         raise RuntimeError(
             f"[after-move] timer_run expiry at_ms={exp_ev.get('at_ms')!r} < stop_confirmed_ms={stop_confirmed_ms}"
         )
-    if fin_ev.get("outcome") != "halt" or fin_ev.get("reason_code") != "wait_expired":
+    if fin_ev.get("outcome") != "halted" or fin_ev.get("reason_code") != "wait_expired":
         raise RuntimeError(
             f"[after-move] timer_run finish unexpected outcome={fin_ev.get('outcome')!r} "
             f"reason_code={fin_ev.get('reason_code')!r}"
@@ -723,7 +726,7 @@ def cmd_verify_timer(gateway_url: str, key_dir: Path, state_path: Path, stop_con
         )
     print(
         ">>> [after-move] overdue timer_run /events (no /continue): "
-        "1 run.human_wait_expired (matching wait_id) + 1 run.finished (halt/wait_expired), both after stop"
+        "1 run.human_wait_expired (matching wait_id) + 1 run.finished (halted/wait_expired), both after stop"
     )
 
 

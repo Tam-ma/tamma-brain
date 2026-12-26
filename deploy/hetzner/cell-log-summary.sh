@@ -10,14 +10,14 @@
 # It is read whole into a variable first: nothing stops reading early, so a
 # writer never gets SIGPIPE. Prints, in this order:
 #
-#   skipped: <cell> Brain flow <id>@<version> (<hex>…) skipped: <reason>
-#   ::warning title=Elsa flow skipped::<cell>: Brain flow <id>@<version> (<hex>…) skipped: <reason>
-#       for a line in the cell's exact format ([HH:MM:SS INF|WRN|ERR] Brain
-#       flow ...), rebuilt from its checked fields: id from the single fixed
-#       public definition ID allowlist in deploy/hetzner/unexpected-runs.sh
-#       (every other valid slug is printed as "<other>"), version semver,
-#       hash prefix [0-9a-f]{6,16}, reason [a-z_]{1,40}.
-#       At most 20 per cell; the rest are counted only.
+#   skipped: <cell> <n> x <id>
+#   ::warning title=Elsa flow skipped::<cell>: <n> x <id>
+#       for lines in the cell's exact format ([HH:MM:SS INF|WRN|ERR] Brain
+#       flow ...), grouped by definition ID from the single fixed public
+#       definition ID allowlist in deploy/hetzner/unexpected-runs.sh (every
+#       other valid slug is mapped to "<other>"; never prints version suffix,
+#       hash, or skip reason text). At most 20 distinct labels per cell; any
+#       remainder is counted only.
 #   skipped: <cell> <n> x skipped (unparsed)
 #       other lines that mention "Brain flow" and "skipped": a count only.
 #   errors (before last start): <cell> <n> x <label>
@@ -102,9 +102,9 @@ if [ "${#log}" -gt "$max_bytes" ]; then
 fi
 
 # Load the single shared public definition ID allowlist from unexpected-runs.sh
-# next to this script (fail-closed to empty -> every unlisted id becomes <other>).
+# next to this script (no environment override; fail-closed to empty -> <other>).
 script_dir="$(cd "$(dirname "$0")" && pwd)"
-pub_ids_src="${PUBLIC_DEFINITION_IDS_FILE:-${script_dir}/unexpected-runs.sh}"
+pub_ids_src="${script_dir}/unexpected-runs.sh"
 pub_ids=""
 if [ -r "$pub_ids_src" ]; then
   pub_ids="$(awk '
@@ -140,8 +140,8 @@ BEGIN {
   split("System. Npgsql. Microsoft.EntityFrameworkCore. System.Net.Http. System.Text.Json. Elsa.", t, " ")
   for (i in t) nspace[t[i]] = 1
 }
-# skip_line(line): the rebuilt "Brain flow ..." text, or "" if it is not
-# exactly the cell format.
+# skip_line(line): the allowed definition ID (or "<other>") if line matches the
+# exact cell format, or "" otherwise. Never returns version, hash, or reason text.
 function skip_line(line,    rest, at, sp, el, id, ver, hex, reason) {
   rest = line
   gsub(ansi, "", rest)
@@ -156,11 +156,10 @@ function skip_line(line,    rest, at, sp, el, id, ver, hex, reason) {
   el = index(rest, tail); if (el < 2) return ""
   hex = substr(rest, 1, el - 1); reason = substr(rest, el + length(tail))
   if (id !~ /^[a-z0-9-]+$/ || length(id) > 64) return ""
-  if (!(id in pub)) id = "<other>"
   if (ver !~ /^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.]+)?$/ || length(ver) > 40) return ""
   if (hex !~ /^[0-9a-f]+$/ || length(hex) < 6 || length(hex) > 16) return ""
   if (reason !~ /^[a-z_]+$/ || length(reason) > 40) return ""
-  return "Brain flow " id "@" ver " (" hex ell ") skipped: " reason
+  return (id in pub) ? id : "<other>"
 }
 { L[NR] = $0 }
 # body(line): the line without the compose prefix, colour codes and CR.
@@ -287,11 +286,7 @@ END {
     s = skip_line(L[i])
     if (s != "") {
       strict++
-      if (shown < 20) {
-        shown++
-        print "skipped: " cell " " s
-        print "::warning title=Elsa flow skipped::" cell ": " s
-      }
+      skip_cnt[s]++
       continue
     }
     if (index(L[i], "Brain flow") && index(L[i], "skipped")) unparsed++
@@ -302,7 +297,22 @@ END {
       if (i > start) { since++; after[k]++ } else { before[k]++ }
     }
   }
-  if (strict > shown) print "skipped: " cell " " (strict - shown) " x skipped (not shown)"
+  sn = 0
+  for (k in skip_cnt) snm[++sn] = k
+  sshown = (sn <= 20) ? sn : 20
+  for (i = 1; i <= sshown; i++) {
+    best = i
+    for (j = i + 1; j <= sn; j++)
+      if (skip_cnt[snm[j]] > skip_cnt[snm[best]] || (skip_cnt[snm[j]] == skip_cnt[snm[best]] && snm[j] < snm[best])) best = j
+    stmp = snm[i]; snm[i] = snm[best]; snm[best] = stmp
+    print "skipped: " cell " " skip_cnt[snm[i]] " x " snm[i]
+    print "::warning title=Elsa flow skipped::" cell ": " skip_cnt[snm[i]] " x " snm[i]
+  }
+  if (sn > sshown) {
+    srest = 0
+    for (j = sshown + 1; j <= sn; j++) srest += skip_cnt[snm[j]]
+    print "skipped: " cell " " srest " x (" (sn - sshown) " more flows)"
+  }
   if (unparsed) print "skipped: " cell " " unparsed " x skipped (unparsed)"
   report("before last start", before)
   report("since last start", after)

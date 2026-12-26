@@ -448,8 +448,10 @@ fi
 section_done "3d. restore finished on real backup (${OLD_TAG}), saved runs advanced, finished & preflight-fail restores refused"
 
 # 4. Full upgrade kill drills (OLD -> NEW) + Point 7 overdue timer + Point 8 finished-run cell read:
-#    Seed timer_run (wait-timeout:75) right now so its deadline is strictly after both old containers stop.
-python3 tests/cell-upgrade/driver.py seed-timer "$GATEWAY_URL" "$KEY_DIR" "$RUNS_JSON" 75
+#    Use a generous rehearsal-only deadline (default 135s) covering 3 kill drills, 2x 10s drain,
+#    and up to a 60s container stop on a slow runner so the deadline stays strictly after stop.
+REHEARSAL_TIMER_SECONDS="${REHEARSAL_TIMER_SECONDS:-135}"
+python3 tests/cell-upgrade/driver.py seed-timer "$GATEWAY_URL" "$KEY_DIR" "$RUNS_JSON" "$REHEARSAL_TIMER_SECONDS"
 OP_UPG="rehearsal-upg-1"
 
 kill_pg_at "after_one_offline" "$OP_UPG" upgrade "$NEW_TAG"
@@ -457,15 +459,15 @@ section_done "4a. upgrade kill #1 after_one_offline: PGID & lock gone, SaaS OK"
 
 kill_pg_at "during_stop" "$OP_UPG" upgrade "$NEW_TAG"
 kill_pg_at "after_stop" "$OP_UPG" upgrade "$NEW_TAG" RUN_ATTEMPT=2
-# Point 7 (part 1): verify BOTH old containers have really stopped (after_stop runs after
-# assert_pool_stopped), record stop_confirmed_ms, verify deadline has NOT passed yet and both
-# the unfinished run and stored Elsa.Delay timer bookmark exist in Postgres BEFORE the deadline.
+# Point 7 (part 1): require BOTH old container IDs exist and report stopped (exited false),
+# record stop_confirmed_ms, verify deadline has NOT passed yet and both the unfinished run and
+# stored Elsa.Delay timer bookmark exist in Postgres BEFORE the deadline.
 for old_c in desktop-cell-1 desktop-cell-2; do
   old_cid="$(dc ps -aq "$old_c" | head -n1)"
-  if [ -n "$old_cid" ]; then
-    old_run="$(docker inspect --format '{{.State.Running}}' "$old_cid")"
-    [ "$old_run" = "false" ] || { echo "::error::${old_c} is still running after during_stop!" >&2; exit 1; }
-  fi
+  [ -n "$old_cid" ] || { echo "::error::${old_c} container ID missing after after_stop!" >&2; exit 1; }
+  old_state="$(docker inspect --format '{{.State.Status}} {{.State.Running}}' "$old_cid")"
+  [ "$old_state" = "exited false" ] \
+    || { echo "::error::${old_c} state was '${old_state}' (expected 'exited false') after after_stop!" >&2; exit 1; }
 done
 stop_confirmed_ms="$(python3 -c 'import time; print(int(time.time()*1000))')"
 timer_run_id="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["timer_run"]["run_id"])' "$RUNS_JSON")"

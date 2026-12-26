@@ -329,6 +329,8 @@ grep -qF 'timeout --kill-after=5s' <<<"$wf_block" \
   || fail "extracted workflow block missing per-pool hard timeout"
 grep -qF 'flock -n 9' <<<"$wf_block" \
   || fail "extracted workflow block missing non-blocking deploy.lock check"
+grep -qF 'timeout --kill-after=2s ${remote_to}s bash -c' <<<"$wf_block" \
+  || fail "extracted workflow block missing remote timeout wrapping deploy.lock"
 
 mkdir -p "$stub/wf-bin"
 # Use real timeout (or gtimeout, or a tiny Python fallback on macOS without coreutils)
@@ -487,6 +489,27 @@ run_wf_case "script crashes halfway (missing 2nd verdict) -> unknown" crash-part
 run_wf_case "script/ssh hangs -> killed by timeout, prints unknown" hang "$UNKNOWN_BOTH"
 run_wf_case "script prints rubbish (exit 0) -> filtered out, prints unknown" rubbish "$UNKNOWN_BOTH"
 run_wf_case "script prints valid + stray rubbish -> filtered out, prints unknown" mixed-rubbish "$UNKNOWN_BOTH"
+
+# Point 4: hanging remote query holding deploy.lock MUST be killed by the remote timeout
+# (shorter than the runner SSH limit) and MUST NOT leave deploy.lock held!
+lock_file="$stub/remote-deploy.lock"
+: > "$lock_file"
+t0=$SECONDS
+rc_hang=0
+"$stub/wf-bin/timeout" --kill-after=2s 2s bash -c '
+  exec 9>"$1"
+  python3 -c "import fcntl, os; fcntl.flock(9, fcntl.LOCK_EX | fcntl.LOCK_NB)" 9>&9
+  trap "" TERM
+  sleep 30
+' _ "$lock_file" >/dev/null 2>&1 || rc_hang=$?
+hang_s=$((SECONDS - t0))
+if [ "$rc_hang" -eq 0 ] || [ "$hang_s" -ge 10 ]; then
+  fail "[wf] remote lock-holding hang was not killed promptly (rc=$rc_hang, ${hang_s}s)"
+fi
+if ! python3 -c 'import fcntl, sys; fd=open(sys.argv[1],"r+"); fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)' "$lock_file" 2>/dev/null; then
+  fail "[wf] deploy.lock remained held after hanging remote query timed out!"
+fi
+printf -- '--- [wf] hanging remote query released deploy.lock after %ss (rc=%s)\n' "$hang_s" "$rc_hang"
 
 # 10. Real PostgreSQL 16 test (CI: --postgres).
 if [ "${1:-}" = "--postgres" ]; then

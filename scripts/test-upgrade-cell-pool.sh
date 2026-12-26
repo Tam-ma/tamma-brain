@@ -214,6 +214,20 @@ rc=0
 ADMIN_TOKEN="tok" RESTORE_MOVE_ID="op0" bash "$invoke" op1 upgrade desktop sha-abc1234 0 root@example 22 "$stub/ssh" >/dev/null 2>&1 || rc=$?
 [ "$rc" -ne 0 ] || fail "invoke-pool-move.sh allowed RESTORE_MOVE_ID for upgrade"
 
+# 4b. Point 6: TEST_KILL_AT / TEST_KILL_MARKER MUST be refused in production directories (/opt/tamma-brain*),
+#     with no env override weakening the production path check!
+grep -q '/opt/tamma-brain|/opt/tamma-brain/\*' "$upgrade" || fail "Point 6: upgrade-cell-pool.sh missing hardcoded /opt/tamma-brain guard"
+touch "$stub/prod-compose.yml"
+for kv in "TEST_KILL_AT=during_stop" "TEST_KILL_MARKER=/tmp/m"; do
+  rc=0
+  out_prod="$(printf 'tok' | env OP_ID=op-prod RUN_ATTEMPT=1 TARGET_IMAGE="ghcr.io/tam-ma/tamma-elsa:sha-next111" \
+    STATE_DIR="/opt/tamma-brain/upgrade-state" "$kv" \
+    bash "$upgrade" upgrade "$stub/prod-compose.yml" -- desktop 2>&1)" || rc=$?
+  if [ "$rc" -ne 2 ] || ! grep -q "forbidden in the production" <<<"$out_prod"; then
+    fail "Point 6: ${kv} was NOT refused in production state dir! rc=$rc out=$out_prod"
+  fi
+done
+
 # 5. Fast stub tests for upgrade-cell-pool.sh + live Point 1/2/3/4 tests
 mkdir -p "$stub/u/bin" "$stub/u/state"
 touch "$stub/u/docker-compose.cells.yml"
@@ -293,7 +307,15 @@ case "$cmd" in
   ps) echo ""; exit 0 ;;
   image)
     if [ "${STUB_MISSING_IMAGE:-0}" = "1" ]; then exit 1; fi
-    if [[ "$*" == *"{{.Id}}"* ]]; then echo "sha256:stub-image-id"; fi
+    if [[ "$*" == *"{{.Id}}"* ]]; then
+      if [ "${STUB_RESTORE_IMAGE_ID_CHANGED:-0}" = "1" ]; then
+        echo "sha256:mutated-tag-image-id"
+      else
+        echo "sha256:stub-image-id"
+      fi
+    elif [[ "$*" == *"RepoDigests"* ]]; then
+      printf '%s\n' "${STUB_REPO_DIGEST:-}"
+    fi
     exit 0 ;;
   inspect)
     fmt="" target=""
@@ -301,6 +323,17 @@ case "$cmd" in
       case "$1" in --format|-f) fmt="$2"; shift 2 ;; *) target="$1"; shift ;; esac
     done
     case "$fmt" in
+      "{{.Config.Image}} {{.Image}}")
+        pool_key="DESKTOP"
+        if [[ "$target" == *saas* ]]; then pool_key="SAAS"; fi
+        env_img="$(grep -m1 "^TAMMA_ELSA_${pool_key}_IMAGE=" "$STUB_DIR/.env" 2>/dev/null | cut -d= -f2- || echo "ghcr.io/tam-ma/tamma-elsa:sha-c9dc5e4")"
+        ref="${STUB_RUNNING_IMAGE_REF:-$env_img}"
+        img_id="sha256:stub-image-id"
+        if [[ "$target" == *-cell-1 ]] && [ -n "${STUB_RUNNING_IMAGE_REF_CELL1:-}" ]; then ref="$STUB_RUNNING_IMAGE_REF_CELL1"; fi
+        if [[ "$target" == *-cell-2 ]] && [ -n "${STUB_RUNNING_IMAGE_REF_CELL2:-}" ]; then ref="$STUB_RUNNING_IMAGE_REF_CELL2"; fi
+        if [[ "$target" == *-cell-1 ]] && [ -n "${STUB_RUNNING_IMAGE_ID_CELL1:-}" ]; then img_id="$STUB_RUNNING_IMAGE_ID_CELL1"; fi
+        if [[ "$target" == *-cell-2 ]] && [ -n "${STUB_RUNNING_IMAGE_ID_CELL2:-}" ]; then img_id="$STUB_RUNNING_IMAGE_ID_CELL2"; fi
+        printf '%s %s\n' "$ref" "$img_id" ;;
       "{{.Image}}")
         if [ -n "${STUB_WRONG_IMAGE_CELL:-}" ] && [ "$target" = "cid-${STUB_WRONG_IMAGE_CELL}" ]; then
           echo "sha256:wrong-old-image"
@@ -605,11 +638,39 @@ STUB
     [ "$rc" -ne 0 ] || fail "Point 6: restore after preflight failure was allowed (id='${bad_mid}')! out=$out"
     if grep -q '^db_' "$stub/u/log"; then fail "Point 6: refused restore after preflight failure touched DB (id='${bad_mid}')!"; fi
   done
-  # Now create a real unfinished upgrade (fails unhealthy before reopening, writes move-desktop.env + backup).
-  rc=0; out_u343="$(run_u op-r6-p3-upg upgrade TARGET_IMAGE="ghcr.io/tam-ma/tamma-elsa:sha-next343" STUB_UNHEALTHY=1 2>&1)" || rc=$?
+  # Point 1 live tests: preflight image identity verification (.env vs running cells, cell-1 vs cell-2,
+  # and immutable OLD_IMAGE_ID / OLD_IMAGE_DIGEST check on restore)!
+  : > "$stub/u/log"
+  rc=0; out_m1="$(run_u op-img-env-diff upgrade TARGET_IMAGE="ghcr.io/tam-ma/tamma-elsa:sha-next343" \
+    STUB_RUNNING_IMAGE_REF="ghcr.io/tam-ma/tamma-elsa:sha-old0000" 2>&1)" || rc=$?
+  if [ "$rc" -eq 0 ] || ! grep -q "preflight_old_image_mismatch" <<<"$out_m1" || grep -q '/v1/admin/cells/offline' "$stub/u/log"; then
+    fail "Point 1: .env differing from running cells was not refused before closing! rc=$rc out=$out_m1"
+  fi
+  [ ! -f "$stub/u/state/move-desktop.env" ] || fail "Point 1: .env mismatch wrote move-desktop.env"
+
+  : > "$stub/u/log"
+  rc=0; out_m2="$(run_u op-img-cell-diff upgrade TARGET_IMAGE="ghcr.io/tam-ma/tamma-elsa:sha-next343" \
+    STUB_RUNNING_IMAGE_ID_CELL2="sha256:different-cell-2-id" 2>&1)" || rc=$?
+  if [ "$rc" -eq 0 ] || ! grep -q "preflight_old_image_mismatch" <<<"$out_m2" || grep -q '/v1/admin/cells/offline' "$stub/u/log"; then
+    fail "Point 1: differing cell-1 and cell-2 images were not refused before closing! rc=$rc out=$out_m2"
+  fi
+  [ ! -f "$stub/u/state/move-desktop.env" ] || fail "Point 1: cell mismatch wrote move-desktop.env"
+
+  # Now create a real unfinished upgrade (fails unhealthy before reopening, writes move-desktop.env + backup + immutable ID/digest).
+  DIGEST_PIN="ghcr.io/tam-ma/tamma-elsa@sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+  rc=0; out_u343="$(run_u op-r6-p3-upg upgrade TARGET_IMAGE="ghcr.io/tam-ma/tamma-elsa:sha-next343" \
+    STUB_REPO_DIGEST="$DIGEST_PIN" STUB_UNHEALTHY=1 2>&1)" || rc=$?
   [ "$rc" -ne 0 ] || fail "r6-p3 unfinished upgrade should fail unhealthy"
   grep -q '^>>> \[desktop\] Move ID: op-r6-p3-upg$' <<<"$out_u343" || fail "Point 6: upgrade did not print Move ID"
+  grep -q '^OLD_IMAGE_ID=sha256:stub-image-id$' "$stub/u/state/move-desktop.env" || fail "Point 1: OLD_IMAGE_ID not recorded in move file"
+  grep -q "^OLD_IMAGE_DIGEST=${DIGEST_PIN}$" "$stub/u/state/move-desktop.env" || fail "Point 1: OLD_IMAGE_DIGEST not recorded in move file"
   grep -q '^TAMMA_BRAIN_CELL_RESUME_UNCLAIMED=true$' "$stub/u/pool-desktop.env" || fail "r6-p3 upgrade did not write resume=true"
+  # Restore MUST refuse without touching DB if host image ID no longer matches recorded OLD_IMAGE_ID!
+  : > "$stub/u/log"
+  rc=0; out_mut="$(run_u op-r6-p3-mutrest restore RESTORE_MOVE_ID="op-r6-p3-upg" STUB_RESTORE_IMAGE_ID_CHANGED=1 2>&1)" || rc=$?
+  if [ "$rc" -eq 0 ] || ! grep -q "preflight_restore_image_mismatch" <<<"$out_mut" || grep -q '^db_' "$stub/u/log"; then
+    fail "Point 1: restore did not refuse mismatched immutable image ID! rc=$rc out=$out_mut"
+  fi
   # No id, wrong id, and earlier move's id MUST all be refused without touching DB!
   for bad_mid in "" "wrong-move-id" "$earlier_mid"; do
     : > "$stub/u/log"
@@ -617,9 +678,44 @@ STUB
     [ "$rc" -ne 0 ] || fail "Point 6: restore with bad move id '${bad_mid}' succeeded! out=$out"
     if grep -q '^db_' "$stub/u/log"; then fail "Point 6: refused restore (id='${bad_mid}') touched DB!"; fi
   done
-  # Matching RESTORE_MOVE_ID succeeds and restores earlier unset resume switch!
+  # Matching RESTORE_MOVE_ID succeeds, pins exact immutable digest in .env, and restores earlier unset resume switch!
   out="$(run_u op-r6-p3-rest restore RESTORE_MOVE_ID="op-r6-p3-upg" 2>&1)" || fail "r6-p3 restore failed: $out"
+  grep -q "^TAMMA_ELSA_DESKTOP_IMAGE=${DIGEST_PIN}$" "$stub/u/.env" \
+    || fail "Point 1: restore did not write exact recorded immutable digest to .env"
   [ ! -f "$stub/u/pool-desktop.env" ] || fail "Round 6 Point 3: restore did not restore earlier unset resume switch"
+
+  # Point 3 live test: legacy move file written by older script on main (no MOVE_ID / OLD_IMAGE_ID)
+  # MUST refuse upgrade, restore, AND reset_empty with a clear message and touch NOTHING!
+  cat > "$stub/u/state/move-desktop.env" <<'LEG'
+OP_ID=op-legacy-1
+MOVE_ACTION=upgrade
+OLD_IMAGE=ghcr.io/tam-ma/tamma-elsa:sha-6ddd6c0
+NEW_IMAGE=ghcr.io/tam-ma/tamma-elsa:sha-7b9904a
+OLD_RESUME=''
+NEW_RESUME=true
+BACKUP_FILE=/tmp/elsa-desktop-20261226T000000Z.pgdump.gz
+BACKUP_SHA256=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+PHASE=''
+DB_STATE=''
+CLOSED_AT=1700000000
+LEG
+  leg_sha_before="$(sha256sum "$stub/u/state/move-desktop.env" "$stub/u/.env")"
+  for leg_act in upgrade restore reset_empty; do
+    : > "$stub/u/log"
+    leg_extra=()
+    if [ "$leg_act" = "restore" ]; then leg_extra=(RESTORE_MOVE_ID="op-legacy-1")
+    else leg_extra=(TARGET_IMAGE="ghcr.io/tam-ma/tamma-elsa:sha-7b9904a"); fi
+    rc=0; out_leg="$(run_u "op-leg-${leg_act}" "$leg_act" "${leg_extra[@]}" 2>&1)" || rc=$?
+    if [ "$rc" -eq 0 ] || ! grep -q "legacy_move_file" <<<"$out_leg" || ! grep -q "finish that move with the script version that started it" <<<"$out_leg" || ! grep -q "Nothing was changed" <<<"$out_leg"; then
+      fail "Point 3 (legacy ${leg_act}): missing clear refusal message! rc=$rc out=$out_leg"
+    fi
+    if grep -qE '^db_|^compose |/v1/admin/cells/offline|/v1/admin/cells/register' "$stub/u/log"; then
+      fail "Point 3 (legacy ${leg_act}): touched gateway/docker/DB! log=$(cat "$stub/u/log")"
+    fi
+  done
+  leg_sha_after="$(sha256sum "$stub/u/state/move-desktop.env" "$stub/u/.env")"
+  [ "$leg_sha_before" = "$leg_sha_after" ] || fail "Point 3: legacy move file or .env was modified!"
+  rm -f "$stub/u/state/move-desktop.env"
 
   # Round 6 Point 1: repeating a restore after DB step completed (PHASE=db_done, e.g. killed after one cell
   # started or after pin) MUST NOT drop or reload the database again!

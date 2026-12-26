@@ -49,8 +49,8 @@ run() {
   for s in "${FORBIDDEN[@]}"; do
     if grep -qF -- "$s" <<<"$OUT"; then fail "$name: printed \"$s\""; fi
   done
-  # Only our own workflow command.
-  if grep -n -- '::' <<<"$OUT" | grep -vqE '^[0-9]+:::warning title=Elsa flow skipped::[A-Za-z0-9._-]+: Brain flow ([a-z0-9-]+|<other>)@[0-9A-Za-z.-]+ \([0-9a-f]+…\) skipped: [a-z_]+$'; then
+  # Only our own workflow command (allowed definition id or <other> and count; no version/hash/reason).
+  if grep -n -- '::' <<<"$OUT" | grep -vqE '^[0-9]+:::warning title=Elsa flow skipped::[A-Za-z0-9._-]+: [0-9]+ x ([a-z0-9-]+|<other>)$'; then
     fail "$name: a \"::\" other than the skip warning"
   fi
 }
@@ -58,9 +58,12 @@ run() {
 want() { [ "$OUT" = "$2" ] || fail "$1: unexpected output"; }
 
 run "skip line (coloured)" desktop-cell-1 "$fixtures/skip.txt"
-want "skip line (coloured)" "skipped: desktop-cell-1 Brain flow desktop-coding@1.0.0 (38251d2f…) skipped: loosened_floor
-::warning title=Elsa flow skipped::desktop-cell-1: Brain flow desktop-coding@1.0.0 (38251d2f…) skipped: loosened_floor
+want "skip line (coloured)" "skipped: desktop-cell-1 1 x desktop-coding
+::warning title=Elsa flow skipped::desktop-cell-1: 1 x desktop-coding
 log summary: desktop-cell-1 skipped=1 errors=0 errors_since_start=0 last start not in window"
+if grep -qE '@|38251d2f|loosened_floor' <<<"$OUT"; then
+  fail "skip line printed version, hash, or reason text: [$OUT]"
+fi
 
 run "known platform_events errors" saas-cell-1 "$fixtures/platform-events.txt"
 want "known platform_events errors" "errors (since last start): saas-cell-1 3 x platform_events (known)
@@ -152,8 +155,8 @@ log summary: c skipped=0 errors=6 errors_since_start=2"
 # reason, "##[error]" and "::warning::" in the text: counts only. Only the
 # exact ERR-level skip line is printed.
 run "injection and near misses" desktop-cell-1 "$fixtures/inject.txt"
-want "injection and near misses" "skipped: desktop-cell-1 Brain flow desktop-coding@1.0.0 (38251d2f…) skipped: required_tool_missing
-::warning title=Elsa flow skipped::desktop-cell-1: Brain flow desktop-coding@1.0.0 (38251d2f…) skipped: required_tool_missing
+want "injection and near misses" "skipped: desktop-cell-1 1 x desktop-coding
+::warning title=Elsa flow skipped::desktop-cell-1: 1 x desktop-coding
 skipped: desktop-cell-1 7 x skipped (unparsed)
 errors (since last start): desktop-cell-1 2 x other (no type)
 log summary: desktop-cell-1 skipped=8 errors=2 errors_since_start=2 last start not in window"
@@ -167,32 +170,47 @@ want "no log at all" "log summary: desktop-cell-1 skipped=0 errors=0 errors_sinc
 tmp="$(mktemp -d)"
 trap 'rm -rf "$tmp"' EXIT
 
-# Private-looking lowercase skipped flow name: not in the shared public allowlist -> <other>, never leaked!
-cat > "$tmp/priv-skip.txt" <<'LOG'
-desktop-cell-1  | [10:00:00 WRN] Brain flow acme-private-flow@1.0.0 (38251d2f…) skipped: loosened_floor
-LOG
-run "skip line (private lowercase id -> <other>)" desktop-cell-1 "$tmp/priv-skip.txt"
-want "skip line (private lowercase id -> <other>)" "skipped: desktop-cell-1 Brain flow <other>@1.0.0 (38251d2f…) skipped: loosened_floor
-::warning title=Elsa flow skipped::desktop-cell-1: Brain flow <other>@1.0.0 (38251d2f…) skipped: loosened_floor
-log summary: desktop-cell-1 skipped=1 errors=0 errors_since_start=0 last start not in window"
-if grep -q 'acme-private-flow' <<<"$OUT"; then
-  fail "skip line leaked private lowercase flow name!"
+# No PUBLIC_DEFINITION_IDS_FILE environment override in cell-log-summary.sh.
+if grep -q 'PUBLIC_DEFINITION_IDS_FILE' "$script"; then
+  fail "cell-log-summary.sh must not allow PUBLIC_DEFINITION_IDS_FILE override"
 fi
 
-# Missing allowlist file fails closed (even public names map to <other>).
-run "skip line (missing allowlist fails closed)" desktop-cell-1 "$fixtures/skip.txt" PUBLIC_DEFINITION_IDS_FILE="$tmp/nonexistent"
-want "skip line (missing allowlist fails closed)" "skipped: desktop-cell-1 Brain flow <other>@1.0.0 (38251d2f…) skipped: loosened_floor
-::warning title=Elsa flow skipped::desktop-cell-1: Brain flow <other>@1.0.0 (38251d2f…) skipped: loosened_floor
-log summary: desktop-cell-1 skipped=1 errors=0 errors_since_start=0 last start not in window"
+# Private-looking lowercase skipped flow name: not in the shared public allowlist -> <other>,
+# and no version suffix, hash, or skip reason text!
+cat > "$tmp/priv-skip.txt" <<'LOG'
+desktop-cell-1  | [10:00:00 WRN] Brain flow acme-private-flow@1.0.0-beta.1 (38251d2f…) skipped: loosened_floor
+desktop-cell-1  | [10:00:01 WRN] Brain flow acme-private-flow@2.0.0 (9999aaaa…) skipped: custom_reason
+LOG
+run "skip line (private lowercase id -> <other>, counts only)" desktop-cell-1 "$tmp/priv-skip.txt"
+want "skip line (private lowercase id -> <other>, counts only)" "skipped: desktop-cell-1 2 x <other>
+::warning title=Elsa flow skipped::desktop-cell-1: 2 x <other>
+log summary: desktop-cell-1 skipped=2 errors=0 errors_since_start=0 last start not in window"
+if grep -qE 'acme-private-flow|1\.0\.0|beta|38251d2f|loosened_floor|custom_reason' <<<"$OUT"; then
+  fail "skip line leaked private name, version, hash, or reason!"
+fi
 
-# At most 20 skip lines shown; the rest counted.
-for i in $(seq 1 25); do
-  echo "c  | [10:00:00 WRN] Brain flow flow-$i@1.0.0 (0123abcd…) skipped: loosened_floor"
+# Missing allowlist file tested with an ISOLATED COPY of cell-log-summary.sh (no unexpected-runs.sh beside it).
+mkdir -p "$tmp/isolated"
+cp "$script" "$tmp/isolated/cell-log-summary.sh"
+iso_out="$(bash "$tmp/isolated/cell-log-summary.sh" desktop-cell-1 < "$fixtures/skip.txt" 2>&1)"
+printf -- '--- skip line (isolated copy without allowlist)\n%s\n' "$iso_out"
+want_iso="skipped: desktop-cell-1 1 x <other>
+::warning title=Elsa flow skipped::desktop-cell-1: 1 x <other>
+log summary: desktop-cell-1 skipped=1 errors=0 errors_since_start=0 last start not in window"
+[ "$iso_out" = "$want_iso" ] || fail "isolated copy without allowlist did not fail closed to <other>"
+
+# At most 20 distinct skip labels shown; the rest counted in one summary line.
+for id in acceptance-criteria-authoring add-logging adl-orchestrator adr-authoring ambiguity-scoring \
+          assessment backlog-prioritization blocker-diagnosis branch-cleanup branch-creation \
+          branch-sync ci-health ci-with-debug-retry clarifying-questions clean-up-failed-tenant \
+          code-review code-review-panel context-gathering create-issues create-tenant \
+          db debug-by-environment debug-diagnosis debug-without-data debugging; do
+  echo "c  | [10:00:00 WRN] Brain flow ${id}@1.0.0 (0123abcd…) skipped: loosened_floor"
 done > "$tmp/many-skips.txt"
-run "25 skips" c "$tmp/many-skips.txt"
-[ "$(grep -c '^skipped: c Brain flow ' <<<"$OUT")" -eq 20 ] || fail "25 skips: not 20 shown"
+run "25 distinct public skips" c "$tmp/many-skips.txt"
+[ "$(grep -c '^skipped: c 1 x ' <<<"$OUT")" -eq 20 ] || fail "25 skips: not 20 shown"
 [ "$(grep -c '^::warning ' <<<"$OUT")" -eq 20 ] || fail "25 skips: not 20 warnings"
-grep -q '^skipped: c 5 x skipped (not shown)$' <<<"$OUT" || fail "25 skips: rest not counted"
+grep -q '^skipped: c 5 x (5 more flows)$' <<<"$OUT" || fail "25 skips: rest not counted"
 grep -q '^log summary: c skipped=25 errors=0 errors_since_start=0 last start not in window$' <<<"$OUT" || fail "25 skips: total"
 
 # Exception types: only complete, listed .NET names, at the start of a

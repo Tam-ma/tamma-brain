@@ -49,13 +49,16 @@ if [ "$ACTION" = "restore" ]; then
   fi
   [[ "$RESTORE_MOVE_ID" =~ ^[A-Za-z0-9._-]+$ ]] \
     || { echo "::error::pool_upgrade_restore_move_id is required for restore." >&2; exit 2; }
-  # Pre-pull saved OLD_IMAGE ONLY from the current unfinished move file whose MOVE_ID matches
-  # RESTORE_MOVE_ID (never from done-<pool>.env; keep stdin untouched for the token!).
+  # Pre-pull saved immutable digest (or OLD_IMAGE) ONLY from the current unfinished move file
+  # whose MOVE_ID matches RESTORE_MOVE_ID (never from done-<pool>.env; keep stdin untouched for the token!).
   pull_img=""
   if [ -r "${STATE_DIR}/move-${POOL}.env" ]; then
     mf_mid="$(grep -m1 '^MOVE_ID=' "${STATE_DIR}/move-${POOL}.env" 2>/dev/null | cut -d= -f2- | tr -d "\"'" || true)"
     if [ "$mf_mid" = "$RESTORE_MOVE_ID" ]; then
-      pull_img="$(grep -m1 '^OLD_IMAGE=' "${STATE_DIR}/move-${POOL}.env" 2>/dev/null | cut -d= -f2- | tr -d "\"'" || true)"
+      pull_img="$(grep -m1 '^OLD_IMAGE_DIGEST=' "${STATE_DIR}/move-${POOL}.env" 2>/dev/null | cut -d= -f2- | tr -d "\"'" || true)"
+      if [ -z "$pull_img" ]; then
+        pull_img="$(grep -m1 '^OLD_IMAGE=' "${STATE_DIR}/move-${POOL}.env" 2>/dev/null | cut -d= -f2- | tr -d "\"'" || true)"
+      fi
     fi
   fi
   if [ -n "$pull_img" ] && [ "${SKIP_DOCKER_PULL:-0}" != "1" ]; then
