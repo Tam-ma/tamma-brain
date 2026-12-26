@@ -384,9 +384,11 @@ Full Brain only (Desktop pool).
   `children` is not finished; to go on with it, re-ask the parent with
   `respond {resume_state}`. A run's `wait` is the
   wait next-step gave, with the same `expires_at_ms`: `0` means the wait has no deadline,
-  on both. A run (or a child entry) the cell reports in a form this gateway cannot read, or
-  past its bounds, is left out of the list, and the rest are listed; a cell answer that is
-  malformed as a whole still fails the request (`502`).
+  on both. **The list has every open run, or there is no list.** When a cell cannot answer, a
+  run is just moving on, or a run or child is in a form this gateway cannot read, the request
+  fails with an error to retry (`502`, `503`): keep every run as it is and ask again later.
+  Only a full list (50 runs) says `more: true`; a run missing from it may still be open, so
+  ask with its `thread_id`. The list of one thread never says `more`.
 - **A run the cell cannot read.** A run (or a child entry) in the list may say
   `decision_unreadable: true`: the cell has the run, but cannot read the step or question
   it is at. `waiting_for` still says `step` or `human`, and a `human` run then has no

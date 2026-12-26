@@ -1394,8 +1394,10 @@ struct ActiveDrops<'a> {
     cell: &'a CellInfo,
     metrics: &'a crate::metrics::Metrics,
     dropped: u64,
-    /// A run of the seat is not in the list that this answer gives.
-    more: bool,
+    /// An open run or child is missing, and not only for the list's size.
+    incomplete: bool,
+    /// The cell has more runs than a list holds.
+    cut: bool,
 }
 
 impl<'a> ActiveDrops<'a> {
@@ -1404,7 +1406,8 @@ impl<'a> ActiveDrops<'a> {
             cell,
             metrics,
             dropped: 0,
-            more: false,
+            incomplete: false,
+            cut: false,
         }
     }
 
@@ -1417,7 +1420,7 @@ impl<'a> ActiveDrops<'a> {
     ) {
         self.metrics.active_runs_dropped(1);
         self.dropped += 1;
-        self.more |= entry == "run";
+        self.incomplete = true;
         if self.dropped <= MAX_ACTIVE_DROP_LOGS {
             tracing::warn!(
                 cell_id = %self.cell.cell_id,
@@ -1470,8 +1473,12 @@ fn decode_active_runs(
         return Err(upstream("cell response did not match contract"));
     }
     let wire: ActiveRunsWire = decode_body(cell, PATH_ACTIVE, status, buf)?;
-    // A cell from before `more` leaves runs out and does not say so.
-    drops.more |= wire.more.unwrap_or(true) || wire.runs.len() > L::MAX_ACTIVE_RUNS;
+    // A cell from before `more` leaves runs out and does not say so. One
+    // with a full list has cut it; else it left out a run it could not show.
+    let more = wire.more.unwrap_or(true);
+    drops.cut |=
+        wire.runs.len() > L::MAX_ACTIVE_RUNS || (more && wire.runs.len() == L::MAX_ACTIVE_RUNS);
+    drops.incomplete |= more && wire.runs.len() < L::MAX_ACTIVE_RUNS;
     Ok(wire
         .runs
         .into_iter()
@@ -4449,9 +4456,10 @@ impl ElsaCellBackend {
         Ok(resp)
     }
 
-    /// The seat's unfinished runs on every reachable cell of its pool. A
-    /// run or child that does not decode or breaks the bounds is left out
-    /// and counted in `metrics` as it is dropped ([`ActiveDrops`]).
+    /// The seat's unfinished runs on every reachable cell of its pool: every
+    /// one, or a retryable error. A run or child that does not decode or
+    /// breaks the bounds is counted in `metrics` as it is dropped
+    /// ([`ActiveDrops`]), and there is no list without it.
     pub async fn active(
         &self,
         ctx: &AuthContext,
@@ -4501,21 +4509,22 @@ impl ElsaCellBackend {
                     .filter_map(|run| public_active_run(run, &self.engine, can, &mut drops))
                     .collect::<Vec<_>>()
             });
-            let more = drops.more;
+            let (incomplete, cut) = (drops.incomplete, drops.cut);
             drops.finish();
-            runs.map(|runs| (runs, more))
+            runs.map(|runs| (runs, incomplete, cut))
         }))
         .await;
         let mut runs = Vec::new();
-        let mut more = false;
+        let (mut incomplete, mut more) = (false, false);
         for answer in answers {
             match answer {
-                Ok((r, m)) => {
+                Ok((r, i, cut)) => {
                     runs.extend(r);
-                    more |= m;
+                    incomplete |= i;
+                    more |= cut;
                 }
                 // A cell without the route yet cannot say what it has.
-                Err(CoreError::NotFound(_)) => more = true,
+                Err(CoreError::NotFound(_)) => incomplete = true,
                 Err(e) => return Err(e),
             }
         }
@@ -4525,6 +4534,12 @@ impl ElsaCellBackend {
         let mut seen = std::collections::HashSet::new();
         runs.retain(|r: &ActiveRun| seen.insert(r.run_id.clone()));
         more |= runs.len() > L::MAX_ACTIVE_RUNS;
+        // Released clients take a run that is missing here for an ended one.
+        // Only a full list may say `more`: they then ask for the run's own
+        // thread, and do not read `more` there.
+        if incomplete || (more && req.thread_id.is_some()) {
+            return Err(unavailable());
+        }
         runs.truncate(L::MAX_ACTIVE_RUNS);
         Ok(ActiveRunsResponse {
             protocol_version: PROTOCOL_VERSION_V2.into(),

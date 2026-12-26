@@ -15844,8 +15844,8 @@ async fn too_many_items_reaches_the_client_unchanged() {
 
 /// Tamma #806: an active run's `child_states` keep each child's target and
 /// list the ended ones, named by the run ids the client holds. A run whose
-/// states the cell could not have made (`ended` without a target) is not
-/// shown.
+/// states the cell could not have made (`ended` without a target) fails the
+/// list.
 #[tokio::test]
 async fn active_runs_show_ended_children_and_their_targets() {
     use tamma_brain_protocol::{ChildRunState, ChildState};
@@ -15904,7 +15904,8 @@ async fn active_runs_show_ended_children_and_their_targets() {
         ],
     ] {
         t.desktop[0].active_child_states(Some(bad.clone()));
-        assert!(active().await.is_none(), "{bad:?}");
+        let r = owner.post("/v1/workflows/active", json!({})).await;
+        assert_incomplete(&format!("{bad:?}"), &r);
     }
 }
 
@@ -17599,10 +17600,10 @@ fn active_entry(run_id: &str, stage: &str, updated_at_ms: u64) -> Value {
 
 /// A run of a cell's active list that does not decode (a decision `kind`,
 /// a strict type's key or a child state this gateway does not know) drops
-/// only that run, and a bad child only that child; each is counted. The
-/// rest of the list is listed as before.
+/// only that run, and a bad child only that child; each is counted. A list
+/// without them would say they have ended, so there is no answer then.
 #[tokio::test]
-async fn an_active_run_that_does_not_decode_is_dropped_alone() {
+async fn an_active_run_that_does_not_decode_is_counted_and_fails_the_list() {
     let f = contract_fixture();
     let t = topology(&["desktop-cell-1"], &["saas-cell-1"]).await;
     let owner =
@@ -17629,17 +17630,11 @@ async fn an_active_run_that_does_not_decode_is_dropped_alone() {
     parent["children"] = json!([active_entry(&good, "blue", 1), bad_child]);
     t.desktop[0].fail_next_with_body(
         200,
-        json!({"protocol_version": "v2", "runs": [bad_kind, parent, bad_binds]}),
+        json!({"protocol_version": "v2", "more": false,
+               "runs": [bad_kind, parent, bad_binds]}),
     );
     let r = owner.post("/v1/workflows/active", json!({})).await;
-    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
-    let runs = r.body["runs"].as_array().expect("runs");
-    assert_eq!(runs.len(), 1, "{}", r.body);
-    assert_eq!(r.body["more"], true, "two open runs are not in it");
-    assert_eq!(runs[0]["run_id"], json!(good));
-    let children = runs[0]["children"].as_array().expect("children");
-    assert_eq!(children.len(), 1, "{}", r.body);
-    assert_eq!(children[0]["stage_id"], "blue");
+    assert_incomplete("three do not decode", &r);
     let m = t.h.get("/v1/metrics").await.raw;
     assert!(
         metrics_has(&m, "tamma_brain_active_runs_dropped_total 3"),
@@ -17648,59 +17643,144 @@ async fn an_active_run_that_does_not_decode_is_dropped_alone() {
     );
 }
 
-/// A client must not take a run that is missing from the list for one that
-/// has ended, unless the list has them all.
+/// No list, and the client is told to ask again.
+#[track_caller]
+fn assert_incomplete(what: &str, r: &Resp) {
+    assert_eq!(
+        r.status,
+        StatusCode::SERVICE_UNAVAILABLE,
+        "{what}: {}",
+        r.body
+    );
+    assert!(r.body["retry_after_ms"].is_u64(), "{what}: {}", r.body);
+    assert!(r.body.get("runs").is_none(), "{what}: {}", r.body);
+}
+
+/// A client takes a run that is missing from the list for one that has
+/// ended. So the list has every open run or there is none; only one past its
+/// size says `more`, and the list of one thread not even then.
 #[tokio::test]
-async fn the_active_list_says_when_it_is_not_everything() {
-    let t = topology(&["desktop-cell-1"], &["saas-cell-1"]).await;
+async fn the_active_list_has_every_open_run_or_is_no_answer() {
+    let t = topology(&["desktop-cell-1", "desktop-cell-2"], &["saas-cell-1"]).await;
     let owner =
         t.h.client_on("tenant-am", "seat-am", CellPool::Desktop)
             .await;
-    let runs = |n: usize| -> Vec<Value> {
-        (0..n)
-            .map(|_| active_entry(&uuid::Uuid::new_v4().to_string(), "red", 1))
-            .collect()
-    };
-    let child = {
-        let mut parent = runs(1).remove(0);
-        parent["children"] = json!([{"run_id": "no"}]);
+    let entry = || active_entry(&uuid::Uuid::new_v4().to_string(), "red", 1);
+    let runs = |n: usize| -> Vec<Value> { (0..n).map(|_| entry()).collect() };
+    let with_child = |child: Value| {
+        let mut parent = entry();
+        parent["children"] = json!([child]);
         vec![parent]
     };
-    for (what, body, listed, more) in [
-        ("an older cell", json!({"runs": runs(1)}), 1, true),
-        ("all", json!({"runs": runs(1), "more": false}), 1, false),
+    let mut unknown = entry();
+    unknown["waiting_for"] = json!("made_up");
+    let mut undecoded = entry();
+    undecoded["waiting_for"] = json!("human");
+    undecoded["decision"] = json!({"kind": "made_up_kind", "body": {}});
+    let mut unknown_child = entry();
+    unknown_child["waiting_for"] = json!("made_up");
+
+    let ask = |body: Value| owner.post("/v1/workflows/active", body);
+    let thread = || json!({"thread_id": "thread-1"});
+    let all = || json!({"runs": [], "more": false});
+    // `Some`: how many are listed, and `more`.
+    for (what, body, full, of_thread) in [
+        ("none", all(), Some((0, false)), Some((0, false))),
+        (
+            "all",
+            json!({"runs": runs(1), "more": false}),
+            Some((1, false)),
+            Some((1, false)),
+        ),
+        (
+            "full",
+            json!({"runs": runs(50), "more": false}),
+            Some((50, false)),
+            Some((50, false)),
+        ),
         (
             "too many",
             json!({"runs": runs(51), "more": false}),
-            50,
-            true,
+            Some((50, true)),
+            None,
         ),
-        ("full", json!({"runs": runs(50), "more": false}), 50, false),
-        ("cut", json!({"runs": runs(50), "more": true}), 50, true),
         (
-            "one is moving",
+            "cut by the cell",
+            json!({"runs": runs(50), "more": true}),
+            Some((50, true)),
+            None,
+        ),
+        (
+            "a cell that does not say",
+            json!({"runs": runs(1)}),
+            None,
+            None,
+        ),
+        (
+            "one is moving on",
             json!({"runs": runs(1), "more": true}),
-            1,
-            true,
+            None,
+            None,
         ),
         (
-            "only a child",
-            json!({"runs": child, "more": false}),
-            1,
-            false,
+            "the only one is moving on",
+            json!({"runs": [], "more": true}),
+            None,
+            None,
+        ),
+        (
+            "past the bounds",
+            json!({"runs": [entry(), unknown], "more": false}),
+            None,
+            None,
+        ),
+        (
+            "not decoded",
+            json!({"runs": [undecoded], "more": false}),
+            None,
+            None,
+        ),
+        (
+            "a child not decoded",
+            json!({"runs": with_child(json!({"run_id": "no"})), "more": false}),
+            None,
+            None,
+        ),
+        (
+            "a child past the bounds",
+            json!({"runs": with_child(unknown_child), "more": false}),
+            None,
+            None,
         ),
     ] {
-        t.desktop[0].fail_next_with_body(200, body);
-        let r = owner.post("/v1/workflows/active", json!({})).await;
-        assert_eq!(r.status, StatusCode::OK, "{what}: {}", r.body);
-        let runs = r.body["runs"].as_array().expect("runs");
-        assert_eq!(runs.len(), listed, "{what}");
-        assert_eq!(r.body["more"], more, "{what}");
+        for (asked, want) in [(json!({}), full), (thread(), of_thread)] {
+            t.desktop[0].fail_next_with_body(200, body.clone());
+            t.desktop[1].fail_next_with_body(200, all());
+            let r = ask(asked.clone()).await;
+            let what = format!("{what}, {asked}");
+            let Some((listed, more)) = want else {
+                assert_incomplete(&what, &r);
+                continue;
+            };
+            assert_eq!(r.status, StatusCode::OK, "{what}: {}", r.body);
+            assert_eq!(
+                r.body["runs"].as_array().expect("runs").len(),
+                listed,
+                "{what}"
+            );
+            assert_eq!(r.body["more"], more, "{what}");
+        }
     }
-    // A cell that cannot say what it has: never an empty list that is all.
-    t.desktop[0].fail_next_with_body(404, json!({}));
-    let r = owner.post("/v1/workflows/active", json!({})).await;
-    assert_eq!(r.body["more"], true, "{}", r.body);
+    // One cell that cannot say what it has, beside one that can.
+    for status in [404, 500, 503] {
+        for asked in [json!({}), thread()] {
+            t.desktop[0].fail_next_with_body(200, json!({"runs": runs(1), "more": false}));
+            t.desktop[1].fail_next_with_body(status, json!({}));
+            let r = ask(asked.clone()).await;
+            assert!(r.status.is_server_error(), "{status}, {asked}: {}", r.body);
+            assert!(r.body.get("runs").is_none(), "{status}: {}", r.body);
+        }
+    }
 }
 
 /// Tamma #888: a run or child whose stored step or wait the cell cannot
@@ -17743,6 +17823,7 @@ async fn an_active_run_the_cell_cannot_read_is_listed_with_its_mark() {
     t.desktop[0].fail_next_with_body(
         200,
         json!({"protocol_version": "v2",
+               "more": false,
                "runs": [step, human, unknown, parent, good, unmarked, odd]}),
     );
     let r = owner.post("/v1/workflows/active", json!({})).await;
@@ -17829,7 +17910,7 @@ async fn child_states_on_any_stage_reach_the_client() {
     let mut run = active_entry(&run_id.to_string(), "review_all", 1);
     run["waiting_for"] = json!("children");
     run["child_states"] = json!([{"child_run_id": "inst-c1", "state": "running"}]);
-    t.desktop[0].fail_next_with_body(200, json!({"runs": [run]}));
+    t.desktop[0].fail_next_with_body(200, json!({"runs": [run], "more": false}));
     let r = owner.post("/v1/workflows/active", json!({})).await;
     assert_eq!(r.status, StatusCode::OK, "{}", r.body);
     let engine = &t.h.state.engine;
@@ -17894,7 +17975,7 @@ async fn an_active_wait_with_no_deadline_shows_expires_at_ms_zero() {
         run["decision"] = json!({"kind": "await_human", "body": wait(expires)});
         runs.push(run);
     }
-    t.desktop[0].fail_next_with_body(200, json!({"runs": runs}));
+    t.desktop[0].fail_next_with_body(200, json!({"runs": runs, "more": false}));
     let r = owner.post("/v1/workflows/active", json!({})).await;
     assert_eq!(r.status, StatusCode::OK, "{}", r.body);
     let got: Vec<&Value> = r.body["runs"]
@@ -17916,7 +17997,7 @@ async fn an_active_wait_with_no_deadline_shows_expires_at_ms_zero() {
 /// run; a child with a bad instance id, or past the 8-child cap, drops
 /// alone.
 #[tokio::test]
-async fn an_active_run_past_the_bounds_is_dropped_and_counted() {
+async fn an_active_run_past_the_bounds_is_counted_and_fails_the_list() {
     let t = topology(&["desktop-cell-1"], &["saas-cell-1"]).await;
     let owner =
         t.h.client_on("tenant-ab", "seat-ab", CellPool::Desktop)
@@ -17935,19 +18016,11 @@ async fn an_active_run_past_the_bounds_is_dropped_and_counted() {
         .collect();
     children[0]["elsa_instance_id"] = json!("inst bad");
     parent["children"] = json!(children);
-    t.desktop[0].fail_next_with_body(200, json!({"runs": [trigger, parent]}));
+    t.desktop[0].fail_next_with_body(200, json!({"runs": [trigger, parent], "more": false}));
     let r = owner.post("/v1/workflows/active", json!({})).await;
-    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
-    let runs = r.body["runs"].as_array().expect("runs");
-    assert_eq!(runs.len(), 1, "{}", r.body);
-    assert_eq!(runs[0]["run_id"], json!(good));
-    // Of 9 children: the first has a bad instance id, the 9th is past the cap.
-    assert_eq!(
-        runs[0]["children"].as_array().map(Vec::len),
-        Some(7),
-        "{}",
-        r.body
-    );
+    // The run; of 9 children, the first (its instance id) and the 9th (past
+    // the cap).
+    assert_incomplete("three past the bounds", &r);
     let m = t.h.get("/v1/metrics").await.raw;
     assert!(
         metrics_has(&m, "tamma_brain_active_runs_dropped_total 3"),
@@ -18587,6 +18660,7 @@ async fn active_lists_a_run_at_a_read_only_step_without_the_step() {
     let run_id = uuid::Uuid::new_v4().to_string();
     let active = json!({
         "protocol_version": "v2",
+        "more": false,
         "runs": [{
             "run_id": run_id,
             "elsa_instance_id": "inst-sample-1",

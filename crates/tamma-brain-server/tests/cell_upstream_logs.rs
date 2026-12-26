@@ -123,7 +123,7 @@ fn an_upstream_error_logs_its_status_size_and_decode_path_but_no_body() {
 
         // An active list with one run of a decision kind the gateway does
         // not know, the canary as its kind, a key and a value: that run
-        // alone is dropped.
+        // alone is dropped, and there is no list without it.
         let run = |id: &str| {
             json!({
                 "run_id": id, "elsa_instance_id": "inst-1", "workflow_id": "desktop-coding",
@@ -138,15 +138,10 @@ fn an_upstream_error_logs_its_status_size_and_decode_path_but_no_body() {
         bad["stage_label"] = json!(CANARY);
         bad["decision"] = json!({"kind": CANARY, "body": {CANARY: CANARY}});
         let good = run(&uuid::Uuid::new_v4().to_string());
-        cell.fail_next_with_body(200, json!({"runs": [bad, good]}));
+        cell.fail_next_with_body(200, json!({"runs": [bad, good], "more": false}));
         let r = c.post("/v1/workflows/active", json!({})).await;
-        assert_eq!(r.status, StatusCode::OK, "{}", r.body);
-        assert_eq!(
-            r.body["runs"].as_array().map(Vec::len),
-            Some(1),
-            "{}",
-            r.body
-        );
+        assert_eq!(r.status, StatusCode::SERVICE_UNAVAILABLE, "{}", r.body);
+        assert!(!r.body.to_string().contains(CANARY), "{}", r.body);
 
         // A run past the bounds (a `waiting_for` the gateway does not know,
         // the canary in its label) is dropped, counted and logged too.
@@ -154,10 +149,9 @@ fn an_upstream_error_logs_its_status_size_and_decode_path_but_no_body() {
         let mut trigger = run(&trigger_id);
         trigger["waiting_for"] = json!("trigger");
         trigger["stage_label"] = json!(CANARY);
-        cell.fail_next_with_body(200, json!({"runs": [trigger]}));
+        cell.fail_next_with_body(200, json!({"runs": [trigger], "more": false}));
         let r = c.post("/v1/workflows/active", json!({})).await;
-        assert_eq!(r.status, StatusCode::OK, "{}", r.body);
-        assert_eq!(r.body["runs"], json!([]), "{}", r.body);
+        assert_eq!(r.status, StatusCode::SERVICE_UNAVAILABLE, "{}", r.body);
 
         // A faulty cell's many bad entries: a few lines, then one summary.
         let flood: Vec<Value> = (0..10)
@@ -167,9 +161,9 @@ fn an_upstream_error_logs_its_status_size_and_decode_path_but_no_body() {
                 b
             })
             .collect();
-        cell.fail_next_with_body(200, json!({"runs": flood}));
+        cell.fail_next_with_body(200, json!({"runs": flood, "more": false}));
         let r = c.post("/v1/workflows/active", json!({})).await;
-        assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+        assert_eq!(r.status, StatusCode::SERVICE_UNAVAILABLE, "{}", r.body);
         let m = String::from_utf8(h.get("/v1/metrics").await.raw).expect("utf8");
         assert!(
             m.lines()
