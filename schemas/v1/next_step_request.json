@@ -687,7 +687,7 @@
           }
         },
         "changed": {
-          "description": "`sync` stage only: whether the sync changed the branch.",
+          "description": "On `sync`, whether the sync changed the branch. On a step that does the work again ([`StepExtras::rework`]), `false` when it changed nothing: the person is told so and asked again. Left out, the run goes on.",
           "type": [
             "boolean",
             "null"

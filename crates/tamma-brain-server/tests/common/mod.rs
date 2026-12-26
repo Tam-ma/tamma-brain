@@ -336,7 +336,7 @@ impl Harness {
         if path.starts_with("/v1/workflows/") {
             assert_eq!(
                 lists,
-                ["refusal_tool_hash,requirements_settled_by,open_runs,step_waits_for_person,continue_run"],
+                ["refusal_tool_hash,requirements_settled_by,open_runs,step_waits_for_person,continue_run,approval_changes"],
                 "{path}: HTTP {status}"
             );
         } else {

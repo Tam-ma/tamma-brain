@@ -21,8 +21,9 @@ use tamma_brain_core::{
     },
     store::{bookmark_tag, IdemKey, IdemOutcome, IdempotencyStore, Op, PositionWrite, RunPosition},
     token::{
-        CellCursor, CompactIssue, PendingWait, RunClaims, FLAG_AWAITING_HUMAN, FLAG_COMPLETED,
-        FLAG_ESCALATED, FLAG_HALTED, FLAG_PROTOCOL_V2, FLAG_TERMINAL, MAX_PENDING_CHILDREN,
+        CellCursor, CompactIssue, PendingWait, RunClaims, FLAG_APPROVAL_CHANGES,
+        FLAG_AWAITING_HUMAN, FLAG_COMPLETED, FLAG_ESCALATED, FLAG_HALTED, FLAG_PROTOCOL_V2,
+        FLAG_REWORK_STEP, FLAG_TERMINAL, MAX_PENDING_CHILDREN,
     },
     util::{ct_eq, is_hex_sha256, is_valid_id, sanitize_line, sanitize_text, sha256},
     CoreError, CoreResult,
@@ -45,8 +46,8 @@ use tamma_brain_protocol::{
     },
     is_sha256_hex, limits as L, receipt_result_ok,
     triage::{
-        answers_stay_local, check_receipt_fields, is_allowed_tamma_label,
-        is_closed_vocabulary_workflow, needs_run_context,
+        answers_stay_local, check_receipt_fields, check_receipt_fields_for_rework,
+        is_allowed_tamma_label, is_closed_vocabulary_workflow, needs_run_context,
     },
     trim_assumption_extras, ActiveRun, ActiveRunsRequest, ActiveRunsResponse, ActiveWait,
     AnsweredBy, Assumption, AwaitHumanDirective, CancelOpenRunOutcome, CancelOpenRunResponse,
@@ -63,8 +64,9 @@ use tamma_brain_protocol::{
 };
 use tamma_brain_protocol::{
     client_declares, is_refusal_disputed, triage::DESKTOP_CODING_WORKFLOW_ID,
-    triage::DESKTOP_DEBUG_WORKFLOW_ID, CAPABILITY_REFUSAL_DISPUTE, CAPABILITY_REFUSAL_FLOWS,
-    CELL_ERROR_NO_MEASURED_FAILURE, CELL_ERROR_UNEXPECTED_MEASURED_FAILURE, STAGE_REFUSAL_FLOW,
+    triage::DESKTOP_DEBUG_WORKFLOW_ID, CAPABILITY_APPROVAL_CHANGES, CAPABILITY_REFUSAL_DISPUTE,
+    CAPABILITY_REFUSAL_FLOWS, CELL_ERROR_NO_MEASURED_FAILURE,
+    CELL_ERROR_UNEXPECTED_MEASURED_FAILURE, STAGE_REFUSAL_FLOW,
 };
 use tamma_brain_protocol::{
     target_number, ForEach, ForEachMode, ForEachOnError, StepOutput, StepPrompt, MAX_FOR_EACH_FLOWS,
@@ -1190,6 +1192,13 @@ fn capabilities_for_cell(claims: &RunClaims, declared: &[String]) -> Option<Vec<
     tamma_brain_protocol::known_capabilities(Some(declared))
 }
 
+/// What a request for a run says of `approval_changes` (Tamma engine 26):
+/// always, a child's and a waiting parent's too, since it ends nothing. The
+/// cell refuses a run that has it before it takes anything.
+fn says_approval_changes(declared: &[String]) -> Option<bool> {
+    Some(client_declares(Some(declared), CAPABILITY_APPROVAL_CHANGES))
+}
+
 /// Whether the cell may have moved `claims`' run on by itself because the
 /// request, with the capabilities `sent`, no longer declares what an open
 /// dispute needs ([`capabilities_for_cell`]).
@@ -1506,6 +1515,15 @@ fn decode_active_run(
     Some(run)
 }
 
+/// What the client declares that a run's open wait may need.
+#[derive(Clone, Copy)]
+struct ClientCan {
+    /// `refusal_dispute`.
+    disputes: bool,
+    /// `approval_changes`.
+    approval_changes: bool,
+}
+
 /// One cell-reported run as a client sees it: no instance ids, no
 /// bookmarks. `None` drops a run that breaks the bounds, counted and logged
 /// in `drops` (`reason = "bounds"`); a child that breaks them is dropped
@@ -1513,17 +1531,16 @@ fn decode_active_run(
 fn public_active_run(
     r: InternalActiveRun,
     engine: &Engine,
-    disputes: bool,
+    can: ClientCan,
     drops: &mut ActiveDrops<'_>,
 ) -> Option<ActiveRun> {
     // A client's run id is a UUID; only then can its children be named.
     let me = Uuid::parse_str(&r.run_id).ok();
-    public_run(r, me, engine, 0, disputes, drops)
+    public_run(r, me, engine, 0, can, drops)
 }
 
 /// [`public_active_run`] of a run whose client run id is `me`, `depth`
-/// levels below the root; `disputes`: the client declares
-/// `refusal_dispute`. Its children and `child_states` are named by the
+/// levels below the root; `can`: what the client declares. Its children and `child_states` are named by the
 /// run ids the client got for them ([`Engine::child_run_id`]), which a
 /// run-token key rotation never changes.
 ///
@@ -1537,7 +1554,7 @@ fn public_run(
     me: Option<Uuid>,
     engine: &Engine,
     depth: u8,
-    disputes: bool,
+    can: ClientCan,
     drops: &mut ActiveDrops<'_>,
 ) -> Option<ActiveRun> {
     let entry = if depth == 0 { "run" } else { "child" };
@@ -1586,14 +1603,22 @@ fn public_run(
                 questions_from: w.questions_from,
                 reads_stages: w.reads_stages,
                 answer_stays_local: w.answer_stays_local,
-                measured_failure: w.measured_failure.filter(|_| disputes),
+                measured_failure: w.measured_failure.filter(|_| can.disputes),
             })
         }
         _ => None,
     }
     // Engine 22: held back, as on a next-step. The run stays listed: a
     // resume without the capability moves it on.
-    .filter(|_| disputes || !disputed);
+    .filter(|_| can.disputes || !disputed)
+    // Engine 26: the same for a client that cannot change something first.
+    .filter(|w| {
+        can.approval_changes
+            || !tamma_brain_protocol::offers_changes(
+                w.kind,
+                w.options.iter().map(|o| o.id.as_str()),
+            )
+    });
     if r.child_states
         .as_deref()
         .is_some_and(|s| !child_states_ok(s))
@@ -1615,7 +1640,7 @@ fn public_run(
                 } else {
                     let id = engine.child_run_id(&me, &c.elsa_instance_id);
                     c.run_id = id.to_string();
-                    children.extend(public_run(c, Some(id), engine, depth + 1, disputes, drops));
+                    children.extend(public_run(c, Some(id), engine, depth + 1, can, drops));
                     continue;
                 };
                 drops.drop_entry("child", "bounds", kind, None);
@@ -2001,6 +2026,8 @@ fn extras_in_bounds(x: &tamma_brain_protocol::StepExtras) -> bool {
             .map_or(true, |b| fill_ok(b, tamma_brain_protocol::MAX_FILL_CHARS))
         // Engine 22: a refusal in the cell's shape; its code is never logged.
         && x.refusal.as_deref().map_or(true, tamma_brain_protocol::StepRefusal::is_valid)
+        // Engine 26: two ids; a new reason passes.
+        && x.rework.as_deref().map_or(true, |r| is_valid_id(&r.reason) && is_valid_id(&r.wait_id))
         // Tamma #893: a short list of ids. Which names there are is the
         // cell's and the client's to know, so an unknown one passes.
         && x.accepts_action_outcomes.len() <= MAX_ACCEPTED_OUTCOMES
@@ -2991,6 +3018,7 @@ impl ElsaCellBackend {
             step_waits_for_person: None,
             expired: false,
             capabilities: None,
+            approval_changes: None,
         };
         let resp: InternalCellDirectiveResponse = self
             .call(
@@ -3106,7 +3134,10 @@ impl ElsaCellBackend {
                 if !is_v2 && V2_ONLY_STAGES.contains(&step.stage_id.as_str()) {
                     return Err(upstream("cell returned a v2-only stage for a v1 run"));
                 }
-                next.flags &= !FLAG_AWAITING_HUMAN;
+                next.flags &= !(FLAG_AWAITING_HUMAN | FLAG_REWORK_STEP);
+                if step.extras.rework.is_some() {
+                    next.flags |= FLAG_REWORK_STEP;
+                }
                 next.cell = Some(CellCursor {
                     elsa_instance_id: instance,
                     bookmark_token: bookmark,
@@ -3146,7 +3177,8 @@ impl ElsaCellBackend {
                     });
                     return self.terminal(next, FLAG_ESCALATED, d, now_ms);
                 }
-                next.flags = FLAG_PROTOCOL_V2 | FLAG_AWAITING_HUMAN;
+                next.flags =
+                    (next.flags & FLAG_APPROVAL_CHANGES) | FLAG_PROTOCOL_V2 | FLAG_AWAITING_HUMAN;
                 next.cell = Some(CellCursor {
                     elsa_instance_id: instance,
                     bookmark_token: bookmark,
@@ -3458,7 +3490,12 @@ impl ElsaCellBackend {
                 retry_count: 0,
                 loop_count: 0,
                 total_steps: 0,
-                flags: parent.flags & FLAG_PROTOCOL_V2,
+                flags: (parent.flags & (FLAG_PROTOCOL_V2 | FLAG_APPROVAL_CHANGES))
+                    | if ch.step.extras.rework.is_some() {
+                        FLAG_REWORK_STEP
+                    } else {
+                        0
+                    },
                 prev_receipt_hash: genesis_hash(&child_id),
                 parent_run_id: Some(parent.run_id),
                 depth,
@@ -3542,7 +3579,7 @@ impl ElsaCellBackend {
             .map(|(inst, _)| inst)
             .collect::<Option<Vec<_>>>()
             .unwrap_or_default();
-        parent.flags &= !FLAG_AWAITING_HUMAN;
+        parent.flags &= !(FLAG_AWAITING_HUMAN | FLAG_REWORK_STEP);
         parent.cell = Some(CellCursor {
             elsa_instance_id: instance,
             bookmark_token: bookmark,
@@ -3724,7 +3761,21 @@ impl ElsaCellBackend {
             retry_count: 0,
             loop_count: 0,
             total_steps: 0,
-            flags: if is_v2 { FLAG_PROTOCOL_V2 } else { 0 },
+            flags: if is_v2 {
+                FLAG_PROTOCOL_V2
+                    | if resp.approval_changes == Some(true) {
+                        FLAG_APPROVAL_CHANGES
+                    } else {
+                        0
+                    }
+                    | if step.extras.rework.is_some() {
+                        FLAG_REWORK_STEP
+                    } else {
+                        0
+                    }
+            } else {
+                0
+            },
             prev_receipt_hash: genesis_hash(&run_id),
             parent_run_id: None,
             depth: 0,
@@ -3853,8 +3904,15 @@ impl ElsaCellBackend {
             .checked_add(1)
             .ok_or(CoreError::Conflict("step sequence limit reached"))?;
         validate_receipt(&req.receipt)?;
-        check_receipt_fields(&claims.workflow_id, &req.stage_id, &req.receipt)
-            .map_err(|m| CoreError::BadRequest(m.into()))?;
+        let allow_rework_changed = claims.has_approval_changes()
+            && claims.is_rework_step()
+            && client_declares(Some(declared), CAPABILITY_APPROVAL_CHANGES);
+        if allow_rework_changed {
+            check_receipt_fields_for_rework(&claims.workflow_id, &req.stage_id, &req.receipt)
+        } else {
+            check_receipt_fields(&claims.workflow_id, &req.stage_id, &req.receipt)
+        }
+        .map_err(|m| CoreError::BadRequest(m.into()))?;
         // Fan-in: the gateway authenticates completion proofs itself and
         // forwards only verified child instance ids.
         let children = if req.receipt.child_summaries.is_empty() {
@@ -3901,6 +3959,7 @@ impl ElsaCellBackend {
             receipt,
             children,
             capabilities: capabilities_for_cell(&claims, declared),
+            approval_changes: says_approval_changes(declared),
         };
         let resp: CoreResult<InternalCellDirectiveResponse> = self
             .call(
@@ -4050,6 +4109,7 @@ impl ElsaCellBackend {
             step_waits_for_person: req.step_waits_for_person,
             expired,
             capabilities: sent.clone(),
+            approval_changes: says_approval_changes(declared),
         };
         let resp: CoreResult<InternalCellDirectiveResponse> = self
             .call(
@@ -4231,6 +4291,7 @@ impl ElsaCellBackend {
             step_waits_for_person: None,
             expired: false,
             capabilities: sent.clone(),
+            approval_changes: says_approval_changes(declared),
         };
         let resp: CoreResult<InternalCellDirectiveResponse> = self
             .call(
@@ -4244,6 +4305,7 @@ impl ElsaCellBackend {
             .await;
         let resp = match resp {
             Err(e) if left_for_another_cell(&e) => return Err(e),
+            Err(e @ CoreError::CellClientUpdateRequired) => return Err(e),
             Err(e) if e.http_status() < 500 && !matches!(e, CoreError::PoolMismatch) => {
                 return Ok(None)
             }
@@ -4385,7 +4447,10 @@ impl ElsaCellBackend {
         now_ms: u64,
         metrics: &crate::metrics::Metrics,
     ) -> CoreResult<ActiveRunsResponse> {
-        let disputes = client_declares(Some(declared), CAPABILITY_REFUSAL_DISPUTE);
+        let can = ClientCan {
+            disputes: client_declares(Some(declared), CAPABILITY_REFUSAL_DISPUTE),
+            approval_changes: client_declares(Some(declared), CAPABILITY_APPROVAL_CHANGES),
+        };
         let ok = |v: &Option<String>| {
             v.as_deref().map_or(true, |s| {
                 !s.is_empty() && s.len() <= L::MAX_RUN_CONTEXT_FIELD_CHARS
@@ -4399,6 +4464,7 @@ impl ElsaCellBackend {
             device_id: req.device_id.clone(),
             thread_id: req.thread_id.clone(),
             project_id: req.project_id.clone(),
+            approval_changes: says_approval_changes(declared),
         };
         // A seat's runs live on whichever cells of its pool it was pinned
         // to over time, so ask every reachable cell of that pool only.
@@ -4419,7 +4485,7 @@ impl ElsaCellBackend {
             let mut drops = ActiveDrops::new(cell, metrics);
             let runs = decode_active_runs(cell, status, &buf, &mut drops).map(|runs| {
                 runs.into_iter()
-                    .filter_map(|run| public_active_run(run, &self.engine, disputes, &mut drops))
+                    .filter_map(|run| public_active_run(run, &self.engine, can, &mut drops))
                     .collect::<Vec<_>>()
             });
             let more = drops.more;
@@ -4473,12 +4539,14 @@ impl ElsaCellBackend {
         &self,
         ctx: &AuthContext,
         after: Option<OpenRunsAfter>,
+        declared: &[String],
         now_ms: u64,
         metrics: &crate::metrics::Metrics,
     ) -> CoreResult<OpenRunsResponse> {
         let body = InternalCellOpenRunsRequest {
             caller: caller(ctx),
             after,
+            approval_changes: says_approval_changes(declared),
         };
         let cells = self.cells_of(ctx.pool);
         if cells.is_empty() {
@@ -4701,6 +4769,7 @@ impl ElsaCellBackend {
             run_id: run_id.to_string(),
             caller: caller(ctx),
             elsa_instance_id: cursor.elsa_instance_id.clone(),
+            approval_changes: says_approval_changes(declared),
         };
         let resp: CoreResult<InternalCellDirectiveResponse> = self
             .call(
@@ -4884,6 +4953,7 @@ impl ElsaCellBackend {
                 continue;
             };
             let child_run_id = id.to_string();
+            spawn.children.retain(|c| c.child_run_id != child_run_id);
             let states = spawn.child_states.get_or_insert_with(Vec::new);
             let at = states.iter().position(|s| s.child_run_id == child_run_id);
             let at = at.unwrap_or_else(|| {
