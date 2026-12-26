@@ -9,7 +9,10 @@
 set -euo pipefail
 umask 077
 
-[ "$#" -ge 5 ] && [ "$#" -le 8 ] || { echo "usage: run-pool-move-remote.sh <op_id> <action> <pool> <image_tag_or_empty> <accept_unclean_stop> [accept_unexpected_runs] [run_attempt] [restore_move_id]" >&2; exit 2; }
+if [ "$#" -lt 5 ] || [ "$#" -gt 8 ]; then
+  echo "usage: run-pool-move-remote.sh <op_id> <action> <pool> <image_tag_or_empty> <accept_unclean_stop> [accept_unexpected_runs] [run_attempt] [restore_move_id]" >&2
+  exit 2
+fi
 OP_ID="$1"
 ACTION="$2"
 POOL="$3"
