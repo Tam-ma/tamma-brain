@@ -238,7 +238,10 @@ DB_CID="$("${DC[@]}" ps -q "$DB_SVC" 2>>"$DETAIL_LOG" | head -n1)"
 [ -n "$DB_CID" ] || fail_stop "preflight_db" "Database container ${DB_SVC} is not running."
 docker image inspect "$NEW_IMAGE" >/dev/null 2>>"$DETAIL_LOG" || fail_stop "preflight_image" "Target image ${NEW_IMAGE} is not present on the host."
 "${DC[@]}" config -q >/dev/null 2>>"$DETAIL_LOG" || fail_stop "preflight_config" "Docker Compose config check failed."
-docker exec "$DB_CID" pg_isready -h 127.0.0.1 -U elsa -d postgres >/dev/null 2>>"$DETAIL_LOG" || fail_stop "preflight_db" "Database ${DB_SVC} is not ready."
+run_psql "$DB_CID" postgres -c 'SELECT 1' >/dev/null || fail_stop "preflight_db" "Database ${DB_SVC} did not answer SELECT 1."
+if [ "$MOVE_ACTION" = "upgrade" ]; then
+  run_psql "$DB_CID" elsa -c 'SELECT 1' >/dev/null || fail_stop "preflight_db" "Database 'elsa' on ${DB_SVC} did not answer SELECT 1."
+fi
 
 if [ "$PHASE" != "reopening" ]; then
   gateway_cells "check_open" "$FRESH_MOVE" || fail_stop "preflight_gateway" "Gateway check failed: ensure both ${POOL} cells exist and ${OTHER_POOL} is open."
@@ -323,6 +326,7 @@ SQL
         | docker exec -i "$DB_CID" sh -c 'exec pg_restore -U "$POSTGRES_USER" -d elsa --no-owner --exit-on-error' >/dev/null 2>>"$DETAIL_LOG" 9>&- \
         || fail_stop "restore_load" "Failed loading backup into 'elsa'."
     fi
+    run_psql "$DB_CID" elsa -c 'SELECT 1' >/dev/null || fail_stop "db_verify" "Database 'elsa' did not answer SELECT 1 after ${MOVE_ACTION}."
     DB_STATE=""; write_move_file
     t_db=$((SECONDS - t0))
   fi
