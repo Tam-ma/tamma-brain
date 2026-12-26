@@ -587,6 +587,13 @@ if ! python3 -c 'import fcntl, sys; fd=open(sys.argv[1],"r+"); fcntl.flock(fd, f
 fi
 printf -- '--- [wf] hanging remote query released deploy.lock after %ss (rc=%s)\n' "$hang_s" "$rc_hang"
 
+# The check a deploy runs on the host, here with this system's own `timeout`.
+if command -v timeout >/dev/null && command -v flock >/dev/null; then
+  tl="$(bash deploy/hetzner/time-limit-check.sh)"
+  echo "$tl"
+  [[ "$tl" =~ ^time\ limit\ on\ the\ host:\ (gnu|uutils),\ lock\ let\ go:\ yes$ ]] || fail "time-limit-check.sh: [$tl]"
+fi
+
 # 10. Real PostgreSQL 16 test (CI: --postgres).
 if [ "${1:-}" = "--postgres" ]; then
   pg="unexpected-runs-pg-$$"

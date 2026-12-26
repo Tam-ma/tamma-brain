@@ -1063,3 +1063,13 @@ jobs:
             }
           done
           } || true
+
+          # Which `timeout` the host has, and that it ends a command as the reports above
+          # rely on. Only its one fixed line is printed; it cannot fail the deploy.
+          TIME_LIMIT="$(timeout --kill-after=2s 15s ssh -o ConnectTimeout=5 "${SSH_OPTS[@]}" "$TARGET" "bash -s" \
+            < deploy/hetzner/time-limit-check.sh 2>/dev/null)" || true
+          if [[ "$TIME_LIMIT" =~ ^time\ limit\ on\ the\ host:\ (gnu|uutils|other),\ lock\ let\ go:\ (yes|no|unknown)$ ]]; then
+            echo "$TIME_LIMIT"
+          else
+            echo "time limit on the host: unknown"
+          fi
