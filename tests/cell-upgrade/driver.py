@@ -928,6 +928,60 @@ def cmd_check_hold_succeeds(gateway_url: str, key_dir: Path) -> None:
             fut.result()
 
 
+ACTIVE_RUNS_LIMIT = 50
+
+
+def verify_active_runs(
+    body: Any,
+    expected_orig: set[str],
+    allowed_ids: set[str],
+    label: str,
+    limit: int = ACTIVE_RUNS_LIMIT,
+) -> set[str]:
+    """
+    Validate a POST /v1/workflows/active response:
+    - refuse incomplete responses
+    - enforce the endpoint's 50-run limit (and exact count when total <= limit,
+      or full limit when total > limit)
+    - refuse duplicate run IDs
+    - refuse any run ID outside originals + clones (allowed_ids)
+    - require all expected original open run IDs to be present
+    """
+    if not isinstance(body, dict):
+        raise RuntimeError(f"{label}: non-object response")
+    if body.get("incomplete", False) is not False:
+        raise RuntimeError(f"{label}: returned incomplete={body.get('incomplete')!r}")
+    runs = body.get("runs")
+    if not isinstance(runs, list):
+        raise RuntimeError(f"{label}: missing runs list")
+    if len(runs) > limit:
+        raise RuntimeError(f"{label}: returned {len(runs)} runs, exceeding limit {limit}")
+    seen: set[str] = set()
+    for entry in runs:
+        if not isinstance(entry, dict) or not isinstance(entry.get("run_id"), str) or not entry["run_id"]:
+            raise RuntimeError(f"{label}: malformed run entry")
+        rid = entry["run_id"]
+        if rid in seen:
+            raise RuntimeError(f"{label}: duplicate run_id in response")
+        seen.add(rid)
+    unexpected = seen - allowed_ids
+    if unexpected:
+        raise RuntimeError(
+            f"{label}: {len(unexpected)} unexpected run id(s) outside expected originals + clones"
+        )
+    want_count = min(len(allowed_ids), limit)
+    if len(seen) != want_count:
+        raise RuntimeError(
+            f"{label}: returned {len(seen)} runs, expected {want_count} (total allowed={len(allowed_ids)}, limit={limit})"
+        )
+    missing_orig = expected_orig - seen
+    if missing_orig:
+        raise RuntimeError(
+            f"{label}: missing {len(missing_orig)} expected original run(s)"
+        )
+    return seen
+
+
 def cmd_verify_reopened(
     gateway_url: str,
     key_dir: Path,
@@ -958,24 +1012,22 @@ def cmd_verify_reopened(
             seed.clone_corr_id("desktop", "open", i) for i in range(1, open_count + 1)
         )
 
-    # 1. /v1/workflows/active: check every expected original open run by id (not just count >= 2).
+    # 1. /v1/workflows/active: no duplicates, no id outside originals + clones,
+    #    respecting the 50-run limit, and every expected original open run present by id.
     st, _, body = d.request("POST", "/v1/workflows/active", {}, caps=CAP_BY_RUN_ID, retries=5)
     assert_ok(f"[{phase}] /v1/workflows/active", st, body)
-    if body.get("incomplete", False) is not False:
-        raise RuntimeError(
-            f"[{phase}] /v1/workflows/active returned incomplete={body.get('incomplete')!r}"
-        )
-    active_ids = {
-        r["run_id"]
-        for r in body.get("runs", [])
-        if isinstance(r, dict) and isinstance(r.get("run_id"), str)
-    }
-    missing_active = expected_orig - active_ids
-    if missing_active:
-        raise RuntimeError(
-            f"[{phase}] /v1/workflows/active missing {len(missing_active)} expected original run(s)"
-        )
-    print(f">>> [{phase}] POST /v1/workflows/active: HTTP 200 ({len(expected_orig)} original runs verified by id)")
+    active_ids = verify_active_runs(
+        body,
+        expected_orig,
+        expected_open,
+        f"[{phase}] /v1/workflows/active",
+        limit=ACTIVE_RUNS_LIMIT,
+    )
+    print(
+        f">>> [{phase}] POST /v1/workflows/active: HTTP 200 "
+        f"({len(active_ids)} unique runs within limit {ACTIVE_RUNS_LIMIT}, "
+        f"{len(expected_orig)} original runs verified by id)"
+    )
 
     # 2. /v1/workflows/open: page through to the end, refuse incomplete, exact set check.
     def fetch_open_page(after_cursor: dict[str, Any] | None) -> dict[str, Any]:

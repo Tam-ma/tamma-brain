@@ -744,6 +744,7 @@ def run_psql(
     pool: str,
     sql: str,
     tuples_only: bool = True,
+    operation: str = "psql",
 ) -> str:
     cmd = dc_base(proj, work_dir, repo_root) + [
         "exec",
@@ -764,7 +765,7 @@ def run_psql(
     proc = subprocess.run(cmd, input=sql, text=True, capture_output=True)
     if proc.returncode != 0:
         raise RuntimeError(
-            f"psql ({pool}) failed (exit {proc.returncode}): {proc.stderr.strip()[:400]}"
+            f"pool={pool} operation={operation} failed (exit {proc.returncode})"
         )
     return proc.stdout.strip()
 
@@ -1028,7 +1029,7 @@ def check_pool_health_and_scripts(
     want_stuck = f"stuck runs: {pool} none"
     if stuck.returncode != 0 or want_stuck not in stuck.stdout.splitlines():
         raise RuntimeError(
-            f"[{phase}] stuck-runs check for {pool} failed: rc={stuck.returncode} out={stuck.stdout.strip()!r}"
+            f"[{phase}] pool={pool} operation=stuck-runs failed (exit {stuck.returncode})"
         )
 
     unexp = subprocess.run(
@@ -1042,8 +1043,7 @@ def check_pool_health_and_scripts(
     want_db = f"unexpected runs (disabled-brain): {pool} none"
     if unexp.returncode != 0 or want_nb not in unexp_lines or want_db not in unexp_lines:
         raise RuntimeError(
-            f"[{phase}] unexpected-runs check for {pool} failed: rc={unexp.returncode} "
-            f"out={unexp.stdout.strip()!r} err={unexp.stderr.strip()!r}"
+            f"[{phase}] pool={pool} operation=unexpected-runs failed (exit {unexp.returncode})"
         )
 
 
@@ -1736,7 +1736,132 @@ def cmd_self_test(repo_root: Path, relay_bin: str | None = None) -> None:
     except RuntimeError:
         pass
 
-    # 6) If relay binary provided, test full store build + verification locally!
+    # 6) Public CI error redaction (Point 7): pool, operation, and exit status only,
+    #    never database error text or raw rows.
+    from unittest import mock
+
+    secret_db_err = "FATAL: SECRET_DB_ERROR_TOKEN_999 detail=(SECRET_ROW_DATA_999)"
+    fake_fail = subprocess.CompletedProcess(["psql"], 2, stdout="SECRET_STDOUT_999", stderr=secret_db_err)
+    with mock.patch.object(subprocess, "run", return_value=fake_fail):
+        try:
+            run_psql("proj", Path("/tmp"), repo_root, "desktop", "SELECT 1;")
+            raise AssertionError("expected run_psql to raise RuntimeError")
+        except RuntimeError as exc:
+            msg = str(exc)
+            assert "desktop" in msg and "2" in msg, f"missing pool/exit in run_psql error: {msg!r}"
+            assert "SECRET_DB_ERROR_TOKEN_999" not in msg and "SECRET_ROW_DATA_999" not in msg and "SECRET_STDOUT_999" not in msg, (
+                f"run_psql leaked DB error text: {msg!r}"
+            )
+
+    ok_health = subprocess.CompletedProcess(["curl"], 0, stdout='{"ready":true}', stderr="")
+    bad_stuck = subprocess.CompletedProcess(
+        ["bash"], 3, stdout="SECRET_STUCK_OUT_888", stderr="SECRET_STUCK_ERR_888"
+    )
+    with mock.patch.object(subprocess, "run", side_effect=[ok_health, ok_health, bad_stuck]):
+        try:
+            check_pool_health_and_scripts("desktop", "proj", Path("/tmp"), repo_root, "self-test")
+            raise AssertionError("expected stuck-runs failure to raise RuntimeError")
+        except RuntimeError as exc:
+            msg = str(exc)
+            assert "desktop" in msg and "stuck" in msg and "3" in msg, f"missing pool/op/exit: {msg!r}"
+            assert "SECRET_STUCK_OUT_888" not in msg and "SECRET_STUCK_ERR_888" not in msg, (
+                f"stuck-runs error leaked raw output: {msg!r}"
+            )
+
+    ok_stuck = subprocess.CompletedProcess(["bash"], 0, stdout="stuck runs: desktop none\n", stderr="")
+    bad_unexp = subprocess.CompletedProcess(
+        ["bash"], 4, stdout="SECRET_UNEXP_OUT_777", stderr="SECRET_UNEXP_ERR_777"
+    )
+    with mock.patch.object(subprocess, "run", side_effect=[ok_health, ok_health, ok_stuck, bad_unexp]):
+        try:
+            check_pool_health_and_scripts("desktop", "proj", Path("/tmp"), repo_root, "self-test")
+            raise AssertionError("expected unexpected-runs failure to raise RuntimeError")
+        except RuntimeError as exc:
+            msg = str(exc)
+            assert "desktop" in msg and "unexpected" in msg and "4" in msg, f"missing pool/op/exit: {msg!r}"
+            assert "SECRET_UNEXP_OUT_777" not in msg and "SECRET_UNEXP_ERR_777" not in msg, (
+                f"unexpected-runs error leaked raw output: {msg!r}"
+            )
+
+    # 7) /v1/workflows/active validation (Point 11): no duplicates, no id outside originals|clones,
+    #    respecting the 50-run limit.
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+    import driver  # type: ignore
+
+    orig_set = {"orig-1", "orig-2"}
+    clone_set_small = {clone_corr_id("desktop", "open", i) for i in range(1, 4)}
+    allowed_small = orig_set | clone_set_small
+    driver.verify_active_runs(
+        {"runs": [{"run_id": rid} for rid in sorted(allowed_small)]},
+        orig_set,
+        allowed_small,
+        "self-test-active-small",
+    )
+
+    clone_set_large = {clone_corr_id("desktop", "open", i) for i in range(1, 60)}
+    allowed_large = orig_set | clone_set_large
+    capped_runs = [{"run_id": rid} for rid in sorted(orig_set)] + [
+        {"run_id": rid} for rid in sorted(clone_set_large)[:48]
+    ]
+    driver.verify_active_runs(
+        {"runs": capped_runs},
+        orig_set,
+        allowed_large,
+        "self-test-active-capped-50",
+    )
+
+    # Duplicate id must fail
+    try:
+        driver.verify_active_runs(
+            {"runs": [{"run_id": "orig-1"}, {"run_id": "orig-1"}, {"run_id": "orig-2"}]},
+            orig_set,
+            allowed_small,
+            "self-test-active-dup",
+        )
+        raise AssertionError("expected duplicate run_id in /active to fail")
+    except RuntimeError:
+        pass
+
+    # Unexpected id outside originals | clones must fail
+    try:
+        driver.verify_active_runs(
+            {"runs": [{"run_id": "orig-1"}, {"run_id": "orig-2"}, {"run_id": "stranger-99"}]},
+            orig_set,
+            allowed_small,
+            "self-test-active-unexpected",
+        )
+        raise AssertionError("expected unexpected run_id in /active to fail")
+    except RuntimeError:
+        pass
+
+    # Exceeding 50-run limit must fail
+    try:
+        too_many = [{"run_id": rid} for rid in sorted(orig_set)] + [
+            {"run_id": rid} for rid in sorted(clone_set_large)[:49]
+        ]
+        driver.verify_active_runs(
+            {"runs": too_many},
+            orig_set,
+            allowed_large,
+            "self-test-active-over-50",
+        )
+        raise AssertionError("expected >50 runs in /active to fail")
+    except RuntimeError:
+        pass
+
+    # Missing original id must fail
+    try:
+        driver.verify_active_runs(
+            {"runs": [{"run_id": "orig-1"}] + [{"run_id": rid} for rid in sorted(clone_set_large)[:49]]},
+            orig_set,
+            allowed_large,
+            "self-test-active-missing-orig",
+        )
+        raise AssertionError("expected missing original run_id in /active to fail")
+    except RuntimeError:
+        pass
+
+    # 8) If relay binary provided, test full store build + verification locally!
     if relay_bin:
         with tempfile.TemporaryDirectory(prefix="rehearsal-selftest-") as out_tmp:
             out_dir = Path(out_tmp) / "store"
