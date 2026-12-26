@@ -49,6 +49,8 @@ use tamma_brain_protocol::{
     admin::{AdminRegisterCellRequest, CellInfo, CellStatus},
     CellPool,
 };
+#[cfg(feature = "runtime")]
+use tokio::sync::watch;
 
 use crate::{
     util::{ct_eq, is_valid_id, sha256},
@@ -291,6 +293,17 @@ impl PoolSnapshot {
     }
 }
 
+/// What kind of cell a request needs from a pool.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PoolNeed {
+    /// A new run (`start`): needs at least one `Active` cell.
+    Active,
+    /// An in-flight run or pool listing (`next-step`, `respond`, `continue`,
+    /// `cancel`, `active`, `open`): any non-`Offline` (`Active` or `Draining`)
+    /// cell can serve it.
+    Reachable,
+}
+
 /// Thread-safe cell directory with two disjoint pools.
 ///
 /// Reads are lock-free (`ArcSwap` snapshot loads); writes are serialised by a
@@ -307,6 +320,10 @@ pub struct CellDirectory {
     /// Serialises writers and registry syncs (never taken by readers).
     write: Mutex<()>,
     retry_after_ms: u64,
+    #[cfg(feature = "runtime")]
+    desktop_changed: watch::Sender<u64>,
+    #[cfg(feature = "runtime")]
+    saas_changed: watch::Sender<u64>,
 }
 
 impl std::fmt::Debug for CellDirectory {
@@ -363,6 +380,10 @@ impl CellDirectory {
             synced_version: AtomicU64::new(NEVER_SYNCED),
             write: Mutex::new(()),
             retry_after_ms: DEFAULT_CELL_RETRY_AFTER_MS,
+            #[cfg(feature = "runtime")]
+            desktop_changed: watch::channel(0u64).0,
+            #[cfg(feature = "runtime")]
+            saas_changed: watch::channel(0u64).0,
         }
     }
 
@@ -416,11 +437,19 @@ impl CellDirectory {
         }
         let (cells, version) = registry.load_all()?;
         let (desktop, saas) = Self::partition(cells)?;
+        let desktop_changed = self.desktop_cells.load().cells != desktop;
+        let saas_changed = self.saas_cells.load().cells != saas;
         self.desktop_cells
             .store(Arc::new(PoolSnapshot { cells: desktop }));
         self.saas_cells
             .store(Arc::new(PoolSnapshot { cells: saas }));
         self.synced_version.store(version, Ordering::Release);
+        if desktop_changed {
+            self.notify_pool(CellPool::Desktop);
+        }
+        if saas_changed {
+            self.notify_pool(CellPool::Saas);
+        }
         Ok(true)
     }
 
@@ -461,7 +490,45 @@ impl CellDirectory {
         }
     }
 
-    fn unavailable(&self) -> CoreError {
+    #[cfg(feature = "runtime")]
+    fn notify_pool(&self, pool: CellPool) {
+        let tx = match pool {
+            CellPool::Desktop => &self.desktop_changed,
+            CellPool::Saas => &self.saas_changed,
+        };
+        tx.send_modify(|v| *v = v.wrapping_add(1));
+    }
+
+    #[cfg(not(feature = "runtime"))]
+    fn notify_pool(&self, _pool: CellPool) {}
+
+    /// Subscribe to changes of `pool`'s cell list or statuses.
+    #[cfg(feature = "runtime")]
+    pub fn subscribe_pool(&self, pool: CellPool) -> watch::Receiver<u64> {
+        match pool {
+            CellPool::Desktop => self.desktop_changed.subscribe(),
+            CellPool::Saas => self.saas_changed.subscribe(),
+        }
+    }
+
+    /// `true` when `pool` has at least one registered cell and none of them
+    /// can serve `need` because every one is taken out of service on purpose
+    /// (`Offline`, or `Draining`/`Offline` for [`PoolNeed::Active`]).
+    ///
+    /// Returns `false` for an empty (unconfigured) pool and whenever at least
+    /// one usable cell is present (even if that cell is unhealthy or crashed).
+    pub fn is_pool_closed(&self, pool: CellPool, need: PoolNeed) -> bool {
+        let snap = self.pool(pool).load();
+        if snap.cells.is_empty() {
+            return false;
+        }
+        match need {
+            PoolNeed::Active => !snap.cells.iter().any(|c| c.status == CellStatus::Active),
+            PoolNeed::Reachable => !snap.cells.iter().any(|c| c.status != CellStatus::Offline),
+        }
+    }
+
+    pub fn unavailable(&self) -> CoreError {
         CoreError::CellUnavailable {
             retry_after_ms: self.retry_after_ms,
         }
@@ -575,6 +642,7 @@ impl CellDirectory {
             Err(i) => cells.insert(i, info.clone()),
         }
         slot.store(Arc::new(PoolSnapshot { cells }));
+        self.notify_pool(info.pool);
         Ok(true)
     }
 
@@ -599,6 +667,7 @@ impl CellDirectory {
                 cells[i].status = status;
                 let out = cells[i].clone();
                 slot.store(Arc::new(PoolSnapshot { cells }));
+                self.notify_pool(pool);
                 return Ok(out);
             }
         }

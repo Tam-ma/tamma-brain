@@ -1,19 +1,27 @@
 //! Shared application state.
 
-use std::{ops::Deref, sync::Arc, time::Duration};
+use std::{
+    collections::HashMap,
+    ops::Deref,
+    sync::{Arc, Mutex, Weak},
+    time::Duration,
+};
 
 use tamma_brain_core::{
     auth::{
         Authenticator, BootstrapPolicy, DeviceRegistry, DpopVerifier, ReplayStore, SeatVerifier,
     },
-    cells::CellDirectory,
+    cells::{CellDirectory, PoolNeed},
     engine::Engine,
     limits::{AnomalyConfig, AnomalyDetector, RateConfig, RateLimiter},
     pack::PlaybookRegistry,
-    store::{AuditBackend, AuditEvent, IdempotencyStore, WriteBehindAuditor},
+    store::{AuditBackend, AuditEvent, IdemKey, IdempotencyStore, WriteBehindAuditor},
     token::TokenCodec,
     watermark::Watermarker,
+    CoreError,
 };
+use tamma_brain_protocol::CellPool;
+use tokio::sync::{watch, OwnedMutexGuard, Semaphore};
 
 use crate::{
     backend::{ElsaCellBackend, ElsaCellSettings},
@@ -39,6 +47,105 @@ impl ReadinessCheck {
             probe: Arc::new(probe),
         }
     }
+}
+
+/// Default maximum seconds to hold a request when its pool is intentionally
+/// closed (all cells offline, or draining/offline for `start`).
+pub const DEFAULT_CLOSED_POOL_WAIT_SECS: u64 = 45;
+/// Maximum allowed `TAMMA_BRAIN_CLOSED_POOL_WAIT_SECS` (below Desktop's 60 s
+/// request timeout).
+pub const MAX_CLOSED_POOL_WAIT_SECS: u64 = 50;
+/// Default cap on requests held concurrently waiting for a closed pool.
+pub const DEFAULT_CLOSED_POOL_MAX_WAITERS: usize = 256;
+
+/// Settings for holding requests while a cell pool is intentionally closed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ClosedPoolWaitConfig {
+    /// Maximum time to hold a request (`Duration::ZERO` disables waiting).
+    pub max_wait: Duration,
+    /// Maximum concurrent held requests; requests above this limit get `503`
+    /// immediately.
+    pub max_waiters: usize,
+}
+
+impl Default for ClosedPoolWaitConfig {
+    fn default() -> Self {
+        Self {
+            max_wait: Duration::from_secs(DEFAULT_CLOSED_POOL_WAIT_SECS),
+            max_waiters: DEFAULT_CLOSED_POOL_MAX_WAITERS,
+        }
+    }
+}
+
+/// Bounded, event-driven waiter for intentionally closed cell pools.
+pub struct ClosedPoolWait {
+    max_wait: Duration,
+    max_waiters: usize,
+    waiters: Semaphore,
+}
+
+impl ClosedPoolWait {
+    pub fn new(cfg: ClosedPoolWaitConfig) -> Self {
+        Self {
+            max_wait: cfg
+                .max_wait
+                .min(Duration::from_secs(MAX_CLOSED_POOL_WAIT_SECS)),
+            max_waiters: cfg.max_waiters,
+            waiters: Semaphore::new(cfg.max_waiters),
+        }
+    }
+
+    pub fn max_wait(&self) -> Duration {
+        self.max_wait
+    }
+
+    /// Number of requests currently parked waiting for a closed pool.
+    pub fn active_waiters(&self) -> usize {
+        self.max_waiters
+            .saturating_sub(self.waiters.available_permits())
+    }
+}
+
+/// Per-idempotency-key serialization so two identical requests (e.g. a retry
+/// that arrived while the first was waiting for a closed pool) do not execute
+/// concurrently against the cell: the first stores its answer in the
+/// idempotency cache and the second replays it from there.
+///
+/// Entries hold only [`Weak`] pointers and drop automatically on cancellation,
+/// so nothing is ever left "in progress" when a client disconnects or fails.
+#[derive(Default)]
+pub struct InFlightLocks {
+    map: Mutex<HashMap<IdemKey, Weak<tokio::sync::Mutex<()>>>>,
+}
+
+impl InFlightLocks {
+    pub async fn lock(&self, key: IdemKey) -> InFlightGuard {
+        let mutex = {
+            let mut map = self.map.lock().unwrap_or_else(|p| p.into_inner());
+            if let Some(existing) = map.get(&key).and_then(Weak::upgrade) {
+                existing
+            } else {
+                let fresh = Arc::new(tokio::sync::Mutex::new(()));
+                map.insert(key, Arc::downgrade(&fresh));
+                if map.len() > 256 {
+                    map.retain(|_, w| w.strong_count() > 0);
+                }
+                fresh
+            }
+        };
+        InFlightGuard {
+            _guard: mutex.lock_owned().await,
+        }
+    }
+
+    pub fn prune(&self) {
+        let mut map = self.map.lock().unwrap_or_else(|p| p.into_inner());
+        map.retain(|_, w| w.strong_count() > 0);
+    }
+}
+
+pub struct InFlightGuard {
+    _guard: OwnedMutexGuard<()>,
 }
 
 /// Everything needed to build an [`AppState`].
@@ -74,6 +181,8 @@ pub struct BrainSettings {
     pub readiness: Vec<ReadinessCheck>,
     /// The Tamma Desktop GitHub App (secrets + shared store).
     pub github: GitHubSettings,
+    /// Hold requests when their pool is intentionally closed (cell move).
+    pub closed_pool_wait: ClosedPoolWaitConfig,
 }
 
 pub struct Inner {
@@ -93,6 +202,9 @@ pub struct Inner {
     pub admin_token_sha256: Option<[u8; 32]>,
     pub readiness: Vec<ReadinessCheck>,
     pub github: GitHubApp,
+    pub closed_pool_wait: ClosedPoolWait,
+    pub inflight: InFlightLocks,
+    shutdown: watch::Sender<bool>,
     clock: Clock,
 }
 
@@ -150,9 +262,74 @@ impl AppState {
             admin_token_sha256: s.admin_token_sha256,
             readiness: s.readiness,
             github: GitHubApp::new(s.github),
+            closed_pool_wait: ClosedPoolWait::new(s.closed_pool_wait),
+            inflight: InFlightLocks::default(),
+            shutdown: watch::channel(false).0,
             clock: s.clock,
         };
         (Self(Arc::new(inner)), handle)
+    }
+
+    /// Signal graceful shutdown: immediately ends every closed-pool wait with
+    /// `503 CELL.UNAVAILABLE`.
+    pub fn begin_shutdown(&self) {
+        let _ = self.shutdown.send(true);
+    }
+
+    /// If `pool` is intentionally closed for `need` (all registered cells are
+    /// offline, or draining/offline for [`PoolNeed::Active`]), hold until a
+    /// usable cell returns, the wait budget expires, or shutdown begins.
+    ///
+    /// Returns `Ok(true)` if the request waited and the pool reopened,
+    /// `Ok(false)` if no wait was needed (including when disabled, open, or
+    /// unconfigured), and `Err(CellUnavailable)` on timeout, waiter cap
+    /// exceeded, or shutdown.
+    pub async fn wait_for_pool(&self, pool: CellPool, need: PoolNeed) -> Result<bool, CoreError> {
+        let max_wait = self.closed_pool_wait.max_wait();
+        if max_wait.is_zero() || !self.cells.is_pool_closed(pool, need) {
+            return Ok(false);
+        }
+        let mut shutdown = self.shutdown.subscribe();
+        if *shutdown.borrow_and_update() {
+            return Err(self.cells.unavailable());
+        }
+        let Ok(_permit) = self.closed_pool_wait.waiters.try_acquire() else {
+            return Err(self.cells.unavailable());
+        };
+        let mut changed = self.cells.subscribe_pool(pool);
+        // Re-check after subscribing so an update between the fast-path check
+        // and `subscribe_pool` is never missed.
+        let _ = *changed.borrow_and_update();
+        if !self.cells.is_pool_closed(pool, need) {
+            return Ok(false);
+        }
+        let sleep = tokio::time::sleep(max_wait);
+        tokio::pin!(sleep);
+        loop {
+            tokio::select! {
+                biased;
+                res = shutdown.changed() => {
+                    if res.is_err() || *shutdown.borrow_and_update() {
+                        return Err(self.cells.unavailable());
+                    }
+                }
+                res = changed.changed() => {
+                    if res.is_err() {
+                        return Err(self.cells.unavailable());
+                    }
+                    let _ = *changed.borrow_and_update();
+                    if !self.cells.is_pool_closed(pool, need) {
+                        return Ok(true);
+                    }
+                }
+                () = &mut sleep => {
+                    if !self.cells.is_pool_closed(pool, need) {
+                        return Ok(true);
+                    }
+                    return Err(self.cells.unavailable());
+                }
+            }
+        }
     }
 
     /// Periodic housekeeping: TTL purges for every in-memory structure.
@@ -172,6 +349,7 @@ impl AppState {
                 st.anomaly.purge_idle(now);
                 st.github.store().purge_expired(now);
                 st.github.waiters.purge();
+                st.inflight.prune();
                 st.engine
                     .watermarker()
                     .purge_before(now.saturating_sub(7 * 24 * 3_600_000));

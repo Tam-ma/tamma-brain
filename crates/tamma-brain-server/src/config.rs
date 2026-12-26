@@ -22,6 +22,8 @@
 //! | `TAMMA_BRAIN_REDIS_POOL_SIZE` | Max Redis connections per replica (default 16) |
 //! | `TAMMA_BRAIN_REDIS_TIMEOUT_MS` | Redis connect / command timeout (default 500) |
 //! | `TAMMA_BRAIN_CELL_SYNC_MS` | Cell registry poll interval with Redis (default 1000; one `GET` when unchanged) |
+//! | `TAMMA_BRAIN_CLOSED_POOL_WAIT_SECS` | Hold requests while a pool is intentionally closed (default 45, 0 = off, allowed 0–50) |
+//! | `TAMMA_BRAIN_CLOSED_POOL_MAX_WAITERS` | Max concurrent requests waiting for a closed pool (default 256; above it, 503 at once) |
 //! | `GH_APP_*` | The Tamma Desktop GitHub App; see [`crate::github`] (each endpoint answers 503 until its secrets are set) |
 //!
 //! With `TAMMA_BRAIN_REDIS_URL` set, the DPoP replay store, idempotency store,
@@ -55,7 +57,10 @@ use tamma_brain_redis::{RedisConfig, RedisStores, StoreSettings};
 
 use crate::{
     backend::{build_cell_http_client, ElsaCellSettings},
-    state::{system_clock, BrainSettings, ReadinessCheck},
+    state::{
+        system_clock, BrainSettings, ClosedPoolWaitConfig, ReadinessCheck,
+        DEFAULT_CLOSED_POOL_MAX_WAITERS, DEFAULT_CLOSED_POOL_WAIT_SECS, MAX_CLOSED_POOL_WAIT_SECS,
+    },
 };
 
 /// Cached idempotent responses live this long.
@@ -141,6 +146,30 @@ fn parse_ms(name: &str, default: u64) -> Result<u64, String> {
             .filter(|ms| *ms > 0)
             .ok_or_else(|| format!("{name} must be a positive integer")),
         None => Ok(default),
+    }
+}
+
+fn parse_closed_pool_wait_secs(raw: Option<&str>) -> Result<u64, String> {
+    match raw {
+        Some(v) => v
+            .parse::<u64>()
+            .ok()
+            .filter(|s| *s <= MAX_CLOSED_POOL_WAIT_SECS)
+            .ok_or_else(|| {
+                format!(
+                    "TAMMA_BRAIN_CLOSED_POOL_WAIT_SECS must be an integer from 0 to {MAX_CLOSED_POOL_WAIT_SECS}"
+                )
+            }),
+        None => Ok(DEFAULT_CLOSED_POOL_WAIT_SECS),
+    }
+}
+
+fn parse_closed_pool_max_waiters(raw: Option<&str>) -> Result<usize, String> {
+    match raw {
+        Some(v) => v.parse::<usize>().ok().filter(|n| *n > 0).ok_or_else(|| {
+            "TAMMA_BRAIN_CLOSED_POOL_MAX_WAITERS must be a positive integer".to_string()
+        }),
+        None => Ok(DEFAULT_CLOSED_POOL_MAX_WAITERS),
     }
 }
 
@@ -377,6 +406,15 @@ impl ServerConfig {
             None => Arc::new(InMemoryIdempotencyStore::new(IDEMPOTENCY_TTL_MS)),
         };
 
+        let closed_pool_wait = ClosedPoolWaitConfig {
+            max_wait: Duration::from_secs(parse_closed_pool_wait_secs(
+                var("TAMMA_BRAIN_CLOSED_POOL_WAIT_SECS").as_deref(),
+            )?),
+            max_waiters: parse_closed_pool_max_waiters(
+                var("TAMMA_BRAIN_CLOSED_POOL_MAX_WAITERS").as_deref(),
+            )?,
+        };
+
         let github_store: Arc<dyn tamma_brain_core::github::GitHubStore> = match &redis {
             Some(r) => r.github.clone(),
             None => Arc::new(tamma_brain_core::github::InMemoryGitHubStore::default()),
@@ -404,9 +442,39 @@ impl ServerConfig {
                 clock: system_clock(),
                 readiness,
                 github,
+                closed_pool_wait,
             },
             shared_stores,
             cell_sync_every,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn closed_pool_wait_secs_bounds() {
+        assert_eq!(parse_closed_pool_wait_secs(None), Ok(45));
+        assert_eq!(parse_closed_pool_wait_secs(Some("0")), Ok(0));
+        assert_eq!(parse_closed_pool_wait_secs(Some("45")), Ok(45));
+        assert_eq!(parse_closed_pool_wait_secs(Some("50")), Ok(50));
+        assert!(parse_closed_pool_wait_secs(Some("51")).is_err());
+        assert!(parse_closed_pool_wait_secs(Some("-1")).is_err());
+        assert!(parse_closed_pool_wait_secs(Some("abc")).is_err());
+    }
+
+    #[test]
+    fn closed_pool_max_waiters_bounds() {
+        assert_eq!(
+            parse_closed_pool_max_waiters(None),
+            Ok(DEFAULT_CLOSED_POOL_MAX_WAITERS)
+        );
+        assert_eq!(parse_closed_pool_max_waiters(Some("1")), Ok(1));
+        assert_eq!(parse_closed_pool_max_waiters(Some("100")), Ok(100));
+        assert!(parse_closed_pool_max_waiters(Some("0")).is_err());
+        assert!(parse_closed_pool_max_waiters(Some("-5")).is_err());
+        assert!(parse_closed_pool_max_waiters(Some("nope")).is_err());
     }
 }

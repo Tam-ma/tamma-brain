@@ -19756,3 +19756,7 @@ mod real_by_run_id;
 // A flow version taken back while its runs are open (real_cell_disputes).
 #[path = "elsa_cells/real_way_back.rs"]
 mod real_way_back;
+
+// Waiting for an intentionally closed cell pool during a cell move.
+#[path = "elsa_cells/closed_pool_wait.rs"]
+mod closed_pool_wait;

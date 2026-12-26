@@ -13,6 +13,7 @@ use axum::{
 use tamma_brain_core::engine::Advanced;
 use tamma_brain_core::{
     auth::seat_key,
+    cells::PoolNeed,
     limits::Signal,
     store::{bookmark_tag, PositionWrite, RunPosition},
     store::{AuditEvent, AuditKind, IdemKey, IdemOutcome, Op},
@@ -55,20 +56,27 @@ use crate::{
 pub const ERASE_ROUTE_TIMEOUT: Duration = Duration::from_secs(20);
 
 pub fn build_router(state: AppState) -> Router {
-    let seat_api = Router::new()
-        .route("/v1/devices/register", post(register_device))
-        .route("/v1/devices/revoke", post(revoke_device))
+    let wait_timeout = Duration::from_secs(10) + state.closed_pool_wait.max_wait();
+    let pool_wait_api = Router::new()
         .route("/v1/workflows/start", post(start_run))
-        .route(WORKFLOW_CATALOG_PATH, get(workflow_catalog))
         .route("/v1/workflows/next-step", post(next_step))
         .route("/v1/workflows/respond", post(respond))
-        .route("/v1/workflows/events", post(run_events))
-        .route("/v1/workflows/evaluate", post(evaluate))
         .route("/v1/workflows/active", post(active_runs))
         .route("/v1/workflows/open", post(open_runs))
         .route("/v1/workflows/open/cancel", post(cancel_open_run))
         .route("/v1/workflows/continue", post(continue_run))
         .route("/v1/workflows/cancel", post(cancel_run))
+        .layer(DefaultBodyLimit::max(MAX_BODY_BYTES))
+        .layer(TimeoutLayer::with_status_code(
+            StatusCode::REQUEST_TIMEOUT,
+            wait_timeout,
+        ));
+    let seat_api = Router::new()
+        .route("/v1/devices/register", post(register_device))
+        .route("/v1/devices/revoke", post(revoke_device))
+        .route(WORKFLOW_CATALOG_PATH, get(workflow_catalog))
+        .route("/v1/workflows/events", post(run_events))
+        .route("/v1/workflows/evaluate", post(evaluate))
         .route("/v1/orc/decide", post(orc_decide))
         .layer(DefaultBodyLimit::max(MAX_BODY_BYTES));
     // Account deletion waits for every Elsa cell (with `seat_busy` retries),
@@ -143,6 +151,7 @@ pub fn build_router(state: AppState) -> Router {
             StatusCode::REQUEST_TIMEOUT,
             Duration::from_secs(10),
         ))
+        .merge(pool_wait_api)
         .merge(github_api)
         .merge(long_poll)
         .merge(erase_api)
@@ -759,7 +768,7 @@ async fn start_run(
     headers: HeaderMap,
     WireJson(mut req): WireJson<StartRunRequest>,
 ) -> Result<Response, ApiError> {
-    let now = st.now();
+    let mut now = st.now();
     let seat = ctx.seat_key();
     negotiate(&headers, &mut req)?;
     // Before any replay, limit or count.
@@ -797,6 +806,36 @@ async fn start_run(
                     .into())
                 }
                 IdemOutcome::Miss => Some((key, fp)),
+            }
+        }
+        None => None,
+    };
+    if let Err(e) = st.wait_for_pool(ctx.pool, PoolNeed::Active).await {
+        cell_failure(&st, &e);
+        return Err(e.into());
+    }
+    now = st.now();
+    // Serialize concurrent callers with the same client_request_id (e.g. a
+    // retry sent while the first waited for a closed pool) so the first runs
+    // and caches its answer and the second replays it from the 15-minute
+    // idempotency store without starting a second run on the cell.
+    let _inflight = match idem {
+        Some((key, fp)) => {
+            let guard = st.inflight.lock(key).await;
+            now = st.now();
+            match st.idem.lookup(&key, &fp, now) {
+                IdemOutcome::Hit(body) => {
+                    st.metrics.idempotent_replay();
+                    return Ok(json_bytes(body, true));
+                }
+                IdemOutcome::Unavailable => return Err(store_unavailable().into()),
+                IdemOutcome::Conflict => {
+                    return Err(CoreError::Conflict(
+                        "client_request_id reused with a different request",
+                    )
+                    .into())
+                }
+                IdemOutcome::Miss => Some(guard),
             }
         }
         None => None,
@@ -981,7 +1020,7 @@ async fn next_step(
     headers: HeaderMap,
     WireJson(req): WireJson<NextStepRequest>,
 ) -> Result<Response, ApiError> {
-    let now = st.now();
+    let mut now = st.now();
     let declared = declared_capabilities(&headers)?;
     let seat = seat_key(&ctx.tenant_id, &ctx.seat_id);
     // The seal and the seat binding are checked before anything is read;
@@ -1041,6 +1080,37 @@ async fn next_step(
     {
         // The step was answered. If that, or a later step, ended the run,
         // this receipt gets the ending; a run still alive moved on.
+        if let Some(ended) = recorded_ending(&st, &claims)? {
+            return Ok(ended);
+        }
+        signal(&st, &seat, Signal::OutOfOrder, now)?;
+        return Err(CoreError::StaleStep.into());
+    }
+    if let Err(e) = st.wait_for_pool(claims.pool, PoolNeed::Reachable).await {
+        cell_failure(&st, &e);
+        return Err(e.into());
+    }
+    let _inflight = st.inflight.lock(key).await;
+    now = st.now();
+    st.backend.require_not_replaced(&claims)?;
+    match st.idem.lookup(&key, &fp, now) {
+        IdemOutcome::Hit(body) => {
+            st.metrics.idempotent_replay();
+            return deliver(body, true, &workflow_id, &declared);
+        }
+        IdemOutcome::Unavailable => return Err(store_unavailable().into()),
+        IdemOutcome::Conflict => {
+            signal(&st, &seat, Signal::OutOfOrder, now)?;
+            return Err(CoreError::Conflict(tamma_brain_core::error::DIFFERENT_RECEIPT).into());
+        }
+        IdemOutcome::Miss => {}
+    }
+    if st
+        .idem
+        .high_water(&key.scope, now)
+        .map_err(|_| ApiError::from(store_unavailable()))?
+        .is_some_and(|h| h >= req.step_seq)
+    {
         if let Some(ended) = recorded_ending(&st, &claims)? {
             return Ok(ended);
         }
@@ -1110,7 +1180,7 @@ async fn respond(
     headers: HeaderMap,
     WireJson(req): WireJson<RespondRequest>,
 ) -> Result<Response, ApiError> {
-    let now = st.now();
+    let mut now = st.now();
     let declared = declared_capabilities(&headers)?;
     let seat = seat_key(&ctx.tenant_id, &ctx.seat_id);
     let fp = sha256(&[&encode(&req)?]);
@@ -1232,6 +1302,75 @@ async fn respond(
     {
         // A resume of a run that has ended gets its ending; one of a run
         // still alive past this step moved on.
+        if req.resume_state.is_some() {
+            if let Some(ended) = recorded_ending(&st, &claims)? {
+                return Ok(ended);
+            }
+        }
+        signal(&st, &seat, Signal::OutOfOrder, now)?;
+        return Err(CoreError::StaleStep.into());
+    }
+    if let Err(e) = st.wait_for_pool(claims.pool, PoolNeed::Reachable).await {
+        cell_failure(&st, &e);
+        return Err(e.into());
+    }
+    // Serialize concurrent answers (not read-only resumes) for this wait so a
+    // retry sent while the first waited for a closed pool replays from the
+    // idempotency store instead of calling the cell twice.
+    let _inflight = if req.resume_state.is_none() {
+        Some(st.inflight.lock(key).await)
+    } else {
+        None
+    };
+    now = st.now();
+    st.backend.require_not_replaced(&claims)?;
+    if let Some(cid_key) = cid_idem {
+        match st.idem.lookup(&cid_key, &fp, now) {
+            IdemOutcome::Hit(body) => {
+                st.metrics.idempotent_replay();
+                return deliver(body, true, &workflow_id, &declared);
+            }
+            IdemOutcome::Unavailable => return Err(store_unavailable().into()),
+            IdemOutcome::Conflict => {
+                cid_conflict = true;
+            }
+            IdemOutcome::Miss => {}
+        }
+    }
+    match st.idem.lookup(&key, &fp, now) {
+        IdemOutcome::Hit(body) => {
+            st.metrics.idempotent_replay();
+            return deliver(body, true, &workflow_id, &declared);
+        }
+        IdemOutcome::Unavailable => return Err(store_unavailable().into()),
+        IdemOutcome::Conflict => {
+            wait_conflict = true;
+        }
+        IdemOutcome::Miss => {}
+    }
+    if cid_conflict {
+        return Err(
+            CoreError::Conflict("client_request_id reused with a different request").into(),
+        );
+    }
+    if wait_conflict {
+        if req.resume_state.is_some() {
+            if let Some(ended) = recorded_ending(&st, &claims)? {
+                return Ok(ended);
+            }
+        }
+        signal(&st, &seat, Signal::OutOfOrder, now)?;
+        return Err(CoreError::Conflict(
+            "a different response was already submitted for this wait",
+        )
+        .into());
+    }
+    if st
+        .idem
+        .high_water(&key.scope, now)
+        .map_err(|_| ApiError::from(store_unavailable()))?
+        .is_some_and(|h| h >= step_seq)
+    {
         if req.resume_state.is_some() {
             if let Some(ended) = recorded_ending(&st, &claims)? {
                 return Ok(ended);
@@ -1396,8 +1535,12 @@ async fn active_runs(
     headers: HeaderMap,
     WireJson(req): WireJson<ActiveRunsRequest>,
 ) -> Result<Response, ApiError> {
-    let now = st.now();
     let declared = declared_capabilities(&headers)?;
+    if let Err(e) = st.wait_for_pool(ctx.pool, PoolNeed::Reachable).await {
+        cell_failure(&st, &e);
+        return Err(e.into());
+    }
+    let now = st.now();
     let resp = st
         .backend
         .active(&ctx, &req, &declared, now, &st.metrics)
@@ -1418,6 +1561,10 @@ async fn open_runs(
             return Err(CoreError::BadRequest("invalid after".into()).into());
         }
     }
+    if let Err(e) = st.wait_for_pool(ctx.pool, PoolNeed::Reachable).await {
+        cell_failure(&st, &e);
+        return Err(e.into());
+    }
     let resp = st
         .backend
         .open_runs(&ctx, req.after, st.now(), &st.metrics)
@@ -1433,9 +1580,13 @@ async fn cancel_open_run(
     Authed(ctx): Authed,
     WireJson(req): WireJson<CancelOpenRunRequest>,
 ) -> Result<Response, ApiError> {
-    let now = st.now();
     let run_id = uuid::Uuid::parse_str(&req.run_id)
         .map_err(|_| CoreError::BadRequest("invalid run_id".into()))?;
+    if let Err(e) = st.wait_for_pool(ctx.pool, PoolNeed::Reachable).await {
+        cell_failure(&st, &e);
+        return Err(e.into());
+    }
+    let now = st.now();
     let resp = st
         .backend
         .cancel_open_run(&ctx, run_id, now)
@@ -1464,10 +1615,14 @@ async fn continue_run(
     headers: HeaderMap,
     WireJson(req): WireJson<ContinueRunRequest>,
 ) -> Result<Response, ApiError> {
-    let now = st.now();
     let declared = declared_capabilities(&headers)?;
     let run_id = uuid::Uuid::parse_str(&req.run_id)
         .map_err(|_| CoreError::BadRequest("invalid run_id".into()))?;
+    if let Err(e) = st.wait_for_pool(ctx.pool, PoolNeed::Reachable).await {
+        cell_failure(&st, &e);
+        return Err(e.into());
+    }
+    let now = st.now();
     if let Err(ms) = st.continue_limiter.check(&ctx.seat_key(), now) {
         st.metrics.rate_limited();
         return Err(ApiError::rate_limited(ms));
@@ -1498,7 +1653,7 @@ async fn cancel_run(
     Authed(ctx): Authed,
     WireJson(req): WireJson<CancelRunRequest>,
 ) -> Result<Response, ApiError> {
-    let now = st.now();
+    let mut now = st.now();
     let seat = ctx.seat_key();
     // A suspended run's token may be past its step expiry; it stays
     // cancellable for the run's whole time limit.
@@ -1518,6 +1673,12 @@ async fn cancel_run(
                 return Err(e.into());
             }
         };
+    st.backend.require_not_replaced(&claims)?;
+    if let Err(e) = st.wait_for_pool(claims.pool, PoolNeed::Reachable).await {
+        cell_failure(&st, &e);
+        return Err(e.into());
+    }
+    now = st.now();
     st.backend.require_not_replaced(&claims)?;
     let run_id = claims.run_id.to_string();
     let step_seq = claims.step_seq;

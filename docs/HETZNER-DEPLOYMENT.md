@@ -97,6 +97,8 @@ The production deploy alone makes, sets and rotates the key (`deploy/hetzner/flo
 
 To move to a newer image, set the SaaS variable, run the deploy and check that pool. Then do the same for Desktop. To go back, set the tag that ran before and deploy again. A pool answers `503` with a retry for the seconds its cells take to restart.
 
+While a pool is closed on purpose for a cell move (every cell in the pool marked `offline`, or `draining`/`offline` for new `start` calls), the gateway holds `start`, `next-step`, `respond`, `continue`, `cancel`, `/active`, and `/open` requests for that pool for up to `TAMMA_BRAIN_CLOSED_POOL_WAIT_SECS` (default `45`, `0` disables, allowed `0`–`50`) until a usable cell is back, instead of answering `503` immediately so released Desktops (whose short retry loop gives up after ~10 s) do not fail in-flight cycles. Concurrent held requests are capped by `TAMMA_BRAIN_CLOSED_POOL_MAX_WAITERS` (default `256`); requests above the cap, waits that reach the deadline, unhealthy or crashed cells (still `active`), and waits interrupted by gateway shutdown receive the usual `503 CELL.UNAVAILABLE` (`Retry-After: 5`), and the other pool is unaffected.
+
 #### Moving the cells to engine 22 (`sha-b1bd00b`): done
 
 **Done on 2026-12-24, both pools, SaaS first, with the gateway at `28c5aaf`.** No run was open at the move, and there were no problems. Both pools moved on to engine 23 (`sha-4f6b6f9`) later the same day, the section below. The steps stay here as they were run, for the effects on runs and for a rollback to `sha-bb8d481`. From the engine 23 cells, go back to `sha-b1bd00b` first (the section below): CI checks no rollback from `4f6b6f9` straight to `bb8d481`.
