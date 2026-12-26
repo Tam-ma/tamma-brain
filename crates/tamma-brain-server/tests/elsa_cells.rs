@@ -19768,3 +19768,7 @@ mod real_way_back;
 // desktop-debug `retry` passing an exact direction document hash (Tamma #918).
 #[path = "elsa_cells/direction_by_hash.rs"]
 mod direction_by_hash;
+
+// Waiting for an intentionally closed cell pool during a cell move.
+#[path = "elsa_cells/closed_pool_wait.rs"]
+mod closed_pool_wait;

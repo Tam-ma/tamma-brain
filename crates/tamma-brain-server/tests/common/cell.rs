@@ -195,6 +195,9 @@ struct Inner {
     /// The next resume (`true`) or answer (`false`) is done at once, and
     /// its reply held back until the test opens the gate.
     respond_gate: Mutex<Option<(bool, RespondGate)>>,
+    /// The next verified request (any path) runs in the cell and its reply is
+    /// held back until the test opens the gate.
+    request_gate: Mutex<Option<RespondGate>>,
     /// Requests still to hold at the rendezvous, and the barrier they meet
     /// at: each waits there until all have arrived, so they provably run
     /// at the same time.
@@ -319,6 +322,7 @@ impl MockCell {
             ended_by_cell: Mutex::new(std::collections::HashSet::new()),
             respond_reply_delay_ms: AtomicU64::new(0),
             respond_gate: Mutex::new(None),
+            request_gate: Mutex::new(None),
             rendezvous: Mutex::new(None),
             not_delivered_body: Mutex::new(None),
             duplicate_instance_id: Mutex::new(None),
@@ -568,6 +572,14 @@ impl MockCell {
         self.hold_reply(false)
     }
 
+    /// The next request on any route executes in the cell, and its HTTP reply
+    /// is held back until the returned gate is opened.
+    pub fn hold_next_request(&self) -> RespondGate {
+        let gate = RespondGate::default();
+        *self.inner.request_gate.lock().expect("lock") = Some(gate.clone());
+        gate
+    }
+
     fn hold_reply(&self, resume: bool) -> RespondGate {
         let gate = RespondGate::default();
         *self.inner.respond_gate.lock().expect("lock") = Some((resume, gate.clone()));
@@ -757,8 +769,15 @@ async fn verify(State(inner): State<Arc<Inner>>, req: Request, next: Next) -> Re
         return reject(&inner, StatusCode::UNAUTHORIZED);
     }
     parts.extensions.insert(VerifiedTenant(tenant));
-    next.run(Request::from_parts(parts, Body::from(bytes)))
-        .await
+    let resp = next
+        .run(Request::from_parts(parts, Body::from(bytes)))
+        .await;
+    let gate = inner.request_gate.lock().expect("lock").take();
+    if let Some(gate) = gate {
+        gate.held.notify_one();
+        gate.opened.notified().await;
+    }
+    resp
 }
 
 /// Record a verified, typed request; returns an injected failure if armed.
