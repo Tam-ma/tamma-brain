@@ -2931,20 +2931,64 @@ pub struct StepReceipt {
         skip_serializing_if = "Option::is_none"
     )]
     pub filed_issue: Option<FiledIssue>,
-    /// The receipt had a `settle`. The gateway does not pass it on, and logs
-    /// that it left it out; nothing of its value is kept.
-    #[serde(
-        rename = "settle",
-        default,
-        deserialize_with = "is_there",
-        skip_serializing
-    )]
+    /// Names of the receipt's fields the gateway does not know. It does not
+    /// pass them on, and logs the names; nothing of their values is kept.
+    #[serde(flatten, skip_serializing)]
     #[schemars(skip)]
-    pub settle_left_out: bool,
+    pub left_out: LeftOutFields,
 }
 
-fn is_there<'de, D: serde::Deserializer<'de>>(d: D) -> Result<bool, D::Error> {
-    Ok(Option::<serde::de::IgnoredAny>::deserialize(d)?.is_some())
+/// The names of fields that were not read ([`StepReceipt::left_out`]): at most
+/// [`LeftOutFields::MAX`], and `(other)` for one that is not a plain field name,
+/// since a name comes from the client and goes to the log.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct LeftOutFields(std::collections::BTreeSet<String>);
+
+impl LeftOutFields {
+    pub const MAX: usize = 16;
+    const MAX_NAME: usize = 40;
+
+    pub fn names(&self) -> impl Iterator<Item = &str> {
+        self.0.iter().map(String::as_str)
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    fn add(&mut self, name: &str) {
+        let plain = (1..=Self::MAX_NAME).contains(&name.len())
+            && name
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_');
+        if self.0.len() < Self::MAX {
+            self.0
+                .insert(if plain { name } else { "(other)" }.to_owned());
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for LeftOutFields {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        struct Names;
+        impl<'de> serde::de::Visitor<'de> for Names {
+            type Value = LeftOutFields;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("fields")
+            }
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                mut map: A,
+            ) -> Result<LeftOutFields, A::Error> {
+                let mut names = LeftOutFields::default();
+                while let Some((name, _)) = map.next_entry::<String, serde::de::IgnoredAny>()? {
+                    names.add(&name);
+                }
+                Ok(names)
+            }
+        }
+        d.deserialize_map(Names)
+    }
 }
 
 /// The issue of a `file_issue` step ([`StepReceipt::filed_issue`]).

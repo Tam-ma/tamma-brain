@@ -1319,10 +1319,11 @@ async fn next_step(
         signal(&st, &seat, Signal::OutOfOrder, now)?;
         return Err(CoreError::StaleStep.into());
     }
-    if req.receipt.settle_left_out {
+    if !req.receipt.left_out.is_empty() {
         tracing::warn!(
             step_seq = req.step_seq,
-            "a receipt's settle is not passed on; left out"
+            fields = req.receipt.left_out.names().collect::<Vec<_>>().join(","),
+            "a receipt has fields the gateway does not know; left out"
         );
     }
     let need = claims

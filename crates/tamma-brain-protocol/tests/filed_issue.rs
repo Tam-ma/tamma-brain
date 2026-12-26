@@ -2,7 +2,7 @@
 //! cell could not use is as if it was not there, never an error.
 
 use serde_json::{json, Value};
-use tamma_brain_protocol::StepReceipt;
+use tamma_brain_protocol::{LeftOutFields, StepReceipt};
 
 fn sent(filed_issue: Value) -> Value {
     let r: StepReceipt = serde_json::from_value(json!({"status": "succeeded",
@@ -61,19 +61,33 @@ fn a_value_the_cell_could_not_use_counts_as_missing() {
 }
 
 #[test]
-fn a_settle_is_noticed_and_not_sent_on() {
-    let read = |settle: Value| -> StepReceipt {
-        serde_json::from_value(json!({"status": "succeeded", "settle": settle})).expect("parses")
-    };
-    for value in [
-        json!({"decision": "revise", "reason": "words"}),
-        json!([]),
-        json!(1),
-    ] {
-        let r = read(value);
-        assert!(r.settle_left_out);
-        let out = serde_json::to_string(&r).expect("ser");
-        assert!(!out.contains("settle") && !out.contains("words"), "{out}");
+fn unknown_fields_are_named_and_not_sent_on() {
+    let read = |v: Value| -> StepReceipt { serde_json::from_value(v).expect("parses") };
+    let r = read(json!({"status": "succeeded", "notes": "kept",
+        "settle": {"decision": "revise", "reason": "words"}, "new_list": ["words"],
+        "new_nothing": null, "Some words of a person": 1, ("x".repeat(41)): "words"}));
+    assert_eq!(
+        r.left_out.names().collect::<Vec<_>>(),
+        ["(other)", "new_list", "new_nothing", "settle"]
+    );
+    assert_eq!(
+        serde_json::to_value(&r).expect("ser"),
+        serde_json::to_value(read(json!({"status": "succeeded", "notes": "kept"}))).expect("ser")
+    );
+    assert!(!format!("{r:?}").contains("words"));
+}
+
+#[test]
+fn a_known_receipt_has_nothing_left_out_and_many_names_are_cut() {
+    let known: StepReceipt = serde_json::from_value(json!({"status": "succeeded",
+        "action_outcome": "done", "filed_issue": 1}))
+    .expect("parses");
+    assert!(known.left_out.is_empty());
+
+    let mut many = json!({"status": "succeeded"});
+    for i in 0..100 {
+        many[format!("new_{i}")] = json!(i);
     }
-    assert!(!read(json!(null)).settle_left_out);
+    let many: StepReceipt = serde_json::from_value(many).expect("parses");
+    assert_eq!(many.left_out.names().count(), LeftOutFields::MAX);
 }

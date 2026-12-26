@@ -56,6 +56,7 @@ fn with_fields(code: &str) -> Value {
                                          "tool_sha256": TOOL_CANARY}], "measured_seq": 11, "evidence_sha256": E,
         "allowed_outcomes": [code]});
     r["settle"] = json!({"decision": CANARY, "reason": CANARY});
+    r[BAD_CANARY] = json!(CANARY);
     r
 }
 
@@ -227,8 +228,8 @@ fn refusal_fields_never_reach_the_log() {
         "a list left out is logged"
     );
     assert!(
-        raw.contains("a receipt's settle is not passed on"),
-        "a settle left out is logged"
+        raw.contains("(other),settle"),
+        "fields left out are logged by name"
     );
     assert!(
         !raw.contains(BAD_CANARY),
