@@ -693,7 +693,7 @@ def cmd_verify_timer(gateway_url: str, key_dir: Path, state_path: Path, stop_con
     exp_ev = exp_events[0]
     fin_ev = fin_events[0]
     if exp_ev.get("wait_id") != tr["wait_id"]:
-        raise RuntimeError(f"[after-move] timer_run expiry wait_id mismatch: got {exp_ev.get('wait_id')!r}")
+        raise RuntimeError("[after-move] timer_run expiry wait_id mismatch")
     if not isinstance(exp_ev.get("at_ms"), int) or exp_ev["at_ms"] < stop_confirmed_ms:
         raise RuntimeError(
             f"[after-move] timer_run expiry at_ms={exp_ev.get('at_ms')!r} < stop_confirmed_ms={stop_confirmed_ms}"
@@ -746,7 +746,7 @@ def cmd_verify_finished_cell(gateway_url: str, key_dir: Path, state_path: Path) 
     )
     assert_ok("[after-move] finished_run /events (upgraded cell)", st, body)
     if body.get("run_id") != fin["run_id"]:
-        raise RuntimeError(f"[after-move] finished_run /events run_id mismatch: got {body.get('run_id')!r}")
+        raise RuntimeError("[after-move] finished_run /events run_id mismatch")
     if body.get("events") != fin["pre_move_events"]:
         raise RuntimeError("[after-move] finished_run /events on upgraded cell differed from pre-move events")
     print(">>> [after-move] finished_run /events on upgraded cell: exact same instance & complete ending ledger")

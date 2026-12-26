@@ -1384,8 +1384,7 @@ def cmd_verify_after_move(
             )
         if entry.get("workflow_id") != s["workflow_id"]:
             raise RuntimeError(
-                f"[after-move:{pool}] sampled run {s['index']} workflow_id={entry.get('workflow_id')!r}, "
-                f"want {s['workflow_id']!r}"
+                f"[after-move:{pool}] sampled run {s['index']} workflow_id mismatch"
             )
         st, _, cbody = client.request(
             "POST",
@@ -1397,7 +1396,7 @@ def cmd_verify_after_move(
         driver.assert_ok(f"[after-move:{pool}] /v1/workflows/open/cancel sample {s['index']}", st, cbody)
         if cbody.get("outcome") != "cancelled":
             raise RuntimeError(
-                f"[after-move:{pool}] /open/cancel sample {s['index']} got outcome={cbody.get('outcome')!r}"
+                f"[after-move:{pool}] /open/cancel sample {s['index']} returned unexpected outcome"
             )
 
     # Confirm the 5 cancelled samples are now Finished/Cancelled with 0 bookmarks in Postgres,
@@ -1418,7 +1417,10 @@ def cmd_verify_after_move(
     """
     pc = json.loads(run_psql(proj, work_dir, repo_root, pool, post_cancel_sql))
     if pc["cancelled_finished"] != len(samples) or pc["cancelled_bookmarks"] != 0:
-        raise RuntimeError(f"[after-move:{pool}] post-cancel DB state unexpected: {pc}")
+        raise RuntimeError(
+            f"[after-move:{pool}] post-cancel DB counts mismatch "
+            f"(finished={pc['cancelled_finished']}/{len(samples)}, bookmarks={pc['cancelled_bookmarks']})"
+        )
 
     fetch_and_verify_open_directive_bookmarks(
         proj,
@@ -1983,6 +1985,62 @@ def cmd_self_test(repo_root: Path, relay_bin: str | None = None) -> None:
         raise AssertionError("expected missing original run_id in /active to fail")
     except RuntimeError:
         pass
+
+    # 7b) Q12: driver.py (696, 749) and seed.py (1387) failure messages use fixed text, never actual values.
+    class _FakeClient:
+        def __init__(self, responses: list[tuple[int, dict[str, Any]]]) -> None:
+            self._responses = list(responses)
+
+        def request(self, *_args: Any, **_kwargs: Any) -> tuple[int, dict[str, Any], dict[str, Any]]:
+            st, body = self._responses.pop(0)
+            return st, {}, body
+
+    with tempfile.TemporaryDirectory(prefix="rehearsal-q12-") as q12_tmp:
+        st_path = Path(q12_tmp) / "runs.json"
+        st_path.write_text(
+            json.dumps(
+                {
+                    "timer_run": {"run_token": "tok-t", "wait_id": "expected-wait-id"},
+                    "finished_run": {
+                        "run_id": "expected-run-id",
+                        "ending_run_token": "tok-f",
+                        "pre_move_events": [],
+                    },
+                }
+            ),
+            encoding="utf-8",
+        )
+        fake_timer = _FakeClient(
+            [
+                (
+                    200,
+                    {
+                        "events": [
+                            {"kind": "run.human_wait_expired", "wait_id": "SECRET_WAIT_ID_Q12", "at_ms": 2000},
+                            {"kind": "run.finished", "outcome": "halted", "reason_code": "wait_expired", "at_ms": 2001},
+                        ]
+                    },
+                )
+            ]
+        )
+        with mock.patch.object(driver, "build_clients", return_value={"desktop": fake_timer}):
+            try:
+                driver.cmd_verify_timer("http://127.0.0.1:1", Path(q12_tmp), st_path, 1000)
+                raise AssertionError("expected wait_id mismatch to fail")
+            except RuntimeError as exc:
+                assert "SECRET_WAIT_ID_Q12" not in str(exc), f"driver.py:696 leaked wait_id: {exc!r}"
+
+        fake_fin = _FakeClient([(200, {"run_id": "SECRET_RUN_ID_Q12", "events": []})])
+        with mock.patch.object(driver, "build_clients", return_value={"desktop": fake_fin}):
+            try:
+                driver.cmd_verify_finished_cell("http://127.0.0.1:1", Path(q12_tmp), st_path)
+                raise AssertionError("expected run_id mismatch to fail")
+            except RuntimeError as exc:
+                assert "SECRET_RUN_ID_Q12" not in str(exc), f"driver.py:749 leaked run_id: {exc!r}"
+
+    seed_prod_src = Path(__file__).read_text(encoding="utf-8").split("def cmd_self_test", 1)[0]
+    assert "workflow_id={entry.get('workflow_id')!r}" not in seed_prod_src, "seed.py:1387 prints actual workflow_id"
+    assert "got outcome={cbody.get('outcome')!r}" not in seed_prod_src, "seed.py prints actual cancel outcome"
 
     # 8) If relay binary provided, test full store build + verification locally!
     if relay_bin:
