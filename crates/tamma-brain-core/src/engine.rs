@@ -2893,17 +2893,9 @@ pub fn score_gate(r: &StepReceipt, v2: bool) -> (f32, Vec<Finding>) {
             "Test results were not reported.",
         )),
     }
-    let lint_absent = r
-        .checks_absent
-        .contains(&tamma_brain_protocol::AbsentCheck::Lint);
     match r.lint_passed {
-        Some(true) if !lint_absent => s += 0.2,
-        Some(true) => f.push(finding(
-            "lint_contradictory",
-            "Lint was reported both passed and absent.",
-        )),
+        Some(true) => s += 0.2,
         Some(false) => f.push(finding("lint_failing", "Lint is failing.")),
-        None if lint_absent => {}
         None => f.push(finding(
             "lint_not_reported",
             "Lint results were not reported.",

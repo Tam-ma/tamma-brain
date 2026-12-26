@@ -1578,6 +1578,7 @@ pub struct StepExtras {
     /// for and accept in [`StepReceipt::checks_absent`] for a check the
     /// project does not define. Left out when empty.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[schemars(length(max = 16))]
     pub accepts_checks_absent: Vec<AbsentCheck>,
 }
 
@@ -2074,12 +2075,34 @@ pub const MAX_CHECKS_ABSENT: usize = 16;
 /// A check among `build`, `lint`, `typecheck` — a check the project does not
 /// define. A check that is defined but whose command is missing or cannot run
 /// is failed, or a missing tool; it is not absent.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+///
+/// Read only from a JSON string: a derived reader would also take an
+/// object such as `{"lint": null}`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum AbsentCheck {
     Build,
     Lint,
     Typecheck,
+}
+
+impl<'de> Deserialize<'de> for AbsentCheck {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        const NAMES: &[&str] = &["build", "lint", "typecheck"];
+        struct Name;
+        impl serde::de::Visitor<'_> for Name {
+            type Value = AbsentCheck;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                f.write_str("an absent check name string")
+            }
+
+            fn visit_str<E: serde::de::Error>(self, s: &str) -> Result<Self::Value, E> {
+                AbsentCheck::from_check_name(s).ok_or_else(|| E::unknown_variant(s, NAMES))
+            }
+        }
+        d.deserialize_str(Name)
+    }
 }
 
 impl AbsentCheck {
@@ -2124,7 +2147,13 @@ pub fn checks_absent_review_note(absent: &[AbsentCheck]) -> Option<String> {
 fn absent_checks_or_null<'de, D: serde::Deserializer<'de>>(
     d: D,
 ) -> Result<Vec<AbsentCheck>, D::Error> {
-    Ok(Option::<Vec<AbsentCheck>>::deserialize(d)?.unwrap_or_default())
+    let list = Option::<Vec<AbsentCheck>>::deserialize(d)?.unwrap_or_default();
+    if list.len() > MAX_CHECKS_ABSENT {
+        return Err(serde::de::Error::custom(format!(
+            "checks_absent has more than {MAX_CHECKS_ABSENT} items"
+        )));
+    }
+    Ok(list)
 }
 
 /// The cell's code for a client body whose `receipt` the typed parse
@@ -2240,15 +2269,18 @@ pub fn malformed_receipt_code(body: &[u8]) -> Option<&'static str> {
     {
         return Some(CELL_ERROR_INVALID_REPORT);
     }
-    if let Some(absent) = receipt.get("checks_absent").and_then(Value::as_array) {
-        let readable = absent.iter().all(|v| v.is_string() || v.is_null());
-        if readable
-            && (absent.len() > MAX_CHECKS_ABSENT
-                || absent.iter().any(|v| {
-                    v.is_null()
-                        || not_one_of(v, |x| serde_json::from_value::<AbsentCheck>(x).is_ok())
-                }))
-        {
+    if let Some(absent) = receipt.get("checks_absent") {
+        let invalid = match absent {
+            Value::Null => false,
+            Value::Array(items) => {
+                items.len() > MAX_CHECKS_ABSENT
+                    || items
+                        .iter()
+                        .any(|v| v.as_str().and_then(AbsentCheck::from_check_name).is_none())
+            }
+            _ => true,
+        };
+        if invalid {
             return Some(CELL_ERROR_INVALID_CHECKS_ABSENT);
         }
     }
@@ -2879,7 +2911,7 @@ pub struct StepReceipt {
         deserialize_with = "absent_checks_or_null",
         skip_serializing_if = "Vec::is_empty"
     )]
-    #[schemars(with = "Vec<AbsentCheck>")]
+    #[schemars(with = "Option<Vec<AbsentCheck>>", length(max = 16))]
     pub checks_absent: Vec<AbsentCheck>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub review_approved: Option<bool>,

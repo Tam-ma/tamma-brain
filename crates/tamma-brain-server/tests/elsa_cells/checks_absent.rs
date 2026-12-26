@@ -109,7 +109,9 @@ async fn checks_absent_forwards_to_cell_unchanged_and_rejects_invalid_values() {
     let cur = Cursor::from_start(&start);
     let before_calls = t.desktop[0].hit_count();
 
-    // Invalid values return 400 with invalid_checks_absent without contacting the cell.
+    // Invalid values and wrong shapes return 400 with invalid_checks_absent on next-step and evaluate.
+    let sixteen = Value::Array(vec![json!("lint"); 16]);
+    let seventeen = Value::Array(vec![json!("lint"); 17]);
     for bad in [
         json!(["tests"]),
         json!(["test"]),
@@ -118,20 +120,56 @@ async fn checks_absent_forwards_to_cell_unchanged_and_rejects_invalid_values() {
         json!([""]),
         json!(["Lint"]),
         json!([null]),
+        json!("lint"),
+        json!({}),
+        json!([1]),
+        json!([{"lint": null}]),
+        seventeen,
     ] {
         let mut r = receipt(&["plan"]);
         r["checks_absent"] = bad.clone();
         let resp = owner
-            .next(&cur.run_token, cur.step_seq, &cur.stage, r)
+            .next(&cur.run_token, cur.step_seq, &cur.stage, r.clone())
             .await;
-        assert_eq!(resp.status, StatusCode::BAD_REQUEST, "{bad}: {}", resp.body);
+        assert_eq!(
+            resp.status,
+            StatusCode::BAD_REQUEST,
+            "next {bad}: {}",
+            resp.body
+        );
         assert!(
             resp.body["message"]
                 .as_str()
                 .unwrap_or_default()
                 .contains("invalid_checks_absent"),
-            "{bad}: {}",
+            "next {bad}: {}",
             resp.body
+        );
+
+        let eval = owner
+            .post(
+                "/v1/workflows/evaluate",
+                json!({
+                    "run_token": cur.run_token,
+                    "kind": "gate",
+                    "autonomy": "guided",
+                    "receipt": r
+                }),
+            )
+            .await;
+        assert_eq!(
+            eval.status,
+            StatusCode::BAD_REQUEST,
+            "eval {bad}: {}",
+            eval.body
+        );
+        assert!(
+            eval.body["message"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("invalid_checks_absent"),
+            "eval {bad}: {}",
+            eval.body
         );
     }
     assert_eq!(
@@ -140,34 +178,53 @@ async fn checks_absent_forwards_to_cell_unchanged_and_rejects_invalid_values() {
         "invalid checks_absent must not reach the cell"
     );
 
-    // Valid checks_absent (including duplicates) forwards unchanged to the cell.
+    // 16 entries and null pass validation on evaluate too.
+    for ok_val in [Value::Null, sixteen.clone()] {
+        let mut r = receipt(&["plan"]);
+        r["checks_absent"] = ok_val.clone();
+        let eval = owner
+            .post(
+                "/v1/workflows/evaluate",
+                json!({
+                    "run_token": cur.run_token,
+                    "kind": "gate",
+                    "autonomy": "guided",
+                    "receipt": r
+                }),
+            )
+            .await;
+        assert_eq!(eval.status, StatusCode::OK, "eval {ok_val}: {}", eval.body);
+    }
+
+    // Valid checks_absent (including duplicates up to 16) forwards unchanged to the cell.
     let mut good = receipt(&["plan"]);
-    good["checks_absent"] = json!(["build", "lint", "lint"]);
+    good["checks_absent"] = sixteen.clone();
     let resp = owner
         .next(&cur.run_token, cur.step_seq, &cur.stage, good)
         .await;
     assert_eq!(resp.status, StatusCode::OK, "{}", resp.body);
     let forwarded = t.desktop[0].hits().pop().expect("forwarded call");
     assert_eq!(
-        forwarded.body["receipt"]["checks_absent"],
-        json!(["build", "lint", "lint"]),
+        forwarded.body["receipt"]["checks_absent"], sixteen,
         "{}",
         forwarded.body
     );
 
-    // Older cell compatibility: empty or omitted checks_absent sends no checks_absent key.
-    let start2 = owner.start_v2("single-issue-cycle").await;
-    let cur2 = Cursor::from_start(&start2);
-    let mut empty = receipt(&["plan"]);
-    empty["checks_absent"] = json!([]);
-    let resp2 = owner
-        .next(&cur2.run_token, cur2.step_seq, &cur2.stage, empty)
-        .await;
-    assert_eq!(resp2.status, StatusCode::OK, "{}", resp2.body);
-    let forwarded2 = t.desktop[0].hits().pop().expect("forwarded call");
-    assert!(
-        forwarded2.body["receipt"].get("checks_absent").is_none(),
-        "{}",
-        forwarded2.body
-    );
+    // Older cell compatibility: empty or null checks_absent sends no checks_absent key.
+    for empty_val in [json!([]), Value::Null] {
+        let start2 = owner.start_v2("single-issue-cycle").await;
+        let cur2 = Cursor::from_start(&start2);
+        let mut empty = receipt(&["plan"]);
+        empty["checks_absent"] = empty_val.clone();
+        let resp2 = owner
+            .next(&cur2.run_token, cur2.step_seq, &cur2.stage, empty)
+            .await;
+        assert_eq!(resp2.status, StatusCode::OK, "{empty_val}: {}", resp2.body);
+        let forwarded2 = t.desktop[0].hits().pop().expect("forwarded call");
+        assert!(
+            forwarded2.body["receipt"].get("checks_absent").is_none(),
+            "{empty_val}: {}",
+            forwarded2.body
+        );
+    }
 }

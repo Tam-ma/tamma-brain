@@ -1110,17 +1110,20 @@ fields (`max_turns`, `timeout_ms`, `skill`, `checks`, `base_ref`,
 at most 16 ids; names the gateway does not know pass, and an empty list is
 left out) and `accepts_checks_absent` (engine 28: the names among `build`,
 `lint`, `typecheck` that this step's checks ask for and accept in a receipt's
-`checks_absent`, left out when empty).
+`checks_absent`, left out when empty; engine steps announce `build` and `lint`
+today, while `typecheck` stays a legal value of the closed set).
 It checks their bounds and passes them to the client unchanged. Optional
 fields are in the directive hash only when they are set.
 
 A receipt may carry `checks_absent` (engine 28): a list of names from `build`,
-`lint`, `typecheck` (duplicates ignored) — each a check the project does not
-define. A check that is defined but whose command is missing or cannot run is
-failed, or a missing tool; it is not absent. Any other value, `tests` included,
-is refused with `400` (`invalid_checks_absent`). The gateway passes valid lists
-to the cell unchanged and omits the key when empty; older cells ignore unknown
-receipt fields. Lite applies the same rule on its verify stages that require
+`lint`, `typecheck` (duplicates ignored, at most 16 entries, `null` treated as
+empty) — each a check the project does not define. A check that is defined but
+whose command is missing or cannot run is failed, or a missing tool; it is not
+absent. Any other value or shape, `tests` included, is refused with `400`
+(`invalid_checks_absent`) on both `next-step` and `evaluate` (`/evaluate` does
+not change scores or verdicts). The gateway passes valid lists to the cell
+unchanged and omits the key when empty; older cells ignore unknown receipt
+fields. Lite applies the same rule on its verify stages that require
 `lint_passed`, announcing `accepts_checks_absent` and never reporting an absent
 check as passed.
 

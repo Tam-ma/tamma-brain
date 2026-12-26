@@ -131,6 +131,8 @@ fn lite_refuses_invalid_checks_absent_with_400_and_keeps_step_open() {
     assert_eq!(s.register().status, 201);
 
     let (mut cur, _) = start_at_verify(&s);
+    let sixteen = Value::Array(vec![json!("lint"); 16]);
+    let seventeen = Value::Array(vec![json!("lint"); 17]);
     for bad in [
         json!(["tests"]),
         json!(["test"]),
@@ -138,32 +140,102 @@ fn lite_refuses_invalid_checks_absent_with_400_and_keeps_step_open() {
         json!(["unknown"]),
         json!([""]),
         json!([null]),
+        json!("lint"),
+        json!({}),
+        json!([1]),
+        json!([{"lint": null}]),
+        seventeen,
     ] {
-        let r = s.next(
-            &cur,
-            json!({
-                "status": "succeeded",
-                "documents": [],
-                "tests_passed": true,
-                "checks_absent": bad
-            }),
-        );
-        assert_eq!(r.status, 400, "{bad}: {}", r.body);
+        let receipt = json!({
+            "status": "succeeded",
+            "documents": [],
+            "tests_passed": true,
+            "checks_absent": bad
+        });
+        let r = s.next(&cur, receipt.clone());
+        assert_eq!(r.status, 400, "next {bad}: {}", r.body);
         assert_eq!(
             r.body["message"], "bad request: invalid_checks_absent",
-            "{bad}: {}",
+            "next {bad}: {}",
             r.body
+        );
+
+        let eval = s.post(
+            "/v1/workflows/evaluate",
+            json!({
+                "run_token": cur.run_token,
+                "kind": "gate",
+                "autonomy": "guided",
+                "receipt": receipt
+            }),
+        );
+        assert_eq!(eval.status, 400, "eval {bad}: {}", eval.body);
+        assert_eq!(
+            eval.body["message"], "bad request: invalid_checks_absent",
+            "eval {bad}: {}",
+            eval.body
         );
     }
 
-    // Step stayed open and still passes with valid checks_absent.
+    // /evaluate scores and verdicts are unchanged by checks_absent.
+    let base_eval = s.post(
+        "/v1/workflows/evaluate",
+        json!({
+            "run_token": cur.run_token,
+            "kind": "gate",
+            "autonomy": "guided",
+            "receipt": {
+                "status": "succeeded",
+                "documents": [],
+                "tests_passed": true
+            }
+        }),
+    );
+    assert_eq!(base_eval.status, 200, "{}", base_eval.body);
+    let absent_eval = s.post(
+        "/v1/workflows/evaluate",
+        json!({
+            "run_token": cur.run_token,
+            "kind": "gate",
+            "autonomy": "guided",
+            "receipt": {
+                "status": "succeeded",
+                "documents": [],
+                "tests_passed": true,
+                "checks_absent": ["lint"]
+            }
+        }),
+    );
+    assert_eq!(absent_eval.status, 200, "{}", absent_eval.body);
+    assert_eq!(absent_eval.body, base_eval.body);
+
+    // 16 entries and null pass on evaluate too.
+    for ok_val in [Value::Null, sixteen.clone()] {
+        let eval = s.post(
+            "/v1/workflows/evaluate",
+            json!({
+                "run_token": cur.run_token,
+                "kind": "gate",
+                "autonomy": "guided",
+                "receipt": {
+                    "status": "succeeded",
+                    "documents": [],
+                    "tests_passed": true,
+                    "checks_absent": ok_val
+                }
+            }),
+        );
+        assert_eq!(eval.status, 200, "{ok_val}: {}", eval.body);
+    }
+
+    // Step stayed open and still passes with 16 duplicate entries.
     let (kind, r) = cur.step(
         &s,
         json!({
             "status": "succeeded",
             "documents": [],
             "tests_passed": true,
-            "checks_absent": ["lint"]
+            "checks_absent": sixteen
         }),
     );
     assert_eq!(kind, "execute", "{}", r.body);

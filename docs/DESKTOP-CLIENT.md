@@ -77,14 +77,17 @@ These are the only reasons to change a receipt you have sent. Any other `400` is
 this.
 
 **Absent project checks (`checks_absent`, `accepts_checks_absent`).** A step whose checks ask
-for `build`, `lint`, or `typecheck` lists those names in `accepts_checks_absent` (left out when
-empty). When a project does not define one of those checks, report it in the receipt's
-`checks_absent` list (only `build`, `lint`, `typecheck`; duplicates ignored) and leave its pass
-flag out — never report it as passed. `checks_absent` is only for a check the project does not
-define. A check that is defined but whose command is missing or cannot run is failed, or a
-missing tool; it is not absent. Any other value, `tests` included, returns `400` with
-`invalid_checks_absent`. Combining `lint_passed: true` with `lint` in `checks_absent` counts as
-failed, and `lint_passed: false` still fails verification. Missing or failing tests stay strict.
+for `build` or `lint` lists those names in `accepts_checks_absent` (left out when empty;
+`typecheck` stays a legal value of the closed set though no engine step asks for it today).
+When a project does not define one of those checks, report it in the receipt's
+`checks_absent` list (only `build`, `lint`, `typecheck`; duplicates ignored, at most 16 entries,
+`null` treated as empty) and leave its pass flag out — never report it as passed.
+`checks_absent` is only for a check the project does not define. A check that is defined but
+whose command is missing or cannot run is failed, or a missing tool; it is not absent. Any
+other value or shape, `tests` included, returns `400` with `invalid_checks_absent`.
+`/evaluate` validates `checks_absent` the same way without changing scores or verdicts.
+Combining `lint_passed: true` with `lint` in `checks_absent` counts as failed, and
+`lint_passed: false` still fails verification. Missing or failing tests stay strict.
 
 **If that second receipt gets the `409` above**, an earlier try with the field or value had been taken
 before the gateway was rolled back, and its answer was lost. The body is contract, exactly:

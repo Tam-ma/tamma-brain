@@ -203,7 +203,7 @@ Before it, both pools ran `sha-4f6b6f9`. CI's cell contract job "live sha-314d8b
 |---|---|
 | #892: `approves: true` on the option that approves an action. A catalog flow's wait that an older cell opened has no mark until it is asked again. | every client |
 | #893: a commit step lists `nothing_to_do` in `accepts_action_outcomes`. A client that sends it ends the step as a failure with the reason `git_action.nothing_to_commit`, or on the flow's own route. A commit step that an older cell had already handed out announces nothing. | a client that sends it |
-| Engine 28: verify steps list `build`, `lint`, or `typecheck` in `accepts_checks_absent` and accept `checks_absent` for a check the project does not define (a defined check whose command is missing or cannot run is failed or a missing tool, not absent). Older cells ignore unknown receipt fields and emit no `accepts_checks_absent`, so they keep working unchanged. | every client |
+| Engine 28: verify steps list `build` or `lint` in `accepts_checks_absent` and accept `checks_absent` (`build`, `lint`, `typecheck`, up to 16 entries) for a check the project does not define (a defined check whose command is missing or cannot run is failed or a missing tool, not absent). Older cells ignore unknown receipt fields and emit no `accepts_checks_absent`, so they keep working unchanged. | every client |
 
 **Rollback** to `sha-4f6b6f9`, Desktop first if both pools moved. Nothing has to be ended before it because of engine 24.
 
