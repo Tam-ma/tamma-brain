@@ -110,11 +110,13 @@ fn min_desktop_version_setting_rejects_bad_values_and_allows_empty_or_xyz() {
             version(&[base, (var, "")]).is_some(),
             "expected startup success for empty {var}"
         );
-        // Valid x.y.z (starts).
-        assert!(
-            version(&[base, (var, "0.1.78")]).is_some(),
-            "expected startup success for valid {var}"
-        );
+        // Valid x.y.z (starts), including the 9-digit maximum per part.
+        for ok in ["0.1.78", "999999999.999999999.999999999"] {
+            assert!(
+                version(&[base, (var, ok)]).is_some(),
+                "expected startup success for valid {var}=`{ok}`"
+            );
+        }
         for bad in [
             "not-a-version",
             "0.1",
@@ -123,6 +125,8 @@ fn min_desktop_version_setting_rejects_bad_values_and_allows_empty_or_xyz() {
             "0.1.69+build",
             "v0.1.69",
             "01.2.3",
+            "1000000000.0.0",
+            "18446744073709551616.1.0",
         ] {
             assert_eq!(
                 version(&[base, (var, bad)]),

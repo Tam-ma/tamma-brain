@@ -4752,18 +4752,25 @@ impl ElsaCellBackend {
         self.engine.tokens().seal(&claims)
     }
 
-    /// Read-only lookup of the cell id a `continue` call is pinned to, so a
-    /// closed-pool wait can wait for that run's own cell before consuming
-    /// `continue_limiter`. Returns `None` if the run is already terminal,
-    /// unknown, or unreadable (leaving `continue_run` to handle it normally).
-    pub fn continue_pinned_cell(&self, ctx: &AuthContext, run_id: Uuid) -> Option<String> {
+    /// Read-only lookup of the sealed claims for a `continue` call from the
+    /// gateway's stored run head, so callers can inspect the pinned cell or
+    /// flow/root metadata before waiting or calling the cell. Returns `None`
+    /// if the run is already terminal, unknown, or unreadable.
+    pub fn continue_claims(&self, ctx: &AuthContext, run_id: Uuid) -> Option<RunClaims> {
         let scope = *run_id.as_bytes();
         if self.positions.terminal(&scope).ok().flatten().is_some() {
             return None;
         }
         let head = self.positions.head(&scope).ok()??;
-        let claims = self.engine.open_for_seat(ctx, &head.token).ok()?;
-        claims.cell_id
+        self.engine.open_for_seat(ctx, &head.token).ok()
+    }
+
+    /// Read-only lookup of the cell id a `continue` call is pinned to, so a
+    /// closed-pool wait can wait for that run's own cell before consuming
+    /// `continue_limiter`. Returns `None` if the run is already terminal,
+    /// unknown, or unreadable (leaving `continue_run` to handle it normally).
+    pub fn continue_pinned_cell(&self, ctx: &AuthContext, run_id: Uuid) -> Option<String> {
+        self.continue_claims(ctx, run_id).and_then(|c| c.cell_id)
     }
 
     /// The seat goes on with a run, root or child, under a new token: at the
