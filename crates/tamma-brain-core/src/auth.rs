@@ -492,9 +492,9 @@ impl DeviceRegistry for InMemoryDeviceRegistry {
             .insert(Self::key(tenant, seat, ERASED_SEAT_MARKER), ());
         count.active = 0;
         count.revoked = count.revoked.saturating_add(ids.len() as u32).max(1);
-        drop(count);
         self.erased
             .insert(skey, now_ms.saturating_add(SEAT_ERASE_GRACE_MS));
+        drop(count);
         Ok(ids.len())
     }
 
@@ -505,23 +505,31 @@ impl DeviceRegistry for InMemoryDeviceRegistry {
             .filter(|e| *e.value() <= now_ms)
             .map(|e| e.key().clone())
             .collect();
+        let mut purged = 0usize;
         for skey in &due {
             let Some((tenant, seat)) = skey.split_once('/') else {
                 continue;
             };
-            // Hold the counter entry while deleting, as `register` does.
+            // Hold the counter entry while checking deadline and deleting, as
+            // `register` and `erase_seat` do.
             let count = self.per_seat.entry(skey.clone()).or_default();
-            if self.erased.get(skey).is_some_and(|d| *d > now_ms) {
+            let Some(deadline) = self.erased.get(skey).map(|d| *d) else {
+                continue;
+            };
+            if deadline > now_ms {
                 continue; // erased again meanwhile
             }
             let prefix = Self::seat_prefix(tenant, seat);
             self.revoked.retain(|k, _| !k.starts_with(&prefix));
             self.devices.retain(|k, _| !k.starts_with(&prefix));
+            let removed = self.erased.remove_if(skey, |_, d| *d == deadline).is_some();
             drop(count);
             self.per_seat.remove_if(skey, |_, c| c.active == 0);
-            self.erased.remove(skey);
+            if removed {
+                purged += 1;
+            }
         }
-        due.len()
+        purged
     }
 
     fn seat_erased(&self, tenant: &str, seat: &str) -> bool {

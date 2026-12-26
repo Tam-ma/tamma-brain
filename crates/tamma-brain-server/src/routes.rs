@@ -1282,13 +1282,6 @@ fn child_position(st: &AppState, is_cell: bool, advanced: &Advanced, answered: u
     }
 }
 
-/// A run that ended with this answer has nothing to go on with.
-fn over(st: &AppState, scope: &[u8; 16], written: &ChildWrite) {
-    if matches!(written, ChildWrite::Clear | ChildWrite::End) {
-        let _ = st.idem.head_drop(scope);
-    }
-}
-
 /// [`crate::backend::ElsaCellBackend::note_heads`] of an answer; a run that
 /// ended with it is over.
 fn note_heads(
@@ -1467,7 +1460,6 @@ async fn next_step(
         Some(record) => record.clone(),
         None => encode(&advanced.response)?,
     };
-    let scope = key.scope;
     let own = !is_cell || advanced.stored.is_some() || note_heads(&st, &advanced.response)?;
     let position = child_position(&st, is_cell, &advanced, req.step_seq);
     let owner = tamma_brain_core::store::RunOwner {
@@ -1487,15 +1479,15 @@ async fn next_step(
             return Err(CoreError::Unauthorized("device has been revoked").into());
         }
         IdemOutcome::RootClosed => return Err(CoreError::InstanceFinished.into()),
+        IdemOutcome::Unavailable => return Err(store_unavailable().into()),
         _ if !own => {
             // The run went on elsewhere while the cell had this receipt.
             return Err(CoreError::TokenReplaced.into());
         }
-        IdemOutcome::Miss => over(&st, &scope, &position),
+        IdemOutcome::Miss => {}
         IdemOutcome::Hit(existing) => {
             return deliver(existing, true, &workflow_id, &declared, opted_in)
         }
-        IdemOutcome::Unavailable => return Err(store_unavailable().into()),
         IdemOutcome::Conflict => {
             return Err(CoreError::Conflict(tamma_brain_core::error::DIFFERENT_RECEIPT).into())
         }
@@ -1805,7 +1797,6 @@ async fn respond(
         // is the answer to every late answer, whatever it chose: nothing
         // is written under the step, where two of them would conflict.
         if advanced.stored.is_none() {
-            let scope = key.scope;
             let own = !is_cell || note_heads(&st, &advanced.response)?;
             let position = child_position(&st, is_cell, &advanced, step_seq);
             let owner = tamma_brain_core::store::RunOwner {
@@ -1825,12 +1816,12 @@ async fn respond(
                     return Err(CoreError::Unauthorized("device has been revoked").into());
                 }
                 IdemOutcome::RootClosed => return Err(CoreError::InstanceFinished.into()),
+                IdemOutcome::Unavailable => return Err(store_unavailable().into()),
                 _ if !own => return Err(CoreError::TokenReplaced.into()),
-                IdemOutcome::Miss => over(&st, &scope, &position),
+                IdemOutcome::Miss => {}
                 IdemOutcome::Hit(existing) => {
                     return deliver(existing, true, &workflow_id, &declared, opted_in)
                 }
-                IdemOutcome::Unavailable => return Err(store_unavailable().into()),
                 IdemOutcome::Conflict => {
                     return Err(CoreError::Conflict(
                         "a different response was already submitted for this wait",

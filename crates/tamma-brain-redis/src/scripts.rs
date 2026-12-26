@@ -65,20 +65,77 @@ local function index_root_open_or_closed(seat_runs, seat_open, root_keys, root_h
   end
 end
 
-local function close_root_index(seat_runs, seat_open, root_keys, root_hex, ttl)
+local function is_hex32(s)
+  return s and #s == 32 and string.match(s, '^[0-9a-f]+$') ~= nil
+end
+
+local function is_canonical_u32(s)
+  if not s or s == '' then return false end
+  if s == '0' then return true end
+  if string.match(s, '^[1-9][0-9]*$') == nil then return false end
+  local n = tonumber(s)
+  return n ~= nil and n <= 4294967295
+end
+
+local function is_valid_run_member_lua(prefix, key)
+  if not prefix or prefix == '' then return true end
+  local pfx = prefix .. ':'
+  if string.sub(key, 1, #pfx) ~= pfx then return false end
+  local rest = string.sub(key, #pfx + 1)
+  local kind, tail = string.match(rest, '^([^:]+):(.*)$')
+  if not kind then return false end
+  if kind == 'head' or kind == 'term' or kind == 'pos' or kind == 'hwm' then
+    local inner = string.match(tail, '^{(.*)}$')
+    return is_hex32(inner)
+  elseif kind == 'idem' then
+    local inner, op, seq = string.match(tail, '^{([^}]+)}:([^:]+):([^:]+)$')
+    if not is_hex32(inner) then return false end
+    if op ~= 'start' and op ~= 'next' and op ~= 'respond' and op ~= 'cancel' then
+      return false
+    end
+    return is_canonical_u32(seq)
+  end
+  return false
+end
+
+local function prune_seat_runs(seat_runs, prefix)
+  if not seat_runs or seat_runs == '' or not prefix or prefix == '' then return end
+  local rk_pfx = prefix .. ':root_keys:'
+  local sample = redis.call('SRANDMEMBER', seat_runs, 20)
+  for _, rh in ipairs(sample) do
+    local p = redis.call('PTTL', rk_pfx .. rh)
+    if p == -2 or p == 0 then
+      redis.call('SREM', seat_runs, rh)
+    end
+  end
+end
+
+local function close_root_index(seat_runs, seat_open, root_keys, root_hex, ttl, prefix)
   if not seat_runs or not root_keys or not root_hex or root_hex == '' then return end
   local cur_pttl = redis.call('PTTL', root_keys)
+  -- Absent or already expired: do nothing (never create an index on close).
+  if cur_pttl == -2 or cur_pttl == 0 then
+    return
+  end
+  -- Already closed: keep the original closing deadline.
   if cur_pttl > 0 then
-    -- Already closed: keep the original closing deadline.
     return
   end
   local members = redis.call('SMEMBERS', root_keys)
+  -- Validate every member before changing any expiry.
   for _, mk in ipairs(members) do
-    local p = redis.call('PTTL', mk)
-    if p == -2 or p == 0 then
-      redis.call('SREM', root_keys, mk)
-    elseif p == -1 or p > ttl then
-      redis.call('PEXPIRE', mk, ttl)
+    if mk ~= '__closed' and not is_valid_run_member_lua(prefix, mk) then
+      error('ERR foreign member in root_keys')
+    end
+  end
+  for _, mk in ipairs(members) do
+    if mk ~= '__closed' then
+      local p = redis.call('PTTL', mk)
+      if p == -2 or p == 0 then
+        redis.call('SREM', root_keys, mk)
+      elseif p == -1 or p > ttl then
+        redis.call('PEXPIRE', mk, ttl)
+      end
     end
   end
   if redis.call('SCARD', root_keys) == 0 then
@@ -95,6 +152,7 @@ local function close_root_index(seat_runs, seat_open, root_keys, root_hex, ttl)
       redis.call('DEL', seat_open)
     end
   end
+  prune_seat_runs(seat_runs, prefix)
   if has_open then
     redis.call('PERSIST', seat_runs)
   elseif redis.call('SCARD', seat_runs) > 0 then
@@ -207,7 +265,7 @@ if ARGV[5] == '1' then
       redis.call('SADD', KEYS[7], KEYS[4])
     end
     if ARGV[9] == '1' and is_root then
-      close_root_index(KEYS[6], KEYS[8], KEYS[7], ARGV[12], tonumber(ARGV[10]))
+      close_root_index(KEYS[6], KEYS[8], KEYS[7], ARGV[12], tonumber(ARGV[10]), ARGV[15])
     else
       index_root_open_or_closed(KEYS[6], KEYS[8], KEYS[7], ARGV[12], rem)
     end
@@ -261,7 +319,7 @@ redis.call('DEL', KEYS[2])
 if KEYS[4] and KEYS[5] and ARGV[4] and ARGV[4] ~= '' then
   redis.call('SADD', KEYS[5], KEYS[1])
   if is_root then
-    close_root_index(KEYS[4], KEYS[6], KEYS[5], ARGV[4], tonumber(ARGV[2]))
+    close_root_index(KEYS[4], KEYS[6], KEYS[5], ARGV[4], tonumber(ARGV[2]), ARGV[6])
   else
     index_root_open_or_closed(KEYS[4], KEYS[6], KEYS[5], ARGV[4], rem)
   end
@@ -319,6 +377,9 @@ redis.call('SET', KEYS[1], since .. '|' .. token)
 if KEYS[3] and KEYS[4] and ARGV[5] and ARGV[5] ~= '' then
   redis.call('SADD', KEYS[4], KEYS[1])
   index_root_open_or_closed(KEYS[3], KEYS[5], KEYS[4], ARGV[5], rem)
+  if ARGV[1] == 'create' then
+    prune_seat_runs(KEYS[3], ARGV[6])
+  end
 end
 return 1
 "#
@@ -333,11 +394,29 @@ if KEYS[2] and ARGV[1] and ARGV[1] ~= '' and redis.call('SISMEMBER', KEYS[2], AR
   return 0
 end
 check_index_types(KEYS[3], KEYS[5], KEYS[4])
-close_root_index(KEYS[3], KEYS[5], KEYS[4], ARGV[2], tonumber(ARGV[3]))
+close_root_index(KEYS[3], KEYS[5], KEYS[4], ARGV[2], tonumber(ARGV[3]), ARGV[4])
 return 1
 "#
     )
 }
+
+/// Atomically delete one root's validated keys and remove its id from the
+/// seat's `seat_runs` and `seat_open` sets in one script.
+///
+/// * `KEYS[1]` `seat_runs`, `KEYS[2]` `seat_open`, `KEYS[3..]` keys to delete
+///   (starting with `root_keys`, followed by its validated member keys)
+/// * `ARGV[1]` root hex id
+///
+/// Returns the number of keys deleted.
+pub const ERASE_ROOT: &str = r#"
+local deleted = 0
+for i = 3, #KEYS do
+  deleted = deleted + redis.call('DEL', KEYS[i])
+end
+redis.call('SREM', KEYS[1], ARGV[1])
+redis.call('SREM', KEYS[2], ARGV[1])
+return deleted
+"#;
 
 /// Device registration.
 ///

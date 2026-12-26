@@ -276,6 +276,29 @@ redis.call('SREM', KEYS[5], ARGV[3])
 return 1
 "#;
 
+/// Atomically remove a binding in both directions ONLY while the installation's
+/// forward link for `tenant` still belongs to `link_seat_id` (and `linked_at <= at_ms`
+/// when `at_ms > 0`).
+///
+/// * `KEYS[1]` inst links hash, `KEYS[2]` the repo's seats zset, `KEYS[3]`
+///   repos with bindings set, `KEYS[4]` bound seat's reverse binds zset
+/// * `ARGV[1]` tenant, `ARGV[2]` link_seat_id, `ARGV[3]` at_ms, `ARGV[4]`
+///   member seat key (`tenant/seat`), `ARGV[5]` repo id, `ARGV[6]` `<inst>:<repo>`
+pub const UNBIND_IF_LINKED: &str = r#"
+local v = redis.call('HGET', KEYS[1], ARGV[1])
+if not v then return 0 end
+local cur_seat, _, at_s = string.match(v, '^([^|]*)|([^|]*)|(%d+)')
+if cur_seat ~= ARGV[2] then return 0 end
+local at_ms = tonumber(ARGV[3])
+if at_ms > 0 and at_s and tonumber(at_s) > at_ms then return 0 end
+local n = redis.call('ZREM', KEYS[2], ARGV[4])
+redis.call('ZREM', KEYS[4], ARGV[6])
+if redis.call('EXISTS', KEYS[2]) == 0 then
+  redis.call('SREM', KEYS[3], ARGV[5])
+end
+return n
+"#;
+
 /// Remove a link unless it was made again or used since it was read.
 ///
 /// * `KEYS[1]` links, `KEYS[2]` seen, `KEYS[3]` the tenant's repo list
@@ -395,12 +418,63 @@ impl RedisGitHubStore {
     ) -> redis::RedisResult<()> {
         let members: Vec<String> = c.zrange(self.inst_repo(inst, repo), 0, -1)?;
         for m in members {
-            let Some(seat) = SeatRef::parse(&m).filter(|s| s.tenant_id == tenant) else {
-                continue;
+            let Some(seat) = SeatRef::parse(&m) else {
+                return Err(redis::RedisError::from((
+                    redis::ErrorKind::Parse,
+                    "malformed github repo binding member",
+                )));
             };
-            // The reverse index first: a retry finds it through the binding.
-            let _: i64 = c.zrem(self.seat(&seat).binds, format!("{inst}:{repo}"))?;
-            self.unbind_one(c, inst, repo, &m, 0)?;
+            if seat.tenant_id != tenant {
+                continue;
+            }
+            let _: i64 = Script::new(UNBIND)
+                .key(self.inst_repo(inst, repo))
+                .key(self.inst_repos(inst))
+                .key(self.seat(&seat).binds)
+                .arg(&m)
+                .arg(0u64)
+                .arg(repo)
+                .arg(format!("{inst}:{repo}"))
+                .invoke(c)?;
+        }
+        Ok(())
+    }
+
+    fn unbind_tenant_if_linked(
+        &self,
+        c: &mut redis::Connection,
+        inst: u64,
+        tenant: &str,
+        link_seat: &SeatRef,
+        at_ms: u64,
+    ) -> redis::RedisResult<()> {
+        let repos: Vec<u64> = c.smembers(self.inst_repos(inst))?;
+        let links = self.inst_links(inst);
+        for repo in repos {
+            let members: Vec<String> = c.zrange(self.inst_repo(inst, repo), 0, -1)?;
+            for m in members {
+                let Some(seat) = SeatRef::parse(&m) else {
+                    return Err(redis::RedisError::from((
+                        redis::ErrorKind::Parse,
+                        "malformed github repo binding member",
+                    )));
+                };
+                if seat.tenant_id != tenant {
+                    continue;
+                }
+                let _: i64 = Script::new(UNBIND_IF_LINKED)
+                    .key(&links)
+                    .key(self.inst_repo(inst, repo))
+                    .key(self.inst_repos(inst))
+                    .key(self.seat(&seat).binds)
+                    .arg(tenant)
+                    .arg(&link_seat.seat_id)
+                    .arg(at_ms)
+                    .arg(&m)
+                    .arg(repo)
+                    .arg(format!("{inst}:{repo}"))
+                    .invoke(c)?;
+            }
         }
         Ok(())
     }
@@ -1009,12 +1083,23 @@ impl GitHubStore for RedisGitHubStore {
         let tenant = &seat.tenant_id;
         self.run("github.erase_seat", |c| {
             let mut kept = HashSet::new();
-            let binds: Vec<String> = c.zrange(&k.binds, 0, -1)?;
-            let binds: Vec<(u64, u64)> = binds
-                .iter()
-                .filter_map(|b| b.split_once(':'))
-                .filter_map(|(i, r)| Some((i.parse().ok()?, r.parse().ok()?)))
-                .collect();
+            let raw_binds: Vec<String> = c.zrange(&k.binds, 0, -1)?;
+            let mut binds: Vec<(u64, u64)> = Vec::with_capacity(raw_binds.len());
+            for b in &raw_binds {
+                let Some((i, r)) = b.split_once(':') else {
+                    return Err(redis::RedisError::from((
+                        redis::ErrorKind::Parse,
+                        "malformed github seat binding member",
+                    )));
+                };
+                let (Ok(inst), Ok(repo)) = (i.parse::<u64>(), r.parse::<u64>()) else {
+                    return Err(redis::RedisError::from((
+                        redis::ErrorKind::Parse,
+                        "malformed github seat binding member",
+                    )));
+                };
+                binds.push((inst, repo));
+            }
             let linked: Vec<u64> = c.smembers(&k.links)?;
             let insts: BTreeSet<u64> = binds.iter().map(|b| b.0).chain(linked).collect();
             for inst in insts {
@@ -1026,9 +1111,9 @@ impl GitHubStore for RedisGitHubStore {
                         continue;
                     }
                     if parse_link(v, tenant).as_ref() == Some(seat) {
-                        // The bindings first: a retry after a failure part-way
-                        // finds them only through the link.
-                        self.unbind_tenant(c, inst, tenant)?;
+                        // Conditional atomic unbind: only removes bindings
+                        // while the link still belongs to this seat.
+                        self.unbind_tenant_if_linked(c, inst, tenant, seat, at_ms)?;
                     }
                 }
                 let res: i64 = Script::new(UNLINK_SEAT_LINK)

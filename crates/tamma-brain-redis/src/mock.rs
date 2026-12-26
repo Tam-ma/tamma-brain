@@ -37,6 +37,7 @@ enum ScriptKind {
     HeadWrite,
     HeadAndTerminal,
     RootClose,
+    EraseRoot,
     DeviceRegister,
     DeviceRevoke,
     DeviceErase,
@@ -48,6 +49,7 @@ enum ScriptKind {
     GithubBind,
     GithubLinkInstallation,
     GithubUnbind,
+    GithubUnbindIfLinked,
     GithubCleanPrevLink,
     GithubUnlinkSeatLink,
 }
@@ -125,6 +127,10 @@ struct Shared {
     fail: AtomicBool,
     /// If > 0, decremented on each command; when it hits 0, flips `fail` to true.
     fail_after: AtomicU64,
+    /// Optional substring matcher for named-operation failure injection.
+    fail_match: Mutex<Option<(String, Arc<std::sync::atomic::AtomicUsize>)>>,
+    /// Custom reply for `CLIENT LIST` (defaults to one valid client line).
+    client_list: Mutex<Option<Vec<u8>>>,
     stop: AtomicBool,
     commands: AtomicU64,
 }
@@ -160,6 +166,7 @@ impl MockRedis {
             (head_src.as_str(), ScriptKind::HeadWrite),
             (scripts::HEAD_AND_TERMINAL, ScriptKind::HeadAndTerminal),
             (close_src.as_str(), ScriptKind::RootClose),
+            (scripts::ERASE_ROOT, ScriptKind::EraseRoot),
             (scripts::DEVICE_REGISTER, ScriptKind::DeviceRegister),
             (scripts::DEVICE_REVOKE, ScriptKind::DeviceRevoke),
             (scripts::DEVICE_ERASE, ScriptKind::DeviceErase),
@@ -174,6 +181,7 @@ impl MockRedis {
                 ScriptKind::GithubLinkInstallation,
             ),
             (github::UNBIND, ScriptKind::GithubUnbind),
+            (github::UNBIND_IF_LINKED, ScriptKind::GithubUnbindIfLinked),
             (github::CLEAN_PREV_LINK, ScriptKind::GithubCleanPrevLink),
             (github::UNLINK_SEAT_LINK, ScriptKind::GithubUnlinkSeatLink),
         ]
@@ -185,6 +193,8 @@ impl MockRedis {
             scripts,
             fail: AtomicBool::new(false),
             fail_after: AtomicU64::new(0),
+            fail_match: Mutex::new(None),
+            client_list: Mutex::new(Some(b"id=1 addr=127.0.0.1:1\n".to_vec())),
             stop: AtomicBool::new(false),
             commands: AtomicU64::new(0),
         });
@@ -219,6 +229,29 @@ impl MockRedis {
     pub fn fail_after_commands(&self, n: u64) {
         self.shared.fail.store(false, Ordering::SeqCst);
         self.shared.fail_after.store(n, Ordering::SeqCst);
+    }
+
+    /// Fail any command whose command name or any argument contains `needle`,
+    /// incrementing and returning a hit counter. Pass `None` to clear.
+    pub fn fail_matching(&self, needle: Option<&str>) -> Arc<std::sync::atomic::AtomicUsize> {
+        let hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let mut g = self
+            .shared
+            .fail_match
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        *g = needle.map(|n| (n.to_string(), hits.clone()));
+        hits
+    }
+
+    /// Override the bulk reply returned for `CLIENT LIST`. `None` returns an error.
+    pub fn set_client_list_reply(&self, reply: Option<Vec<u8>>) {
+        let mut g = self
+            .shared
+            .client_list
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        *g = reply;
     }
 
     /// Insert a persistent string key (no TTL) directly into the mock DB.
@@ -358,7 +391,22 @@ fn serve(stream: TcpStream, sh: Arc<Shared>) {
         {
             sh.fail.store(true, Ordering::SeqCst);
         }
-        let reply = if sh.fail.load(Ordering::SeqCst) {
+        let matched_fail = {
+            let g = sh.fail_match.lock().unwrap_or_else(|p| p.into_inner());
+            if let Some((needle, hits)) = g.as_ref() {
+                let nb = needle.as_bytes();
+                let hit = args.iter().any(|a| a.windows(nb.len()).any(|w| w == nb));
+                if hit {
+                    hits.fetch_add(1, Ordering::SeqCst);
+                    true
+                } else {
+                    false
+                }
+            } else {
+                false
+            }
+        };
+        let reply = if sh.fail.load(Ordering::SeqCst) || matched_fail {
             Reply::Err("ERR injected failure".into())
         } else {
             dispatch(&sh, &args)
@@ -384,6 +432,13 @@ fn dispatch(sh: &Shared, args: &[Vec<u8>]) -> Reply {
     let rest = &args[1..];
     match cmd.as_str() {
         "PING" => Reply::Simple("PONG"),
+        "CLIENT" if rest.first().is_some_and(|a| upper(a) == "LIST") => {
+            let g = sh.client_list.lock().unwrap_or_else(|p| p.into_inner());
+            match g.as_ref() {
+                Some(b) => Reply::Bulk(b.clone()),
+                None => Reply::Err("ERR CLIENT LIST disabled".into()),
+            }
+        }
         "CLIENT" | "SELECT" | "AUTH" => Reply::Ok,
         "FLUSHALL" | "FLUSHDB" => {
             sh.db().map.clear();
@@ -652,6 +707,27 @@ impl Db {
             "CLIENT" if arity(1) && upper(&a[0]) == "LIST" => {
                 Ok(Reply::Bulk(b"id=1 addr=127.0.0.1:1\n".to_vec()))
             }
+            "ZADD" if a.len() >= 3 && a.len() % 2 == 1 => {
+                let mut added = 0i64;
+                let e = self.map.entry(a[0].clone()).or_insert_with(|| Entry {
+                    data: Data::ZSet(HashMap::new()),
+                    expires: None,
+                });
+                match &mut e.data {
+                    Data::ZSet(z) => {
+                        for [score_b, member] in a[1..].as_chunks::<2>().0 {
+                            let score = int_arg(score_b).ok_or_else(|| {
+                                Reply::Err("ERR value is not a valid float".into())
+                            })?;
+                            if z.insert(member.clone(), score).is_none() {
+                                added += 1;
+                            }
+                        }
+                    }
+                    _ => return Err(wrong_type()),
+                }
+                Ok(Reply::Int(added))
+            }
             "ZRANGE" if arity(3) => {
                 let mut members: Vec<(i64, Vec<u8>)> = match self.map.get(&a[0]) {
                     None => Vec::new(),
@@ -896,7 +972,8 @@ fn run_script(db: &mut Db, kind: ScriptKind, keys: &[Vec<u8>], argv: &[Vec<u8>])
                             }
                             if ends && is_root {
                                 let ttl = num(9)? as u64;
-                                close_root_index_mock(db, sr, so, rk, root_hex, ttl)?;
+                                let pfx = argv.get(14).map(Vec::as_slice).unwrap_or(b"");
+                                close_root_index_mock(db, sr, so, rk, root_hex, ttl, pfx)?;
                             } else {
                                 index_open_or_closed_mock(db, sr, so, rk, root_hex, rem)?;
                             }
@@ -951,7 +1028,8 @@ fn run_script(db: &mut Db, kind: ScriptKind, keys: &[Vec<u8>], argv: &[Vec<u8>])
                         let so = keys.get(5).map(Vec::as_slice);
                         db.sadd(rk, k(0)?)?;
                         if is_root {
-                            close_root_index_mock(db, sr, so, rk, root_hex, term_ttl)?;
+                            let pfx = argv.get(5).map(Vec::as_slice).unwrap_or(b"");
+                            close_root_index_mock(db, sr, so, rk, root_hex, term_ttl, pfx)?;
                         } else {
                             index_open_or_closed_mock(db, sr, so, rk, root_hex, rem)?;
                         }
@@ -1007,6 +1085,10 @@ fn run_script(db: &mut Db, kind: ScriptKind, keys: &[Vec<u8>], argv: &[Vec<u8>])
                         let so = keys.get(4).map(Vec::as_slice);
                         db.sadd(rk, k(0)?)?;
                         index_open_or_closed_mock(db, sr, so, rk, root_hex, rem)?;
+                        if how == b"create" {
+                            let pfx = argv.get(5).map(Vec::as_slice).unwrap_or(b"");
+                            prune_seat_runs_mock(db, sr, pfx);
+                        }
                     }
                 }
                 Ok(Reply::Int(1))
@@ -1035,10 +1117,36 @@ fn run_script(db: &mut Db, kind: ScriptKind, keys: &[Vec<u8>], argv: &[Vec<u8>])
                     if !root_hex.is_empty() {
                         let so = keys.get(4).map(Vec::as_slice);
                         let ttl = num(2)? as u64;
-                        close_root_index_mock(db, sr, so, rk, root_hex, ttl)?;
+                        let pfx = argv.get(3).map(Vec::as_slice).unwrap_or(b"");
+                        close_root_index_mock(db, sr, so, rk, root_hex, ttl, pfx)?;
                     }
                 }
                 Ok(Reply::Int(1))
+            }
+            ScriptKind::EraseRoot => {
+                let mut deleted = 0i64;
+                for key in keys.iter().skip(2) {
+                    if db.map.remove(key).is_some() {
+                        deleted += 1;
+                    }
+                }
+                let root_hex = a(0)?;
+                for idx_key in [k(0)?, k(1)?] {
+                    let empty = if let Some(e) = db.map.get_mut(idx_key) {
+                        if let Data::Set(s) = &mut e.data {
+                            s.remove(root_hex);
+                            s.is_empty()
+                        } else {
+                            false
+                        }
+                    } else {
+                        false
+                    };
+                    if empty {
+                        db.map.remove(idx_key);
+                    }
+                }
+                Ok(Reply::Int(deleted))
             }
             ScriptKind::GithubBind => {
                 if let (Some(rev), Some(marker)) = (keys.get(5), argv.get(7)) {
@@ -1091,6 +1199,40 @@ fn run_script(db: &mut Db, kind: ScriptKind, keys: &[Vec<u8>], argv: &[Vec<u8>])
                     if let Some(e) = db.map.get_mut(k(1)?) {
                         if let Data::Set(s) = &mut e.data {
                             s.remove(a(2)?);
+                        }
+                    }
+                }
+                Ok(Reply::Int(n))
+            }
+            ScriptKind::GithubUnbindIfLinked => {
+                let Some(v) = db.hget(k(0)?, a(0)?)? else {
+                    return Ok(Reply::Int(0));
+                };
+                let parts: Vec<&[u8]> = v.split(|b| *b == b'|').collect();
+                if parts.first().copied() != Some(a(1)?.as_slice()) {
+                    return Ok(Reply::Int(0));
+                }
+                let at_ms = std::str::from_utf8(a(2)?)
+                    .ok()
+                    .and_then(|s| s.parse::<u64>().ok())
+                    .ok_or_else(bad)?;
+                if at_ms > 0 {
+                    if let Some(at_v) = parts
+                        .get(2)
+                        .and_then(|p| std::str::from_utf8(p).ok())
+                        .and_then(|s| s.parse::<u64>().ok())
+                    {
+                        if at_v > at_ms {
+                            return Ok(Reply::Int(0));
+                        }
+                    }
+                }
+                let n = zrem_mock(db, k(1)?, a(3)?)?;
+                let _ = zrem_mock(db, k(3)?, a(5)?)?;
+                if !db.map.contains_key(k(1)?) {
+                    if let Some(e) = db.map.get_mut(k(2)?) {
+                        if let Data::Set(s) = &mut e.data {
+                            s.remove(a(4)?);
                         }
                     }
                 }
@@ -1359,7 +1501,8 @@ fn zremrange_le_mock(db: &mut Db, key: &[u8], max_score: i64) -> Result<(), Repl
     }
 }
 
-/// Returns -2 when missing/expired, -1 when open (persistent), or > 0 when closed.
+/// Returns -2 when missing/expired (including < 1ms remaining), -1 when open,
+/// or > 0 when closed.
 fn root_state_mock(db: &Db, root_keys: &[u8]) -> i64 {
     if root_keys.is_empty() {
         return -1;
@@ -1371,16 +1514,14 @@ fn root_state_mock(db: &Db, root_keys: &[u8]) -> i64 {
     match e.expires {
         None => -1,
         Some(exp) if exp <= now => -2,
-        Some(exp) => exp.saturating_duration_since(now).as_millis().max(1) as i64,
-    }
-}
-
-fn root_closed_rem_mock(db: &Db, root_keys: &[u8]) -> Option<u64> {
-    let s = root_state_mock(db, root_keys);
-    if s > 0 {
-        Some(s as u64)
-    } else {
-        None
+        Some(exp) => {
+            let ms = exp.saturating_duration_since(now).as_millis() as i64;
+            if ms == 0 {
+                -2
+            } else {
+                ms
+            }
+        }
     }
 }
 
@@ -1419,6 +1560,35 @@ fn index_open_or_closed_mock(
     Ok(())
 }
 
+fn prune_seat_runs_mock(db: &mut Db, seat_runs: &[u8], prefix: &[u8]) {
+    if seat_runs.is_empty() || prefix.is_empty() {
+        return;
+    }
+    let Ok(pfx_str) = std::str::from_utf8(prefix) else {
+        return;
+    };
+    let sample: Vec<Vec<u8>> = match db.map.get(seat_runs).map(|e| &e.data) {
+        Some(Data::Set(s)) => s.iter().take(20).cloned().collect(),
+        _ => return,
+    };
+    let mut dead = Vec::new();
+    for rh in sample {
+        let rk = format!("{pfx_str}:root_keys:{}", String::from_utf8_lossy(&rh)).into_bytes();
+        if root_state_mock(db, &rk) == -2 {
+            dead.push(rh);
+        }
+    }
+    if !dead.is_empty() {
+        if let Some(e) = db.map.get_mut(seat_runs) {
+            if let Data::Set(s) = &mut e.data {
+                for rh in dead {
+                    s.remove(&rh);
+                }
+            }
+        }
+    }
+}
+
 fn close_root_index_mock(
     db: &mut Db,
     seat_runs: &[u8],
@@ -1426,8 +1596,11 @@ fn close_root_index_mock(
     root_keys: &[u8],
     root_hex: &[u8],
     ttl_ms: u64,
+    prefix: &[u8],
 ) -> Result<(), Reply> {
-    if root_closed_rem_mock(db, root_keys).is_some() {
+    let state = root_state_mock(db, root_keys);
+    // Absent/expired or already closed: do nothing.
+    if state == -2 || state > 0 {
         return Ok(());
     }
     let now = Instant::now();
@@ -1436,8 +1609,25 @@ fn close_root_index_mock(
         .set(root_keys)?
         .map(|s| s.iter().cloned().collect())
         .unwrap_or_default();
+    if !prefix.is_empty() {
+        let pfx_str = std::str::from_utf8(prefix).unwrap_or("");
+        for mk in &members {
+            if mk.as_slice() == b"__closed" {
+                continue;
+            }
+            let Ok(ms) = std::str::from_utf8(mk) else {
+                return Err(Reply::Err("ERR foreign member in root_keys".into()));
+            };
+            if !crate::is_valid_run_member(pfx_str, ms) {
+                return Err(Reply::Err("ERR foreign member in root_keys".into()));
+            }
+        }
+    }
     let mut expired_members = Vec::new();
     for mk in members {
+        if mk.as_slice() == b"__closed" {
+            continue;
+        }
         match db.map.get_mut(&mk) {
             None => expired_members.push(mk),
             Some(e) if e.expires.is_some_and(|exp| exp <= now) => {
@@ -1481,6 +1671,7 @@ fn close_root_index_mock(
             db.map.remove(so);
         }
     }
+    prune_seat_runs_mock(db, seat_runs, prefix);
     if has_open {
         if let Some(e) = db.map.get_mut(seat_runs) {
             e.expires = None;

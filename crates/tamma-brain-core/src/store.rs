@@ -372,6 +372,8 @@ struct RunEntry {
     /// once the root has closed; `None` for a finished child whose root is still open).
     terminal: Option<(Arc<[u8]>, Option<u64>)>,
     head: Option<RunHead>,
+    /// Optional expiry for `head` and `position` once the root has closed.
+    head_expires_at: Option<u64>,
 }
 
 #[derive(Default)]
@@ -421,38 +423,37 @@ impl MemState {
         idx.run_scopes.insert(key.scope);
     }
 
-    /// Idempotently closes `root_scope` at `deadline_ms` (`now_ms + terminal_ttl_ms`).
-    /// Never extends an existing deadline and keeps `head` until `deadline_ms`
-    /// so a token-bearing client can still obtain the terminal proof.
-    fn close_root(&mut self, owner: RunOwner<'_>, deadline_ms: u64) {
-        self.seat_runs
-            .entry((owner.tenant.to_string(), owner.seat.to_string()))
-            .or_default()
-            .insert(owner.root_scope);
-        let idx = self.root_keys.entry(owner.root_scope).or_default();
-        idx.run_scopes.insert(owner.root_scope);
-        let deadline = match idx.closes_at_ms {
-            Some(existing) => existing,
-            None => {
-                idx.closes_at_ms = Some(deadline_ms);
-                deadline_ms
-            }
+    /// Idempotently closes an existing open `root_scope` at `deadline_ms`.
+    /// Does nothing if `root_scope` is absent or already expired. Never extends
+    /// an existing deadline and keeps `head` until `deadline_ms`.
+    fn close_root(&mut self, owner: RunOwner<'_>, now_ms: u64, deadline_ms: u64) {
+        let Some(idx) = self.root_keys.get_mut(&owner.root_scope) else {
+            return;
         };
+        if let Some(existing) = idx.closes_at_ms {
+            let _ = (existing, now_ms);
+            return;
+        }
+        idx.closes_at_ms = Some(deadline_ms);
         let scopes: Vec<[u8; 16]> = idx.run_scopes.iter().copied().collect();
         let keys: Vec<IdemKey> = idx.idem_keys.iter().copied().collect();
         for sc in scopes {
             if let Some(run) = self.runs.get_mut(&sc) {
                 if let Some((_, exp)) = &mut run.terminal {
-                    *exp = Some(exp.map_or(deadline, |e| e.min(deadline)));
+                    *exp = Some(exp.map_or(deadline_ms, |e| e.min(deadline_ms)));
                 }
                 if let Some((_, exp)) = &mut run.hwm {
-                    *exp = (*exp).min(deadline);
+                    *exp = (*exp).min(deadline_ms);
                 }
+                run.head_expires_at = Some(
+                    run.head_expires_at
+                        .map_or(deadline_ms, |e| e.min(deadline_ms)),
+                );
             }
         }
         for k in keys {
             if let Some(c) = self.entries.get_mut(&k) {
-                c.expires_at_ms = c.expires_at_ms.min(deadline);
+                c.expires_at_ms = c.expires_at_ms.min(deadline_ms);
             }
         }
     }
@@ -464,6 +465,9 @@ pub struct InMemoryIdempotencyStore {
     hwm_ttl_ms: u64,
     terminal_ttl_ms: u64,
     devices: Option<Arc<dyn crate::auth::DeviceRegistry>>,
+    /// Highest `now_ms` observed so expired entries are never served on reads
+    /// even before `purge_expired` runs.
+    last_now_ms: AtomicU64,
 }
 
 /// Default high-water retention: longer than any run token can live
@@ -499,6 +503,7 @@ impl InMemoryIdempotencyStore {
             hwm_ttl_ms: high_water_ttl_ms.max(ttl_ms),
             terminal_ttl_ms: DEFAULT_TERMINAL_TTL_MS,
             devices: None,
+            last_now_ms: AtomicU64::new(0),
         }
     }
 
@@ -519,6 +524,15 @@ impl InMemoryIdempotencyStore {
         self.devices
             .as_ref()
             .is_some_and(|d| d.seat_erased(tenant, seat))
+    }
+
+    fn observe_now(&self, now_ms: u64) {
+        self.last_now_ms
+            .fetch_max(now_ms, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    fn observed_now(&self) -> u64 {
+        self.last_now_ms.load(std::sync::atomic::Ordering::Relaxed)
     }
 
     fn lock_state(&self) -> std::sync::MutexGuard<'_, MemState> {
@@ -544,6 +558,7 @@ impl InMemoryIdempotencyStore {
         owner: Option<RunOwner<'_>>,
         now_ms: u64,
     ) -> IdemOutcome {
+        self.observe_now(now_ms);
         let closed_deadline = if let Some(own) = owner {
             let can_create = own.is_root && key.op == Op::Start;
             match st.root_keys.get(&own.root_scope) {
@@ -675,7 +690,7 @@ impl InMemoryIdempotencyStore {
         if let Some(own) = owner {
             st.index_idem(own, key);
             if ended_root {
-                st.close_root(own, now_ms.saturating_add(self.terminal_ttl_ms));
+                st.close_root(own, now_ms, now_ms.saturating_add(self.terminal_ttl_ms));
             }
         }
         IdemOutcome::Miss
@@ -684,6 +699,7 @@ impl InMemoryIdempotencyStore {
 
 impl IdempotencyStore for InMemoryIdempotencyStore {
     fn lookup(&self, key: &IdemKey, fingerprint: &[u8; 32], now_ms: u64) -> IdemOutcome {
+        self.observe_now(now_ms);
         let st = self.lock_state();
         match st.entries.get(key) {
             Some(c) if now_ms < c.expires_at_ms => {
@@ -710,22 +726,29 @@ impl IdempotencyStore for InMemoryIdempotencyStore {
     }
 
     fn high_water(&self, scope: &[u8; 16], now_ms: u64) -> Result<Option<u32>, StoreUnavailable> {
+        self.observe_now(now_ms);
         let st = self.lock_state();
         Ok(st.runs.get(scope).and_then(|r| {
-            r.hwm
-                .filter(|h| now_ms < h.1)
-                .map(|h| h.0)
-                .max(r.position.as_ref().map(|p| p.answered))
+            let pos = r
+                .position
+                .as_ref()
+                .filter(|_| r.head_expires_at.map_or(true, |exp| now_ms < exp))
+                .map(|p| p.answered);
+            r.hwm.filter(|h| now_ms < h.1).map(|h| h.0).max(pos)
         }))
     }
 
     fn run_mark(&self, scope: &[u8; 16], now_ms: u64) -> Result<RunMark, StoreUnavailable> {
+        self.observe_now(now_ms);
         let st = self.lock_state();
         Ok(match st.runs.get(scope) {
             None => RunMark::default(),
             Some(r) => RunMark {
                 high_water: r.hwm.filter(|h| now_ms < h.1).map(|h| h.0),
-                position: r.position.clone(),
+                position: r
+                    .position
+                    .clone()
+                    .filter(|_| r.head_expires_at.map_or(true, |exp| now_ms < exp)),
             },
         })
     }
@@ -741,8 +764,13 @@ impl IdempotencyStore for InMemoryIdempotencyStore {
     }
 
     fn head(&self, scope: &[u8; 16]) -> Result<Option<RunHead>, StoreUnavailable> {
+        let now = self.observed_now();
         let st = self.lock_state();
-        Ok(st.runs.get(scope).and_then(|r| r.head.clone()))
+        Ok(st
+            .runs
+            .get(scope)
+            .filter(|r| r.head_expires_at.map_or(true, |exp| now < exp))
+            .and_then(|r| r.head.clone()))
     }
 
     fn head_note(
@@ -799,6 +827,7 @@ impl IdempotencyStore for InMemoryIdempotencyStore {
     }
 
     fn purge_expired(&self, now_ms: u64) -> usize {
+        self.observe_now(now_ms);
         let mut st = self.lock_state();
         let before = st.entries.len();
         // Drop every run scope and cache entry indexed by an expired closed root
@@ -847,28 +876,41 @@ impl IdempotencyStore for InMemoryIdempotencyStore {
     }
 
     fn head_and_terminal(&self, scope: &[u8; 16]) -> Result<HeadAndTerminal, StoreUnavailable> {
+        let now = self.observed_now();
         let st = self.lock_state();
         Ok(match st.runs.get(scope) {
             None => (None, None),
-            Some(r) => (r.head.clone(), r.terminal.as_ref().map(|(b, _)| b.clone())),
+            Some(r) => (
+                r.head
+                    .clone()
+                    .filter(|_| r.head_expires_at.map_or(true, |exp| now < exp)),
+                r.terminal
+                    .as_ref()
+                    .filter(|(_, exp)| exp.map_or(true, |e| now < e))
+                    .map(|(b, _)| b.clone()),
+            ),
         })
     }
 
     fn close_root(&self, owner: RunOwner<'_>, now_ms: u64) -> Result<(), StoreUnavailable> {
+        self.observe_now(now_ms);
         let mut st = self.lock_state();
         if self.is_seat_erased(owner.tenant, owner.seat) {
             return Ok(());
         }
-        st.close_root(owner, now_ms.saturating_add(self.terminal_ttl_ms));
+        st.close_root(owner, now_ms, now_ms.saturating_add(self.terminal_ttl_ms));
         Ok(())
     }
 
     fn terminal(&self, scope: &[u8; 16]) -> Result<Option<Arc<[u8]>>, StoreUnavailable> {
+        let now = self.observed_now();
         let st = self.lock_state();
         Ok(st
             .runs
             .get(scope)
-            .and_then(|r| r.terminal.as_ref().map(|(b, _)| b.clone())))
+            .and_then(|r| r.terminal.as_ref())
+            .filter(|(_, exp)| exp.map_or(true, |e| now < e))
+            .map(|(b, _)| b.clone()))
     }
 
     fn claim_terminal(
@@ -1019,6 +1061,7 @@ impl IdempotencyStore for InMemoryIdempotencyStore {
         owner: RunOwner<'_>,
         now_ms: u64,
     ) -> Result<Option<Arc<[u8]>>, StoreUnavailable> {
+        self.observe_now(now_ms);
         let mut st = self.lock_state();
         if self.is_seat_erased(owner.tenant, owner.seat) {
             return Ok(None);
@@ -1047,7 +1090,7 @@ impl IdempotencyStore for InMemoryIdempotencyStore {
             st.index_run(owner, *scope);
         }
         if owner.is_root {
-            st.close_root(owner, now_ms.saturating_add(self.terminal_ttl_ms));
+            st.close_root(owner, now_ms, now_ms.saturating_add(self.terminal_ttl_ms));
         }
         Ok(Some(record))
     }

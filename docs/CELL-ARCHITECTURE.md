@@ -333,12 +333,15 @@ never leave the gateway.
   so on a cell before engine 21 they stay `409 instance_finished`; the client reads
   `events` and does not retry. From engine 21 the cell says such an ending is its own
   (`ended_by_cell`), and the resume gets it. A resume with a wait's token gets the
-  record when there is one. With none, the cell is asked, and only an ending it flags with
-  `ended_by_cell` is sealed and answered; every other answer (`not_resumable` for an open
-  wait, an unflagged ending of an older cell, a `404`, but not `run_unreadable` or
-  `needs_newer_cell`, which the client gets by name), and a cell that cannot be reached or
-  whose answer cannot be read, is the old `409` ("supply wait_id and choice"): nothing is
-  recorded (the gateway logs the last two), and the next resume asks again. An answer or a resume at
+  record when there is one. With none, the cell is asked: an ending it flags with
+  `ended_by_cell` is sealed and answered, and explicit `404 unknown_instance` or
+  `409 instance_finished` responses from the cell are propagated directly (closing the root,
+  with the 7-day retention counted from the moment the gateway learns of the end). Every other
+  answer (`not_resumable` for an open wait, an unflagged ending of an older cell, but not
+  `run_unreadable` or `needs_newer_cell`, which the client gets by name), and a cell that
+  cannot be reached or whose answer cannot be read, keeps the `409` ("supply wait_id and
+  choice"): nothing is recorded (the gateway logs the last two), and the next resume asks
+  again. An answer or a resume at
   a wait that the cell refuses with a `409` (`run_unreadable`, or an older cell's
   `instance_finished` or `needs_newer_cell`) gets the record too when there is one, and so does a
   receipt it refuses with one of these: a cell too old for a run says so before it looks whether
@@ -1333,7 +1336,12 @@ On the gateway it:
   if another Redis client is connected and exits non-zero unless the remaining
   count is zero), verify the count is zero, then start the gateway. Running old
   and new gateway versions side by side is not supported; the release starts
-  with `clear-run-keys`. Backup-restore
+  with `clear-run-keys`. If a root index ever contains an unexpected member or
+  wrong key type, root close and seat erasure fail closed (`503`), increment
+  `tamma_brain_seat_erases_failed_total` on erasure, and log
+  `idempotency.erase_seat_runs.invalid_member` or `idempotency.close_root`; an
+  operator inspects the named `root_keys` / `seat_runs` set in Redis, removes
+  the invalid entry, and retries the erase. Backup-restore
   replay (`tamma-brain-server erase-seats`) uses the same indexed cleanup;
 * deletes the tenant's cell pins in both pools (Redis `pin` keys, with the
   per-cell counts). Pins are placement only: other seats' runs keep their

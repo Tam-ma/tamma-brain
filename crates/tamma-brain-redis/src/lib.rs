@@ -80,6 +80,7 @@ pub struct RedisShared {
     head_write: Script,
     head_and_terminal: Script,
     root_close: Script,
+    erase_root: Script,
     dev_register: Script,
     dev_revoke: Script,
     dev_erase: Script,
@@ -109,6 +110,7 @@ impl RedisShared {
             head_write: Script::new(&scripts::head_write_script()),
             head_and_terminal: Script::new(scripts::HEAD_AND_TERMINAL),
             root_close: Script::new(&scripts::root_close_script()),
+            erase_root: Script::new(scripts::ERASE_ROOT),
             dev_register: Script::new(scripts::DEVICE_REGISTER),
             dev_revoke: Script::new(scripts::DEVICE_REVOKE),
             dev_erase: Script::new(scripts::DEVICE_ERASE),
@@ -295,7 +297,9 @@ impl RedisIdempotencyStore {
                 }
                 inv.arg(how).arg(token).arg(since_ms);
                 if let Some((_, _, _, _, ref root_hex)) = owner_keys {
-                    inv.arg(ERASED_SEAT_MARKER).arg(root_hex);
+                    inv.arg(ERASED_SEAT_MARKER)
+                        .arg(root_hex)
+                        .arg(sh.keys.prefix());
                 }
                 inv.invoke::<i64>(c)
             })
@@ -379,7 +383,8 @@ impl RedisIdempotencyStore {
                 inv.arg(ERASED_SEAT_MARKER)
                     .arg(root_hex)
                     .arg(is_root)
-                    .arg(can_create);
+                    .arg(can_create)
+                    .arg(sh.keys.prefix());
             }
             inv.invoke::<Value>(c)
                 .and_then(|v| status_reply(v).ok_or_else(protocol_error))
@@ -433,7 +438,10 @@ impl RedisIdempotencyStore {
                 }
                 inv.arg(&record[..]).arg(self.terminal_ttl_ms);
                 if let Some((_, _, _, _, ref root_hex, is_root)) = owner_keys {
-                    inv.arg(ERASED_SEAT_MARKER).arg(root_hex).arg(is_root);
+                    inv.arg(ERASED_SEAT_MARKER)
+                        .arg(root_hex)
+                        .arg(is_root)
+                        .arg(sh.keys.prefix());
                 }
                 inv.invoke::<Option<Vec<u8>>>(c)
             })
@@ -444,9 +452,10 @@ impl RedisIdempotencyStore {
             })
     }
 
-    /// Returns `Ok(true)` if no other Redis client connections are visible via
-    /// `CLIENT LIST`, `Ok(false)` if another connected client is present, and
-    /// `Err(StoreUnavailable)` if `CLIENT LIST` fails (fail closed).
+    /// Returns `Ok(true)` if `CLIENT LIST` returns exactly one well-formed
+    /// client entry (this connection), `Ok(false)` if more than one client is
+    /// connected, and `Err(StoreUnavailable)` if `CLIENT LIST` fails, is empty,
+    /// or contains unreadable lines.
     pub fn no_other_connected_clients(&self) -> Result<bool, StoreUnavailable> {
         let list: String = self
             .shared
@@ -456,8 +465,20 @@ impl RedisIdempotencyStore {
                 log_err("idempotency.client_list", &e);
                 StoreUnavailable
             })?;
-        let count = list.lines().filter(|l| !l.trim().is_empty()).count();
-        Ok(count <= 1)
+        let lines: Vec<&str> = list
+            .lines()
+            .map(str::trim)
+            .filter(|l| !l.is_empty())
+            .collect();
+        if lines.is_empty()
+            || lines
+                .iter()
+                .any(|l| !l.contains("id=") || !l.contains("addr="))
+        {
+            log_err("idempotency.client_list.unreadable", &protocol_error());
+            return Err(StoreUnavailable);
+        }
+        Ok(lines.len() == 1)
     }
 
     /// One-time offline maintenance pass over all gateway run entries under this
@@ -881,6 +902,7 @@ impl IdempotencyStore for RedisIdempotencyStore {
                     .arg(ERASED_SEAT_MARKER)
                     .arg(&root_hex)
                     .arg(self.terminal_ttl_ms)
+                    .arg(sh.keys.prefix())
                     .invoke::<i64>(c)
             })
             .map(|_| ())
@@ -915,12 +937,22 @@ impl IdempotencyStore for RedisIdempotencyStore {
                 log_err("idempotency.erase_seat_runs.smembers_seat", &e);
                 StoreUnavailable
             })?;
+        let open_set: std::collections::HashSet<String> = open_members.iter().cloned().collect();
         let roots: Vec<String> = runs_members
             .into_iter()
             .chain(open_members)
             .collect::<std::collections::BTreeSet<_>>()
             .into_iter()
             .collect();
+        for r in &roots {
+            if !is_hex_len(r, 32) {
+                log_err(
+                    "idempotency.erase_seat_runs.invalid_root_id",
+                    &protocol_error(),
+                );
+                return Err(StoreUnavailable);
+            }
+        }
         if roots.is_empty() {
             sh.pool
                 .with_conn(|c| {
@@ -953,8 +985,30 @@ impl IdempotencyStore for RedisIdempotencyStore {
                     log_err("idempotency.erase_seat_runs.smembers_roots", &e);
                     StoreUnavailable
                 })?;
-            let mut to_del: Vec<String> = Vec::new();
-            for (rk, members) in root_keys_names.into_iter().zip(member_lists) {
+            for ((root_hex, rk), members) in chunk.iter().zip(root_keys_names).zip(member_lists) {
+                if open_set.contains(root_hex) && members.is_empty() {
+                    let direct = [
+                        format!("{prefix}:head:{{{root_hex}}}"),
+                        format!("{prefix}:term:{{{root_hex}}}"),
+                        format!("{prefix}:pos:{{{root_hex}}}"),
+                        format!("{prefix}:hwm:{{{root_hex}}}"),
+                    ];
+                    let found: i64 = sh
+                        .pool
+                        .with_conn(|c| redis::cmd("DEL").arg(&direct).query(c))
+                        .map_err(|e| {
+                            log_err("idempotency.erase_seat_runs.inconsistent_open_root", &e);
+                            StoreUnavailable
+                        })?;
+                    if found > 0 {
+                        log_err(
+                            "idempotency.erase_seat_runs.missing_open_root_keys",
+                            &protocol_error(),
+                        );
+                        return Err(StoreUnavailable);
+                    }
+                }
+                let mut valid_members: Vec<String> = Vec::with_capacity(members.len());
                 for m in members {
                     if m == "__closed" {
                         continue;
@@ -966,33 +1020,39 @@ impl IdempotencyStore for RedisIdempotencyStore {
                         );
                         return Err(StoreUnavailable);
                     }
-                    to_del.push(m);
+                    valid_members.push(m);
                 }
-                to_del.push(rk);
-            }
-            for del_chunk in to_del.chunks(DEL_BATCH) {
+                if valid_members.len() > DEL_BATCH {
+                    let tail = valid_members.split_off(DEL_BATCH);
+                    for extra in tail.chunks(DEL_BATCH) {
+                        let n: i64 = sh
+                            .pool
+                            .with_conn(|c| redis::cmd("DEL").arg(extra).query(c))
+                            .map_err(|e| {
+                                log_err("idempotency.erase_seat_runs.del", &e);
+                                StoreUnavailable
+                            })?;
+                        report.keys_deleted += usize::try_from(n).unwrap_or(0);
+                    }
+                }
                 let n: i64 = sh
                     .pool
-                    .with_conn(|c| redis::cmd("DEL").arg(del_chunk).query(c))
+                    .with_conn(|c| {
+                        let mut inv = sh.erase_root.prepare_invoke();
+                        inv.key(&seat_runs_key).key(&seat_open_key).key(&rk);
+                        for m in &valid_members {
+                            inv.key(m);
+                        }
+                        inv.arg(root_hex).invoke(c)
+                    })
                     .map_err(|e| {
-                        log_err("idempotency.erase_seat_runs.del", &e);
+                        log_err("idempotency.erase_seat_runs.erase_root", &e);
                         StoreUnavailable
                     })?;
                 report.keys_deleted += usize::try_from(n).unwrap_or(0);
+                report.roots_deleted += 1;
             }
-            report.roots_deleted += chunk.len();
         }
-        sh.pool
-            .with_conn(|c| {
-                redis::cmd("DEL")
-                    .arg(&seat_runs_key)
-                    .arg(&seat_open_key)
-                    .query::<i64>(c)
-            })
-            .map_err(|e| {
-                log_err("idempotency.erase_seat_runs.del_seat", &e);
-                StoreUnavailable
-            })?;
         Ok(report)
     }
 }
