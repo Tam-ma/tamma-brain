@@ -1904,6 +1904,12 @@ fn checks_absent_and_accepts_checks_absent_round_trip_and_validate() {
         .expect("a receipt with checks_absent");
     round_trips::<StepReceipt>("checks_absent", receipt);
 
+    // checks_absent is in the StepReceipt schema and is never reported as unread.
+    assert!(tamma_brain_protocol::unread_receipt_fields(
+        br#"{"receipt":{"status":"succeeded","checks_absent":["lint"]}}"#
+    )
+    .is_empty());
+
     let empty_r: StepReceipt =
         serde_json::from_value(serde_json::json!({"status": "succeeded", "checks_absent": []}))
             .expect("empty");
