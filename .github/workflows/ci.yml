@@ -230,7 +230,16 @@ jobs:
         run: scripts/test-stuck-runs.sh --postgres
       - name: Unexpected unfinished runs check (non-brain & disabled-brain)
         run: scripts/test-unexpected-runs.sh --postgres
-      - name: Whole-pool cell move script & wiring (stub + structural)
+
+  pool-move-script:
+    name: Whole-pool cell move script
+    # Pinned to ubuntu-24.04 for GNU timeout (ubuntu-26.04 ships uutils timeout).
+    runs-on: ubuntu-24.04
+    # Its own job: it waits for real time limits and signals, beside the store checks above.
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - name: Move script & wiring (stub + structural)
         run: scripts/test-upgrade-cell-pool.sh
 
   guard:
