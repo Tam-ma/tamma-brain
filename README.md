@@ -71,7 +71,9 @@ cargo run -p tamma-brain-protocol --bin export-schemas   # regenerate schemas/v1
 ```
 
 Run a playbook locally on the Lite Worker with `tamma-brain-flows run`; see
-[`docs/FLOW-RUNNER.md`](docs/FLOW-RUNNER.md). The gateway needs Elsa cells to run
+[`docs/FLOW-RUNNER.md`](docs/FLOW-RUNNER.md).
+How flows are written and what they can do is in the
+[flows guide](https://github.com/Tam-ma/tamma/blob/main/docs/guides/flows.md). The gateway needs Elsa cells to run
 anything; `deploy/docker-compose.cells.yml` starts both.
 
 Configuration variables are documented in `crates/tamma-brain-server/src/config.rs`.
