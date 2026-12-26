@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Tests deploy/hetzner/roll-cells.sh with a stub docker (and with real Docker
 # Compose when --docker is passed in CI):
-# - checks Docker Compose version (>= 2.20.0) and fails clearly otherwise
+# - checks Docker Compose version (>= 2.24.0) and fails clearly otherwise
 # - uses `up -d -t 60 --wait --wait-timeout <N> <cell>` (NO `--no-deps`, so
 #   Compose < 2.29.3 keeps the exact same config hash as full-project `up`)
 # - detects replaced containers via id/start-time change and checks docker
@@ -225,7 +225,7 @@ run_roll() {
 }
 
 # 1. Compose version checks: fails clearly when old, unparseable, or missing.
-for bad_v in "__FAIL__" "2.19.1" "1.29.2" "unknown"; do
+for bad_v in "__FAIL__" "2.23.9" "2.19.1" "1.29.2" "unknown"; do
   reset_stub
   printf '%s' "$bad_v" > "$stub/state/compose-ver"
   run_roll 1 "$stub/docker-compose.cells.yml" -- desktop-cell-1=desktop
@@ -233,7 +233,7 @@ for bad_v in "__FAIL__" "2.19.1" "1.29.2" "unknown"; do
     || fail "compose version '$bad_v' did not fail clearly: [$OUT]"
   [ ! -s "$stub/events" ] || fail "called up despite bad compose version '$bad_v'"
 done
-for good_v in "2.20.0" "2.29.2" "v2.29.7" "5.6.1"; do
+for good_v in "2.24.0" "2.29.2" "v2.29.7" "5.6.1"; do
   reset_stub
   printf '%s' "$good_v" > "$stub/state/compose-ver"
   run_roll 0 "$stub/docker-compose.cells.yml" -- desktop-cell-1=desktop

@@ -129,6 +129,8 @@ jobs:
           # images and the flow store").
           ELSA_TAG_DESKTOP: ${{ inputs.elsa_image_tag || vars.TAMMA_ELSA_TAG_DESKTOP }}
           ELSA_TAG_SAAS: ${{ inputs.elsa_image_tag || vars.TAMMA_ELSA_TAG_SAAS }}
+          SAVED_ELSA_TAG_DESKTOP: ${{ vars.TAMMA_ELSA_TAG_DESKTOP }}
+          SAVED_ELSA_TAG_SAAS: ${{ vars.TAMMA_ELSA_TAG_SAAS }}
           BOOTSTRAP_HOST: ${{ inputs.bootstrap_host || false }}
           SEAT_ISSUER: ${{ vars.TAMMA_BRAIN_SEAT_ISSUER || 'tamma-desktop-id' }}
           SEAT_AUDIENCE: ${{ vars.TAMMA_BRAIN_SEAT_AUDIENCE || 'tamma-brain' }}
@@ -301,23 +303,30 @@ jobs:
             echo "::endgroup::"
           fi
 
-          # Preflight: require Docker Compose >= 2.20.0 (so `up -t 60` applies
-          # to replaced containers) BEFORE modifying any file, .env, tunnel,
+          # Preflight: require Docker Compose >= 2.24.0 (for `up -t 60` and optional
+          # `env_file` with `required: false`) BEFORE modifying any file, .env, tunnel,
           # database, or service on the host.
           ssh "${SSH_OPTS[@]}" "$TARGET" 'bash -s' <<'REMOTE_PREFLIGHT'
           set -euo pipefail
           if ! raw="$(docker compose version --short 2>/dev/null)"; then
-            echo "::error title=Docker Compose version::Could not read Docker Compose version on the host (need >= 2.20.0)."
+            echo "::error title=Docker Compose version::Could not read Docker Compose version on the host (need >= 2.24.0)."
             exit 1
           fi
           ver="${raw#v}"
-          if [[ "$ver" =~ ^([0-9]+)\.([0-9]+) ]] && { [ "${BASH_REMATCH[1]}" -gt 2 ] || { [ "${BASH_REMATCH[1]}" -eq 2 ] && [ "${BASH_REMATCH[2]}" -ge 20 ]; }; }; then
+          if [[ "$ver" =~ ^([0-9]+)\.([0-9]+) ]] && { [ "${BASH_REMATCH[1]}" -gt 2 ] || { [ "${BASH_REMATCH[1]}" -eq 2 ] && [ "${BASH_REMATCH[2]}" -ge 24 ]; }; }; then
             echo "Docker Compose version: $raw"
           else
-            echo "::error title=Docker Compose version::Docker Compose $raw on the host is unsupported; need >= 2.20.0 so 'up -t' applies to replaced containers."
+            echo "::error title=Docker Compose version::Docker Compose $raw on the host is unsupported; need >= 2.24.0 for 'up -t' and optional env_file."
             exit 1
           fi
           REMOTE_PREFLIGHT
+
+          # For a normal deploy, check the single server-wide deploy lock BEFORE
+          # uploading or modifying any shared file on the host.
+          if [ -z "$POOL_UPGRADE_ACTION" ]; then
+            ssh "${SSH_OPTS[@]}" "$TARGET" 'mkdir -p /opt/tamma-brain/upgrade-state && chmod 700 /opt/tamma-brain/upgrade-state && exec 9>/opt/tamma-brain/upgrade-state/deploy.lock && flock -n 9' \
+              || { echo "::error title=Cell move in progress::a cell move is running, start this deploy again afterwards"; exit 1; }
+          fi
 
           # Ensure target directory exists and upload tracked compose file and cell rollout script.
           ssh "${SSH_OPTS[@]}" "$TARGET" "mkdir -p /opt/tamma-brain/deploy/build-info && chmod 700 /opt/tamma-brain/deploy"
@@ -507,26 +516,28 @@ jobs:
           fi
 
           # Pull, roll out, and verify /readyz locally over loopback.
-          # Holds each pool's whole-pool move lock (flock) for the entire deploy work on
-          # that pool; if a pool is locked or has an unfinished move, leaves its settings
-          # and cells untouched, records the deployed cells in deploy-cells.txt, and the
-          # runner skips retiring the old relay key while any pool is left out.
+          # Takes the single server-wide deploy lock (non-blocking) BEFORE reading or
+          # writing shared deploy state; if a whole-pool move holds it, stops at once
+          # and changes nothing. An unfinished move whose process is gone still leaves
+          # that pool (settings, DB, forwarder, cells) untouched and skips relay-key
+          # retirement.
           DEPLOY_STATUS=0
-          ssh "${SSH_OPTS[@]}" "$TARGET" "USE_TUNNEL='$USE_TUNNEL' CELLS='$CELLS' PAUSED_RUNS_UPLOADED='$PAUSED_RUNS_UPLOADED' bash -s" <<'REMOTE_DEPLOY' || DEPLOY_STATUS=$?
+          ssh "${SSH_OPTS[@]}" "$TARGET" "USE_TUNNEL='$USE_TUNNEL' CELLS='$CELLS' SAVED_ELSA_TAG_DESKTOP='$SAVED_ELSA_TAG_DESKTOP' SAVED_ELSA_TAG_SAAS='$SAVED_ELSA_TAG_SAAS' PAUSED_RUNS_UPLOADED='$PAUSED_RUNS_UPLOADED' bash -s" <<'REMOTE_DEPLOY' || DEPLOY_STATUS=$?
           set -euo pipefail
           cd /opt/tamma-brain/deploy
-          rm -f cell-health.tsv cell-collect.sh deploy-cells.txt
 
           STATE_DIR=/opt/tamma-brain/upgrade-state
           mkdir -p "$STATE_DIR" && chmod 700 "$STATE_DIR"
-          LOCKED_POOLS=""
-          exec 7>"${STATE_DIR}/lock-desktop"
-          if ! flock -n 7; then LOCKED_POOLS="${LOCKED_POOLS} desktop"; fi
-          exec 8>"${STATE_DIR}/lock-saas"
-          if ! flock -n 8; then LOCKED_POOLS="${LOCKED_POOLS} saas"; fi
+          exec 9>"${STATE_DIR}/deploy.lock"
+          if ! flock -n 9; then
+            echo "::error title=Cell move in progress::a cell move is running, start this deploy again afterwards" >&2
+            exit 1
+          fi
 
-          CELLS="$(LOCKED_POOLS="$LOCKED_POOLS" bash /opt/tamma-brain/deploy/apply-pool-pins.sh \
-            /opt/tamma-brain/deploy/.env /opt/tamma-brain/deploy/.env.incoming "$STATE_DIR" "$CELLS")"
+          rm -f cell-health.tsv cell-collect.sh deploy-cells.txt
+          CELLS="$(SAVED_ELSA_TAG_DESKTOP="$SAVED_ELSA_TAG_DESKTOP" SAVED_ELSA_TAG_SAAS="$SAVED_ELSA_TAG_SAAS" \
+            bash /opt/tamma-brain/deploy/apply-pool-pins.sh \
+              /opt/tamma-brain/deploy/.env /opt/tamma-brain/deploy/.env.incoming "$STATE_DIR" "$CELLS")"
           mv /opt/tamma-brain/deploy/.env.incoming /opt/tamma-brain/deploy/.env
           printf '%s\n' "$CELLS" > deploy-cells.txt
 
@@ -541,12 +552,13 @@ jobs:
             docker compose -f docker-compose.cells.yml --profile tunnel up -d --no-deps cloudflared
           fi
 
-          # A pool that reads the flow store needs its forwarder. Never touch a skipped
-          # pool's forwarder or cells while it is locked or mid-move.
+          # Only touch pools not left out by an unfinished move (DB, forwarder, cells).
+          DB_SVCS=()
           FLOWS_ON=()
           FLOWS_OFF=()
           for pool in desktop saas; do
             if [[ " ${CELLS} " != *"=${pool}"* ]]; then continue; fi
+            DB_SVCS+=("elsa-${pool}-db")
             if grep -q "^FLOWS_${pool^^}_RELAY_HOST=." .env; then
               PROFILES+=(--profile "flows-$pool")
               FLOWS_ON+=("$pool")
@@ -555,7 +567,7 @@ jobs:
             fi
           done
 
-          PULL_SVCS=(redis redis-aof-compactor elsa-desktop-db elsa-saas-db gateway)
+          PULL_SVCS=(redis redis-aof-compactor "${DB_SVCS[@]}" gateway)
           for pool in "${FLOWS_ON[@]}"; do PULL_SVCS+=("flow-store-$pool"); done
           for entry in $CELLS; do PULL_SVCS+=("${entry%%=*}"); done
           docker compose -f docker-compose.cells.yml "${PROFILES[@]}" pull "${PULL_SVCS[@]}"
@@ -644,10 +656,10 @@ jobs:
             echo "paused runs: unknown (script not uploaded)"
           fi
 
-          # Bring up shared stores, databases, and the gateway first, without
-          # touching the cells or removing orphans yet.
+          # Bring up shared stores, non-skipped databases, and the gateway first,
+          # without touching the cells or removing orphans yet.
           docker compose -f docker-compose.cells.yml "${PROFILES[@]}" up -d --wait --wait-timeout 60 \
-            redis redis-aof-compactor elsa-desktop-db elsa-saas-db gateway
+            redis redis-aof-compactor "${DB_SVCS[@]}" gateway
 
           # Roll cells one by one within each pool using `up -d -t 60 --wait`
           # (no `--no-deps`, so Compose < 2.29.3 keeps the same config hash):

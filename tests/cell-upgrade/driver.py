@@ -83,15 +83,18 @@ def sign_ed25519(pem_path: Path, message: bytes) -> bytes:
         os.unlink(msg_path)
 
 
-def redact(obj: Any) -> Any:
-    if isinstance(obj, dict):
-        return {
-            k: ("<redacted>" if "token" in k.lower() else redact(v))
-            for k, v in obj.items()
-        }
-    if isinstance(obj, list):
-        return [redact(x) for x in obj]
-    return obj
+def err_code(obj: Any) -> str:
+    """Return ONLY a short error/decision code, never the full response body."""
+    if not isinstance(obj, dict):
+        return "none"
+    for k in ("code", "error"):
+        v = obj.get(k)
+        if isinstance(v, str) and v:
+            return v
+    dec = obj.get("decision")
+    if isinstance(dec, dict) and isinstance(dec.get("kind"), str):
+        return f"decision={dec['kind']}"
+    return "none"
 
 
 class SeatClient:
@@ -215,7 +218,7 @@ class SeatClient:
             retries=5,
         )
         if st not in (200, 201):
-            raise RuntimeError(f"register_device({self.seat}) failed HTTP {st}: {redact(body)}")
+            raise RuntimeError(f"register_device({self.seat}) failed HTTP {st} code={err_code(body)}")
 
 
 def make_issue(title: str, labels: list[str]) -> dict[str, Any]:
@@ -254,7 +257,7 @@ def cursor_from_start(body: dict[str, Any]) -> dict[str, Any]:
 
 def assert_ok(label: str, status: int, body: dict[str, Any]) -> None:
     if status != 200:
-        raise RuntimeError(f"{label} failed HTTP {status}: {redact(body)}")
+        raise RuntimeError(f"{label} failed HTTP {status} code={err_code(body)}")
 
 
 def assert_pool_closed(
@@ -265,12 +268,12 @@ def assert_pool_closed(
     elapsed_s: float,
 ) -> None:
     if status != 503:
-        raise RuntimeError(f"[closed-pool] {label}: expected HTTP 503, got {status}: {redact(body)}")
+        raise RuntimeError(f"[closed-pool] {label}: expected HTTP 503, got HTTP {status} code={err_code(body)}")
     if body.get("code") != "CELL.UNAVAILABLE":
-        raise RuntimeError(f"[closed-pool] {label}: expected code CELL.UNAVAILABLE, got {redact(body)}")
+        raise RuntimeError(f"[closed-pool] {label}: expected code CELL.UNAVAILABLE, got code={err_code(body)}")
     ra_ms = body.get("retry_after_ms")
     if not isinstance(ra_ms, int) or ra_ms <= 0:
-        raise RuntimeError(f"[closed-pool] {label}: expected positive retry_after_ms, got {redact(body)}")
+        raise RuntimeError(f"[closed-pool] {label}: expected positive retry_after_ms, got code={err_code(body)}")
     ra_hdr = headers.get("retry-after", "")
     if not ra_hdr.isdigit() or int(ra_hdr) < 1:
         raise RuntimeError(f"[closed-pool] {label}: expected numeric Retry-After >= 1 header, got {ra_hdr!r}")
@@ -380,7 +383,7 @@ def cmd_seed(gateway_url: str, key_dir: Path, state_path: Path) -> None:
     )
     assert_ok("seed human_run step", st, body)
     if body["decision"]["kind"] != "await_human":
-        raise RuntimeError(f"expected await_human, got {redact(body)}")
+        raise RuntimeError(f"expected await_human, got {err_code(body)}")
     state["human_run"] = {
         "run_id": hr["run_id"],
         "run_token": body["run_token"],
@@ -433,7 +436,7 @@ def cmd_seed(gateway_url: str, key_dir: Path, state_path: Path) -> None:
     )
     assert_ok("seed restore_human_run step", st, body)
     if body["decision"]["kind"] != "await_human":
-        raise RuntimeError(f"expected await_human for restore_human_run, got {redact(body)}")
+        raise RuntimeError(f"expected await_human for restore_human_run, got {err_code(body)}")
     state["restore_human_run"] = {
         "run_id": rhr["run_id"],
         "run_token": body["run_token"],
@@ -476,7 +479,7 @@ def cmd_check_saas(gateway_url: str, key_dir: Path, state_path: Path) -> None:
             print(f">>> SaaS pool live probe passed ({kind})")
             return
         if kind != "execute":
-            raise RuntimeError(f"saas probe unexpected decision: {redact(body)}")
+            raise RuntimeError(f"saas probe unexpected {err_code(body)}")
         nxt = body["decision"]["body"]
         cur = {
             "run_token": body["run_token"],
@@ -575,7 +578,7 @@ def cmd_verify_reopened(gateway_url: str, key_dir: Path, state_path: Path, phase
         st, _, body = d.request("POST", "/v1/workflows/continue", {"run_id": cont_id}, caps=CAP_BY_RUN_ID, retries=5)
         assert_ok(f"[{phase}] /v1/workflows/continue", st, body)
         if body.get("outcome") != "continued":
-            raise RuntimeError(f"[{phase}] /continue unexpected outcome: {redact(body)}")
+            raise RuntimeError(f"[{phase}] /continue unexpected outcome={body.get('outcome')!r} code={err_code(body)}")
         print(f">>> [{phase}] POST /v1/workflows/continue: HTTP 200 outcome=continued")
 
     # 4. /v1/workflows/next-step
@@ -593,7 +596,7 @@ def cmd_verify_reopened(gateway_url: str, key_dir: Path, state_path: Path, phase
     )
     assert_ok(f"[{phase}] /v1/workflows/next-step", st, body)
     if body["decision"]["kind"] != "execute":
-        raise RuntimeError(f"[{phase}] /next-step expected execute, got {redact(body)}")
+        raise RuntimeError(f"[{phase}] /next-step expected execute, got {err_code(body)}")
     print(f">>> [{phase}] POST /v1/workflows/next-step: HTTP 200 -> {body['decision']['body']['stage_id']}")
 
     # 5. /v1/workflows/respond
@@ -611,7 +614,7 @@ def cmd_verify_reopened(gateway_url: str, key_dir: Path, state_path: Path, phase
     )
     assert_ok(f"[{phase}] /v1/workflows/respond", st, body)
     if body["decision"]["kind"] != "execute":
-        raise RuntimeError(f"[{phase}] /respond expected execute, got {redact(body)}")
+        raise RuntimeError(f"[{phase}] /respond expected execute, got {err_code(body)}")
     print(f">>> [{phase}] POST /v1/workflows/respond: HTTP 200 -> {body['decision']['body']['stage_id']}")
 
     # 6. /v1/workflows/start
@@ -640,7 +643,7 @@ def cmd_verify_empty(gateway_url: str, key_dir: Path, state_path: Path) -> None:
         retries=3,
     )
     if st != 404:
-        raise RuntimeError(f"[reset_empty] expected 404 unknown_instance for old run, got HTTP {st}: {redact(body)}")
+        raise RuntimeError(f"[reset_empty] expected 404 unknown_instance for old run, got HTTP {st} code={err_code(body)}")
     print(">>> [reset_empty] Old run token returned HTTP 404 (unknown_instance)")
 
     st, _, body = d.request(
@@ -666,7 +669,7 @@ def cmd_verify_empty(gateway_url: str, key_dir: Path, state_path: Path) -> None:
     )
     assert_ok("[reset_empty] fresh step", st, body)
     if body["decision"]["kind"] != "execute":
-        raise RuntimeError(f"[reset_empty] fresh run did not advance: {redact(body)}")
+        raise RuntimeError(f"[reset_empty] fresh run did not advance, got {err_code(body)}")
     print(f">>> [reset_empty] Fresh run started and advanced -> {body['decision']['body']['stage_id']}")
 
 

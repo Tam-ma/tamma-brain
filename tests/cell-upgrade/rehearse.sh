@@ -102,7 +102,12 @@ docker build -q -t "$OLD_IMAGE" \
   "${ELSA_RELEASED_DIR}/apps/tamma-elsa"
 docker tag "$OLD_IMAGE" "$NEW_IMAGE"
 
-cp deploy/docker-compose.cells.yml "${WORK_DIR}/docker-compose.cells.yml"
+git fetch -q --depth=1 origin main 2>/dev/null || true
+if git cat-file -e origin/main:deploy/docker-compose.cells.yml 2>/dev/null; then
+  git show origin/main:deploy/docker-compose.cells.yml > "${WORK_DIR}/docker-compose.cells.yml"
+else
+  echo "::error::could not read origin/main:deploy/docker-compose.cells.yml" >&2; exit 1
+fi
 cp deploy/hetzner/stuck-runs.sh    "${WORK_DIR}/stuck-runs.sh"
 chmod +x "${WORK_DIR}/stuck-runs.sh"
 
@@ -168,6 +173,29 @@ for cell in desktop-cell-1 desktop-cell-2 saas-cell-1 saas-cell-2; do
   [ "$ok" -eq 1 ] || { echo "::error::${cell} did not load flow index 1" >&2; exit 1; }
 done
 
+# Record all 4 cell container IDs & StartedAt on origin/main's compose file, then
+# swap in this branch's compose file (with optional env_file: required: false and no
+# pool-*.env) and apply it the way normal deploy does: all 4 container IDs must stay identical!
+declare -a MAIN_CIDS=() MAIN_STARTS=()
+for c in desktop-cell-1 desktop-cell-2 saas-cell-1 saas-cell-2; do
+  cid="$(dc ps -q "$c" | head -n1)"
+  MAIN_CIDS+=("$cid")
+  MAIN_STARTS+=("$(docker inspect --format '{{.State.StartedAt}}' "$cid")")
+done
+cp deploy/docker-compose.cells.yml "${WORK_DIR}/docker-compose.cells.yml"
+for c in desktop-cell-1 desktop-cell-2 saas-cell-1 saas-cell-2; do
+  dc up -d -t 60 --wait --wait-timeout 180 "$c" </dev/null >/dev/null
+done
+idx=0
+for c in desktop-cell-1 desktop-cell-2 saas-cell-1 saas-cell-2; do
+  cid_after="$(dc ps -q "$c" | head -n1)"
+  st_after="$(docker inspect --format '{{.State.StartedAt}}' "$cid_after")"
+  if [ "$cid_after" != "${MAIN_CIDS[$idx]}" ] || [ "$st_after" != "${MAIN_STARTS[$idx]}" ]; then
+    echo "::error::first normal deploy with new compose file recreated/restarted ${c}!" >&2; exit 1
+  fi
+  idx=$((idx + 1))
+done
+
 check_resume_env() {
   local svc="$1" want="$2" cid got
   cid="$(dc ps -q "$svc" | head -n1)"
@@ -175,7 +203,7 @@ check_resume_env() {
   [ "$got" = "$want" ] || { echo "::error::${svc}: TAMMA_BRAIN_CELL_RESUME_UNCLAIMED=${got:-unset}, want ${want:-unset}" >&2; exit 1; }
 }
 for c in desktop-cell-1 desktop-cell-2 saas-cell-1 saas-cell-2; do check_resume_env "$c" ""; done
-section_done "1. stack booted & TAMMA_BRAIN_CELL_RESUME_UNCLAIMED unset by default"
+section_done "1. booted on main compose, applied new compose: all 4 container IDs unchanged, switch unset"
 
 # 2. Seed Desktop runs + SaaS live probe.
 python3 tests/cell-upgrade/driver.py seed       "$GATEWAY_URL" "$KEY_DIR" "$RUNS_JSON"
@@ -252,16 +280,37 @@ kill_pg_at() {
     exit 1
   fi
 
-  # Lock MUST be held while process group is alive (and normal deploy / 2nd wrapper blocked).
-  if flock -n "${STATE_DIR}/lock-desktop" true 2>/dev/null; then
+  # Single server-wide deploy.lock MUST be held while process group is alive.
+  if flock -n "${STATE_DIR}/deploy.lock" true 2>/dev/null; then
     kill -9 -- "-${pgid}" 2>/dev/null || true
-    echo "::error::lock-desktop was NOT held at kill point '${point}'" >&2
+    echo "::error::deploy.lock was NOT held at kill point '${point}'" >&2
     exit 1
   fi
   if [ "$point" = "during_stop" ]; then
     local lock_rc=0
     run_wrapper "$op_id" "$action" "$tag" 0 >/dev/null 2>&1 || lock_rc=$?
-    [ "$lock_rc" -ne 0 ] || { kill -9 -- "-${pgid}" 2>/dev/null || true; echo "::error::flock allowed 2nd move" >&2; exit 1; }
+    [ "$lock_rc" -ne 0 ] || { kill -9 -- "-${pgid}" 2>/dev/null || true; echo "::error::deploy.lock allowed 2nd move" >&2; exit 1; }
+
+    # Point 8: normal deploy's lock step while a move holds deploy.lock must stop cleanly
+    # with the exact message and leave .env untouched!
+    local env_before env_after nd_rc=0 nd_out=""
+    env_before="$(sha256sum "${WORK_DIR}/.env" | cut -d' ' -f1)"
+    cp "${WORK_DIR}/.env" "${WORK_DIR}/incoming-lock-test.env"
+    sed -i "s|^TAMMA_ELSA_DESKTOP_IMAGE=.*|TAMMA_ELSA_DESKTOP_IMAGE=tamma-elsa:sha-stale00|" "${WORK_DIR}/incoming-lock-test.env"
+    nd_out="$(bash -euo pipefail -c '
+      exec 9>"$1/deploy.lock"
+      if ! flock -n 9; then
+        echo "::error title=Cell move in progress::a cell move is running, start this deploy again afterwards" >&2
+        exit 1
+      fi
+      mv "$2/incoming-lock-test.env" "$2/.env"
+    ' _ "$STATE_DIR" "$WORK_DIR" 2>&1)" || nd_rc=$?
+    env_after="$(sha256sum "${WORK_DIR}/.env" | cut -d' ' -f1)"
+    if [ "$nd_rc" -eq 0 ] || ! grep -q "a cell move is running, start this deploy again afterwards" <<<"$nd_out" || [ "$env_before" != "$env_after" ]; then
+      kill -9 -- "-${pgid}" 2>/dev/null || true
+      echo "::error::normal deploy lock check failed while move held deploy.lock" >&2; exit 1
+    fi
+    rm -f "${WORK_DIR}/incoming-lock-test.env"
   fi
 
   # Kill the WHOLE process group and verify every process AND the lock are gone.
@@ -276,8 +325,8 @@ kill_pg_at() {
     sleep 0.2
   done
   [ "$alive" -eq 0 ] || { echo "::error::process group ${pgid} still has live processes after kill at '${point}'" >&2; exit 1; }
-  flock -n "${STATE_DIR}/lock-desktop" true \
-    || { echo "::error::lock-desktop still held after killing process group at '${point}'" >&2; exit 1; }
+  flock -n "${STATE_DIR}/deploy.lock" true \
+    || { echo "::error::deploy.lock still held after killing process group at '${point}'" >&2; exit 1; }
   python3 tests/cell-upgrade/driver.py check-saas "$GATEWAY_URL" "$KEY_DIR" "$RUNS_JSON"
 }
 
@@ -296,9 +345,7 @@ sed -i "s|^TAMMA_ELSA_DESKTOP_IMAGE=.*|TAMMA_ELSA_DESKTOP_IMAGE=${NEW_IMAGE}|" "
 filt_err="$(bash deploy/hetzner/apply-pool-pins.sh "${WORK_DIR}/.env" "${WORK_DIR}/incoming.env" "$STATE_DIR" \
   "desktop-cell-1=desktop desktop-cell-2=desktop saas-cell-1=saas saas-cell-2=saas" 2>&1 >/dev/null || true)"
 grep -q "unfinished whole-pool move" <<<"$filt_err" || { echo "::error::normal deploy did not skip unfinished move" >&2; exit 1; }
-rc=0; run_wrapper "rehearsal-conflict" reset_empty "$NEW_TAG" 0 >/dev/null 2>&1 || rc=$?
-[ "$rc" -ne 0 ] || { echo "::error::reset_empty allowed during unfinished upgrade" >&2; exit 1; }
-section_done "3b. kill #2 during_stop: flock, 6-endpoint 503/Retry-After, normal deploy skip"
+section_done "3b. kill #2 during_stop: deploy.lock blocked normal deploy, 6-endpoint 503/Retry-After, unfinished skip"
 
 kill_pg_at "after_one_started" "$OP_UPG" upgrade "$NEW_TAG"
 section_done "3c. kill #3 after_one_started (half-started pool): PGID & lock gone, SaaS OK"
@@ -336,18 +383,28 @@ python3 tests/cell-upgrade/driver.py verify-reopened "$GATEWAY_URL" "$KEY_DIR" "
 python3 tests/cell-upgrade/driver.py check-saas      "$GATEWAY_URL" "$KEY_DIR" "$RUNS_JSON"
 section_done "3e. kill #5 before_final_line + same OP_ID idempotency, 1 backup, switch=true, 6 endpoints 200 OK"
 
-# 4. Normal deploy after successful move: pin protects old GitHub tag and clears on match.
+# 4. Normal deploy after successful move:
+#    - one-off elsa_image_tag matching PIN_TAG while saved var is old MUST keep pin
+#    - old GitHub var gets overridden by pin
+#    - saved var matching PIN_TAG clears pin; pool-desktop.env persists
+cp "${WORK_DIR}/.env" "${WORK_DIR}/oneoff-gh.env"
+SAVED_ELSA_TAG_DESKTOP="$OLD_TAG" SAVED_ELSA_TAG_SAAS="$OLD_TAG" \
+  bash deploy/hetzner/apply-pool-pins.sh "${WORK_DIR}/.env" "${WORK_DIR}/oneoff-gh.env" "$STATE_DIR" "desktop-cell-1=desktop saas-cell-1=saas" >/dev/null
+[ -f "${STATE_DIR}/pin-desktop.env" ] || { echo "::error::one-off tag cleared pin while saved var was old" >&2; exit 1; }
+
 cp "${WORK_DIR}/.env" "${WORK_DIR}/old-gh.env"
 sed -i "s|^TAMMA_ELSA_DESKTOP_IMAGE=.*|TAMMA_ELSA_DESKTOP_IMAGE=${OLD_IMAGE}|" "${WORK_DIR}/old-gh.env"
-bash deploy/hetzner/apply-pool-pins.sh "${WORK_DIR}/.env" "${WORK_DIR}/old-gh.env" "$STATE_DIR" "desktop-cell-1=desktop saas-cell-1=saas" >/dev/null
+SAVED_ELSA_TAG_DESKTOP="$OLD_TAG" SAVED_ELSA_TAG_SAAS="$OLD_TAG" \
+  bash deploy/hetzner/apply-pool-pins.sh "${WORK_DIR}/.env" "${WORK_DIR}/old-gh.env" "$STATE_DIR" "desktop-cell-1=desktop saas-cell-1=saas" >/dev/null
 grep -q "^TAMMA_ELSA_DESKTOP_IMAGE=${NEW_IMAGE}$" "${WORK_DIR}/old-gh.env" || { echo "::error::pin did not protect against old tag" >&2; exit 1; }
 [ -f "${STATE_DIR}/pin-desktop.env" ] || { echo "::error::pin cleared prematurely" >&2; exit 1; }
 
 cp "${WORK_DIR}/.env" "${WORK_DIR}/new-gh.env"
-bash deploy/hetzner/apply-pool-pins.sh "${WORK_DIR}/.env" "${WORK_DIR}/new-gh.env" "$STATE_DIR" "desktop-cell-1=desktop saas-cell-1=saas" >/dev/null
-[ ! -f "${STATE_DIR}/pin-desktop.env" ] || { echo "::error::pin not cleared on tag match" >&2; exit 1; }
+SAVED_ELSA_TAG_DESKTOP="$NEW_TAG" SAVED_ELSA_TAG_SAAS="$OLD_TAG" \
+  bash deploy/hetzner/apply-pool-pins.sh "${WORK_DIR}/.env" "${WORK_DIR}/new-gh.env" "$STATE_DIR" "desktop-cell-1=desktop saas-cell-1=saas" >/dev/null
+[ ! -f "${STATE_DIR}/pin-desktop.env" ] || { echo "::error::pin not cleared when saved var matched" >&2; exit 1; }
 [ -f "${WORK_DIR}/pool-desktop.env" ] || { echo "::error::pool-desktop.env disappeared" >&2; exit 1; }
-section_done "4. post-move pin protected old tag & cleared on match; pool-desktop.env persisted"
+section_done "4. pin kept on one-off tag, protected old tag & cleared when saved var matched"
 
 # 5. Failure drills: other-pool-closed refusal, unclean stop, stuck-runs reopen + missing script, backup retention.
 for c in saas-cell-1 saas-cell-2; do
@@ -415,8 +472,13 @@ kill_pg_at "during_load" "$OP_REST" restore ""
 section_done "6b. kill #7 during_load (live pg_restore killed): PGID & lock gone, SaaS OK"
 
 kill_pg_at "after_one_registered" "$OP_REST" restore ""
-# Plant a sentinel table in restored elsa: because PHASE=reopening is set, the retry
-# MUST skip step 5 (drop/create/load) and preserve this sentinel!
+# Point 2 & 3 proof during PHASE=reopening:
+# - reset_empty is REFUSED once PHASE=reopening is set
+# - stop desktop-cell-2 so it is missing during reopening (Step 6 MUST start it again!)
+# - plant a sentinel table in restored elsa (Step 5 MUST be skipped so sentinel survives!)
+rc=0; run_wrapper "rehearsal-reopen-refuse" reset_empty "$NEW_TAG" 0 >/dev/null 2>&1 || rc=$?
+[ "$rc" -ne 0 ] || { echo "::error::reset_empty was allowed once phase=reopening was set" >&2; exit 1; }
+dc stop -t 10 desktop-cell-2 >/dev/null
 dc exec -T elsa-desktop-db psql -X -q -v ON_ERROR_STOP=1 -U elsa -d elsa \
   -c 'CREATE TABLE _reopening_sentinel (v int); INSERT INTO _reopening_sentinel VALUES (1);' >/dev/null
 rest_out="$(run_wrapper "$OP_REST" restore "" 0 2>&1)"

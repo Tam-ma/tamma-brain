@@ -1,22 +1,25 @@
 #!/usr/bin/env bash
-# Reconciles a normal/automatic deploy's incoming .env against active pool locks,
-# unfinished whole-pool moves (STATE_DIR/move-<pool>.env), and post-move pins
-# (STATE_DIR/pin-<pool>.env).
+# Reconciles a normal/automatic deploy's incoming .env against unfinished
+# whole-pool moves (STATE_DIR/move-<pool>.env) and post-move pins
+# (STATE_DIR/pin-<pool>.env). Caller holds STATE_DIR/deploy.lock before reading
+# or writing shared deploy files.
 #
 # Rules:
-# 1. Locked pool (named in LOCKED_POOLS) or unfinished move (move-<pool>.env exists):
+# 1. Unfinished move (move-<pool>.env exists, process gone):
 #    - Keep that pool's existing .env lines (TAMMA_ELSA_<POOL>_IMAGE, FLOWS_<POOL>_*)
 #      untouched; exclude its cells from the printed roll list; print one plain line.
-# 2. Post-move pin (pin-<pool>.env exists, no lock/unfinished move):
-#    - If the new .env's image tag already matches PIN_TAG, remove pin-<pool>.env;
-#    - Otherwise override TAMMA_ELSA_<POOL>_IMAGE=PIN_IMAGE so a queued normal deploy
-#      cannot roll the pool back to the old image.
+# 2. Post-move pin (pin-<pool>.env exists, no unfinished move):
+#    - Clear pin-<pool>.env ONLY when the saved GitHub Environment variable
+#      (SAVED_ELSA_TAG_<POOL>) itself matches PIN_TAG (a one-off elsa_image_tag
+#      input never clears the pin while the saved variable is still old);
+#    - While pinned, override TAMMA_ELSA_<POOL>_IMAGE=PIN_IMAGE so a queued normal
+#      deploy cannot roll the pool back to the old image.
 # (The TAMMA_BRAIN_CELL_RESUME_UNCLAIMED switch lives in optional ./pool-<pool>.env,
 # which normal deploys never touch.)
 #
 # Usage:
-#   [LOCKED_POOLS="desktop"] apply-pool-pins.sh <old_env> <new_env> <state_dir> <cells_list>
-# Writes reconciled .env to <new_env> in place and prints the filtered <cells_list> to stdout.
+#   SAVED_ELSA_TAG_DESKTOP=<tag> SAVED_ELSA_TAG_SAAS=<tag> \
+#     apply-pool-pins.sh <old_env> <new_env> <state_dir> <cells_list>
 set -euo pipefail
 umask 077
 
@@ -25,7 +28,6 @@ OLD_ENV="$1"
 NEW_ENV="$2"
 STATE_DIR="$3"
 CELLS_IN="$4"
-LOCKED_POOLS="${LOCKED_POOLS:-}"
 
 get_kv() {
   local f="$1" k="$2"
@@ -58,13 +60,8 @@ for pool in desktop saas; do
   move_f="${STATE_DIR}/move-${pool}.env"
   pin_f="${STATE_DIR}/pin-${pool}.env"
   img_k="TAMMA_ELSA_${POOL_UPPER}_IMAGE"
-
-  if [[ " ${LOCKED_POOLS} " == *" ${pool} "* ]]; then
-    echo "Pool ${pool} is locked by an active whole-pool move; leaving its cells and settings untouched." >&2
-    SKIP_POOLS+=("$pool")
-    preserve_pool_env "$POOL_UPPER"
-    continue
-  fi
+  saved_var_name="SAVED_ELSA_TAG_${POOL_UPPER}"
+  saved_tag="${!saved_var_name:-}"
 
   if [ -f "$move_f" ]; then
     echo "Pool ${pool} has an unfinished whole-pool move; leaving its cells and settings untouched." >&2
@@ -77,11 +74,9 @@ for pool in desktop saas; do
     PIN_IMAGE="" PIN_TAG=""
     # shellcheck disable=SC1090
     . "$pin_f"
-    want_img="$(get_kv "$NEW_ENV" "$img_k")"
-    want_tag="${want_img##*:}"
-    if [ -n "$PIN_TAG" ] && [ "$want_tag" = "$PIN_TAG" ]; then
+    if [ -n "$PIN_TAG" ] && [ "$saved_tag" = "$PIN_TAG" ]; then
       rm -f "$pin_f"
-      echo "Pool ${pool} deploy variable now matches pinned tag ${PIN_TAG}; cleared pin." >&2
+      echo "Pool ${pool} saved variable now matches pinned tag ${PIN_TAG}; cleared pin." >&2
     else
       echo "Pool ${pool} is pinned to ${PIN_TAG}; keeping pinned image for this deploy." >&2
       set_kv "$NEW_ENV" "$img_k" "$PIN_IMAGE"

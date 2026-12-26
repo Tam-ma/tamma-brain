@@ -74,23 +74,23 @@ retry_sleep="${CELL_WAIT_RETRY_SLEEP:-10}"
 [[ "$retry_sleep" =~ ^[1-9][0-9]{0,2}$ ]] || retry_sleep=10
 flows_on="${CELL_FLOWS_ON:-}"
 
-# Require Docker Compose >= 2.20.0, where `up -t` passes the stop timeout to
-# ContainerStop for the old container being replaced.
+# Require Docker Compose >= 2.24.0 (for `up -t` stop timeout and optional
+# `env_file` with `required: false`).
 check_compose_version() {
   local raw ver major minor
   if ! raw="$(docker compose version --short </dev/null 2>/dev/null)"; then
-    echo "::error title=Docker Compose version::Could not read Docker Compose version (need >= 2.20.0 so 'up -t' applies to replaced containers)."
+    echo "::error title=Docker Compose version::Could not read Docker Compose version (need >= 2.24.0)."
     exit 1
   fi
   ver="${raw#v}"
   if [[ "$ver" =~ ^([0-9]+)\.([0-9]+) ]]; then
     major="${BASH_REMATCH[1]}"
     minor="${BASH_REMATCH[2]}"
-    if [ "$major" -gt 2 ] || { [ "$major" -eq 2 ] && [ "$minor" -ge 20 ]; }; then
+    if [ "$major" -gt 2 ] || { [ "$major" -eq 2 ] && [ "$minor" -ge 24 ]; }; then
       return 0
     fi
   fi
-  echo "::error title=Docker Compose version::Docker Compose $raw is unsupported; need >= 2.20.0 so 'up -t' applies to replaced containers."
+  echo "::error title=Docker Compose version::Docker Compose $raw is unsupported; need >= 2.24.0 for 'up -t' and optional env_file."
   exit 1
 }
 
