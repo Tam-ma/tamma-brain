@@ -1243,7 +1243,7 @@ async fn next_step(
     auth: WaitAuthed,
     deadline: Option<Extension<WaitDeadline>>,
     headers: HeaderMap,
-    WireJson(req): WireJson<NextStepRequest>,
+    WireJson(mut req): WireJson<NextStepRequest>,
 ) -> Result<Response, ApiError> {
     let ctx = &auth.ctx;
     let mut now = st.now();
@@ -1277,7 +1277,11 @@ async fn next_step(
         step_seq: req.step_seq,
         op: Op::NextStep,
     };
+    // The filed issue is not part of what makes a receipt the same: a client
+    // that does the step again finds the issue it filed and says `reused`.
+    let filed_issue = req.receipt.filed_issue.take();
     let fp = request_fingerprint(&encode(&req)?, opted_in);
+    req.receipt.filed_issue = filed_issue;
     let cached = st.idem.lookup(&key, &fp, now);
     if let IdemOutcome::Hit(body) = cached {
         st.metrics.idempotent_replay();
