@@ -4918,6 +4918,7 @@ impl ElsaCellBackend {
                 continue;
             };
             let child_run_id = id.to_string();
+            spawn.children.retain(|c| c.child_run_id != child_run_id);
             let states = spawn.child_states.get_or_insert_with(Vec::new);
             let at = states.iter().position(|s| s.child_run_id == child_run_id);
             let at = at.unwrap_or_else(|| {
