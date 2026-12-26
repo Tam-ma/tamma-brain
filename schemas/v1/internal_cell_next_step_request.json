@@ -232,6 +232,31 @@
         }
       }
     },
+    "FiledIssue": {
+      "description": "The issue of a `file_issue` step ([`StepReceipt::filed_issue`]).",
+      "type": "object",
+      "required": [
+        "doc_location",
+        "number"
+      ],
+      "properties": {
+        "doc_location": {
+          "$ref": "#/definitions/IssueDocLocation"
+        },
+        "number": {
+          "type": "integer",
+          "format": "int32",
+          "minimum": 1.0
+        },
+        "reused": {
+          "description": "An open issue with the same title was used instead of a new one.",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        }
+      }
+    },
     "FillReasonCode": {
       "description": "Why the client could not fill a text or show a wait's questions (the cell's `CatalogFillReasons`), or could not use a step's prompt (Tamma engine 13): a receipt's `reason_code` with `failed`, or a respond's `reason_code` instead of a `choice`. Which codes a step or a wait takes is the cell's to judge; the Full gateway passes every one on.\n\nRead only from a JSON string: a derived reader would also take an object such as `{\"fill_too_long\": null}`.",
       "oneOf": [
@@ -325,6 +350,18 @@
           "$ref": "#/definitions/ChildOutcome"
         }
       }
+    },
+    "IssueDocLocation": {
+      "description": "Where the client noted the issue in the project.",
+      "type": "string",
+      "enum": [
+        "dev_bugs",
+        "wiki",
+        "code_comment",
+        "changelog",
+        "pr_body",
+        "none"
+      ]
     },
     "ReceiptStatus": {
       "type": "string",
@@ -870,6 +907,17 @@
           "anyOf": [
             {
               "$ref": "#/definitions/Role"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "filed_issue": {
+          "description": "Of a `file_issue` step, with `action_outcome: done`: the issue the client filed or used again. The cell never refuses over it, so a value it could not use counts as missing, which means \"not filed\". The issue's address is not read and never sent on.",
+          "anyOf": [
+            {
+              "$ref": "#/definitions/FiledIssue"
             },
             {
               "type": "null"

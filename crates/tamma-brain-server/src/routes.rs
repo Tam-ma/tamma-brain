@@ -1319,6 +1319,9 @@ async fn next_step(
         signal(&st, &seat, Signal::OutOfOrder, now)?;
         return Err(CoreError::StaleStep.into());
     }
+    if req.receipt.settle_left_out {
+        tracing::warn!(stage = %claims.stage_id, "a receipt's settle is not passed on; left out");
+    }
     let need = claims
         .cell_id
         .as_deref()

@@ -2921,6 +2921,60 @@ pub struct StepReceipt {
     /// Engine 22: what the client measured about the disputed refusal.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub verification: Option<Box<crate::RefusalVerification>>,
+    /// Of a `file_issue` step, with `action_outcome: done`: the issue the
+    /// client filed or used again. The cell never refuses over it, so a
+    /// value it could not use counts as missing, which means "not filed".
+    /// The issue's address is not read and never sent on.
+    #[serde(
+        default,
+        deserialize_with = "filed_issue_or_missing",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub filed_issue: Option<FiledIssue>,
+    /// The receipt had a `settle`. The gateway does not pass it on, and logs
+    /// that it left it out; nothing of its value is kept.
+    #[serde(
+        rename = "settle",
+        default,
+        deserialize_with = "is_there",
+        skip_serializing
+    )]
+    #[schemars(skip)]
+    pub settle_left_out: bool,
+}
+
+fn is_there<'de, D: serde::Deserializer<'de>>(d: D) -> Result<bool, D::Error> {
+    Ok(Option::<serde::de::IgnoredAny>::deserialize(d)?.is_some())
+}
+
+/// The issue of a `file_issue` step ([`StepReceipt::filed_issue`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct FiledIssue {
+    #[schemars(range(min = 1))]
+    pub number: i32,
+    /// An open issue with the same title was used instead of a new one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reused: Option<bool>,
+    pub doc_location: IssueDocLocation,
+}
+
+/// Where the client noted the issue in the project.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum IssueDocLocation {
+    DevBugs,
+    Wiki,
+    CodeComment,
+    Changelog,
+    PrBody,
+    None,
+}
+
+fn filed_issue_or_missing<'de, D: serde::Deserializer<'de>>(
+    d: D,
+) -> Result<Option<FiledIssue>, D::Error> {
+    let filed = FiledIssue::deserialize(serde_json::Value::deserialize(d)?).ok();
+    Ok(filed.filter(|f| f.number > 0))
 }
 
 impl StepReceipt {
