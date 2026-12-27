@@ -954,7 +954,7 @@ kill_cell_unclean() {
     || { echo "::error::kill_cell_unclean: ${svc} ended as '${st}', want 'exited 137'" >&2; exit 1; }
 }
 
-# Captures a pool's full observable state (containers & image IDs, .env, pin/move/done state files,
+# Captures a pool's full observable state (containers & image IDs, .env, pin/move/done state files, gateway registrations,
 # and DB table row counts + content digest) so refusal checks prove nothing changed.
 # claims=stored (only where the cells themselves were restarted): the claims digest leaves out the
 # lock counter and its time. The lock counter goes to <out>.locks, because a starting cell
@@ -981,6 +981,9 @@ snapshot_pool_state() {
         printf '%s ABSENT\n' "$(basename "$f")"
       fi
     done
+    echo "=== GATEWAY ==="
+    printf 'header = "Authorization: Bearer %s"\n' "$ADMIN_TOK" | curl -fsS -K - "${GATEWAY_URL}/v1/admin/cells" \
+      | python3 -c 'import json,sys; keep=("cell_id","pool","status","base_url","region","weight","max_tenants"); [print(json.dumps({k: c.get(k) for k in keep})) for c in sorted(json.load(sys.stdin)["cells"], key=lambda c: c["cell_id"]) if c["pool"]==sys.argv[1]]' "$pool"
     echo "=== DB ==="
     run_rehearsal_psql "$db_svc" -t -A -v claim_row="$claim_row" <<'SQL'
 SELECT k || '|' || cnt || '|' || dig FROM (
@@ -1006,6 +1009,12 @@ SELECT k || '|' || cnt || '|' || dig FROM (
 ) s ORDER BY ord;
 SQL
   } > "$out"
+}
+
+assert_desktop_offline() {
+  printf 'header = "Authorization: Bearer %s"\n' "$ADMIN_TOK" | curl -fsS -K - "${GATEWAY_URL}/v1/admin/cells" \
+    | python3 -c 'import json,sys; c={x["cell_id"]: x["status"] for x in json.load(sys.stdin)["cells"] if x["pool"]=="desktop"}; assert c=={"desktop-cell-1":"offline","desktop-cell-2":"offline"}, c' \
+    || { echo "::error::desktop cells are not both offline after: $1" >&2; exit 1; }
 }
 
 REFUSAL_SUMMARY_FILE="${WORK_DIR}/refusal-summary.tsv"
@@ -1277,7 +1286,7 @@ h_before="$(relay_probe flow-relay-desktop /health)"
 s_before="$(relay_probe flow-relay-desktop "/v1/lite/flow-store/${FLOWS_CHANNEL}/index.json")"
 grep -q ' 200 ' <<<"$h_before" || { echo "::error::flow-relay-desktop /health not 200 while blocked: ${h_before}" >&2; exit 1; }
 grep -q ' 503 ' <<<"$s_before" || { echo "::error::flow-relay-desktop store request not 503 while blocked: ${s_before}" >&2; exit 1; }
-rc=0; blk_out="$(WAIT_TIMEOUT=20 RESTORE_MOVE_ID="$OP_PRE_REST" run_wrapper "rehearsal-rest-blocked" restore "" 0 2>&1)" || rc=$?
+rc=0; blk_out="$(RESTORE_MOVE_ID="$OP_PRE_REST" run_wrapper "rehearsal-rest-blocked" restore "" 0 2>&1)" || rc=$?
 relay_desk_cid_after="$(dc ps -q flow-relay-desktop | head -n1)"
 relay_desk_health="$(docker inspect --format '{{if .State.Health}}{{.State.Health.Status}}{{else}}none{{end}}' "$relay_desk_cid_after" 2>/dev/null || true)"
 h_after="$(relay_probe flow-relay-desktop /health)"
@@ -1298,9 +1307,7 @@ echo ">>> [refusal-5-blocked-store] restore with blocked flow store (cid unchang
 if grep -q '^PHASE=reopening' "${STATE_DIR}/move-desktop.env"; then
   echo "::error::restore with blocked flow store began to reopen" >&2; exit 1
 fi
-printf 'header = "Authorization: Bearer %s"\n' "$ADMIN_TOK" | curl -fsS -K - "${GATEWAY_URL}/v1/admin/cells" \
-  | python3 -c 'import json,sys; c={x["cell_id"]: x["status"] for x in json.load(sys.stdin)["cells"] if x["pool"]=="desktop"}; assert c=={"desktop-cell-1":"offline","desktop-cell-2":"offline"}, c' \
-  || { echo "::error::desktop cells are not both offline after the refused restore" >&2; exit 1; }
+assert_desktop_offline "refused restore"
 python3 tests/cell-upgrade/driver.py check-pool-offline "$GATEWAY_URL" "$KEY_DIR"
 record_refusal "5_blocked_store" "restore_flows_stale" "closed"
 
@@ -1523,6 +1530,7 @@ rm -f "${CELL_CONTRACT_STORE_DIR}/.block-saas"
 if [ "$rc" -eq 0 ] || ! grep -q "post_move_flows_changed" <<<"$c4_out"; then
   echo "::error::C-4 planted newly-startable version was not refused by post-move check (rc=${rc})" >&2; exit 1
 fi
+assert_desktop_offline "refused planted flow"
 c4_rest="$(RESTORE_MOVE_ID="rehearsal-c4-planted" run_wrapper "rehearsal-c4-restore" restore "" 0 2>&1)"
 grep -q "^POOL_MOVE_DONE action=restore pool=desktop tag=${OLD_TAG}$" <<<"$c4_rest" \
   || { echo "::error::C-4 cleanup restore did not finish" >&2; exit 1; }
@@ -1705,10 +1713,14 @@ section_done "4d. upgrade kill #4 after_pin: PGID & lock gone, pin present, SaaS
 
 kill_pg_at "after_one_registered" "$OP_UPG" upgrade "$NEW_TAG"
 # Point 6: restore once PHASE=reopening has begun MUST be refused (even with matching RESTORE_MOVE_ID)!
+snapshot_pool_state desktop "${WORK_DIR}/ref-5-uprop.before"
 rc=0; reop_rest="$(RESTORE_MOVE_ID="$OP_UPG" run_wrapper "rehearsal-rest-reopening" restore "" 0 2>&1)" || rc=$?
 if [ "$rc" -eq 0 ] || ! grep -q "reopening_locked" <<<"$reop_rest"; then
   echo "::error::restore during PHASE=reopening was not refused!" >&2; exit 1
 fi
+snapshot_pool_state desktop "${WORK_DIR}/ref-5-uprop.after"
+assert_pool_state_unchanged "refusal-5 (restore while an upgrade reopens)" "${WORK_DIR}/ref-5-uprop.before" "${WORK_DIR}/ref-5-uprop.after"
+record_refusal "5_upgrade_reopening" "reopening_locked"
 # Round 6 Point 2: desktop killed after 1 cell registered -> saas MUST refuse!
 rc=0; saas_early="$(MOVE_POOL=saas run_wrapper "rehearsal-saas-early" upgrade "$NEW_TAG" 0 2>&1)" || rc=$?
 if [ "$rc" -eq 0 ] || ! grep -q "was not closed" <<<"$saas_early"; then

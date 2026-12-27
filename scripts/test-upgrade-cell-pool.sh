@@ -763,6 +763,16 @@ case "$cmd" in
           if [ "${STUB_FLOW_INDEX_FAIL:-0}" = "1" ]; then exit 1; fi
           if [ "${STUB_POST_INDEX_FAIL:-0}" = "1" ] && grep -q '^compose up ' "$STUB_LOG" 2>/dev/null; then exit 1; fi
           if [ -n "${STUB_POST_INDEX_JSON:-}" ] && grep -q '^compose up ' "$STUB_LOG" 2>/dev/null; then
+            # With STUB_POST_INDEX_ONCE the store answers once and can't be read after that.
+            if [ "${STUB_POST_INDEX_ONCE:-0}" = "1" ]; then
+              if [ -f "$STUB_DIR/post_index_read" ]; then exit 1; fi
+              : > "$STUB_DIR/post_index_read"
+            fi
+            # With STUB_POST_INDEX_SLOW every answer after the first takes longer than the time that is left.
+            if [ "${STUB_POST_INDEX_SLOW:-0}" = "1" ]; then
+              if [ -f "$STUB_DIR/post_index_read" ]; then sleep 9; fi
+              : > "$STUB_DIR/post_index_read"
+            fi
             printf '%s\n' "$STUB_POST_INDEX_JSON"; exit 0
           fi
           if [ -n "${STUB_FLOW_INDEX_JSON:-}" ]; then
@@ -1119,7 +1129,7 @@ run_u() {
   printf '%s' "test-admin-secret" | env PATH="$stub/u/bin:$PATH" \
     OP_ID="$op_id" RUN_ATTEMPT="$attempt" STUB_DIR="$stub/u" STUB_LOG="$stub/u/log" STATE_DIR="$stub/u/state" \
     STUCK_RUNS_SCRIPT="$stub/u/stuck-runs.sh" UNEXPECTED_RUNS_SCRIPT="$stub/u/unexpected-runs.sh" \
-    MIN_FREE_MIB=1 DRAIN_WAIT=0 WAIT_TIMEOUT=2 MANIFEST_TIMEOUT=2 MANIFEST_TRY_TIMEOUT=2 MANIFEST_RETRY_INTERVAL=1 CLOSE_RETRY_WAIT=0 \
+    MIN_FREE_MIB=1 DRAIN_WAIT=0 WAIT_TIMEOUT=2 MANIFEST_TIMEOUT=6 MANIFEST_TRY_TIMEOUT=2 MANIFEST_RETRY_INTERVAL=1 CLOSE_RETRY_WAIT=0 \
     "$@" bash "$stub/u/scripts/upgrade-cell-pool.sh" "$action" "$stub/u/docker-compose.cells.yml" -- "$pool"
 }
 
@@ -4239,7 +4249,7 @@ STUB
   rm -f "$stub/u/mf_http.count" "$stub/u/mf_trace" "$stub/u/mf_fail.count"
   echo "PASS group: Manifest retries (M-retry-1..9)"
 
-  # F1-F12: the cells must hold the list the store has now; the printed next step fits the phase and works.
+  # F1-F17: the cells must hold the list the store has now; the printed next step fits the phase and works.
   f_reset() {
     rm -f "$stub/u/state/move-desktop.env" "$stub/u/state/done-desktop.env" "$stub/u/state/pin-desktop.env" "$stub/u/state/flows-desktop-"* \
       "$stub/u/mf_fail.count" "$stub/u/mf_behind.count" "$stub/u/cell_state."* "$stub/u/running_img."*
@@ -4266,6 +4276,12 @@ print(json.dumps({"schema":"tamma.signed-flow-index.v1","payload":base64.urlsafe
   fi
   out_f1b="$(run_u op-f1b upgrade TARGET_IMAGE="$F_NEW" STUB_FLOW_SEQ=6 STUB_POST_INDEX_JSON="$f_idx6" 2>&1)" || fail "F1 (repeat with the current list) failed: $out_f1b"
   grep -q '^POOL_MOVE_DONE action=upgrade pool=desktop tag=sha-e290001$' <<<"$out_f1b" || fail "F1 repeat missing POOL_MOVE_DONE: $out_f1b"
+  #     Time that runs out while the store is read again does not hide that the cells are behind.
+  f_reset; rm -f "$stub/u/post_index_read"
+  rc=0; out_f1c="$(run_u op-f1c upgrade TARGET_IMAGE="$F_NEW" MANIFEST_TIMEOUT=6 STUB_POST_INDEX_JSON="$f_idx6" STUB_POST_INDEX_SLOW=1 2>&1)" || rc=$?
+  if [ "$rc" -eq 0 ] || ! grep -q "post_move_flows_behind" <<<"$out_f1c" || grep -q "post_move_index_unreadable" <<<"$out_f1c" || ! f_closed; then
+    fail "F1 (time runs out in the second round): expected post_move_flows_behind with pool closed! rc=$rc out=$out_f1c"
+  fi
   # F2: a cell that takes the current list over within the time does not stop the move.
   f_reset
   out_f2="$(run_u op-f2 upgrade TARGET_IMAGE="$F_NEW" MANIFEST_TIMEOUT=12 STUB_MANIFEST_BEHIND_N=1 2>&1)" || fail "F2 (list taken over in time) failed: $out_f2"
@@ -4386,7 +4402,7 @@ print(json.dumps({"schema":"tamma.signed-flow-index.v1","payload":base64.urlsafe
   fi
   # F12: a read that ends after the shared deadline does not count, and commands get only the time that is left.
   f12="$(bash -c '
-    eval "$(sed -n "/^within_deadline()/,/^}/p;/^read_cell_manifest()/,/^}/p" "$1")"
+    eval "$(sed -n "/^within_deadline()/,/^}/p;/^is_manifest()/,/^}/p;/^read_cell_manifest()/,/^}/p" "$1")"
     CMD_TIMEOUT=30 MANIFEST_TRY_TIMEOUT=30 MANIFEST_TIMEOUT=120 MANIFEST_RETRY_INTERVAL=1 DETAIL_LOG=/dev/null DC=(true)
     single_running_cid() { echo cid; }
     run_bounded() { if [ "$2" = true ]; then sleep 3; fi; echo "{\"flows\":[],\"flow_store\":{}}"; }
@@ -4395,8 +4411,52 @@ print(json.dumps({"schema":"tamma.signed-flow-index.v1","payload":base64.urlsafe
     within_deadline "$((SECONDS + 5))" show; echo "after=$CMD_TIMEOUT"
     within_deadline "$SECONDS" show || echo expired' _ "$upgrade" 2>&1)"
   [ "$f12" = "$(printf 'late-refused\nlimit=5\nafter=30\nexpired')" ] || fail "F12 (shared deadline): got: $f12"
-  rm -f "$stub/u/mf_fail.count" "$stub/u/mf_behind.count" "$stub/u/f10.out"
-  echo "PASS group: current list and next steps (F1-F12)"
+  # F13: a newer list that was seen once still counts when the store can't be read afterwards.
+  f_reset; rm -f "$stub/u/post_index_read"
+  rc=0; out_f13="$(run_u op-f13 upgrade TARGET_IMAGE="$F_NEW" STUB_UNEXP_LATE=1 STUB_UNEXP_NB=some STUB_POST_INDEX_JSON="$f_idx6" STUB_POST_INDEX_ONCE=1 GO_BACK_LIST_WAIT=3 2>&1)" || rc=$?
+  if [ "$rc" -eq 0 ] || ! grep -q "store: 6); not opening" <<<"$out_f13" || ! f_closed; then
+    fail "F13 (newer list seen, then store unreadable): expected the pool to stay closed! rc=$rc out=$out_f13"
+  fi
+  # F14: a reset whose closing can't be confirmed names its next step, on the server as well.
+  f_reset
+  rc=0; out_f14="$(run_u op-f14 reset_empty TARGET_IMAGE="$F_NEW" STUB_READBACK_FAIL=1 2>&1)" || rc=$?
+  if [ "$rc" -eq 0 ] || ! grep -q "(close_pool)" <<<"$out_f14" || ! grep -q '^- Next step: repeat the reset_empty: .*pool_upgrade_action=reset_empty, pool_upgrade_pool=desktop, pool_upgrade_image_tag=sha-e290001$' <<<"$out_f14" \
+     || ! tail -n 3 "$stub/u/state/detail-desktop.log" | grep -q 'next action: Next step: repeat the reset_empty'; then
+    fail "F14 (reset, closing not confirmed): expected its next step! rc=$rc out=$out_f14"
+  fi
+  # F15: a reset that was reopening finishes with the same tag even if its containers are gone.
+  f_reset
+  rc=0; run_u op-f15 reset_empty TARGET_IMAGE="$F_NEW" STUB_HALF_REOPEN=1 >/dev/null 2>&1 || rc=$?
+  { [ "$rc" -ne 0 ] && grep -q '^PHASE=reopening$' "$stub/u/state/move-desktop.env"; } || fail "F15 setup: expected PHASE=reopening"
+  : > "$stub/u/no_containers"; rm -f "$stub/u/running_img."* "$stub/u/cell_state."*
+  out_f15="$(run_u op-f15b reset_empty TARGET_IMAGE="$F_NEW" 2>&1)" || fail "F15 (containers gone) failed: $out_f15"
+  grep -q '^POOL_MOVE_DONE action=reset_empty pool=desktop tag=sha-e290001$' <<<"$out_f15" || fail "F15 missing POOL_MOVE_DONE: $out_f15"
+  rm -f "$stub/u/no_containers"
+  # F16: a move begun by an older script version, without any saved flow list, is refused before anything changes.
+  f_reset
+  rc=0; run_u op-f16 upgrade TARGET_IMAGE="$F_NEW" STUB_HALF_REOPEN=1 >/dev/null 2>&1 || rc=$?
+  sed -i.bak '/^FLOW_CHANNEL=/d;/^FLOW_SEQ=/d' "$stub/u/state/move-desktop.env"; rm -f "$stub/u/state/move-desktop.env.bak" "$stub/u/state/flows-desktop-op-f16.json"
+  cp "$stub/u/state/move-desktop.env" "$stub/u/f16.keep"; : > "$stub/u/log"
+  rc=0; out_f16="$(run_u op-f16b upgrade TARGET_IMAGE="$F_NEW" 2>&1)" || rc=$?
+  if [ "$rc" -eq 0 ] || ! grep -q "(older_move_file)" <<<"$out_f16" || grep -qE '/v1/admin/cells/(offline|register)|^compose (up|stop)' "$stub/u/log" || ! cmp -s "$stub/u/f16.keep" "$stub/u/state/move-desktop.env"; then
+    fail "F16 (older move file): expected a refusal with nothing changed! rc=$rc out=$out_f16"
+  fi
+  # F17: a repeated comparison keeps the first one's limit; further compose files are refused in production only.
+  f17="$(bash -c '
+    eval "$(sed -n "/^within_deadline()/,/^}/p;/^verify_post_move_flows()/,/^}/p;/^refuse_extra_compose_files()/,/^}/p" "$1")"
+    CMD_TIMEOUT=30 MANIFEST_TIMEOUT=50 MANIFEST_RETRY_INTERVAL=1 MOVE_ACTION=upgrade PHASE="" POOL=desktop MOVE_ID=m CELL1=a CELL2=b FLOW_CHANNEL=production LIST_END="" POST_FLOWS_OUT="" STATE_DIR="$2"
+    : > "$2/flows-desktop-m.json"
+    read_cell_flows() { echo "production 5"; }; fetch_flow_index() { :; }; flow_index_seq() { echo 5; }; compare_post_move_flows() { :; }
+    read_cell_manifest() { echo "$2" >> "$STATE_DIR/f17.ends"; CELL_MANIFEST_RAW="{}"; }
+    verify_post_move_flows; SECONDS=$((SECONDS + 20)); verify_post_move_flows
+    sort -u "$STATE_DIR/f17.ends" | wc -l | tr -d " "
+    COMPOSE_DIR=x EXTRA_COMPOSE_FILES=other.yml
+    is_prod_path() { return 1; }; ( refuse_extra_compose_files ) && echo rehearsal-ok
+    is_prod_path() { return 0; }; ( refuse_extra_compose_files ) 2>/dev/null || echo production-refused' _ "$upgrade" "$stub/u/state" 2>&1)"
+  rm -f "$stub/u/state/f17.ends" "$stub/u/state/flows-desktop-m.json"
+  [ "$f17" = "$(printf '1\nrehearsal-ok\nproduction-refused')" ] || fail "F17: got: $f17"
+  rm -f "$stub/u/mf_fail.count" "$stub/u/mf_behind.count" "$stub/u/f10.out" "$stub/u/f16.keep" "$stub/u/post_index_read" "$stub/u/state/move-desktop.env"
+  echo "PASS group: current list and next steps (F1-F17)"
   rm -f "$stub/u/state/flows-desktop-"* "$stub/u/state/elsa-desktop-"*
 
   rm -f "$stub/u/state/move-desktop.env" "$stub/u/state/done-desktop.env" "$stub/u/state/pin-desktop.env" "$stub/u/cell_state."* "$stub/u/running_img."*

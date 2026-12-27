@@ -214,7 +214,14 @@ CELLS_FILE="${STATE_DIR}/cells-${POOL}.json"; POOL_ENV_FILE="${COMPOSE_DIR}/pool
 DETAIL_LOG="${STATE_DIR}/detail-${POOL}.log"; : >> "$DETAIL_LOG" && chmod 600 "$DETAIL_LOG"
 
 # Compose takes a variable from the environment before the one in .env: the image must come from .env.
-unset TAMMA_ELSA_DESKTOP_IMAGE TAMMA_ELSA_SAAS_IMAGE TAMMA_ELSA_SERVER_IMAGE
+unset TAMMA_ELSA_DESKTOP_IMAGE TAMMA_ELSA_SAAS_IMAGE TAMMA_ELSA_SERVER_IMAGE COMPOSE_ENV_FILES COMPOSE_DISABLE_ENV_FILE
+# A further compose file could give one cell another image: only rehearsals and tests use them.
+refuse_extra_compose_files() {
+  if [ -n "${EXTRA_COMPOSE_FILES:-}" ] && is_prod_path "$COMPOSE_DIR"; then
+    echo "::error::EXTRA_COMPOSE_FILES is not allowed in production; nothing was changed." >&2; exit 2
+  fi
+}
+refuse_extra_compose_files
 DC=(docker compose)
 if [ -n "${COMPOSE_PROJECT:-}" ]; then DC+=(-p "$COMPOSE_PROJECT"); fi
 DC+=(-f "$COMPOSE_FILE")
@@ -348,7 +355,7 @@ detect_cells_state() {
 # and inspects container state directly rather than claiming unseen states.
 report_final_state() {
   local next_action="${1:-${LAST_NEXT_ACTION:-}}" cells_desc db_desc mf_desc
-  local disk_info="" disk_ok=0 disk_phase="" disk_cs="" disk_closed="" disk_db="" disk_action=""
+  local disk_info="" disk_ok=0 disk_phase="" disk_cs="" disk_closed="" disk_db="" disk_action="" disk_step=""
   if [ "$STATE_REPORTED" = "1" ]; then return 0; fi
   STATE_REPORTED=1
   IN_FINAL_REPORT=1
@@ -360,13 +367,15 @@ report_final_state() {
   if [ -e "$MOVE_FILE" ] || [ -L "$MOVE_FILE" ]; then
     if disk_info="$(
       if load_state_file "$MOVE_FILE"; then
-        printf '%s|%s|%s|%s|%s\n' "${PHASE:-}" "${CELLS_STARTED:-}" "${CLOSED_AT:-}" "${DB_STATE:-}" "${MOVE_ACTION:-}"
+        set_next_step
+        printf '%s|%s|%s|%s|%s\n%s%s\n' "${PHASE:-}" "${CELLS_STARTED:-}" "${CLOSED_AT:-}" "${DB_STATE:-}" "${MOVE_ACTION:-}" "$NEXT_STEP" "${IF_AGAIN:+ | ${IF_AGAIN}}"
       else
         exit 1
       fi
     )"; then
       disk_ok=1
-      IFS='|' read -r disk_phase disk_cs disk_closed disk_db disk_action <<<"$disk_info"
+      IFS='|' read -r disk_phase disk_cs disk_closed disk_db disk_action <<<"${disk_info%%$'\n'*}"
+      disk_step="${disk_info#*$'\n'}"
       mf_desc="present(phase=${disk_phase:-none},cells_started=${disk_cs:-unset})"
     else
       mf_desc="present(unreadable)"
@@ -404,8 +413,8 @@ report_final_state() {
   echo "State: pool=${POOL_STATE} cells=${cells_desc} db=\"${db_desc}\" move_file=${mf_desc}" >&2 || true
   # After closing, the move file decides which dispatch is allowed now, not where the script stopped.
   if [ "$disk_ok" -eq 1 ] && { [ "$NEXT_BY_STATE" = "1" ] || [ "$GO_BACK_FAILED" = "1" ] || [ -z "$next_action" ]; } \
-    && { [ -n "$disk_closed" ] || [ -n "$disk_phase" ] || [ "$GO_BACK_FAILED" = "1" ]; }; then
-    next_action="$( load_state_file "$MOVE_FILE"; set_next_step; printf '%s%s' "$NEXT_STEP" "${IF_AGAIN:+ | ${IF_AGAIN}}" )"
+    && { [ -n "$disk_closed" ] || [ -n "$disk_phase" ] || [ "$CLOSE_TRIED" = "1" ] || [ "$GO_BACK_FAILED" = "1" ]; }; then
+    next_action="$disk_step"
     if [ "$SUMMARY_PRINTED" = "0" ]; then
       printf '%s\n' "POOL_MOVE_SUMMARY_BEGIN" "### Pool move stopped" "" "- Status: pool ${POOL} is ${POOL_STATE} (move ${MOVE_ID:-unknown})." \
         "- ${next_action%% | *}" || true
@@ -414,10 +423,14 @@ report_final_state() {
       SUMMARY_PRINTED=1
     fi
   fi
-  if [ -n "$next_action" ]; then echo "Next action: ${next_action}" >&2 || true; fi
+  if [ -n "$next_action" ]; then
+    # Also on the server: a lost connection shows nothing of this.
+    printf '%s pool=%s next action: %s\n' "$(date -u +%FT%TZ)" "$POOL_STATE" "$next_action" >> "$DETAIL_LOG" 2>/dev/null || true
+    echo "Next action: ${next_action}" >&2 || true
+  fi
 }
 
-NEXT_BY_STATE=0 SUMMARY_PRINTED=0
+NEXT_BY_STATE=0 SUMMARY_PRINTED=0 CLOSE_TRIED=0
 fail_stop() {
   LAST_NEXT_ACTION="$2"
   # These say what went wrong; what to do next depends on how far the move came.
@@ -475,10 +488,10 @@ try_go_back() {
 
 confirm_pool_stopped() { inspect_pool_stopped; }
 
-# Before the old cells open again: both hold the list the store has now. If the store can't be read,
-# the list they had when the pool closed is enough: they would have kept it without this move too.
+# Before the old cells open again: both hold the list the store has now. If the store can't be read
+# at all, the list they had when the pool closed is enough: they would have kept it without this move too.
 old_cells_hold_current_list() {
-  local deadline=$(( SECONDS + GO_BACK_LIST_WAIT )) f1="" f2="" want="" s1="" s2=""
+  local deadline=$(( SECONDS + GO_BACK_LIST_WAIT )) f1="" f2="" want="" seen="" s1="" s2=""
   if [ -z "${FLOW_CHANNEL:-}" ] || [[ ! "${FLOW_SEQ:-}" =~ ^[0-9]+$ ]]; then return 0; fi
   if [ -z "${DB_CID:-}" ]; then DB_CID="$(single_running_cid "$DB_SVC" || true)"; fi
   while :; do
@@ -486,17 +499,18 @@ old_cells_hold_current_list() {
     want=""
     if fetch_flow_index "$FLOW_CHANNEL" "post" >/dev/null; then want="$(flow_index_seq || true)"; fi
     if [ -n "$want" ]; then
+      seen="$want"
       if [ "$f1" = "${FLOW_CHANNEL} ${want}" ] && [ "$f2" = "${FLOW_CHANNEL} ${want}" ]; then return 0; fi
     fi
     if [ "$SECONDS" -ge "$deadline" ]; then break; fi
     sleep 2
   done
   s1="${f1#"${FLOW_CHANNEL} "}"; s2="${f2#"${FLOW_CHANNEL} "}"
-  if [ -z "$want" ] && [[ "$s1" =~ ^[0-9]+$ ]] && [[ "$s2" =~ ^[0-9]+$ ]] && [ "$s1" -ge "$FLOW_SEQ" ] && [ "$s2" -ge "$FLOW_SEQ" ]; then
+  if [ -z "$seen" ] && [[ "$s1" =~ ^[0-9]+$ ]] && [[ "$s2" =~ ^[0-9]+$ ]] && [ "$s1" -ge "$FLOW_SEQ" ] && [ "$s2" -ge "$FLOW_SEQ" ]; then
     echo "::warning title=Flow list not checked::The flow store could not be read; ${POOL} opens again with the list it had before the move (seq ${s1}/${s2})." >&2 || true
     return 0
   fi
-  echo "The old ${POOL} cells do not hold the current flow list (${CELL1}: ${f1:-unreadable}, ${CELL2}: ${f2:-unreadable}, store: ${want:-unreadable}); not opening." >&2 || true
+  echo "The old ${POOL} cells do not hold the current flow list (${CELL1}: ${f1:-unreadable}, ${CELL2}: ${f2:-unreadable}, store: ${seen:-unreadable}); not opening." >&2 || true
   return 1
 }
 
@@ -1145,7 +1159,7 @@ else: print("unknown")
 close_pool() {
   local first="${1:-$CELL1}" second c try
   if [ "$first" = "$CELL1" ]; then second="$CELL2"; else second="$CELL1"; fi
-  POOL_STATE="unknown"
+  POOL_STATE="unknown" CLOSE_TRIED=1
   for c in "$first" "$second"; do
     for try in 1 2 3; do
       if admin_req POST /v1/admin/cells/offline "{\"cell_id\":\"${c}\"}" >/dev/null; then break; fi
@@ -1360,14 +1374,15 @@ within_deadline() {
 # Accepts only HTTP 200 (curl -f) with a valid JSON object containing flows and flow_store,
 # verifies the container ID did not change mid-read, and prints elapsed seconds. Sets CELL_MANIFEST_RAW.
 # An optional second argument is the deadline (in SECONDS) that several reads share.
+is_manifest() {
+  run_bounded "$CMD_TIMEOUT" python3 -c 'import json,sys; d=json.load(sys.stdin); assert isinstance(d,dict) and isinstance(d.get("flows"),list) and isinstance(d.get("flow_store"),dict)' 2>/dev/null
+}
 CELL_MANIFEST_RAW=""
 read_cell_manifest() {
   local svc="$1" read_start=$SECONDS deadline="${2:-$(( SECONDS + MANIFEST_TIMEOUT ))}" cid1="" cid2="" body="" rem=0 try_secs=0 exec_limit=0 elapsed=0
-  local CMD_TIMEOUT="$CMD_TIMEOUT"
   CELL_MANIFEST_RAW=""
   while :; do
     rem=$((deadline - SECONDS))
-    if [ "$rem" -ge 1 ] && [ "$rem" -lt "$CMD_TIMEOUT" ]; then CMD_TIMEOUT="$rem"; fi
     if [ "$rem" -lt 1 ]; then
       elapsed=$((SECONDS - read_start))
       echo "manifest_read_secs cell=${svc} secs=${elapsed}"
@@ -1376,12 +1391,14 @@ read_cell_manifest() {
     try_secs="$MANIFEST_TRY_TIMEOUT"
     if [ "$try_secs" -gt "$rem" ]; then try_secs="$rem"; fi
     exec_limit=$((try_secs + 5))
-    cid1="$(single_running_cid "$svc" || true)"
-    if [ -n "$cid1" ]; then
+    cid1="$(within_deadline "$deadline" single_running_cid "$svc" || true)"
+    rem=$((deadline - SECONDS))
+    if [ -n "$cid1" ] && [ "$rem" -ge 1 ]; then
+      if [ "$try_secs" -gt "$rem" ]; then try_secs="$rem"; exec_limit=$((try_secs + 5)); fi
       # A read that ended with an error does not count, even if what came looks complete.
       if ! body="$(run_bounded "$exec_limit" "${DC[@]}" exec -T "$svc" curl --http2-prior-knowledge -fsS --max-time "$try_secs" http://localhost:8080/internal/brain/v1/manifest </dev/null 2>>"$DETAIL_LOG")"; then body=""; fi
-      if [ -n "$body" ] && printf '%s' "$body" | run_bounded "$CMD_TIMEOUT" python3 -c 'import json,sys; d=json.load(sys.stdin); assert isinstance(d,dict) and isinstance(d.get("flows"),list) and isinstance(d.get("flow_store"),dict)' 2>/dev/null; then
-        cid2="$(single_running_cid "$svc" || true)"
+      if [ -n "$body" ] && printf '%s' "$body" | within_deadline "$deadline" is_manifest; then
+        cid2="$(within_deadline "$deadline" single_running_cid "$svc" || true)"
         if [ -n "$cid2" ] && [ "$cid2" = "$cid1" ] && [ "$SECONDS" -le "$deadline" ]; then
           CELL_MANIFEST_RAW="$body"
           elapsed=$((SECONDS - read_start))
@@ -1718,6 +1735,7 @@ if added or changed or missing or newly_en:
 # newly enabled flow, or cell disagreement, refuses before opening the pool (pool stays closed).
 # Both cells must also hold exactly the list the store has now, not one they kept from before.
 # Both reads and the wait for the current list share MANIFEST_TIMEOUT.
+LIST_END=""  # one limit for every comparison of this run, also a repeated one
 VERIFIED_LIST=""  # "<channel> <number>" of the list that was compared
 verify_post_move_flows() {
   local snap_file="${STATE_DIR}/flows-${POOL}-${MOVE_ID}.json"
@@ -1732,7 +1750,8 @@ verify_post_move_flows() {
   if [ -z "$eff_ch" ]; then
     fail_stop "post_move_flows_missing" "Pre-move flow channel is missing for ${POOL}; refusing to open ${POOL} after ${MOVE_ACTION}."
   fi
-  deadline=$(( SECONDS + MANIFEST_TIMEOUT ))
+  if [ -z "$LIST_END" ]; then LIST_END=$(( SECONDS + MANIFEST_TIMEOUT )); fi
+  deadline="$LIST_END"
   while :; do
     # Read before the manifests: a cell that takes over a new list during its manifest shows here.
     h1="$(within_deadline "$deadline" read_cell_flows "$CELL1" || true)"
@@ -1746,6 +1765,8 @@ verify_post_move_flows() {
     done
     FLOW_INDEX_RAW=""
     if ! within_deadline "$deadline" fetch_flow_index "$eff_ch" "post"; then
+      # Out of time during a repeated round: the cause is the one already seen, not the store.
+      if [ -n "$behind" ] && [ "$SECONDS" -ge "$deadline" ]; then fail_post_move_flows_behind "$behind"; fi
       fail_stop "post_move_index_unreadable" "Could not read current flow index after ${MOVE_ACTION} for ${POOL}; pool remains CLOSED. Fix the flow store and repeat ${MOVE_ACTION}."
     fi
     rc=0
@@ -1881,7 +1902,7 @@ fi
 # go_back (so a backup refusal never restarts cells or reopens the pool), then arm go_back
 # BEFORE staging files or pulling the target image.
 FRESH_MOVE=0
-OP_ID="$IN_OP_ID" MOVE_ID="" MOVE_ACTION="" OLD_IMAGE="" OLD_IMAGE_ID="" OLD_IMAGE_DIGEST="" NEW_IMAGE="" NEW_IMAGE_ID="" PRIOR_IMAGE_IDS="" STARTED_IMAGE_IDS="" LAST_UPGRADE_IMAGE_ID="" MAX_STARTED_ENGINE="" CELL_DB_ADDRS="" OLD_RESUME="" NEW_RESUME="" BACKUP_FILE="" BACKUP_SHA256="" PHASE="" DB_STATE="" CLOSED_AT="" CELLS_STARTED=""
+OP_ID="$IN_OP_ID" MOVE_ID="" MOVE_ACTION="" OLD_IMAGE="" OLD_IMAGE_ID="" OLD_IMAGE_DIGEST="" NEW_IMAGE="" NEW_IMAGE_ID="" PRIOR_IMAGE_IDS="" STARTED_IMAGE_IDS="" LAST_UPGRADE_IMAGE_ID="" MAX_STARTED_ENGINE="" CELL_DB_ADDRS="" FLOW_CHANNEL="" FLOW_SEQ="" OLD_RESUME="" NEW_RESUME="" BACKUP_FILE="" BACKUP_SHA256="" PHASE="" DB_STATE="" CLOSED_AT="" CELLS_STARTED=""
 if [ -e "$MOVE_FILE" ] || [ -L "$MOVE_FILE" ]; then
   POOL_STATE="unknown"
   if ! load_state_file "$MOVE_FILE"; then
@@ -1917,6 +1938,11 @@ if [ -e "$MOVE_FILE" ] || [ -L "$MOVE_FILE" ]; then
   fi
   if [ -n "$DB_STATE" ] && [ "$ACTION" = "upgrade" ]; then
     fail_preflight "db_unfinished" "Database ${DB_STATE} for ${POOL} did not finish; finish '${DB_STATE}' before running 'upgrade'."
+  fi
+  # A move that an older script version began has no flow list to compare with: it could be closed
+  # here but never opened again.
+  if [ "$ACTION" != "restore" ] && [ -z "$FLOW_CHANNEL" ] && [ ! -f "${STATE_DIR}/flows-${POOL}-${MOVE_ID}.json" ]; then
+    fail_preflight "older_move_file" "The unfinished ${POOL} move '${MOVE_ID}' was begun by an older script version and has no saved flow list; nothing was changed. Follow \"Manual recovery when move state is lost\" in docs/HETZNER-DEPLOYMENT.md."
   fi
   # Check for foreign DB sessions / backups BEFORE arming go_back so refusing does not
   # restart old cells or reopen the pool while a backup is running.
@@ -2052,7 +2078,8 @@ if [ "$FRESH_MOVE" = "0" ]; then
 
   if [ "$PHASE" = "reopening" ] || [ "$PHASE" = "fix_forward" ]; then
     if [ "$PHASE" = "reopening" ] && [ "$ACTION" = "$MOVE_ACTION" ] \
-      && { [ "$ACTION" = "restore" ] || { [ "$TARGET_IMAGE" = "$NEW_IMAGE" ] && [ -n "$NEW_IMAGE_ID" ] && [ "$RESOLVED_TARGET_ID" = "$NEW_IMAGE_ID" ] && cells_run_image "$RESOLVED_TARGET_ID"; }; }; then
+      && { [ "$ACTION" = "restore" ] || { [ "$TARGET_IMAGE" = "$NEW_IMAGE" ] && [ -n "$NEW_IMAGE_ID" ] && [ "$RESOLVED_TARGET_ID" = "$NEW_IMAGE_ID" ] \
+        && { cells_run_image "$RESOLVED_TARGET_ID" || { [ "$ACTION" = "reset_empty" ] && check_pool_containers_image "$RESOLVED_TARGET_ID" 0; }; }; }; }; then
       echo ">>> [${POOL}] Finishing ${MOVE_ACTION} from phase=reopening (move_id=${MOVE_ID})"
     elif [ "$ACTION" = "upgrade" ]; then
       echo ">>> [${POOL}] Fixing forward to ${TARGET_IMAGE##*:} after reopening (re-closing & stopping; DB untouched; move_id=${MOVE_ID})"
@@ -2449,7 +2476,7 @@ if ! check_cell_live "$CELL1" || ! check_cell_live "$CELL2"; then
 fi
 # A list published since the comparison: compare again, so that what opens is what was checked.
 for recheck in 1 2 3 last; do
-  if list_still_current; then break; fi
+  if within_deadline "$LIST_END" list_still_current; then break; fi
   if [ "$recheck" = "last" ]; then fail_post_move_flows_behind "the list changed again and again"; fi
   echo ">>> [${POOL}] The flow list changed since the comparison, or could not be read; comparing again"
   verify_post_move_flows

@@ -42,7 +42,7 @@ if [ "$#" -lt 3 ]; then
 fi
 
 # Compose takes a variable from the environment before the one in .env: the image must come from .env.
-unset TAMMA_ELSA_DESKTOP_IMAGE TAMMA_ELSA_SAAS_IMAGE TAMMA_ELSA_SERVER_IMAGE
+unset TAMMA_ELSA_DESKTOP_IMAGE TAMMA_ELSA_SAAS_IMAGE TAMMA_ELSA_SERVER_IMAGE COMPOSE_ENV_FILES COMPOSE_DISABLE_ENV_FILE
 compose_file="$1"
 shift
 
