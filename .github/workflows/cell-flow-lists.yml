@@ -22,7 +22,7 @@ jobs:
     permissions:
       contents: read
     runs-on: ubuntu-latest
-    timeout-minutes: 5
+    timeout-minutes: 10
     steps:
       - name: Require main branch
         run: |
@@ -46,8 +46,8 @@ jobs:
         run: |
           set -euo pipefail
 
-          step_budget="${CELL_FLOW_LISTS_STEP_BUDGET_SECS:-180}"
-          [[ "$step_budget" =~ ^[0-9]+$ ]] && [ "$step_budget" -ge 1 ] && [ "$step_budget" -le 180 ] || step_budget=180
+          step_budget="${CELL_FLOW_LISTS_STEP_BUDGET_SECS:-420}"
+          [[ "$step_budget" =~ ^[0-9]+$ ]] && [ "$step_budget" -ge 1 ] && [ "$step_budget" -le 600 ] || step_budget=420
 
           SSH_DIR="$(mktemp -d)"
           chmod 700 "$SSH_DIR"
@@ -77,10 +77,10 @@ jobs:
             quit 1
           fi
 
-          call_max="${CELL_FLOW_LISTS_CALL_TIMEOUT_SECS:-45}"
+          call_max="${CELL_FLOW_LISTS_CALL_TIMEOUT_SECS:-300}"
           retry_secs="${CELL_FLOW_LISTS_RETRY_SECS:-60}"
           poll_secs="${CELL_FLOW_LISTS_POLL_SECS:-5}"
-          [[ "$call_max" =~ ^[0-9]+$ ]] && [ "$call_max" -ge 1 ] && [ "$call_max" -le 180 ] || call_max=45
+          [[ "$call_max" =~ ^[0-9]+$ ]] && [ "$call_max" -ge 1 ] && [ "$call_max" -le 600 ] || call_max=300
           [[ "$retry_secs" =~ ^[0-9]+$ ]] && [ "$retry_secs" -le 60 ] || retry_secs=60
           [[ "$poll_secs" =~ ^[0-9]+$ ]] && [ "$poll_secs" -le 60 ] || poll_secs=5
           step_deadline=$((SECONDS + step_budget))
@@ -101,15 +101,18 @@ jobs:
             fi
             call_timeout=$((rem < call_max ? rem : call_max))
 
+            # The remote script has the same deadline, so it also ends when the
+            # connection is gone.
             ssh_rc=0
             rows="$(timeout -k 5 "$call_timeout" ssh -i "$SSH_DIR/id" -p "${HETZNER_SSH_PORT:-22}" \
               -o BatchMode=yes -o StrictHostKeyChecking=yes -o ConnectTimeout=15 \
               -o ServerAliveInterval=10 -o ServerAliveCountMax=2 \
               -o UserKnownHostsFile="$SSH_DIR/known_hosts" \
               "${HETZNER_SSH_USER:-root}@$HETZNER_HOST" \
-              "CELLS='$CELLS' bash -s" <<'REMOTE' 2>/dev/null
+              "CELLS='$CELLS' timeout -k 5 $call_timeout bash -s" <<'REMOTE' 2>/dev/null
           set -euo pipefail
           cd /opt/tamma-brain/deploy
+          manifest_max_time=30
           read_manifest() {
             local cid="$1" out="" rc=0
             # Bound collected bytes before base64 (1 MiB + 1 byte so truncation is detected).
@@ -117,7 +120,7 @@ jobs:
             set +e
             out="$(
               set -o pipefail
-              docker exec "$cid" curl --http2-prior-knowledge -fsS --max-time 5 \
+              docker exec "$cid" curl --http2-prior-knowledge -fsS --max-time "$manifest_max_time" \
                 http://localhost:8080/internal/brain/v1/manifest </dev/null 2>/dev/null \
                 | head -c 1048577 | base64 -w0
             )"
@@ -135,6 +138,7 @@ jobs:
           row_started=()
           row_status=()
           row_rest=()
+          row_r1_secs=()
           for entry in $CELLS; do
             cell="${entry%%=*}"
             pool="${entry#*=}"
@@ -144,7 +148,8 @@ jobs:
               row_cids+=("")
               row_started+=("")
               row_status+=("read_failed")
-              row_rest+=("-"$'\t'"-"$'\t'"-"$'\t'"-"$'\t'"-")
+              row_rest+=("-"$'\t'"-"$'\t'"-"$'\t'"-"$'\t'"-"$'\t'"-"$'\t'"-")
+              row_r1_secs+=("-")
               continue
             fi
             cids="$(printf '%s\n' "$cids_raw" | sed '/^$/d')"
@@ -152,7 +157,8 @@ jobs:
               row_cids+=("")
               row_started+=("")
               row_status+=("no_container")
-              row_rest+=("-"$'\t'"-"$'\t'"-"$'\t'"-"$'\t'"-")
+              row_rest+=("-"$'\t'"-"$'\t'"-"$'\t'"-"$'\t'"-"$'\t'"-"$'\t'"-")
+              row_r1_secs+=("-")
               continue
             fi
             cid_count="$(printf '%s\n' "$cids" | wc -l | tr -d ' ')"
@@ -160,7 +166,8 @@ jobs:
               row_cids+=("")
               row_started+=("")
               row_status+=("multiple_containers")
-              row_rest+=("-"$'\t'"-"$'\t'"-"$'\t'"-"$'\t'"-")
+              row_rest+=("-"$'\t'"-"$'\t'"-"$'\t'"-"$'\t'"-"$'\t'"-"$'\t'"-")
+              row_r1_secs+=("-")
               continue
             fi
             cid="$cids"
@@ -170,14 +177,16 @@ jobs:
                ! started_raw="$(docker inspect --format '{{.State.StartedAt}}' "$cid" </dev/null 2>/dev/null)"; then
               row_started+=("")
               row_status+=("read_failed")
-              row_rest+=("-"$'\t'"-"$'\t'"-"$'\t'"-"$'\t'"-")
+              row_rest+=("-"$'\t'"-"$'\t'"-"$'\t'"-"$'\t'"-"$'\t'"-"$'\t'"-")
+              row_r1_secs+=("-")
               continue
             fi
             if [ -z "$started_raw" ] || [[ "$started_raw" == *[[:space:]]* ]] || \
                [[ "$started_raw" == *"<"* ]] || [ "$started_raw" = "0001-01-01T00:00:00Z" ]; then
               row_started+=("")
               row_status+=("read_failed")
-              row_rest+=("-"$'\t'"-"$'\t'"-"$'\t'"-"$'\t'"-")
+              row_rest+=("-"$'\t'"-"$'\t'"-"$'\t'"-"$'\t'"-"$'\t'"-"$'\t'"-")
+              row_r1_secs+=("-")
               continue
             fi
             row_started+=("$started_raw")
@@ -203,9 +212,12 @@ jobs:
                 digest="b64:${digest_b64}"
               fi
             fi
+            t0=$SECONDS
             manifest_b64="$(read_manifest "$cid")"
+            r1_secs=$((SECONDS - t0))
             row_status+=("ok")
             row_rest+=("${image:--}"$'\t'"${img_id:--}"$'\t'"${digest:--}"$'\t'"${manifest_b64:--}")
+            row_r1_secs+=("$r1_secs")
           done
 
           # Final pass: read each manifest a second time, then re-check container id and start time.
@@ -216,30 +228,32 @@ jobs:
             cid="${row_cids[$i]}"
             started="${row_started[$i]}"
             if [ "$st" = "ok" ]; then
+              t0=$SECONDS
               manifest2_b64="$(read_manifest "$cid")"
+              r2_secs=$((SECONDS - t0))
               if ! after_raw="$(docker compose -f docker-compose.cells.yml ps --status running -q "$cell" </dev/null 2>/dev/null)"; then
-                printf '%s\t%s\tread_failed\t-\t-\t-\t-\t-\n' "$cell" "$pool"
+                printf '%s\t%s\tread_failed\t-\t-\t-\t-\t-\t-\t-\n' "$cell" "$pool"
                 continue
               fi
               after="$(printf '%s\n' "$after_raw" | sed '/^$/d')"
               if [ "$after" != "$cid" ]; then
-                printf '%s\t%s\tcontainer_changed\t-\t-\t-\t-\t-\n' "$cell" "$pool"
+                printf '%s\t%s\tcontainer_changed\t-\t-\t-\t-\t-\t-\t-\n' "$cell" "$pool"
                 continue
               fi
               if ! after_started_raw="$(docker inspect --format '{{.State.StartedAt}}' "$cid" </dev/null 2>/dev/null)"; then
-                printf '%s\t%s\tread_failed\t-\t-\t-\t-\t-\n' "$cell" "$pool"
+                printf '%s\t%s\tread_failed\t-\t-\t-\t-\t-\t-\t-\n' "$cell" "$pool"
                 continue
               fi
               if [ -z "$after_started_raw" ] || [[ "$after_started_raw" == *[[:space:]]* ]] || \
                  [[ "$after_started_raw" == *"<"* ]] || [ "$after_started_raw" = "0001-01-01T00:00:00Z" ]; then
-                printf '%s\t%s\tread_failed\t-\t-\t-\t-\t-\n' "$cell" "$pool"
+                printf '%s\t%s\tread_failed\t-\t-\t-\t-\t-\t-\t-\n' "$cell" "$pool"
                 continue
               fi
               if [ "$after_started_raw" != "$started" ]; then
-                printf '%s\t%s\tcontainer_changed\t-\t-\t-\t-\t-\n' "$cell" "$pool"
+                printf '%s\t%s\tcontainer_changed\t-\t-\t-\t-\t-\t-\t-\n' "$cell" "$pool"
                 continue
               fi
-              printf '%s\t%s\t%s\t%s\t%s\n' "$cell" "$pool" "$st" "${row_rest[$i]}" "$manifest2_b64"
+              printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$cell" "$pool" "$st" "${row_rest[$i]}" "$manifest2_b64" "${row_r1_secs[$i]}" "$r2_secs"
               continue
             fi
             printf '%s\t%s\t%s\t%s\n' "$cell" "$pool" "$st" "${row_rest[$i]}"

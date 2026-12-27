@@ -4,11 +4,11 @@
 Usage:
     python3 -I deploy/hetzner/cell-flow-lists.py [--pending-ok] <service>=<pool>... < rows.tsv
 
-Each non-empty stdin line has 8 tab-separated fields ("-" stands for empty):
-    <service> <pool> <status> <image> <image_id> <digest_or_b64_repodigests> <base64_manifest_1> <base64_manifest_2>
+Each non-empty stdin line has 10 tab-separated fields ("-" stands for empty):
+    <service> <pool> <status> <image> <image_id> <digest_or_b64_repodigests> <base64_manifest_1> <base64_manifest_2> <read1_secs> <read2_secs>
 
 Prints only the allowed fields per cell (cell, pool, image, digest,
-engine_version, flow_store channel/seq/commit/checked_at/last_failure,
+engine_version, whole seconds of both reads, flow_store channel/seq/commit/checked_at/last_failure,
 loaded flows flow_id/version/sha256/pools/calls, and left_out
 flow_id/version/reason). Flow ids, call targets, and left_out flow ids not in
 PUBLIC_DEFINITION_IDS (read from deploy/hetzner/unexpected-runs.sh) are printed
@@ -48,6 +48,7 @@ VERSION_RE = re.compile(r"\A[0-9]{1,9}\.[0-9]{1,9}\.[0-9]{1,9}\Z")
 SHA256_RE = re.compile(r"\A[0-9a-f]{64}\Z")
 CALL_RANGE_RE = re.compile(r"\A[~^]?[0-9]{1,9}\.[0-9]{1,9}\.[0-9]{1,9}\Z")
 B64_RE = re.compile(r"\A[A-Za-z0-9+/=]{1,2097152}\Z")
+READ_SECS_RE = re.compile(r"\A(?:0|[1-9][0-9]{0,5})\Z")
 
 MAX_IMAGE_LEN = 256
 MAX_MANIFEST_BYTES = 1024 * 1024
@@ -586,8 +587,8 @@ def main(argv: list[str]) -> int:
         if not line:
             continue
         fields = line.split("\t")
-        if len(fields) != 8 or any(f == "" for f in fields):
-            err(f"a collected row is malformed (row {row_num}, {len(fields)} of 8 fields)", errors)
+        if len(fields) != 10 or any(f == "" for f in fields):
+            err(f"a collected row is malformed (row {row_num}, {len(fields)} of 10 fields)", errors)
             continue
 
         (
@@ -599,6 +600,8 @@ def main(argv: list[str]) -> int:
             digest_raw,
             manifest1_b64,
             manifest2_b64,
+            read1_secs_raw,
+            read2_secs_raw,
         ) = fields
         if not CELL_RE.fullmatch(cell_raw):
             err(f"a collected row has an invalid cell name (row {row_num})", errors)
@@ -657,10 +660,18 @@ def main(argv: list[str]) -> int:
         if not digest_ok and digest_err:
             cell_problems.append(digest_err)
 
+        read1_out, read1_ok = strict_str(read1_secs_raw, READ_SECS_RE)
+        if not read1_ok:
+            cell_problems.append(f"read1_secs is invalid ({read1_out})")
+        read2_out, read2_ok = strict_str(read2_secs_raw, READ_SECS_RE)
+        if not read2_ok:
+            cell_problems.append(f"read2_secs is invalid ({read2_out})")
+
         manifest1 = decode_manifest(manifest1_b64)
         manifest2 = decode_manifest(manifest2_b64)
         if manifest2 is None:
             print(f"cell={cell} pool={pool} image={image_out} digest={digest_out} engine_version=<missing>")
+            print(f"  read_secs first={read1_out} second={read2_out}")
             print("  manifest unreadable")
             if manifest1 is None:
                 cell_problems.append("manifest could not be read")
@@ -671,6 +682,7 @@ def main(argv: list[str]) -> int:
 
         res2 = validate_manifest(manifest2, pool, public_ids)
         print(f"cell={cell} pool={pool} image={image_out} digest={digest_out} engine_version={res2['engine_out']}")
+        print(f"  read_secs first={read1_out} second={read2_out}")
         for out_line in res2["lines"]:
             print(out_line)
         cell_problems.extend(res2["problems"])
