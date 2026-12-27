@@ -942,30 +942,48 @@ snapshot_pool_state() {
     done
     echo "=== DB ==="
     run_rehearsal_psql "$db_svc" -t -A <<'SQL'
-SELECT 'wi|' || COUNT(*) || '|' || COALESCE(md5(string_agg("Id" || ':' || COALESCE("Status",'') || ':' || COALESCE("UpdatedAt"::text,''), ',' ORDER BY "Id")), 'empty') FROM "Elsa"."WorkflowInstances"
-UNION ALL
-SELECT 'bm|' || COUNT(*) || '|' || COALESCE(md5(string_agg("Id" || ':' || "WorkflowInstanceId", ',' ORDER BY "Id")), 'empty') FROM "Elsa"."Bookmarks"
-UNION ALL
-SELECT 'act|' || COUNT(*) || '|' || COALESCE(md5(string_agg("Id", ',' ORDER BY "Id")), 'empty') FROM "Elsa"."ActivityExecutionRecords"
-UNION ALL
-SELECT 'log|' || COUNT(*) || '|' || COALESCE(md5(string_agg("Id", ',' ORDER BY "Id")), 'empty') FROM "Elsa"."WorkflowExecutionLogRecords";
+SELECT k || '|' || cnt || '|' || dig FROM (
+  SELECT 1 AS ord, 'wi' AS k, COUNT(*) AS cnt,
+    COALESCE(md5(string_agg("Id" || ':' || COALESCE("Status",'') || ':' || COALESCE("SubStatus",'') || ':' || COALESCE("UpdatedAt"::text,'') || ':' || COALESCE(md5("Data"),''), ',' ORDER BY "Id" COLLATE "C")), 'empty') AS dig
+  FROM "Elsa"."WorkflowInstances"
+  UNION ALL
+  SELECT 2, 'bm', COUNT(*),
+    COALESCE(md5(string_agg(md5(t::text), ',' ORDER BY t."Id" COLLATE "C")), 'empty')
+  FROM "Elsa"."Bookmarks" t
+  UNION ALL
+  SELECT 3, 'claims', COUNT(*),
+    COALESCE(md5(string_agg(md5(t::text), ',' ORDER BY t.instance_id COLLATE "C")), 'empty')
+  FROM "Elsa"."tamma_brain_run_claims" t
+  UNION ALL
+  SELECT 4, 'act', COUNT(*),
+    COALESCE(md5(string_agg("Id", ',' ORDER BY "Id" COLLATE "C")), 'empty')
+  FROM "Elsa"."ActivityExecutionRecords"
+  UNION ALL
+  SELECT 5, 'log', COUNT(*),
+    COALESCE(md5(string_agg("Id", ',' ORDER BY "Id" COLLATE "C")), 'empty')
+  FROM "Elsa"."WorkflowExecutionLogRecords"
+) s ORDER BY ord;
 SQL
   } > "$out"
 }
 
 REFUSAL_SUMMARY_FILE="${WORK_DIR}/refusal-summary.tsv"
+REFUSAL_FAILURES=0
 : > "$REFUSAL_SUMMARY_FILE"
 record_refusal() {
-  printf '%s\t%s\tyes\n' "$1" "$2" >> "$REFUSAL_SUMMARY_FILE"
+  printf '%s\t%s\t%s\n' "$1" "$2" "${3:-yes}" >> "$REFUSAL_SUMMARY_FILE"
 }
 
 assert_pool_state_unchanged() {
-  local label="$1" before="$2" after="$3"
+  local label="$1" before="$2" after="$3" case_id="${4:-}" code="${5:-}"
   if ! diff -u "$before" "$after" >&2; then
     echo "::error::${label}: observable state changed during refused command" >&2
-    exit 1
+    REFUSAL_FAILURES=$((REFUSAL_FAILURES + 1))
+    if [ -n "$case_id" ]; then record_refusal "$case_id" "${code:-unknown}" "no"; fi
+    return 0
   fi
   echo ">>> [refusal-unchanged] ${label}: containers, image IDs, .env, pins, move state, and DB identical"
+  if [ -n "$case_id" ]; then record_refusal "$case_id" "${code:-unknown}" "yes"; fi
 }
 
 wait_pool_flow_seq() {
@@ -2060,8 +2078,13 @@ for want_case in 1a 1b 2a_old 2a_engine 2b 3 4a 4b 5_empty 5_wrong 5_other_move 
   row="$(awk -F'\t' -v c="$want_case" '$1 == c { print; exit }' "$REFUSAL_SUMMARY_FILE")"
   if [ -z "$row" ]; then
     echo "::error::Refusal self-check failed: case '${want_case}' did not run" >&2
-    exit 1
+    REFUSAL_FAILURES=$((REFUSAL_FAILURES + 1))
+    continue
   fi
   IFS=$'\t' read -r r_case r_code r_unch <<<"$row"
   echo "REFUSAL_SUMMARY case=${r_case} code=${r_code} unchanged=${r_unch}"
 done
+if [ "$REFUSAL_FAILURES" -gt 0 ]; then
+  echo "::error::Refusal self-check recorded ${REFUSAL_FAILURES} failure(s)" >&2
+  exit 1
+fi
