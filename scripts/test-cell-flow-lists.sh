@@ -27,12 +27,15 @@ trap 'rm -rf "$TMP_ROOT"' EXIT
 fail() { echo "FAIL: $1"; failures=$((failures + 1)); }
 b64() { if [ -n "$1" ]; then printf '%s' "$1" | base64 | tr -d '\n'; else printf -- '-'; fi; }
 row() {
-  # row <cell> <pool> <image> <digest> <manifest_json> [status=ok] [image_id=$img_id]
-  local st="${6:-ok}" iid="${7:-$img_id}"
-  printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$1" "$2" "$st" "$3" "$iid" "$4" "$(b64 "$5")"
+  # row <cell> <pool> <image> <digest> <manifest_json> [status=ok] [image_id=$img_id] [manifest2_json=<same>]
+  local st="${6:-ok}" iid="${7:-$img_id}" m1 m2
+  m1="$(b64 "$5")"
+  if [ "$#" -ge 8 ]; then m2="$(b64 "$8")"; else m2="$m1"; fi
+  printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$1" "$2" "$st" "$3" "$iid" "$4" "$m1" "$m2"
 }
 row_raw_b64() {
-  printf '%s\t%s\tok\t%s\t%s\t%s\t%s\n' "$1" "$2" "$3" "$img_id" "$4" "$5"
+  local m2="${6:-$5}"
+  printf '%s\t%s\tok\t%s\t%s\t%s\t%s\t%s\n' "$1" "$2" "$3" "$img_id" "$4" "$5" "$m2"
 }
 
 expect_parser() {
@@ -460,8 +463,285 @@ grep -q 'http://localhost:8080/internal/brain/v1/manifest' "$LAST_SDIR/exec.log"
 if grep -q '/internal/brain/v1/health' "$LAST_SDIR/exec.log"; then
   fail "workflow requested /health instead of /manifest"
 fi
-grep -qiE '^note:.*one after the other.*manifest' <<<"$LAST_OUT" \
-  || fail "missing note explaining sequential read and manifest-only scope"
+grep -qiE '^note:.*one after the other.*state at the time of reading.*manifest' <<<"$LAST_OUT" \
+  || fail "missing note explaining sequential read, state at time of reading, and manifest-only scope"
+
+# --- Verify SSH key env vars are unset in the inner script environment ---
+run_workflow_scenario "SSH key variables are absent in inner script environment" 0 \
+  '^cell=desktop-cell-1 ' \
+  'cat > "$SCENARIO_DIR/ssh_hook" <<'"'"'EOF'"'"'
+#!/usr/bin/env bash
+set -euo pipefail
+if [ -n "${HETZNER_SSH_PRIVATE_KEY+x}" ] || [ -n "${HETZNER_SSH_HOST_KEY+x}" ]; then
+  echo "KEY_ENV_VAR_STILL_SET" >&2
+  exit 91
+fi
+remote_cmd="${!#}"
+script="$(cat)"
+script="${script//cd \/opt\/tamma-brain\/deploy/cd \"$SCENARIO_DIR/deploy\"}"
+printf "%s\n" "$script" | eval "$remote_cmd"
+EOF
+chmod +x "$SCENARIO_DIR/ssh_hook"'
+
+# --- Second manifest read catches mid-read flow list updates without restart ---
+run_workflow_scenario "second read: cell moves from seq 173 to 174 without restart while peer is read fails with changed_during_read and prints 174" 1 \
+  'desktop-cell-1:.*changed_during_read' \
+  'cat > "$SCENARIO_DIR/cells/desktop-cell-2.exec_hook" <<'"'"'EOF'"'"'
+#!/usr/bin/env bash
+python3 -I - "$SCENARIO_DIR/cells/desktop-cell-1.manifest" "'"$sha_c"'" <<'"'"'PY'"'"'
+import json, sys
+p, sha_c = sys.argv[1], sys.argv[2]
+d = json.loads(open(p).read())
+d["flow_store"]["seq"] = 174
+d["flow_store"]["checked_at"] = "2026-12-26T10:01:00+00:00"
+d["flows"].append({
+  "flow_id": "desktop-debug",
+  "version": "1.0.0",
+  "pools": ["desktop"],
+  "sha256": sha_c,
+  "calls": {},
+})
+open(p, "w").write(json.dumps(d))
+PY
+cat "$SCENARIO_DIR/cells/desktop-cell-2.manifest"
+EOF
+chmod +x "$SCENARIO_DIR/cells/desktop-cell-2.exec_hook"' \
+  0 0 30 15
+grep -qE '^  store channel=production seq=174 .* checked_at=2026-12-26T10:01:00\+00:00 ' <<<"$LAST_OUT" \
+  || fail "second read: did not print the newest (second) reading seq=174 for desktop-cell-1"
+
+run_workflow_scenario "second read: cell changes flow hash between first and second read without restart fails with changed_during_read" 1 \
+  'desktop-cell-1:.*changed_during_read' \
+  'cat > "$SCENARIO_DIR/cells/desktop-cell-1.exec_hook" <<'"'"'EOF'"'"'
+#!/usr/bin/env bash
+cfile="$SCENARIO_DIR/cells/desktop-cell-1.exec_calls"
+n=0; [ -f "$cfile" ] && n="$(cat "$cfile")"; n=$((n + 1)); echo "$n" > "$cfile"
+if [ "$n" -eq 1 ]; then
+  cat "$SCENARIO_DIR/cells/desktop-cell-1.manifest"
+else
+  python3 -I - "$SCENARIO_DIR/cells/desktop-cell-1.manifest" "'"$sha_c"'" <<'"'"'PY'"'"'
+import json, sys
+d = json.loads(open(sys.argv[1]).read())
+d["flows"][0]["sha256"] = sys.argv[2]
+print(json.dumps(d))
+PY
+fi
+EOF
+chmod +x "$SCENARIO_DIR/cells/desktop-cell-1.exec_hook"' \
+  0 0 30 15
+
+run_workflow_scenario "second read: only checked_at changing between first and second read passes and prints second checked_at" 0 \
+  'checked_at=2026-12-26T10:01:10\+00:00' \
+  'cat > "$SCENARIO_DIR/cells/saas-cell-1.exec_hook" <<'"'"'EOF'"'"'
+#!/usr/bin/env bash
+cfile="$SCENARIO_DIR/cells/saas-cell-1.exec_calls"
+n=0; [ -f "$cfile" ] && n="$(cat "$cfile")"; n=$((n + 1)); echo "$n" > "$cfile"
+if [ "$n" -eq 1 ]; then
+  cat "$SCENARIO_DIR/cells/saas-cell-1.manifest"
+else
+  python3 -I - "$SCENARIO_DIR/cells/saas-cell-1.manifest" <<'"'"'PY'"'"'
+import json, sys
+d = json.loads(open(sys.argv[1]).read())
+d["flow_store"]["checked_at"] = "2026-12-26T10:01:10+00:00"
+print(json.dumps(d))
+PY
+fi
+EOF
+chmod +x "$SCENARIO_DIR/cells/saas-cell-1.exec_hook"'
+
+run_workflow_scenario "second read: transient flow list update retries and passes once pool settles on 174" 0 \
+  'seq=174' \
+  'cat > "$SCENARIO_DIR/cells/desktop-cell-2.exec_hook" <<'"'"'EOF'"'"'
+#!/usr/bin/env bash
+if [ "${SSH_CALL_NUM:-1}" -eq 1 ]; then
+  for c in desktop-cell-1 desktop-cell-2; do
+    python3 -I - "$SCENARIO_DIR/cells/$c.manifest" <<'"'"'PY'"'"'
+import json, sys
+p = sys.argv[1]
+d = json.loads(open(p).read())
+d["flow_store"]["seq"] = 174
+open(p, "w").write(json.dumps(d))
+PY
+  done
+fi
+cat "$SCENARIO_DIR/cells/desktop-cell-2.manifest"
+EOF
+chmod +x "$SCENARIO_DIR/cells/desktop-cell-2.exec_hook"' \
+  15 0 30 15
+[ "$(cat "$LAST_SDIR/ssh_calls")" = "2" ] || fail "second read: expected 2 ssh attempts on transient mid-read flow list update"
+
+run_workflow_scenario "second read: second manifest unreadable (exit 28) fails with changed_during_read" 1 \
+  'saas-cell-1:.*changed_during_read' \
+  'cat > "$SCENARIO_DIR/cells/saas-cell-1.exec_hook" <<'"'"'EOF'"'"'
+#!/usr/bin/env bash
+cfile="$SCENARIO_DIR/cells/saas-cell-1.exec_calls"
+n=0; [ -f "$cfile" ] && n="$(cat "$cfile")"; n=$((n + 1)); echo "$n" > "$cfile"
+if [ "$n" -eq 1 ]; then
+  cat "$SCENARIO_DIR/cells/saas-cell-1.manifest"
+else
+  cat "$SCENARIO_DIR/cells/saas-cell-1.manifest"
+  exit 28
+fi
+EOF
+chmod +x "$SCENARIO_DIR/cells/saas-cell-1.exec_hook"'
+
+run_workflow_scenario "second read: second manifest oversized (>1 MiB) fails with changed_during_read" 1 \
+  'saas-cell-1:.*changed_during_read' \
+  'cat > "$SCENARIO_DIR/cells/saas-cell-1.exec_hook" <<'"'"'EOF'"'"'
+#!/usr/bin/env bash
+cfile="$SCENARIO_DIR/cells/saas-cell-1.exec_calls"
+n=0; [ -f "$cfile" ] && n="$(cat "$cfile")"; n=$((n + 1)); echo "$n" > "$cfile"
+if [ "$n" -eq 1 ]; then
+  cat "$SCENARIO_DIR/cells/saas-cell-1.manifest"
+else
+  python3 -I - "$SCENARIO_DIR/cells/saas-cell-1.manifest" <<'"'"'PY'"'"'
+import os, sys
+base = open(sys.argv[1], "rb").read()
+chunk = b" " * 65536
+try:
+    for _ in range(20):
+        sys.stdout.buffer.write(chunk)
+        sys.stdout.buffer.flush()
+    sys.stdout.buffer.write(base)
+    sys.stdout.buffer.flush()
+except BrokenPipeError:
+    devnull = os.open(os.devnull, os.O_WRONLY)
+    os.dup2(devnull, 1)
+    os.close(devnull)
+PY
+fi
+EOF
+chmod +x "$SCENARIO_DIR/cells/saas-cell-1.exec_hook"'
+
+run_workflow_scenario "second read: second manifest pending (checked_at null after non-null) fails with changed_during_read" 1 \
+  'saas-cell-1:.*changed_during_read' \
+  'cat > "$SCENARIO_DIR/cells/saas-cell-1.exec_hook" <<'"'"'EOF'"'"'
+#!/usr/bin/env bash
+cfile="$SCENARIO_DIR/cells/saas-cell-1.exec_calls"
+n=0; [ -f "$cfile" ] && n="$(cat "$cfile")"; n=$((n + 1)); echo "$n" > "$cfile"
+if [ "$n" -eq 1 ]; then
+  cat "$SCENARIO_DIR/cells/saas-cell-1.manifest"
+else
+  python3 -I - "$SCENARIO_DIR/cells/saas-cell-1.manifest" <<'"'"'PY'"'"'
+import json, sys
+d = json.loads(open(sys.argv[1]).read())
+d["flow_store"]["checked_at"] = None
+print(json.dumps(d))
+PY
+fi
+EOF
+chmod +x "$SCENARIO_DIR/cells/saas-cell-1.exec_hook"' \
+  15 0 30 15
+[ "$(cat "$LAST_SDIR/ssh_calls")" = "1" ] || fail "second read: second manifest becoming pending should fail immediately without retry"
+
+run_workflow_scenario "second read: container restarting during second manifest read fails with container_changed" 1 \
+  'desktop-cell-1: container changed while reading' \
+  'cat > "$SCENARIO_DIR/cells/desktop-cell-1.exec_hook" <<'"'"'EOF'"'"'
+#!/usr/bin/env bash
+cfile="$SCENARIO_DIR/cells/desktop-cell-1.exec_calls"
+n=0; [ -f "$cfile" ] && n="$(cat "$cfile")"; n=$((n + 1)); echo "$n" > "$cfile"
+if [ "$n" -eq 2 ]; then
+  printf "2026-12-26T10:09:00.000000000Z\n" > "$SCENARIO_DIR/cells/desktop-cell-1.started"
+fi
+cat "$SCENARIO_DIR/cells/desktop-cell-1.manifest"
+EOF
+chmod +x "$SCENARIO_DIR/cells/desktop-cell-1.exec_hook"'
+
+# --- Stdin redirection and completion marker required for exit 0 ---
+run_workflow_scenario "stdin guard: inventory command reading stdin does not consume the inner script" 0 \
+  '^cell=desktop-cell-1 ' \
+  'if [ -x "$SCENARIO_DIR/bin/yq" ]; then
+  mv "$SCENARIO_DIR/bin/yq" "$SCENARIO_DIR/bin/yq.real"
+  real_yq="$SCENARIO_DIR/bin/yq.real"
+else
+  real_yq="$(command -v yq)"
+fi
+cat > "$SCENARIO_DIR/bin/yq" <<EOF
+#!/usr/bin/env bash
+cat >/dev/null
+exec "$real_yq" "\$@"
+EOF
+chmod +x "$SCENARIO_DIR/bin/yq"'
+for c in desktop-cell-1 desktop-cell-2 saas-cell-1 saas-cell-2; do
+  grep -qE "^cell=$c " <<<"$LAST_OUT" || fail "stdin guard: missing $c after stdin-reading inventory command"
+done
+
+run_workflow_scenario "completion guard: inner step exiting 0 without completion marker fails" 1 \
+  '^::error::Elsa cell flow list step ended before completion\.$' \
+  'cat > "$SCENARIO_DIR/bin/timeout" <<'"'"'EOF'"'"'
+#!/usr/bin/env bash
+exit 0
+EOF
+chmod +x "$SCENARIO_DIR/bin/timeout"'
+
+# --- Require exactly the four expected cells (2 desktop, 2 saas) at run time ---
+run_workflow_scenario "inventory guard: inventory returning only two saas cells fails at run time" 1 \
+  '^::error::Unexpected Elsa cell services in deploy/docker-compose\.cells\.yml\.$' \
+  'cat > "$SCENARIO_DIR/bin/yq" <<'"'"'EOF'"'"'
+#!/usr/bin/env bash
+printf "saas-cell-1=saas\nsaas-cell-2=saas\n"
+EOF
+chmod +x "$SCENARIO_DIR/bin/yq"'
+
+run_workflow_scenario "inventory guard: inventory returning an extra fifth cell fails at run time" 1 \
+  '^::error::Unexpected Elsa cell services in deploy/docker-compose\.cells\.yml\.$' \
+  'cat > "$SCENARIO_DIR/bin/yq" <<'"'"'EOF'"'"'
+#!/usr/bin/env bash
+printf "desktop-cell-1=desktop\ndesktop-cell-2=desktop\ndesktop-cell-3=desktop\nsaas-cell-1=saas\nsaas-cell-2=saas\n"
+EOF
+chmod +x "$SCENARIO_DIR/bin/yq"'
+
+# --- Size checks: four ~62 KB manifests (both reads) and one manifest at exact 1 MiB ---
+run_workflow_scenario "size check: four cells with ~62 KB manifests on both reads pass" 0 \
+  '^cell=saas-cell-2 ' \
+  'python3 -I - "$SCENARIO_DIR/cells" "'"$commit"'" <<'"'"'PY'"'"'
+import hashlib, json, sys
+from pathlib import Path
+cdir, commit = Path(sys.argv[1]), sys.argv[2]
+for pool, cells in [("desktop", ["desktop-cell-1", "desktop-cell-2"]), ("saas", ["saas-cell-1", "saas-cell-2"])]:
+    flows = []
+    # Build ~62 KB valid manifest (~300 flow entries)
+    for i in range(300):
+        sha = hashlib.sha256(f"{pool}:{i}".encode()).hexdigest()
+        flows.append({
+            "flow_id": f"size-flow-{i:03d}" if i > 0 else "research",
+            "version": "1.0.0",
+            "requires_engine": 24,
+            "pools": [pool],
+            "sha256": sha,
+            "calls": {"desktop-coding": "^1.0.0"} if i % 5 == 0 else {},
+        })
+    doc = {
+        "engine_version": 27,
+        "flow_store": {
+            "channel": "production",
+            "seq": 173,
+            "commit": commit,
+            "checked_at": "2026-12-26T10:00:00+00:00",
+            "last_failure": None,
+            "left_out": [],
+        },
+        "flows": flows,
+    }
+    raw = json.dumps(doc)
+    assert 55000 <= len(raw) <= 75000, f"unexpected size {len(raw)}"
+    for c in cells:
+        (cdir / f"{c}.manifest").write_text(raw, encoding="utf-8")
+PY'
+for c in desktop-cell-1 desktop-cell-2 saas-cell-1 saas-cell-2; do
+  grep -qE "^cell=$c " <<<"$LAST_OUT" || fail "size check (62 KB): missing $c"
+done
+
+run_workflow_scenario "size check: manifest at exact 1 MiB limit (1048576 bytes) passes on both reads" 0 \
+  '^cell=saas-cell-1 ' \
+  'python3 -I - "$SCENARIO_DIR/cells/saas-cell-1.manifest" <<'"'"'PY'"'"'
+import sys
+p = sys.argv[1]
+base = open(p, "rb").read()
+pad_len = 1048576 - len(base)
+assert pad_len > 0
+open(p, "wb").write((b" " * pad_len) + base)
+PY'
 
 # --- Must 1: SSH failure discards stdout and stderr, prints ONLY fixed message, never exits 3 ---
 run_workflow_scenario "Must 1: failing ssh discards stderr and stdout" 255 \
@@ -1178,8 +1458,22 @@ expect_parser "non-object JSON body" 1 'saas-cell-1: manifest could not be read'
   "$(row saas-cell-1 saas "$image" "$digest" '["RAW_ARRAY_MARKER"]')" saas-cell-1=saas
 if grep -qF 'RAW_ARRAY_MARKER' <<<"$LAST_OUT"; then fail "non-object JSON leaked raw body"; fi
 
-expect_parser "malformed TSV row (4 of 7 fields)" 1 'collected row is malformed' \
+expect_parser "malformed TSV row (4 of 8 fields)" 1 'collected row is malformed' \
   "$(printf 'saas-cell-1\tsaas\tok\t%s' "$image")" saas-cell-1=saas
+
+# Direct parser checks for first vs second manifest differences and validation
+m2_engine="$(python3 -I -c 'import json,sys; d=json.loads(sys.argv[1]); d["engine_version"]=28; print(json.dumps(d))' "$saas_manifest_1")"
+expect_parser "second read parser: engine_version change between reads fails" 1 'changed_during_read \(engine_version\)' \
+  "$(row saas-cell-1 saas "$image" "$digest" "$saas_manifest_1" ok "$img_id" "$m2_engine")" saas-cell-1=saas
+
+m2_leftout="$(python3 -I -c 'import json,sys; d=json.loads(sys.argv[1]); d["flow_store"]["left_out"]=[{"flow_id":"research","version":"2.0.0","reason":"invalid_sub_flow"}]; print(json.dumps(d))' "$saas_manifest_1")"
+expect_parser "second read parser: left_out change between reads fails" 1 'changed_during_read \(left_out\)' \
+  "$(row saas-cell-1 saas "$image" "$digest" "$saas_manifest_1" ok "$img_id" "$m2_leftout")" saas-cell-1=saas
+
+m1_hostile="$(python3 -I -c 'import json,sys; d=json.loads(sys.argv[1]); d["flow_store"]["commit"]="::error::INJ_FIRST_READ"; print(json.dumps(d))' "$saas_manifest_1")"
+expect_parser "second read parser: hostile first reading with valid second reading fails without leaking value" 1 'first reading invalid' \
+  "$(row saas-cell-1 saas "$image" "$digest" "$m1_hostile" ok "$img_id" "$saas_manifest_1")" saas-cell-1=saas
+if grep -qF 'INJ_FIRST_READ' <<<"$LAST_OUT"; then fail "second read parser: hostile first reading value leaked"; fi
 
 missing_seq_manifest="$(python3 -I -c '
 import json, sys

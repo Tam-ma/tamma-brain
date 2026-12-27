@@ -4,8 +4,8 @@
 Usage:
     python3 -I deploy/hetzner/cell-flow-lists.py [--pending-ok] <service>=<pool>... < rows.tsv
 
-Each non-empty stdin line has 7 tab-separated fields ("-" stands for empty):
-    <service> <pool> <status> <image> <image_id> <digest_or_b64_repodigests> <base64_manifest>
+Each non-empty stdin line has 8 tab-separated fields ("-" stands for empty):
+    <service> <pool> <status> <image> <image_id> <digest_or_b64_repodigests> <base64_manifest_1> <base64_manifest_2>
 
 Prints only the allowed fields per cell (cell, pool, image, digest,
 engine_version, flow_store channel/seq/commit/checked_at/last_failure,
@@ -303,6 +303,249 @@ def err(msg: str, errors: list[str]) -> None:
     errors.append(msg)
 
 
+def validate_manifest(
+    manifest: dict[str, Any], pool: str, public_ids: frozenset[str]
+) -> dict[str, Any]:
+    """Validate one decoded manifest and return lines to print, problems, pending flag, and fingerprint."""
+    problems: list[str] = []
+    masked_names: set[str] = set()
+    lines: list[str] = []
+    is_pending = False
+
+    engine_out, engine_ok = strict_int(manifest.get("engine_version", MISSING), 1, 999999)
+    if not engine_ok:
+        problems.append(f"engine_version is invalid ({engine_out})")
+
+    # flow_store
+    store_raw = manifest.get("flow_store", MISSING)
+    store_fp: Any = None
+    left_out_entries: list[tuple[tuple[Any, ...], str, tuple[Any, ...]]] = []
+    left_out_keys: set[tuple[str, str]] = set()
+    left_out_valid_container = False
+    left_out_tag: str | None = None
+
+    if isinstance(store_raw, dict):
+        ch_val = store_raw.get("channel", MISSING)
+        ch_out, ch_ok = strict_code(ch_val, KNOWN_CHANNELS)
+        if not ch_ok:
+            problems.append(f"flow_store.channel is invalid ({ch_out})")
+
+        seq_out, seq_ok = strict_int(store_raw.get("seq", MISSING), 1, INT64_MAX)
+        if not seq_ok:
+            problems.append(f"flow_store.seq is invalid ({seq_out})")
+
+        commit_out, commit_ok = strict_str(store_raw.get("commit", MISSING), COMMIT_RE)
+        if not commit_ok:
+            problems.append(f"flow_store.commit is invalid ({commit_out})")
+
+        checked_val = store_raw.get("checked_at", MISSING)
+        if checked_val is None:
+            checked_out = "<null>"
+            is_pending = True
+        else:
+            checked_out, checked_ok = strict_str(checked_val, TIMESTAMP_RE)
+            if not checked_ok:
+                problems.append(f"flow_store.checked_at is invalid ({checked_out})")
+
+        lf_val = store_raw.get("last_failure", MISSING)
+        if lf_val is None:
+            lf_out = "null"
+        elif lf_val is MISSING:
+            lf_out = "<missing>"
+            problems.append("flow_store.last_failure is missing")
+        else:
+            lf_out, lf_ok = strict_code(lf_val, KNOWN_FAILURE_CODES)
+            if lf_ok:
+                problems.append(f"flow_store.last_failure is {lf_out}")
+            else:
+                problems.append(f"flow_store.last_failure is invalid ({lf_out})")
+
+        lines.append(
+            f"  store channel={ch_out} seq={seq_out} commit={commit_out} "
+            f"checked_at={checked_out} last_failure={lf_out}"
+        )
+        store_fp = (
+            ch_val if isinstance(ch_val, str) else ch_out,
+            seq_out,
+            commit_out,
+            lf_val if isinstance(lf_val, str) else lf_out,
+        )
+
+        lo_raw = store_raw.get("left_out", MISSING)
+        if isinstance(lo_raw, list):
+            left_out_valid_container = True
+            for idx, item in enumerate(lo_raw):
+                if not isinstance(item, dict):
+                    tag = type_tag(item)
+                    problems.append(f"flow_store.left_out[{idx}] is invalid ({tag})")
+                    left_out_entries.append(((1, idx, tag), f"  left_out {tag}", (1, tag)))
+                    continue
+                fid_disp, fid_raw, fid_ok = flow_id_display(
+                    item.get("flow_id", MISSING), public_ids, masked_names
+                )
+                ver_out, ver_ok = strict_str(item.get("version", MISSING), VERSION_RE)
+                rsn_val = item.get("reason", MISSING)
+                rsn_out, rsn_ok = strict_code(rsn_val, KNOWN_LEFT_OUT_REASONS)
+                if not fid_ok:
+                    problems.append(f"flow_store.left_out[{idx}].flow_id is invalid ({fid_disp})")
+                if not ver_ok:
+                    problems.append(f"flow_store.left_out[{idx}].version is invalid ({ver_out})")
+                if not rsn_ok:
+                    problems.append(f"flow_store.left_out[{idx}].reason is invalid ({rsn_out})")
+                if fid_ok and ver_ok:
+                    left_out_keys.add((fid_raw, ver_out))
+                line_txt = f"  left_out {fid_disp} {ver_out} reason={rsn_out}"
+                sort_k = (0, fid_disp, semver_key(ver_out, ver_ok), rsn_out)
+                fp_item = (0, fid_raw, ver_out, rsn_val if isinstance(rsn_val, str) else rsn_out)
+                left_out_entries.append((sort_k, line_txt, fp_item))
+        else:
+            left_out_tag = type_tag(lo_raw)
+            problems.append(f"flow_store.left_out is invalid ({left_out_tag})")
+    else:
+        st_tag = type_tag(store_raw)
+        lines.append(f"  store {st_tag}")
+        problems.append(f"flow_store is invalid ({st_tag})")
+        store_fp = st_tag
+
+    # flows
+    flows_raw = manifest.get("flows", MISSING)
+    flow_entries: list[tuple[tuple[Any, ...], str, tuple[Any, ...]]] = []
+    loaded_keys: set[tuple[str, str]] = set()
+    flows_fp: Any = None
+    if isinstance(flows_raw, list):
+        if len(flows_raw) == 0:
+            problems.append("flows is empty")
+        for idx, item in enumerate(flows_raw):
+            if not isinstance(item, dict):
+                tag = type_tag(item)
+                problems.append(f"flows[{idx}] is invalid ({tag})")
+                flow_entries.append(((1, idx, tag), f"  flow {tag}", (1, tag)))
+                continue
+            fid_disp, fid_raw, fid_ok = flow_id_display(
+                item.get("flow_id", MISSING), public_ids, masked_names
+            )
+            ver_out, ver_ok = strict_str(item.get("version", MISSING), VERSION_RE)
+            sha_out, sha_ok = strict_str(item.get("sha256", MISSING), SHA256_RE)
+            if not fid_ok:
+                problems.append(f"flows[{idx}].flow_id is invalid ({fid_disp})")
+            if not ver_ok:
+                problems.append(f"flows[{idx}].version is invalid ({ver_out})")
+            if not sha_ok:
+                problems.append(f"flows[{idx}].sha256 is invalid ({sha_out})")
+            if fid_ok and ver_ok:
+                key = (fid_raw, ver_out)
+                if key in loaded_keys:
+                    problems.append(f"flows[{idx}] duplicates a loaded flow version")
+                else:
+                    loaded_keys.add(key)
+
+            pools_raw = item.get("pools", MISSING)
+            if isinstance(pools_raw, list):
+                rendered_pools: list[str] = []
+                raw_pools: list[str] = []
+                valid_pools: set[str] = set()
+                for pidx, p in enumerate(pools_raw):
+                    p_out, p_ok = strict_code(p, KNOWN_POOLS)
+                    if not p_ok:
+                        problems.append(f"flows[{idx}].pools[{pidx}] is invalid ({p_out})")
+                    else:
+                        valid_pools.add(p_out)
+                    rendered_pools.append(p_out)
+                    raw_pools.append(p if isinstance(p, str) else p_out)
+                rendered_pools.sort()
+                raw_pools.sort()
+                pools_txt = "[" + ",".join(rendered_pools) + "]"
+                pools_fp: tuple[int, tuple[str, ...]] = (0, tuple(raw_pools))
+                if not rendered_pools:
+                    problems.append(f"flows[{idx}].pools is empty")
+                elif pool not in valid_pools:
+                    problems.append(f"flows[{idx}].pools does not include pool {pool}")
+            else:
+                p_tag = type_tag(pools_raw)
+                problems.append(f"flows[{idx}].pools is invalid ({p_tag})")
+                pools_txt = p_tag
+                pools_fp = (1, (p_tag,))
+
+            calls_raw = item.get("calls", MISSING)
+            if isinstance(calls_raw, dict):
+                rendered_calls_disp: list[tuple[str, str]] = []
+                rendered_calls_fp: list[tuple[str, str]] = []
+                for k, v in calls_raw.items():
+                    k_disp, k_raw, k_ok = flow_id_display(k, public_ids, masked_names)
+                    v_out, v_ok = strict_str(v, CALL_RANGE_RE)
+                    if not k_ok:
+                        problems.append(f"flows[{idx}].calls key is invalid ({k_disp})")
+                    if not v_ok:
+                        problems.append(f"flows[{idx}].calls value is invalid ({v_out})")
+                    rendered_calls_disp.append((k_disp, v_out))
+                    rendered_calls_fp.append((k_raw, v_out))
+                rendered_calls_disp.sort()
+                rendered_calls_fp.sort()
+                calls_txt = "{" + ",".join(f"{k}:{v}" for k, v in rendered_calls_disp) + "}"
+                calls_fp: tuple[int, tuple[tuple[str, str], ...]] = (0, tuple(rendered_calls_fp))
+            else:
+                c_tag = type_tag(calls_raw)
+                problems.append(f"flows[{idx}].calls is invalid ({c_tag})")
+                calls_txt = c_tag
+                calls_fp = (1, ((c_tag, ""),))
+
+            line_txt = (
+                f"  flow {fid_disp} {ver_out} sha256={sha_out} "
+                f"pools={pools_txt} calls={calls_txt}"
+            )
+            sort_k = (0, fid_disp, semver_key(ver_out, ver_ok), sha_out)
+            fp = (0, fid_raw, ver_out, sha_out, pools_fp, calls_fp)
+            flow_entries.append((sort_k, line_txt, fp))
+
+        if loaded_keys & left_out_keys:
+            problems.append("a flow version appears in both flows and left_out")
+
+        flow_entries.sort(key=lambda e: e[0])
+        if flow_entries:
+            for _, line_txt, _ in flow_entries:
+                lines.append(line_txt)
+        else:
+            lines.append("  flow none")
+        # Compare by original unmasked values so masking cannot hide differences.
+        flows_fp = tuple(sorted(e[2] for e in flow_entries))
+    else:
+        f_tag = type_tag(flows_raw)
+        lines.append(f"  flows {f_tag}")
+        problems.append(f"flows is invalid ({f_tag})")
+        flows_fp = f_tag
+
+    # Print left_out after flows.
+    left_out_fp: Any = None
+    if isinstance(store_raw, dict):
+        if left_out_valid_container:
+            left_out_entries.sort(key=lambda e: e[0])
+            if left_out_entries:
+                for _, line_txt, _ in left_out_entries:
+                    lines.append(line_txt)
+            else:
+                lines.append("  left_out none")
+            left_out_fp = tuple(sorted(e[2] for e in left_out_entries))
+        else:
+            lines.append(f"  left_out {left_out_tag}")
+            left_out_fp = left_out_tag
+
+    if len(masked_names) > 1:
+        lines.append("  note: multiple distinct non-public flow ids were masked as <other> on this cell")
+
+    return {
+        "engine_out": engine_out,
+        "lines": lines,
+        "problems": problems,
+        "is_pending": is_pending,
+        "fp": {
+            "engine_version": engine_out,
+            "store": store_fp,
+            "flows": flows_fp,
+            "left_out": left_out_fp,
+        },
+    }
+
+
 def main(argv: list[str]) -> int:
     pending_ok = False
     if argv and argv[0] == "--pending-ok":
@@ -310,7 +553,8 @@ def main(argv: list[str]) -> int:
         argv = argv[1:]
 
     errors: list[str] = []
-    pending_cells: list[str] = []
+    pending_cells: list[tuple[str, str]] = []
+    changed_cells: list[tuple[str, str, str]] = []
 
     if not argv:
         print("::error title=Elsa cell flow lists::no Elsa cells to check")
@@ -342,11 +586,20 @@ def main(argv: list[str]) -> int:
         if not line:
             continue
         fields = line.split("\t")
-        if len(fields) != 7 or any(f == "" for f in fields):
-            err(f"a collected row is malformed (row {row_num}, {len(fields)} of 7 fields)", errors)
+        if len(fields) != 8 or any(f == "" for f in fields):
+            err(f"a collected row is malformed (row {row_num}, {len(fields)} of 8 fields)", errors)
             continue
 
-        cell_raw, pool_raw, status_raw, image_raw, img_id_raw, digest_raw, manifest_b64 = fields
+        (
+            cell_raw,
+            pool_raw,
+            status_raw,
+            image_raw,
+            img_id_raw,
+            digest_raw,
+            manifest1_b64,
+            manifest2_b64,
+        ) = fields
         if not CELL_RE.fullmatch(cell_raw):
             err(f"a collected row has an invalid cell name (row {row_num})", errors)
             continue
@@ -404,237 +657,53 @@ def main(argv: list[str]) -> int:
         if not digest_ok and digest_err:
             cell_problems.append(digest_err)
 
-        manifest = decode_manifest(manifest_b64)
-        if manifest is None:
+        manifest1 = decode_manifest(manifest1_b64)
+        manifest2 = decode_manifest(manifest2_b64)
+        if manifest2 is None:
             print(f"cell={cell} pool={pool} image={image_out} digest={digest_out} engine_version=<missing>")
             print("  manifest unreadable")
-            cell_problems.append("manifest could not be read")
+            if manifest1 is None:
+                cell_problems.append("manifest could not be read")
+            else:
+                cell_problems.append("changed_during_read (second manifest could not be read)")
             err(f"{cell}: {'; '.join(cell_problems)}", errors)
             continue
 
-        engine_out, engine_ok = strict_int(manifest.get("engine_version", MISSING), 1, 999999)
-        if not engine_ok:
-            cell_problems.append(f"engine_version is invalid ({engine_out})")
+        res2 = validate_manifest(manifest2, pool, public_ids)
+        print(f"cell={cell} pool={pool} image={image_out} digest={digest_out} engine_version={res2['engine_out']}")
+        for out_line in res2["lines"]:
+            print(out_line)
+        cell_problems.extend(res2["problems"])
 
-        print(f"cell={cell} pool={pool} image={image_out} digest={digest_out} engine_version={engine_out}")
-
-        masked_names: set[str] = set()
-
-        # flow_store
-        store_raw = manifest.get("flow_store", MISSING)
-        store_fp: Any = None
-        left_out_entries: list[tuple[tuple[Any, ...], str, tuple[Any, ...]]] = []
-        left_out_keys: set[tuple[str, str]] = set()
-        left_out_valid_container = False
-        left_out_tag: str | None = None
-
-        if isinstance(store_raw, dict):
-            ch_val = store_raw.get("channel", MISSING)
-            ch_out, ch_ok = strict_code(ch_val, KNOWN_CHANNELS)
-            if not ch_ok:
-                cell_problems.append(f"flow_store.channel is invalid ({ch_out})")
-
-            seq_out, seq_ok = strict_int(store_raw.get("seq", MISSING), 1, INT64_MAX)
-            if not seq_ok:
-                cell_problems.append(f"flow_store.seq is invalid ({seq_out})")
-
-            commit_out, commit_ok = strict_str(store_raw.get("commit", MISSING), COMMIT_RE)
-            if not commit_ok:
-                cell_problems.append(f"flow_store.commit is invalid ({commit_out})")
-
-            checked_val = store_raw.get("checked_at", MISSING)
-            if checked_val is None:
-                checked_out = "<null>"
-                pending_cells.append(cell)
-            else:
-                checked_out, checked_ok = strict_str(checked_val, TIMESTAMP_RE)
-                if not checked_ok:
-                    cell_problems.append(f"flow_store.checked_at is invalid ({checked_out})")
-
-            lf_val = store_raw.get("last_failure", MISSING)
-            if lf_val is None:
-                lf_out = "null"
-            elif lf_val is MISSING:
-                lf_out = "<missing>"
-                cell_problems.append("flow_store.last_failure is missing")
-            else:
-                lf_out, lf_ok = strict_code(lf_val, KNOWN_FAILURE_CODES)
-                if lf_ok:
-                    cell_problems.append(f"flow_store.last_failure is {lf_out}")
+        if manifest1 is None:
+            cell_problems.append("changed_during_read (first manifest could not be read)")
+        else:
+            res1 = validate_manifest(manifest1, pool, public_ids)
+            if res1["problems"]:
+                cell_problems.append("first reading invalid (" + "; ".join(res1["problems"]) + ")")
+            diff_parts = [
+                part
+                for part in ("engine_version", "store", "flows", "left_out")
+                if res1["fp"][part] != res2["fp"][part]
+            ]
+            if res2["is_pending"]:
+                if not res1["is_pending"]:
+                    cell_problems.append("changed_during_read (second manifest pending)")
                 else:
-                    cell_problems.append(f"flow_store.last_failure is invalid ({lf_out})")
-
-            print(
-                f"  store channel={ch_out} seq={seq_out} commit={commit_out} "
-                f"checked_at={checked_out} last_failure={lf_out}"
-            )
-            store_fp = (
-                ch_val if isinstance(ch_val, str) else ch_out,
-                seq_out,
-                commit_out,
-                lf_val if isinstance(lf_val, str) else lf_out,
-            )
-
-            lo_raw = store_raw.get("left_out", MISSING)
-            if isinstance(lo_raw, list):
-                left_out_valid_container = True
-                for idx, item in enumerate(lo_raw):
-                    if not isinstance(item, dict):
-                        tag = type_tag(item)
-                        cell_problems.append(f"flow_store.left_out[{idx}] is invalid ({tag})")
-                        left_out_entries.append(((1, idx, tag), f"  left_out {tag}", (1, tag)))
-                        continue
-                    fid_disp, fid_raw, fid_ok = flow_id_display(
-                        item.get("flow_id", MISSING), public_ids, masked_names
+                    pending_cells.append((cell, pool))
+                    if diff_parts:
+                        changed_cells.append(
+                            (cell, pool, f"{cell}: changed_during_read ({', '.join(diff_parts)})")
+                        )
+            else:
+                if diff_parts:
+                    changed_cells.append(
+                        (cell, pool, f"{cell}: changed_during_read ({', '.join(diff_parts)})")
                     )
-                    ver_out, ver_ok = strict_str(item.get("version", MISSING), VERSION_RE)
-                    rsn_val = item.get("reason", MISSING)
-                    rsn_out, rsn_ok = strict_code(rsn_val, KNOWN_LEFT_OUT_REASONS)
-                    if not fid_ok:
-                        cell_problems.append(f"flow_store.left_out[{idx}].flow_id is invalid ({fid_disp})")
-                    if not ver_ok:
-                        cell_problems.append(f"flow_store.left_out[{idx}].version is invalid ({ver_out})")
-                    if not rsn_ok:
-                        cell_problems.append(f"flow_store.left_out[{idx}].reason is invalid ({rsn_out})")
-                    if fid_ok and ver_ok:
-                        left_out_keys.add((fid_raw, ver_out))
-                    line_txt = f"  left_out {fid_disp} {ver_out} reason={rsn_out}"
-                    sort_k = (0, fid_disp, semver_key(ver_out, ver_ok), rsn_out)
-                    fp_item = (0, fid_raw, ver_out, rsn_val if isinstance(rsn_val, str) else rsn_out)
-                    left_out_entries.append((sort_k, line_txt, fp_item))
-            else:
-                left_out_tag = type_tag(lo_raw)
-                cell_problems.append(f"flow_store.left_out is invalid ({left_out_tag})")
-        else:
-            st_tag = type_tag(store_raw)
-            print(f"  store {st_tag}")
-            cell_problems.append(f"flow_store is invalid ({st_tag})")
-            store_fp = st_tag
-
-        # flows
-        flows_raw = manifest.get("flows", MISSING)
-        flow_entries: list[tuple[tuple[Any, ...], str, tuple[Any, ...]]] = []
-        loaded_keys: set[tuple[str, str]] = set()
-        flows_fp: Any = None
-        if isinstance(flows_raw, list):
-            if len(flows_raw) == 0:
-                cell_problems.append("flows is empty")
-            for idx, item in enumerate(flows_raw):
-                if not isinstance(item, dict):
-                    tag = type_tag(item)
-                    cell_problems.append(f"flows[{idx}] is invalid ({tag})")
-                    flow_entries.append(((1, idx, tag), f"  flow {tag}", (1, tag)))
-                    continue
-                fid_disp, fid_raw, fid_ok = flow_id_display(
-                    item.get("flow_id", MISSING), public_ids, masked_names
-                )
-                ver_out, ver_ok = strict_str(item.get("version", MISSING), VERSION_RE)
-                sha_out, sha_ok = strict_str(item.get("sha256", MISSING), SHA256_RE)
-                if not fid_ok:
-                    cell_problems.append(f"flows[{idx}].flow_id is invalid ({fid_disp})")
-                if not ver_ok:
-                    cell_problems.append(f"flows[{idx}].version is invalid ({ver_out})")
-                if not sha_ok:
-                    cell_problems.append(f"flows[{idx}].sha256 is invalid ({sha_out})")
-                if fid_ok and ver_ok:
-                    key = (fid_raw, ver_out)
-                    if key in loaded_keys:
-                        cell_problems.append(f"flows[{idx}] duplicates a loaded flow version")
-                    else:
-                        loaded_keys.add(key)
-
-                pools_raw = item.get("pools", MISSING)
-                if isinstance(pools_raw, list):
-                    rendered_pools: list[str] = []
-                    raw_pools: list[str] = []
-                    valid_pools: set[str] = set()
-                    for pidx, p in enumerate(pools_raw):
-                        p_out, p_ok = strict_code(p, KNOWN_POOLS)
-                        if not p_ok:
-                            cell_problems.append(f"flows[{idx}].pools[{pidx}] is invalid ({p_out})")
-                        else:
-                            valid_pools.add(p_out)
-                        rendered_pools.append(p_out)
-                        raw_pools.append(p if isinstance(p, str) else p_out)
-                    rendered_pools.sort()
-                    raw_pools.sort()
-                    pools_txt = "[" + ",".join(rendered_pools) + "]"
-                    pools_fp: tuple[int, tuple[str, ...]] = (0, tuple(raw_pools))
-                    if not rendered_pools:
-                        cell_problems.append(f"flows[{idx}].pools is empty")
-                    elif pool not in valid_pools:
-                        cell_problems.append(f"flows[{idx}].pools does not include pool {pool}")
-                else:
-                    p_tag = type_tag(pools_raw)
-                    cell_problems.append(f"flows[{idx}].pools is invalid ({p_tag})")
-                    pools_txt = p_tag
-                    pools_fp = (1, (p_tag,))
-
-                calls_raw = item.get("calls", MISSING)
-                if isinstance(calls_raw, dict):
-                    rendered_calls_disp: list[tuple[str, str]] = []
-                    rendered_calls_fp: list[tuple[str, str]] = []
-                    for k, v in calls_raw.items():
-                        k_disp, k_raw, k_ok = flow_id_display(k, public_ids, masked_names)
-                        v_out, v_ok = strict_str(v, CALL_RANGE_RE)
-                        if not k_ok:
-                            cell_problems.append(f"flows[{idx}].calls key is invalid ({k_disp})")
-                        if not v_ok:
-                            cell_problems.append(f"flows[{idx}].calls value is invalid ({v_out})")
-                        rendered_calls_disp.append((k_disp, v_out))
-                        rendered_calls_fp.append((k_raw, v_out))
-                    rendered_calls_disp.sort()
-                    rendered_calls_fp.sort()
-                    calls_txt = "{" + ",".join(f"{k}:{v}" for k, v in rendered_calls_disp) + "}"
-                    calls_fp: tuple[int, tuple[tuple[str, str], ...]] = (0, tuple(rendered_calls_fp))
-                else:
-                    c_tag = type_tag(calls_raw)
-                    cell_problems.append(f"flows[{idx}].calls is invalid ({c_tag})")
-                    calls_txt = c_tag
-                    calls_fp = (1, ((c_tag, ""),))
-
-                line_txt = (
-                    f"  flow {fid_disp} {ver_out} sha256={sha_out} "
-                    f"pools={pools_txt} calls={calls_txt}"
-                )
-                sort_k = (0, fid_disp, semver_key(ver_out, ver_ok), sha_out)
-                fp = (0, fid_raw, ver_out, sha_out, pools_fp, calls_fp)
-                flow_entries.append((sort_k, line_txt, fp))
-
-            if loaded_keys & left_out_keys:
-                cell_problems.append("a flow version appears in both flows and left_out")
-
-            flow_entries.sort(key=lambda e: e[0])
-            if flow_entries:
-                for _, line_txt, _ in flow_entries:
-                    print(line_txt)
-            else:
-                print("  flow none")
-            # Compare by original unmasked values so masking cannot hide differences.
-            flows_fp = tuple(sorted(e[2] for e in flow_entries))
-        else:
-            f_tag = type_tag(flows_raw)
-            print(f"  flows {f_tag}")
-            cell_problems.append(f"flows is invalid ({f_tag})")
-            flows_fp = f_tag
-
-        # Print left_out after flows.
-        left_out_fp: Any = None
-        if isinstance(store_raw, dict):
-            if left_out_valid_container:
-                left_out_entries.sort(key=lambda e: e[0])
-                if left_out_entries:
-                    for _, line_txt, _ in left_out_entries:
-                        print(line_txt)
-                else:
-                    print("  left_out none")
-                left_out_fp = tuple(sorted(e[2] for e in left_out_entries))
-            else:
-                print(f"  left_out {left_out_tag}")
-                left_out_fp = left_out_tag
-
-        if len(masked_names) > 1:
-            print("  note: multiple distinct non-public flow ids were masked as <other> on this cell")
+                elif res1["is_pending"]:
+                    changed_cells.append(
+                        (cell, pool, f"{cell}: changed_during_read (first manifest pending)")
+                    )
 
         if cell_problems:
             err(f"{cell}: {'; '.join(cell_problems)}", errors)
@@ -646,10 +715,10 @@ def main(argv: list[str]) -> int:
                     "image": image_out,
                     "image_id": img_id_fp,
                     "digest": digest_out,
-                    "engine_version": engine_out,
-                    "store": store_fp,
-                    "flows": flows_fp,
-                    "left_out": left_out_fp,
+                    "engine_version": res2["fp"]["engine_version"],
+                    "store": res2["fp"]["store"],
+                    "flows": res2["fp"]["flows"],
+                    "left_out": res2["fp"]["left_out"],
                 },
             )
         )
@@ -659,6 +728,8 @@ def main(argv: list[str]) -> int:
             err(f"{cell}: no answer was collected", errors)
 
     # Compare cells within each pool (including image_id and unmasked flow/left_out values).
+    retry_pools = {p for _, p in pending_cells} | {p for _, p, _ in changed_cells}
+    pool_diffs: list[tuple[str, str]] = []
     for pool in sorted(pool_records):
         records = sorted(pool_records[pool], key=lambda item: item[0])
         if len(records) < 2:
@@ -671,20 +742,26 @@ def main(argv: list[str]) -> int:
                 if base_fp[part] != other_fp[part]
             ]
             if diffs:
-                err(
-                    f"pool {pool}: {base_cell} and {other_cell} differ ({', '.join(diffs)})",
-                    errors,
-                )
+                msg = f"pool {pool}: {base_cell} and {other_cell} differ ({', '.join(diffs)})"
+                if pool in retry_pools:
+                    pool_diffs.append((pool, msg))
+                else:
+                    err(msg, errors)
 
     print(
-        "note: cells are read one after the other; output covers only what each cell's manifest reports "
+        "note: cells are read one after the other; output shows the state at the time of reading "
+        "and covers only what each cell's manifest reports "
         "(flows skipped before loading, such as needing a newer engine, are not listed in left_out)."
     )
 
-    if pending_cells and pending_ok and not errors:
+    if (pending_cells or changed_cells) and pending_ok and not errors:
         return 3
-    for pcell in pending_cells:
+    for pcell, _ in pending_cells:
         err(f"{pcell}: first flow store check has not finished (checked_at is null)", errors)
+    for _, _, cmsg in changed_cells:
+        err(cmsg, errors)
+    for _, dmsg in pool_diffs:
+        err(dmsg, errors)
 
     for msg in errors:
         print(f"::error title=Elsa cell flow lists::{msg}")

@@ -57,9 +57,7 @@ jobs:
           printf '%s\n' "$HETZNER_SSH_HOST_KEY" > "$SSH_DIR/known_hosts"
           unset HETZNER_SSH_PRIVATE_KEY HETZNER_SSH_HOST_KEY
 
-          export SSH_DIR
-          step_rc=0
-          timeout -k 5 "$step_budget" bash -euo pipefail -s "$step_budget" <<'STEP' || step_rc=$?
+          cat > "$SSH_DIR/step.sh" <<'STEP'
           step_budget="$1"
           quit() {
             : > "$SSH_DIR/exited"
@@ -67,12 +65,17 @@ jobs:
           }
 
           CELLS="$(yq -r '.services | to_entries | .[] | select(.value.environment.CELL_ID != null) | .key + "=" + .value.environment.CELL_POOL' \
-            deploy/docker-compose.cells.yml | tr '\n' ' ')"
+            deploy/docker-compose.cells.yml </dev/null | tr '\n' ' ')"
           if [[ ! "$CELLS" =~ ^([a-z0-9-]+=(desktop|saas)\ )+$ ]]; then
             echo "::error::Unexpected Elsa cell services in deploy/docker-compose.cells.yml."
             quit 1
           fi
           read -r -a CELL_LIST <<<"$CELLS"
+          sorted_cells="$(printf '%s\n' "${CELL_LIST[@]}" | LC_ALL=C sort | tr '\n' ' ')"
+          if [ "$sorted_cells" != "desktop-cell-1=desktop desktop-cell-2=desktop saas-cell-1=saas saas-cell-2=saas " ]; then
+            echo "::error::Unexpected Elsa cell services in deploy/docker-compose.cells.yml."
+            quit 1
+          fi
 
           call_max="${CELL_FLOW_LISTS_CALL_TIMEOUT_SECS:-45}"
           retry_secs="${CELL_FLOW_LISTS_RETRY_SECS:-60}"
@@ -107,6 +110,25 @@ jobs:
               "CELLS='$CELLS' bash -s" <<'REMOTE' 2>/dev/null
           set -euo pipefail
           cd /opt/tamma-brain/deploy
+          read_manifest() {
+            local cid="$1" out="" rc=0
+            # Bound collected bytes before base64 (1 MiB + 1 byte so truncation is detected).
+            # Keep pipefail on so a non-zero exit from docker exec / curl marks the manifest unreadable.
+            set +e
+            out="$(
+              set -o pipefail
+              docker exec "$cid" curl --http2-prior-knowledge -fsS --max-time 5 \
+                http://localhost:8080/internal/brain/v1/manifest </dev/null 2>/dev/null \
+                | head -c 1048577 | base64 -w0
+            )"
+            rc=$?
+            set -e
+            if [ "$rc" -ne 0 ] || [ -z "$out" ]; then
+              printf -- '-\n'
+            else
+              printf '%s\n' "$out"
+            fi
+          }
           row_cells=()
           row_pools=()
           row_cids=()
@@ -122,7 +144,7 @@ jobs:
               row_cids+=("")
               row_started+=("")
               row_status+=("read_failed")
-              row_rest+=("-"$'\t'"-"$'\t'"-"$'\t'"-")
+              row_rest+=("-"$'\t'"-"$'\t'"-"$'\t'"-"$'\t'"-")
               continue
             fi
             cids="$(printf '%s\n' "$cids_raw" | sed '/^$/d')"
@@ -130,7 +152,7 @@ jobs:
               row_cids+=("")
               row_started+=("")
               row_status+=("no_container")
-              row_rest+=("-"$'\t'"-"$'\t'"-"$'\t'"-")
+              row_rest+=("-"$'\t'"-"$'\t'"-"$'\t'"-"$'\t'"-")
               continue
             fi
             cid_count="$(printf '%s\n' "$cids" | wc -l | tr -d ' ')"
@@ -138,7 +160,7 @@ jobs:
               row_cids+=("")
               row_started+=("")
               row_status+=("multiple_containers")
-              row_rest+=("-"$'\t'"-"$'\t'"-"$'\t'"-")
+              row_rest+=("-"$'\t'"-"$'\t'"-"$'\t'"-"$'\t'"-")
               continue
             fi
             cid="$cids"
@@ -148,14 +170,14 @@ jobs:
                ! started_raw="$(docker inspect --format '{{.State.StartedAt}}' "$cid" </dev/null 2>/dev/null)"; then
               row_started+=("")
               row_status+=("read_failed")
-              row_rest+=("-"$'\t'"-"$'\t'"-"$'\t'"-")
+              row_rest+=("-"$'\t'"-"$'\t'"-"$'\t'"-"$'\t'"-")
               continue
             fi
             if [ -z "$started_raw" ] || [[ "$started_raw" == *[[:space:]]* ]] || \
                [[ "$started_raw" == *"<"* ]] || [ "$started_raw" = "0001-01-01T00:00:00Z" ]; then
               row_started+=("")
               row_status+=("read_failed")
-              row_rest+=("-"$'\t'"-"$'\t'"-"$'\t'"-")
+              row_rest+=("-"$'\t'"-"$'\t'"-"$'\t'"-"$'\t'"-")
               continue
             fi
             row_started+=("$started_raw")
@@ -181,27 +203,12 @@ jobs:
                 digest="b64:${digest_b64}"
               fi
             fi
-            # Bound collected bytes before base64 (1 MiB + 1 byte so truncation is detected).
-            # Keep pipefail on so a non-zero exit from docker exec / curl marks the manifest unreadable.
-            manifest_b64=""
-            exec_rc=0
-            set +e
-            manifest_b64="$(
-              set -o pipefail
-              docker exec "$cid" curl --http2-prior-knowledge -fsS --max-time 5 \
-                http://localhost:8080/internal/brain/v1/manifest </dev/null 2>/dev/null \
-                | head -c 1048577 | base64 -w0
-            )"
-            exec_rc=$?
-            set -e
-            if [ "$exec_rc" -ne 0 ] || [ -z "$manifest_b64" ]; then
-              manifest_b64="-"
-            fi
+            manifest_b64="$(read_manifest "$cid")"
             row_status+=("ok")
             row_rest+=("${image:--}"$'\t'"${img_id:--}"$'\t'"${digest:--}"$'\t'"${manifest_b64:--}")
           done
 
-          # Re-check every recorded container id and start time after all cells have been read.
+          # Final pass: read each manifest a second time, then re-check container id and start time.
           for i in "${!row_cells[@]}"; do
             cell="${row_cells[$i]}"
             pool="${row_pools[$i]}"
@@ -209,28 +216,31 @@ jobs:
             cid="${row_cids[$i]}"
             started="${row_started[$i]}"
             if [ "$st" = "ok" ]; then
+              manifest2_b64="$(read_manifest "$cid")"
               if ! after_raw="$(docker compose -f docker-compose.cells.yml ps --status running -q "$cell" </dev/null 2>/dev/null)"; then
-                printf '%s\t%s\tread_failed\t-\t-\t-\t-\n' "$cell" "$pool"
+                printf '%s\t%s\tread_failed\t-\t-\t-\t-\t-\n' "$cell" "$pool"
                 continue
               fi
               after="$(printf '%s\n' "$after_raw" | sed '/^$/d')"
               if [ "$after" != "$cid" ]; then
-                printf '%s\t%s\tcontainer_changed\t-\t-\t-\t-\n' "$cell" "$pool"
+                printf '%s\t%s\tcontainer_changed\t-\t-\t-\t-\t-\n' "$cell" "$pool"
                 continue
               fi
               if ! after_started_raw="$(docker inspect --format '{{.State.StartedAt}}' "$cid" </dev/null 2>/dev/null)"; then
-                printf '%s\t%s\tread_failed\t-\t-\t-\t-\n' "$cell" "$pool"
+                printf '%s\t%s\tread_failed\t-\t-\t-\t-\t-\n' "$cell" "$pool"
                 continue
               fi
               if [ -z "$after_started_raw" ] || [[ "$after_started_raw" == *[[:space:]]* ]] || \
                  [[ "$after_started_raw" == *"<"* ]] || [ "$after_started_raw" = "0001-01-01T00:00:00Z" ]; then
-                printf '%s\t%s\tread_failed\t-\t-\t-\t-\n' "$cell" "$pool"
+                printf '%s\t%s\tread_failed\t-\t-\t-\t-\t-\n' "$cell" "$pool"
                 continue
               fi
               if [ "$after_started_raw" != "$started" ]; then
-                printf '%s\t%s\tcontainer_changed\t-\t-\t-\t-\n' "$cell" "$pool"
+                printf '%s\t%s\tcontainer_changed\t-\t-\t-\t-\t-\n' "$cell" "$pool"
                 continue
               fi
+              printf '%s\t%s\t%s\t%s\t%s\n' "$cell" "$pool" "$st" "${row_rest[$i]}" "$manifest2_b64"
+              continue
             fi
             printf '%s\t%s\t%s\t%s\n' "$cell" "$pool" "$st" "${row_rest[$i]}"
           done
@@ -271,8 +281,16 @@ jobs:
           done
           STEP
 
-          if [ ! -f "$SSH_DIR/exited" ] && { [ "$step_rc" -eq 124 ] || [ "$step_rc" -eq 137 ]; }; then
-            echo "::error::Timed out reading Elsa cell flow lists."
+          export SSH_DIR
+          step_rc=0
+          timeout -k 5 "$step_budget" bash -euo pipefail "$SSH_DIR/step.sh" "$step_budget" </dev/null || step_rc=$?
+
+          if [ ! -f "$SSH_DIR/exited" ]; then
+            if [ "$step_rc" -eq 124 ] || [ "$step_rc" -eq 137 ]; then
+              echo "::error::Timed out reading Elsa cell flow lists."
+            else
+              echo "::error::Elsa cell flow list step ended before completion."
+            fi
             exit 1
           fi
           exit $((step_rc == 3 ? 1 : step_rc))
