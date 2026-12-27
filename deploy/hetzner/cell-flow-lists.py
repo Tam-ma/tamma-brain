@@ -232,7 +232,7 @@ def resolve_digest(image_out: str, image_ok: bool, digest_raw: str) -> tuple[str
         try:
             raw = base64.b64decode(b64_part, validate=True)
             if len(raw) > MAX_DIGESTS_BYTES:
-                return "<string>", False, "digest is invalid (<string>)"
+                return "<string>", False, "digest list exceeds limit"
             lines = [ln.strip() for ln in raw.decode("utf-8").splitlines() if ln.strip()]
         except (binascii.Error, UnicodeDecodeError, ValueError):
             return "<string>", False, "digest is invalid (<string>)"

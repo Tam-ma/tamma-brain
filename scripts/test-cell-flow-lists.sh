@@ -2,6 +2,7 @@
 # Tests deploy/hetzner/cell-flow-lists.py and .github/workflows/cell-flow-lists.yml
 # (both parser unit cases and end-to-end execution of the workflow's real shell blocks
 # with local ssh/docker stand-ins).
+# shellcheck disable=SC2016
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
@@ -17,7 +18,6 @@ commit="70cde46bb2544887a9ba0560e71319293adcf6bf"
 sha_a="aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
 sha_b="bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
 sha_c="cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
-sha_d="dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd"
 all=(desktop-cell-1=desktop desktop-cell-2=desktop saas-cell-1=saas saas-cell-2=saas)
 failures=0
 
@@ -233,6 +233,16 @@ while args and args[0].startswith("-"):
 dur = float(args[0])
 cmd = args[1:]
 proc = subprocess.Popen(cmd, start_new_session=True)
+
+def _forward(signum, _frame):
+    try:
+        os.killpg(proc.pid, signum)
+    except ProcessLookupError:
+        pass
+
+signal.signal(signal.SIGTERM, _forward)
+signal.signal(signal.SIGINT, _forward)
+
 try:
     sys.exit(proc.wait(timeout=dur))
 except subprocess.TimeoutExpired:
@@ -271,6 +281,7 @@ B64
     printf '%s\n' "cid-$c" > "$sdir/cells/$c.cid"
     printf '%s\n' "$image" > "$sdir/cells/$c.image"
     printf '%s\n' "$img_id" > "$sdir/cells/$c.imgid"
+    printf '%s\n' "2026-12-26T09:00:00.000000000Z" > "$sdir/cells/$c.started"
     printf '%s\n' "ghcr.io/tam-ma/tamma-elsa@$digest" > "$sdir/cells/$c.digests"
   done
 
@@ -326,6 +337,12 @@ elif [ "${1:-}" = "inspect" ]; then
   fi
   if [[ "$fmt" == *"Config.Image"* ]]; then
     cat "$SCENARIO_DIR/cells/$cell.image"
+  elif [[ "$fmt" == *"State.StartedAt"* ]]; then
+    if [ -f "$SCENARIO_DIR/cells/$cell.started_hook" ]; then
+      bash "$SCENARIO_DIR/cells/$cell.started_hook" "$cell" "$cid"
+      exit $?
+    fi
+    cat "$SCENARIO_DIR/cells/$cell.started"
   elif [[ "$fmt" == *".Image"* ]]; then
     cat "$SCENARIO_DIR/cells/$cell.imgid"
   fi
@@ -584,6 +601,133 @@ cat "$SCENARIO_DIR/cells/desktop-cell-2.manifest"
 EOF
 chmod +x "$SCENARIO_DIR/cells/desktop-cell-2.exec_hook"'
 
+# --- Review 3 A: Restarted container (same id, new StartedAt) & missing/unreadable StartedAt ---
+run_workflow_scenario "R3-A: same id with new StartedAt while peer is read fails without printing timestamp" 1 \
+  'desktop-cell-1: container changed while reading' \
+  'cat > "$SCENARIO_DIR/cells/desktop-cell-2.exec_hook" <<'"'"'EOF'"'"'
+#!/usr/bin/env bash
+printf "2026-12-26T10:05:00.123456789Z\n" > "$SCENARIO_DIR/cells/desktop-cell-1.started"
+cat "$SCENARIO_DIR/cells/desktop-cell-2.manifest"
+EOF
+chmod +x "$SCENARIO_DIR/cells/desktop-cell-2.exec_hook"'
+for raw_ts in "2026-12-26T09:00:00.000000000Z" "2026-12-26T10:05:00.123456789Z"; do
+  if grep -qF -- "$raw_ts" <<<"$LAST_OUT"; then
+    fail "R3-A: raw StartedAt timestamp leaked into output: $raw_ts"
+  fi
+done
+
+run_workflow_scenario "R3-A: same id with unreadable StartedAt in first pass fails" 1 \
+  'desktop-cell-1: container state could not be read' \
+  'cat > "$SCENARIO_DIR/cells/desktop-cell-1.started_hook" <<'"'"'EOF'"'"'
+#!/usr/bin/env bash
+echo "STARTED_FIRST_ERR_MARKER" >&2
+exit 1
+EOF
+chmod +x "$SCENARIO_DIR/cells/desktop-cell-1.started_hook"'
+if grep -qF 'STARTED_FIRST_ERR_MARKER' <<<"$LAST_OUT"; then
+  fail "R3-A: unreadable first-pass StartedAt stderr leaked"
+fi
+
+run_workflow_scenario "R3-A: same id with empty StartedAt in first pass fails" 1 \
+  'desktop-cell-1: container state could not be read' \
+  ': > "$SCENARIO_DIR/cells/desktop-cell-1.started"'
+
+run_workflow_scenario "R3-A: same id with unreadable StartedAt in final pass fails" 1 \
+  'desktop-cell-1: container state could not be read' \
+  'cat > "$SCENARIO_DIR/cells/desktop-cell-1.started_hook" <<'"'"'EOF'"'"'
+#!/usr/bin/env bash
+cfile="$SCENARIO_DIR/cells/desktop-cell-1.started_calls"
+n=0; [ -f "$cfile" ] && n="$(cat "$cfile")"; n=$((n + 1)); echo "$n" > "$cfile"
+if [ "$n" -eq 1 ]; then
+  echo "2026-12-26T09:00:00.000000000Z"
+  exit 0
+fi
+echo "STARTED_FINAL_ERR_MARKER" >&2
+exit 1
+EOF
+chmod +x "$SCENARIO_DIR/cells/desktop-cell-1.started_hook"'
+if grep -qF 'STARTED_FINAL_ERR_MARKER' <<<"$LAST_OUT"; then
+  fail "R3-A: unreadable final-pass StartedAt stderr leaked"
+fi
+
+run_workflow_scenario "R3-A: same id with empty StartedAt in final pass fails" 1 \
+  'desktop-cell-1: container state could not be read' \
+  'cat > "$SCENARIO_DIR/cells/desktop-cell-1.started_hook" <<'"'"'EOF'"'"'
+#!/usr/bin/env bash
+cfile="$SCENARIO_DIR/cells/desktop-cell-1.started_calls"
+n=0; [ -f "$cfile" ] && n="$(cat "$cfile")"; n=$((n + 1)); echo "$n" > "$cfile"
+if [ "$n" -eq 1 ]; then
+  echo "2026-12-26T09:00:00.000000000Z"
+else
+  printf ""
+fi
+EOF
+chmod +x "$SCENARIO_DIR/cells/desktop-cell-1.started_hook"'
+
+run_workflow_scenario "R3-A: hostile StartedAt value fails and is never printed raw" 1 \
+  'desktop-cell-1: (container state could not be read|container changed while reading)' \
+  'cat > "$SCENARIO_DIR/cells/desktop-cell-1.started_hook" <<'"'"'EOF'"'"'
+#!/usr/bin/env bash
+cfile="$SCENARIO_DIR/cells/desktop-cell-1.started_calls"
+n=0; [ -f "$cfile" ] && n="$(cat "$cfile")"; n=$((n + 1)); echo "$n" > "$cfile"
+if [ "$n" -eq 1 ]; then
+  echo "2026-12-26T09:00:00.000000000Z"
+else
+  echo "::error::INJ_STARTED_AT_MARKER"
+fi
+EOF
+chmod +x "$SCENARIO_DIR/cells/desktop-cell-1.started_hook"'
+if grep -qF 'INJ_STARTED_AT_MARKER' <<<"$LAST_OUT"; then
+  fail "R3-A: hostile StartedAt value leaked into output"
+fi
+
+# --- Review 3 B1: Outer timeout cuts off slow parser and slow inventory query ---
+run_workflow_scenario "R3-B1: slow parser is cut off by outer timeout and fails" 1 \
+  '^::error::Timed out reading Elsa cell flow lists\.$' \
+  'real_py="$(command -v python3)"
+cat > "$SCENARIO_DIR/bin/python3" <<EOF
+#!/usr/bin/env bash
+sleep 4
+exec "$real_py" "\$@"
+EOF
+chmod +x "$SCENARIO_DIR/bin/python3"' \
+  1 0 2 2
+
+run_workflow_scenario "R3-B1: slow inventory query is cut off by outer timeout and fails" 1 \
+  '^::error::Timed out reading Elsa cell flow lists\.$' \
+  'if [ -x "$SCENARIO_DIR/bin/yq" ]; then
+  mv "$SCENARIO_DIR/bin/yq" "$SCENARIO_DIR/bin/yq.real"
+  real_yq="$SCENARIO_DIR/bin/yq.real"
+else
+  real_yq="$(command -v yq)"
+fi
+cat > "$SCENARIO_DIR/bin/yq" <<EOF
+#!/usr/bin/env bash
+sleep 4
+exec "$real_yq" "\$@"
+EOF
+chmod +x "$SCENARIO_DIR/bin/yq"' \
+  1 0 2 2
+
+# --- Review 3 B2: Second matching digest behind 8192-byte cap is rejected ---
+run_workflow_scenario "R3-B2: digest list exceeding 8192 bytes with second matching digest behind cap fails" 1 \
+  'desktop-cell-1:.*digest' \
+  'for c in desktop-cell-1 desktop-cell-2; do
+  python3 -I - "$SCENARIO_DIR/cells/$c.digests" "'"$sha_a"'" "'"$sha_b"'" <<'"'"'PY'"'"'
+import sys
+p, sha_a, sha_b = sys.argv[1], sys.argv[2], sys.argv[3]
+lines = [f"ghcr.io/tam-ma/tamma-elsa@sha256:{sha_a}"]
+pad = f"other.registry/other/repo@sha256:{sha_a}"
+while sum(len(l) + 1 for l in lines) <= 8192:
+    lines.append(pad)
+lines.append(f"ghcr.io/tam-ma/tamma-elsa@sha256:{sha_b}")
+open(p, "w", encoding="utf-8").write("\n".join(lines) + "\n")
+PY
+done'
+if grep -qF "digest=sha256:$sha_a" <<<"$LAST_OUT"; then
+  fail "R3-B2: truncated digest list printed misleading digest=sha256:$sha_a"
+fi
+
 # --- Parser exit status not ignored ---
 run_workflow_scenario "parser exit status not ignored when ssh succeeds" 1 \
   'flow_store\.last_failure is store_unreachable' \
@@ -831,8 +975,7 @@ run_workflow_scenario "oversized (>1 MiB) valid JSON manifest capped at 1048577 
   'cat > "$SCENARIO_DIR/cells/saas-cell-1.exec_hook" <<'"'"'EOF'"'"'
 #!/usr/bin/env bash
 python3 -I - "$SCENARIO_DIR/cells/saas-cell-1.manifest" "$SCENARIO_DIR/bytes_written" <<'"'"'PY'"'"'
-import signal, sys
-signal.signal(signal.SIGPIPE, signal.SIG_DFL)
+import os, sys
 base = open(sys.argv[1], "rb").read()
 out = open(sys.argv[2], "w")
 chunk = b" " * 65536
@@ -846,7 +989,9 @@ try:
     sys.stdout.buffer.flush()
     written += len(base)
 except BrokenPipeError:
-    pass
+    devnull = os.open(os.devnull, os.O_WRONLY)
+    os.dup2(devnull, 1)
+    os.close(devnull)
 finally:
     out.write(str(written))
     out.close()
@@ -854,9 +999,13 @@ PY
 EOF
 chmod +x "$SCENARIO_DIR/cells/saas-cell-1.exec_hook"'
 # Verify remote head -c stopped reading well below 1.6 MiB (catches cap raised to 2000000)
-if [ -f "$LAST_SDIR/bytes_written" ]; then
+if [ ! -f "$LAST_SDIR/bytes_written" ]; then
+  fail "oversized response test did not record bytes_written"
+else
   bw="$(cat "$LAST_SDIR/bytes_written")"
-  if [ "$bw" -gt 1400000 ]; then
+  if [[ ! "$bw" =~ ^[0-9]+$ ]] || [ "$bw" -le 0 ]; then
+    fail "oversized response test recorded invalid bytes_written: '$bw'"
+  elif [ "$bw" -gt 1400000 ]; then
     fail "remote size cap did not stop reading near 1 MiB (writer pushed $bw bytes)"
   fi
 fi
@@ -1245,11 +1394,12 @@ steps_with_secrets = [i for i, b in enumerate(step_blocks) if "secrets." in b]
 assert len(steps_with_secrets) == 1, f"secrets must appear in only one step, found in steps {steps_with_secrets}"
 
 assert "select(.value.environment.CELL_ID != null)" in text, "workflow must discover all cells via CELL_ID inventory expression"
-assert re.search(r"\btimeout\s+-k\s+[0-9]+\b", text), "workflow must wrap ssh in timeout with kill grace"
+assert len(re.findall(r"\btimeout\s+-k\s+[0-9]+\b", text)) >= 2, "workflow must wrap both the step and ssh in timeout with kill grace"
 remote_match = re.search(r"<<'REMOTE'[^\n]*\n(.*?)\n\s*REMOTE", text, re.S)
 assert remote_match, "missing REMOTE heredoc"
 remote = remote_match.group(1)
 assert re.search(r"\bhead\s+-c\s+1048577\b", remote), "REMOTE script must cap manifest size at 1048577 bytes with head -c before base64"
+assert re.search(r"\bhead\s+-c\s+8193\b", remote), "REMOTE script must cap digest list size at 8193 bytes with head -c before base64"
 for forbidden in [
     r"\bcompose\b.*\b(up|down|restart|stop|start|pull|rm|build)\b",
     r"\bflock\b",
