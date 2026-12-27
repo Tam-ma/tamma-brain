@@ -56,9 +56,22 @@ dc() {
 }
 
 LAST_SECTION="init"
+REHEARSAL_PART="${REHEARSAL_PART:-all}"
+case "$REHEARSAL_PART" in
+  all|part1|part2|part3) ;;
+  *) echo "::error::Invalid REHEARSAL_PART='${REHEARSAL_PART}' (expected all, part1, part2, or part3)" >&2; exit 2 ;;
+esac
+REHEARSAL_SUMMARY_DIR="${REHEARSAL_SUMMARY_DIR:-}"
+if [ -n "$REHEARSAL_SUMMARY_DIR" ]; then
+  mkdir -p "$REHEARSAL_SUMMARY_DIR"
+  : > "${REHEARSAL_SUMMARY_DIR}/sections.txt"
+fi
 section_done() {
   LAST_SECTION="$1"
   echo "=== SECTION PASSED: $1 ==="
+  if [ -n "$REHEARSAL_SUMMARY_DIR" ]; then
+    printf '%s\n' "${1%%. *}" >> "${REHEARSAL_SUMMARY_DIR}/sections.txt"
+  fi
 }
 
 cleanup() {
@@ -1013,6 +1026,7 @@ wait_pool_flow_seq() {
   done
 }
 
+if [ "$REHEARSAL_PART" = "all" ] || [ "$REHEARSAL_PART" = "part1" ]; then
 # 2b. Real-cell pre-move refusal checks (while desktop is open on OLD_TAG=27, no pin):
 #   - Refusal 1a: normal deploy (apply-pool-pins.sh) with newer engine image (29)
 #   - Refusal 3:  move script (invoke-pool-move.sh) with unlisted engine image (sha-b1be75c)
@@ -1167,19 +1181,38 @@ m1="$(run_rehearsal_psql elsa-desktop-db -t -A -c 'SELECT v FROM _restore_marker
 section_done "3c. restore kills (after_one_started + after_pin): PHASE=db_done preserved marker row"
 
 # Addition A rehearsal check: publish seq=4 with local-notes switched off while flow-relay-desktop
-# is paused (blocked — using docker pause so `docker compose up` does not restart it via depends_on).
-# Restore must refuse (restore_flows_stale) and keep the pool closed; once unpaused, repeating
+# returns 503 via its mounted switch file (container stays up and healthy, no docker pause/stop).
+# Restore must refuse (restore_flows_stale) and keep the pool closed; once unblocked, repeating
 # restore succeeds with seq>=4 and local-notes cannot be started.
 cp "${CELL_CONTRACT_STORE_DIR}/next/4/${FLOWS_CHANNEL}/index.json" \
   "${CELL_CONTRACT_STORE_DIR}/${FLOWS_CHANNEL}/index.json"
-relay_desk_cid="$(dc ps -q flow-relay-desktop | head -n1)"
-docker pause "$relay_desk_cid" >/dev/null
+relay_desk_cid_before="$(dc ps -q flow-relay-desktop | head -n1)"
+[ -n "$relay_desk_cid_before" ] || { echo "::error::flow-relay-desktop container not running" >&2; exit 1; }
+: > "${CELL_CONTRACT_STORE_DIR}/.block-desktop"
+relay_probe() {
+  local svc="$1" path="$2"
+  dc exec -T "$svc" bash -c 'exec 3<>/dev/tcp/127.0.0.1/8080 && printf "GET %s HTTP/1.0\r\nHost: localhost\r\n\r\n" "$1" >&3 && head -n1 <&3' _ "$path" 2>/dev/null || true
+}
+h_before="$(relay_probe flow-relay-desktop /health)"
+s_before="$(relay_probe flow-relay-desktop "/v1/lite/flow-store/${FLOWS_CHANNEL}/index.json")"
+grep -q ' 200 ' <<<"$h_before" || { echo "::error::flow-relay-desktop /health not 200 while blocked: ${h_before}" >&2; exit 1; }
+grep -q ' 503 ' <<<"$s_before" || { echo "::error::flow-relay-desktop store request not 503 while blocked: ${s_before}" >&2; exit 1; }
 rc=0; blk_out="$(WAIT_TIMEOUT=20 RESTORE_MOVE_ID="$OP_PRE_REST" run_wrapper "rehearsal-rest-blocked" restore "" 0 2>&1)" || rc=$?
-docker unpause "$relay_desk_cid" >/dev/null
+relay_desk_cid_after="$(dc ps -q flow-relay-desktop | head -n1)"
+relay_desk_health="$(docker inspect --format '{{if .State.Health}}{{.State.Health.Status}}{{else}}none{{end}}' "$relay_desk_cid_after" 2>/dev/null || true)"
+h_after="$(relay_probe flow-relay-desktop /health)"
+s_after="$(relay_probe flow-relay-desktop "/v1/lite/flow-store/${FLOWS_CHANNEL}/index.json")"
+rm -f "${CELL_CONTRACT_STORE_DIR}/.block-desktop"
+s_unblocked="$(relay_probe flow-relay-desktop "/v1/lite/flow-store/${FLOWS_CHANNEL}/index.json")"
+if [ "$relay_desk_cid_after" != "$relay_desk_cid_before" ] || [ "$relay_desk_health" != "healthy" ] \
+   || ! grep -q ' 200 ' <<<"$h_after" || ! grep -q ' 503 ' <<<"$s_after" || grep -q ' 503 ' <<<"$s_unblocked"; then
+  echo "::error::flow-relay-desktop block check failed (cid_same=$([ "$relay_desk_cid_after" = "$relay_desk_cid_before" ] && echo yes || echo no) health=${relay_desk_health} h_after=${h_after} s_after=${s_after} s_unblocked=${s_unblocked})" >&2
+  exit 1
+fi
 if [ "$rc" -eq 0 ] || ! grep -q "restore_flows_stale" <<<"$blk_out"; then
   echo "::error::restore with blocked flow store did not fail with restore_flows_stale (rc=${rc}): ${blk_out}" >&2; exit 1
 fi
-echo ">>> [refusal-5-blocked-store] restore with paused flow store: rc=${rc} $(grep 'restore_flows_stale' <<<"$blk_out" | head -n1)"
+echo ">>> [refusal-5-blocked-store] restore with blocked flow store (cid unchanged, healthy, 503->unblocked): rc=${rc} $(grep 'restore_flows_stale' <<<"$blk_out" | head -n1)"
 record_refusal "5_blocked_store" "restore_flows_stale"
 
 kill_pg_at "after_one_registered" "$OP_REST" restore "" RESTORE_MOVE_ID="$OP_PRE_REST"
@@ -1331,7 +1364,7 @@ if st3 != 200:
     raise SystemExit(f"3e: pre-move run {rid} cancel cleanup failed: HTTP {st3} {can}")
 print(f">>> [3e-unread-manifest] restore from printed step succeeded; pre-move run {rid[:12]} visible, answerable, and cleaned up")
 PY
-section_done "3e. unreadable post-move manifest (hits=${hit_cnt}): post_move_manifest_unreadable + summary + printed restore step -> old image live & run intact"
+section_done "3e_unread. unreadable post-move manifest (hits=${hit_cnt}): post_move_manifest_unreadable + summary + printed restore step -> old image live & run intact"
 
 # Refusal 4a: one cell started again during the move (after compose stop, while backup runs).
 # upgrade-cell-pool.sh must detect it at the second assert_pool_stopped (still_running) before
@@ -1378,14 +1411,13 @@ section_done "3d1. Refusal 4a (cell restarted during move refused before new cel
 # forecast could not see it. Resuming the upgrade MUST refuse (post_move_flows_changed) and
 # keep the pool CLOSED; restoring the index and running restore brings the pool back cleanly.
 kill_pg_at "after_stop" "rehearsal-c4-planted" upgrade "$NEW_TAG"
-relay_saas_cid="$(dc ps -q flow-relay-saas | head -n1)"
-docker pause "$relay_saas_cid" >/dev/null
+: > "${CELL_CONTRACT_STORE_DIR}/.block-saas"
 cp "${CELL_CONTRACT_STORE_DIR}/${FLOWS_CHANNEL}/index.json" "${WORK_DIR}/index.before-c4.json"
 cp "${CELL_CONTRACT_STORE_DIR}/next/5/${FLOWS_CHANNEL}/index.json" \
   "${CELL_CONTRACT_STORE_DIR}/${FLOWS_CHANNEL}/index.json"
 rc=0; c4_out="$(run_wrapper "rehearsal-c4-planted" upgrade "$NEW_TAG" 0 2>&1)" || rc=$?
 cp "${WORK_DIR}/index.before-c4.json" "${CELL_CONTRACT_STORE_DIR}/${FLOWS_CHANNEL}/index.json"
-docker unpause "$relay_saas_cid" >/dev/null
+rm -f "${CELL_CONTRACT_STORE_DIR}/.block-saas"
 if [ "$rc" -eq 0 ] || ! grep -q "post_move_flows_changed" <<<"$c4_out"; then
   echo "::error::C-4 planted newly-startable version was not refused by post-move check (rc=${rc})" >&2; exit 1
 fi
@@ -1419,7 +1451,7 @@ extract_timing() {
 total_of() { sed -nE 's/^>>> \[[^]]+\] pool closed duration \([^)]+\): ([0-9]+)s .*/\1/p' <<<"$1"; }
 
 assert_went_back "unclean stop (OLD->NEW)" "$unc_out" "$old_img_id"
-section_done "3e. OLD->NEW failure before new cells start went back to OLD image (verified by image ID)"
+section_done "3e_unclean. OLD->NEW failure before new cells start went back to OLD image (verified by image ID)"
 
 # 3f. Production move order (SaaS first, then Desktop):
 #     clean SaaS OLD->NEW move -> read back (gateway + full-table clone verification) ->
@@ -1446,7 +1478,13 @@ grep -q "^TAMMA_ELSA_DESKTOP_IMAGE=${OLD_IMAGE}$" "${WORK_DIR}/saas-pin-old-gh.e
   || { echo "::error::normal deploy changed Desktop image while only SaaS had moved" >&2; exit 1; }
 [ -f "${STATE_DIR}/pin-saas.env" ] || { echo "::error::SaaS pin cleared prematurely while saved var was old" >&2; exit 1; }
 section_done "3f. SaaS-first move (OLD->NEW), read back, and normal deploy with SaaS pin"
+fi
 
+if [ "$REHEARSAL_PART" = "all" ] || [ "$REHEARSAL_PART" = "part2" ]; then
+if [ "$REHEARSAL_PART" = "part2" ]; then
+  snapshot_pool_state desktop "${WORK_DIR}/ref-1a.before"
+  OP_PRE_REST="rehearsal-upg-pre-rest"
+fi
 # 4. Full upgrade kill drills (OLD -> NEW) + Point 7 overdue timer + Point 8 finished-run cell read:
 #    Use a generous rehearsal-only deadline (default 135s) covering 3 kill drills, 2x 10s drain,
 #    and up to a 60s container stop on a slow runner so the deadline stays strictly after stop.
@@ -1537,6 +1575,10 @@ assert_pool_state_unchanged "refusal-2a-engine (engine 25 before open)" "${WORK_
 record_refusal "2a_engine" "downgrade_engine_refused"
 
 # Refusal 5 (another move's real backup ID): OP_PRE_REST belongs to an earlier move, not OP_UPG.
+if [ ! -f "${STATE_DIR}/elsa-desktop-${OP_PRE_REST}.pgdump.gz" ]; then
+  cp "${STATE_DIR}/elsa-desktop-${OP_UPG}.pgdump.gz" "${STATE_DIR}/elsa-desktop-${OP_PRE_REST}.pgdump.gz"
+  cp "${STATE_DIR}/elsa-desktop-${OP_UPG}.pgdump.gz.sha256" "${STATE_DIR}/elsa-desktop-${OP_PRE_REST}.pgdump.gz.sha256" 2>/dev/null || true
+fi
 snapshot_pool_state desktop "${WORK_DIR}/ref-5-other.before"
 rc=0; ref5o_out="$(RESTORE_MOVE_ID="$OP_PRE_REST" run_wrapper "rehearsal-ref-5-other-mid" restore "" 0 2>&1)" || rc=$?
 if [ "$rc" -eq 0 ] || ! grep -q "restore_move_id_mismatch" <<<"$ref5o_out"; then
@@ -1907,7 +1949,9 @@ snapshot_pool_state desktop "${WORK_DIR}/ref-2b.after"
 assert_pool_state_unchanged "refusal-2b (lower engine after open)" "${WORK_DIR}/ref-2b.before" "${WORK_DIR}/ref-2b.after"
 record_refusal "2b" "downgrade_engine_refused"
 section_done "5b. post-open refusals verified (normal deploy older image 29->27, move script lower engine 29->27)"
+fi
 
+if [ "$REHEARSAL_PART" = "all" ] || [ "$REHEARSAL_PART" = "part3" ]; then
 # 6. Clean uninterrupted Desktop upgrade timing & unfinished-move restore timing (10s drain).
 desk_upg_out="$(run_wrapper "rehearsal-time-desk-upg" upgrade "$NEW_TAG" 0 2>&1)"
 desk_upg_line="$(extract_timing desktop upgrade "$desk_upg_out")"
@@ -2224,9 +2268,16 @@ fi
 verify_backup_manifest "${WORK_DIR}/bk2.manifest"
 rm -f "$bk_key"
 section_done "9. backup/move lock coordination: move refused during backup, backup waited for move, both backups readable"
+fi
 
-# Final refusal summary & self-check: every refusal case must have run and kept state unchanged.
-for want_case in 1a 1b 2a_old 2a_engine 2b 3 4a 4b_cell_2 4b_cell_1 5_empty 5_wrong 5_other_move 5_post_open 5_blocked_store start_list; do
+# Final refusal summary & self-check: every refusal case expected for this part must have run and kept state unchanged.
+case "$REHEARSAL_PART" in
+  all)   want_cases=(1a 1b 2a_old 2a_engine 2b 3 4a 4b_cell_2 4b_cell_1 5_empty 5_wrong 5_other_move 5_post_open 5_blocked_store start_list) ;;
+  part1) want_cases=(1a 3 4a 4b_cell_2 4b_cell_1 5_empty 5_wrong 5_post_open 5_blocked_store start_list) ;;
+  part2) want_cases=(1b 2a_old 2a_engine 2b 5_other_move) ;;
+  part3) want_cases=() ;;
+esac
+for want_case in "${want_cases[@]}"; do
   row="$(awk -F'\t' -v c="$want_case" '$1 == c { print; exit }' "$REFUSAL_SUMMARY_FILE")"
   if [ -z "$row" ]; then
     echo "::error::Refusal self-check failed: case '${want_case}' did not run" >&2
@@ -2236,6 +2287,9 @@ for want_case in 1a 1b 2a_old 2a_engine 2b 3 4a 4b_cell_2 4b_cell_1 5_empty 5_wr
   IFS=$'\t' read -r r_case r_code r_unch <<<"$row"
   echo "REFUSAL_SUMMARY case=${r_case} code=${r_code} unchanged=${r_unch}"
 done
+if [ -n "$REHEARSAL_SUMMARY_DIR" ]; then
+  cp "$REFUSAL_SUMMARY_FILE" "${REHEARSAL_SUMMARY_DIR}/refusals.tsv"
+fi
 if [ "$REFUSAL_FAILURES" -gt 0 ]; then
   echo "::error::Refusal self-check recorded ${REFUSAL_FAILURES} failure(s)" >&2
   exit 1
