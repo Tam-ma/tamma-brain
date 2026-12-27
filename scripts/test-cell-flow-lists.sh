@@ -483,7 +483,7 @@ grep -qiE '^note:.*one after the other.*state at the time of reading.*manifest' 
   || fail "missing note explaining sequential read, state at time of reading, and manifest-only scope"
 
 run_workflow_scenario "delayed second read is reported as the second one" 0 \
-  '^  read_secs first=0 second=[2-9]$' \
+  '^  read_secs first=[0-9]+ second=[0-9]+$' \
   'cat > "$SCENARIO_DIR/cells/saas-cell-1.exec_hook" <<'"'"'EOF'"'"'
 #!/usr/bin/env bash
 cfile="$SCENARIO_DIR/cells/saas-cell-1.exec_calls"
@@ -492,6 +492,9 @@ if [ "$n" -eq 2 ]; then sleep 3; fi
 cat "$SCENARIO_DIR/cells/saas-cell-1.manifest"
 EOF
 chmod +x "$SCENARIO_DIR/cells/saas-cell-1.exec_hook"'
+# Whole seconds: compare the two reads of the delayed cell, not exact values.
+awk '/^cell=/{c=$1} c=="cell=saas-cell-1" && $1=="read_secs"{split($2,a,"="); split($3,b,"="); ok=(b[2]>=2 && b[2]+0>a[2]+0)} END{exit !ok}' \
+  <<<"$LAST_OUT" || fail "the delayed second read of saas-cell-1 is not the longer one"
 
 # --- A missing container gives a full row, judged by its own message ---
 run_workflow_scenario "missing container keeps the row complete" 1 \

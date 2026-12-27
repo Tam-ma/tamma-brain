@@ -8,7 +8,7 @@ Each non-empty stdin line has 10 tab-separated fields ("-" stands for empty):
     <service> <pool> <status> <image> <image_id> <digest_or_b64_repodigests> <base64_manifest_1> <base64_manifest_2> <read1_secs> <read2_secs>
 
 Prints only the allowed fields per cell (cell, pool, image, digest,
-engine_version, flow_store channel/seq/commit/checked_at/last_failure,
+engine_version, whole seconds of both reads, flow_store channel/seq/commit/checked_at/last_failure,
 loaded flows flow_id/version/sha256/pools/calls, and left_out
 flow_id/version/reason). Flow ids, call targets, and left_out flow ids not in
 PUBLIC_DEFINITION_IDS (read from deploy/hetzner/unexpected-runs.sh) are printed
