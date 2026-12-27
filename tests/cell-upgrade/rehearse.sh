@@ -15,7 +15,7 @@ REPO_ROOT="$PWD"
 : "${ELSA_NEXT_DIR:?ELSA_NEXT_DIR is required}"
 
 OLD_TAG="${OLD_TAG:-sha-$(git -C "$ELSA_LIVE_DIR" rev-parse --short=7 HEAD 2>/dev/null || echo 7b9904a)}"
-NEW_TAG="${NEW_TAG:-sha-$(git -C "$ELSA_NEXT_DIR" rev-parse --short=7 HEAD 2>/dev/null || echo b1be75c)}"
+NEW_TAG="${NEW_TAG:-sha-$(git -C "$ELSA_NEXT_DIR" rev-parse --short=7 HEAD 2>/dev/null || echo 2900001)}"
 NEW2_TAG="${NEW2_TAG:-sha-abcdef2}"
 # Validate image tags against invoke-pool-move.sh before building any images.
 for _t in "$OLD_TAG" "$NEW_TAG" "$NEW2_TAG"; do
@@ -592,7 +592,28 @@ python3 tests/cell-upgrade/driver.py verify-before-move "$GATEWAY_URL" "$KEY_DIR
 python3 tests/cell-upgrade/driver.py check-saas         "$GATEWAY_URL" "$KEY_DIR" "$RUNS_JSON"
 section_done "2. seeded desktop runs (incl. interrupted resume, fanout cycle, nested sub-flow), verified baseline responses & SaaS probe"
 
-# Run the REAL workflow wrapper (invoke-pool-move.sh -> ssh/scp stand-in ->
+# Stage a rehearsal copy of the move scripts alongside a rehearsal paused-runs.sh that lists
+# the rehearsal tags (OLD_TAG=27, NEW_TAG=29, NEW2_TAG=29) with no production off-switches.
+MOVE_SCRIPTS_DIR="${WORK_DIR}/move-scripts"
+mkdir -p "$MOVE_SCRIPTS_DIR"
+cp deploy/hetzner/invoke-pool-move.sh deploy/hetzner/upgrade-cell-pool.sh \
+  deploy/hetzner/run-pool-move-remote.sh deploy/hetzner/stuck-runs.sh \
+  deploy/hetzner/unexpected-runs.sh deploy/hetzner/paused-runs.sh "$MOVE_SCRIPTS_DIR/"
+python3 - "${MOVE_SCRIPTS_DIR}/paused-runs.sh" "${OLD_TAG#sha-}" "${NEW_TAG#sha-}" "${NEW2_TAG#sha-}" <<'PY'
+from pathlib import Path
+import sys
+p, old_s, new_s, new2_s = Path(sys.argv[1]), sys.argv[2], sys.argv[3], sys.argv[4]
+txt = p.read_text(encoding="utf-8")
+add = []
+for sha, eng in ((old_s, 27), (new_s, 29), (new2_s, 29)):
+    if f"  {sha}) " not in txt:
+        add.append(f"  {sha}) echo {eng} ;;")
+if add:
+    txt = txt.replace("  esac\n}", "\n".join(add) + "\n  esac\n}", 1)
+    p.write_text(txt, encoding="utf-8")
+PY
+
+# Run the REAL workflow wrapper (staged invoke-pool-move.sh -> ssh/scp stand-in ->
 # run-pool-move-remote.sh -> upgrade-cell-pool.sh).
 run_wrapper() {
   local op_id="$1" action="$2" tag="$3" accept="$4"; shift 4
@@ -607,7 +628,6 @@ run_wrapper() {
     TAMMA_DEPLOY_DIR="$WORK_DIR" \
     TAMMA_STATE_DIR="$STATE_DIR" \
     TAMMA_ELSA_IMAGE_REPO="$IMAGE_REPO" \
-    ALLOW_UNLISTED_TARGET_ENGINE="${ALLOW_UNLISTED_TARGET_ENGINE:-1}" \
     SKIP_DOCKER_PULL=1 \
     CLOSED_WARN_SECONDS=90 \
     GATEWAY_URL="$GATEWAY_URL" \
@@ -618,7 +638,7 @@ run_wrapper() {
     DRAIN_WAIT="${DRAIN_WAIT:-10}" \
     WAIT_TIMEOUT=180 \
     "$@" \
-    bash deploy/hetzner/invoke-pool-move.sh \
+    bash "${MOVE_SCRIPTS_DIR}/invoke-pool-move.sh" \
       "$op_id" "$action" "$pool" "$tag" "$accept" "rehearsal@local" 22 "$SSH_DIR"
 }
 
@@ -821,10 +841,9 @@ PY
     c_rest_log="${WORK_DIR}/probe-rest-${point}.log"
     ( printf '%s' "$ADMIN_TOK" | env \
         OP_ID="$op_id" RUN_ATTEMPT=2 TARGET_IMAGE="${IMAGE_REPO}:${probe_tag}" \
-        ALLOW_UNLISTED_TARGET_ENGINE=1 \
         GATEWAY_URL="$GATEWAY_URL" STATE_DIR="$STATE_DIR" COMPOSE_PROJECT="$PROJ" \
         EXTRA_COMPOSE_FILES="$EXTRA_FILES" STUCK_RUNS_SCRIPT="${WORK_DIR}/stuck-runs.sh" \
-        bash "${REPO_ROOT}/deploy/hetzner/upgrade-cell-pool.sh" upgrade \
+        bash "${MOVE_SCRIPTS_DIR}/upgrade-cell-pool.sh" upgrade \
           "${WORK_DIR}/docker-compose.cells.yml" --profile shared-stores -- "$pool" \
         >"$c_upg_log" 2>&1 ) &
     c_upg_pid=$!
@@ -832,7 +851,7 @@ PY
         OP_ID="${op_id}-lock-rest" RUN_ATTEMPT=1 RESTORE_MOVE_ID="$probe_move_id" \
         GATEWAY_URL="$GATEWAY_URL" STATE_DIR="$STATE_DIR" COMPOSE_PROJECT="$PROJ" \
         EXTRA_COMPOSE_FILES="$EXTRA_FILES" STUCK_RUNS_SCRIPT="${WORK_DIR}/stuck-runs.sh" \
-        bash "${REPO_ROOT}/deploy/hetzner/upgrade-cell-pool.sh" restore \
+        bash "${MOVE_SCRIPTS_DIR}/upgrade-cell-pool.sh" restore \
           "${WORK_DIR}/docker-compose.cells.yml" --profile shared-stores -- "$pool" \
         >"$c_rest_log" 2>&1 ) &
     c_rest_pid=$!
@@ -1073,8 +1092,8 @@ python3 tests/cell-upgrade/driver.py check-closed-pool "$GATEWAY_URL" "$KEY_DIR"
 python3 -c 'import sys,time; rem=(int(sys.argv[1])+2000-int(time.time()*1000))/1000.0; rem>0 and time.sleep(rem)' "$timer_exp_ms"
 check_timer_stopped_db "after-deadline-still-stopped"
 # Assert no old cell sessions remain before starting the first new cell, and age time-limit
-# parity runs while desktop cells are stopped so b1be75c's startup sweep checks them.
-assert_no_cell_sessions desktop "after-stop-before-b1be75c"
+# parity runs while desktop cells are stopped so the target's startup sweep checks them.
+assert_no_cell_sessions desktop "after-stop-before-${NEW_TAG}"
 age_time_limit_runs tl_control_move_run tl_ret_control_move_run
 cp "${WORK_DIR}/.env" "${WORK_DIR}/incoming.env"
 sed -i "s|^TAMMA_ELSA_DESKTOP_IMAGE=.*|TAMMA_ELSA_DESKTOP_IMAGE=${NEW_IMAGE}|" "${WORK_DIR}/incoming.env"
@@ -1144,32 +1163,32 @@ if [ "$t_cnt" != "1" ] || [ "$t_st" != "Finished" ] || [ "$t_bms" != "0" ] || [ 
   echo "::error::timer_run post-move DB check did not match expected Finished state with 0 bookmarks" >&2; exit 1
 fi
 
-# Time-limit parity check on b1be75c: verify startup sweep closed tl_control_move_run and
-# left all 5 protected runs (a, b1, b2, b3, c) Running before verify-reopened finishes (a) & (c).
-verify_time_limit_sweep "after-move-b1be75c" tl_control_move_run tl_ret_control_move_run
-sample_db_conns desktop "on-b1be75c"
-sample_db_conns saas    "on-b1be75c"
+# Time-limit parity check on target: verify startup sweep closed tl_control_move_run and
+# left all 6 protected runs (a, b1, b2, b3, c, d) Running before verify-reopened finishes (a) & (c).
+verify_time_limit_sweep "after-move-${NEW_TAG}" tl_control_move_run tl_ret_control_move_run
+sample_db_conns desktop "on-${NEW_TAG}"
+sample_db_conns saas    "on-${NEW_TAG}"
 
 python3 tests/cell-upgrade/driver.py verify-reopened "$GATEWAY_URL" "$KEY_DIR" "$RUNS_JSON" after-move "$SEED_STATE_JSON"
 python3 tests/cell-upgrade/seed.py verify-3level-after-cancel "$PROJ" "$WORK_DIR" "$REPO_ROOT" "$RUNS_JSON"
 
-# Cancel widest fan-out run (6 children) on b1be75c while sampling DB connections.
+# Cancel widest fan-out run on target while sampling DB connections.
 python3 tests/cell-upgrade/driver.py cancel-wide "$GATEWAY_URL" "$KEY_DIR" "$RUNS_JSON" &
 cw_pid=$!
 while kill -0 "$cw_pid" 2>/dev/null; do
-  sample_db_conns desktop "on-b1be75c-cancel-wide"
+  sample_db_conns desktop "on-${NEW_TAG}-cancel-wide"
   sleep 0.2
 done
 wait "$cw_pid"
-sample_db_conns desktop "on-b1be75c-after-cancel-wide"
+sample_db_conns desktop "on-${NEW_TAG}-after-cancel-wide"
 echo ">>> [db-conns] PEAK client_connections desktop=${DB_PEAK_DESKTOP} saas=${DB_PEAK_SAAS}"
 
-# Addition 3: after runs started/advanced on b1be75c following reopening, restore MUST be refused!
+# Addition 3: after runs started/advanced on target following reopening, restore MUST be refused!
 rc=0; post_reop_rest="$(RESTORE_MOVE_ID="$OP_UPG" run_wrapper "rehearsal-rest-post-reopen" restore "" 0 2>&1)" || rc=$?
 if [ "$rc" -eq 0 ] || ! grep -q "restore_no_unfinished_move" <<<"$post_reop_rest"; then
-  echo "::error::restore after post-reopen b1be75c runs was not refused!" >&2; exit 1
+  echo "::error::restore after post-reopen ${NEW_TAG} runs was not refused!" >&2; exit 1
 fi
-echo ">>> [after-move] restore after post-reopen b1be75c runs refused (restore_no_unfinished_move)"
+echo ">>> [after-move] restore after post-reopen ${NEW_TAG} runs refused (restore_no_unfinished_move)"
 
 # Point 8: prove finished_run read actually hits the upgraded 7b9904a cell (not Redis alone!),
 # returns the exact same instance & complete ending, and nothing new started in Postgres.

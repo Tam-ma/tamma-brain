@@ -1028,7 +1028,7 @@ def expected_desktop_open_originals(runs: dict[str, Any], phase: str) -> set[str
         post_reopen: list[str] = []
     elif phase == "after-move":
         # At the start of verify-reopened(after-move): restore_* runs are finished,
-        # tl_control_move_run was closed by b1be75c startup sweep, timer_run expired,
+        # tl_control_move_run was closed by target startup sweep, timer_run expired,
         # and after-restore started one post_reopen run.
         keys = stay_open_keys + move_finish_keys
         post_reopen = list(runs.get("post_reopen_runs", []))

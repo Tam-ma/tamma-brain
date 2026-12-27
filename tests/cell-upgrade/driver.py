@@ -745,7 +745,7 @@ def cmd_seed(gateway_url: str, key_dir: Path, state_path: Path) -> None:
     state["tl_partial_close_run"] = pc_run
 
     # Reading flow (read-notes, git_read/forge_read/web): delivers_changes is true on 7b9904a,
-    # false on b1be75c (#939). Save client_request_id to verify repeated-start replay keeps true.
+    # false on engine 29 (#939). Save client_request_id to verify repeated-start replay keeps true.
     read_notes_req_id = "rehearsal-read-notes-start-1"
     read_notes_issue = make_issue("Reading flow delivery check", [])
     if catalog_delivers_changes(d, "read-notes", "[seed]") is not True:
@@ -1575,7 +1575,7 @@ def cmd_verify_reopened(
         rn = state["read_notes_run"]
         want_new_delivers = phase == "after-restore"
         # Repeated start with same client_request_id: must return stored delivers_changes=True
-        # and the same run_id on BOTH b1be75c and restored 7b9904a!
+        # and the same run_id on BOTH engine 29 and restored 7b9904a!
         st_rep, _, b_rep = d.request(
             "POST",
             "/v1/workflows/start",
@@ -1595,13 +1595,13 @@ def cmd_verify_reopened(
             raise RuntimeError(
                 f"[{phase}] read_notes repeated start delivers_changes={b_rep.get('delivers_changes')!r}, expected True"
             )
-        # Catalog delivers_changes: false on b1be75c (after-move), true on 7b9904a (after-restore).
+        # Catalog delivers_changes: false on engine 29 (after-move), true on 7b9904a (after-restore).
         cat_dc = catalog_delivers_changes(d, "read-notes", f"[{phase}]")
         if cat_dc is not want_new_delivers:
             raise RuntimeError(
                 f"[{phase}] read-notes catalog delivers_changes={cat_dc!r}, expected {want_new_delivers!r}"
             )
-        # New start delivers_changes: false on b1be75c, true on 7b9904a.
+        # New start delivers_changes: false on engine 29, true on 7b9904a.
         st_new, _, b_new = d.request(
             "POST",
             "/v1/workflows/start",
@@ -1636,7 +1636,7 @@ def cmd_verify_reopened(
         if b_fn["decision"]["kind"] != "complete":
             raise RuntimeError(f"[{phase}] fresh read_notes expected complete, got {err_code(b_fn)}")
         if phase == "after-move":
-            # Also finish the original read_notes_run on b1be75c.
+            # Also finish the original read_notes_run on engine 29.
             st_fo, _, b_fo = d.request(
                 "POST",
                 "/v1/workflows/next-step",
@@ -2074,7 +2074,7 @@ def cmd_verify_post_empty_survived(gateway_url: str, key_dir: Path, state_path: 
 
 
 def cmd_cancel_wide(gateway_url: str, key_dir: Path, state_path: Path) -> None:
-    """Cancel the widest fan-out run (6 children) on b1be75c while rehearse.sh samples DB connections."""
+    """Cancel the widest fan-out run on target cells while rehearse.sh samples DB connections."""
     state = json.loads(state_path.read_text(encoding="utf-8"))
     cw = state["cancel_wide_run"]
     d = build_clients(gateway_url, key_dir)["desktop"]

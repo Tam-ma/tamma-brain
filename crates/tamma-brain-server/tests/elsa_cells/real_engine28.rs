@@ -1,5 +1,5 @@
-//! Tamma engine 28 (`b1be75c6`: #933, #934, #935, #938, #939) on the real cells
-//! through the gateway:
+//! Tamma engine >= 28 feature floor (moved in engine 29 / `release/engine-29`:
+//! #933, #934, #935, #938, #939) on the real cells through the gateway:
 //! - #934: verify step announces `accepts_checks_absent: ["build", "lint"]`;
 //!   `checks_absent: ["lint"]` without `lint_passed` advances; without
 //!   `checks_absent` it routes to `repair` (released app behaviour); unknown
@@ -26,7 +26,7 @@ const CAPS_SETTLE_CHOICES: &str = "optional_max_turns, settle_choices";
 const DEBUG_MAX_ROUNDS: usize = 4;
 const DEBUG_MAX_RETRIES: usize = 2;
 
-/// Engine 28 cells (Tamma `b1be75c6`): run.sh reads it from their source.
+/// Engine >= 28 feature floor (moved in engine 29): run.sh reads it from their source.
 pub(super) fn engine_28_found() -> bool {
     required_or_found("ENGINE_28")
 }

@@ -906,6 +906,29 @@ exec "\$REAL_PY" "\$@"
 STUB
 chmod +x "$stub/u/bin/python3"
 
+# Stage a test copy of the move scripts alongside a test paused-runs.sh listing the
+# synthetic tags used by existing stub tests (no production off-switches).
+mkdir -p "$stub/u/scripts"
+cp "$upgrade" "$invoke" deploy/hetzner/run-pool-move-remote.sh "$stub/u/scripts/"
+cat > "$stub/u/scripts/paused-runs.sh" <<'PAUSED_STUB'
+#!/usr/bin/env bash
+set -euo pipefail
+if [ "${1:-}" = "--engine-of" ]; then
+  ref="${2:-}"
+  tag="${ref##*:}"
+  case "$tag" in
+    sha-6ddd6c0*|sha-c9dc5e4*) echo 25 ;;
+    sha-7b9904a*) echo 27 ;;
+    sha-e290001*|sha-e290002*) echo 29 ;;
+    sha-b1be75c*|sha-deadbee*|sha-unlisted*) ;;
+    sha-*) echo 26 ;;
+  esac
+  exit 0
+fi
+exit 0
+PAUSED_STUB
+chmod +x "$stub/u/scripts/paused-runs.sh"
+
 run_u() {
   local op_id="$1" action="$2"; shift 2
   local arg
@@ -919,10 +942,8 @@ run_u() {
   printf '%s' "test-admin-secret" | env PATH="$stub/u/bin:$PATH" \
     OP_ID="$op_id" RUN_ATTEMPT="$attempt" STUB_DIR="$stub/u" STUB_LOG="$stub/u/log" STATE_DIR="$stub/u/state" \
     STUCK_RUNS_SCRIPT="$stub/u/stuck-runs.sh" UNEXPECTED_RUNS_SCRIPT="$stub/u/unexpected-runs.sh" \
-    PAUSED_RUNS_SCRIPT="$PWD/deploy/hetzner/paused-runs.sh" \
-    ALLOW_UNLISTED_TARGET_ENGINE="${ALLOW_UNLISTED_TARGET_ENGINE:-1}" \
     MIN_FREE_MIB=1 DRAIN_WAIT=0 WAIT_TIMEOUT=2 CLOSE_RETRY_WAIT=0 \
-    "$@" bash "$upgrade" "$action" "$stub/u/docker-compose.cells.yml" -- "$pool"
+    "$@" bash "$stub/u/scripts/upgrade-cell-pool.sh" "$action" "$stub/u/docker-compose.cells.yml" -- "$pool"
 }
 
 # A second signal that arrives before the clean-up's first line does not skip the way back.
@@ -992,9 +1013,9 @@ STUB
     exec 9>"$stub/p4/state/deploy.lock"
     flock -n 9
     rc=0
-    ADMIN_TOKEN="tok" RUN_ATTEMPT="9" ALLOW_UNLISTED_TARGET_ENGINE=1 SSH_BIN="$stub/p4/bin/ssh" SCP_BIN="$stub/p4/bin/scp" \
+    ADMIN_TOKEN="tok" RUN_ATTEMPT="9" SSH_BIN="$stub/p4/bin/ssh" SCP_BIN="$stub/p4/bin/scp" \
       REMOTE_DEPLOY_DIR="$stub/p4/deploy" TAMMA_DEPLOY_DIR="$stub/p4/deploy" TAMMA_STATE_DIR="$stub/p4/state" \
-      SKIP_DOCKER_PULL=1 bash "$invoke" op-p4 upgrade desktop sha-abcdef1 0 local@host 22 "$stub/ssh" >/dev/null 2>&1 || rc=$?
+      SKIP_DOCKER_PULL=1 bash "$stub/u/scripts/invoke-pool-move.sh" op-p4 upgrade desktop sha-abcdef1 0 local@host 22 "$stub/ssh" >/dev/null 2>&1 || rc=$?
     [ "$rc" -ne 0 ] || echo "FAIL_LOCK" > "$stub/p4/err"
   )
   [ ! -f "$stub/p4/err" ] || fail "Point 4: invoke-pool-move.sh succeeded while deploy.lock was held"
@@ -3528,29 +3549,98 @@ M7MV
   fi
   grep -q 'sys\.stdin\.buffer\.read()' "$rehearse" || fail "M8: rehearse.sh does not read full Redis RDB stream to EOF"
 
-  # M9: upgrade-cell-pool.sh refuses unlisted/unknown target engine (including sha-b1be75c) before closing anything.
+  # M9: REAL upgrade-cell-pool.sh refuses unlisted/unknown target engine (including sha-b1be75c)
+  # before closing anything, even if ALLOW_UNLISTED_TARGET_ENGINE=1 and PAUSED_RUNS_SCRIPT=<fake> are set!
+  cat > "$stub/u/fake-paused-runs.sh" <<'FAKE'
+#!/usr/bin/env bash
+echo 99
+FAKE
+  chmod +x "$stub/u/fake-paused-runs.sh"
   for bad_tag in sha-b1be75c sha-deadbee; do
     : > "$stub/u/log"
-    rc=0; out_unk="$(ALLOW_UNLISTED_TARGET_ENGINE=0 run_u "op-unk-${bad_tag}" upgrade TARGET_IMAGE="ghcr.io/tam-ma/tamma-elsa:${bad_tag}" 2>&1)" || rc=$?
+    rc=0; out_unk="$(printf '%s' "test-admin-secret" | env PATH="$stub/u/bin:$PATH" \
+      OP_ID="op-unk-${bad_tag}" RUN_ATTEMPT=1 STUB_DIR="$stub/u" STUB_LOG="$stub/u/log" STATE_DIR="$stub/u/state" \
+      STUCK_RUNS_SCRIPT="$stub/u/stuck-runs.sh" UNEXPECTED_RUNS_SCRIPT="$stub/u/unexpected-runs.sh" \
+      ALLOW_UNLISTED_TARGET_ENGINE=1 PAUSED_RUNS_SCRIPT="$stub/u/fake-paused-runs.sh" \
+      TARGET_IMAGE="ghcr.io/tam-ma/tamma-elsa:${bad_tag}" \
+      MIN_FREE_MIB=1 DRAIN_WAIT=0 WAIT_TIMEOUT=2 CLOSE_RETRY_WAIT=0 \
+      bash "$upgrade" upgrade "$stub/u/docker-compose.cells.yml" -- desktop 2>&1)" || rc=$?
     if [ "$rc" -eq 0 ] || ! grep -q "unknown_target_engine" <<<"$out_unk" || grep -q '^compose stop' "$stub/u/log"; then
-      fail "M9 (${bad_tag}): expected unknown_target_engine refusal before closing! rc=$rc out=$out_unk"
+      fail "M9 (${bad_tag}): expected unknown_target_engine refusal before closing (env overrides ignored)! rc=$rc out=$out_unk"
     fi
   done
+
+  # M12: Lower-engine refusal & engine progression (27->25 refused, unlisted current refused,
+  #      27->29 works, 29->27 refused, 29->another 29 works, restore after started 29 works).
+  rm -f "$stub/u/state/move-desktop.env" "$stub/u/state/done-desktop.env" "$stub/u/state/pin-desktop.env" "$stub/u/cell_state."* "$stub/u/running_img."*
+  echo "active" > "$stub/u/status.desktop-cell-1"; echo "active" > "$stub/u/status.desktop-cell-2"
+  printf 'TAMMA_ELSA_DESKTOP_IMAGE=ghcr.io/tam-ma/tamma-elsa:sha-7b9904a\n' > "$stub/u/.env"
+  # 12a: 7b9904a (27) -> 6ddd6c0 (25): refused before closing!
+  : > "$stub/u/log"
+  rc=0; out_12a="$(run_u op-m12-down25 upgrade TARGET_IMAGE="ghcr.io/tam-ma/tamma-elsa:sha-6ddd6c0" 2>&1)" || rc=$?
+  if [ "$rc" -eq 0 ] || ! grep -q "downgrade_engine_refused" <<<"$out_12a" || grep -q '^compose stop' "$stub/u/log"; then
+    fail "M12a (27->25): expected downgrade_engine_refused with nothing touched! rc=$rc out=$out_12a"
+  fi
+  # 12b: unlisted current image -> 29: refused with unknown_current_engine!
+  printf 'TAMMA_ELSA_DESKTOP_IMAGE=ghcr.io/tam-ma/tamma-elsa:sha-deadbee\n' > "$stub/u/.env"
+  : > "$stub/u/log"
+  rc=0; out_12b="$(run_u op-m12-curunk upgrade TARGET_IMAGE="ghcr.io/tam-ma/tamma-elsa:sha-e290001" 2>&1)" || rc=$?
+  if [ "$rc" -eq 0 ] || ! grep -q "unknown_current_engine" <<<"$out_12b" || grep -q '^compose stop' "$stub/u/log"; then
+    fail "M12b (unlisted current): expected unknown_current_engine with nothing touched! rc=$rc out=$out_12b"
+  fi
+  # 12c: 27 -> 29 works!
+  printf 'TAMMA_ELSA_DESKTOP_IMAGE=ghcr.io/tam-ma/tamma-elsa:sha-7b9904a\n' > "$stub/u/.env"
+  : > "$stub/u/log"
+  out_12c="$(run_u op-m12-up29 upgrade TARGET_IMAGE="ghcr.io/tam-ma/tamma-elsa:sha-e290001" 2>&1)" || fail "M12c (27->29) failed: $out_12c"
+  grep -q '^POOL_MOVE_DONE action=upgrade pool=desktop tag=sha-e290001$' <<<"$out_12c" || fail "M12c missing POOL_MOVE_DONE: $out_12c"
+  # 12d: 29 -> 27 refused with nothing touched!
+  rm -f "$stub/u/state/done-desktop.env" "$stub/u/state/pin-desktop.env"
+  : > "$stub/u/log"
+  rc=0; out_12d="$(run_u op-m12-down27 upgrade TARGET_IMAGE="ghcr.io/tam-ma/tamma-elsa:sha-7b9904a" 2>&1)" || rc=$?
+  if [ "$rc" -eq 0 ] || ! grep -q "downgrade_engine_refused" <<<"$out_12d" || grep -q '^compose stop' "$stub/u/log"; then
+    fail "M12d (29->27): expected downgrade_engine_refused with nothing touched! rc=$rc out=$out_12d"
+  fi
+  # 12e: 29 -> another 29 works (fix forward)!
+  : > "$stub/u/log"
+  out_12e="$(run_u op-m12-fix29 upgrade TARGET_IMAGE="ghcr.io/tam-ma/tamma-elsa:sha-e290002" 2>&1)" || fail "M12e (29->29) failed: $out_12e"
+  grep -q '^POOL_MOVE_DONE action=upgrade pool=desktop tag=sha-e290002$' <<<"$out_12e" || fail "M12e missing POOL_MOVE_DONE: $out_12e"
+  # 12f: unfinished move 27 -> started 29 -> restore back to 27 still works!
+  rm -f "$stub/u/state/move-desktop.env" "$stub/u/state/done-desktop.env" "$stub/u/state/pin-desktop.env" "$stub/u/cell_state."* "$stub/u/running_img."*
+  printf 'TAMMA_ELSA_DESKTOP_IMAGE=ghcr.io/tam-ma/tamma-elsa:sha-7b9904a\n' > "$stub/u/.env"
+  echo "active" > "$stub/u/status.desktop-cell-1"; echo "active" > "$stub/u/status.desktop-cell-2"
+  rc=0; run_u op-m12-start29 upgrade TARGET_IMAGE="ghcr.io/tam-ma/tamma-elsa:sha-e290001" TEST_KILL_AT=after_one_started >/dev/null 2>&1 || rc=$?
+  [ "$rc" -ne 0 ] || fail "M12f: expected stop at after_one_started"
+  # Trying to upgrade back to 27 during unfinished move where 29 started -> refused!
+  rc=0; out_12f_ref="$(run_u op-m12-ref27 upgrade TARGET_IMAGE="ghcr.io/tam-ma/tamma-elsa:sha-7b9904a" 2>&1)" || rc=$?
+  if [ "$rc" -eq 0 ] || ! grep -q "downgrade_engine_refused" <<<"$out_12f_ref"; then
+    fail "M12f (unfinished 29 -> upgrade 27): expected downgrade_engine_refused! rc=$rc out=$out_12f_ref"
+  fi
+  # Restore back to 27 with matching RESTORE_MOVE_ID -> succeeds!
+  out_12f_rest="$(run_u op-m12-rest27 restore RESTORE_MOVE_ID=op-m12-start29 2>&1)" || fail "M12f (restore after started 29) failed: $out_12f_rest"
+  grep -q '^POOL_MOVE_DONE action=restore pool=desktop tag=sha-7b9904a$' <<<"$out_12f_rest" || fail "M12f missing restore POOL_MOVE_DONE: $out_12f_rest"
+  rm -f "$stub/u/state/move-desktop.env" "$stub/u/state/done-desktop.env" "$stub/u/state/pin-desktop.env" "$stub/u/cell_state."* "$stub/u/running_img."*
+  printf 'TAMMA_ELSA_DESKTOP_IMAGE=ghcr.io/tam-ma/tamma-elsa:sha-c9dc5e4\n' > "$stub/u/.env"
 fi
 
-# M10: invoke-pool-move.sh refuses unlisted/unknown target engine (including sha-b1be75c) BEFORE SSH.
+# M10: REAL invoke-pool-move.sh refuses unlisted/unknown target engine (including sha-b1be75c) BEFORE SSH,
+#      even if ALLOW_UNLISTED_TARGET_ENGINE=1 and PAUSED_RUNS_SCRIPT=<fake> are set!
 mkdir -p "$stub/m10/bin" "$stub/m10/ssh"
 : > "$stub/m10/ssh/id"; : > "$stub/m10/ssh/known_hosts"
+cat > "$stub/m10/fake-paused-runs.sh" <<'FAKE'
+#!/usr/bin/env bash
+echo 99
+FAKE
 cat > "$stub/m10/bin/ssh" <<'STUB'
 #!/usr/bin/env bash
 echo "SSH_CALLED" >&2; exit 99
 STUB
-chmod +x "$stub/m10/bin/ssh"
+chmod +x "$stub/m10/bin/ssh" "$stub/m10/fake-paused-runs.sh"
 for bad_tag in sha-b1be75c sha-deadbee; do
-  rc=0; out_inv="$(ADMIN_TOKEN="tok" RUN_ATTEMPT="1" SSH_BIN="$stub/m10/bin/ssh" SCP_BIN="$stub/m10/bin/ssh" \
+  rc=0; out_inv="$(ADMIN_TOKEN="tok" RUN_ATTEMPT="1" ALLOW_UNLISTED_TARGET_ENGINE=1 PAUSED_RUNS_SCRIPT="$stub/m10/fake-paused-runs.sh" \
+    SSH_BIN="$stub/m10/bin/ssh" SCP_BIN="$stub/m10/bin/ssh" \
     bash "$invoke" "op-inv-${bad_tag}" upgrade desktop "$bad_tag" 0 local@host 22 "$stub/m10/ssh" 2>&1)" || rc=$?
-  if [ "$rc" -eq 0 ] || grep -q "SSH_CALLED" <<<"$out_inv" || ! grep -q "not in deploy/hetzner/paused-runs.sh" <<<"$out_inv"; then
-    fail "M10 (${bad_tag}): invoke-pool-move.sh did not refuse unlisted tag before SSH! rc=$rc out=$out_inv"
+  if [ "$rc" -eq 0 ] || grep -q "SSH_CALLED" <<<"$out_inv" || ! grep -q "not in .*/paused-runs.sh" <<<"$out_inv"; then
+    fail "M10 (${bad_tag}): invoke-pool-move.sh did not refuse unlisted tag before SSH (env overrides ignored)! rc=$rc out=$out_inv"
   fi
 done
 
@@ -3595,10 +3685,14 @@ run_pins_m11() {
 out_a="$(run_pins_m11 sha-7b9904a sha-7b9904a sha-7b9904a 2>&1)" || fail "M11a (pre-move 7b9904a unchanged) failed: $out_a"
 # (b) after move to sha-e290000, tag changed back to 7b9904a -> refused (exit 3)
 rc=0; out_b="$(run_pins_m11 sha-e290000 sha-7b9904a sha-e290000 2>&1)" || rc=$?
-[ "$rc" -eq 3 ] && grep -q "Engine change refused" <<<"$out_b" || fail "M11b (back to 7b9904a) not refused: rc=$rc out=$out_b"
+if [ "$rc" -ne 3 ] || ! grep -q "Engine change refused" <<<"$out_b"; then
+  fail "M11b (back to 7b9904a) not refused: rc=$rc out=$out_b"
+fi
 # (c) tag changed forward without a move -> refused (exit 3)
 rc=0; out_c="$(run_pins_m11 sha-7b9904a sha-e290000 sha-7b9904a 2>&1)" || rc=$?
-[ "$rc" -eq 3 ] && grep -q "Engine change refused" <<<"$out_c" || fail "M11c (forward without move) not refused: rc=$rc out=$out_c"
+if [ "$rc" -ne 3 ] || ! grep -q "Engine change refused" <<<"$out_c"; then
+  fail "M11c (forward without move) not refused: rc=$rc out=$out_c"
+fi
 # (d) unchanged after move -> works
 out_d="$(run_pins_m11 sha-e290000 sha-e290000 sha-e290000 2>&1)" || fail "M11d (unchanged after move) failed: $out_d"
 # (e) after real restore back to 7b9904a -> subsequent normal deploy with 7b9904a works

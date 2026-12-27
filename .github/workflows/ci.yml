@@ -416,7 +416,7 @@ jobs:
 
   # Real end-to-end whole-pool move rehearsal using the exact production
   # upgrade-cell-pool.sh, PostgreSQL 16, shared Redis 7.4, real gateway, and
-  # two pools of two cells each (live sha-7b9904a -> next sha-b1be75c). Verifies
+  # two pools of two cells each (live sha-7b9904a -> next engine 29). Verifies
   # closed-pool 503 CELL.UNAVAILABLE + Retry-After on start, next-step, respond,
   # continue, /active, and /open, going on after an interrupted resume
   # (TAMMA_BRAIN_CELL_RESUME_UNCLAIMED), a waiting issue cycle and a nested sub-flow,
@@ -427,7 +427,18 @@ jobs:
     # Pinned to ubuntu-24.04 for GNU timeout (ubuntu-26.04 ships uutils timeout).
     runs-on: ubuntu-24.04
     timeout-minutes: 45
+    env:
+      # Single place to pin the release/engine-29 commit for the rehearsal (leave
+      # empty until the exact commit is provided; the job fails explicitly rather
+      # than skipping or turning green without a target).
+      ELSA_NEXT_REF: ""
     steps:
+      - name: Require engine 29 target commit
+        run: |
+          if [ -z "${ELSA_NEXT_REF}" ]; then
+            echo "::error::Whole-pool move rehearsal cannot run yet: ELSA_NEXT_REF is empty (awaiting the exact release/engine-29 commit)." >&2
+            exit 1
+          fi
       - uses: actions/checkout@v4
       - uses: actions/checkout@v4
         with:
@@ -438,7 +449,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           repository: Tam-ma/tamma
-          ref: b1be75c63afc3a75e12ff5c8b1f9db36dbff5868
+          ref: ${{ env.ELSA_NEXT_REF }}
           path: elsa-next
           sparse-checkout: apps/tamma-elsa
       - uses: dtolnay/rust-toolchain@stable

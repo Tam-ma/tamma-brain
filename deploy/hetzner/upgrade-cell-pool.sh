@@ -62,9 +62,10 @@ ACCEPT_UNCLEAN_STOP="${ACCEPT_UNCLEAN_STOP:-0}"; ACCEPT_UNEXPECTED_RUNS="${ACCEP
 MIN_FREE_MIB="${MIN_FREE_MIB:-512}"; CLOSED_WARN_SECONDS="${CLOSED_WARN_SECONDS:-90}"
 STOP_TIMEOUT="${STOP_TIMEOUT:-60}"; WAIT_TIMEOUT="${WAIT_TIMEOUT:-240}"; DRAIN_WAIT="${DRAIN_WAIT:-10}"; DUMP_TIMEOUT="${DUMP_TIMEOUT:-300}"
 CLOSE_RETRY_WAIT="${CLOSE_RETRY_WAIT:-1}"
+SCRIPT_DIR="$(cd -P "$(dirname "$0")" && pwd -P)"
 STUCK_RUNS_SCRIPT="${STUCK_RUNS_SCRIPT:-${COMPOSE_DIR}/stuck-runs.sh}"
 UNEXPECTED_RUNS_SCRIPT="${UNEXPECTED_RUNS_SCRIPT:-${COMPOSE_DIR}/unexpected-runs.sh}"
-PAUSED_RUNS_SCRIPT="${PAUSED_RUNS_SCRIPT:-${COMPOSE_DIR}/paused-runs.sh}"
+PAUSED_RUNS_SCRIPT="${SCRIPT_DIR}/paused-runs.sh"
 
 # Validate numeric limits before any arithmetic or timeout invocation (`timeout 0` means no limit).
 require_pos_int() {
@@ -603,7 +604,7 @@ sys.exit(0 if ok else 1)
 
 load_state_file() {
   local f="$1" strict_ids=0
-  OP_ID="" MOVE_ID="" MOVE_ACTION="" OLD_IMAGE="" OLD_IMAGE_ID="" OLD_IMAGE_DIGEST="" NEW_IMAGE="" NEW_IMAGE_ID="" PRIOR_IMAGE_IDS="" STARTED_IMAGE_IDS="" LAST_UPGRADE_IMAGE_ID="" CELL_DB_ADDRS="" OLD_RESUME="" NEW_RESUME="" BACKUP_FILE="" BACKUP_SHA256="" PHASE="" DB_STATE="" CLOSED_AT="" CELLS_STARTED=""
+  OP_ID="" MOVE_ID="" MOVE_ACTION="" OLD_IMAGE="" OLD_IMAGE_ID="" OLD_IMAGE_DIGEST="" NEW_IMAGE="" NEW_IMAGE_ID="" PRIOR_IMAGE_IDS="" STARTED_IMAGE_IDS="" LAST_UPGRADE_IMAGE_ID="" MAX_STARTED_ENGINE="" CELL_DB_ADDRS="" OLD_RESUME="" NEW_RESUME="" BACKUP_FILE="" BACKUP_SHA256="" PHASE="" DB_STATE="" CLOSED_AT="" CELLS_STARTED=""
   if [ ! -f "$f" ] || [ -d "$f" ] || [ ! -r "$f" ] || ! bash -n "$f" 2>/dev/null; then return 1; fi
   if is_prod_path "${COMPOSE_DIR:-}" || is_prod_path "${STATE_DIR:-}"; then strict_ids=1; fi
   STRICT_IDS="$strict_ids" run_bounded "$CMD_TIMEOUT" python3 -c '
@@ -621,6 +622,7 @@ want = {
     "OP_ID": r"[A-Za-z0-9._-]+", "MOVE_ID": r"[A-Za-z0-9._-]+", "MOVE_ACTION": "upgrade|restore|reset_empty",
     "OLD_IMAGE": word, "OLD_IMAGE_ID": img_id, "OLD_IMAGE_DIGEST": word, "NEW_IMAGE": word, "NEW_IMAGE_ID": opt_img_id,
     "PRIOR_IMAGE_IDS": img_list, "STARTED_IMAGE_IDS": img_list, "LAST_UPGRADE_IMAGE_ID": opt_img_id,
+    "MAX_STARTED_ENGINE": sq + "|[0-9]+",
     "CELL_DB_ADDRS": sq + r"|[0-9a-fA-F:.,\\]+",
     "OLD_RESUME": flag, "NEW_RESUME": flag, "BACKUP_FILE": word, "BACKUP_SHA256": word,
     "PHASE": sq + "|db_done|reopening|fix_forward", "DB_STATE": sq + "|restore|reset_empty", "CLOSED_AT": sq + "|[0-9]+",
@@ -629,7 +631,7 @@ want = {
 with open(sys.argv[1], encoding="utf-8") as fh:
     lines = [ln.partition("=") for ln in fh.read().split("\n") if ln]
 keys = [k for k, _, _ in lines]
-req = set(want) - {"CELLS_STARTED", "NEW_IMAGE_ID", "PRIOR_IMAGE_IDS", "STARTED_IMAGE_IDS", "LAST_UPGRADE_IMAGE_ID", "CELL_DB_ADDRS"}
+req = set(want) - {"CELLS_STARTED", "NEW_IMAGE_ID", "PRIOR_IMAGE_IDS", "STARTED_IMAGE_IDS", "LAST_UPGRADE_IMAGE_ID", "MAX_STARTED_ENGINE", "CELL_DB_ADDRS"}
 ok = len(keys) == len(set(keys)) and req <= set(keys) <= set(want) and all(re.fullmatch(want[k], v, re.ASCII) for k, _, v in lines)
 if ok:
     for k, _, v in lines:
@@ -702,8 +704,8 @@ load_prior_ids_from_done() {
 
 write_move_file_raw() {
   local c
-  c="$(printf 'OP_ID=%q\nMOVE_ID=%q\nMOVE_ACTION=%q\nOLD_IMAGE=%q\nOLD_IMAGE_ID=%q\nOLD_IMAGE_DIGEST=%q\nNEW_IMAGE=%q\nNEW_IMAGE_ID=%q\nPRIOR_IMAGE_IDS=%q\nSTARTED_IMAGE_IDS=%q\nLAST_UPGRADE_IMAGE_ID=%q\nCELL_DB_ADDRS=%q\nOLD_RESUME=%q\nNEW_RESUME=%q\nBACKUP_FILE=%q\nBACKUP_SHA256=%q\nPHASE=%q\nDB_STATE=%q\nCLOSED_AT=%q\nCELLS_STARTED=%q\n' \
-    "$OP_ID" "$MOVE_ID" "$MOVE_ACTION" "$OLD_IMAGE" "$OLD_IMAGE_ID" "$OLD_IMAGE_DIGEST" "$NEW_IMAGE" "$NEW_IMAGE_ID" "$PRIOR_IMAGE_IDS" "$STARTED_IMAGE_IDS" "$LAST_UPGRADE_IMAGE_ID" "$CELL_DB_ADDRS" "$OLD_RESUME" "$NEW_RESUME" "$BACKUP_FILE" "$BACKUP_SHA256" "$PHASE" "$DB_STATE" "$CLOSED_AT" "$CELLS_STARTED")"
+  c="$(printf 'OP_ID=%q\nMOVE_ID=%q\nMOVE_ACTION=%q\nOLD_IMAGE=%q\nOLD_IMAGE_ID=%q\nOLD_IMAGE_DIGEST=%q\nNEW_IMAGE=%q\nNEW_IMAGE_ID=%q\nPRIOR_IMAGE_IDS=%q\nSTARTED_IMAGE_IDS=%q\nLAST_UPGRADE_IMAGE_ID=%q\nMAX_STARTED_ENGINE=%q\nCELL_DB_ADDRS=%q\nOLD_RESUME=%q\nNEW_RESUME=%q\nBACKUP_FILE=%q\nBACKUP_SHA256=%q\nPHASE=%q\nDB_STATE=%q\nCLOSED_AT=%q\nCELLS_STARTED=%q\n' \
+    "$OP_ID" "$MOVE_ID" "$MOVE_ACTION" "$OLD_IMAGE" "$OLD_IMAGE_ID" "$OLD_IMAGE_DIGEST" "$NEW_IMAGE" "$NEW_IMAGE_ID" "$PRIOR_IMAGE_IDS" "$STARTED_IMAGE_IDS" "$LAST_UPGRADE_IMAGE_ID" "$MAX_STARTED_ENGINE" "$CELL_DB_ADDRS" "$OLD_RESUME" "$NEW_RESUME" "$BACKUP_FILE" "$BACKUP_SHA256" "$PHASE" "$DB_STATE" "$CLOSED_AT" "$CELLS_STARTED")"
   atomic_write "$MOVE_FILE" "$c"
 }
 
@@ -1247,7 +1249,7 @@ fi
 # go_back (so a backup refusal never restarts cells or reopens the pool), then arm go_back
 # BEFORE staging files or pulling the target image.
 FRESH_MOVE=0
-OP_ID="$IN_OP_ID" MOVE_ID="" MOVE_ACTION="" OLD_IMAGE="" OLD_IMAGE_ID="" OLD_IMAGE_DIGEST="" NEW_IMAGE="" NEW_IMAGE_ID="" PRIOR_IMAGE_IDS="" STARTED_IMAGE_IDS="" LAST_UPGRADE_IMAGE_ID="" CELL_DB_ADDRS="" OLD_RESUME="" NEW_RESUME="" BACKUP_FILE="" BACKUP_SHA256="" PHASE="" DB_STATE="" CLOSED_AT="" CELLS_STARTED=""
+OP_ID="$IN_OP_ID" MOVE_ID="" MOVE_ACTION="" OLD_IMAGE="" OLD_IMAGE_ID="" OLD_IMAGE_DIGEST="" NEW_IMAGE="" NEW_IMAGE_ID="" PRIOR_IMAGE_IDS="" STARTED_IMAGE_IDS="" LAST_UPGRADE_IMAGE_ID="" MAX_STARTED_ENGINE="" CELL_DB_ADDRS="" OLD_RESUME="" NEW_RESUME="" BACKUP_FILE="" BACKUP_SHA256="" PHASE="" DB_STATE="" CLOSED_AT="" CELLS_STARTED=""
 if [ -e "$MOVE_FILE" ] || [ -L "$MOVE_FILE" ]; then
   POOL_STATE="unknown"
   if ! load_state_file "$MOVE_FILE"; then
@@ -1312,12 +1314,41 @@ if [ -n "$STAGE_DIR" ] && [ -d "$STAGE_DIR" ]; then
     fi
   done
 fi
-if [ "$ACTION" != "restore" ] && [ "${ALLOW_UNLISTED_TARGET_ENGINE:-0}" != "1" ]; then
+TARGET_ENGINE=""
+if [ "$ACTION" != "restore" ]; then
   [ -r "$PAUSED_RUNS_SCRIPT" ] \
     || fail_preflight "unknown_target_engine" "Approved cell engine list (${PAUSED_RUNS_SCRIPT}) is missing; refusing move before closing ${POOL}."
-  target_engine="$(bash "$PAUSED_RUNS_SCRIPT" --engine-of "$TARGET_IMAGE" 2>/dev/null || true)"
-  [[ "$target_engine" =~ ^[1-9][0-9]*$ ]] \
+  TARGET_ENGINE="$(bash "$PAUSED_RUNS_SCRIPT" --engine-of "$TARGET_IMAGE" 2>/dev/null || true)"
+  [[ "$TARGET_ENGINE" =~ ^[1-9][0-9]*$ ]] \
     || fail_preflight "unknown_target_engine" "Target image ${TARGET_IMAGE} is not in the approved cell engine list; refusing move before closing ${POOL}."
+  cur_ref=""
+  if [ "$FRESH_MOVE" = "1" ]; then
+    cur_ref="$(get_env_kv "TAMMA_ELSA_${POOL_UPPER}_IMAGE")"
+    if [ -z "$cur_ref" ]; then cur_ref="$(get_env_kv "TAMMA_ELSA_SERVER_IMAGE")"; fi
+  else
+    cur_ref="$OLD_IMAGE"
+  fi
+  floor_engine=0
+  if [ -n "$cur_ref" ]; then
+    cur_engine="$(bash "$PAUSED_RUNS_SCRIPT" --engine-of "$cur_ref" 2>/dev/null || true)"
+    [[ "$cur_engine" =~ ^[1-9][0-9]*$ ]] \
+      || fail_preflight "unknown_current_engine" "Current pool image ${cur_ref} is not in the approved cell engine list; refusing move before closing ${POOL}."
+    floor_engine="$cur_engine"
+  fi
+  if [ "$FRESH_MOVE" = "0" ]; then
+    if [[ "${MAX_STARTED_ENGINE:-}" =~ ^[1-9][0-9]*$ ]] && [ "$MAX_STARTED_ENGINE" -gt "$floor_engine" ]; then
+      floor_engine="$MAX_STARTED_ENGINE"
+    fi
+    if { [ "$CELLS_STARTED" = "yes" ] || [ "$PHASE" = "reopening" ] || [ "$PHASE" = "fix_forward" ]; } && [ -n "$NEW_IMAGE" ]; then
+      started_new_eng="$(bash "$PAUSED_RUNS_SCRIPT" --engine-of "$NEW_IMAGE" 2>/dev/null || true)"
+      if [[ "$started_new_eng" =~ ^[1-9][0-9]*$ ]] && [ "$started_new_eng" -gt "$floor_engine" ]; then
+        floor_engine="$started_new_eng"
+      fi
+    fi
+  fi
+  if [ "$floor_engine" -gt 0 ] && [ "$TARGET_ENGINE" -lt "$floor_engine" ]; then
+    fail_preflight "downgrade_engine_refused" "Refusing ${ACTION} of ${POOL} from engine ${floor_engine} to lower engine ${TARGET_ENGINE} (${TARGET_IMAGE}); use restore with its named backup while a move is still closed, or move to engine ${floor_engine} or newer."
+  fi
 fi
 # Pull under the lock, so that no other deploy inspects what this tag names concurrently.
 if [ "$ACTION" != "restore" ] && [ "${PULL_TARGET:-0}" = "1" ]; then
@@ -1660,9 +1691,16 @@ need_start_write=0
 prev_cs="$CELLS_STARTED"
 prev_started="$STARTED_IMAGE_IDS"
 prev_last_upg="$LAST_UPGRADE_IMAGE_ID"
+prev_max_eng="$MAX_STARTED_ENGINE"
 if [ "$CELLS_STARTED" != "yes" ]; then
   CELLS_STARTED="yes"
   need_start_write=1
+fi
+if [ "$MOVE_ACTION" != "restore" ] && [[ "${TARGET_ENGINE:-}" =~ ^[1-9][0-9]*$ ]]; then
+  if [ "$TARGET_ENGINE" -gt "${MAX_STARTED_ENGINE:-0}" ]; then
+    MAX_STARTED_ENGINE="$TARGET_ENGINE"
+    need_start_write=1
+  fi
 fi
 if [ "$MOVE_ACTION" = "upgrade" ] && [ -n "$NEW_IMAGE_ID" ]; then
   if ! has_prior_id "$STARTED_IMAGE_IDS" "$NEW_IMAGE_ID"; then
@@ -1679,6 +1717,7 @@ if [ "$need_start_write" -eq 1 ]; then
     CELLS_STARTED="$prev_cs"
     STARTED_IMAGE_IDS="$prev_started"
     LAST_UPGRADE_IMAGE_ID="$prev_last_upg"
+    MAX_STARTED_ENGINE="$prev_max_eng"
     fail_stop "write_move_file" "Could not record CELLS_STARTED=yes before starting new cells."
   fi
 fi
