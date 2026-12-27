@@ -74,8 +74,10 @@ section_done() {
   fi
 }
 
+HELD_PGID=""  # process group of the move that kill_pg_at has started and not ended yet
 cleanup() {
   local rc=$?
+  if [ -n "$HELD_PGID" ]; then kill -9 -- "-${HELD_PGID}" 2>/dev/null || true; fi
   if [ "$rc" -ne 0 ]; then
     if [ -f "${WORK_DIR}/last-move-output.log" ]; then
       echo "--- output of the last move command ---" >&2
@@ -722,6 +724,7 @@ kill_pg_at() {
       "$op_id" "$action" "$pool" "$tag" 0 "rehearsal@local" 22 "$SSH_DIR" \
       > "${WORK_DIR}/bg-${point}.log" 2>&1 &
   local pgid=$!
+  HELD_PGID="$pgid"
 
   local reached=0
   for _ in $(seq 1 600); do
@@ -793,6 +796,7 @@ kill_pg_at() {
 
   # Kill the WHOLE process group and verify every process AND the lock are gone.
   kill -9 -- "-${pgid}" 2>/dev/null || true
+  HELD_PGID=""
   wait "$pgid" 2>/dev/null || true
 
   local alive=1

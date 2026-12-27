@@ -1459,7 +1459,7 @@ check_startable_flows() {
   out="$(printf '%s\0%s\0%s\0%s\0%s' "$FLOW_INDEX_RAW" "$m1_raw" "$m2_raw" "$o1_raw" "$o2_raw" \
     | POOL="$POOL" OTHER_POOL="$OTHER_POOL" CUR_ENG="$cur_eng" TGT_ENG="$tgt_eng" CHANNEL="$ch" UNEXP_SCRIPT="$UNEXPECTED_RUNS_SCRIPT" SNAP_OUT="$snap_tmp" \
     run_bounded "$CMD_TIMEOUT" python3 -c '
-import base64, json, os, re, sys
+import base64, hashlib, json, os, re, sys
 pool, other_pool = os.environ["POOL"], os.environ["OTHER_POOL"]
 cur_e, tgt_e, ch = int(os.environ["CUR_ENG"]), int(os.environ["TGT_ENG"]), os.environ["CHANNEL"]
 pub = set()
@@ -1564,6 +1564,7 @@ snap = {
     "enabled": enabled_map,
     "loaded": [{"flow_id": k[0], "version": k[1], "sha256": v[0], "enabled": enabled_map.get(k[0], True)} for k, v in sorted(l1.items())],
 }
+snap["checksum"] = hashlib.new("sha256", json.dumps(snap, sort_keys=True).encode()).hexdigest()  # read by flow_snapshot_ok
 with open(os.environ["SNAP_OUT"], "w", encoding="utf-8") as sf:
     json.dump(snap, sf, sort_keys=True)
 print(f"newly startable flows ({pool}, engine {cur_e}->{tgt_e}, channel={ch}, seq={seq}): none")
@@ -1787,17 +1788,13 @@ if added or changed or missing or newly_en:
 # Both reads and the wait for the current list share MANIFEST_TIMEOUT.
 LIST_END=""  # one limit for every comparison of this run, also a repeated one
 VERIFIED_LIST=""  # "<channel> <number>" of the list that was compared
-# A saved flow list that is damaged is as good as a missing one.
+# A saved flow list that is damaged is as good as a missing one: the checksum it was written with must match.
 flow_snapshot_ok() {
   run_bounded "$CMD_TIMEOUT" python3 -c '
-import json, sys
+import hashlib, json, sys
 d = json.load(open(sys.argv[1], encoding="utf-8"))
-s = d["seq"]
-assert isinstance(d["channel"], str) and d["channel"] and isinstance(s, int) and not isinstance(s, bool) and s >= 0
-assert isinstance(d["enabled"], dict) and all(isinstance(v, bool) for v in d["enabled"].values())
-assert isinstance(d["loaded"], list) and d["loaded"]
-for x in d["loaded"]:
-    assert all(isinstance(x[k], str) and x[k] for k in ("flow_id", "version", "sha256"))
+want = d.pop("checksum")
+sys.exit(0 if hashlib.new("sha256", json.dumps(d, sort_keys=True).encode()).hexdigest() == want else 1)
 ' "$1" 2>/dev/null
 }
 

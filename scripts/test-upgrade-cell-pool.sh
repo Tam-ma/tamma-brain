@@ -1153,6 +1153,10 @@ for first in 'kill -TERM $$; sleep 1' 'exit 1'; do
   [ "$out" = "went-back" ] || fail "a second signal at the start of the clean-up ($first) gave [$out], want one way back"
 done
 
+# Gives a hand-written saved flow list the checksum the script checks.
+add_checksum() {
+  python3 -c 'import hashlib,json,sys; d=json.load(open(sys.argv[1])); d["checksum"]=hashlib.sha256(json.dumps(d,sort_keys=True).encode()).hexdigest(); json.dump(d,open(sys.argv[1],"w"),sort_keys=True)' "$1"
+}
 if ! command -v flock >/dev/null 2>&1; then
   echo "SKIP: flock not installed on this host (live flock & upgrade-cell-pool.sh stub checks run on Linux/CI)"
 else
@@ -3568,6 +3572,7 @@ CLOSED_AT=1700000000
 CELLS_STARTED=yes
 MAINCS1
   printf '{"channel":"production","enabled":{"hold-notes":true},"loaded":[{"enabled":true,"flow_id":"hold-notes","sha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","version":"1.0.0"}],"pool":"desktop","seq":5}\n' > "$stub/u/state/flows-desktop-op-r3d-1.json"
+  add_checksum "$stub/u/state/flows-desktop-op-r3d-1.json"
   out_r3d1="$(STUB_RUN_ATTEMPT=2 run_u op-r3d-1 upgrade TARGET_IMAGE="ghcr.io/tam-ma/tamma-elsa:sha-r3d0001" 2>&1)" \
     || fail "R3d (main-era CELLS_STARTED=yes without STARTED_IMAGE_IDS): failed: $out_r3d1"
   grep -q '^POOL_MOVE_DONE action=upgrade pool=desktop tag=sha-r3d0001$' <<<"$out_r3d1" || fail "R3d-1: missing POOL_MOVE_DONE"
@@ -3592,6 +3597,7 @@ CLOSED_AT=1700000000
 CELLS_STARTED=yes
 MAINCS2
   printf '{"channel":"production","enabled":{"hold-notes":true},"loaded":[{"enabled":true,"flow_id":"hold-notes","sha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","version":"1.0.0"}],"pool":"desktop","seq":5}\n' > "$stub/u/state/flows-desktop-op-r3d-2.json"
+  add_checksum "$stub/u/state/flows-desktop-op-r3d-2.json"
   : > "$stub/u/log"
   rc=0; out_r3d2_ref="$(run_u op-r3d-2-back upgrade TARGET_IMAGE="ghcr.io/tam-ma/tamma-elsa:sha-r3d0001" 2>&1)" || rc=$?
   if [ "$rc" -eq 0 ] || ! grep -q "upgrade_to_prior_image" <<<"$out_r3d2_ref" || grep -q '^compose stop ' "$stub/u/log"; then
@@ -3685,6 +3691,7 @@ CLOSED_AT=1700000000
 CELLS_STARTED=no
 MAINMV
   printf '{"channel":"production","enabled":{"hold-notes":true},"loaded":[{"enabled":true,"flow_id":"hold-notes","sha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","version":"1.0.0"}],"pool":"desktop","seq":5}\n' > "$stub/u/state/flows-desktop-op-q2d-main.json"
+  add_checksum "$stub/u/state/flows-desktop-op-q2d-main.json"
   : > "$stub/u/log"
   rc=0; out_q2d_ref="$(STUB_RUN_ATTEMPT=2 run_u op-q2d-main upgrade TARGET_IMAGE="ghcr.io/tam-ma/tamma-elsa:sha-q2new04" \
     STUB_NO_RUNNING_CELLS=1 STUB_FOREIGN_PG_DUMP=1 2>&1)" || rc=$?
@@ -4376,15 +4383,24 @@ e["payload"] = base64.urlsafe_b64encode(json.dumps(d).encode()).decode().rstrip(
     fail "F26 (damaged backup): expected the manual way! rc=$rc out=$out_f26"
   fi
   # F27: a saved flow list that is there but damaged: the same, the pool stays closed.
-  for f27_bad in 'not json' '{"channel":"production","seq":5,"enabled":{},"loaded":[]}' '{"channel":"production","seq":"5","enabled":{},"loaded":[{"flow_id":"a","version":"1.0.0","sha256":"b"}]}'; do
+  # One changed character of a file hash is enough; what was not touched is taken (here: nothing loaded at all).
+  f27_check="$(sed -n '/^flow_snapshot_ok()/,/^}/p' "$upgrade")"
+  f27_ok() { bash -c 'run_bounded() { shift; "$@"; }; CMD_TIMEOUT=30; eval "$1"; flow_snapshot_ok "$2"' _ "$f27_check" "$1"; }
+  printf '{"channel":"production","seq":5,"pool":"desktop","enabled":{"other":true},"loaded":[]}\n' > "$stub/u/f27.json"; add_checksum "$stub/u/f27.json"
+  f27_ok "$stub/u/f27.json" || fail "F27: a list with nothing loaded was not taken"
+  rm -f "$stub/u/f27.json"
+  for f27_bad in 'not json' 'one character'; do
     f_reset
     rc=0; run_u op-f27 upgrade TARGET_IMAGE="$F_NEW" STUB_UNHEALTHY=1 >/dev/null 2>&1 || rc=$?
-    [ -f "$stub/u/state/flows-desktop-op-f27.json" ] || fail "F27 setup: no saved flow list"
-    printf '%s\n' "$f27_bad" > "$stub/u/state/flows-desktop-op-f27.json"; : > "$stub/u/log"
+    f27_file="$stub/u/state/flows-desktop-op-f27.json"
+    f27_ok "$f27_file" || fail "F27 setup: the saved flow list is missing or not accepted"
+    if [ "$f27_bad" = "not json" ]; then echo "$f27_bad" > "$f27_file"
+    else sed -i.bak 's/"sha256": "./"sha256": "z/' "$f27_file"; rm -f "$f27_file.bak"; fi
+    : > "$stub/u/log"
     rc=0; out_f27="$(run_u op-f27b upgrade TARGET_IMAGE="$F_NEW" 2>&1)" || rc=$?
     if [ "$rc" -eq 0 ] || ! grep -q "(post_move_flows_missing)" <<<"$out_f27" || ! f_closed \
        || ! grep -q '^- Next step: .*Manual recovery when move state is lost' <<<"$out_f27" || grep -q '^- Next step: .*pool_upgrade_action=' <<<"$out_f27"; then
-      fail "F27 (damaged flow list ${f27_bad}): expected the manual way with the pool closed! rc=$rc out=$out_f27"
+      fail "F27 (damaged flow list: ${f27_bad}): expected the manual way with the pool closed! rc=$rc out=$out_f27"
     fi
   done
   # F2: a cell that takes the current list over within the time does not stop the move.
