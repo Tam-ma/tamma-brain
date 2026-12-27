@@ -27,15 +27,15 @@ trap 'rm -rf "$TMP_ROOT"' EXIT
 fail() { echo "FAIL: $1"; failures=$((failures + 1)); }
 b64() { if [ -n "$1" ]; then printf '%s' "$1" | base64 | tr -d '\n'; else printf -- '-'; fi; }
 row() {
-  # row <cell> <pool> <image> <digest> <manifest_json> [status=ok] [image_id=$img_id] [manifest2_json=<same>]
-  local st="${6:-ok}" iid="${7:-$img_id}" m1 m2
+  # row <cell> <pool> <image> <digest> <manifest_json> [status=ok] [image_id=$img_id] [manifest2_json=<same>] [read1_secs=0] [read2_secs=0]
+  local st="${6:-ok}" iid="${7:-$img_id}" m1 m2 r1="${9:-0}" r2="${10:-0}"
   m1="$(b64 "$5")"
   if [ "$#" -ge 8 ]; then m2="$(b64 "$8")"; else m2="$m1"; fi
-  printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$1" "$2" "$st" "$3" "$iid" "$4" "$m1" "$m2"
+  printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$1" "$2" "$st" "$3" "$iid" "$4" "$m1" "$m2" "$r1" "$r2"
 }
 row_raw_b64() {
-  local m2="${6:-$5}"
-  printf '%s\t%s\tok\t%s\t%s\t%s\t%s\t%s\n' "$1" "$2" "$3" "$img_id" "$4" "$5" "$m2"
+  local m2="${6:-$5}" r1="${7:-0}" r2="${8:-0}"
+  printf '%s\t%s\tok\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$1" "$2" "$3" "$img_id" "$4" "$5" "$m2" "$r1" "$r2"
 }
 
 expect_parser() {
@@ -460,6 +460,22 @@ if grep -q '^COMPOSE_EXEC:' "$LAST_SDIR/exec.log"; then
 fi
 grep -q 'http://localhost:8080/internal/brain/v1/manifest' "$LAST_SDIR/exec.log" \
   || fail "workflow did not request /internal/brain/v1/manifest"
+grep -q -- '--max-time 30 ' "$LAST_SDIR/exec.log" \
+  || fail "workflow did not pass --max-time 30 for manifest reads"
+[ "$(grep -cE '^  read_secs first=[0-9]+ second=[0-9]+$' <<<"$LAST_OUT")" -eq 4 ] \
+  || fail "healthy e2e: expected 4 read_secs lines, got: $LAST_OUT"
+
+# --- Slow manifest answer passes and prints elapsed seconds ---
+run_workflow_scenario "slow manifest answer passes and prints read_secs" 0 \
+  '^  read_secs first=[1-9][0-9]* second=[0-9]+$' \
+  'cat > "$SCENARIO_DIR/cells/saas-cell-1.exec_hook" <<'"'"'EOF'"'"'
+#!/usr/bin/env bash
+cfile="$SCENARIO_DIR/cells/saas-cell-1.exec_calls"
+n=0; [ -f "$cfile" ] && n="$(cat "$cfile")"; n=$((n + 1)); echo "$n" > "$cfile"
+if [ "$n" -eq 1 ]; then sleep 1; fi
+cat "$SCENARIO_DIR/cells/saas-cell-1.manifest"
+EOF
+chmod +x "$SCENARIO_DIR/cells/saas-cell-1.exec_hook"'
 if grep -q '/internal/brain/v1/health' "$LAST_SDIR/exec.log"; then
   fail "workflow requested /health instead of /manifest"
 fi
@@ -1458,8 +1474,22 @@ expect_parser "non-object JSON body" 1 'saas-cell-1: manifest could not be read'
   "$(row saas-cell-1 saas "$image" "$digest" '["RAW_ARRAY_MARKER"]')" saas-cell-1=saas
 if grep -qF 'RAW_ARRAY_MARKER' <<<"$LAST_OUT"; then fail "non-object JSON leaked raw body"; fi
 
-expect_parser "malformed TSV row (4 of 8 fields)" 1 'collected row is malformed' \
+expect_parser "malformed TSV row (4 of 10 fields)" 1 'collected row is malformed' \
   "$(printf 'saas-cell-1\tsaas\tok\t%s' "$image")" saas-cell-1=saas
+
+expect_parser "valid read_secs numbers printed" 0 '^  read_secs first=12 second=30$' \
+  "$(row saas-cell-1 saas "$image" "$digest" "$saas_manifest_1" ok "$img_id" "$saas_manifest_1" 12 30)" saas-cell-1=saas
+
+for bad_sec in "-" "-1" "01" "1.5" "30s" "hostile-secret-val" "1000000"; do
+  expect_parser "invalid read_secs ($bad_sec) rejected without echo" 1 'read1_secs is invalid \(<string>\)' \
+    "$(row saas-cell-1 saas "$image" "$digest" "$saas_manifest_1" ok "$img_id" "$saas_manifest_1" "$bad_sec" 0)" saas-cell-1=saas
+  if grep -qF "hostile-secret-val" <<<"$LAST_OUT"; then
+    fail "invalid read_secs leaked raw hostile value"
+  fi
+done
+
+expect_parser "unreadable manifest still prints validated read_secs" 1 '^  read_secs first=30 second=30$' \
+  "$(row saas-cell-1 saas "$image" "$digest" "" ok "$img_id" "" 30 30)" saas-cell-1=saas
 
 # Direct parser checks for first vs second manifest differences and validation
 m2_engine="$(python3 -I -c 'import json,sys; d=json.loads(sys.argv[1]); d["engine_version"]=28; print(json.dumps(d))' "$saas_manifest_1")"
@@ -1654,6 +1684,23 @@ assert not re.search(r"(?i):\s*write\b", text), "write permission is forbidden a
 assert re.search(r"(?ms)^concurrency:\n  group:\s*cell-flow-lists\n  cancel-in-progress:\s*false\s*$", text), "missing concurrency block"
 assert re.search(r"(?m)^    environment:\s*production\s*$", text), "missing environment: production"
 assert re.search(r"(?m)^    timeout-minutes:\s*[0-9]+\s*$", text), "missing timeout-minutes"
+tm_m = re.search(r"(?m)^    timeout-minutes:\s*([0-9]+)\s*$", text)
+assert tm_m, "missing timeout-minutes"
+job_timeout_min = int(tm_m.group(1))
+m_try = re.search(r'(?m)^\s*manifest_max_time=([0-9]+)\s*$', text)
+assert m_try and int(m_try.group(1)) == 30, f"expected manifest_max_time=30, got {m_try.group(1) if m_try else None}"
+manifest_max_time = int(m_try.group(1))
+m_call = re.search(r'CELL_FLOW_LISTS_CALL_TIMEOUT_SECS:-([0-9]+)\}', text)
+m_retry = re.search(r'CELL_FLOW_LISTS_RETRY_SECS:-([0-9]+)\}', text)
+m_poll = re.search(r'CELL_FLOW_LISTS_POLL_SECS:-([0-9]+)\}', text)
+m_step = re.search(r'CELL_FLOW_LISTS_STEP_BUDGET_SECS:-([0-9]+)\}', text)
+assert all((m_call, m_retry, m_poll, m_step)), "missing budget defaults in workflow"
+call_max, retry_secs, poll_secs, step_budget = (int(m.group(1)) for m in (m_call, m_retry, m_poll, m_step))
+worst_single_call = 4 * 2 * manifest_max_time + 30
+assert call_max >= worst_single_call, f"call_max ({call_max}s) < 4 cells x 2 reads x {manifest_max_time}s + 30s overhead ({worst_single_call}s)"
+worst_step = call_max + retry_secs + poll_secs
+assert step_budget >= worst_step, f"step_budget ({step_budget}s) < call_max + retry_secs + poll_secs ({worst_step}s)"
+assert job_timeout_min * 60 >= step_budget + 5 + 60, f"job timeout-minutes ({job_timeout_min}m) too small for step_budget ({step_budget}s) + grace + margin"
 assert re.search(r"(?m)^    if:\s*github\.ref == 'refs/heads/main'\s*$", text), "missing job ref guard"
 assert not re.search(r"(?m)^    env:\s*$", text), "job-wide env: is not allowed"
 
