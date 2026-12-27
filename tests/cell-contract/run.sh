@@ -346,7 +346,7 @@ if reads_store "$TAMMA_CHECKOUT"; then
   # through their environment. So the relay container's user may read all of it
   # (mktemp -d makes the folder 0700, owned by the runner's user).
   unexpected="$(cd "$STORE_DIR" && find . -type f ! -path "./$FLOWS_CHANNEL/index.json" \
-    ! -path "./next/[2-5]/$FLOWS_CHANNEL/index.json" \
+    ! -path "./next/[2-7]/$FLOWS_CHANNEL/index.json" \
     ! -path "./$FLOWS_CHANNEL/flows/*/*.json" ! -path "./$FLOWS_CHANNEL/prompts/*/*/*.md" -print)"
   if [[ -n "$unexpected" ]]; then
     echo "::error::the flow store holds files it should not: $unexpected" >&2

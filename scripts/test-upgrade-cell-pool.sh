@@ -4016,6 +4016,8 @@ print(json.dumps({"schema":"tamma.signed-flow-index.v1","payload":b64,"signature
     if [ "$rc" -eq 0 ] || ! grep -q "post_move_flows_changed" <<<"$out_c4p" || [ "$(cat "$stub/u/status.desktop-cell-1")" = "active" ] || grep -q '^PHASE=reopening$' "$stub/u/state/move-desktop.env"; then
       fail "C-4 (${c4_name}): expected post_move_flows_changed with pool CLOSED! rc=$rc out=$out_c4p"
     fi
+    grep -q "^- Next step: run workflow .*pool_upgrade_action=restore, .*pool_upgrade_restore_move_id=op-c4-${c4_name}\$" <<<"$out_c4p" \
+      || fail "C-4 (${c4_name}): the list did not change, expected the plain restore as next step: $out_c4p"
   done
   # C-4d: Restore when live list is newer and loaded set changed -> prints differences and stays CLOSED!
   : > "$stub/u/log"
@@ -4048,6 +4050,9 @@ print(json.dumps({"schema":"tamma.signed-flow-index.v1","payload":b64,"signature
   rc=0; out_p2a="$(run_u op-p2-idx upgrade TARGET_IMAGE="ghcr.io/tam-ma/tamma-elsa:sha-e290001" STUB_POST_INDEX_FAIL=1 2>&1)" || rc=$?
   if [ "$rc" -eq 0 ] || ! grep -q "post_move_index_unreadable" <<<"$out_p2a" || [ "$(cat "$stub/u/status.desktop-cell-1")" = "active" ] || grep -q '^PHASE=reopening$' "$stub/u/state/move-desktop.env"; then
     fail "Point 2a (post index fetch fail): expected post_move_index_unreadable with pool CLOSED! rc=$rc out=$out_p2a"
+  fi
+  if ! grep -q '^- Next step: make sure the flow store can be reached, then repeat the upgrade' <<<"$out_p2a" || ! grep '^Next action: ' <<<"$out_p2a" | grep -q 'then repeat the upgrade'; then
+    fail "Point 2a: expected one next step, the repeated upgrade: $out_p2a"
   fi
   : > "$stub/u/log"
   rc=0; out_p2b="$(run_u op-p2-corrupt upgrade TARGET_IMAGE="ghcr.io/tam-ma/tamma-elsa:sha-e290001" STUB_POST_INDEX_JSON="not-json" 2>&1)" || rc=$?
@@ -4249,7 +4254,7 @@ STUB
   rm -f "$stub/u/mf_http.count" "$stub/u/mf_trace" "$stub/u/mf_fail.count"
   echo "PASS group: Manifest retries (M-retry-1..9)"
 
-  # F1-F17: the cells must hold the list the store has now; the printed next step fits the phase and works.
+  # F1-F18: the cells must hold the list the store has now; the printed next step fits the phase and works.
   f_reset() {
     rm -f "$stub/u/state/move-desktop.env" "$stub/u/state/done-desktop.env" "$stub/u/state/pin-desktop.env" "$stub/u/state/flows-desktop-"* \
       "$stub/u/mf_fail.count" "$stub/u/mf_behind.count" "$stub/u/cell_state."* "$stub/u/running_img."*
@@ -4282,6 +4287,22 @@ print(json.dumps({"schema":"tamma.signed-flow-index.v1","payload":base64.urlsafe
   if [ "$rc" -eq 0 ] || ! grep -q "post_move_flows_behind" <<<"$out_f1c" || grep -q "post_move_index_unreadable" <<<"$out_f1c" || ! f_closed; then
     fail "F1 (time runs out in the second round): expected post_move_flows_behind with pool closed! rc=$rc out=$out_f1c"
   fi
+  # F18: a flow switched on during the move: correct the list first, then the printed restore finishes.
+  f_reset
+  f18_idx="$(python3 -c '
+import base64, json
+v = lambda f, c: {"enabled": True, "active": "1.0.0", "versions": {"1.0.0": {"path": f"flows/{f}/1.0.0.json", "sha256": c * 64, "size": 100, "requires": {"engine": ">=1"}}}}
+payload = {"schema":"tamma.flow-index.v1","target":"brain","channel":"production","seq":6,"commit":"0000000","flows":{"hold-notes": v("hold-notes","a"), "local-notes": v("local-notes","b")}}
+print(json.dumps({"schema":"tamma.signed-flow-index.v1","payload":base64.urlsafe_b64encode(json.dumps(payload).encode()).decode().rstrip("="),"signatures":[]}))
+')"
+  f18_post="$(printf '{"manifest_version":1,"flow_store":{"channel":"production","seq":6},"flows":[{"flow_id":"hold-notes","version":"1.0.0","pools":["desktop"],"sha256":"%s"},{"flow_id":"local-notes","version":"1.0.0","pools":["desktop"],"sha256":"%s"}]}' "$(printf 'a%.0s' {1..64})" "$(printf 'b%.0s' {1..64})")"
+  rc=0; out_f18="$(run_u op-f18 upgrade TARGET_IMAGE="$F_NEW" STUB_POST_INDEX_JSON="$f18_idx" STUB_POST_MANIFEST_JSON="$f18_post" 2>&1)" || rc=$?
+  if [ "$rc" -eq 0 ] || ! grep -q "post_move_flows_changed" <<<"$out_f18" || ! f_closed \
+     || ! grep -q '^- Next step: publish a flow list with a higher number .*(list 5), then .*pool_upgrade_action=restore, .*pool_upgrade_restore_move_id=op-f18$' <<<"$out_f18"; then
+    fail "F18 (flow switched on during the move): expected the corrected list and the restore as next step! rc=$rc out=$out_f18"
+  fi
+  out_f18b="$(run_u op-f18b restore RESTORE_MOVE_ID=op-f18 STUB_FLOW_SEQ=7 2>&1)" || fail "F18 (printed step) failed: $out_f18b"
+  grep -q '^POOL_MOVE_DONE action=restore ' <<<"$out_f18b" || fail "F18 printed step missing POOL_MOVE_DONE: $out_f18b"
   # F2: a cell that takes the current list over within the time does not stop the move.
   f_reset
   out_f2="$(run_u op-f2 upgrade TARGET_IMAGE="$F_NEW" MANIFEST_TIMEOUT=12 STUB_MANIFEST_BEHIND_N=1 2>&1)" || fail "F2 (list taken over in time) failed: $out_f2"
@@ -4414,9 +4435,17 @@ print(json.dumps({"schema":"tamma.signed-flow-index.v1","payload":base64.urlsafe
   # F13: a newer list that was seen once still counts when the store can't be read afterwards.
   f_reset; rm -f "$stub/u/post_index_read"
   rc=0; out_f13="$(run_u op-f13 upgrade TARGET_IMAGE="$F_NEW" STUB_UNEXP_LATE=1 STUB_UNEXP_NB=some STUB_POST_INDEX_JSON="$f_idx6" STUB_POST_INDEX_ONCE=1 GO_BACK_LIST_WAIT=3 2>&1)" || rc=$?
-  if [ "$rc" -eq 0 ] || ! grep -q "store: 6); not opening" <<<"$out_f13" || ! f_closed; then
+  if [ "$rc" -eq 0 ] || ! grep -q "store: unreadable, needed: 6); not opening" <<<"$out_f13" || ! f_closed; then
     fail "F13 (newer list seen, then store unreadable): expected the pool to stay closed! rc=$rc out=$out_f13"
   fi
+  #      The next attempt still knows it, also when it can't read the store at all; then the printed step finishes.
+  : > "$stub/u/log"
+  rc=0; out_f13b="$(run_u op-f13b upgrade TARGET_IMAGE="$F_NEW" STUB_UNEXP_LATE=1 STUB_UNEXP_NB=some STUB_POST_INDEX_FAIL=1 GO_BACK_LIST_WAIT=1 2>&1)" || rc=$?
+  if [ "$rc" -eq 0 ] || ! grep -q "store: unreadable, needed: 6); not opening" <<<"$out_f13b" || ! f_closed || ! grep -q '^FLOW_SEQ=6$' "$stub/u/state/move-desktop.env"; then
+    fail "F13 (second attempt, store unreadable): expected the pool to stay closed! rc=$rc out=$out_f13b"
+  fi
+  out_f13c="$(run_u op-f13c upgrade TARGET_IMAGE="$F_NEW" STUB_FLOW_SEQ=6 STUB_POST_INDEX_JSON="$f_idx6" 2>&1)" || fail "F13 (printed step) failed: $out_f13c"
+  grep -q '^POOL_MOVE_DONE action=upgrade ' <<<"$out_f13c" || fail "F13 printed step missing POOL_MOVE_DONE: $out_f13c"
   # F14: a reset whose closing can't be confirmed names its next step, on the server as well.
   f_reset
   rc=0; out_f14="$(run_u op-f14 reset_empty TARGET_IMAGE="$F_NEW" STUB_READBACK_FAIL=1 2>&1)" || rc=$?
@@ -4456,7 +4485,7 @@ print(json.dumps({"schema":"tamma.signed-flow-index.v1","payload":base64.urlsafe
   rm -f "$stub/u/state/f17.ends" "$stub/u/state/flows-desktop-m.json"
   [ "$f17" = "$(printf '1\nrehearsal-ok\nproduction-refused')" ] || fail "F17: got: $f17"
   rm -f "$stub/u/mf_fail.count" "$stub/u/mf_behind.count" "$stub/u/f10.out" "$stub/u/f16.keep" "$stub/u/post_index_read" "$stub/u/state/move-desktop.env"
-  echo "PASS group: current list and next steps (F1-F17)"
+  echo "PASS group: current list and next steps (F1-F18)"
   rm -f "$stub/u/state/flows-desktop-"* "$stub/u/state/elsa-desktop-"*
 
   rm -f "$stub/u/state/move-desktop.env" "$stub/u/state/done-desktop.env" "$stub/u/state/pin-desktop.env" "$stub/u/cell_state."* "$stub/u/running_img."*

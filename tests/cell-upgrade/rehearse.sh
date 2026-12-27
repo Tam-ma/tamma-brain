@@ -1518,18 +1518,20 @@ section_done "3d1. Refusal 4a (cell restarted during move refused before new cel
 # C-4 rehearsal check: plant a flow version (engine28-notes, requires >=28) that only the new
 # engine can load, enabled AFTER preflight (while the pool is closed at after_stop) so the
 # forecast could not see it. Resuming the upgrade MUST refuse (post_move_flows_changed) and
-# keep the pool CLOSED; restoring the index and running restore brings the pool back cleanly.
+# keep the pool CLOSED; the printed step (publish a corrected, higher list, then restore) brings the pool back.
 kill_pg_at "after_stop" "rehearsal-c4-planted" upgrade "$NEW_TAG"
 : > "${CELL_CONTRACT_STORE_DIR}/.block-saas"
-cp "${CELL_CONTRACT_STORE_DIR}/${FLOWS_CHANNEL}/index.json" "${WORK_DIR}/index.before-c4.json"
 cp "${CELL_CONTRACT_STORE_DIR}/next/5/${FLOWS_CHANNEL}/index.json" \
   "${CELL_CONTRACT_STORE_DIR}/${FLOWS_CHANNEL}/index.json"
 rc=0; c4_out="$(run_wrapper "rehearsal-c4-planted" upgrade "$NEW_TAG" 0 2>&1)" || rc=$?
-cp "${WORK_DIR}/index.before-c4.json" "${CELL_CONTRACT_STORE_DIR}/${FLOWS_CHANNEL}/index.json"
+cp "${CELL_CONTRACT_STORE_DIR}/next/6/${FLOWS_CHANNEL}/index.json" \
+  "${CELL_CONTRACT_STORE_DIR}/${FLOWS_CHANNEL}/index.json"
 rm -f "${CELL_CONTRACT_STORE_DIR}/.block-saas"
 if [ "$rc" -eq 0 ] || ! grep -q "post_move_flows_changed" <<<"$c4_out"; then
   echo "::error::C-4 planted newly-startable version was not refused by post-move check (rc=${rc})" >&2; exit 1
 fi
+grep -q '^- Next step: publish a flow list with a higher number .*pool_upgrade_action=restore, .*pool_upgrade_restore_move_id=rehearsal-c4-planted$' <<<"$c4_out" \
+  || { echo "::error::C-4 planted flow: the printed step does not name the corrected list and the restore" >&2; exit 1; }
 assert_desktop_offline "refused planted flow"
 c4_rest="$(RESTORE_MOVE_ID="rehearsal-c4-planted" run_wrapper "rehearsal-c4-restore" restore "" 0 2>&1)"
 grep -q "^POOL_MOVE_DONE action=restore pool=desktop tag=${OLD_TAG}$" <<<"$c4_rest" \
@@ -1585,9 +1587,9 @@ fi
 if [ "$REHEARSAL_PART" = "all" ] || [ "$REHEARSAL_PART" = "part2" ]; then
 if [ "$REHEARSAL_PART" = "part2" ]; then
   snapshot_pool_state desktop "${WORK_DIR}/ref-1a.before"
-  # State part 1 leaves: flow list 4, one earlier Desktop move that was restored (its real
+  # State part 1 leaves: flow list 6 (the same flows as list 4), one earlier Desktop move that was restored (its real
   # backup is still there) with the restored runs checked and finished, and SaaS on NEW with its pin.
-  publish_flow_list 4
+  publish_flow_list 6
   OP_PRE_REST="rehearsal-upg-pre-rest"
   kill_pg_at "after_one_started" "$OP_PRE_REST" upgrade "$NEW_TAG"
   prep_rest="$(RESTORE_MOVE_ID="$OP_PRE_REST" run_wrapper "rehearsal-rest-1" restore "" 0 2>&1)"
@@ -1722,10 +1724,17 @@ snapshot_pool_state desktop "${WORK_DIR}/ref-5-uprop.after"
 assert_pool_state_unchanged "refusal-5 (restore while an upgrade reopens)" "${WORK_DIR}/ref-5-uprop.before" "${WORK_DIR}/ref-5-uprop.after"
 record_refusal "5_upgrade_reopening" "reopening_locked"
 # Round 6 Point 2: desktop killed after 1 cell registered -> saas MUST refuse!
+snapshot_pool_state desktop "${WORK_DIR}/ref-other-unf.desktop.before"
+snapshot_pool_state saas "${WORK_DIR}/ref-other-unf.saas.before"
 rc=0; saas_early="$(MOVE_POOL=saas run_wrapper "rehearsal-saas-early" upgrade "$NEW_TAG" 0 2>&1)" || rc=$?
-if [ "$rc" -eq 0 ] || ! grep -q "was not closed" <<<"$saas_early"; then
-  echo "::error::saas move started while desktop was unfinished (1 cell registered)!" >&2; exit 1
+if [ "$rc" -eq 0 ] || ! grep -q "(other_pool_unfinished)" <<<"$saas_early"; then
+  echo "::error::saas move was not refused with other_pool_unfinished while desktop was unfinished (1 cell registered)!" >&2; exit 1
 fi
+snapshot_pool_state desktop "${WORK_DIR}/ref-other-unf.desktop.after"
+snapshot_pool_state saas "${WORK_DIR}/ref-other-unf.saas.after"
+assert_pool_state_unchanged "other pool unfinished (desktop)" "${WORK_DIR}/ref-other-unf.desktop.before" "${WORK_DIR}/ref-other-unf.desktop.after"
+assert_pool_state_unchanged "other pool unfinished (saas)" "${WORK_DIR}/ref-other-unf.saas.before" "${WORK_DIR}/ref-other-unf.saas.after"
+record_refusal "other_unfinished" "other_pool_unfinished"
 section_done "4d2. kill after_one_registered on desktop: restore refused (reopening_locked) & saas refused"
 
 kill_pg_at "before_final_line" "$OP_UPG" upgrade "$NEW_TAG"
@@ -1839,9 +1848,9 @@ section_done "4f. closed-pool hold: requests sent before reopen were held and re
 #         With hold-notes control runs proving both sweeps really ran on 7b9904a: all three
 #         engine-28 runs must stay open & visible, return 409 needs_newer_cell on /continue,
 #         and be cancellable by a person.
-cp "${CELL_CONTRACT_STORE_DIR}/next/5/${FLOWS_CHANNEL}/index.json" \
+cp "${CELL_CONTRACT_STORE_DIR}/next/7/${FLOWS_CHANNEL}/index.json" \
   "${CELL_CONTRACT_STORE_DIR}/${FLOWS_CHANNEL}/index.json"
-wait_pool_flow_seq desktop 5
+wait_pool_flow_seq desktop 7
 python3 tests/cell-upgrade/driver.py seed-engine28 "$GATEWAY_URL" "$KEY_DIR" "$RUNS_JSON"
 e28_dump="${WORK_DIR}/e28-db.pgdump"
 dc exec -T elsa-desktop-db pg_dump -U elsa -d elsa -Fc > "$e28_dump"
@@ -2082,12 +2091,12 @@ fi
 
 if [ "$REHEARSAL_PART" = "all" ] || [ "$REHEARSAL_PART" = "part3" ]; then
 if [ "$REHEARSAL_PART" = "part3" ]; then
-  # State parts 1 and 2 leave: SaaS moved first, then Desktop, then flow list 5.
-  publish_flow_list 4
+  # State parts 1 and 2 leave: SaaS moved first, then Desktop, then flow list 7.
+  publish_flow_list 6
   prepare_move_to_new saas "rehearsal-saas-first-upg"
   prepare_move_to_new desktop "rehearsal-upg-1"
-  publish_flow_list 5
-  section_done "prepared part 3: SaaS and Desktop on ${NEW_TAG}, flow list 5 loaded"
+  publish_flow_list 7
+  section_done "prepared part 3: SaaS and Desktop on ${NEW_TAG}, flow list 7 loaded"
 fi
 # 6. Clean uninterrupted Desktop upgrade timing & unfinished-move restore timing (10s drain).
 desk_upg_out="$(run_wrapper "rehearsal-time-desk-upg" upgrade "$NEW_TAG" 0 2>&1)"
@@ -2105,15 +2114,22 @@ for c in saas-cell-1 saas-cell-2; do
   printf 'header = "Authorization: Bearer %s"\n' "$ADMIN_TOK" \
     | curl -fsS -K - -X POST "${GATEWAY_URL}/v1/admin/cells/offline" -H 'content-type: application/json' --data-binary "{\"cell_id\":\"${c}\"}" >/dev/null
 done
+snapshot_pool_state desktop "${WORK_DIR}/ref-other-closed.desktop.before"
+snapshot_pool_state saas "${WORK_DIR}/ref-other-closed.saas.before"
 rc=0; other_out="$(run_wrapper "rehearsal-other-closed" upgrade "$NEW_TAG" 0 2>&1)" || rc=$?
+snapshot_pool_state desktop "${WORK_DIR}/ref-other-closed.desktop.after"
+snapshot_pool_state saas "${WORK_DIR}/ref-other-closed.saas.after"
 for c in saas-cell-1 saas-cell-2; do
   printf 'header = "Authorization: Bearer %s"\n' "$ADMIN_TOK" \
     | curl -fsS -K - -X POST "${GATEWAY_URL}/v1/admin/cells/register" -H 'content-type: application/json' \
         --data-binary "{\"cell_id\":\"${c}\",\"pool\":\"saas\",\"base_url\":\"http://${c}:8080\",\"region\":\"\",\"weight\":100,\"max_tenants\":0}" >/dev/null
 done
-if [ "$rc" -eq 0 ] || ! grep -q "was not closed" <<<"$other_out"; then
-  echo "::error::did not refuse closing desktop while saas was closed" >&2; exit 1
+if [ "$rc" -eq 0 ] || ! grep -q "(preflight_gateway)" <<<"$other_out"; then
+  echo "::error::did not refuse closing desktop with preflight_gateway while saas was closed" >&2; exit 1
 fi
+assert_pool_state_unchanged "other pool closed (desktop)" "${WORK_DIR}/ref-other-closed.desktop.before" "${WORK_DIR}/ref-other-closed.desktop.after"
+assert_pool_state_unchanged "other pool closed (saas)" "${WORK_DIR}/ref-other-closed.saas.before" "${WORK_DIR}/ref-other-closed.saas.after"
+record_refusal "other_closed" "preflight_gateway"
 
 # Point 4: fresh move with a stopped cell MUST be refused at preflight before closing anything.
 dc stop -t 10 desktop-cell-1 >/dev/null

@@ -29,6 +29,8 @@ CASES: dict[str, tuple[str, str, str]] = {
     "5_upgrade_reopening": ("part2", "reopening_locked", "yes"),
     "5_post_open": ("part1", "restore_no_unfinished_move", "yes"),
     "5_blocked_store": ("part1", "restore_flows_stale", "closed"),
+    "other_unfinished": ("part2", "other_pool_unfinished", "yes"),
+    "other_closed": ("part3", "preflight_gateway", "yes"),
     "start_list": ("part1", "newly_startable_flows", "yes"),
 }
 SECTIONS = (

@@ -436,7 +436,7 @@ fail_stop() {
   # These say what went wrong; what to do next depends on how far the move came.
   case "$1" in
     close_pool|stop_cells|verify_stopped|still_running|stop_inspect|db_sessions_active|backup|backup_space|backup_verify|db_drop|db_create|db_verify|restore_load \
-    |target_config|target_image_changed|update_env|write_move_file|start_cells|health_check|restore_flows_stale|post_move_index_unreadable|write_pin|pre_reopen_health \
+    |target_config|target_image_changed|update_env|write_move_file|start_cells|health_check|restore_flows_stale|write_pin|pre_reopen_health \
     |reopen|post_reopen_health|finish_move) NEXT_BY_STATE=1 ;;
   esac
   echo "::error title=Pool ${POOL} ${ACTION} failed ($1)::$2" >&2
@@ -490,27 +490,31 @@ confirm_pool_stopped() { inspect_pool_stopped; }
 
 # Before the old cells open again: both hold the list the store has now. If the store can't be read
 # at all, the list they had when the pool closed is enough: they would have kept it without this move too.
+# FLOW_SEQ in the move file rises with every newer list that is seen, so a later attempt still knows it.
 old_cells_hold_current_list() {
-  local deadline=$(( SECONDS + GO_BACK_LIST_WAIT )) f1="" f2="" want="" seen="" s1="" s2=""
+  local deadline=$(( SECONDS + GO_BACK_LIST_WAIT )) f1="" f2="" want="" s1="" s2=""
   if [ -z "${FLOW_CHANNEL:-}" ] || [[ ! "${FLOW_SEQ:-}" =~ ^[0-9]+$ ]]; then return 0; fi
   if [ -z "${DB_CID:-}" ]; then DB_CID="$(single_running_cid "$DB_SVC" || true)"; fi
   while :; do
     f1="$(read_cell_flows "$CELL1" || true)"; f2="$(read_cell_flows "$CELL2" || true)"
     want=""
     if fetch_flow_index "$FLOW_CHANNEL" "post" >/dev/null; then want="$(flow_index_seq || true)"; fi
-    if [ -n "$want" ]; then
-      seen="$want"
+    if [ -n "$want" ] && [ "$want" -gt "$FLOW_SEQ" ]; then
+      FLOW_SEQ="$want"
+      write_move_file_raw || return 1
+    fi
+    if [ -n "$want" ] && [ "$want" -ge "$FLOW_SEQ" ]; then
       if [ "$f1" = "${FLOW_CHANNEL} ${want}" ] && [ "$f2" = "${FLOW_CHANNEL} ${want}" ]; then return 0; fi
     fi
     if [ "$SECONDS" -ge "$deadline" ]; then break; fi
     sleep 2
   done
   s1="${f1#"${FLOW_CHANNEL} "}"; s2="${f2#"${FLOW_CHANNEL} "}"
-  if [ -z "$seen" ] && [[ "$s1" =~ ^[0-9]+$ ]] && [[ "$s2" =~ ^[0-9]+$ ]] && [ "$s1" -ge "$FLOW_SEQ" ] && [ "$s2" -ge "$FLOW_SEQ" ]; then
+  if [ -z "$want" ] && [[ "$s1" =~ ^[0-9]+$ ]] && [[ "$s2" =~ ^[0-9]+$ ]] && [ "$s1" -ge "$FLOW_SEQ" ] && [ "$s2" -ge "$FLOW_SEQ" ]; then
     echo "::warning title=Flow list not checked::The flow store could not be read; ${POOL} opens again with the list it had before the move (seq ${s1}/${s2})." >&2 || true
     return 0
   fi
-  echo "The old ${POOL} cells do not hold the current flow list (${CELL1}: ${f1:-unreadable}, ${CELL2}: ${f2:-unreadable}, store: ${seen:-unreadable}); not opening." >&2 || true
+  echo "The old ${POOL} cells do not hold the current flow list (${CELL1}: ${f1:-unreadable}, ${CELL2}: ${f2:-unreadable}, store: ${want:-unreadable}, needed: ${FLOW_SEQ}); not opening." >&2 || true
   return 1
 }
 
@@ -1594,6 +1598,7 @@ set_next_step() {
     fi
   elif [ "$MOVE_ACTION" = "upgrade" ] && [ -z "$PHASE" ] && [ "$CELLS_STARTED" != "no" ]; then
     NEXT_STEP="Next step: ${wf} ${restore_args}"
+    IF_AGAIN="If it stops with unclean_stop: look at the log of the named cell, then repeat it with pool_upgrade_accept_unclean_stop=true"
   elif [ -z "$PHASE" ]; then
     NEXT_STEP="Next step: repeat the ${MOVE_ACTION}: ${wf} ${same_args}"
   else
@@ -1624,13 +1629,35 @@ fail_post_move_manifest_unreadable() {
   fail_post_move "post_move_manifest_unreadable" "Could not read post-move manifest from $1 within ${MANIFEST_TIMEOUT}s." "$1"
 }
 
-# The cells answer, but not with the current list: starting them again makes them read it.
-fail_post_move_flows_behind() {
+# The step while the store or the cells' reading of it is the problem: starting the cells again makes them read it.
+set_store_step() {
   set_next_step
   if [ "$MOVE_ACTION" = "upgrade" ] && [ -z "$PHASE" ]; then
     IF_AGAIN="If it stops here again: go back. ${NEXT_STEP#Next step: }"
     NEXT_STEP="Next step: make sure the flow store can be reached, then repeat the upgrade (both cells are started again): run workflow \"Deploy Hetzner Docker Compose\" (.github/workflows/deploy-hetzner.yml) with pool_upgrade_action=upgrade, pool_upgrade_pool=${POOL}, pool_upgrade_image_tag=$(tag_of_image "${NEW_IMAGE:-}")"
   fi
+}
+
+fail_post_move_index_unreadable() {
+  set_store_step
+  fail_post_move "post_move_index_unreadable" "Could not read the current flow list after ${MOVE_ACTION} for ${POOL}${1:+ ($1)}."
+}
+
+# The loaded flows differ from before the move. If a list was published meanwhile, it must be corrected
+# first: the old cells would be refused with it as well.
+fail_post_move_flows_changed() {
+  local snap_seq="" now_seq=""
+  set_next_step
+  snap_seq="$(run_bounded "$CMD_TIMEOUT" python3 -c 'import json,sys; print(json.load(open(sys.argv[1],encoding="utf-8"))["seq"])' "$1" 2>/dev/null || true)"
+  now_seq="$(flow_index_seq || true)"
+  if [ -z "$snap_seq" ] || [ "$snap_seq" != "$now_seq" ]; then
+    NEXT_STEP="Next step: publish a flow list with a higher number and the same flows switched on as before the move (list ${snap_seq:-unknown}), then ${NEXT_STEP#Next step: }"
+  fi
+  fail_post_move "post_move_flows_changed" "Loaded flows on ${POOL} after ${MOVE_ACTION} differ from the pre-move snapshot ($2)."
+}
+
+fail_post_move_flows_behind() {
+  set_store_step
   fail_post_move "post_move_flows_behind" "The ${POOL} cells did not take over the current flow list within ${MANIFEST_TIMEOUT}s ($1)."
 }
 
@@ -1767,7 +1794,7 @@ verify_post_move_flows() {
     if ! within_deadline "$deadline" fetch_flow_index "$eff_ch" "post"; then
       # Out of time during a repeated round: the cause is the one already seen, not the store.
       if [ -n "$behind" ] && [ "$SECONDS" -ge "$deadline" ]; then fail_post_move_flows_behind "$behind"; fi
-      fail_stop "post_move_index_unreadable" "Could not read current flow index after ${MOVE_ACTION} for ${POOL}; pool remains CLOSED. Fix the flow store and repeat ${MOVE_ACTION}."
+      fail_post_move_index_unreadable
     fi
     rc=0
     compare_post_move_flows "$snap_file" "$m1_raw" "$m2_raw" "$eff_ch" || rc=$?
@@ -1782,26 +1809,31 @@ verify_post_move_flows() {
     if [ "$rc" -ne 13 ]; then break; fi
     behind="$out"
     if [ $((deadline - SECONDS)) -le "$MANIFEST_RETRY_INTERVAL" ]; then fail_post_move_flows_behind "$behind"; fi
-    sleep "$MANIFEST_RETRY_INTERVAL"
+    # The cells' short health answer shows when they have the list; only then the long manifests again.
+    seq="$(flow_index_seq || true)"
+    while :; do
+      sleep "$MANIFEST_RETRY_INTERVAL"
+      if [ $((deadline - SECONDS)) -le "$MANIFEST_RETRY_INTERVAL" ]; then fail_post_move_flows_behind "$behind"; fi
+      h1="$(within_deadline "$deadline" read_cell_flows "$CELL1" || true)"
+      h2="$(within_deadline "$deadline" read_cell_flows "$CELL2" || true)"
+      if [ -n "$h1" ] && [ "$h1" = "$h2" ] && [[ "${h1##* }" =~ ^[0-9]+$ ]] && [ "${h1##* }" -ge "${seq:-0}" ]; then break; fi
+    done
   done
   VERIFIED_LIST="${eff_ch} ${seq}"
   if [ "$rc" -eq 12 ]; then
-    fail_stop "post_move_index_unreadable" "Could not parse current flow index after ${MOVE_ACTION} for ${POOL} (${out}); pool remains CLOSED. Fix the flow store and repeat ${MOVE_ACTION}."
+    fail_post_move_index_unreadable "$out"
   elif [ "$rc" -ne 0 ]; then
-    if [ "$MOVE_ACTION" = "upgrade" ] && [ -z "$PHASE" ]; then
-      fail_stop "post_move_flows_changed" "Loaded flows on ${POOL} after ${MOVE_ACTION} differ from pre-move snapshot (${out}); pool remains CLOSED. Run restore (pool_upgrade_restore_move_id=${MOVE_ID}) or upgrade with a fixed tag."
-    fi
-    set_next_step
-    fail_stop "post_move_flows_changed" "Loaded flows on ${POOL} after ${MOVE_ACTION} differ from pre-move snapshot (${out}); pool remains CLOSED. Correct the flow list in the store first. ${NEXT_STEP}${IF_AGAIN:+ | ${IF_AGAIN}}"
+    fail_post_move_flows_changed "$snap_file" "$out"
   fi
 }
 
 # Right before opening: the store still has the list that was compared, and both cells hold it.
 list_still_current() {
   local seq=""
-  fetch_flow_index "${VERIFIED_LIST% *}" "post" >/dev/null || return 1
+  within_deadline "$LIST_END" fetch_flow_index "${VERIFIED_LIST% *}" "post" >/dev/null || return 1
   seq="$(flow_index_seq)" || return 1
-  [ "${VERIFIED_LIST##* }" = "$seq" ] && [ "$(read_cell_flows "$CELL1" || true)" = "$VERIFIED_LIST" ] && [ "$(read_cell_flows "$CELL2" || true)" = "$VERIFIED_LIST" ]
+  [ "${VERIFIED_LIST##* }" = "$seq" ] && [ "$(within_deadline "$LIST_END" read_cell_flows "$CELL1" || true)" = "$VERIFIED_LIST" ] \
+    && [ "$(within_deadline "$LIST_END" read_cell_flows "$CELL2" || true)" = "$VERIFIED_LIST" ]
 }
 
 image_id() { run_bounded "$CMD_TIMEOUT" docker image inspect --format '{{.Id}}' "$1" 2>>"$DETAIL_LOG" || true; }
@@ -2476,7 +2508,7 @@ if ! check_cell_live "$CELL1" || ! check_cell_live "$CELL2"; then
 fi
 # A list published since the comparison: compare again, so that what opens is what was checked.
 for recheck in 1 2 3 last; do
-  if within_deadline "$LIST_END" list_still_current; then break; fi
+  if list_still_current; then break; fi
   if [ "$recheck" = "last" ]; then fail_post_move_flows_behind "the list changed again and again"; fi
   echo ">>> [${POOL}] The flow list changed since the comparison, or could not be read; comparing again"
   verify_post_move_flows
