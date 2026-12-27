@@ -78,8 +78,7 @@ trap cleanup_invoke EXIT
 "$SSH_BIN" -p "$SSH_PORT" "${COMMON_SSH_OPTS[@]}" -o ConnectTimeout=15 "$TARGET" \
   "mkdir -p '${STAGE_DIR}' && chmod 700 '${STAGE_DIR}'" </dev/null
 SCRIPT_DIR="$(cd -P "$(dirname "$0")" && pwd -P)"
-for f in "${SCRIPT_DIR}/upgrade-cell-pool.sh" "${SCRIPT_DIR}/run-pool-move-remote.sh" deploy/docker-compose.cells.yml "${SCRIPT_DIR}/stuck-runs.sh" "${SCRIPT_DIR}/unexpected-runs.sh" "${SCRIPT_DIR}/paused-runs.sh"; do
-  if [ ! -f "$f" ] && [ -f "deploy/hetzner/$(basename "$f")" ]; then f="deploy/hetzner/$(basename "$f")"; fi
+for f in "${SCRIPT_DIR}/upgrade-cell-pool.sh" "${SCRIPT_DIR}/run-pool-move-remote.sh" deploy/docker-compose.cells.yml deploy/hetzner/stuck-runs.sh deploy/hetzner/unexpected-runs.sh "${SCRIPT_DIR}/paused-runs.sh"; do
   "$SCP_BIN" -P "$SSH_PORT" "${COMMON_SSH_OPTS[@]}" "$f" "${TARGET}:${STAGE_DIR}/$(basename "$f")"
 done
 

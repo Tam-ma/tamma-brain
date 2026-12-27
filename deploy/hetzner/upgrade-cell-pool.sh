@@ -1347,7 +1347,11 @@ if [ "$ACTION" != "restore" ]; then
     fi
   fi
   if [ "$floor_engine" -gt 0 ] && [ "$TARGET_ENGINE" -lt "$floor_engine" ]; then
-    fail_preflight "downgrade_engine_refused" "Refusing ${ACTION} of ${POOL} from engine ${floor_engine} to lower engine ${TARGET_ENGINE} (${TARGET_IMAGE}); use restore with its named backup while a move is still closed, or move to engine ${floor_engine} or newer."
+    if [ "$FRESH_MOVE" = "0" ] && [ -z "$PHASE" ] && [ -z "$DB_STATE" ] && [ -n "$BACKUP_FILE" ] && [ -n "$BACKUP_SHA256" ]; then
+      fail_preflight "downgrade_engine_refused" "Refusing ${ACTION} of ${POOL} from engine ${floor_engine} to lower engine ${TARGET_ENGINE} (${TARGET_IMAGE}); use restore (pool_upgrade_restore_move_id=${MOVE_ID}) while this move is still closed, or move to engine ${floor_engine} or newer."
+    else
+      fail_preflight "downgrade_engine_refused" "Refusing ${ACTION} of ${POOL} from engine ${floor_engine} to lower engine ${TARGET_ENGINE} (${TARGET_IMAGE}); fix forward with a target at engine ${floor_engine} or newer."
+    fi
   fi
 fi
 # Pull under the lock, so that no other deploy inspects what this tag names concurrently.

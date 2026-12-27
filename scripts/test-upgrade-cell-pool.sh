@@ -917,7 +917,7 @@ if [ "${1:-}" = "--engine-of" ]; then
   ref="${2:-}"
   tag="${ref##*:}"
   case "$tag" in
-    sha-6ddd6c0*|sha-c9dc5e4*) echo 25 ;;
+    sha-6ddd6c0*|sha-c9dc5e4*|sha-p3new1*) echo 25 ;;
     sha-7b9904a*) echo 27 ;;
     sha-e290001*|sha-e290002*) echo 29 ;;
     sha-b1be75c*|sha-deadbee*|sha-unlisted*) ;;
@@ -1402,7 +1402,7 @@ STUB
 
   # Point 1 tests through real run-pool-move-remote.sh:
   mkdir -p "$stub/u/stage-p1"
-  cp "$remote" "$upgrade" "$stub/u/stage-p1/"
+  cp "$remote" "$upgrade" "$stub/u/scripts/paused-runs.sh" "$stub/u/stage-p1/"
   run_remote_p1() {
     local op="$1" act="$2" tag="$3" rmid="$4"; shift 4
     printf 'test-admin-secret' | env PATH="$stub/u/bin:$PATH" STUB_DIR="$stub/u" STUB_LOG="$stub/u/log" \
@@ -2038,7 +2038,7 @@ print(p.pid)
     TARGET_IMAGE="ghcr.io/tam-ma/tamma-elsa:sha-next809" \
     TEST_KILL_AT=during_stop TEST_KILL_MARKER="$stub/u/r9.kill" \
     STUB_STOP_STARTED_MARKER="$stub/u/r9.stop" STUB_STOP_SLEEP=4 \
-    bash "$upgrade" upgrade "$stub/u/docker-compose.cells.yml" -- desktop)"
+    bash "$stub/u/scripts/upgrade-cell-pool.sh" upgrade "$stub/u/docker-compose.cells.yml" -- desktop)"
   for _ in $(seq 1 100); do [ -f "$stub/u/r9.kill" ] && [ -f "$stub/u/r9.stop" ] && break; sleep 0.1; done
   kill -9 -- "-${r9_pgid}" 2>/dev/null || true
   for _ in $(seq 1 50); do
@@ -2182,7 +2182,7 @@ print(p.pid)
     MIN_FREE_MIB=1 DRAIN_WAIT=0 WAIT_TIMEOUT=2 CLOSE_RETRY_WAIT=0 \
     TARGET_IMAGE="ghcr.io/tam-ma/tamma-elsa:sha-p4test" \
     STUB_OFFLINE_STARTED_MARKER="$stub/u/p4.off" STUB_OFFLINE_SLEEP=2 \
-    bash "$upgrade" upgrade "$stub/u/docker-compose.cells.yml" -- desktop)"
+    bash "$stub/u/scripts/upgrade-cell-pool.sh" upgrade "$stub/u/docker-compose.cells.yml" -- desktop)"
   for _ in $(seq 1 100); do [ -f "$stub/u/p4.off" ] && break; sleep 0.1; done
   kill -9 -- "-${p4_pgid}" 2>/dev/null || true
   for _ in $(seq 1 50); do
@@ -2295,7 +2295,7 @@ print(p.pid)
     STUCK_RUNS_SCRIPT="$stub/u/stuck-runs.sh" UNEXPECTED_RUNS_SCRIPT="$stub/u/unexpected-runs.sh" \
     MIN_FREE_MIB=1 DRAIN_WAIT=0 WAIT_TIMEOUT=2 CLOSE_RETRY_WAIT=0 RESTORE_MOVE_ID="op-p8-upg" \
     TEST_KILL_AT=during_load TEST_KILL_MARKER="$stub/u/p8.load" \
-    bash "$upgrade" restore "$stub/u/docker-compose.cells.yml" -- desktop)"
+    bash "$stub/u/scripts/upgrade-cell-pool.sh" restore "$stub/u/docker-compose.cells.yml" -- desktop)"
   for _ in $(seq 1 100); do [ -f "$stub/u/p8.load" ] && break; sleep 0.1; done
   kill -9 -- "-${p8_pgid}" 2>/dev/null || true
   for _ in $(seq 1 50); do
@@ -2329,7 +2329,7 @@ print(p.pid)
     MIN_FREE_MIB=1 DRAIN_WAIT=0 WAIT_TIMEOUT=2 CLOSE_RETRY_WAIT=0 \
     TARGET_IMAGE="ghcr.io/tam-ma/tamma-elsa:sha-q1new" \
     STUB_ATOMIC_WRITE_MARKER="$stub/u/q1.aw" STUB_ATOMIC_WRITE_SLEEP=2 \
-    bash "$upgrade" upgrade "$stub/u/docker-compose.cells.yml" -- desktop)"
+    bash "$stub/u/scripts/upgrade-cell-pool.sh" upgrade "$stub/u/docker-compose.cells.yml" -- desktop)"
   for _ in $(seq 1 100); do [ -f "$stub/u/q1.aw" ] && break; sleep 0.1; done
   [ -f "$stub/u/q1.aw" ] || fail "Q1/R11: atomic_write never reached the pre-replace writer marker"
   kill -9 -- "-${q1_pgid}" 2>/dev/null || true
@@ -3608,8 +3608,8 @@ FAKE
   rm -f "$stub/u/state/move-desktop.env" "$stub/u/state/done-desktop.env" "$stub/u/state/pin-desktop.env" "$stub/u/cell_state."* "$stub/u/running_img."*
   printf 'TAMMA_ELSA_DESKTOP_IMAGE=ghcr.io/tam-ma/tamma-elsa:sha-7b9904a\n' > "$stub/u/.env"
   echo "active" > "$stub/u/status.desktop-cell-1"; echo "active" > "$stub/u/status.desktop-cell-2"
-  rc=0; run_u op-m12-start29 upgrade TARGET_IMAGE="ghcr.io/tam-ma/tamma-elsa:sha-e290001" TEST_KILL_AT=after_one_started >/dev/null 2>&1 || rc=$?
-  [ "$rc" -ne 0 ] || fail "M12f: expected stop at after_one_started"
+  rc=0; run_u op-m12-start29 upgrade TARGET_IMAGE="ghcr.io/tam-ma/tamma-elsa:sha-e290001" STUB_UNHEALTHY=1 >/dev/null 2>&1 || rc=$?
+  [ "$rc" -ne 0 ] || fail "M12f: expected stop after starting engine 29 cells"
   # Trying to upgrade back to 27 during unfinished move where 29 started -> refused!
   rc=0; out_12f_ref="$(run_u op-m12-ref27 upgrade TARGET_IMAGE="ghcr.io/tam-ma/tamma-elsa:sha-7b9904a" 2>&1)" || rc=$?
   if [ "$rc" -eq 0 ] || ! grep -q "downgrade_engine_refused" <<<"$out_12f_ref"; then
