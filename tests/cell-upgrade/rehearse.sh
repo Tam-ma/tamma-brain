@@ -133,8 +133,7 @@ if [ -n "\${REHEARSAL_HOLD_KIND:-}" ] && [ -n "\${REHEARSAL_HOLD_RELEASE:-}" ]; 
       if [[ " \$* " == *" exec "*" pg_restore "*" -d elsa "* ]] && [ ! -f "\${REHEARSAL_HOLD_RELEASE}" ]; then hold=1; fi ;;
     backup_dump)
       # REHEARSAL_HOLD_IF_FILE: hold only once that file is there (the move's own backup, not the trial one).
-      if [[ " \$* " == *" exec "*" pg_dump "* ]] && [ ! -f "\${REHEARSAL_HOLD_RELEASE}" ] \\
-        && { [ -z "\${REHEARSAL_HOLD_IF_FILE:-}" ] || [ -f "\${REHEARSAL_HOLD_IF_FILE}" ]; }; then hold=1; fi ;;
+      if [[ " \$* " == *" exec "*" pg_dump "* ]] && [ ! -f "\${REHEARSAL_HOLD_RELEASE}" ] && { [ -z "\${REHEARSAL_HOLD_IF_FILE:-}" ] || [ -f "\${REHEARSAL_HOLD_IF_FILE}" ]; }; then hold=1; fi ;;
   esac
   if [ "\$hold" -eq 1 ]; then
     if [ -n "\${REHEARSAL_HOLD_STARTED:-}" ]; then : > "\${REHEARSAL_HOLD_STARTED}"; fi
