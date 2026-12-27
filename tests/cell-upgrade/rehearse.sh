@@ -1039,24 +1039,64 @@ snapshot_pool_state desktop "${WORK_DIR}/ref-3.after"
 assert_pool_state_unchanged "refusal-3 (unlisted sha-b1be75c)" "${WORK_DIR}/ref-3.before" "${WORK_DIR}/ref-3.after"
 record_refusal "3" "unlisted_target_engine"
 
-# Refusal 4b: real container of NEW_IMAGE with desktop-cell-2 compose labels running `sleep 120`
-# (carries the other image only; does not run a server or connect to Postgres).
-mixed_cid="$(docker run -d --name "${PROJ}-mixed-probe" \
+# Refusal 4b (both variants: desktop-cell-2 and desktop-cell-1):
+# Use a Compose override so Compose itself owns the container carrying NEW_IMAGE with
+# `sleep 300` (no server running, never touches Postgres). Verify Compose lists exact 1
+# container with NEW_IMAGE, then require preflight_old_image_mismatch and unchanged state.
+for mixed_svc in desktop-cell-2 desktop-cell-1; do
+  mixed_case="4b_${mixed_svc#desktop-}"
+  mixed_case="${mixed_case//-/_}"
+  mixed_ov="${WORK_DIR}/mixed-${mixed_svc}.yml"
+  cat > "$mixed_ov" <<YML
+services:
+  ${mixed_svc}:
+    image: ${NEW_IMAGE}
+    entrypoint: ["/bin/sh", "-c", "sleep 300"]
+    command: []
+    healthcheck:
+      disable: true
+    restart: "no"
+YML
+  docker compose -p "$PROJ" \
+    -f "${WORK_DIR}/docker-compose.cells.yml" \
+    -f "${REPO_ROOT}/tests/cell-upgrade/compose.yml" \
+    -f "${REPO_ROOT}/tests/cell-contract/flow-store.yml" \
+    -f "$mixed_ov" \
+    --profile shared-stores \
+    up --pull never -d --no-deps --force-recreate "$mixed_svc" >/dev/null
+  mixed_cids="$(dc ps -a -q "$mixed_svc")"
+  mixed_cnt="$(printf '%s\n' "$mixed_cids" | grep -c . || true)"
+  mixed_img="$(docker inspect --format '{{.Image}}' "$mixed_cids")"
+  if [ "$mixed_cnt" -ne 1 ] || [ "$mixed_img" != "$new_img_id" ]; then
+    echo "::error::Refusal ${mixed_case}: expected 1 Compose container for ${mixed_svc} on ${NEW_IMAGE}, got count=${mixed_cnt} img=${mixed_img}" >&2
+    exit 1
+  fi
+  snapshot_pool_state desktop "${WORK_DIR}/ref-${mixed_case}.before"
+  rc=0; ref4b_out="$(run_wrapper "rehearsal-ref-${mixed_case}" upgrade "$NEW_TAG" 0 2>&1)" || rc=$?
+  snapshot_pool_state desktop "${WORK_DIR}/ref-${mixed_case}.after"
+  if [ "$rc" -eq 0 ] || ! grep -q "preflight_old_image_mismatch" <<<"$ref4b_out"; then
+    echo "::error::Refusal ${mixed_case} (mixed cell images at start) did not return preflight_old_image_mismatch (rc=${rc}): ${ref4b_out}" >&2
+    exit 1
+  fi
+  echo ">>> [refusal-${mixed_case}] mixed cell images at start (${mixed_svc} carries ${NEW_TAG} only, no server running): rc=${rc} $(grep '::error' <<<"$ref4b_out" | head -n1)"
+  assert_pool_state_unchanged "refusal-${mixed_case} (${mixed_svc} on ${NEW_TAG})" "${WORK_DIR}/ref-${mixed_case}.before" "${WORK_DIR}/ref-${mixed_case}.after"
+  record_refusal "$mixed_case" "preflight_old_image_mismatch"
+  dc up --pull never -d --no-deps --force-recreate --wait --wait-timeout 180 "$mixed_svc" >/dev/null
+  wait_pool_flow_seq desktop 1
+done
+
+# Observation only (no pass/fail): whether a container created outside Compose with
+# project/service/oneoff labels is listed by `docker compose ps`.
+non_compose_cid="$(docker run -d --name "${PROJ}-non-compose-obs" \
   --label "com.docker.compose.project=${PROJ}" \
   --label "com.docker.compose.service=desktop-cell-2" \
   --label "com.docker.compose.oneoff=False" \
-  --entrypoint /bin/sh "$NEW_IMAGE" -c 'sleep 120')"
-snapshot_pool_state desktop "${WORK_DIR}/ref-4b.before"
-rc=0; ref4b_out="$(run_wrapper "rehearsal-ref-4b-mixed" upgrade "$NEW_TAG" 0 2>&1)" || rc=$?
-snapshot_pool_state desktop "${WORK_DIR}/ref-4b.after"
-docker stop -t 5 "$mixed_cid" >/dev/null 2>&1 || true
-docker rm -f "$mixed_cid" >/dev/null 2>&1 || true
-if [ "$rc" -eq 0 ] || ! grep -q "preflight_old_image" <<<"$ref4b_out"; then
-  echo "::error::Refusal 4b (mixed cell images at start) was not refused (rc=${rc}): ${ref4b_out}" >&2; exit 1
-fi
-echo ">>> [refusal-4b] mixed cell images at start (second container carries ${NEW_TAG} only, no server running): rc=${rc} $(grep '::error' <<<"$ref4b_out" | head -n1)"
-assert_pool_state_unchanged "refusal-4b (mixed cell images at start)" "${WORK_DIR}/ref-4b.before" "${WORK_DIR}/ref-4b.after"
-record_refusal "4b" "preflight_old_image_mismatch"
+  --entrypoint /bin/sh "$NEW_IMAGE" -c 'sleep 30')"
+obs_seen="no"
+if dc ps -a -q desktop-cell-2 | grep -q "^${non_compose_cid:0:12}"; then obs_seen="yes"; fi
+echo ">>> [observation] non-compose container with project/service labels visible to compose ps: ${obs_seen}"
+docker stop -t 2 "$non_compose_cid" >/dev/null 2>&1 || true
+docker rm -f "$non_compose_cid" >/dev/null 2>&1 || true
 
 # Refusal C (preflight): publish seq=2 with engine28-notes enabled on engine 27, verify preflight refuses,
 # then publish seq=3 with engine28-notes disabled again for the subsequent clean moves.
@@ -2074,7 +2114,7 @@ rm -f "$bk_key"
 section_done "9. backup/move lock coordination: move refused during backup, backup waited for move, both backups readable"
 
 # Final refusal summary & self-check: every refusal case must have run and kept state unchanged.
-for want_case in 1a 1b 2a_old 2a_engine 2b 3 4a 4b 5_empty 5_wrong 5_other_move 5_post_open 5_blocked_store start_list; do
+for want_case in 1a 1b 2a_old 2a_engine 2b 3 4a 4b_cell_2 4b_cell_1 5_empty 5_wrong 5_other_move 5_post_open 5_blocked_store start_list; do
   row="$(awk -F'\t' -v c="$want_case" '$1 == c { print; exit }' "$REFUSAL_SUMMARY_FILE")"
   if [ -z "$row" ]; then
     echo "::error::Refusal self-check failed: case '${want_case}' did not run" >&2
