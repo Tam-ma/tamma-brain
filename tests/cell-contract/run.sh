@@ -274,8 +274,7 @@ if grep -q 'EngineTemporaryErrorRetry = 27' "$engine_cs" \
   export CELL_CONTRACT_ENGINE_27=1
 fi
 # Engine >= 28 feature floor (moved in engine 29 / release/engine-29: #933, #934, #935, #938, #939): verify accepts_checks_absent /
-# checks_absent, desktop-debug settle_choices, automatic open-findings settle handover to the
-# person, stage-level action.outcome without declared action calls, and delivers_changes meaning
+# checks_absent, desktop-debug settle_choices, stage-level action.outcome without declared action calls, and delivers_changes meaning
 # landing code in the repository. real_cell_disputes runs them on the second index (real_engine28.rs).
 if grep -q 'RuleChecksAbsent = "verify checks_absent"' "$engine_cs" \
   && grep -q 'SettleChoices = "settle_choices"' "$dtos" \

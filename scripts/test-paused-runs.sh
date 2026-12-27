@@ -145,7 +145,7 @@ newer "the image for both pools" '1|0\n' 1 "TAMMA_ELSA_SAAS_IMAGE=\nTAMMA_ELSA_S
 [ -z "$(bash "$script" --engine-of "$image:sha-666bd48")" ] || fail "--engine-of must not keep superseded 666bd48"
 [ -z "$(bash "$script" --engine-of "$image:sha-b1be75c")" ] || fail "--engine-of must not list b1be75c"
 [ "$(bash "$script" --engine-of "$image:sha-a9aad36f6abba0a01efd943c667fa50d15798d24")" = "29" ] || fail "--engine-of missed the full commit of a9aad36"
-[ -z "$(bash "$script" --engine-of "$image:sha-a9aad360000000000000000000000000000000000")" ] || fail "--engine-of took another commit for a9aad36"
+[ -z "$(bash "$script" --engine-of "$image:sha-a9aad36000000000000000000000000000000000")" ] || fail "--engine-of took another commit for a9aad36"
 [ -z "$(bash "$script" --engine-of "$image:sha-deadbee")" ] || fail "--engine-of must not list unknown sha"
 newer "a full commit in the tag" '1|0\n' 1 "TAMMA_ELSA_SAAS_IMAGE=$image:sha-bb8d481e5946790b64e170b0e479a75145fe9fc2\n"
 newer "a run whose state is not one" '1|1\n' unknown "$live"

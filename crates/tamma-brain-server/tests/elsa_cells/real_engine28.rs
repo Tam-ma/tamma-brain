@@ -7,13 +7,10 @@
 //!   that ignores the field works unchanged.
 //! - #938: stage-level `action.outcome` is recorded (omitting `action_key`) on
 //!   `desktop-issue-cycle`/`sync` when the receipt reports `action_outcome`.
-//! - #935: `desktop-debug` with `settle_choices` advances from `settle`
-//!   without votes to `settle_orchestrator` -> `review_settle_person`, where an
-//!   automatic `accept` hands over to the person (same `wait_id`,
-//!   `person_only: true`) and a person's `accept` advances to `fix`; without
-//!   `settle_choices`, exhausting `settle` stays on `settle` with `step_failed`.
-//!   This shows the handover as an app sees it. It does not single out #933 (which of the choices
-//!   hand over): that rule is covered by the engine's own `AutomaticAnswersTests`.
+//! - #935: `desktop-debug` with `settle_choices` goes on from `settle` to
+//!   `settle_orchestrator`; without it, `settle` keeps today's `step_failed` wait.
+//!   The answers to that question are followed up to `fix`. The rules for the
+//!   single answers (#933) are covered by the engine's own tests.
 //! - #939: `delivers_changes` in `/v1/workflows/catalog` and `/v1/workflows/start`
 //!   is `true` for `desktop-issue-cycle`, `false` for `fix-and-check`, and
 //!   `false` for `read-notes` (reading flow with `git_read`/`forge_read`/`web_fetch`).
@@ -467,10 +464,9 @@ async fn walk_debug_to_settle(c: &Client<'_>, caps: &str) -> Cursor {
     cur
 }
 
-/// #935 (`settle_choices` on `desktop-debug`, with and without capability) and
-/// the handover (automatic `accept` on open-findings settle hands over to the person;
-/// person's `accept` is taken).
-pub(super) async fn settle_choices_and_person_handover_on_real_cells(c: &Client<'_>) {
+/// #935: `settle_choices` on `desktop-debug`, with and without the capability,
+/// and the answers to its question up to the next step.
+pub(super) async fn settle_choices_on_real_cells(c: &Client<'_>) {
     // Ensure the gateway declares settle_choices.
     assert_eq!(CAPABILITY_SETTLE_CHOICES, "settle_choices");
 
@@ -515,9 +511,7 @@ pub(super) async fn settle_choices_and_person_handover_on_real_cells(c: &Client<
         shown(&wait)
     );
 
-    // An automatic answer to accept open findings hands over to the person
-    // (same wait_id, and a subsequent automatic answer is refused with
-    // approval_requires_user; see AutomaticAnswers.cs:43-56).
+    // The question stays the same one after the first answer.
     let (kind, handed) = answered(
         c,
         &mut with_cap,
@@ -529,12 +523,12 @@ pub(super) async fn settle_choices_and_person_handover_on_real_cells(c: &Client<
     assert_eq!(
         kind,
         "await_human",
-        "{CHECK}: automatic accept on open findings must hand over to the person: {}",
+        "{CHECK}: first answer: {}",
         shown(&handed)
     );
     assert_eq!(
         handed["wait_id"], wait["wait_id"],
-        "{CHECK}: handover must keep the same wait_id"
+        "{CHECK}: first answer: wait_id"
     );
     let second_auto = answer_as(
         c,
@@ -547,17 +541,17 @@ pub(super) async fn settle_choices_and_person_handover_on_real_cells(c: &Client<
     assert_eq!(
         second_auto.status,
         StatusCode::BAD_REQUEST,
-        "{CHECK}: second automatic accept after handover must be refused: {}",
+        "{CHECK}: second answer: {}",
         shown(&second_auto.body)
     );
     assert_eq!(
         second_auto.body["message"].as_str(),
         Some("bad request: approval_requires_user"),
-        "{CHECK}: second automatic accept after handover must report approval_requires_user: {}",
+        "{CHECK}: second answer, message: {}",
         shown(&second_auto.body)
     );
 
-    // The person's answer IS taken and advances to fix.
+    // The third answer goes on to fix.
     let (kind, next_body) = answered(
         c,
         &mut with_cap,
@@ -569,7 +563,7 @@ pub(super) async fn settle_choices_and_person_handover_on_real_cells(c: &Client<
     assert_eq!(
         kind,
         "execute",
-        "{CHECK}: person's accept must advance run: {}",
+        "{CHECK}: third answer: {}",
         shown(&next_body)
     );
     assert_eq!(with_cap.stage, "fix");
@@ -601,9 +595,7 @@ pub(super) async fn settle_choices_and_person_handover_on_real_cells(c: &Client<
     assert_eq!(last_body["reason_code"].as_str(), Some("step_failed"));
     cancelled(c, CHECK, &without_cap).await;
 
-    eprintln!(
-        ">>> {CHECK}: engine 28 #935 (settle_choices on/off) and the handover (auto accept -> person accept) passed"
-    );
+    eprintln!(">>> {CHECK}: engine 28 #935 (settle_choices on/off) passed");
 }
 
 /// #939 (`delivers_changes` in catalog and start answer).

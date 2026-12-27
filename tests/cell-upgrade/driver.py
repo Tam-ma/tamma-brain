@@ -2167,8 +2167,8 @@ def _active_run_ids_and_cut(d: "Client") -> tuple[set[str], bool]:
         if isinstance(item, dict) and isinstance(item.get("run_id"), str)
     }
     more = body.get("more") is True
-    if more and len(body.get("runs", [])) < ACTIVE_PAGE:
-        raise AssertionError(f"/active says `more` with only {len(body.get('runs', []))} runs (a full answer has {ACTIVE_PAGE})")
+    if more and not len(ids) == len(body.get("runs", [])) == ACTIVE_PAGE:
+        raise AssertionError(f"/active says `more` with {len(body.get('runs', []))} rows, {len(ids)} different runs (want {ACTIVE_PAGE})")
     return ids, more
 
 

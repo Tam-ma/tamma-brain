@@ -956,15 +956,15 @@ kill_cell_unclean() {
 
 # Captures a pool's full observable state (containers & image IDs, .env, pin/move/done state files,
 # and DB table row counts + content digest) so refusal checks prove nothing changed.
-# claims=stored (only where the cells themselves were restarted): the claims digest covers the run,
-# its bookmark and its stored input. The lock counter goes to <out>.locks, because a starting cell
+# claims=stored (only where the cells themselves were restarted): the claims digest leaves out the
+# lock counter and its time. The lock counter goes to <out>.locks, because a starting cell
 # takes the lock of runs it looks at, and that counts up.
 snapshot_pool_state() {
   local pool="$1" out="$2" claims="${3:-full}"
   local db_svc="elsa-${pool}-db"
   local claim_row="md5(t::text)"
   if [ "$claims" = "stored" ]; then
-    claim_row="md5(jsonb_build_array(t.instance_id, t.claimed_bookmark_id, t.claimed_input_json)::text)"
+    claim_row="md5((to_jsonb(t) - 'generation' - 'updated_at')::text)"
     run_rehearsal_psql "$db_svc" -t -A \
       <<<'SELECT instance_id, generation FROM "Elsa"."tamma_brain_run_claims" ORDER BY instance_id COLLATE "C";' > "${out}.locks"
   fi
@@ -1283,9 +1283,10 @@ relay_desk_health="$(docker inspect --format '{{if .State.Health}}{{.State.Healt
 h_after="$(relay_probe flow-relay-desktop /health)"
 s_after="$(relay_probe flow-relay-desktop "/v1/lite/flow-store/${FLOWS_CHANNEL}/index.json")"
 rm -f "${CELL_CONTRACT_STORE_DIR}/.block-desktop"
+# The probe is not signed: a relay that serves the store again answers it with 401.
 s_unblocked="$(relay_probe flow-relay-desktop "/v1/lite/flow-store/${FLOWS_CHANNEL}/index.json")"
 if [ "$relay_desk_cid_after" != "$relay_desk_cid_before" ] || [ "$relay_desk_health" != "healthy" ] \
-   || ! grep -q ' 200 ' <<<"$h_after" || ! grep -q ' 503 ' <<<"$s_after" || ! grep -q ' 200 ' <<<"$s_unblocked"; then
+   || ! grep -q ' 200 ' <<<"$h_after" || ! grep -q ' 503 ' <<<"$s_after" || ! grep -q ' 401 ' <<<"$s_unblocked"; then
   echo "::error::flow-relay-desktop block check failed (cid_same=$([ "$relay_desk_cid_after" = "$relay_desk_cid_before" ] && echo yes || echo no) health=${relay_desk_health} h_after=${h_after} s_after=${s_after} s_unblocked=${s_unblocked})" >&2
   exit 1
 fi
@@ -1304,10 +1305,14 @@ python3 tests/cell-upgrade/driver.py check-pool-offline "$GATEWAY_URL" "$KEY_DIR
 record_refusal "5_blocked_store" "restore_flows_stale" "closed"
 
 kill_pg_at "after_one_registered" "$OP_REST" restore "" RESTORE_MOVE_ID="$OP_PRE_REST"
+snapshot_pool_state desktop "${WORK_DIR}/ref-5-reop.before"
 rc=0; reopen_out="$(run_wrapper "rehearsal-reopen-refuse" reset_empty "$NEW_TAG" 0 2>&1)" || rc=$?
 if [ "$rc" -eq 0 ] || ! grep -q "reopening_locked" <<<"$reopen_out"; then
   echo "::error::reset_empty was not refused with reopening_locked once phase=reopening was set (rc=${rc}): ${reopen_out}" >&2; exit 1
 fi
+snapshot_pool_state desktop "${WORK_DIR}/ref-5-reop.after"
+assert_pool_state_unchanged "refusal-5 (reset while a restore reopens)" "${WORK_DIR}/ref-5-reop.before" "${WORK_DIR}/ref-5-reop.after"
+record_refusal "5_reopening" "reopening_locked"
 dc stop -t 10 desktop-cell-2 >/dev/null
 rest_out="$(RUN_ATTEMPT=2 RESTORE_MOVE_ID="$OP_PRE_REST" run_wrapper "$OP_REST" restore "" 0 2>&1)"
 grep -q "^POOL_MOVE_DONE action=restore pool=desktop tag=${OLD_TAG}$" <<<"$rest_out" \

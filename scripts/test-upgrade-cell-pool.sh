@@ -517,6 +517,8 @@ STUB
 
 cat > "$stub/u/bin/docker" <<'STUB'
 #!/usr/bin/env bash
+# With STUB_SEQ_AFTER_PIN a new list is published right after the comparison (the pin is written then).
+if [ -n "${STUB_SEQ_AFTER_PIN:-}" ] && [ -f "$STUB_DIR/state/pin-desktop.env" ]; then export STUB_FLOW_SEQ="$STUB_SEQ_AFTER_PIN"; fi
 set -euo pipefail
 find_script_pid() {
   local p="$PPID" cmd=""
@@ -799,6 +801,7 @@ print(json.dumps({"schema": "tamma.signed-flow-index.v1", "payload": b64, "signa
           exit 0
         fi
         if grep -q "DROP DATABASE" <<<"$sql"; then printf 'db_drop\n' >> "$STUB_LOG"; fi
+        if [ "${STUB_DB_CREATE_FAILS:-0}" = "1" ] && grep -q "CREATE DATABASE" <<<"$sql"; then exit 1; fi
         if grep -q "pg_restore" <<<"$*"; then printf 'db_restore\n' >> "$STUB_LOG"; fi
         if grep -q "pg_database_size" <<<"$sql"; then echo "1048576"; fi
         exit 0 ;;
@@ -841,7 +844,9 @@ print(json.dumps({"schema": "tamma.signed-flow-index.v1", "payload": b64, "signa
         echo "exited false" > "$STUB_DIR/cell_state.desktop-cell-2"
         printf 'stop_ended\n' >> "$STUB_LOG"; exit 0 ;;
       up)
+        printf 'up_env %s\n' "${TAMMA_ELSA_DESKTOP_IMAGE-none}${TAMMA_ELSA_SAAS_IMAGE-none}${TAMMA_ELSA_SERVER_IMAGE-none}" >> "$STUB_LOG"
         if [ "${STUB_LIMIT_HIT:-}" = "up" ]; then exec sleep 60 9>&-; fi
+        if [ "${STUB_UP_FAILS:-0}" = "1" ]; then exit 1; fi
         if [[ "$*" == *--no-recreate* ]]; then
           if [ "${STUB_GOBACK_UP_FAILS:-0}" = "1" ]; then
             echo "exited false" > "$STUB_DIR/cell_state.desktop-cell-1"
@@ -4234,7 +4239,7 @@ STUB
   rm -f "$stub/u/mf_http.count" "$stub/u/mf_trace" "$stub/u/mf_fail.count"
   echo "PASS group: Manifest retries (M-retry-1..9)"
 
-  # F1-F6: the cells must hold the list the store has now; the printed next step fits the phase and works.
+  # F1-F12: the cells must hold the list the store has now; the printed next step fits the phase and works.
   f_reset() {
     rm -f "$stub/u/state/move-desktop.env" "$stub/u/state/done-desktop.env" "$stub/u/state/pin-desktop.env" "$stub/u/state/flows-desktop-"* \
       "$stub/u/mf_fail.count" "$stub/u/mf_behind.count" "$stub/u/cell_state."* "$stub/u/running_img."*
@@ -4315,8 +4320,83 @@ print(json.dumps({"schema":"tamma.signed-flow-index.v1","payload":base64.urlsafe
     grep -q "^POOL_MOVE_DONE action=${f6_act} pool=desktop tag=${f6_tag}\$" <<<"$out_f6" || fail "F6 (${f6_way}) missing POOL_MOVE_DONE: $out_f6"
     if grep -q 'DROP DATABASE\|^db_drop\|^db_load' "$stub/u/log"; then fail "F6 (${f6_way}): the database was touched again"; fi
   done
-  rm -f "$stub/u/mf_fail.count" "$stub/u/mf_behind.count"
-  echo "PASS group: current list and next steps (F1-F6)"
+  # F7: going back by itself: the old cells open only with the store's list; a store that can't be read does not keep them closed.
+  f_reset
+  rc=0; out_f7="$(run_u op-f7 upgrade TARGET_IMAGE="$F_NEW" STUB_UNEXP_LATE=1 STUB_UNEXP_NB=some STUB_POST_INDEX_JSON="$f_idx6" GO_BACK_LIST_WAIT=1 2>&1)" || rc=$?
+  if [ "$rc" -eq 0 ] || ! grep -q "do not hold the current flow list" <<<"$out_f7" || ! f_closed || ! grep -q '^CELLS_STARTED=no$' "$stub/u/state/move-desktop.env" \
+     || ! grep -q '^- Next step: repeat the upgrade: .*pool_upgrade_action=upgrade, pool_upgrade_pool=desktop, pool_upgrade_image_tag=sha-e290001$' <<<"$out_f7"; then
+    fail "F7 (going back with an older list): expected the pool to stay closed and the upgrade as next step! rc=$rc out=$out_f7"
+  fi
+  : > "$stub/u/log"
+  out_f7b="$(run_u op-f7b upgrade TARGET_IMAGE="$F_NEW" STUB_FLOW_SEQ=6 STUB_POST_INDEX_JSON="$f_idx6" 2>&1)" || fail "F7 (printed step) failed: $out_f7b"
+  grep -q '^POOL_MOVE_DONE action=upgrade ' <<<"$out_f7b" || fail "F7 printed step missing POOL_MOVE_DONE: $out_f7b"
+  f_reset
+  rc=0; out_f7c="$(run_u op-f7c upgrade TARGET_IMAGE="$F_NEW" STUB_UNEXP_LATE=1 STUB_UNEXP_NB=some STUB_POST_INDEX_FAIL=1 GO_BACK_LIST_WAIT=1 2>&1)" || rc=$?
+  if [ "$rc" -eq 0 ] || ! grep -q "Flow list not checked" <<<"$out_f7c" || ! grep -q "is OPEN again on its old image" <<<"$out_f7c" || grep -q '^POOL_MOVE_SUMMARY_BEGIN$' <<<"$out_f7c"; then
+    fail "F7 (going back, store unreadable): expected the pool open again with a warning! rc=$rc out=$out_f7c"
+  fi
+  # F8: reset_empty compares the loaded flows too, also when it is repeated.
+  f_reset
+  f8_post="$(printf '{"manifest_version":1,"flow_store":{"channel":"production","seq":5},"flows":[{"flow_id":"hold-notes","version":"1.0.0","pools":["desktop"],"sha256":"%s"},{"flow_id":"local-notes","version":"1.0.0","pools":["desktop"],"sha256":"%s"}]}' "$(printf 'a%.0s' {1..64})" "$(printf 'b%.0s' {1..64})")"
+  for f8_try in 1 2; do
+    : > "$stub/u/log"
+    rc=0; out_f8="$(run_u "op-f8-${f8_try}" reset_empty TARGET_IMAGE="$F_NEW" STUB_POST_MANIFEST_JSON="$f8_post" 2>&1)" || rc=$?
+    if [ "$rc" -eq 0 ] || ! grep -q "post_move_flows_changed" <<<"$out_f8" || ! f_closed; then
+      fail "F8 (reset_empty, try ${f8_try}, a flow that was not loaded before): expected post_move_flows_changed with pool closed! rc=$rc out=$out_f8"
+    fi
+  done
+  # F9: a list published after the comparison is compared as well; cells that lag behind it keep the pool closed.
+  f_reset
+  out_f9="$(run_u op-f9 upgrade TARGET_IMAGE="$F_NEW" STUB_SEQ_AFTER_PIN=6 2>&1)" || fail "F9 (new list, taken over) failed: $out_f9"
+  if ! grep -q "comparing again" <<<"$out_f9" || ! grep -q '^POOL_MOVE_DONE action=upgrade ' <<<"$out_f9"; then
+    fail "F9: expected a second comparison, then POOL_MOVE_DONE: $out_f9"
+  fi
+  f_reset
+  rc=0; out_f9b="$(run_u op-f9b upgrade TARGET_IMAGE="$F_NEW" STUB_SEQ_AFTER_PIN=6 STUB_FLOW_CELL2_SEQ=5 2>&1)" || rc=$?
+  if [ "$rc" -eq 0 ] || ! grep -q "post_move_flows_behind" <<<"$out_f9b" || ! f_closed; then
+    fail "F9 (cell 2 does not take the new list over): expected post_move_flows_behind with pool closed! rc=$rc out=$out_f9b"
+  fi
+  # F10: other failures of a closed pool name the one dispatch their state allows, and it works.
+  f_reset
+  rc=0; run_u op-f10 upgrade TARGET_IMAGE="$F_NEW" STUB_UNHEALTHY=1 >"$stub/u/f10.out" 2>&1 || rc=$?
+  if [ "$rc" -eq 0 ] || ! grep -q "(health_check)" "$stub/u/f10.out" || ! grep -q '^- Next step: .*pool_upgrade_action=restore, .*pool_upgrade_restore_move_id=op-f10$' "$stub/u/f10.out" || ! f_closed; then
+    fail "F10 (new cells not healthy): expected the restore as next step! rc=$rc out=$(cat "$stub/u/f10.out")"
+  fi
+  rc=0; run_u op-f10b restore RESTORE_MOVE_ID=op-f10 STUB_DB_CREATE_FAILS=1 >"$stub/u/f10.out" 2>&1 || rc=$?
+  if [ "$rc" -eq 0 ] || ! grep -q "(db_create)" "$stub/u/f10.out" || ! grep -q '^DB_STATE=restore$' "$stub/u/state/move-desktop.env" \
+     || ! grep -q '^- Next step: repeat the restore (its database work .*pool_upgrade_restore_move_id=op-f10$' "$stub/u/f10.out" || ! f_closed; then
+    fail "F10 (database not created): expected the same restore as next step! rc=$rc out=$(cat "$stub/u/f10.out")"
+  fi
+  rc=0; run_u op-f10c restore RESTORE_MOVE_ID=op-f10 STUB_HALF_REOPEN=1 >/dev/null 2>&1 || rc=$?
+  { [ "$rc" -ne 0 ] && grep -q '^PHASE=reopening$' "$stub/u/state/move-desktop.env"; } || fail "F10 setup: expected PHASE=reopening"
+  rc=0; run_u op-f10d restore RESTORE_MOVE_ID=op-f10 STUB_UP_FAILS=1 >"$stub/u/f10.out" 2>&1 || rc=$?
+  if [ "$rc" -eq 0 ] || ! grep -q "(start_cells)" "$stub/u/f10.out" || grep -q 'restore and reset_empty are refused' "$stub/u/f10.out" \
+     || ! grep -q '^- Next step: repeat the restore .*pool_upgrade_restore_move_id=op-f10$' "$stub/u/f10.out"; then
+    fail "F10 (start fails while a restore reopens): expected the same restore as next step! rc=$rc out=$(cat "$stub/u/f10.out")"
+  fi
+  : > "$stub/u/log"
+  out_f10e="$(run_u op-f10e restore RESTORE_MOVE_ID=op-f10 2>&1)" || fail "F10 (printed step) failed: $out_f10e"
+  grep -q '^POOL_MOVE_DONE action=restore pool=desktop tag=sha-7b9904a$' <<<"$out_f10e" || fail "F10 printed step missing POOL_MOVE_DONE: $out_f10e"
+  if grep -q '^db_drop' "$stub/u/log"; then fail "F10 (printed step): the database was touched again"; fi
+  # F11: an image in the environment does not reach Compose.
+  f_reset
+  out_f11="$(TAMMA_ELSA_DESKTOP_IMAGE=ghcr.io/tam-ma/tamma-elsa:sha-0000000 TAMMA_ELSA_SERVER_IMAGE=other run_u op-f11 upgrade TARGET_IMAGE="$F_NEW" 2>&1)" || fail "F11 failed: $out_f11"
+  if ! grep -q '^up_env nonenonenone$' "$stub/u/log" || grep '^up_env ' "$stub/u/log" | grep -qv '^up_env nonenonenone$'; then
+    fail "F11: Compose started the cells with an image from the environment: $(grep '^up_env ' "$stub/u/log")"
+  fi
+  # F12: a read that ends after the shared deadline does not count, and commands get only the time that is left.
+  f12="$(bash -c '
+    eval "$(sed -n "/^within_deadline()/,/^}/p;/^read_cell_manifest()/,/^}/p" "$1")"
+    CMD_TIMEOUT=30 MANIFEST_TRY_TIMEOUT=30 MANIFEST_TIMEOUT=120 MANIFEST_RETRY_INTERVAL=1 DETAIL_LOG=/dev/null DC=(true)
+    single_running_cid() { echo cid; }
+    run_bounded() { if [ "$2" = true ]; then sleep 3; fi; echo "{\"flows\":[],\"flow_store\":{}}"; }
+    show() { echo "limit=$CMD_TIMEOUT"; }
+    if read_cell_manifest c "$((SECONDS + 1))" >/dev/null; then echo late-taken; else echo late-refused; fi
+    within_deadline "$((SECONDS + 5))" show; echo "after=$CMD_TIMEOUT"
+    within_deadline "$SECONDS" show || echo expired' _ "$upgrade" 2>&1)"
+  [ "$f12" = "$(printf 'late-refused\nlimit=5\nafter=30\nexpired')" ] || fail "F12 (shared deadline): got: $f12"
+  rm -f "$stub/u/mf_fail.count" "$stub/u/mf_behind.count" "$stub/u/f10.out"
+  echo "PASS group: current list and next steps (F1-F12)"
   rm -f "$stub/u/state/flows-desktop-"* "$stub/u/state/elsa-desktop-"*
 
   rm -f "$stub/u/state/move-desktop.env" "$stub/u/state/done-desktop.env" "$stub/u/state/pin-desktop.env" "$stub/u/cell_state."* "$stub/u/running_img."*

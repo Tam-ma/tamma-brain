@@ -1399,11 +1399,11 @@ async fn real_cell_disputes() {
         .await,
         when(
             engine_28_found(),
-            "engine 28 checks_absent, sync outcome, settle_choices, person handover, delivers_changes",
+            "engine 28 checks_absent, sync outcome, settle_choices, delivers_changes",
             failed("engine 28", async {
                 let s = seat("e28-checks").await;
                 checks_absent_and_sync_outcome_on_real_cells(&s).await;
-                settle_choices_and_person_handover_on_real_cells(&seat("e28-settle").await).await;
+                settle_choices_on_real_cells(&seat("e28-settle").await).await;
                 delivers_changes_on_real_cells(&seat("e28-delivery").await).await;
             }),
         )

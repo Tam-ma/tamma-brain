@@ -25,6 +25,7 @@ CASES: dict[str, tuple[str, str, str]] = {
     "5_empty": ("part1", "restore_move_id_required", "yes"),
     "5_wrong": ("part1", "restore_move_id_mismatch", "yes"),
     "5_other_move": ("part2", "restore_move_id_mismatch", "yes"),
+    "5_reopening": ("part1", "reopening_locked", "yes"),
     "5_post_open": ("part1", "restore_no_unfinished_move", "yes"),
     "5_blocked_store": ("part1", "restore_flows_stale", "closed"),
     "start_list": ("part1", "newly_startable_flows", "yes"),
