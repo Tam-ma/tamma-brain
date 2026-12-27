@@ -4091,6 +4091,7 @@ print(json.dumps({"schema":"tamma.signed-flow-index.v1","payload":b64,"signature
   rc=0; out_mr3="$(run_u op-mr3 upgrade TARGET_IMAGE="ghcr.io/tam-ma/tamma-elsa:sha-e290001" MANIFEST_TIMEOUT=2 STUB_MANIFEST_FAIL_N=99 2>&1)" || rc=$?
   if [ "$rc" -eq 0 ] || ! grep -q "post_move_manifest_unreadable" <<<"$out_mr3" || ! grep -q "desktop-cell-1" <<<"$out_mr3" \
      || ! grep -q "nothing was lost" <<<"$out_mr3" || ! grep -q 'pool_upgrade_action=restore, pool_upgrade_pool=desktop, pool_upgrade_image_tag= (empty; restores saved tag sha-7b9904a), pool_upgrade_restore_move_id=op-mr3' <<<"$out_mr3" \
+     || ! grep -q '^- Next step: .*pool_upgrade_restore_move_id=op-mr3$' <<<"$out_mr3" \
      || ! grep -q '^POOL_MOVE_SUMMARY_BEGIN$' <<<"$out_mr3" || grep -q '/v1/admin/cells/register' "$stub/u/log" || [ "$(cat "$stub/u/status.desktop-cell-1")" = "active" ]; then
     fail "M-retry-3 (all fail): expected post_move_manifest_unreadable with single restore step and pool closed! rc=$rc out=$out_mr3"
   fi
@@ -4195,7 +4196,7 @@ POOL_MOVE_SUMMARY_BEGIN
 
 - Cell: `desktop-cell-1`
 - Status: pool `desktop` is still closed; nothing was lost (database backup for move `op-mr9-sum` is intact).
-- Next step: run workflow "Deploy Hetzner Docker Compose" (.github/workflows/deploy-hetzner.yml) with pool_upgrade_action=restore, pool_upgrade_pool=desktop, pool_upgrade_image_tag= (empty; restores saved tag sha-7b9904a), pool_upgrade_restore_move_id=op-mr9-sum.
+- Next step: run workflow "Deploy Hetzner Docker Compose" (.github/workflows/deploy-hetzner.yml) with pool_upgrade_action=restore, pool_upgrade_pool=desktop, pool_upgrade_image_tag= (empty; restores saved tag sha-7b9904a), pool_upgrade_restore_move_id=op-mr9-sum
 POOL_MOVE_SUMMARY_END
 ::error::post_move_manifest_unreadable
 OUT

@@ -1476,7 +1476,7 @@ print(f"newly startable flows ({pool}, engine {cur_e}->{tgt_e}, channel={ch}, se
 fail_post_move_manifest_unreadable() {
   local svc="$1" old_tag="" next_step="" msg=""
   old_tag="$(tag_of_image "${OLD_IMAGE:-}")"
-  next_step="Next step: run workflow \"Deploy Hetzner Docker Compose\" (.github/workflows/deploy-hetzner.yml) with pool_upgrade_action=restore, pool_upgrade_pool=${POOL}, pool_upgrade_image_tag= (empty; restores saved tag ${old_tag}), pool_upgrade_restore_move_id=${MOVE_ID}."
+  next_step="Next step: run workflow \"Deploy Hetzner Docker Compose\" (.github/workflows/deploy-hetzner.yml) with pool_upgrade_action=restore, pool_upgrade_pool=${POOL}, pool_upgrade_image_tag= (empty; restores saved tag ${old_tag}), pool_upgrade_restore_move_id=${MOVE_ID}"
   msg="Could not read post-move manifest from ${svc} within ${MANIFEST_TIMEOUT}s; pool ${POOL} is still CLOSED and nothing was lost. ${next_step}"
   cat <<EOF
 POOL_MOVE_SUMMARY_BEGIN

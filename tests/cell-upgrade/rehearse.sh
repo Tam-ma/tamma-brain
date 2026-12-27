@@ -1368,7 +1368,8 @@ import sys
 sys.path.insert(0, "tests/cell-upgrade")
 import driver
 d = driver.build_clients(sys.argv[1], Path(sys.argv[2]))["desktop"]
-st, _, body = d.request("POST", "/v1/workflows/active", {}, caps=driver.CAP_BY_RUN_ID)
+st, _, body = d.request("POST", "/v1/workflows/active", {}, caps=driver.CAP_BY_RUN_ID,
+                        timeout=driver.CLOSED_POOL_REQUEST_TIMEOUT)
 if st != 503 or body.get("code") != "CELL.UNAVAILABLE":
     raise SystemExit(f"3e: expected 503 CELL.UNAVAILABLE while pool closed, got HTTP {st} {body}")
 PY
