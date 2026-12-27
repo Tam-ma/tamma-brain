@@ -428,10 +428,9 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     env:
-      # Single place to pin the release/engine-29 commit for the rehearsal (leave
-      # empty until the exact commit is provided; the job fails explicitly rather
-      # than skipping or turning green without a target).
-      ELSA_NEXT_REF: ""
+      # Single place to pin the release/engine-29 commit for the rehearsal.
+      # PROVISIONAL: replace with the final release/engine-29 commit before merge.
+      ELSA_NEXT_REF: "666bd48efe29c1830a93c1f5478c7ac0e88f9723"
     steps:
       - name: Require engine 29 target commit
         run: |

@@ -453,7 +453,7 @@ check_resume_env() {
   [ "$got" = "$want" ] || { echo "::error::${svc}: TAMMA_BRAIN_CELL_RESUME_UNCLAIMED=${got:-unset}, want ${want:-unset}" >&2; exit 1; }
 }
 # Check the distributed lock pool size in use for each cell (expected 50 on both 7b9904a and
-# engine 28). Inspects ONLY the lock-pool settings in container env & appsettings plus any
+# engine 29). Inspects ONLY the lock-pool settings in container env & appsettings plus any
 # startup log line; prints no other setting so public logs stay clean.
 check_lock_pool_size() {
   local phase="$1"; shift
@@ -953,6 +953,12 @@ SQL
   } > "$out"
 }
 
+REFUSAL_SUMMARY_FILE="${WORK_DIR}/refusal-summary.tsv"
+: > "$REFUSAL_SUMMARY_FILE"
+record_refusal() {
+  printf '%s\t%s\tyes\n' "$1" "$2" >> "$REFUSAL_SUMMARY_FILE"
+}
+
 assert_pool_state_unchanged() {
   local label="$1" before="$2" after="$3"
   if ! diff -u "$before" "$after" >&2; then
@@ -994,6 +1000,16 @@ fi
 echo ">>> [refusal-1a] normal deploy newer image (27->29): rc=${rc} $(grep 'Engine change refused' <<<"$ref1a_out" | head -n1)"
 snapshot_pool_state desktop "${WORK_DIR}/ref-1a.after"
 assert_pool_state_unchanged "refusal-1a (normal deploy newer image)" "${WORK_DIR}/ref-1a.before" "${WORK_DIR}/ref-1a.after"
+record_refusal "1a" "engine_change_refused"
+
+# Self-check of assert_pool_state_unchanged: prove a harmless change to a state file is detected.
+printf '# self-check\n' > "${STATE_DIR}/pin-desktop.env"
+snapshot_pool_state desktop "${WORK_DIR}/ref-1a.mutated"
+rm -f "${STATE_DIR}/pin-desktop.env"
+if diff -q "${WORK_DIR}/ref-1a.before" "${WORK_DIR}/ref-1a.mutated" >/dev/null 2>&1; then
+  echo "::error::assert_pool_state_unchanged self-check did not detect pin file mutation" >&2; exit 1
+fi
+echo ">>> [self-check] assert_pool_state_unchanged detected state-file mutation"
 
 snapshot_pool_state desktop "${WORK_DIR}/ref-3.before"
 rc=0; ref3_out="$(run_wrapper "rehearsal-ref-3-unlisted" upgrade "sha-b1be75c" 0 2>&1)" || rc=$?
@@ -1003,9 +1019,10 @@ fi
 echo ">>> [refusal-3] unlisted engine image (sha-b1be75c): rc=${rc} $(grep 'paused-runs.sh' <<<"$ref3_out" | head -n1)"
 snapshot_pool_state desktop "${WORK_DIR}/ref-3.after"
 assert_pool_state_unchanged "refusal-3 (unlisted sha-b1be75c)" "${WORK_DIR}/ref-3.before" "${WORK_DIR}/ref-3.after"
+record_refusal "3" "unlisted_target_engine"
 
 # Refusal 4b: real container of NEW_IMAGE with desktop-cell-2 compose labels running `sleep 120`
-# (never starts Elsa or touches Postgres, so engine 27 and engine 29 never share a DB).
+# (carries the other image only; does not run a server or connect to Postgres).
 mixed_cid="$(docker run -d --name "${PROJ}-mixed-probe" \
   --label "com.docker.compose.project=${PROJ}" \
   --label "com.docker.compose.service=desktop-cell-2" \
@@ -1019,8 +1036,9 @@ docker rm -f "$mixed_cid" >/dev/null 2>&1 || true
 if [ "$rc" -eq 0 ] || ! grep -q "preflight_old_image" <<<"$ref4b_out"; then
   echo "::error::Refusal 4b (mixed cell images at start) was not refused (rc=${rc}): ${ref4b_out}" >&2; exit 1
 fi
-echo ">>> [refusal-4b] mixed cell images at start: rc=${rc} $(grep '::error' <<<"$ref4b_out" | head -n1)"
+echo ">>> [refusal-4b] mixed cell images at start (second container carries ${NEW_TAG} only, no server running): rc=${rc} $(grep '::error' <<<"$ref4b_out" | head -n1)"
 assert_pool_state_unchanged "refusal-4b (mixed cell images at start)" "${WORK_DIR}/ref-4b.before" "${WORK_DIR}/ref-4b.after"
+record_refusal "4b" "preflight_old_image_mismatch"
 
 # Refusal C (preflight): publish seq=2 with engine28-notes enabled on engine 27, verify preflight refuses,
 # then publish seq=3 with engine28-notes disabled again for the subsequent clean moves.
@@ -1034,6 +1052,7 @@ fi
 echo ">>> [refusal-c] non-empty newly-startable list: rc=${rc} $(grep 'newly startable flows' <<<"$refc_out" | head -n1)"
 snapshot_pool_state desktop "${WORK_DIR}/ref-c.after"
 assert_pool_state_unchanged "refusal-c (non-empty newly-startable)" "${WORK_DIR}/ref-c.before" "${WORK_DIR}/ref-c.after"
+record_refusal "start_list" "newly_startable_flows"
 cp "${CELL_CONTRACT_STORE_DIR}/next/3/${FLOWS_CHANNEL}/index.json" "${CELL_CONTRACT_STORE_DIR}/${FLOWS_CHANNEL}/index.json"
 wait_pool_flow_seq desktop 3
 wait_pool_flow_seq saas 3
@@ -1056,6 +1075,7 @@ for bad_mid in "" "wrong-move-id"; do
   echo ">>> [refusal-5-bad-id] RESTORE_MOVE_ID='${bad_mid}': rc=${rc} $(grep '::error' <<<"$bad_rest_out" | head -n1)"
   snapshot_pool_state desktop "${WORK_DIR}/ref-5-bad.after"
   assert_pool_state_unchanged "refusal-5 (wrong RESTORE_MOVE_ID=${bad_mid})" "${WORK_DIR}/ref-5-bad.before" "${WORK_DIR}/ref-5-bad.after"
+  if [ -z "$bad_mid" ]; then record_refusal "5_empty" "restore_move_id_required"; else record_refusal "5_wrong" "restore_move_id_mismatch"; fi
 done
 
 kill_pg_at "between_drop_and_create" "$OP_REST" restore "" RESTORE_MOVE_ID="$OP_PRE_REST"
@@ -1087,6 +1107,7 @@ rc=0; blk_out="$(WAIT_TIMEOUT=20 RESTORE_MOVE_ID="$OP_PRE_REST" run_wrapper "reh
 if [ "$rc" -eq 0 ] || ! grep -q "restore_flows_stale" <<<"$blk_out"; then
   echo "::error::restore with blocked flow store did not fail with restore_flows_stale (rc=${rc})" >&2; exit 1
 fi
+record_refusal "5_blocked_store" "restore_flows_stale"
 dc start flow-relay-desktop >/dev/null
 
 kill_pg_at "after_one_registered" "$OP_REST" restore "" RESTORE_MOVE_ID="$OP_PRE_REST"
@@ -1136,6 +1157,7 @@ if [ "$rc" -eq 0 ] || ! grep -q "restore_no_unfinished_move" <<<"$fin_rest"; the
 fi
 snapshot_pool_state desktop "${WORK_DIR}/ref-5-fin.after"
 assert_pool_state_unchanged "refusal-5 (restore after pool opened)" "${WORK_DIR}/ref-5-fin.before" "${WORK_DIR}/ref-5-fin.after"
+record_refusal "5_post_open" "restore_no_unfinished_move"
 rc=0; run_wrapper "rehearsal-preflight-fail" upgrade "$NEW_TAG" 0 MIN_FREE_MIB=999999999 >/dev/null 2>&1 || rc=$?
 [ "$rc" -ne 0 ] || { echo "::error::preflight low-disk upgrade unexpectedly succeeded!" >&2; exit 1; }
 rc=0; pf_rest="$(RESTORE_MOVE_ID="$OP_PRE_REST" run_wrapper "rehearsal-rest-after-pf" restore "" 0 2>&1)" || rc=$?
@@ -1180,6 +1202,7 @@ for cell in desktop-cell-1 desktop-cell-2; do
 done
 snapshot_pool_state desktop "${WORK_DIR}/ref-4a.after"
 assert_pool_state_unchanged "refusal-4a (cell restarted during move)" "${WORK_DIR}/ref-4a.before" "${WORK_DIR}/ref-4a.after"
+record_refusal "4a" "still_running"
 echo ">>> [refusal-4a] cell restarted during move: rc=${ref4a_rc} $(grep 'still_running\|is still running' "$ref4a_log" | head -n1)"
 section_done "3d1. Refusal 4a (cell restarted during move refused before new cells start; back on OLD image)"
 
@@ -1318,15 +1341,31 @@ section_done "4b. upgrade kill #2 during_stop: both old cells stopped, timer ver
 # overdue DelayFor timer before the gateway opens; the guarantee is one firing after stop_confirmed_ms.
 kill_pg_at "after_one_started" "$OP_UPG" upgrade "$NEW_TAG" RUN_ATTEMPT=2
 sample_db_conns desktop "during-move-half-started"
-# Refusal 2a: lower-engine upgrade (29 -> 7b9904a) BEFORE the pool is opened (after engine 29 started).
+# Refusal 2a: lower-engine upgrades BEFORE the pool is opened (after engine 29 started):
+#   - 2a_old:    to OLD_TAG (7b9904a) -> exact code upgrade_to_old_image
+#   - 2a_engine: to another lower approved engine (sha-6ddd6c0 = engine 25) -> exact code downgrade_engine_refused
 snapshot_pool_state desktop "${WORK_DIR}/ref-2a.before"
 rc=0; ref2a_out="$(run_wrapper "rehearsal-ref-2a-down" upgrade "$OLD_TAG" 0 2>&1)" || rc=$?
-if [ "$rc" -eq 0 ] || ! grep -qE "upgrade_to_old_image|downgrade_engine_refused" <<<"$ref2a_out"; then
-  echo "::error::Refusal 2a (lower engine before open) was not refused (rc=${rc}): ${ref2a_out}" >&2; exit 1
+if [ "$rc" -eq 0 ] || ! grep -q "upgrade_to_old_image" <<<"$ref2a_out"; then
+  echo "::error::Refusal 2a (lower engine OLD_TAG before open) did not return upgrade_to_old_image (rc=${rc}): ${ref2a_out}" >&2; exit 1
 fi
-echo ">>> [refusal-2a] lower engine before pool opened (29->27): rc=${rc} $(grep '::error' <<<"$ref2a_out" | head -n1)"
+echo ">>> [refusal-2a-old] lower engine OLD_TAG before pool opened (29->27): rc=${rc} $(grep '::error' <<<"$ref2a_out" | head -n1)"
 snapshot_pool_state desktop "${WORK_DIR}/ref-2a.after"
-assert_pool_state_unchanged "refusal-2a (lower engine before open)" "${WORK_DIR}/ref-2a.before" "${WORK_DIR}/ref-2a.after"
+assert_pool_state_unchanged "refusal-2a-old (OLD_TAG before open)" "${WORK_DIR}/ref-2a.before" "${WORK_DIR}/ref-2a.after"
+record_refusal "2a_old" "upgrade_to_old_image"
+
+docker tag "$NEW2_IMAGE" "${IMAGE_REPO}:sha-6ddd6c0"
+snapshot_pool_state desktop "${WORK_DIR}/ref-2a-eng.before"
+rc=0; ref2ae_out="$(run_wrapper "rehearsal-ref-2a-eng25" upgrade "sha-6ddd6c0" 0 2>&1)" || rc=$?
+docker rmi "${IMAGE_REPO}:sha-6ddd6c0" >/dev/null 2>&1 || true
+if [ "$rc" -eq 0 ] || ! grep -q "downgrade_engine_refused" <<<"$ref2ae_out"; then
+  echo "::error::Refusal 2a_engine (engine 25 before open) did not return downgrade_engine_refused (rc=${rc}): ${ref2ae_out}" >&2; exit 1
+fi
+echo ">>> [refusal-2a-engine] lower engine 25 before pool opened (29->25): rc=${rc} $(grep '::error' <<<"$ref2ae_out" | head -n1)"
+snapshot_pool_state desktop "${WORK_DIR}/ref-2a-eng.after"
+assert_pool_state_unchanged "refusal-2a-engine (engine 25 before open)" "${WORK_DIR}/ref-2a-eng.before" "${WORK_DIR}/ref-2a-eng.after"
+record_refusal "2a_engine" "downgrade_engine_refused"
+
 # Refusal 5 (another move's real backup ID): OP_PRE_REST belongs to an earlier move, not OP_UPG.
 snapshot_pool_state desktop "${WORK_DIR}/ref-5-other.before"
 rc=0; ref5o_out="$(RESTORE_MOVE_ID="$OP_PRE_REST" run_wrapper "rehearsal-ref-5-other-mid" restore "" 0 2>&1)" || rc=$?
@@ -1336,6 +1375,7 @@ fi
 echo ">>> [refusal-5-other-move] restore with earlier move ID (${OP_PRE_REST}): rc=${rc} $(grep '::error' <<<"$ref5o_out" | head -n1)"
 snapshot_pool_state desktop "${WORK_DIR}/ref-5-other.after"
 assert_pool_state_unchanged "refusal-5 (another move's backup ID)" "${WORK_DIR}/ref-5-other.before" "${WORK_DIR}/ref-5-other.after"
+record_refusal "5_other_move" "restore_move_id_mismatch"
 section_done "4c. upgrade kill #3 after_one_started (attempt 2 continuation, half-started pool) + Refusal 2a & 5: PGID & lock gone, SaaS OK"
 
 kill_pg_at "after_pin" "$OP_UPG" upgrade "$NEW_TAG"
@@ -1679,15 +1719,23 @@ fi
 echo ">>> [refusal-1b] normal deploy older image (29->27): rc=${rc} $(grep 'Engine change refused' <<<"$ref1b_out" | head -n1)"
 snapshot_pool_state desktop "${WORK_DIR}/ref-1b.after"
 assert_pool_state_unchanged "refusal-1b (normal deploy older image)" "${WORK_DIR}/ref-1b.before" "${WORK_DIR}/ref-1b.after"
+record_refusal "1b" "engine_change_refused"
+
+# Self-check of DB digest sensitivity: DB snapshot before section 3 vs after section 5 must differ.
+if diff -q <(sed -n '/^=== DB ===/,$p' "${WORK_DIR}/ref-1a.before") <(sed -n '/^=== DB ===/,$p' "${WORK_DIR}/ref-1b.before") >/dev/null 2>&1; then
+  echo "::error::assert_pool_state_unchanged self-check did not detect DB change between sections 2b and 5b" >&2; exit 1
+fi
+echo ">>> [self-check] assert_pool_state_unchanged detected DB digest change"
 
 snapshot_pool_state desktop "${WORK_DIR}/ref-2b.before"
 rc=0; ref2b_out="$(run_wrapper "rehearsal-ref-2b-down" upgrade "$OLD_TAG" 0 2>&1)" || rc=$?
-if [ "$rc" -eq 0 ] || ! grep -qE "downgrade_engine_refused|upgrade_to_prior_image" <<<"$ref2b_out"; then
-  echo "::error::Refusal 2b (lower engine after open) was not refused (rc=${rc}): ${ref2b_out}" >&2; exit 1
+if [ "$rc" -eq 0 ] || ! grep -q "downgrade_engine_refused" <<<"$ref2b_out"; then
+  echo "::error::Refusal 2b (lower engine after open) did not return downgrade_engine_refused (rc=${rc}): ${ref2b_out}" >&2; exit 1
 fi
 echo ">>> [refusal-2b] lower engine after pool opened (29->27): rc=${rc} $(grep '::error' <<<"$ref2b_out" | head -n1)"
 snapshot_pool_state desktop "${WORK_DIR}/ref-2b.after"
 assert_pool_state_unchanged "refusal-2b (lower engine after open)" "${WORK_DIR}/ref-2b.before" "${WORK_DIR}/ref-2b.after"
+record_refusal "2b" "downgrade_engine_refused"
 section_done "5b. post-open refusals verified (normal deploy older image 29->27, move script lower engine 29->27)"
 
 # 6. Clean uninterrupted Desktop upgrade timing & unfinished-move restore timing (10s drain).
@@ -2006,3 +2054,14 @@ fi
 verify_backup_manifest "${WORK_DIR}/bk2.manifest"
 rm -f "$bk_key"
 section_done "9. backup/move lock coordination: move refused during backup, backup waited for move, both backups readable"
+
+# Final refusal summary & self-check: every refusal case must have run and kept state unchanged.
+for want_case in 1a 1b 2a_old 2a_engine 2b 3 4a 4b 5_empty 5_wrong 5_other_move 5_post_open 5_blocked_store start_list; do
+  row="$(awk -F'\t' -v c="$want_case" '$1 == c { print; exit }' "$REFUSAL_SUMMARY_FILE")"
+  if [ -z "$row" ]; then
+    echo "::error::Refusal self-check failed: case '${want_case}' did not run" >&2
+    exit 1
+  fi
+  IFS=$'\t' read -r r_case r_code r_unch <<<"$row"
+  echo "REFUSAL_SUMMARY case=${r_case} code=${r_code} unchanged=${r_unch}"
+done
