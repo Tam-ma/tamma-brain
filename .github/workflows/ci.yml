@@ -274,74 +274,11 @@ jobs:
       fail-fast: false
       matrix:
         cell:
-          # The next cell: Tamma b1be75c6 (engine 28: #923 parked-tree expiry,
-          # interrupted-cancel sweep, active/open ownership checks, done-action
-          # summaries; #933 review settle open-findings handover to the person;
-          # #934 verify accepts_checks_absent / checks_absent; #935 desktop-debug
-          # settle_choices; #938 stage-level action.outcome without declared call;
-          # #939 delivers_changes means landing code in the repository). The move
-          # is from the cells in production, below.
-          # The Tamma pin is `ref` alone: run.sh and the test read the engine and every
-          # feature from that commit's source (the name and this comment are labels).
-          # Built here with the test store build arg, so run.sh signs a flow store
-          # (flows and prompts) of its own per run.
-          - name: engine 28, b1be75c6
-            ref: b1be75c63afc3a75e12ff5c8b1f9db36dbff5868
-            # S1 upgrade check: from the cells in production.
-            upgrade_from: 7b9904a13ccd3f97ef3648b87f1e6db6c467d0d9
-            # Rollback check: back to those cells on these databases, then forward
-            # again (real_cell_rollback, real_cell_disputes).
-            rollback_to: 7b9904a13ccd3f97ef3648b87f1e6db6c467d0d9
-            # Runs paused on the older cells go on after the upgrade
-            # (real_cell_upgrade).
-            upgrade_runs: "1"
-            # Every engine case must run: run.sh fails, rather than skips them,
-            # if it does not find them in the source.
-            stage_prompts: "1"
-            file_pools: "1"
-            data_calls: "1"
-            orchestrator_asks: "1"
-            later_reads: "1"
-            release_publish: "1"
-            fan_out_states: "1"
-            open_approval_waits: "1"
-            read_only_steps: "1"
-            pr_delivery: "1"
-            preview_teardown: "1"
-            local_flows: "1"
-            assumptions: "1"
-            marked_answers: "1"
-            history_incomplete: "1"
-            repair_turns: "1"
-            engine_21_calls: "1"
-            ended_by_cell: "1"
-            red_tests_edited: "1"
-            refusal_dispute: "1"
-            refusal_flows: "1"
-            review_call_stage: "1"
-            engine_23: "1"
-            run_unreadable: "1"
-            engine_24: "1"
-            engine_25: "1"
-            by_run_id: "1"
-            by_run_id_parent: "1"
-            engine_26: "1"
-            engine_27: "1"
-            engine_28: "1"
-            # The cases that need the gateway to take a capability from the header, or
-            # (ended_by_cell) to seal an ending only the cell's flag marks as its own.
-            gateway_read_only_steps: "1"
-            gateway_pr_delivery: "1"
-            gateway_preview_teardown: "1"
-            gateway_local_flows: "1"
-            gateway_marked_answers: "1"
-            gateway_engine_21_calls: "1"
-            gateway_ended_by_cell: "1"
-            gateway_red_tests_edited: "1"
-            gateway_refusal_dispute: "1"
-            gateway_refusal_flows: "1"
-            gateway_approval_changes: "1"
-            gateway_settle_choices: "1"
+          # Engine 29 target (release/engine-29: #933, #934, #935, #938, #939;
+          # engine 28 is never moved). Add `- name: engine 29, <8hex>` and its
+          # exact `ref` here (and in deploy/hetzner/paused-runs.sh and
+          # cell-pool-move-rehearsal below) once the release/engine-29 commit
+          # is ready.
           # The cells in production: ghcr.io/tam-ma/tamma-elsa:sha-7b9904a on all
           # four cells. Built here from the same commit, with the test store build arg
           # as above: production's image trusts production's flow store, this one the

@@ -859,7 +859,7 @@ def cmd_seed(gateway_url: str, key_dir: Path, state_path: Path) -> None:
         ],
     }
 
-    # (c) single run close to 24h limit + 3 control runs (>24h, closed by sweeps on 7b9904a & b1be75c)
+    # (c) single run close to 24h limit + 3 idle-sweep control runs (30h, closed as run_expired)
     for key, title in (
         ("tl_close_to_limit_run", "Time-limit close to 24h"),
         ("tl_control_pre_run", "Time-limit control pre-move"),
@@ -874,6 +874,31 @@ def cmd_seed(gateway_url: str, key_dir: Path, state_path: Path) -> None:
         )
         assert_ok(f"seed {key}", st_tl, b_tl, workflow_id="hold-notes")
         state[key] = cursor_from_start(b_tl)
+
+    # 3 Desktop retention control runs: finished at seed time so parked-run sweep ignores them
+    # and Desktop retention (>46h idle) deterministically deletes them on both versions.
+    for key, title in (
+        ("tl_ret_control_pre_run", "Retention control pre-move"),
+        ("tl_ret_control_restore_run", "Retention control restore"),
+        ("tl_ret_control_move_run", "Retention control move"),
+    ):
+        st_tl, _, b_tl = d.request(
+            "POST",
+            "/v1/workflows/start",
+            {"workflow_id": "hold-notes", "issue": make_issue(title, []), "protocol_version": "v2"},
+            caps=CAP_BY_RUN_ID,
+        )
+        assert_ok(f"seed {key}", st_tl, b_tl, workflow_id="hold-notes")
+        cur_ret = cursor_from_start(b_tl)
+        st_c, _, b_c = d.request(
+            "POST",
+            "/v1/workflows/open/cancel",
+            {"run_id": cur_ret["run_id"]},
+            caps=CAP_BY_RUN_ID,
+            retries=5,
+        )
+        assert_ok(f"seed {key} finish", st_c, b_c)
+        state[key] = cur_ret
 
     # Desktop runs 4, 5 & 6: untouched during after-move so they verify cleanly after backup restore
     # without colliding with Redis position high-water marks from after-move.
@@ -981,7 +1006,7 @@ def cmd_seed(gateway_url: str, key_dir: Path, state_path: Path) -> None:
     }
 
     # Record pre-move active-list snapshot for core runs (stage, waiting kind, step_seq, child count)
-    # so after-move and after-restore verify sweeps did not alter any live run (#923).
+    # so after-move and after-restore verify sweeps did not alter any live run.
     st_act, _, b_act = d.request("POST", "/v1/workflows/active", {}, caps=CAP_BY_RUN_ID, retries=3)
     assert_ok("seed /v1/workflows/active snapshot", st_act, b_act)
     act_by_id = {r["run_id"]: r for r in b_act.get("runs", []) if isinstance(r, dict) and isinstance(r.get("run_id"), str)}
@@ -1429,8 +1454,8 @@ def cmd_verify_reopened(
         f"{len(expected_orig)} original runs verified by id)"
     )
 
-    # 1b (#923): compare active entries of core runs against pre-move snapshot
-    #    (proving sweeps did not close or alter stage/step/waiting/children).
+    # 1b: compare active entries of core runs against pre-move snapshot
+    #     (proving sweeps did not close or alter stage/step/waiting/children).
     pre_snap = state.get("pre_move_active_snapshot")
     if isinstance(pre_snap, dict):
         act_by_id = {
@@ -1449,7 +1474,7 @@ def cmd_verify_reopened(
             rid = state[key]["run_id"]
             entry = act_by_id.get(rid)
             if entry is None:
-                raise RuntimeError(f"[{phase}] #923 snapshot check: {key} missing from /active")
+                raise RuntimeError(f"[{phase}] sweep stability snapshot check: {key} missing from /active")
             want = pre_snap[key]
             got = {
                 "stage_id": entry.get("stage_id"),
@@ -1459,10 +1484,10 @@ def cmd_verify_reopened(
             }
             if got != want:
                 raise RuntimeError(
-                    f"[{phase}] #923 snapshot check: {key} changed across move/sweeps "
+                    f"[{phase}] sweep stability snapshot check: {key} changed across move/sweeps "
                     f"(stage/step/waiting/children mismatch)"
                 )
-        print(f">>> [{phase}] #923 sweep stability: {len(check_keys)} core runs unchanged in stage/step/waiting/children")
+        print(f">>> [{phase}] sweep stability: {len(check_keys)} core runs unchanged in stage/step/waiting/children")
 
     # 2. /v1/workflows/open: page through to the end, refuse incomplete, exact set check.
     def fetch_open_page(after_cursor: dict[str, Any] | None) -> dict[str, Any]:
@@ -1483,8 +1508,8 @@ def cmd_verify_reopened(
         f"({open_pages} page(s), exact {len(seen_open)} open runs verified)"
     )
 
-    # 2b (#923): ownership isolation — another Desktop seat sees 0 runs in /active & /open,
-    #    and SaaS seat sees 0 of Desktop's runs in /active & /open.
+    # 2b: ownership isolation — another Desktop seat sees 0 runs in /active & /open,
+    #     and SaaS seat sees 0 of Desktop's runs in /active & /open.
     other_d = clients.get("desktop_other")
     if other_d is not None:
         for ep in ("/v1/workflows/active", "/v1/workflows/open"):
@@ -1499,8 +1524,8 @@ def cmd_verify_reopened(
             assert_ok(f"[{phase}] saas {ep}", st_s, b_s)
             saas_ids = {r.get("run_id") for r in b_s.get("runs", []) if isinstance(r, dict)}
             if saas_ids & expected_orig:
-                raise RuntimeError(f"[{phase}] #923 ownership isolation: saas saw desktop run on {ep}")
-        print(f">>> [{phase}] #923 ownership isolation: desktop_other=0 runs, saas=0 desktop runs")
+                raise RuntimeError(f"[{phase}] ownership isolation: saas saw desktop run on {ep}")
+        print(f">>> [{phase}] ownership isolation: desktop_other=0 runs, saas=0 desktop runs")
 
     # 3. /v1/workflows/continue (fresh on after-move; also works on restore_step_run)
     cont_id = cr["run_id"] if phase != "after-restore" else sr["run_id"]
@@ -1814,7 +1839,7 @@ def cmd_verify_reopened(
         # 9. Nested sub-flow (split-work -> contract-part) started on old cells completes on new cells.
         finish_nested_split_work("nested_subflow_run", state["nested_subflow_run"])
 
-        # 9b (#923): Cancel an extra waiting parent with children; children end too;
+        # 9b: Cancel an extra waiting parent with children; children end too;
         #     repeated cancel returns identical outcome, done_actions, and open_actions.
         if "cancel_parent_run" in state:
             cp = state["cancel_parent_run"]
@@ -1858,7 +1883,7 @@ def cmd_verify_reopened(
                 if len(fin_evs) != 1:
                     raise RuntimeError(f"[after-move] cancel_parent child {idx} did not end cancelled")
             print(
-                ">>> [after-move] #923 cancel_parent_run: parent & 2 children cancelled; "
+                ">>> [after-move] cancel_parent_run: parent & 2 children cancelled; "
                 "repeated cancel matched outcome, done_actions, and open_actions"
             )
 
@@ -2081,9 +2106,185 @@ def cmd_cancel_wide(gateway_url: str, key_dir: Path, state_path: Path) -> None:
     print(f">>> [after-move] cancel_wide_run (parent + {len(cw['children'])} children) cancelled")
 
 
+def _all_open_run_ids(d: "Client") -> set[str]:
+    found: set[str] = set()
+    after: Any = None
+    for _ in range(100):
+        req_body: dict[str, Any] = {}
+        if after is not None:
+            req_body["after"] = after
+        st, _, body = d.request("POST", "/v1/workflows/open", req_body, caps=CAP_BY_RUN_ID, retries=5)
+        assert_ok("/v1/workflows/open", st, body)
+        for item in body.get("runs", []):
+            if isinstance(item, dict) and isinstance(item.get("run_id"), str):
+                found.add(item["run_id"])
+        after = body.get("next_after")
+        if not after:
+            break
+    return found
+
+
+def _all_active_run_ids(d: "Client") -> set[str]:
+    st, _, body = d.request("POST", "/v1/workflows/active", {}, caps=CAP_BY_RUN_ID, retries=5)
+    assert_ok("/v1/workflows/active", st, body)
+    return {
+        item["run_id"]
+        for item in body.get("runs", [])
+        if isinstance(item, dict) and isinstance(item.get("run_id"), str)
+    }
+
+
+def cmd_seed_engine28(gateway_url: str, key_dir: Path, runs_path: Path) -> None:
+    d = build_clients(gateway_url, key_dir)["desktop"]
+    state = json.loads(runs_path.read_text(encoding="utf-8"))
+    specs = (
+        ("e28_restore_run", "engine28-notes", "Engine-28 real restore check"),
+        ("e28_24h_run", "engine28-notes", "Engine-28 24h idle check"),
+        ("e28_ret_idle_run", "engine28-notes", "Engine-28 46h retention idle check"),
+        ("e28_ret_age_run", "engine28-notes", "Engine-28 166h retention age check"),
+        ("e28_ctrl_24h_run", "hold-notes", "Engine-28 control 24h idle"),
+        ("e28_ctrl_ret_idle_run", "hold-notes", "Engine-28 control 46h retention idle"),
+        ("e28_ctrl_ret_age_run", "hold-notes", "Engine-28 control 166h retention age"),
+    )
+    for key, wf_id, title in specs:
+        st, _, body = d.request(
+            "POST",
+            "/v1/workflows/start",
+            {"workflow_id": wf_id, "issue": make_issue(title, []), "protocol_version": "v2"},
+            caps=CAP_BY_RUN_ID,
+            retries=5,
+        )
+        assert_ok(f"seed-engine28 {key}", st, body, workflow_id=wf_id)
+        cur = cursor_from_start(body)
+        if key == "e28_ctrl_ret_idle_run":
+            # Finish the 46h idle retention control so parked-run sweep (24h) cannot race with
+            # Desktop retention (46h) and refresh UpdatedAt before retention deletes it.
+            st_c, _, b_c = d.request(
+                "POST", "/v1/workflows/open/cancel", {"run_id": cur["run_id"]}, caps=CAP_BY_RUN_ID, retries=5
+            )
+            assert_ok(f"seed-engine28 {key} finish", st_c, b_c)
+        state[key] = cur
+    runs_path.write_text(json.dumps(state, indent=2), encoding="utf-8")
+    print(">>> [engine28] seeded 4 engine28-notes runs + 3 hold-notes control runs on engine 28")
+
+
+def cmd_verify_engine28_after_restore(gateway_url: str, key_dir: Path, runs_path: Path) -> None:
+    d = build_clients(gateway_url, key_dir)["desktop"]
+    state = json.loads(runs_path.read_text(encoding="utf-8"))
+    r = state["e28_restore_run"]
+    rid = r["run_id"]
+    rtok = r["run_token"]
+
+    in_open = rid in _all_open_run_ids(d)
+    in_active = rid in _all_active_run_ids(d)
+    st_cont, _, b_cont = d.request(
+        "POST", "/v1/workflows/continue", {"run_id": rid}, caps=CAP_BY_RUN_ID, retries=1
+    )
+    st_can_tok, _, b_can_tok = d.request(
+        "POST", "/v1/workflows/cancel", {"run_token": rtok}, caps=CAP_BY_RUN_ID, retries=1
+    )
+    st_can_id, _, b_can_id = d.request(
+        "POST", "/v1/workflows/open/cancel", {"run_id": rid}, caps=CAP_BY_RUN_ID, retries=1
+    )
+    in_open_after = rid in _all_open_run_ids(d)
+    in_active_after = rid in _all_active_run_ids(d)
+
+    print(
+        f">>> [engine28-restore] open_before={in_open} active_before={in_active} "
+        f"continue={st_cont}:{err_code(b_cont)} "
+        f"cancel_tok={st_can_tok}:{err_code(b_can_tok)} "
+        f"open_cancel={st_can_id}:{err_code(b_can_id)} "
+        f"open_after={in_open_after} active_after={in_active_after}"
+    )
+    # Every response must be a clear, non-5xx answer (never a transient error that repeats forever).
+    for label, st, body in (
+        ("continue", st_cont, b_cont),
+        ("cancel_tok", st_can_tok, b_can_tok),
+        ("open_cancel", st_can_id, b_can_id),
+    ):
+        if st >= 500 or st == 429:
+            raise RuntimeError(
+                f"[engine28-restore] {label} returned retryable/server error HTTP {st} ({err_code(body)})"
+            )
+    if in_open or in_active:
+        raise RuntimeError(
+            f"[engine28-restore] run started after backup still appeared in open={in_open} active={in_active}"
+        )
+
+
+def cmd_verify_engine28_on_old_cell(gateway_url: str, key_dir: Path, runs_path: Path) -> None:
+    d = build_clients(gateway_url, key_dir)["desktop"]
+    state = json.loads(runs_path.read_text(encoding="utf-8"))
+    open_ids = _all_open_run_ids(d)
+    active_ids = _all_active_run_ids(d)
+
+    for key in ("e28_24h_run", "e28_ret_idle_run", "e28_ret_age_run"):
+        r = state[key]
+        rid = r["run_id"]
+        vis_open = rid in open_ids
+        vis_active = rid in active_ids
+        st_cont, _, b_cont = d.request(
+            "POST", "/v1/workflows/continue", {"run_id": rid}, caps=CAP_BY_RUN_ID, retries=1
+        )
+        st_can, _, b_can = d.request(
+            "POST",
+            "/v1/workflows/open/cancel",
+            {"run_id": rid},
+            caps=CAP_BY_RUN_ID,
+            retries=1,
+        )
+        print(
+            f">>> [engine28-old-cell] case={key} open={vis_open} active={vis_active} "
+            f"continue={st_cont}:{err_code(b_cont)} "
+            f"open_cancel={st_can}:{b_can.get('outcome') if isinstance(b_can, dict) and 'outcome' in b_can else err_code(b_can)}"
+        )
+        if not vis_open or not vis_active:
+            raise RuntimeError(f"[engine28-old-cell] {key} not visible: open={vis_open} active={vis_active}")
+        # On 7b9904a (engine 27), BrainCellBridgeService returns 409 needs_newer_cell for BOTH
+        # ContinueAsync and CancelInstanceAsync (line 2093), which the gateway surfaces as 409 conflict.
+        if st_cont != 409 or err_code(b_cont) != "conflict":
+            raise RuntimeError(
+                f"[engine28-old-cell] {key} continue expected 409 conflict, got {st_cont} {err_code(b_cont)}"
+            )
+        if st_can != 409 or err_code(b_can) != "conflict":
+            raise RuntimeError(
+                f"[engine28-old-cell] {key} open_cancel expected 409 conflict on 7b9904a, got {st_can} {err_code(b_can)}"
+            )
+
+    open_after = _all_open_run_ids(d)
+    active_after = _all_active_run_ids(d)
+    for key in ("e28_24h_run", "e28_ret_idle_run", "e28_ret_age_run"):
+        rid = state[key]["run_id"]
+        if rid not in open_after or rid not in active_after:
+            raise RuntimeError(f"[engine28-old-cell] {key} disappeared after 409 conflict cancel")
+
+
+def cmd_verify_run_expired(gateway_url: str, key_dir: Path, runs_path: Path, run_key: str) -> None:
+    d = build_clients(gateway_url, key_dir)["desktop"]
+    state = json.loads(runs_path.read_text(encoding="utf-8"))
+    rtok = state[run_key]["run_token"]
+    st, _, body = d.request(
+        "POST", "/v1/workflows/events", {"run_token": rtok}, caps=CAP_BY_RUN_ID, retries=5
+    )
+    assert_ok(f"verify-run-expired {run_key} /events", st, body)
+    events = body.get("events", [])
+    has_parked = any(
+        isinstance(e, dict) and e.get("kind") == "run.parked_expired" for e in events
+    )
+    fin = [
+        e for e in events
+        if isinstance(e, dict) and e.get("kind") == "run.finished"
+    ]
+    reasons = [e.get("reason_code") or e.get("reason") for e in fin]
+    if not has_parked and "run_expired" not in reasons:
+        raise RuntimeError(
+            f"verify-run-expired {run_key}: expected run.parked_expired / run_expired, got fin={fin}"
+        )
+
+
 def main() -> None:
     if len(sys.argv) < 3:
-        raise SystemExit("usage: driver.py <gen-keys|seed|seed-timer|verify-before-move|verify-timer|verify-finished-cell|cancel-wide|check-saas|check-closed-pool|check-pool-offline|check-pool-open|check-hold-succeeds|verify-reopened|verify-empty|verify-post-empty-survived> ...")
+        raise SystemExit("usage: driver.py <gen-keys|seed|seed-timer|seed-engine28|verify-before-move|verify-timer|verify-finished-cell|verify-run-expired|verify-engine28-after-restore|verify-engine28-on-old-cell|cancel-wide|check-saas|check-closed-pool|check-pool-offline|check-pool-open|check-hold-succeeds|verify-reopened|verify-empty|verify-post-empty-survived> ...")
     cmd = sys.argv[1]
     if cmd == "gen-keys":
         cmd_gen_keys(Path(sys.argv[2]))
@@ -2091,12 +2292,20 @@ def main() -> None:
         cmd_seed(sys.argv[2], Path(sys.argv[3]), Path(sys.argv[4]))
     elif cmd == "seed-timer":
         cmd_seed_timer(sys.argv[2], Path(sys.argv[3]), Path(sys.argv[4]), int(sys.argv[5]))
+    elif cmd == "seed-engine28":
+        cmd_seed_engine28(sys.argv[2], Path(sys.argv[3]), Path(sys.argv[4]))
     elif cmd == "verify-before-move":
         cmd_verify_before_move(sys.argv[2], Path(sys.argv[3]), Path(sys.argv[4]))
     elif cmd == "verify-timer":
         cmd_verify_timer(sys.argv[2], Path(sys.argv[3]), Path(sys.argv[4]), int(sys.argv[5]))
     elif cmd == "verify-finished-cell":
         cmd_verify_finished_cell(sys.argv[2], Path(sys.argv[3]), Path(sys.argv[4]))
+    elif cmd == "verify-run-expired":
+        cmd_verify_run_expired(sys.argv[2], Path(sys.argv[3]), Path(sys.argv[4]), sys.argv[5])
+    elif cmd == "verify-engine28-after-restore":
+        cmd_verify_engine28_after_restore(sys.argv[2], Path(sys.argv[3]), Path(sys.argv[4]))
+    elif cmd == "verify-engine28-on-old-cell":
+        cmd_verify_engine28_on_old_cell(sys.argv[2], Path(sys.argv[3]), Path(sys.argv[4]))
     elif cmd == "cancel-wide":
         cmd_cancel_wide(sys.argv[2], Path(sys.argv[3]), Path(sys.argv[4]))
     elif cmd == "check-saas":

@@ -263,7 +263,7 @@ roll_one_cell() {
 
   rem=$((roll_deadline - SECONDS))
   if [ "$rem" -le 0 ]; then
-    echo "::error title=Elsa cell rollout::Overall rollout budget (${roll_budget}s) exhausted before $cell; remaining cells were left running. To go back, set the pool's previous image tag and deploy."
+    echo "::error title=Elsa cell rollout::Overall rollout budget (${roll_budget}s) exhausted before $cell; remaining cells were left running. To go back while a move is still closed, run pool_upgrade_action=restore with its named backup; otherwise fix forward."
     exit 1
   fi
 
@@ -326,7 +326,7 @@ roll_one_cell() {
     exit 1
   fi
   if [ "$healthy" -ne 1 ]; then
-    echo "::error title=Elsa cell rollout::$cell did not become healthy; remaining cells were left running. To go back, set the pool's previous image tag and deploy."
+    echo "::error title=Elsa cell rollout::$cell did not become healthy; remaining cells were left running. To go back while a move is still closed, run pool_upgrade_action=restore with its named backup; otherwise fix forward."
     exit 1
   fi
 }
@@ -401,7 +401,7 @@ for pool in "${pools[@]}"; do
         fi
       done
       if [ "$neighbour_ok" -ne 1 ]; then
-        echo "::error title=Elsa cell rollout::Refusing to roll $cell because no neighbour in pool $pool is healthy. To go back, set the pool's previous image tag and deploy."
+        echo "::error title=Elsa cell rollout::Refusing to roll $cell because no neighbour in pool $pool is healthy. To go back while a move is still closed, run pool_upgrade_action=restore with its named backup; otherwise fix forward."
         exit 1
       fi
     fi

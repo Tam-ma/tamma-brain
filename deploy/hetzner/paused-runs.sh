@@ -39,6 +39,37 @@
 # query goes in on stdin, in a read-only transaction.
 set -uo pipefail
 
+# The engine of each published tamma-elsa image (BrainEngine.ApiVersion at its
+# commit). An image does not say it before it runs. Add a line with each new
+# cell image: the test wants one for every image CI checks, and whole-pool
+# moves refuse any target image not listed here.
+engine_of() {
+  case "$1" in
+  65fa001) echo 1 ;;
+  dff2ab5) echo 12 ;;
+  bb8d481) echo 16 ;;
+  f7aced7) echo 20 ;;
+  a24fdbf) echo 21 ;;
+  b1bd00b) echo 22 ;;
+  4f6b6f9) echo 23 ;;
+  314d8b4) echo 24 ;;
+  cc645aa) echo 25 ;;
+  bf98df1) echo 25 ;;
+  c9dc5e4) echo 25 ;;
+  6ddd6c0) echo 25 ;;
+  7b9904a) echo 27 ;;
+  esac
+}
+
+# --engine-of <image-ref>: prints the approved engine number for a listed
+# sha-<commit> image ref, or empty when unlisted/unknown.
+if [ "${1:-}" = "--engine-of" ]; then
+  if [[ "${2:-}" =~ :sha-([0-9a-f]{7})([0-9a-f]{33})?$ ]]; then
+    engine_of "${BASH_REMATCH[1]}"
+  fi
+  exit 0
+fi
+
 compose_file="${1:?usage: paused-runs.sh <compose file> <pool>...}"
 shift
 
@@ -62,27 +93,7 @@ newer_sql() {
   printf '%s' 'select count(*) filter (where case when engine ~ '\''^[0-9]{1,9}$'\'' then engine::int > '"$1"' else false end), count(*) filter (where kind is distinct from '\''object'\'' or props <> '\''object'\'') from (select json_typeof(state) as kind, json_typeof(state -> '\''properties'\'') as props, state -> '\''properties'\'' ->> '\''Tamma:BrainCell:RequiresEngine'\'' as engine from (select replace(replace("Data", '\''\\'\'', '\''//'\''), '\''\u0000'\'', '\'' '\'')::json as state from "Elsa"."WorkflowInstances" where "Status" = '\''Running'\'' and "ParentWorkflowInstanceId" is null) states) open_runs;'
 }
 
-# The engine of each published tamma-elsa image (BrainEngine.ApiVersion at its
-# commit). An image does not say it before it runs. Add a line with each new
-# cell image: the test wants one for every image CI checks.
-engine_of() {
-  case "$1" in
-  65fa001) echo 1 ;;
-  dff2ab5) echo 12 ;;
-  bb8d481) echo 16 ;;
-  f7aced7) echo 20 ;;
-  a24fdbf) echo 21 ;;
-  b1bd00b) echo 22 ;;
-  4f6b6f9) echo 23 ;;
-  314d8b4) echo 24 ;;
-  cc645aa) echo 25 ;;
-  bf98df1) echo 25 ;;
-  c9dc5e4) echo 25 ;;
-  6ddd6c0) echo 25 ;;
-  7b9904a) echo 27 ;;
-  b1be75c) echo 28 ;;
-  esac
-}
+# engine_of is defined above so --engine-of works without a compose file.
 
 # image_engine <pool>: the engine of the image the .env next to the compose
 # file gives the pool's cells, or nothing.

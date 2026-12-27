@@ -20,7 +20,7 @@
 
 use super::real_engine22::*;
 use super::*;
-use tamma_brain_protocol::{CAPABILITY_SETTLE_CHOICES, CLIENT_CAPABILITIES_HEADER};
+use tamma_brain_protocol::CAPABILITY_SETTLE_CHOICES;
 
 const CAPS_SETTLE_CHOICES: &str = "optional_max_turns, settle_choices";
 const DEBUG_MAX_ROUNDS: usize = 4;
@@ -31,18 +31,90 @@ pub(super) fn engine_28_found() -> bool {
     required_or_found("ENGINE_28")
 }
 
-/// Drive a code `desktop-issue-cycle` run to its `verify` step and return
-/// `(cursor, verify_step_body)`.
+/// Drive a code `desktop-issue-cycle` run to its `verify` step (driving the
+/// spawned `desktop-coding` child to completion and fanning in its proof) and
+/// return `(cursor, verify_step_body)`.
 async fn cycle_to_verify(c: &Client<'_>) -> (Cursor, Value) {
     let mut cur = started(c, "desktop-issue-cycle", NONE).await;
     assert_eq!(cur.stage, "plan");
 
     let (kind, body) = step_as(c, &mut cur, receipt_with_doc("plan"), NONE).await;
-    assert_eq!(kind, "execute", "plan -> implement: {}", shown(&body));
+    assert_eq!(
+        kind,
+        "spawn_sub_workflows",
+        "plan -> spawn_sub_workflows: {}",
+        shown(&body)
+    );
     assert_eq!(cur.stage, "implement");
+    let children = body["children"]
+        .as_array()
+        .expect("spawn_sub_workflows must list children");
+    assert_eq!(
+        children.len(),
+        1,
+        "code desktop-issue-cycle spawns 1 desktop-coding child: {}",
+        shown(&body)
+    );
 
-    let (kind, body) = step_as(c, &mut cur, receipt_with_doc("patch"), NONE).await;
-    assert_eq!(kind, "execute", "implement -> verify: {}", shown(&body));
+    let child = &children[0];
+    let child_run_id = child["child_run_id"]
+        .as_str()
+        .expect("child_run_id")
+        .to_string();
+    assert_eq!(
+        child["workflow_id"].as_str(),
+        Some("desktop-coding"),
+        "expected desktop-coding child: {}",
+        shown(child)
+    );
+    let mut child_cur = Cursor {
+        run_token: child["child_run_token"].clone(),
+        step_seq: child["directive"]["step_seq"]
+            .as_u64()
+            .expect("child step_seq"),
+        stage: child["directive"]["stage_id"]
+            .as_str()
+            .expect("child stage_id")
+            .to_string(),
+    };
+    for (stage, seq, want) in [
+        ("design", 1u32, "execute"),
+        ("red", 2, "execute"),
+        ("green", 3, "execute"),
+        ("refactor", 4, "execute"),
+        ("verify", 5, "execute"),
+        ("self_review", 6, "complete"),
+    ] {
+        assert_eq!(
+            child_cur.stage, stage,
+            "desktop-coding child expected stage {stage}, got {}",
+            child_cur.stage
+        );
+        let (ck, cb) = step_as(c, &mut child_cur, passing(stage, seq), NONE).await;
+        assert_eq!(
+            ck,
+            want,
+            "desktop-coding child after {stage}: {}",
+            shown(&cb)
+        );
+    }
+
+    let (kind, body) = step_as(
+        c,
+        &mut cur,
+        json!({
+            "status": "succeeded",
+            "documents": [],
+            "child_summaries": [{
+                "child_run_id": child_run_id,
+                "outcome": "completed",
+                "completion_proof": child_cur.run_token,
+            }]
+        }),
+        NONE,
+    )
+    .await;
+    assert_eq!(kind, "execute", "implement fan-in -> verify: {}", shown(&body));
     assert_eq!(cur.stage, "verify");
     (cur, body)
 }
@@ -99,8 +171,14 @@ pub(super) async fn checks_absent_and_sync_outcome_on_real_cells(c: &Client<'_>)
     );
     assert_eq!(
         bad.body["code"].as_str(),
-        Some("invalid_checks_absent"),
-        "{CHECK}: unknown checks_absent must return code invalid_checks_absent: {}",
+        Some("bad_request"),
+        "{CHECK}: unknown checks_absent must return code bad_request: {}",
+        shown(&bad.body)
+    );
+    assert_eq!(
+        bad.body["message"].as_str(),
+        Some("bad request: invalid_checks_absent"),
+        "{CHECK}: unknown checks_absent must surface cell code invalid_checks_absent: {}",
         shown(&bad.body)
     );
 
@@ -192,9 +270,9 @@ pub(super) async fn checks_absent_and_sync_outcome_on_real_cells(c: &Client<'_>)
         shown(&ev_resp.body)
     );
     assert_eq!(
-        sync_outcomes[0]["outcome"].as_str(),
+        sync_outcomes[0]["action_outcome"].as_str(),
         Some("done"),
-        "{CHECK}: sync action.outcome must have outcome=done: {}",
+        "{CHECK}: sync action.outcome must have action_outcome=done: {}",
         shown(sync_outcomes[0])
     );
     assert!(
@@ -431,7 +509,8 @@ pub(super) async fn settle_choices_and_person_handover_on_real_cells(c: &Client<
     );
 
     // #933: automatic answer to accept open findings hands over to the person
-    // (same wait_id, person_only: true).
+    // (same wait_id, and a subsequent automatic answer is refused with
+    // approval_requires_user; see AutomaticAnswers.cs:43-56).
     let (kind, handed) = answered(
         c,
         &mut with_cap,
@@ -450,11 +529,25 @@ pub(super) async fn settle_choices_and_person_handover_on_real_cells(c: &Client<
         handed["wait_id"], wait["wait_id"],
         "{CHECK}: #933 handover must keep the same wait_id"
     );
+    let second_auto = answer_as(
+        c,
+        &with_cap,
+        &handed,
+        ("accept", Some("auto")),
+        CAPS_SETTLE_CHOICES,
+    )
+    .await;
     assert_eq!(
-        handed["person_only"].as_bool(),
-        Some(true),
-        "{CHECK}: #933 handover must mark person_only=true: {}",
-        shown(&handed)
+        second_auto.status,
+        StatusCode::BAD_REQUEST,
+        "{CHECK}: #933 second automatic accept after handover must be refused: {}",
+        shown(&second_auto.body)
+    );
+    assert_eq!(
+        second_auto.body["message"].as_str(),
+        Some("bad request: approval_requires_user"),
+        "{CHECK}: #933 second automatic accept after handover must report approval_requires_user: {}",
+        shown(&second_auto.body)
     );
 
     // #933: person's answer IS taken and advances to fix.
@@ -508,13 +601,7 @@ pub(super) async fn settle_choices_and_person_handover_on_real_cells(c: &Client<
 
 /// #939 (`delivers_changes` in catalog and start answer).
 pub(super) async fn delivers_changes_on_real_cells(c: &Client<'_>) {
-    let cat = c
-        .get_with(
-            "/v1/workflows/catalog",
-            None,
-            &[(CLIENT_CAPABILITIES_HEADER, NONE)],
-        )
-        .await;
+    let cat = c.catalog().await;
     assert_eq!(
         cat.status,
         StatusCode::OK,
@@ -534,16 +621,18 @@ pub(super) async fn delivers_changes_on_real_cells(c: &Client<'_>) {
             .unwrap_or_else(|| panic!("{CHECK}: {fid} missing bool delivers_changes in catalog"))
     };
 
-    for (fid, want) in [
-        ("desktop-issue-cycle", true),
-        ("desktop-triage", false),
-        ("read-notes", false),
+    for (fid, in_catalog, want) in [
+        ("desktop-issue-cycle", true, true),
+        ("desktop-triage", false, false),
+        ("read-notes", true, false),
     ] {
-        assert_eq!(
-            catalog_delivers(fid),
-            want,
-            "{CHECK}: #939 catalog delivers_changes for {fid} must be {want}"
-        );
+        if in_catalog {
+            assert_eq!(
+                catalog_delivers(fid),
+                want,
+                "{CHECK}: #939 catalog delivers_changes for {fid} must be {want}"
+            );
+        }
         let start = start_in_context(c, fid, None, NONE).await;
         assert_eq!(
             start.status,

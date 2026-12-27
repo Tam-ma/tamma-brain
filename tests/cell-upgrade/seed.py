@@ -149,6 +149,17 @@ def stage_synthetic_store_inputs(
     if read_notes_src.is_dir() and not (flows_dir / "read-notes").exists():
         shutil.copytree(read_notes_src, flows_dir / "read-notes")
 
+    # Engine-28 rehearsal flow (requires engine >= 28) for rollback & retention checks.
+    hold_tpl = json.loads((base_flows_dir / "hold-notes" / "1.0.0.json").read_text(encoding="utf-8"))
+    e28_flow = json.loads(json.dumps(hold_tpl))
+    e28_flow["definitionId"] = "engine28-notes"
+    e28_flow["name"] = "Rehearsal engine28-notes"
+    e28_flow["requires"] = {"engine": ">=28"}
+    (flows_dir / "engine28-notes").mkdir(parents=True, exist_ok=True)
+    (flows_dir / "engine28-notes" / "1.0.0.json").write_text(
+        json.dumps(e28_flow, indent=2, ensure_ascii=False) + "\n", encoding="utf-8"
+    )
+
     # 3-level rehearsal flow (tree-root -> tree-mid -> contract-part) for deep-tree cancel checks.
     # tree-root uses a plain sub_flow stage (not for_each) so tree-mid may use for_each + sub_flow
     # (BrainFlowSubflows forbids nesting for_each+sub_flow inside for_each+sub_flow).
@@ -2362,7 +2373,7 @@ def cmd_self_test(repo_root: Path, relay_bin: str | None = None) -> None:
                     "--channel",
                     "production",
                     "--max-engine",
-                    "25",
+                    "28",
                 ]
                 for fid in disabled:
                     cmd.extend(["--disable", fid])

@@ -25,7 +25,7 @@ set -euo pipefail
 
 here="$(cd "$(dirname "$0")" && pwd)"
 check="$here/cell-health-check.sh"
-hint="To go back, set the pool's previous image tag and deploy."
+hint="To go back while a move is still closed, run pool_upgrade_action=restore with its named backup; otherwise fix forward."
 budget="${CELL_WAIT_BUDGET:-60}"
 interval="${CELL_WAIT_INTERVAL:-5}"
 read -r -a clock <<<"${CELL_WAIT_CLOCK:-date +%s}"

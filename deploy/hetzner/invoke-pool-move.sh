@@ -48,6 +48,13 @@ else
   fi
   [[ "$IMAGE_TAG" =~ ^(sha-[0-9a-f]{7,40}|[0-9]+\.[0-9]+\.[0-9]+)$ ]] \
     || { echo "::error::pool_upgrade_image_tag must be a pinned sha-<commit> or semver tag." >&2; exit 2; }
+  if [ "${ALLOW_UNLISTED_TARGET_ENGINE:-0}" != "1" ]; then
+    target_engine="$(bash deploy/hetzner/paused-runs.sh --engine-of "ghcr.io/tam-ma/tamma-elsa:${IMAGE_TAG}" 2>/dev/null || true)"
+    if [[ ! "$target_engine" =~ ^[1-9][0-9]*$ ]]; then
+      echo "::error::Target image tag '${IMAGE_TAG}' is not in deploy/hetzner/paused-runs.sh; refusing move before touching the host." >&2
+      exit 2
+    fi
+  fi
 fi
 
 COMMON_SSH_OPTS=(
@@ -68,7 +75,7 @@ trap cleanup_invoke EXIT
 
 "$SSH_BIN" -p "$SSH_PORT" "${COMMON_SSH_OPTS[@]}" -o ConnectTimeout=15 "$TARGET" \
   "mkdir -p '${STAGE_DIR}' && chmod 700 '${STAGE_DIR}'" </dev/null
-for f in deploy/hetzner/upgrade-cell-pool.sh deploy/hetzner/run-pool-move-remote.sh deploy/docker-compose.cells.yml deploy/hetzner/stuck-runs.sh deploy/hetzner/unexpected-runs.sh; do
+for f in deploy/hetzner/upgrade-cell-pool.sh deploy/hetzner/run-pool-move-remote.sh deploy/docker-compose.cells.yml deploy/hetzner/stuck-runs.sh deploy/hetzner/unexpected-runs.sh deploy/hetzner/paused-runs.sh; do
   "$SCP_BIN" -P "$SSH_PORT" "${COMMON_SSH_OPTS[@]}" "$f" "${TARGET}:${STAGE_DIR}/$(basename "$f")"
 done
 

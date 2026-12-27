@@ -42,7 +42,7 @@
 # the deploy can ask again. A cell with any other problem fails either way.
 set -euo pipefail
 
-hint="To go back, set the pool's previous image tag and deploy."
+hint="To go back while a move is still closed, run pool_upgrade_action=restore with its named backup; otherwise fix forward."
 err() { echo "::error title=Elsa cell health::$1"; failed=1; }
 decode() { jq -cn --arg b "$1" '$b | @base64d | fromjson | select(type == "object")' 2>/dev/null || true; }
 

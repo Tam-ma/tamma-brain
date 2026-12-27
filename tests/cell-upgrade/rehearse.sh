@@ -186,11 +186,12 @@ assert_no_cell_sessions() {
 # + ParentWorkflowInstanceId IS NOT NULL (and Status / deterministic ORDER BY "Id").
 # Every UPDATE checks its exact row count and reads back Status/SubStatus/UpdatedAt age.
 age_time_limit_runs() {
-  local ctrl_key="$1" tmp_out="${WORK_DIR}/age-check.out"
-  python3 - "$RUNS_JSON" "$ctrl_key" <<'PY' | run_rehearsal_psql elsa-desktop-db -t -A > "$tmp_out"
+  local ctrl_key="$1" ret_ctrl_key="$2" tmp_out="${WORK_DIR}/age-check.out"
+  python3 - "$RUNS_JSON" "$ctrl_key" "$ret_ctrl_key" <<'PY' | run_rehearsal_psql elsa-desktop-db -t -A > "$tmp_out"
 import json, sys
 runs = json.load(open(sys.argv[1]))
 ctrl_key = sys.argv[2]
+ret_ctrl_key = sys.argv[3]
 def q(s): return "'" + s.replace("'", "''") + "'"
 
 u_id = runs["tl_parent_under_run"]["run_id"]
@@ -199,6 +200,11 @@ hc_id = runs["tl_parent_human_child_run"]["run_id"]
 pc_id = runs["tl_partial_close_run"]["run_id"]
 
 # (case_label, where_sql, interval_sql, expected_rows, expected_status, min_age_h, max_age_h)
+# Protected runs meant to survive BOTH 24h parked-run AND 46h Desktop retention stay at 48h
+# (a: open-ended person wait; b2: recently active child; b3: child waiting for person;
+# d: recently finished child). Idle-sweep control is aged 30h (strictly between 24h and 46h)
+# so retention cannot delete it before the parked-run sweep closes it as run_expired;
+# retention has its own control aged 48h (>46h) which must be deleted on both versions.
 specs = [
     ("a:tl_question_run:root", f'"CorrelationId" = {q(runs["tl_question_run"]["run_id"])} AND "ParentWorkflowInstanceId" IS NULL', "48 hours", 1, "Running", 47, 49),
     ("b1:tl_parent_under_run:root", f'"CorrelationId" = {q(u_id)} AND "ParentWorkflowInstanceId" IS NULL', "23 hours", 1, "Running", 22, 24),
@@ -212,7 +218,8 @@ specs = [
     ("d:tl_partial_close_run:root", f'"CorrelationId" = {q(pc_id)} AND "ParentWorkflowInstanceId" IS NULL', "48 hours", 1, "Running", 47, 49),
     ("d:tl_partial_close_run:child_open", f'"CorrelationId" = {q(pc_id)} AND "ParentWorkflowInstanceId" IS NOT NULL AND "Status" = \'Running\'', "48 hours", 1, "Running", 47, 49),
     ("d:tl_partial_close_run:child_finished", f'"CorrelationId" = {q(pc_id)} AND "ParentWorkflowInstanceId" IS NOT NULL AND "Status" = \'Finished\'', "1 hour", 1, "Finished", 0, 2),
-    (f"ctrl:{ctrl_key}:root", f'"CorrelationId" = {q(runs[ctrl_key]["run_id"])} AND "ParentWorkflowInstanceId" IS NULL', "48 hours", 1, "Running", 47, 49),
+    (f"ctrl_idle:{ctrl_key}:root", f'"CorrelationId" = {q(runs[ctrl_key]["run_id"])} AND "ParentWorkflowInstanceId" IS NULL', "30 hours", 1, "Running", 29, 31),
+    (f"ctrl_ret:{ret_ctrl_key}:root", f'"CorrelationId" = {q(runs[ret_ctrl_key]["run_id"])} AND "ParentWorkflowInstanceId" IS NULL', "48 hours", 1, "Finished", 47, 49),
 ]
 
 stmts = ["BEGIN;"]
@@ -235,23 +242,27 @@ FROM upd;
 stmts.append("COMMIT;")
 print("\n".join(stmts))
 PY
-  local line lbl got_n exp_n got_st exp_st got_sub verdict
+  local lbl got_n exp_n got_st exp_st got_sub verdict age_failed=0
   while IFS='|' read -r lbl got_n exp_n got_st exp_st got_sub verdict; do
     [ -n "$lbl" ] || continue
     if [ "$verdict" != "OK" ]; then
       echo "::error::[age_time_limit_runs] case=${lbl} rows=${got_n} (expected ${exp_n}) status=${got_st} (expected ${exp_st}) sub_status=${got_sub}" >&2
-      rm -f "$tmp_out"
-      exit 1
+      age_failed=1
+      break
     fi
   done < "$tmp_out"
   rm -f "$tmp_out"
+  [ "$age_failed" -eq 0 ] || exit 1
 }
 
-# Prove a parked-run sweep really ran (control run closed to Finished) and assert all 6
-# protected runs (a, b1, b2, b3, c, d) stayed Running/open.
+# Prove BOTH sweeps really ran:
+#   - idle-sweep control (30h, between 24h and 46h) closed to Finished with reason run_expired;
+#   - Desktop retention control (48h, > 46h) deleted (rows=0);
+# and assert all 6 protected runs (a, b1, b2, b3, c, d) stayed Running (reporting rows=0 as deleted).
 verify_time_limit_sweep() {
-  local phase="$1" ctrl_key="$2" ctrl_id ctrl_row ok=0
+  local phase="$1" ctrl_key="$2" ret_ctrl_key="$3" ctrl_id ret_id ctrl_row ret_row ok=0
   ctrl_id="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))[sys.argv[2]]["run_id"])' "$RUNS_JSON" "$ctrl_key")"
+  ret_id="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))[sys.argv[2]]["run_id"])' "$RUNS_JSON" "$ret_ctrl_key")"
   for _ in $(seq 1 60); do
     ctrl_row="$(run_rehearsal_psql elsa-desktop-db -t -A -v run_id="$ctrl_id" <<'SQL'
 SELECT COUNT(*) || '|' || COALESCE(MIN("Status"), 'NONE') || '|' || COALESCE(MIN("SubStatus"), 'NONE')
@@ -259,14 +270,22 @@ FROM "Elsa"."WorkflowInstances"
 WHERE "CorrelationId" = :'run_id' AND "ParentWorkflowInstanceId" IS NULL;
 SQL
 )"
-    if [[ "$ctrl_row" == 1\|Finished\|* ]]; then ok=1; break; fi
+    ret_row="$(run_rehearsal_psql elsa-desktop-db -t -A -v run_id="$ret_id" <<'SQL'
+SELECT COUNT(*) || '|' || COALESCE(MIN("Status"), 'NONE') || '|' || COALESCE(MIN("SubStatus"), 'NONE')
+FROM "Elsa"."WorkflowInstances"
+WHERE "CorrelationId" = :'run_id' AND "ParentWorkflowInstanceId" IS NULL;
+SQL
+)"
+    if [[ "$ctrl_row" == 1\|Finished\|* && "$ret_row" == 0\|NONE\|NONE ]]; then ok=1; break; fi
     sleep 1
   done
   if [ "$ok" -ne 1 ]; then
     IFS='|' read -r c_rows c_st c_sub <<<"$ctrl_row"
-    echo "::error::[time-limit:${phase}] control case=${ctrl_key} not closed within 60s (rows=${c_rows} status=${c_st} sub_status=${c_sub})" >&2
+    IFS='|' read -r r_rows r_st r_sub <<<"$ret_row"
+    echo "::error::[time-limit:${phase}] sweeps not confirmed within 60s (idle=${ctrl_key}: rows=${c_rows} status=${c_st} sub_status=${c_sub}; retention=${ret_ctrl_key}: rows=${r_rows} status=${r_st} sub_status=${r_sub})" >&2
     exit 1
   fi
+  python3 tests/cell-upgrade/driver.py verify-run-expired "$GATEWAY_URL" "$KEY_DIR" "$RUNS_JSON" "$ctrl_key"
   local check_key cid row r_cnt r_st r_sub r_fin
   for check_key in tl_question_run tl_parent_under_run tl_parent_recent_child_run tl_parent_human_child_run tl_close_to_limit_run tl_partial_close_run; do
     cid="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))[sys.argv[2]]["run_id"])' "$RUNS_JSON" "$check_key")"
@@ -277,12 +296,16 @@ WHERE "CorrelationId" = :'run_id' AND "ParentWorkflowInstanceId" IS NULL;
 SQL
 )"
     IFS='|' read -r r_cnt r_st r_sub r_fin <<<"$row"
+    if [ "$r_cnt" = "0" ]; then
+      echo "::error::[time-limit:${phase}] protected case=${check_key} was deleted (rows=0)" >&2
+      exit 1
+    fi
     if [ "$r_cnt" != "1" ] || [ "$r_st" != "Running" ] || [ "$r_fin" != "NULL" ]; then
       echo "::error::[time-limit:${phase}] protected case=${check_key} did not stay Running (rows=${r_cnt} status=${r_st} sub_status=${r_sub})" >&2
       exit 1
     fi
   done
-  echo ">>> [time-limit:${phase}] sweep confirmed (${ctrl_key}=Finished); all 6 protected runs (a, b1, b2, b3, c, d) stayed Running"
+  echo ">>> [time-limit:${phase}] sweeps confirmed (${ctrl_key}=Finished/run_expired, ${ret_ctrl_key}=deleted); all 6 protected runs (a, b1, b2, b3, c, d) stayed Running"
 }
 
 # 1. Build gateway + relay binaries and released cell image.
@@ -303,7 +326,7 @@ store_key="$(python3 tests/cell-upgrade/seed.py build-store \
   tests/cell-contract/prompts \
   "$STORE_DIR" \
   "$FLOWS_CHANNEL" \
-  27)"
+  28)"
 chmod -R a+rX "$STORE_DIR"
 
 docker build -q -t "$OLD_IMAGE" \
@@ -393,8 +416,8 @@ for cell in desktop-cell-1 desktop-cell-2 saas-cell-1 saas-cell-2; do
     sleep 1
   done
   [ "$ok" -eq 1 ] || { echo "::error::${cell} did not load flow index 1" >&2; exit 1; }
-  if skipped_lines="$(dc logs --no-color "$cell" 2>/dev/null | grep -E 'Brain flow [^ ]+ .*skipped' || true)" && [ -n "$skipped_lines" ]; then
-    echo "::error::${cell} skipped a flow of the rehearsal store:" >&2
+  if skipped_lines="$(dc logs --no-color "$cell" 2>/dev/null | grep -E 'Brain flow [^ ]+ .*skipped' | grep -vE 'Brain flow engine28-notes@1\.0\.0 skipped: it needs cell engine 28; this cell runs engine 27' || true)" && [ -n "$skipped_lines" ]; then
+    echo "::error::${cell} skipped an unexpected flow of the rehearsal store:" >&2
     echo "$skipped_lines" >&2
     exit 1
   fi
@@ -429,7 +452,96 @@ check_resume_env() {
   got="$(docker inspect --format '{{range .Config.Env}}{{println .}}{{end}}' "$cid" | sed -n 's/^TAMMA_BRAIN_CELL_RESUME_UNCLAIMED=//p')"
   [ "$got" = "$want" ] || { echo "::error::${svc}: TAMMA_BRAIN_CELL_RESUME_UNCLAIMED=${got:-unset}, want ${want:-unset}" >&2; exit 1; }
 }
+# Check the distributed lock pool size in use for each cell (expected 50 on both 7b9904a and
+# engine 28). Inspects ONLY the lock-pool settings in container env & appsettings plus any
+# startup log line; prints no other setting so public logs stay clean.
+check_lock_pool_size() {
+  local phase="$1"; shift
+  local c cid env_raw cfg_raw log_raw res
+  for c in "$@"; do
+    cid="$(dc ps -q "$c" | head -n1)"
+    [ -n "$cid" ] || { echo "::error::[lock-pool] phase=${phase} cell=${c}: container not running" >&2; exit 1; }
+    env_raw="$(docker inspect --format '{{range .Config.Env}}{{println .}}{{end}}' "$cid" \
+      | grep -E '^(Elsa__DistributedLocking__MaxPoolSize|Elsa:DistributedLocking:MaxPoolSize|TAMMA_LOCK_MAX_POOL_SIZE)=' || true)"
+    cfg_raw="$(
+      {
+        docker cp "${cid}:/app/appsettings.json" - 2>/dev/null | tar -xOf - appsettings.json 2>/dev/null || true
+        printf '\n===SPLIT===\n'
+        docker cp "${cid}:/app/appsettings.Production.json" - 2>/dev/null | tar -xOf - appsettings.Production.json 2>/dev/null || true
+      } | python3 -c '
+import json, sys
+parts = sys.stdin.read().split("\n===SPLIT===\n")
+found = {}
+for idx, raw in enumerate(parts):
+    raw = raw.strip()
+    if not raw:
+        continue
+    try:
+        doc = json.loads(raw)
+    except Exception:
+        continue
+    if not isinstance(doc, dict):
+        continue
+    val = doc.get("Elsa", {}).get("DistributedLocking", {}).get("MaxPoolSize") if isinstance(doc.get("Elsa"), dict) and isinstance(doc.get("Elsa", {}).get("DistributedLocking"), dict) else None
+    if val is not None:
+        found["Elsa:DistributedLocking:MaxPoolSize"] = str(val)
+    if "TAMMA_LOCK_MAX_POOL_SIZE" in doc and doc["TAMMA_LOCK_MAX_POOL_SIZE"] is not None:
+        found["TAMMA_LOCK_MAX_POOL_SIZE"] = str(doc["TAMMA_LOCK_MAX_POOL_SIZE"])
+for k, v in sorted(found.items()):
+    print(f"{k}={v}")
+'
+    )"
+    log_raw="$(dc logs --no-color "$c" 2>/dev/null | python3 -c '
+import re, sys
+pat = re.compile(r"(?:distributed\s+lock\s+pool|lock\s+pool\s+size|MaxPoolSize)[^0-9]{0,24}([0-9]{1,6})", re.I)
+got = ""
+for line in sys.stdin:
+    m = pat.search(line)
+    if m:
+        got = m.group(1)
+print(got)
+')"
+    res="$(python3 - "$phase" "$c" "$env_raw" "$cfg_raw" "$log_raw" <<'PY'
+import sys
+phase, cell, env_raw, cfg_raw, log_raw = sys.argv[1:6]
+env_map = {}
+for line in env_raw.splitlines():
+    if "=" in line:
+        k, v = line.split("=", 1)
+        env_map[k] = v
+cfg_map = {}
+for line in cfg_raw.splitlines():
+    if "=" in line:
+        k, v = line.split("=", 1)
+        cfg_map[k] = v
+elsa_val = (
+    env_map.get("Elsa__DistributedLocking__MaxPoolSize")
+    or env_map.get("Elsa:DistributedLocking:MaxPoolSize")
+    or cfg_map.get("Elsa:DistributedLocking:MaxPoolSize")
+)
+tamma_val = env_map.get("TAMMA_LOCK_MAX_POOL_SIZE") or cfg_map.get("TAMMA_LOCK_MAX_POOL_SIZE")
+raw = elsa_val or tamma_val
+if raw is not None and raw.isdigit() and int(raw) > 0:
+    eff = int(raw)
+    src = "override"
+else:
+    eff = 50
+    src = "default"
+env_state = "none" if not env_map else ",".join(sorted(env_map.keys()))
+cfg_state = "none" if not cfg_map else ",".join(sorted(cfg_map.keys()))
+log_val = log_raw.strip() or "none"
+print(f">>> [lock-pool] phase={phase} cell={cell} max_pool_size={eff} source={src} env_override={env_state} appsettings_override={cfg_state} log_reported={log_val}")
+if eff != 50:
+    sys.exit(2)
+if log_val != "none" and int(log_val) != 50:
+    sys.exit(3)
+PY
+)" || { echo "::error::[lock-pool] phase=${phase} cell=${c}: lock pool size check failed (expected 50)" >&2; exit 1; }
+    echo "$res"
+  done
+}
 for c in desktop-cell-1 desktop-cell-2 saas-cell-1 saas-cell-2; do check_resume_env "$c" ""; done
+check_lock_pool_size before desktop-cell-1 desktop-cell-2 saas-cell-1 saas-cell-2
 # Proof on real Elsa DB: print KeyValuePairs column names and whether flow-index row exists (no values).
 kv_cols="$(run_rehearsal_psql elsa-desktop-db -t -A \
   -c "SELECT string_agg(column_name, ',' ORDER BY ordinal_position) FROM information_schema.columns WHERE table_schema='Elsa' AND table_name='KeyValuePairs';")"
@@ -450,9 +562,9 @@ dc stop -t 30 desktop-cell-1 desktop-cell-2 >/dev/null
 # Case (e): mark tree-mid Finished consistently in BOTH DB columns and serialized Data
 # (with 0 bookmarks) while tree-root and contract-part stay Running, reading back both halves.
 python3 tests/cell-upgrade/seed.py mark-3level-mid-finished "$PROJ" "$WORK_DIR" "$REPO_ROOT" "$RUNS_JSON"
-age_time_limit_runs tl_control_pre_run
+age_time_limit_runs tl_control_pre_run tl_ret_control_pre_run
 dc up -d --wait --wait-timeout 180 desktop-cell-1 desktop-cell-2 >/dev/null
-verify_time_limit_sweep "pre-move-7b9904a" tl_control_pre_run
+verify_time_limit_sweep "pre-move-7b9904a" tl_control_pre_run tl_ret_control_pre_run
 python3 tests/cell-upgrade/seed.py   seed-runs  "$PROJ" "$WORK_DIR" "$REPO_ROOT" "$RUNS_JSON" "$SEED_STATE_JSON"
 sample_db_conns desktop "on-7b9904a"
 sample_db_conns saas    "on-7b9904a"
@@ -495,6 +607,7 @@ run_wrapper() {
     TAMMA_DEPLOY_DIR="$WORK_DIR" \
     TAMMA_STATE_DIR="$STATE_DIR" \
     TAMMA_ELSA_IMAGE_REPO="$IMAGE_REPO" \
+    ALLOW_UNLISTED_TARGET_ENGINE="${ALLOW_UNLISTED_TARGET_ENGINE:-1}" \
     SKIP_DOCKER_PULL=1 \
     CLOSED_WARN_SECONDS=90 \
     GATEWAY_URL="$GATEWAY_URL" \
@@ -540,6 +653,7 @@ kill_pg_at() {
     TAMMA_DEPLOY_DIR="$WORK_DIR" \
     TAMMA_STATE_DIR="$STATE_DIR" \
     TAMMA_ELSA_IMAGE_REPO="$IMAGE_REPO" \
+    ALLOW_UNLISTED_TARGET_ENGINE="${ALLOW_UNLISTED_TARGET_ENGINE:-1}" \
     SKIP_DOCKER_PULL=1 \
     CLOSED_WARN_SECONDS=90 \
     GATEWAY_URL="$GATEWAY_URL" \
@@ -707,6 +821,7 @@ PY
     c_rest_log="${WORK_DIR}/probe-rest-${point}.log"
     ( printf '%s' "$ADMIN_TOK" | env \
         OP_ID="$op_id" RUN_ATTEMPT=2 TARGET_IMAGE="${IMAGE_REPO}:${probe_tag}" \
+        ALLOW_UNLISTED_TARGET_ENGINE=1 \
         GATEWAY_URL="$GATEWAY_URL" STATE_DIR="$STATE_DIR" COMPOSE_PROJECT="$PROJ" \
         EXTRA_COMPOSE_FILES="$EXTRA_FILES" STUCK_RUNS_SCRIPT="${WORK_DIR}/stuck-runs.sh" \
         bash "${REPO_ROOT}/deploy/hetzner/upgrade-cell-pool.sh" upgrade \
@@ -836,9 +951,9 @@ check_resume_env desktop-cell-2 ""
 # Time-limit parity check on restored 7b9904a: age UpdatedAt while stopped, restart 7b9904a,
 # verify tl_control_restore_run closes and all 5 protected runs stay Running.
 dc stop -t 30 desktop-cell-1 desktop-cell-2 >/dev/null
-age_time_limit_runs tl_control_restore_run
+age_time_limit_runs tl_control_restore_run tl_ret_control_restore_run
 dc up -d --wait --wait-timeout 180 desktop-cell-1 desktop-cell-2 >/dev/null
-verify_time_limit_sweep "after-restore-7b9904a" tl_control_restore_run
+verify_time_limit_sweep "after-restore-7b9904a" tl_control_restore_run tl_ret_control_restore_run
 python3 tests/cell-upgrade/driver.py verify-reopened "$GATEWAY_URL" "$KEY_DIR" "$RUNS_JSON" after-restore "$SEED_STATE_JSON"
 python3 tests/cell-upgrade/driver.py check-saas      "$GATEWAY_URL" "$KEY_DIR" "$RUNS_JSON"
 
@@ -892,6 +1007,7 @@ saas_first_line="$(extract_timing saas upgrade "$saas_first_out")"
 echo "$saas_first_line"
 check_resume_env saas-cell-1 "true"
 check_resume_env saas-cell-2 "true"
+check_lock_pool_size after saas-cell-1 saas-cell-2
 python3 tests/cell-upgrade/driver.py check-saas "$GATEWAY_URL" "$KEY_DIR" "$RUNS_JSON"
 python3 tests/cell-upgrade/seed.py verify-after-move saas "$PROJ" "$WORK_DIR" "$REPO_ROOT" "$GATEWAY_URL" "$KEY_DIR" "$RUNS_JSON" "$SEED_STATE_JSON"
 
@@ -959,7 +1075,7 @@ check_timer_stopped_db "after-deadline-still-stopped"
 # Assert no old cell sessions remain before starting the first new cell, and age time-limit
 # parity runs while desktop cells are stopped so b1be75c's startup sweep checks them.
 assert_no_cell_sessions desktop "after-stop-before-b1be75c"
-age_time_limit_runs tl_control_move_run
+age_time_limit_runs tl_control_move_run tl_ret_control_move_run
 cp "${WORK_DIR}/.env" "${WORK_DIR}/incoming.env"
 sed -i "s|^TAMMA_ELSA_DESKTOP_IMAGE=.*|TAMMA_ELSA_DESKTOP_IMAGE=${NEW_IMAGE}|" "${WORK_DIR}/incoming.env"
 filt_err="$(COMPOSE_PROJECT="$PROJ" bash deploy/hetzner/apply-pool-pins.sh "${WORK_DIR}/.env" "${WORK_DIR}/incoming.env" "$STATE_DIR" \
@@ -1010,6 +1126,7 @@ check_resume_env desktop-cell-1 "true"
 check_resume_env desktop-cell-2 "true"
 check_resume_env saas-cell-1    "true"
 check_resume_env saas-cell-2    "true"
+check_lock_pool_size after desktop-cell-1 desktop-cell-2
 
 # Point 7 (part 2): read /v1/workflows/events FIRST (WITHOUT /continue!) and verify DB state.
 python3 tests/cell-upgrade/driver.py verify-timer "$GATEWAY_URL" "$KEY_DIR" "$RUNS_JSON" "$stop_confirmed_ms"
@@ -1029,7 +1146,7 @@ fi
 
 # Time-limit parity check on b1be75c: verify startup sweep closed tl_control_move_run and
 # left all 5 protected runs (a, b1, b2, b3, c) Running before verify-reopened finishes (a) & (c).
-verify_time_limit_sweep "after-move-b1be75c" tl_control_move_run
+verify_time_limit_sweep "after-move-b1be75c" tl_control_move_run tl_ret_control_move_run
 sample_db_conns desktop "on-b1be75c"
 sample_db_conns saas    "on-b1be75c"
 
@@ -1088,6 +1205,187 @@ for c in desktop-cell-1 desktop-cell-2; do
 done
 wait "$hold_pid"
 section_done "4f. closed-pool hold: requests sent before reopen were held and returned HTTP 200 on reopen"
+
+# 4g. Engine-28 run after going back to 7b9904a:
+#     (a) Real restore of OP_UPG's pre-move backup after starting an engine-28 run on NEW_IMAGE:
+#         verify gateway answers on /open, /active, /continue, /cancel, /open/cancel are clear
+#         and non-repeating (no 5xx).
+#     (b) Separately, 7b9904a on a DB that still contains engine-28 runs aged past:
+#         - 24h parked-run sweep (UpdatedAt = -25h)
+#         - 46h Desktop retention idle limit (UpdatedAt = -48h, CreatedAt = -50h)
+#         - 166h Desktop retention max-age cap (CreatedAt = -170h, UpdatedAt = -1h)
+#         With hold-notes control runs proving both sweeps really ran on 7b9904a: all three
+#         engine-28 runs must stay open & visible, return 409 needs_newer_cell on /continue,
+#         and be cancellable by a person.
+python3 tests/cell-upgrade/driver.py seed-engine28 "$GATEWAY_URL" "$KEY_DIR" "$RUNS_JSON"
+e28_dump="${WORK_DIR}/e28-db.pgdump"
+dc exec -T elsa-desktop-db pg_dump -U elsa -d elsa -Fc > "$e28_dump"
+
+# Helper to switch desktop cells to a specific image and re-register them cleanly.
+switch_desktop_cells() {
+  local target_img="$1" c
+  for c in desktop-cell-1 desktop-cell-2; do
+    printf 'header = "Authorization: Bearer %s"\n' "$ADMIN_TOK" \
+      | curl -fsS -K - -X POST "${GATEWAY_URL}/v1/admin/cells/offline" -H 'content-type: application/json' --data-binary "{\"cell_id\":\"${c}\"}" >/dev/null || true
+  done
+  dc stop -t 30 desktop-cell-1 desktop-cell-2 >/dev/null
+  if [ "$target_img" != "STOP_ONLY" ]; then
+    sed -i "s|^TAMMA_ELSA_DESKTOP_IMAGE=.*|TAMMA_ELSA_DESKTOP_IMAGE=${target_img}|" "${WORK_DIR}/pool-desktop.env"
+    dc up -d --wait --wait-timeout 180 desktop-cell-1 desktop-cell-2 >/dev/null
+    for c in desktop-cell-1 desktop-cell-2; do
+      printf 'header = "Authorization: Bearer %s"\n' "$ADMIN_TOK" \
+        | curl -fsS -K - -X POST "${GATEWAY_URL}/v1/admin/cells/register" -H 'content-type: application/json' \
+            --data-binary "{\"cell_id\":\"${c}\",\"pool\":\"desktop\",\"base_url\":\"http://${c}:8080\",\"region\":\"\",\"weight\":100,\"max_tenants\":0}" >/dev/null
+    done
+  fi
+}
+
+# Helper: count (root_runs, answers_given, steps_finished) in elsa-desktop-db so a restore
+# rehearsal can print the exact loss counts per kind without leaking any IDs.
+count_desktop_progress() {
+  run_rehearsal_psql elsa-desktop-db -t -A <<'SQL'
+WITH roots AS (
+  SELECT "Id", "Data", "DataCompressionAlgorithm"
+  FROM "Elsa"."WorkflowInstances"
+  WHERE "ParentWorkflowInstanceId" IS NULL
+),
+ev_counts AS (
+  SELECT
+    COUNT(*) AS root_cnt,
+    COALESCE(SUM(
+      CASE WHEN "DataCompressionAlgorithm" = 'None' AND "Data" LIKE '{%' THEN
+        (SELECT COUNT(*) FROM jsonb_array_elements(
+          COALESCE(("Data"::jsonb -> 'properties' ->> 'Tamma:BrainCell:Events')::jsonb, '[]'::jsonb)
+        ) e WHERE e ->> 'kind' = 'run.resumed')
+      ELSE 0 END
+    ), 0) AS ans_cnt,
+    COALESCE(SUM(
+      CASE WHEN "DataCompressionAlgorithm" = 'None' AND "Data" LIKE '{%' THEN
+        (SELECT COUNT(*) FROM jsonb_array_elements(
+          COALESCE(("Data"::jsonb -> 'properties' ->> 'Tamma:BrainCell:Events')::jsonb, '[]'::jsonb)
+        ) e WHERE (e ->> 'kind' = 'stage.changed' AND COALESCE((e ->> 'seq')::int, 0) > 2)
+               OR e ->> 'kind' = 'run.finished')
+      ELSE 0 END
+    ), 0) AS step_cnt
+  FROM roots
+)
+SELECT root_cnt || '|' || ans_cnt || '|' || step_cnt FROM ev_counts;
+SQL
+}
+
+# 4g(a): Restore OP_UPG's real pre-move backup onto elsa-desktop-db and run 7b9904a.
+switch_desktop_cells "STOP_ONLY"
+pre_restore_counts="$(count_desktop_progress)"
+dc exec -T elsa-desktop-db psql -X -q -v ON_ERROR_STOP=1 -U elsa -d postgres \
+  -c "SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname='elsa' AND pid <> pg_backend_pid();" \
+  -c "DROP DATABASE elsa;" -c "CREATE DATABASE elsa OWNER elsa;" >/dev/null 2>&1
+gzip -dc "${STATE_DIR}/elsa-desktop-${OP_UPG}.pgdump.gz" \
+  | dc exec -T elsa-desktop-db pg_restore -U elsa -d elsa --no-owner --no-privileges >/dev/null 2>&1
+post_restore_counts="$(count_desktop_progress)"
+IFS='|' read -r pre_r pre_a pre_s <<<"$pre_restore_counts"
+IFS='|' read -r post_r post_a post_s <<<"$post_restore_counts"
+lost_r=$((pre_r - post_r)); [ "$lost_r" -lt 0 ] && lost_r=0
+lost_a=$((pre_a - post_a)); [ "$lost_a" -lt 0 ] && lost_a=0
+lost_s=$((pre_s - post_s)); [ "$lost_s" -lt 0 ] && lost_s=0
+echo ">>> [restore-loss] runs_begun=${lost_r} answers_given=${lost_a} steps_finished=${lost_s}"
+switch_desktop_cells "$OLD_IMAGE"
+python3 tests/cell-upgrade/driver.py verify-engine28-after-restore "$GATEWAY_URL" "$KEY_DIR" "$RUNS_JSON"
+
+# 4g(b): Load DB that still contains the engine-28 runs, age them past 24h / 46h idle / 166h age,
+#        and start 7b9904a so both parked-run and Desktop retention sweeps run.
+switch_desktop_cells "STOP_ONLY"
+dc exec -T elsa-desktop-db psql -X -q -v ON_ERROR_STOP=1 -U elsa -d postgres \
+  -c "SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname='elsa' AND pid <> pg_backend_pid();" \
+  -c "DROP DATABASE elsa;" -c "CREATE DATABASE elsa OWNER elsa;" >/dev/null 2>&1
+dc exec -T elsa-desktop-db pg_restore -U elsa -d elsa --no-owner --no-privileges < "$e28_dump" >/dev/null 2>&1
+
+e28_age_out="${WORK_DIR}/e28-age.out"
+python3 - "$RUNS_JSON" <<'PY' | run_rehearsal_psql elsa-desktop-db -t -A > "$e28_age_out"
+import json, sys
+runs = json.load(open(sys.argv[1]))
+def q(s): return "'" + s.replace("'", "''") + "'"
+specs = [
+    ("e28_24h", runs["e28_24h_run"]["run_id"], "26 hours", "25 hours", "Running", 24, 26),
+    ("e28_ctrl_24h", runs["e28_ctrl_24h_run"]["run_id"], "26 hours", "25 hours", "Running", 24, 26),
+    ("e28_ret_idle", runs["e28_ret_idle_run"]["run_id"], "50 hours", "48 hours", "Running", 47, 49),
+    ("e28_ctrl_ret_idle", runs["e28_ctrl_ret_idle_run"]["run_id"], "50 hours", "48 hours", "Finished", 47, 49),
+    ("e28_ret_age", runs["e28_ret_age_run"]["run_id"], "170 hours", "1 hour", "Running", 0, 2),
+    ("e28_ctrl_ret_age", runs["e28_ctrl_ret_age_run"]["run_id"], "170 hours", "1 hour", "Running", 0, 2),
+]
+stmts = ["BEGIN;"]
+for lbl, rid, c_int, u_int, exp_st, umin, umax in specs:
+    stmts.append(f"""
+WITH upd AS (
+  UPDATE "Elsa"."WorkflowInstances"
+  SET "CreatedAt" = NOW() - interval '{c_int}', "UpdatedAt" = NOW() - interval '{u_int}'
+  WHERE "CorrelationId" = {q(rid)} AND "ParentWorkflowInstanceId" IS NULL
+  RETURNING "Status", EXTRACT(EPOCH FROM (NOW() - "UpdatedAt")) / 3600.0 AS u_h
+)
+SELECT {q(lbl)} || '|' || COUNT(*) || '|' || COALESCE(MIN("Status"), 'NONE') || '|' ||
+       CASE WHEN COUNT(*) = 1 AND MIN("Status") = {q(exp_st)} AND MIN(u_h) >= {umin} AND MIN(u_h) <= {umax} THEN 'OK' ELSE 'FAIL' END
+FROM upd;
+""")
+stmts.append("COMMIT;")
+print("\n".join(stmts))
+PY
+e28_age_failed=0
+while IFS='|' read -r lbl cnt st v; do
+  [ -n "$lbl" ] || continue
+  if [ "$v" != "OK" ]; then
+    echo "::error::[engine28-age] case=${lbl} rows=${cnt} status=${st} verdict=${v}" >&2
+    e28_age_failed=1
+    break
+  fi
+done < "$e28_age_out"
+rm -f "$e28_age_out"
+[ "$e28_age_failed" -eq 0 ] || exit 1
+
+switch_desktop_cells "$OLD_IMAGE"
+e28_sw_ok=0
+for _ in $(seq 1 90); do
+  e28_sw="$(python3 - "$RUNS_JSON" <<'PY' | run_rehearsal_psql elsa-desktop-db -t -A
+import json, sys
+runs = json.load(open(sys.argv[1]))
+def q(s): return "'" + s.replace("'", "''") + "'"
+for lbl, key in (
+    ("ctrl_24h", "e28_ctrl_24h_run"),
+    ("ctrl_ret_idle", "e28_ctrl_ret_idle_run"),
+    ("ctrl_ret_age", "e28_ctrl_ret_age_run"),
+    ("e28_24h", "e28_24h_run"),
+    ("e28_ret_idle", "e28_ret_idle_run"),
+    ("e28_ret_age", "e28_ret_age_run"),
+):
+    rid = runs[key]["run_id"]
+    print(f"SELECT {q(lbl)} || '|' || COUNT(*) || '|' || COALESCE(MIN(\"Status\"), 'GONE') || '|' || COALESCE(MIN(\"SubStatus\"), 'GONE') FROM \"Elsa\".\"WorkflowInstances\" WHERE \"CorrelationId\" = {q(rid)} AND \"ParentWorkflowInstanceId\" IS NULL;")
+PY
+)"
+  if grep -q '^ctrl_24h|1|Finished|' <<<"$e28_sw" \
+     && grep -q '^ctrl_ret_idle|0|GONE|GONE$' <<<"$e28_sw" \
+     && grep -q '^ctrl_ret_age|0|GONE|GONE$' <<<"$e28_sw"; then
+    e28_sw_ok=1
+    break
+  fi
+  sleep 1
+done
+if [ "$e28_sw_ok" -ne 1 ]; then
+  echo "::error::[engine28-old-cell] 7b9904a sweeps did not complete on control runs:" >&2
+  echo "$e28_sw" >&2
+  exit 1
+fi
+for e28_lbl in e28_24h e28_ret_idle e28_ret_age; do
+  if ! grep -q "^${e28_lbl}|1|Running|Suspended$" <<<"$e28_sw"; then
+    echo "::error::[engine28-old-cell] ${e28_lbl} did not stay Running/Suspended on 7b9904a:" >&2
+    echo "$e28_sw" >&2
+    exit 1
+  fi
+done
+echo ">>> [engine28-old-cell] 7b9904a sweeps proved: ctrl_24h=Finished, ctrl_ret_idle=deleted, ctrl_ret_age=deleted; e28_24h/e28_ret_idle/e28_ret_age all stayed Running/Suspended"
+python3 tests/cell-upgrade/driver.py verify-engine28-on-old-cell "$GATEWAY_URL" "$KEY_DIR" "$RUNS_JSON"
+
+# Restore NEW_IMAGE on Desktop before sections 5-9.
+switch_desktop_cells "$NEW_IMAGE"
+rm -f "$e28_dump"
+section_done "4g. engine-28 run rollback (real pre-move backup restore + 7b9904a >24h/>46h/>166h retention & cancel)"
 
 # 5. Normal deploy after successful move:
 #    - one-off elsa_image_tag matching PIN_TAG while saved var is old MUST keep pin

@@ -64,6 +64,7 @@ STOP_TIMEOUT="${STOP_TIMEOUT:-60}"; WAIT_TIMEOUT="${WAIT_TIMEOUT:-240}"; DRAIN_W
 CLOSE_RETRY_WAIT="${CLOSE_RETRY_WAIT:-1}"
 STUCK_RUNS_SCRIPT="${STUCK_RUNS_SCRIPT:-${COMPOSE_DIR}/stuck-runs.sh}"
 UNEXPECTED_RUNS_SCRIPT="${UNEXPECTED_RUNS_SCRIPT:-${COMPOSE_DIR}/unexpected-runs.sh}"
+PAUSED_RUNS_SCRIPT="${PAUSED_RUNS_SCRIPT:-${COMPOSE_DIR}/paused-runs.sh}"
 
 # Validate numeric limits before any arithmetic or timeout invocation (`timeout 0` means no limit).
 require_pos_int() {
@@ -1301,7 +1302,7 @@ else
 fi
 
 if [ -n "$STAGE_DIR" ] && [ -d "$STAGE_DIR" ]; then
-  for sf in docker-compose.cells.yml stuck-runs.sh unexpected-runs.sh; do
+  for sf in docker-compose.cells.yml stuck-runs.sh unexpected-runs.sh paused-runs.sh; do
     if [ -f "${STAGE_DIR}/${sf}" ]; then
       if ! run_bounded "$CMD_TIMEOUT" cp "${STAGE_DIR}/${sf}" "${COMPOSE_DIR}/${sf}.tmp.$$" 2>>"$DETAIL_LOG" \
         || ! mv "${COMPOSE_DIR}/${sf}.tmp.$$" "${COMPOSE_DIR}/${sf}" 2>>"$DETAIL_LOG"; then
@@ -1310,6 +1311,13 @@ if [ -n "$STAGE_DIR" ] && [ -d "$STAGE_DIR" ]; then
       fi
     fi
   done
+fi
+if [ "$ACTION" != "restore" ] && [ "${ALLOW_UNLISTED_TARGET_ENGINE:-0}" != "1" ]; then
+  [ -r "$PAUSED_RUNS_SCRIPT" ] \
+    || fail_preflight "unknown_target_engine" "Approved cell engine list (${PAUSED_RUNS_SCRIPT}) is missing; refusing move before closing ${POOL}."
+  target_engine="$(bash "$PAUSED_RUNS_SCRIPT" --engine-of "$TARGET_IMAGE" 2>/dev/null || true)"
+  [[ "$target_engine" =~ ^[1-9][0-9]*$ ]] \
+    || fail_preflight "unknown_target_engine" "Target image ${TARGET_IMAGE} is not in the approved cell engine list; refusing move before closing ${POOL}."
 fi
 # Pull under the lock, so that no other deploy inspects what this tag names concurrently.
 if [ "$ACTION" != "restore" ] && [ "${PULL_TARGET:-0}" = "1" ]; then

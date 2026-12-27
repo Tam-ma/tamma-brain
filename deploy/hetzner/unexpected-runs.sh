@@ -253,6 +253,7 @@ PUBLIC_DEFINITION_IDS = frozenset({
     "commit-plain",
     "contract-part",
     "drop-preview",
+    "engine28-notes",
     "file-issues",
     "fix-and-check",
     "hold-notes",

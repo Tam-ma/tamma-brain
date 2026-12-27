@@ -978,10 +978,9 @@ person's.
 - `#918`: direction document `sha256` marker on stuck `desktop-coding`/`desktop-debug` review loops (gateway #168).
 - `#912` (engine 27): durable temporary-error retry (`temporary_error_retry`). Today's gateway does not declare or forward `temporary_error_retry` yet, so runs keep today's behaviour until the gateway adopts it.
 
-**Tamma b1be75c6 (engine 28: #923, #933, #934, #935, #938, #939).**
-- `#923`: parked-tree expiry, interrupted-cancel sweep, ownership checks on `/workflows/active` and `/workflows/open`, unstarted children handling, cumulative done-action summaries on cancel, and lock pool minimum size.
-- `#933`: automatic answers choosing to finish with open review findings hand over to the person (`person_only: true`, same `wait_id`); a person's answer is taken.
-- `#934` (engine 28): verify steps announce `accepts_checks_absent` (`["build", "lint"]`) and accept `checks_absent` for checks a project does not define (`400 invalid_checks_absent` on unknown names).
+**Tamma `release/engine-29` (engine 29: #933, #934, #935, #938, #939; engine 28 is not moved).**
+- `#933`: automatic answers choosing to finish with open review findings hand over to the person (same `wait_id`; subsequent automatic answers return `400 approval_requires_user`); a person's answer is taken.
+- `#934` (feature floor engine 28): verify steps announce `accepts_checks_absent` (`["build", "lint"]`) and accept `checks_absent` for checks a project does not define (`400 invalid_checks_absent` on unknown names).
 - `#935`: `desktop-debug` runs for clients declaring `settle_choices` advance from exhausted `settle` without votes to `settle_orchestrator` (`review_settle_person`).
 - `#938`: stage-level `action.outcome` is recorded (omitting `action_key`) when a step asks for `action_outcome` without a declared action call (`desktop-issue-cycle`/`sync`).
 - `#939`: `delivers_changes` in catalog and start answers means landing code in the repository (`desktop-issue-cycle`: `true`; `desktop-triage` and reading flows with `git_read`/`forge_read`/`web`: `false`).

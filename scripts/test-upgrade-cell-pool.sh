@@ -919,6 +919,8 @@ run_u() {
   printf '%s' "test-admin-secret" | env PATH="$stub/u/bin:$PATH" \
     OP_ID="$op_id" RUN_ATTEMPT="$attempt" STUB_DIR="$stub/u" STUB_LOG="$stub/u/log" STATE_DIR="$stub/u/state" \
     STUCK_RUNS_SCRIPT="$stub/u/stuck-runs.sh" UNEXPECTED_RUNS_SCRIPT="$stub/u/unexpected-runs.sh" \
+    PAUSED_RUNS_SCRIPT="$PWD/deploy/hetzner/paused-runs.sh" \
+    ALLOW_UNLISTED_TARGET_ENGINE="${ALLOW_UNLISTED_TARGET_ENGINE:-1}" \
     MIN_FREE_MIB=1 DRAIN_WAIT=0 WAIT_TIMEOUT=2 CLOSE_RETRY_WAIT=0 \
     "$@" bash "$upgrade" "$action" "$stub/u/docker-compose.cells.yml" -- "$pool"
 }
@@ -990,7 +992,7 @@ STUB
     exec 9>"$stub/p4/state/deploy.lock"
     flock -n 9
     rc=0
-    ADMIN_TOKEN="tok" RUN_ATTEMPT="9" SSH_BIN="$stub/p4/bin/ssh" SCP_BIN="$stub/p4/bin/scp" \
+    ADMIN_TOKEN="tok" RUN_ATTEMPT="9" ALLOW_UNLISTED_TARGET_ENGINE=1 SSH_BIN="$stub/p4/bin/ssh" SCP_BIN="$stub/p4/bin/scp" \
       REMOTE_DEPLOY_DIR="$stub/p4/deploy" TAMMA_DEPLOY_DIR="$stub/p4/deploy" TAMMA_STATE_DIR="$stub/p4/state" \
       SKIP_DOCKER_PULL=1 bash "$invoke" op-p4 upgrade desktop sha-abcdef1 0 local@host 22 "$stub/ssh" >/dev/null 2>&1 || rc=$?
     [ "$rc" -ne 0 ] || echo "FAIL_LOCK" > "$stub/p4/err"
@@ -3525,7 +3527,82 @@ M7MV
     fail "M8: rehearse.sh still pipes gunzip -c into head -c under pipefail"
   fi
   grep -q 'sys\.stdin\.buffer\.read()' "$rehearse" || fail "M8: rehearse.sh does not read full Redis RDB stream to EOF"
+
+  # M9: upgrade-cell-pool.sh refuses unlisted/unknown target engine (including sha-b1be75c) before closing anything.
+  for bad_tag in sha-b1be75c sha-deadbee; do
+    : > "$stub/u/log"
+    rc=0; out_unk="$(ALLOW_UNLISTED_TARGET_ENGINE=0 run_u "op-unk-${bad_tag}" upgrade TARGET_IMAGE="ghcr.io/tam-ma/tamma-elsa:${bad_tag}" 2>&1)" || rc=$?
+    if [ "$rc" -eq 0 ] || ! grep -q "unknown_target_engine" <<<"$out_unk" || grep -q '^compose stop' "$stub/u/log"; then
+      fail "M9 (${bad_tag}): expected unknown_target_engine refusal before closing! rc=$rc out=$out_unk"
+    fi
+  done
 fi
+
+# M10: invoke-pool-move.sh refuses unlisted/unknown target engine (including sha-b1be75c) BEFORE SSH.
+mkdir -p "$stub/m10/bin" "$stub/m10/ssh"
+: > "$stub/m10/ssh/id"; : > "$stub/m10/ssh/known_hosts"
+cat > "$stub/m10/bin/ssh" <<'STUB'
+#!/usr/bin/env bash
+echo "SSH_CALLED" >&2; exit 99
+STUB
+chmod +x "$stub/m10/bin/ssh"
+for bad_tag in sha-b1be75c sha-deadbee; do
+  rc=0; out_inv="$(ADMIN_TOKEN="tok" RUN_ATTEMPT="1" SSH_BIN="$stub/m10/bin/ssh" SCP_BIN="$stub/m10/bin/ssh" \
+    bash "$invoke" "op-inv-${bad_tag}" upgrade desktop "$bad_tag" 0 local@host 22 "$stub/m10/ssh" 2>&1)" || rc=$?
+  if [ "$rc" -eq 0 ] || grep -q "SSH_CALLED" <<<"$out_inv" || ! grep -q "not in deploy/hetzner/paused-runs.sh" <<<"$out_inv"; then
+    fail "M10 (${bad_tag}): invoke-pool-move.sh did not refuse unlisted tag before SSH! rc=$rc out=$out_inv"
+  fi
+done
+
+# M11: apply-pool-pins.sh normal-deploy engine guard:
+#   (a) pre-move 7b9904a (no move/pin state), unchanged tag -> works;
+#   (b) after a move (pin cleared), tag changed BACK to 7b9904a -> refused, nothing touched;
+#   (c) tag changed FORWARD without a move -> refused, nothing touched;
+#   (d) tag unchanged -> works;
+#   (e) after a real restore back to 7b9904a -> subsequent normal deploy with 7b9904a works.
+mkdir -p "$stub/m11/bin" "$stub/m11/state"
+cat > "$stub/m11/bin/timeout" <<'STUB'
+#!/usr/bin/env bash
+while [ "$#" -gt 0 ]; do
+  case "$1" in -k) shift 2 ;; -*) shift ;; *) shift; break ;; esac
+done
+exec "$@"
+STUB
+cat > "$stub/m11/bin/docker" <<'STUB'
+#!/usr/bin/env bash
+set -euo pipefail
+case "${1:-}" in
+  ps) echo "cid-desktop-cell-1" ;;
+  inspect) cat "$M11_DIR/running_id" ;;
+  image)
+    shift 2 # image inspect
+    ref="${@: -1}"
+    printf 'sha256:id-%s\n' "${ref##*:}" ;;
+  volume) echo "vol-elsa-desktop-pg" ;;
+esac
+STUB
+chmod +x "$stub/m11/bin/timeout" "$stub/m11/bin/docker"
+run_pins_m11() {
+  local old_t="$1" new_t="$2" run_t="$3"
+  printf 'TAMMA_ELSA_DESKTOP_IMAGE=ghcr.io/tam-ma/tamma-elsa:%s\nTAMMA_ELSA_SAAS_IMAGE=ghcr.io/tam-ma/tamma-elsa:%s\n' "$old_t" "$old_t" > "$stub/m11/old.env"
+  printf 'TAMMA_ELSA_DESKTOP_IMAGE=ghcr.io/tam-ma/tamma-elsa:%s\nTAMMA_ELSA_SAAS_IMAGE=ghcr.io/tam-ma/tamma-elsa:%s\n' "$new_t" "$old_t" > "$stub/m11/new.env"
+  printf 'sha256:id-%s\n' "$run_t" > "$stub/m11/running_id"
+  PATH="$stub/m11/bin:$PATH" M11_DIR="$stub/m11" \
+    SAVED_ELSA_TAG_DESKTOP="$new_t" SAVED_ELSA_TAG_SAAS="$old_t" \
+    bash "$pins" "$stub/m11/old.env" "$stub/m11/new.env" "$stub/m11/state" "desktop-cell-1=desktop saas-cell-1=saas"
+}
+# (a) pre-move 7b9904a unchanged -> works
+out_a="$(run_pins_m11 sha-7b9904a sha-7b9904a sha-7b9904a 2>&1)" || fail "M11a (pre-move 7b9904a unchanged) failed: $out_a"
+# (b) after move to sha-e290000, tag changed back to 7b9904a -> refused (exit 3)
+rc=0; out_b="$(run_pins_m11 sha-e290000 sha-7b9904a sha-e290000 2>&1)" || rc=$?
+[ "$rc" -eq 3 ] && grep -q "Engine change refused" <<<"$out_b" || fail "M11b (back to 7b9904a) not refused: rc=$rc out=$out_b"
+# (c) tag changed forward without a move -> refused (exit 3)
+rc=0; out_c="$(run_pins_m11 sha-7b9904a sha-e290000 sha-7b9904a 2>&1)" || rc=$?
+[ "$rc" -eq 3 ] && grep -q "Engine change refused" <<<"$out_c" || fail "M11c (forward without move) not refused: rc=$rc out=$out_c"
+# (d) unchanged after move -> works
+out_d="$(run_pins_m11 sha-e290000 sha-e290000 sha-e290000 2>&1)" || fail "M11d (unchanged after move) failed: $out_d"
+# (e) after real restore back to 7b9904a -> subsequent normal deploy with 7b9904a works
+out_e="$(run_pins_m11 sha-7b9904a sha-7b9904a sha-7b9904a 2>&1)" || fail "M11e (after restore to 7b9904a) failed: $out_e"
 
 if [ "$failures" -gt 0 ]; then echo "test-upgrade-cell-pool.sh: $failures failure(s)" >&2; exit 1; fi
 echo "test-upgrade-cell-pool.sh: all checks passed"
