@@ -917,7 +917,7 @@ if [ "${1:-}" = "--engine-of" ]; then
   ref="${2:-}"
   tag="${ref##*:}"
   case "$tag" in
-    sha-6ddd6c0*|sha-c9dc5e4*|sha-p3new1*) echo 25 ;;
+    sha-6ddd6c0*|sha-c9dc5e4*) echo 25 ;;
     sha-7b9904a*) echo 27 ;;
     sha-e290001*|sha-e290002*) echo 29 ;;
     sha-b1be75c*|sha-deadbee*|sha-unlisted*) ;;
@@ -3610,10 +3610,15 @@ FAKE
   echo "active" > "$stub/u/status.desktop-cell-1"; echo "active" > "$stub/u/status.desktop-cell-2"
   rc=0; run_u op-m12-start29 upgrade TARGET_IMAGE="ghcr.io/tam-ma/tamma-elsa:sha-e290001" STUB_UNHEALTHY=1 >/dev/null 2>&1 || rc=$?
   [ "$rc" -ne 0 ] || fail "M12f: expected stop after starting engine 29 cells"
-  # Trying to upgrade back to 27 during unfinished move where 29 started -> refused!
+  # Trying to upgrade back to 27 (OLD_IMAGE) during unfinished move where 29 started -> refused (upgrade_to_old_image)!
   rc=0; out_12f_ref="$(run_u op-m12-ref27 upgrade TARGET_IMAGE="ghcr.io/tam-ma/tamma-elsa:sha-7b9904a" 2>&1)" || rc=$?
-  if [ "$rc" -eq 0 ] || ! grep -q "downgrade_engine_refused" <<<"$out_12f_ref"; then
-    fail "M12f (unfinished 29 -> upgrade 27): expected downgrade_engine_refused! rc=$rc out=$out_12f_ref"
+  if [ "$rc" -eq 0 ] || ! grep -q "upgrade_to_old_image" <<<"$out_12f_ref"; then
+    fail "M12f (unfinished 29 -> upgrade old 27): expected upgrade_to_old_image! rc=$rc out=$out_12f_ref"
+  fi
+  # Trying to upgrade to a different lower engine (6ddd6c0 = 25) during unfinished move where 29 started -> refused (downgrade_engine_refused)!
+  rc=0; out_12f_ref25="$(run_u op-m12-ref25 upgrade TARGET_IMAGE="ghcr.io/tam-ma/tamma-elsa:sha-6ddd6c0" 2>&1)" || rc=$?
+  if [ "$rc" -eq 0 ] || ! grep -q "downgrade_engine_refused" <<<"$out_12f_ref25"; then
+    fail "M12f (unfinished 29 -> upgrade 25): expected downgrade_engine_refused! rc=$rc out=$out_12f_ref25"
   fi
   # Restore back to 27 with matching RESTORE_MOVE_ID -> succeeds!
   out_12f_rest="$(run_u op-m12-rest27 restore RESTORE_MOVE_ID=op-m12-start29 2>&1)" || fail "M12f (restore after started 29) failed: $out_12f_rest"

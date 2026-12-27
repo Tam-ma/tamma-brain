@@ -323,6 +323,8 @@ if grep -qE '^ +for sf in .*unexpected-runs\.sh' "$wf"; then
 fi
 grep -qF 'deploy/hetzner/unexpected-runs.sh' deploy/hetzner/invoke-pool-move.sh \
   || fail "invoke-pool-move.sh must keep staging its own copy of unexpected-runs.sh"
+grep -qF 'paused-runs.sh' deploy/hetzner/invoke-pool-move.sh \
+  || fail "invoke-pool-move.sh must stage paused-runs.sh"
 paused_ln="$(grep -nF 'bash paused-runs.sh ' "$wf" | head -n1 | cut -d: -f1 || true)"
 stuck_ln="$(grep -nF 'bash stuck-runs.sh ' "$wf" | head -n1 | cut -d: -f1 || true)"
 relay_fin_ln="$(grep -nF 'bash deploy/hetzner/flow-relay-keys.sh finish' "$wf" | head -n1 | cut -d: -f1 || true)"

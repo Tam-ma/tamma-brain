@@ -1346,12 +1346,8 @@ if [ "$ACTION" != "restore" ]; then
       fi
     fi
   fi
-  if [ "$floor_engine" -gt 0 ] && [ "$TARGET_ENGINE" -lt "$floor_engine" ]; then
-    if [ "$FRESH_MOVE" = "0" ] && [ -z "$PHASE" ] && [ -z "$DB_STATE" ] && [ -n "$BACKUP_FILE" ] && [ -n "$BACKUP_SHA256" ]; then
-      fail_preflight "downgrade_engine_refused" "Refusing ${ACTION} of ${POOL} from engine ${floor_engine} to lower engine ${TARGET_ENGINE} (${TARGET_IMAGE}); use restore (pool_upgrade_restore_move_id=${MOVE_ID}) while this move is still closed, or move to engine ${floor_engine} or newer."
-    else
-      fail_preflight "downgrade_engine_refused" "Refusing ${ACTION} of ${POOL} from engine ${floor_engine} to lower engine ${TARGET_ENGINE} (${TARGET_IMAGE}); fix forward with a target at engine ${floor_engine} or newer."
-    fi
+  if [ "$FRESH_MOVE" = "1" ] && [ "$floor_engine" -gt 0 ] && [ "$TARGET_ENGINE" -lt "$floor_engine" ]; then
+    fail_preflight "downgrade_engine_refused" "Refusing ${ACTION} of ${POOL} from engine ${floor_engine} to lower engine ${TARGET_ENGINE} (${TARGET_IMAGE}); move to engine ${floor_engine} or newer."
   fi
 fi
 # Pull under the lock, so that no other deploy inspects what this tag names concurrently.
@@ -1400,6 +1396,16 @@ if [ "$FRESH_MOVE" = "0" ]; then
     && has_prior_id "$STARTED_IMAGE_IDS" "$RESOLVED_TARGET_ID" \
     && [ "$RESOLVED_TARGET_ID" != "$eff_last_upg" ]; then
     fail_preflight "upgrade_to_prior_image" "Target image for ${POOL} matches an earlier interrupted engine image superseded during this move; nothing was changed. Run upgrade with a current or newer image tag."
+  fi
+
+  # After the prior/old-image refusals keep their exact codes/messages, also refuse any
+  # other target whose engine is lower than the highest engine started in this move.
+  if [ "$ACTION" != "restore" ] && [ "${floor_engine:-0}" -gt 0 ] && [ "${TARGET_ENGINE:-0}" -lt "$floor_engine" ]; then
+    if [ -z "$PHASE" ] && [ -z "$DB_STATE" ] && [ -n "$BACKUP_FILE" ] && [ -n "$BACKUP_SHA256" ]; then
+      fail_preflight "downgrade_engine_refused" "Refusing ${ACTION} of ${POOL} from engine ${floor_engine} to lower engine ${TARGET_ENGINE} (${TARGET_IMAGE}); use restore (pool_upgrade_restore_move_id=${MOVE_ID}) while this move is still closed, or move to engine ${floor_engine} or newer."
+    else
+      fail_preflight "downgrade_engine_refused" "Refusing ${ACTION} of ${POOL} from engine ${floor_engine} to lower engine ${TARGET_ENGINE} (${TARGET_IMAGE}); fix forward with a target at engine ${floor_engine} or newer."
+    fi
   fi
 
   # Keep interrupted target image IDs in STARTED_IMAGE_IDS and LAST_UPGRADE_IMAGE_ID across
