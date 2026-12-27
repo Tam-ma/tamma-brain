@@ -3236,12 +3236,16 @@ fn catalog_entries(what: &str, r: &Resp) -> Vec<Value> {
             ">>> Catalog check: {what}: {id} available={} delivers_changes={} version={}",
             w["available"], w["delivers_changes"], w["workflow_version"]
         );
-        // A catalog flow's `delivers_changes` is what its files say.
+        // A catalog flow's `delivers_changes` is what its files say:
+        // engines <= 27 use reaches_outside; engine >= 28 (#939) uses the
+        // hand-checked BrainFlowDelivery table (chosen by the job's cell engine,
+        // never by the value the cell returned).
         if store_spec_of(id).is_some() {
+            let expected = expected_catalog_delivers_changes(id);
             assert_eq!(
                 w["delivers_changes"],
-                reaches_outside(id),
-                "{what}: {id}'s delivers_changes is not what its files say: {}",
+                expected,
+                "{what}: {id}'s delivers_changes is not what its files say (expected {expected}): {}",
                 shown(w)
             );
         }
@@ -3725,6 +3729,71 @@ fn call_changes(id: &str, call: &Value) -> bool {
         _ => panic!(
             "{id}: look up the call {call} in Tamma's activity catalog (changes_something) and add it here"
         ),
+    }
+}
+
+/// Fixed `delivers_changes` expectations for engine 28+ (Tamma #939,
+/// `BrainFlowDelivery.cs` at `b1be75c63`: "lands code in the repository").
+/// Every catalog test flow must appear here; a missing flow fails the test.
+const ENGINE_28_DELIVERS_CHANGES: &[(&str, bool)] = &[
+    // Only reads
+    ("look-first", false),
+    ("read-notes", false),
+    // Only edits / worktree / non-landing calls
+    ("accept-findings", false),
+    ("answer-reviews", false),
+    ("contract-part", false),
+    ("drop-preview", false),
+    ("file-issues", false),
+    ("fix-and-check", false),
+    ("hold-notes", false),
+    ("hosted-notes", false),
+    ("hosted-summary", false),
+    ("local-notes", false),
+    ("requirement-question", false),
+    ("research", false),
+    ("review-changes", false),
+    ("sample-repositories", false),
+    ("sample-repository", false),
+    ("short-hold", false),
+    ("sort-out", false),
+    ("spec", false),
+    ("spike", false),
+    ("split-work", false),
+    ("tidy-branches", false),
+    ("tool-availability", false),
+    // Commits / merges / publishes release itself
+    ("commit-notes", true),
+    ("commit-plain", true),
+    ("merge-when-green", true),
+    ("plan", true),
+    ("publish-release", true),
+    ("release-part", true),
+    // Lands only through a child flow (`release-part`)
+    ("ship-release", true),
+];
+
+fn engine_28_delivers_changes(id: &str) -> bool {
+    ENGINE_28_DELIVERS_CHANGES
+        .iter()
+        .find_map(|&(fid, val)| (fid == id).then_some(val))
+        .unwrap_or_else(|| {
+            panic!(
+                "engine 28 delivers_changes table is missing test flow '{id}'; \
+                 check it against BrainFlowDelivery.cs and add it to ENGINE_28_DELIVERS_CHANGES"
+            )
+        })
+}
+
+fn expected_catalog_delivers_changes(id: &str) -> bool {
+    let engine: u32 = std::env::var("CELL_CONTRACT_CELL_ENGINE")
+        .expect("CELL_CONTRACT_CELL_ENGINE (run.sh sets it)")
+        .parse()
+        .expect("CELL_CONTRACT_CELL_ENGINE must be a number");
+    if engine >= 28 {
+        engine_28_delivers_changes(id)
+    } else {
+        reaches_outside(id)
     }
 }
 

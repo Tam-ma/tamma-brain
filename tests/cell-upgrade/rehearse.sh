@@ -181,8 +181,8 @@ assert_no_cell_sessions() {
 # Age UpdatedAt of our own time-limit parity runs in elsa-desktop-db while desktop cells
 # are stopped (same SQL for 7b9904a and b1be75c; no change to product settings).
 age_time_limit_runs() {
-  local ctrl_key="$1" sql
-  sql="$(python3 - "$RUNS_JSON" "$ctrl_key" <<'PY'
+  local ctrl_key="$1"
+  python3 - "$RUNS_JSON" "$ctrl_key" <<'PY' | run_rehearsal_psql elsa-desktop-db >/dev/null
 import json, sys
 runs = json.load(open(sys.argv[1]))
 ctrl_key = sys.argv[2]
@@ -213,17 +213,18 @@ stmts.append(f'UPDATE "Elsa"."WorkflowInstances" SET "UpdatedAt" = NOW() - inter
 stmts.append("COMMIT;")
 print("\n".join(stmts))
 PY
-)"
-  run_rehearsal_psql elsa-desktop-db <<<"$sql" >/dev/null
 }
 
-# Prove a parked-run sweep really ran (control run closed to Finished) and assert all 5
-# protected runs (a, b1, b2, b3, c) stayed Running/open.
+# Prove a parked-run sweep really ran (control run closed to Finished) and assert all 6
+# protected runs (a, b1, b2, b3, c, d) stayed Running/open.
 verify_time_limit_sweep() {
   local phase="$1" ctrl_key="$2" ctrl_id ctrl_st ok=0
   ctrl_id="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))[sys.argv[2]]["run_id"])' "$RUNS_JSON" "$ctrl_key")"
   for _ in $(seq 1 60); do
-    ctrl_st="$(run_rehearsal_psql elsa-desktop-db -t -A -v run_id="$ctrl_id" -c 'SELECT COALESCE(MIN("Status"), '\'''\'') FROM "Elsa"."WorkflowInstances" WHERE "CorrelationId" = :'run_id';')"
+    ctrl_st="$(run_rehearsal_psql elsa-desktop-db -t -A -v run_id="$ctrl_id" <<'SQL'
+SELECT COALESCE(MIN("Status"), '') FROM "Elsa"."WorkflowInstances" WHERE "CorrelationId" = :'run_id';
+SQL
+)"
     if [ "$ctrl_st" = "Finished" ]; then ok=1; break; fi
     sleep 1
   done
@@ -234,7 +235,12 @@ verify_time_limit_sweep() {
   local check_key cid st
   for check_key in tl_question_run tl_parent_under_run tl_parent_recent_child_run tl_parent_human_child_run tl_close_to_limit_run tl_partial_close_run; do
     cid="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))[sys.argv[2]]["run_id"])' "$RUNS_JSON" "$check_key")"
-    st="$(run_rehearsal_psql elsa-desktop-db -t -A -v run_id="$cid" -c 'SELECT COALESCE(MIN("Status"), '\'''\'') || '\''|'\'' || COALESCE(MIN("FinishedAt"::text), '\''NULL'\'') FROM "Elsa"."WorkflowInstances" WHERE "CorrelationId" = :'run_id' AND "ParentWorkflowInstanceId" IS NULL;')"
+    st="$(run_rehearsal_psql elsa-desktop-db -t -A -v run_id="$cid" <<'SQL'
+SELECT COALESCE(MIN("Status"), '') || '|' || COALESCE(MIN("FinishedAt"::text), 'NULL')
+FROM "Elsa"."WorkflowInstances"
+WHERE "CorrelationId" = :'run_id' AND "ParentWorkflowInstanceId" IS NULL;
+SQL
+)"
     if [ "$st" != "Running|NULL" ]; then
       echo "::error::[time-limit:${phase}] protected run ${check_key} did not stay Running" >&2
       exit 1
@@ -351,6 +357,11 @@ for cell in desktop-cell-1 desktop-cell-2 saas-cell-1 saas-cell-2; do
     sleep 1
   done
   [ "$ok" -eq 1 ] || { echo "::error::${cell} did not load flow index 1" >&2; exit 1; }
+  if skipped_lines="$(dc logs --no-color "$cell" 2>/dev/null | grep -E 'Brain flow [^ ]+ .*skipped' || true)" && [ -n "$skipped_lines" ]; then
+    echo "::error::${cell} skipped a flow of the rehearsal store:" >&2
+    echo "$skipped_lines" >&2
+    exit 1
+  fi
 done
 
 # Record all 4 cell container IDs & StartedAt on origin/main's compose file, then

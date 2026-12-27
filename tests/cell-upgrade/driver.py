@@ -254,9 +254,10 @@ def cursor_from_start(body: dict[str, Any]) -> dict[str, Any]:
     }
 
 
-def assert_ok(label: str, status: int, body: dict[str, Any]) -> None:
+def assert_ok(label: str, status: int, body: dict[str, Any], workflow_id: str | None = None) -> None:
     if status != 200:
-        raise RuntimeError(f"{label} failed HTTP {status} code={err_code(body)}")
+        wf = f" flow={workflow_id}" if workflow_id else ""
+        raise RuntimeError(f"{label}{wf} failed HTTP {status} code={err_code(body)}")
 
 
 def assert_pool_closed(
@@ -465,11 +466,11 @@ def drive_hold_notes_to_complete(
 def catalog_delivers_changes(d: SeatClient, workflow_id: str, label: str) -> bool:
     st, _, body = d.request("GET", "/v1/workflows/catalog", None, caps=CAP_BY_RUN_ID, retries=5)
     assert_ok(f"{label} /v1/workflows/catalog", st, body)
-    flows = body.get("flows")
-    if not isinstance(flows, list):
-        raise RuntimeError(f"{label} catalog missing flows list")
-    for entry in flows:
-        if isinstance(entry, dict) and entry.get("workflow_id") == workflow_id:
+    workflows = body.get("workflows")
+    if not isinstance(workflows, list):
+        raise RuntimeError(f"{label} catalog missing workflows list")
+    for entry in workflows:
+        if isinstance(entry, dict) and entry.get("id") == workflow_id:
             val = entry.get("delivers_changes")
             if not isinstance(val, bool):
                 raise RuntimeError(f"{label} catalog {workflow_id} missing bool delivers_changes")
@@ -493,7 +494,7 @@ def cmd_seed(gateway_url: str, key_dir: Path, state_path: Path) -> None:
         {"workflow_id": "hosted-notes", "issue": make_issue("SaaS control run", []), "protocol_version": "v2"},
         caps=CAP_BASE,
     )
-    assert_ok("seed saas", st, body)
+    assert_ok("seed saas", st, body, workflow_id="hosted-notes")
     state["saas_run"] = cursor_from_start(body)
 
     # Desktop run 1: paused at step wait (used for next-step closed-pool & post-move/restore checks)
@@ -503,7 +504,7 @@ def cmd_seed(gateway_url: str, key_dir: Path, state_path: Path) -> None:
         {"workflow_id": "desktop-issue-cycle", "issue": make_issue("Step wait run", ["docs"]), "protocol_version": "v2"},
         caps=CAP_BY_RUN_ID,
     )
-    assert_ok("seed step_run", st, body)
+    assert_ok("seed step_run", st, body, workflow_id="desktop-issue-cycle")
     state["step_run"] = cursor_from_start(body)
 
     # Desktop run 2: paused at human wait (used for respond closed-pool & post-move/restore checks)
@@ -517,7 +518,7 @@ def cmd_seed(gateway_url: str, key_dir: Path, state_path: Path) -> None:
         },
         caps=CAP_BY_RUN_ID,
     )
-    assert_ok("seed human_run start", st, body)
+    assert_ok("seed human_run start", st, body, workflow_id="desktop-issue-cycle")
     hr = cursor_from_start(body)
     st, _, body = d.request(
         "POST",
@@ -546,7 +547,7 @@ def cmd_seed(gateway_url: str, key_dir: Path, state_path: Path) -> None:
         {"workflow_id": "hold-notes", "issue": make_issue("Continue target run", []), "protocol_version": "v2"},
         caps=CAP_BY_RUN_ID,
     )
-    assert_ok("seed continue_run", st, body)
+    assert_ok("seed continue_run", st, body, workflow_id="hold-notes")
     state["continue_run"] = cursor_from_start(body)
 
     # Desktop run 3b: an interrupted resume (rehearse.sh removes its Elsa.Bookmarks row). It goes
@@ -557,7 +558,7 @@ def cmd_seed(gateway_url: str, key_dir: Path, state_path: Path) -> None:
         {"workflow_id": "hold-notes", "issue": make_issue("Interrupted resume run", []), "protocol_version": "v2"},
         caps=CAP_BY_RUN_ID,
     )
-    assert_ok("seed interrupted_resume_run", st, body)
+    assert_ok("seed interrupted_resume_run", st, body, workflow_id="hold-notes")
     state["interrupted_resume_run"] = cursor_from_start(body)
 
     # Desktop run 3c: issue cycle waiting for its subtasks (fanout:2).
@@ -572,7 +573,7 @@ def cmd_seed(gateway_url: str, key_dir: Path, state_path: Path) -> None:
         },
         caps=CAP_BY_RUN_ID,
     )
-    assert_ok("seed fanout_cycle_run start", st, body)
+    assert_ok("seed fanout_cycle_run start", st, body, workflow_id="desktop-issue-cycle")
     fc = cursor_from_start(body)
     st, _, body = d.request(
         "POST",
@@ -598,7 +599,7 @@ def cmd_seed(gateway_url: str, key_dir: Path, state_path: Path) -> None:
             {"workflow_id": "split-work", "issue": make_issue(label, []), "protocol_version": "v2"},
             caps=CAP_BY_RUN_ID,
         )
-        assert_ok(f"seed {label} start", st_s, b_s)
+        assert_ok(f"seed {label} start", st_s, b_s, workflow_id="split-work")
         cur_s = cursor_from_start(b_s)
         role_s = b_s["directive"].get("role", "architect")
         rcpt_s = make_receipt([], executed_role=role_s)
@@ -654,7 +655,7 @@ def cmd_seed(gateway_url: str, key_dir: Path, state_path: Path) -> None:
         },
         caps=CAP_BY_RUN_ID,
     )
-    assert_ok("seed cancel_wide_run start", st_w, b_w)
+    assert_ok("seed cancel_wide_run start", st_w, b_w, workflow_id="desktop-issue-cycle")
     w_cur = cursor_from_start(b_w)
     st_w2, _, b_w2 = d.request(
         "POST",
@@ -686,10 +687,9 @@ def cmd_seed(gateway_url: str, key_dir: Path, state_path: Path) -> None:
         {"workflow_id": "tree-root", "issue": make_issue("Three-level cancel tree", []), "protocol_version": "v2"},
         caps=CAP_BY_RUN_ID,
     )
-    assert_ok("seed cancel_3level_run start", st_3r, b_3r)
+    assert_ok("seed cancel_3level_run start", st_3r, b_3r, workflow_id="tree-root")
     c3_root = cursor_from_start(b_3r)
     rcpt_3r = make_receipt([], executed_role=b_3r["directive"].get("role", "architect"))
-    rcpt_3r["targets"] = 1
     st_3m, _, b_3m = d.request(
         "POST",
         "/v1/workflows/next-step",
@@ -761,7 +761,7 @@ def cmd_seed(gateway_url: str, key_dir: Path, state_path: Path) -> None:
         },
         caps=CAP_BY_RUN_ID,
     )
-    assert_ok("seed read_notes_run", st_rn, b_rn)
+    assert_ok("seed read_notes_run", st_rn, b_rn, workflow_id="read-notes")
     if b_rn.get("delivers_changes") is not True:
         raise RuntimeError("[seed] expected read_notes_run start delivers_changes=True on 7b9904a")
     rn_cur = cursor_from_start(b_rn)
@@ -781,7 +781,7 @@ def cmd_seed(gateway_url: str, key_dir: Path, state_path: Path) -> None:
         },
         caps=CAP_BY_RUN_ID,
     )
-    assert_ok("seed tl_question_run start", st_tq, b_tq)
+    assert_ok("seed tl_question_run start", st_tq, b_tq, workflow_id="desktop-issue-cycle")
     tq_cur = cursor_from_start(b_tq)
     st_tq2, _, b_tq2 = d.request(
         "POST",
@@ -818,7 +818,7 @@ def cmd_seed(gateway_url: str, key_dir: Path, state_path: Path) -> None:
         },
         caps=CAP_BY_RUN_ID,
     )
-    assert_ok("seed tl_parent_human_child_run start", st_th, b_th)
+    assert_ok("seed tl_parent_human_child_run start", st_th, b_th, workflow_id="desktop-issue-cycle")
     th_cur = cursor_from_start(b_th)
     st_th2, _, b_th2 = d.request(
         "POST",
@@ -838,22 +838,23 @@ def cmd_seed(gateway_url: str, key_dir: Path, state_path: Path) -> None:
     ch0 = th_children[0]
     st_ch0, _, b_ch0 = d.request(
         "POST",
-        "/v1/workflows/next-step",
+        "/v1/workflows/respond",
         {
             "run_token": ch0["child_run_token"],
-            "step_seq": ch0["directive"]["step_seq"],
-            "stage_id": ch0["directive"]["stage_id"],
-            "receipt": {"status": "blocked", "documents": []},
+            "resume_state": "interrupted",
+            "step_waits_for_person": True,
         },
         caps=CAP_BY_RUN_ID,
     )
-    assert_ok("seed tl_parent_human_child_run child0 blocked", st_ch0, b_ch0)
-    if b_ch0["decision"]["kind"] != "await_human":
-        raise RuntimeError(f"expected child0 await_human for tl_parent_human_child_run, got {err_code(b_ch0)}")
+    assert_ok("seed tl_parent_human_child_run child0 step_waits_for_person", st_ch0, b_ch0)
+    if b_ch0["decision"]["kind"] != "execute":
+        raise RuntimeError(
+            f"expected child0 execute (step_waits_for_person) for tl_parent_human_child_run, got {err_code(b_ch0)}"
+        )
     state["tl_parent_human_child_run"] = {
         "run_id": th_cur["run_id"],
         "children": [
-            {"child_run_id": ch0["child_run_id"], "wait_id": b_ch0["decision"]["body"]["wait_id"]},
+            {"child_run_id": ch0["child_run_id"], "run_token": b_ch0["run_token"]},
             {"child_run_id": th_children[1]["child_run_id"]},
         ],
     }
@@ -871,7 +872,7 @@ def cmd_seed(gateway_url: str, key_dir: Path, state_path: Path) -> None:
             {"workflow_id": "hold-notes", "issue": make_issue(title, []), "protocol_version": "v2"},
             caps=CAP_BY_RUN_ID,
         )
-        assert_ok(f"seed {key}", st_tl, b_tl)
+        assert_ok(f"seed {key}", st_tl, b_tl, workflow_id="hold-notes")
         state[key] = cursor_from_start(b_tl)
 
     # Desktop runs 4, 5 & 6: untouched during after-move so they verify cleanly after backup restore

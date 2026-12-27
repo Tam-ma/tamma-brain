@@ -70,6 +70,8 @@ REQUIRED_ENABLED_FLOWS = (
     "read-notes",
     "split-work",
     "contract-part",
+    "tree-root",
+    "tree-mid",
 )
 
 ELSA_TABLES = (
@@ -148,14 +150,25 @@ def stage_synthetic_store_inputs(
         shutil.copytree(read_notes_src, flows_dir / "read-notes")
 
     # 3-level rehearsal flow (tree-root -> tree-mid -> contract-part) for deep-tree cancel checks.
+    # tree-root uses a plain sub_flow stage (not for_each) so tree-mid may use for_each + sub_flow
+    # (BrainFlowSubflows forbids nesting for_each+sub_flow inside for_each+sub_flow).
     split_tpl = json.loads((base_flows_dir / "split-work" / "1.0.0.json").read_text(encoding="utf-8"))
+    part_tpl = json.loads((base_flows_dir / "contract-part" / "1.0.0.json").read_text(encoding="utf-8"))
     for fid, child_fid in (("tree-mid", "contract-part"), ("tree-root", "tree-mid")):
         flow = json.loads(json.dumps(split_tpl))
         flow["definitionId"] = fid
         flow["name"] = f"Rehearsal {fid}"
+        flow["requires"]["flows"] = {child_fid: "1.0.0"}
+        if fid == "tree-mid":
+            flow["customProperties"]["tamma:subflow"] = json.loads(
+                json.dumps(part_tpl["customProperties"]["tamma:subflow"])
+            )
         for stg in flow["customProperties"]["tamma:catalogSpec"]["stages"]:
             if isinstance(stg.get("sub_flow"), dict):
                 stg["sub_flow"]["workflow_id"] = child_fid
+                if fid == "tree-root":
+                    stg.pop("for_each", None)
+                    stg["sub_flow"]["inputs"] = {}
         out_dir = flows_dir / fid
         out_dir.mkdir(parents=True, exist_ok=True)
         (out_dir / "1.0.0.json").write_text(

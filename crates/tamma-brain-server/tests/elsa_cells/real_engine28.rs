@@ -521,13 +521,13 @@ pub(super) async fn delivers_changes_on_real_cells(c: &Client<'_>) {
         "{CHECK}: catalog: {}",
         shown(&cat.body)
     );
-    let flows = cat.body["flows"]
+    let workflows = cat.body["workflows"]
         .as_array()
-        .expect("flows array in /v1/workflows/catalog");
+        .expect("workflows array in /v1/workflows/catalog");
     let catalog_delivers = |fid: &str| -> bool {
-        let entry = flows
+        let entry = workflows
             .iter()
-            .find(|f| f["workflow_id"].as_str() == Some(fid))
+            .find(|f| f["id"].as_str() == Some(fid))
             .unwrap_or_else(|| panic!("{CHECK}: {fid} missing from catalog"));
         entry["delivers_changes"]
             .as_bool()
