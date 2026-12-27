@@ -465,8 +465,8 @@ grep -q -- '--max-time 30 ' "$LAST_SDIR/exec.log" \
 [ "$(grep -cE '^  read_secs first=[0-9]+ second=[0-9]+$' <<<"$LAST_OUT")" -eq 4 ] \
   || fail "healthy e2e: expected 4 read_secs lines, got: $LAST_OUT"
 
-# --- Slow manifest answer passes and prints elapsed seconds ---
-run_workflow_scenario "slow manifest answer passes and prints read_secs" 0 \
+# --- A delayed read passes, and its seconds show in the right place ---
+run_workflow_scenario "delayed first read passes and prints read_secs" 0 \
   '^  read_secs first=[1-9][0-9]* second=[0-9]+$' \
   'cat > "$SCENARIO_DIR/cells/saas-cell-1.exec_hook" <<'"'"'EOF'"'"'
 #!/usr/bin/env bash
@@ -481,6 +481,48 @@ if grep -q '/internal/brain/v1/health' "$LAST_SDIR/exec.log"; then
 fi
 grep -qiE '^note:.*one after the other.*state at the time of reading.*manifest' <<<"$LAST_OUT" \
   || fail "missing note explaining sequential read, state at time of reading, and manifest-only scope"
+
+run_workflow_scenario "delayed second read is reported as the second one" 0 \
+  '^  read_secs first=0 second=[2-9]$' \
+  'cat > "$SCENARIO_DIR/cells/saas-cell-1.exec_hook" <<'"'"'EOF'"'"'
+#!/usr/bin/env bash
+cfile="$SCENARIO_DIR/cells/saas-cell-1.exec_calls"
+n=0; [ -f "$cfile" ] && n="$(cat "$cfile")"; n=$((n + 1)); echo "$n" > "$cfile"
+if [ "$n" -eq 2 ]; then sleep 3; fi
+cat "$SCENARIO_DIR/cells/saas-cell-1.manifest"
+EOF
+chmod +x "$SCENARIO_DIR/cells/saas-cell-1.exec_hook"'
+
+# --- A missing container gives a full row, judged by its own message ---
+run_workflow_scenario "missing container keeps the row complete" 1 \
+  'saas-cell-1: container is not running' \
+  'cat > "$SCENARIO_DIR/cells/saas-cell-1.ps_hook" <<'"'"'EOF'"'"'
+#!/usr/bin/env bash
+exit 0
+EOF
+chmod +x "$SCENARIO_DIR/cells/saas-cell-1.ps_hook"'
+if grep -q 'row is malformed' <<<"$LAST_OUT"; then fail "missing container produced a malformed row"; fi
+
+# --- The remote script ends by its own deadline when the connection is gone ---
+run_workflow_scenario "remote script has its own deadline" 255 \
+  '^::error::SSH collection failed \(exit 255\)\.$' \
+  'cat > "$SCENARIO_DIR/ssh_hook" <<'"'"'EOF'"'"'
+#!/usr/bin/env bash
+script="$(cat)"
+script="${script//cd \/opt\/tamma-brain\/deploy/cd \"$SCENARIO_DIR/deploy\"}"
+printf "%s\n" "$script" > "$SCENARIO_DIR/remote.sh"
+REMOTE_CMD="${!#}" python3 -I -c "import os, subprocess; subprocess.Popen([\"bash\", \"-c\", \"eval \\\"\$REMOTE_CMD\\\"; echo \$? > \\\"\$SCENARIO_DIR/remote_ended\\\"\"], stdin=open(os.environ[\"SCENARIO_DIR\"] + \"/remote.sh\"), stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)"
+exit 255
+EOF
+chmod +x "$SCENARIO_DIR/ssh_hook"
+for c in desktop-cell-1 desktop-cell-2 saas-cell-1 saas-cell-2; do
+  printf "#!/usr/bin/env bash\necho read >> \"\$SCENARIO_DIR/reads\"\nsleep 3\n" > "$SCENARIO_DIR/cells/$c.exec_hook"
+  chmod +x "$SCENARIO_DIR/cells/$c.exec_hook"
+done' \
+  0 0 10 2
+for _ in 1 2 3 4 5 6 7 8 9 10 11 12; do [ -f "$LAST_SDIR/remote_ended" ] && break; sleep 0.5; done
+[ "$(cat "$LAST_SDIR/remote_ended" 2>/dev/null)" = 124 ] || fail "remote script did not end by its own deadline"
+[ "$(grep -c read "$LAST_SDIR/reads")" = 1 ] || fail "remote script went on reading after its deadline"
 
 # --- Verify SSH key env vars are unset in the inner script environment ---
 run_workflow_scenario "SSH key variables are absent in inner script environment" 0 \
@@ -1486,6 +1528,11 @@ for bad_sec in "-" "-1" "01" "1.5" "30s" "hostile-secret-val" "1000000"; do
   if grep -qF "hostile-secret-val" <<<"$LAST_OUT"; then
     fail "invalid read_secs leaked raw hostile value"
   fi
+  expect_parser "invalid second read_secs ($bad_sec) rejected without echo" 1 'read2_secs is invalid \(<string>\)' \
+    "$(row saas-cell-1 saas "$image" "$digest" "$saas_manifest_1" ok "$img_id" "$saas_manifest_1" 0 "$bad_sec")" saas-cell-1=saas
+  if grep -qF "hostile-secret-val" <<<"$LAST_OUT"; then
+    fail "invalid second read_secs leaked raw hostile value"
+  fi
 done
 
 expect_parser "unreadable manifest still prints validated read_secs" 1 '^  read_secs first=30 second=30$' \
@@ -1735,7 +1782,8 @@ steps_with_secrets = [i for i, b in enumerate(step_blocks) if "secrets." in b]
 assert len(steps_with_secrets) == 1, f"secrets must appear in only one step, found in steps {steps_with_secrets}"
 
 assert "select(.value.environment.CELL_ID != null)" in text, "workflow must discover all cells via CELL_ID inventory expression"
-assert len(re.findall(r"\btimeout\s+-k\s+[0-9]+\b", text)) >= 2, "workflow must wrap both the step and ssh in timeout with kill grace"
+assert len(re.findall(r"\btimeout\s+-k\s+[0-9]+\b", text)) >= 3, "workflow must wrap the step, ssh and the remote script in timeout with kill grace"
+assert "timeout -k 5 $call_timeout bash -s" in text, "the remote script must have its own deadline"
 remote_match = re.search(r"<<'REMOTE'[^\n]*\n(.*?)\n\s*REMOTE", text, re.S)
 assert remote_match, "missing REMOTE heredoc"
 remote = remote_match.group(1)

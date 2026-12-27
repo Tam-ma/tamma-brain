@@ -101,13 +101,15 @@ jobs:
             fi
             call_timeout=$((rem < call_max ? rem : call_max))
 
+            # The remote script has the same deadline, so it also ends when the
+            # connection is gone.
             ssh_rc=0
             rows="$(timeout -k 5 "$call_timeout" ssh -i "$SSH_DIR/id" -p "${HETZNER_SSH_PORT:-22}" \
               -o BatchMode=yes -o StrictHostKeyChecking=yes -o ConnectTimeout=15 \
               -o ServerAliveInterval=10 -o ServerAliveCountMax=2 \
               -o UserKnownHostsFile="$SSH_DIR/known_hosts" \
               "${HETZNER_SSH_USER:-root}@$HETZNER_HOST" \
-              "CELLS='$CELLS' bash -s" <<'REMOTE' 2>/dev/null
+              "CELLS='$CELLS' timeout -k 5 $call_timeout bash -s" <<'REMOTE' 2>/dev/null
           set -euo pipefail
           cd /opt/tamma-brain/deploy
           manifest_max_time=30
