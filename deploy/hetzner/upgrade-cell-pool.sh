@@ -1418,28 +1418,41 @@ print(f"newly startable flows ({pool}, engine {cur_e}->{tgt_e}, channel={ch}, se
   fi
   FLOW_SNAPSHOT_JSON="$(cat "$snap_tmp" 2>/dev/null || true)"
   rm -f "$snap_tmp"
+  if [ -z "$FLOW_SNAPSHOT_JSON" ]; then
+    fail_preflight "flow_manifest_mismatch" "Pre-move loaded flow snapshot is empty for ${POOL}; refusing before closing."
+  fi
 }
 
 # Post-start check (C-4): compares what the newly started cells ACTUALLY loaded against the
-# pre-move snapshot saved before closing. On any unexpected addition, hash change, missing
-# version, or cell disagreement, refuses before opening the pool (pool stays closed).
+# pre-move snapshot saved before closing. On any missing snapshot (for upgrade or restore),
+# unreadable/unparseable current index, unexpected addition, hash change, missing version,
+# newly enabled flow, or cell disagreement, refuses before opening the pool (pool stays closed).
 verify_post_move_flows() {
-  local snap_file="${STATE_DIR}/flows-${POOL}-${MOVE_ID}.json"
-  local m1_raw="" m2_raw="" out="" rc=0
-  if [ ! -f "$snap_file" ]; then
-    if [ "$MOVE_ACTION" = "restore" ]; then
-      fail_stop "restore_flows_missing" "Pre-move loaded flow snapshot (${snap_file}) is missing; refusing to open ${POOL} after restore."
-    fi
+  if [ "$MOVE_ACTION" = "reset_empty" ]; then
     return 0
+  fi
+  local snap_file="${STATE_DIR}/flows-${POOL}-${MOVE_ID}.json"
+  local m1_raw="" m2_raw="" out="" eff_ch="" rc=0
+  if [ ! -f "$snap_file" ]; then
+    fail_stop "post_move_flows_missing" "Pre-move loaded flow snapshot (${snap_file}) is missing; refusing to open ${POOL} after ${MOVE_ACTION}."
+  fi
+  eff_ch="${FLOW_CHANNEL:-}"
+  if [ -z "$eff_ch" ]; then
+    eff_ch="$(run_bounded "$CMD_TIMEOUT" python3 -c 'import json,sys; d=json.load(open(sys.argv[1],encoding="utf-8")); c=d.get("channel"); assert isinstance(c,str) and c; print(c)' "$snap_file" 2>/dev/null || true)"
+  fi
+  if [ -z "$eff_ch" ]; then
+    fail_stop "post_move_flows_missing" "Pre-move flow channel is missing for ${POOL}; refusing to open ${POOL} after ${MOVE_ACTION}."
   fi
   m1_raw="$(run_bounded "$CMD_TIMEOUT" "${DC[@]}" exec -T "$CELL1" curl --http2-prior-knowledge -sS --max-time 5 http://localhost:8080/internal/brain/v1/manifest </dev/null 2>>"$DETAIL_LOG")" \
     || fail_stop "post_move_flows_changed" "Could not read post-move manifest from ${CELL1}; pool remains CLOSED."
   m2_raw="$(run_bounded "$CMD_TIMEOUT" "${DC[@]}" exec -T "$CELL2" curl --http2-prior-knowledge -sS --max-time 5 http://localhost:8080/internal/brain/v1/manifest </dev/null 2>>"$DETAIL_LOG")" \
     || fail_stop "post_move_flows_changed" "Could not read post-move manifest from ${CELL2}; pool remains CLOSED."
   FLOW_INDEX_RAW=""
-  fetch_flow_index "$FLOW_CHANNEL" "post" || true
+  if ! fetch_flow_index "$eff_ch" "post"; then
+    fail_stop "post_move_index_unreadable" "Could not read current flow index after ${MOVE_ACTION} for ${POOL}; pool remains CLOSED. Fix the flow store and repeat ${MOVE_ACTION}."
+  fi
   out="$(printf '%s\0%s\0%s\0%s' "$(cat "$snap_file")" "$m1_raw" "$m2_raw" "$FLOW_INDEX_RAW" \
-    | POOL="$POOL" ACTION="$MOVE_ACTION" CHANNEL="$FLOW_CHANNEL" UNEXP_SCRIPT="$UNEXPECTED_RUNS_SCRIPT" \
+    | POOL="$POOL" ACTION="$MOVE_ACTION" CHANNEL="$eff_ch" UNEXP_SCRIPT="$UNEXPECTED_RUNS_SCRIPT" \
     run_bounded "$CMD_TIMEOUT" python3 -c '
 import base64, json, os, re, sys
 pool, action, ch = os.environ["POOL"], os.environ["ACTION"], os.environ["CHANNEL"]
@@ -1456,16 +1469,20 @@ try:
     m1, m2 = json.loads(raw_m1), json.loads(raw_m2)
 except Exception as e:
     print(f"post-move flow check unreadable ({type(e).__name__})"); sys.exit(11)
-idx_enabled = dict(snap.get("enabled") or {})
-if raw_idx.strip():
-    try:
-        env = json.loads(raw_idx)
-        b64 = env["payload"]
-        doc = json.loads(base64.urlsafe_b64decode(b64 + "=" * (-len(b64) % 4)).decode("utf-8"))
-        for fid, meta in (doc.get("flows") or {}).items():
-            idx_enabled[fid] = bool(meta.get("enabled", True))
-    except Exception:
-        pass
+try:
+    if not raw_idx.strip(): raise ValueError("empty index")
+    env = json.loads(raw_idx)
+    if not isinstance(env, dict) or env.get("schema") != "tamma.signed-flow-index.v1": raise ValueError("envelope")
+    b64 = env.get("payload")
+    if not isinstance(b64, str) or not b64: raise ValueError("payload")
+    doc = json.loads(base64.urlsafe_b64decode(b64 + "=" * (-len(b64) % 4)).decode("utf-8"))
+    if not isinstance(doc, dict) or doc.get("schema") != "tamma.flow-index.v1" or doc.get("target") != "brain" or doc.get("channel") != ch:
+        raise ValueError("index header")
+    idx_flows = doc.get("flows")
+    if not isinstance(idx_flows, dict) or not idx_flows: raise ValueError("empty flows")
+    idx_enabled = {fid: bool(meta.get("enabled", True)) for fid, meta in idx_flows.items()}
+except Exception as e:
+    print(f"post-move flow index unreadable ({type(e).__name__})"); sys.exit(12)
 def loaded_map(m, label):
     fs = m.get("flow_store") or {}
     fs_ch = fs.get("channel")
@@ -1482,7 +1499,7 @@ if l1 != l2:
     print("post-move cells disagree on loaded flows/hashes"); sys.exit(11)
 pre_all = {(x["flow_id"], x["version"]): x["sha256"] for x in snap.get("loaded") or []}
 pre_en = dict(snap.get("enabled") or {})
-added, changed, missing, newly_en = [], [], [], []
+added, changed, missing, newly_en, disabled_added = [], [], [], [], []
 if action == "restore":
     for k, sha in sorted(l1.items()):
         if k not in pre_all: added.append(f"{clean(k[0])}@{k[1]}")
@@ -1494,7 +1511,10 @@ if action == "restore":
             newly_en.append(clean(fid))
 else:
     for k, sha in sorted(l1.items()):
-        if not idx_enabled.get(k[0], True): continue
+        if not idx_enabled.get(k[0], True):
+            if k not in pre_all:
+                disabled_added.append(f"{clean(k[0])}@{k[1]}")
+            continue
         if k not in pre_all: added.append(f"{clean(k[0])}@{k[1]}")
         elif pre_all[k] != sha: changed.append(f"{clean(k[0])}@{k[1]}")
     for k in sorted(pre_all):
@@ -1507,12 +1527,15 @@ a_s = ",".join(added) if added else "none"
 c_s = ",".join(changed) if changed else "none"
 m_s = ",".join(missing) if missing else "none"
 e_s = ",".join(newly_en) if newly_en else "none"
-print(f"Post-move loaded flows ({action}): {len(l1)} loaded, added={a_s} changed={c_s} missing={m_s} newly_enabled={e_s}")
+d_s = ",".join(disabled_added) if disabled_added else "none"
+print(f"Post-move loaded flows ({action}): {len(l1)} loaded, added={a_s} changed={c_s} missing={m_s} newly_enabled={e_s} disabled_added={d_s}")
 if added or changed or missing or newly_en:
     sys.exit(10)
 ' 2>>"$DETAIL_LOG")" || rc=$?
   if [ -n "$out" ]; then echo ">>> [${POOL}] ${out}"; fi
-  if [ "$rc" -ne 0 ]; then
+  if [ "$rc" -eq 12 ]; then
+    fail_stop "post_move_index_unreadable" "Could not parse current flow index after ${MOVE_ACTION} for ${POOL} (${out}); pool remains CLOSED. Fix the flow store and repeat ${MOVE_ACTION}."
+  elif [ "$rc" -ne 0 ]; then
     fail_stop "post_move_flows_changed" "Loaded flows on ${POOL} after ${MOVE_ACTION} differ from pre-move snapshot (${out}); pool remains CLOSED. Run restore (pool_upgrade_restore_move_id=${MOVE_ID}) or upgrade with a fixed tag."
   fi
 }
@@ -1947,7 +1970,10 @@ if [ "$PHASE" != "reopening" ]; then
   # Re-check for a foreign DB session / backup right before closing the pool.
   refuse_if_foreign_session "$DB_CID"
 
-  if [ -n "$FLOW_SNAPSHOT_JSON" ]; then
+  if [ "$MOVE_ACTION" = "upgrade" ] && [ "$FRESH_MOVE" = "1" ]; then
+    if [ -z "$FLOW_SNAPSHOT_JSON" ]; then
+      fail_preflight "flow_manifest_mismatch" "Pre-move loaded flow snapshot is empty for ${POOL}; refusing before closing."
+    fi
     atomic_write "${STATE_DIR}/flows-${POOL}-${MOVE_ID}.json" "$FLOW_SNAPSHOT_JSON" \
       || fail_stop "write_move_file" "Could not write pre-move loaded flow snapshot."
   fi
@@ -2229,13 +2255,24 @@ elif [ "$MOVE_ACTION" = "reset_empty" ] && { [ -n "$PRIOR_IMAGE_IDS" ] || [ -n "
 fi
 mv "$MOVE_FILE" "$DONE_FILE" || fail_stop "finish_move" "Could not rename move file to done file."
 kept=0
+kept_mids=" "
 while IFS= read -r f; do
   if [ -z "$f" ]; then continue; fi
-  if [ "$f" = "$BACKUP_FILE" ] || [ "$kept" -lt 2 ]; then kept=$((kept + 1)); else rm -f "$f"; fi
+  if [ "$f" = "$BACKUP_FILE" ] || [ "$kept" -lt 2 ]; then
+    kept=$((kept + 1))
+    bbase="$(basename "$f" .pgdump.gz)"
+    bmid="${bbase#elsa-"${POOL}"-}"
+    kept_mids+="${bmid} "
+  else
+    rm -f "$f"
+  fi
 done < <(ls -1t "${STATE_DIR}/elsa-${POOL}-"*.pgdump.gz 2>/dev/null || true)
-kept_sf=0
 while IFS= read -r f; do
   if [ -z "$f" ]; then continue; fi
-  if [ "$kept_sf" -lt 2 ]; then kept_sf=$((kept_sf + 1)); else rm -f "$f"; fi
+  sbase="$(basename "$f" .json)"
+  smid="${sbase#flows-"${POOL}"-}"
+  if [ "$smid" != "$MOVE_ID" ] && [[ "$kept_mids" != *" ${smid} "* ]]; then
+    rm -f "$f"
+  fi
 done < <(ls -1t "${STATE_DIR}/flows-${POOL}-"*.json 2>/dev/null || true)
 test_hook "before_final_line"; printf 'POOL_MOVE_DONE action=%s pool=%s tag=%s\n' "$MOVE_ACTION" "$POOL" "$TAG"

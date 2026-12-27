@@ -759,6 +759,10 @@ case "$cmd" in
         fi
         if grep -q "KeyValuePairs" <<<"$sql"; then
           if [ "${STUB_FLOW_INDEX_FAIL:-0}" = "1" ]; then exit 1; fi
+          if [ "${STUB_POST_INDEX_FAIL:-0}" = "1" ] && grep -q '^compose up ' "$STUB_LOG" 2>/dev/null; then exit 1; fi
+          if [ -n "${STUB_POST_INDEX_JSON:-}" ] && grep -q '^compose up ' "$STUB_LOG" 2>/dev/null; then
+            printf '%s\n' "$STUB_POST_INDEX_JSON"; exit 0
+          fi
           if [ -n "${STUB_FLOW_INDEX_JSON:-}" ]; then
             printf '%s\n' "$STUB_FLOW_INDEX_JSON"
           else
@@ -942,6 +946,20 @@ print(json.dumps({"schema": "tamma.signed-flow-index.v1", "payload": b64, "signa
         fi
         if [ "${STUB_FLOW_UNREADABLE:-0}" = "1" ]; then exit 1; fi
         hc_fail=0
+        case "${STUB_FAIL_HEALTH_PHASE:-}" in
+          pre_reopen)
+            if [ -f "$STUB_DIR/state/pin-desktop.env" ] && ! grep -q '/v1/admin/cells/register' "$STUB_LOG" 2>/dev/null; then
+              hc_fail=1
+            fi ;;
+          post_reopen_cell2)
+            if [ "$svc" = "desktop-cell-2" ] && grep -q '/v1/admin/cells/register' "$STUB_LOG" 2>/dev/null; then
+              hc_fail=1
+            fi ;;
+          after_back_open)
+            if grep -q '^compose up --pull never -d --no-recreate' "$STUB_LOG" 2>/dev/null && grep -q '/v1/admin/cells/register' "$STUB_LOG" 2>/dev/null; then
+              hc_fail=1
+            fi ;;
+        esac
         if [ -n "${STUB_FAIL_HEALTH_AFTER:-}" ]; then
           hc_file="${STUB_DIR}/hc.count"
           printf x >> "$hc_file"
@@ -1025,8 +1043,13 @@ run_u() {
   done
   local pool="${STUB_POOL:-desktop}"
   local attempt="${STUB_RUN_ATTEMPT-1}"
-  if [ "${STUB_NO_DEFAULT_RELAY:-0}" != "1" ] && [ -w "$stub/u/.env" ] && ! grep -q '^FLOWS_DESKTOP_RELAY_URL=' "$stub/u/.env" 2>/dev/null; then
-    printf 'FLOWS_DESKTOP_RELAY_URL=http://flow-relay-desktop:8080/v1/lite/flow-store\n' >> "$stub/u/.env"
+  if [ "${STUB_NO_DEFAULT_RELAY:-0}" != "1" ] && [ -w "$stub/u/.env" ]; then
+    if ! grep -q '^FLOWS_DESKTOP_RELAY_URL=' "$stub/u/.env" 2>/dev/null; then
+      printf 'FLOWS_DESKTOP_RELAY_URL=http://flow-relay-desktop:8080/v1/lite/flow-store\n' >> "$stub/u/.env"
+    fi
+    if ! grep -q '^FLOWS_SAAS_RELAY_URL=' "$stub/u/.env" 2>/dev/null; then
+      printf 'FLOWS_SAAS_RELAY_URL=http://flow-relay-saas:8080/v1/lite/flow-store\n' >> "$stub/u/.env"
+    fi
   fi
   printf '%s' "test-admin-secret" | env PATH="$stub/u/bin:$PATH" \
     OP_ID="$op_id" RUN_ATTEMPT="$attempt" STUB_DIR="$stub/u" STUB_LOG="$stub/u/log" STATE_DIR="$stub/u/state" \
@@ -1572,7 +1595,7 @@ STUB
   grep -q '^POOL_MOVE_DONE action=upgrade pool=desktop tag=sha-7b9904a$' <<<"$out_next" \
     || fail "Point 2: next move did not finish cleanly: $out_next"
   # Restore .env back to sha-c9dc5e4 for subsequent legacy/saas tests.
-  printf 'TAMMA_ELSA_DESKTOP_IMAGE=ghcr.io/tam-ma/tamma-elsa:sha-c9dc5e4\nFLOWS_DESKTOP_RELAY_URL=http://flow-relay-desktop:8080/v1/lite/flow-store\n' > "$stub/u/.env"
+  printf 'TAMMA_ELSA_DESKTOP_IMAGE=ghcr.io/tam-ma/tamma-elsa:sha-c9dc5e4\nFLOWS_DESKTOP_RELAY_URL=http://flow-relay-desktop:8080/v1/lite/flow-store\nFLOWS_SAAS_RELAY_URL=http://flow-relay-saas:8080/v1/lite/flow-store\n' > "$stub/u/.env"
   rm -f "$stub/u/pool-desktop.env" "$stub/u/state/pin-desktop.env" "$stub/u/state/done-desktop.env" "$stub/u/running_img."*
 
   # Point 3 live test: legacy move file written by older script on main (no MOVE_ID / OLD_IMAGE_ID)
@@ -1841,11 +1864,11 @@ LEG
     fail "E2: a close that failed halfway did not open the pool again! rc=$rc out=$out"
   fi
 
-  # Point 2a: cell turns unhealthy AFTER initial wait_cell_ready (2 probes) and BEFORE register ->
+  # Point 2a: cell turns unhealthy AFTER pin write (post wait_cell_ready) and BEFORE register ->
   # MUST fail pre_reopen_health, open NOTHING (no /register call), and keep pool CLOSED!
-  rm -f "$stub/u/hc.count"
+  rm -f "$stub/u/hc.count" "$stub/u/state/pin-desktop.env"
   : > "$stub/u/log"
-  rc=0; out="$(run_u op-pre-reopen upgrade TARGET_IMAGE="ghcr.io/tam-ma/tamma-elsa:sha-next603" STUB_FAIL_HEALTH_AFTER=2 2>&1)" || rc=$?
+  rc=0; out="$(run_u op-pre-reopen upgrade TARGET_IMAGE="ghcr.io/tam-ma/tamma-elsa:sha-next603" STUB_FAIL_HEALTH_PHASE=pre_reopen 2>&1)" || rc=$?
   if [ "$rc" -eq 0 ] || ! grep -q "pre_reopen_health" <<<"$out" || ! grep -q "remains CLOSED" <<<"$out"; then
     fail "Point 2a: pre-reopen health failure did not stop cleanly closed! rc=$rc out=$out"
   fi
@@ -1855,11 +1878,11 @@ LEG
   rm -f "$stub/u/hc.count"
   out="$(run_u op-pre-reopen upgrade TARGET_IMAGE="ghcr.io/tam-ma/tamma-elsa:sha-next603" RUN_ATTEMPT=2 2>&1)" || fail "Point 2a cleanup failed: $out"
 
-  # Point 2b: both cells pass wait_cell_ready (2) AND pre-reopen check (2 -> total 4), then desktop-cell-2 fails
-  # post-reopen live health check (6th probe: cell-1 is #5, cell-2 is #6) -> MUST close desktop-cell-2 FIRST, then cell-1, and report CLOSED!
-  rm -f "$stub/u/hc.count"
+  # Point 2b: both cells pass wait_cell_ready AND pre-reopen check, then desktop-cell-2 fails
+  # post-reopen live health check -> MUST close desktop-cell-2 FIRST, then cell-1, and report CLOSED!
+  rm -f "$stub/u/hc.count" "$stub/u/state/pin-desktop.env"
   : > "$stub/u/log"
-  rc=0; out="$(run_u op-post-reopen upgrade TARGET_IMAGE="ghcr.io/tam-ma/tamma-elsa:sha-next604" STUB_FAIL_HEALTH_AFTER=5 2>&1)" || rc=$?
+  rc=0; out="$(run_u op-post-reopen upgrade TARGET_IMAGE="ghcr.io/tam-ma/tamma-elsa:sha-next604" STUB_FAIL_HEALTH_PHASE=post_reopen_cell2 2>&1)" || rc=$?
   if [ "$rc" -eq 0 ] || ! grep -q "post_reopen_health" <<<"$out" || ! grep -q "closed both cells again" <<<"$out" || ! grep -q "remains CLOSED" <<<"$out"; then
     fail "Point 2b: post-reopen health failure did not close pool back! rc=$rc out=$out"
   fi
@@ -2093,12 +2116,13 @@ LEG
   #     must NEVER print "was not closed", MUST print "UNKNOWN, check"!
   : > "$stub/u/log"
   rm -f "$stub/u/hc.count"
-  # 2 health checks pass for wait_cell_ready (cell-1, cell-2), 3rd fails in check_cell_live after open_pool!
+  # In try_go_back, wait_cell_ready passes, open_pool registers cells, then post-open check_cell_live fails!
   rc=0; out_r5="$(run_u op-r5-state upgrade TARGET_IMAGE="ghcr.io/tam-ma/tamma-elsa:sha-next805" \
-    STUB_UNEXP_LATE=1 STUB_UNEXP_NB=some STUB_FAIL_HEALTH_AFTER=2 STUB_FAIL_OFFLINE_AFTER_BACK=1 2>&1)" || rc=$?
+    STUB_UNEXP_LATE=1 STUB_UNEXP_NB=some STUB_FAIL_HEALTH_PHASE=after_back_open STUB_FAIL_OFFLINE_AFTER_BACK=1 2>&1)" || rc=$?
   if [ "$rc" -eq 0 ] || grep -q "was not closed" <<<"$out_r5" || ! grep -qi "unknown, check" <<<"$out_r5"; then
     fail "R5: failed way-back with active gateway printed wrong state! rc=$rc out=$out_r5"
   fi
+  echo "PASS group: Point 2a/2b & R5"
   rm -f "$stub/u/state/move-desktop.env" "$stub/u/hc.count"
   echo "active" > "$stub/u/status.desktop-cell-1"; echo "active" > "$stub/u/status.desktop-cell-2"
 
@@ -2407,7 +2431,7 @@ print(p.pid)
 
   # Q1: atomic_write keeps FD 9 so a surviving writer blocks concurrent upgrade & restore with Deploy locked.
   rm -f "$stub/u/q1.aw" "$stub/u/cell_state."* "$stub/u/no_containers" "$stub/u/stop_attempted"
-  printf 'TAMMA_ELSA_DESKTOP_IMAGE=ghcr.io/tam-ma/tamma-elsa:sha-c9dc5e4\n' > "$stub/u/.env"
+  printf 'TAMMA_ELSA_DESKTOP_IMAGE=ghcr.io/tam-ma/tamma-elsa:sha-c9dc5e4\nFLOWS_DESKTOP_RELAY_URL=http://flow-relay-desktop:8080/v1/lite/flow-store\n' > "$stub/u/.env"
   echo "active" > "$stub/u/status.desktop-cell-1"; echo "active" > "$stub/u/status.desktop-cell-2"
   q1_pgid="$(python3 -c '
 import subprocess, sys
@@ -3461,6 +3485,7 @@ DB_STATE=''
 CLOSED_AT=1700000000
 CELLS_STARTED=yes
 MAINCS1
+  printf '{"channel":"production","enabled":{"hold-notes":true},"loaded":[{"enabled":true,"flow_id":"hold-notes","sha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","version":"1.0.0"}],"pool":"desktop","seq":5}\n' > "$stub/u/state/flows-desktop-op-r3d-1.json"
   out_r3d1="$(STUB_RUN_ATTEMPT=2 run_u op-r3d-1 upgrade TARGET_IMAGE="ghcr.io/tam-ma/tamma-elsa:sha-r3d0001" 2>&1)" \
     || fail "R3d (main-era CELLS_STARTED=yes without STARTED_IMAGE_IDS): failed: $out_r3d1"
   grep -q '^POOL_MOVE_DONE action=upgrade pool=desktop tag=sha-r3d0001$' <<<"$out_r3d1" || fail "R3d-1: missing POOL_MOVE_DONE"
@@ -3484,6 +3509,7 @@ DB_STATE=''
 CLOSED_AT=1700000000
 CELLS_STARTED=yes
 MAINCS2
+  printf '{"channel":"production","enabled":{"hold-notes":true},"loaded":[{"enabled":true,"flow_id":"hold-notes","sha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","version":"1.0.0"}],"pool":"desktop","seq":5}\n' > "$stub/u/state/flows-desktop-op-r3d-2.json"
   : > "$stub/u/log"
   rc=0; out_r3d2_ref="$(run_u op-r3d-2-back upgrade TARGET_IMAGE="ghcr.io/tam-ma/tamma-elsa:sha-r3d0001" 2>&1)" || rc=$?
   if [ "$rc" -eq 0 ] || ! grep -q "upgrade_to_prior_image" <<<"$out_r3d2_ref" || grep -q '^compose stop ' "$stub/u/log"; then
@@ -3576,6 +3602,7 @@ DB_STATE=''
 CLOSED_AT=1700000000
 CELLS_STARTED=no
 MAINMV
+  printf '{"channel":"production","enabled":{"hold-notes":true},"loaded":[{"enabled":true,"flow_id":"hold-notes","sha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","version":"1.0.0"}],"pool":"desktop","seq":5}\n' > "$stub/u/state/flows-desktop-op-q2d-main.json"
   : > "$stub/u/log"
   rc=0; out_q2d_ref="$(STUB_RUN_ATTEMPT=2 run_u op-q2d-main upgrade TARGET_IMAGE="ghcr.io/tam-ma/tamma-elsa:sha-q2new04" \
     STUB_NO_RUNNING_CELLS=1 STUB_FOREIGN_PG_DUMP=1 2>&1)" || rc=$?
@@ -3918,6 +3945,78 @@ print(json.dumps({"schema":"tamma.signed-flow-index.v1","payload":b64,"signature
     fail "C-4d (restore changed loaded): expected post_move_flows_changed with pool CLOSED! rc=$rc out=$out_c4r"
   fi
   rm -f "$stub/u/state/flows-desktop-"*
+  echo "PASS group: M12, B2, A1-A4, C1-C5, C-1..C-4"
+
+  # Point 1: Missing pre-move snapshot on upgrade MUST fail closed (post_move_flows_missing) and keep pool CLOSED!
+  rm -f "$stub/u/state/move-desktop.env" "$stub/u/state/done-desktop.env" "$stub/u/state/pin-desktop.env" "$stub/u/state/flows-desktop-"* "$stub/u/cell_state."* "$stub/u/running_img."*
+  printf 'TAMMA_ELSA_DESKTOP_IMAGE=ghcr.io/tam-ma/tamma-elsa:sha-7b9904a\n' > "$stub/u/.env"
+  echo "active" > "$stub/u/status.desktop-cell-1"; echo "active" > "$stub/u/status.desktop-cell-2"
+  rc=0; run_u op-p1-miss upgrade TARGET_IMAGE="ghcr.io/tam-ma/tamma-elsa:sha-e290001" STUB_UNHEALTHY=1 >/dev/null 2>&1 || rc=$?
+  [ "$rc" -ne 0 ] && [ -f "$stub/u/state/flows-desktop-op-p1-miss.json" ] || fail "P1a setup: expected move + snapshot"
+  rm -f "$stub/u/state/flows-desktop-op-p1-miss.json"
+  rc=0; out_p1a="$(run_u op-p1-res upgrade TARGET_IMAGE="ghcr.io/tam-ma/tamma-elsa:sha-e290001" 2>&1)" || rc=$?
+  if [ "$rc" -eq 0 ] || ! grep -q "post_move_flows_missing" <<<"$out_p1a" || [ "$(cat "$stub/u/status.desktop-cell-1")" = "active" ] || grep -q '^PHASE=reopening$' "$stub/u/state/move-desktop.env"; then
+    fail "Point 1 (missing snapshot on upgrade): expected post_move_flows_missing with pool CLOSED! rc=$rc out=$out_p1a"
+  fi
+  echo "PASS group: Point 1 (missing snapshot on upgrade)"
+
+  # Point 2: Unreadable or unparseable current flow index after start MUST stop closed (post_move_index_unreadable) and be repeatable!
+  rm -f "$stub/u/state/move-desktop.env" "$stub/u/state/done-desktop.env" "$stub/u/state/pin-desktop.env" "$stub/u/state/flows-desktop-"* "$stub/u/cell_state."* "$stub/u/running_img."*
+  printf 'TAMMA_ELSA_DESKTOP_IMAGE=ghcr.io/tam-ma/tamma-elsa:sha-7b9904a\n' > "$stub/u/.env"
+  echo "active" > "$stub/u/status.desktop-cell-1"; echo "active" > "$stub/u/status.desktop-cell-2"
+  : > "$stub/u/log"
+  rc=0; out_p2a="$(run_u op-p2-idx upgrade TARGET_IMAGE="ghcr.io/tam-ma/tamma-elsa:sha-e290001" STUB_POST_INDEX_FAIL=1 2>&1)" || rc=$?
+  if [ "$rc" -eq 0 ] || ! grep -q "post_move_index_unreadable" <<<"$out_p2a" || [ "$(cat "$stub/u/status.desktop-cell-1")" = "active" ] || grep -q '^PHASE=reopening$' "$stub/u/state/move-desktop.env"; then
+    fail "Point 2a (post index fetch fail): expected post_move_index_unreadable with pool CLOSED! rc=$rc out=$out_p2a"
+  fi
+  : > "$stub/u/log"
+  rc=0; out_p2b="$(run_u op-p2-corrupt upgrade TARGET_IMAGE="ghcr.io/tam-ma/tamma-elsa:sha-e290001" STUB_POST_INDEX_JSON="not-json" 2>&1)" || rc=$?
+  if [ "$rc" -eq 0 ] || ! grep -q "post_move_index_unreadable" <<<"$out_p2b" || [ "$(cat "$stub/u/status.desktop-cell-1")" = "active" ]; then
+    fail "Point 2b (post index corrupt): expected post_move_index_unreadable with pool CLOSED! rc=$rc out=$out_p2b"
+  fi
+  out_p2c="$(run_u op-p2-ok upgrade TARGET_IMAGE="ghcr.io/tam-ma/tamma-elsa:sha-e290001" 2>&1)" || fail "Point 2c (repeat once readable) failed: $out_p2c"
+  grep -q '^POOL_MOVE_DONE action=upgrade pool=desktop tag=sha-e290001$' <<<"$out_p2c" || fail "Point 2c missing POOL_MOVE_DONE: $out_p2c"
+  echo "PASS group: Point 2 (post index unreadable/corrupt + repeatable)"
+
+  # Point 3: Kept older BACKUP_FILE retains its own snapshot when newer backups exist; orphaned snapshot is pruned!
+  rm -f "$stub/u/state/move-desktop.env" "$stub/u/state/done-desktop.env" "$stub/u/state/pin-desktop.env" "$stub/u/state/flows-desktop-"* "$stub/u/state/elsa-desktop-"* "$stub/u/cell_state."* "$stub/u/running_img."*
+  printf 'TAMMA_ELSA_DESKTOP_IMAGE=ghcr.io/tam-ma/tamma-elsa:sha-7b9904a\n' > "$stub/u/.env"
+  echo "active" > "$stub/u/status.desktop-cell-1"; echo "active" > "$stub/u/status.desktop-cell-2"
+  rc=0; run_u op-p3-oldbak upgrade TARGET_IMAGE="ghcr.io/tam-ma/tamma-elsa:sha-e290001" STUB_UNHEALTHY=1 >/dev/null 2>&1 || rc=$?
+  [ -f "$stub/u/state/elsa-desktop-op-p3-oldbak.pgdump.gz" ] && [ -f "$stub/u/state/flows-desktop-op-p3-oldbak.json" ] || fail "Point 3 setup: missing backup/snapshot"
+  touch -t 202001010000 "$stub/u/state/elsa-desktop-op-p3-oldbak.pgdump.gz" "$stub/u/state/flows-desktop-op-p3-oldbak.json"
+  for nm in op-p3-newer1 op-p3-newer2; do
+    : > "$stub/u/state/elsa-desktop-${nm}.pgdump.gz"
+    : > "$stub/u/state/flows-desktop-${nm}.json"
+  done
+  : > "$stub/u/state/flows-desktop-op-p3-orphan.json"
+  touch -t 202101010000 "$stub/u/state/flows-desktop-op-p3-orphan.json"
+  out_p3s="$(run_u op-p3-fin upgrade TARGET_IMAGE="ghcr.io/tam-ma/tamma-elsa:sha-e290001" 2>&1)" || fail "Point 3 finish failed: $out_p3s"
+  [ -f "$stub/u/state/elsa-desktop-op-p3-oldbak.pgdump.gz" ] || fail "Point 3: BACKUP_FILE was pruned"
+  [ -f "$stub/u/state/flows-desktop-op-p3-oldbak.json" ] || fail "Point 3: snapshot of kept older BACKUP_FILE was pruned!"
+  [ ! -f "$stub/u/state/flows-desktop-op-p3-orphan.json" ] || fail "Point 3: orphaned snapshot was not pruned"
+  echo "PASS group: Point 3 (kept backup retains snapshot)"
+
+  # Point 4: Newly loaded version of a switched-off flow after upgrade is printed by name without stopping!
+  rm -f "$stub/u/state/move-desktop.env" "$stub/u/state/done-desktop.env" "$stub/u/state/pin-desktop.env" "$stub/u/state/flows-desktop-"* "$stub/u/cell_state."* "$stub/u/running_img."*
+  printf 'TAMMA_ELSA_DESKTOP_IMAGE=ghcr.io/tam-ma/tamma-elsa:sha-7b9904a\n' > "$stub/u/.env"
+  echo "active" > "$stub/u/status.desktop-cell-1"; echo "active" > "$stub/u/status.desktop-cell-2"
+  p4_idx="$(python3 -c '
+import base64, json
+payload = {"schema":"tamma.flow-index.v1","target":"brain","channel":"production","seq":5,"commit":"0000000","flows":{
+    "hold-notes":{"enabled":True,"active":"1.0.0","versions":{"1.0.0":{"path":"flows/hold-notes/1.0.0.json","sha256":"a"*64,"size":100,"requires":{"engine":">=1"}}}},
+    "engine28-notes":{"enabled":False,"active":"1.0.0","versions":{"1.0.0":{"path":"flows/engine28-notes/1.0.0.json","sha256":"b"*64,"size":100,"requires":{"engine":">=28"}}}},
+}}
+b64 = base64.urlsafe_b64encode(json.dumps(payload).encode()).decode().rstrip("=")
+print(json.dumps({"schema":"tamma.signed-flow-index.v1","payload":b64,"signatures":[]}))
+')"
+  p4_post='{"manifest_version":1,"cell_version":"stub","engine_version":29,"protocol_versions":["v1"],"flow_store":{"channel":"production","seq":5,"commit":"0000000","checked_at":"2099-01-01T00:00:00Z","last_failure":null,"left_out":[]},"flows":[{"flow_id":"hold-notes","version":"1.0.0","requires_engine":1,"pools":["desktop","saas"],"sha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","calls":{},"called_by":[]},{"flow_id":"engine28-notes","version":"1.0.0","requires_engine":28,"pools":["desktop","saas"],"sha256":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","calls":{},"called_by":[]}]}'
+  : > "$stub/u/log"
+  out_p4d="$(run_u op-p4-dis upgrade TARGET_IMAGE="ghcr.io/tam-ma/tamma-elsa:sha-e290001" STUB_FLOW_INDEX_JSON="$p4_idx" STUB_POST_MANIFEST_JSON="$p4_post" 2>&1)" || fail "Point 4 (switched-off newly loaded flow) failed: $out_p4d"
+  grep -q '^POOL_MOVE_DONE action=upgrade pool=desktop tag=sha-e290001$' <<<"$out_p4d" || fail "Point 4 missing POOL_MOVE_DONE: $out_p4d"
+  grep -q 'disabled_added=engine28-notes@1.0.0' <<<"$out_p4d" || fail "Point 4 did not print disabled_added=engine28-notes@1.0.0: $out_p4d"
+  echo "PASS group: Point 4 (disabled_added printed)"
+  rm -f "$stub/u/state/flows-desktop-"* "$stub/u/state/elsa-desktop-"*
 
   rm -f "$stub/u/state/move-desktop.env" "$stub/u/state/done-desktop.env" "$stub/u/state/pin-desktop.env" "$stub/u/cell_state."* "$stub/u/running_img."*
   printf 'TAMMA_ELSA_DESKTOP_IMAGE=ghcr.io/tam-ma/tamma-elsa:sha-c9dc5e4\n' > "$stub/u/.env"
