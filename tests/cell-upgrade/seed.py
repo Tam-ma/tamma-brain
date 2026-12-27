@@ -1990,6 +1990,13 @@ def cmd_self_test(repo_root: Path, relay_bin: str | None = None) -> None:
     sys.path.insert(0, str(Path(__file__).resolve().parent))
     import driver  # type: ignore
 
+    # Every stage the driver reports must use a document kind the protocol knows.
+    for stage in ("plan", "implement", "verify", "sync", "review", "accept"):
+        driver.receipt_for_cycle_stage(stage)
+    for stage in ("push", "open_pull_request", "merge"):
+        done = driver.receipt_for_cycle_stage(stage)
+        assert (done["action_key"], done["action_outcome"]) == (stage, "done"), stage
+
     orig_set = {"orig-1", "orig-2"}
     clone_set_small = {clone_corr_id("desktop", "open", i) for i in range(1, 4)}
     allowed_small = orig_set | clone_set_small

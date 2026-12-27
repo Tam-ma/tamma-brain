@@ -229,7 +229,14 @@ def make_issue(title: str, labels: list[str]) -> dict[str, Any]:
     }
 
 
+# DocumentKind in crates/tamma-brain-protocol/src/v1.rs.
+DOCUMENT_KINDS = frozenset({"plan", "patch", "review", "test_report", "summary", "other"})
+
+
 def make_receipt(doc_kinds: list[str], executed_role: str | None = None) -> dict[str, Any]:
+    unknown = set(doc_kinds) - DOCUMENT_KINDS
+    if unknown:
+        raise ValueError(f"unknown document kind(s): {sorted(unknown)}")
     r: dict[str, Any] = {
         "status": "succeeded",
         "documents": [
@@ -356,7 +363,17 @@ def receipt_for_cycle_stage(stage_id: str) -> dict[str, Any]:
     if stage_id == "verify":
         return make_receipt(["test_report"])
     if stage_id == "review":
-        return make_receipt(["review_report"])
+        return make_receipt(["review"])
+    if stage_id == "sync":
+        r = make_receipt([])
+        r["action_outcome"] = "done"
+        r["changed"] = False
+        return r
+    if stage_id in ("push", "open_pull_request", "merge"):
+        r = make_receipt([])
+        r["action_key"] = stage_id
+        r["action_outcome"] = "done"
+        return r
     if stage_id == "accept":
         r = make_receipt([])
         r["acceptance"] = {"criteria": 1, "met": 1, "unmet": 0, "untested": 0}
