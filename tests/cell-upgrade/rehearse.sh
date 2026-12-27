@@ -1155,18 +1155,20 @@ m1="$(run_rehearsal_psql elsa-desktop-db -t -A -c 'SELECT v FROM _restore_marker
 section_done "3c. restore kills (after_one_started + after_pin): PHASE=db_done preserved marker row"
 
 # Addition A rehearsal check: publish seq=4 with local-notes switched off while flow-relay-desktop
-# is stopped (blocked). Restore must refuse (restore_flows_stale) and keep the pool closed; once
-# flow-relay-desktop is started again, repeating restore succeeds with seq>=4 and local-notes
-# cannot be started.
+# is paused (blocked — using docker pause so `docker compose up` does not restart it via depends_on).
+# Restore must refuse (restore_flows_stale) and keep the pool closed; once unpaused, repeating
+# restore succeeds with seq>=4 and local-notes cannot be started.
 cp "${CELL_CONTRACT_STORE_DIR}/next/4/${FLOWS_CHANNEL}/index.json" \
   "${CELL_CONTRACT_STORE_DIR}/${FLOWS_CHANNEL}/index.json"
-dc stop -t 10 flow-relay-desktop >/dev/null
+relay_desk_cid="$(dc ps -q flow-relay-desktop | head -n1)"
+docker pause "$relay_desk_cid" >/dev/null
 rc=0; blk_out="$(WAIT_TIMEOUT=20 RESTORE_MOVE_ID="$OP_PRE_REST" run_wrapper "rehearsal-rest-blocked" restore "" 0 2>&1)" || rc=$?
+docker unpause "$relay_desk_cid" >/dev/null
 if [ "$rc" -eq 0 ] || ! grep -q "restore_flows_stale" <<<"$blk_out"; then
-  echo "::error::restore with blocked flow store did not fail with restore_flows_stale (rc=${rc})" >&2; exit 1
+  echo "::error::restore with blocked flow store did not fail with restore_flows_stale (rc=${rc}): ${blk_out}" >&2; exit 1
 fi
+echo ">>> [refusal-5-blocked-store] restore with paused flow store: rc=${rc} $(grep 'restore_flows_stale' <<<"$blk_out" | head -n1)"
 record_refusal "5_blocked_store" "restore_flows_stale"
-dc start flow-relay-desktop >/dev/null
 
 kill_pg_at "after_one_registered" "$OP_REST" restore "" RESTORE_MOVE_ID="$OP_PRE_REST"
 rc=0; run_wrapper "rehearsal-reopen-refuse" reset_empty "$NEW_TAG" 0 >/dev/null 2>&1 || rc=$?
@@ -1269,11 +1271,14 @@ section_done "3d1. Refusal 4a (cell restarted during move refused before new cel
 # forecast could not see it. Resuming the upgrade MUST refuse (post_move_flows_changed) and
 # keep the pool CLOSED; restoring the index and running restore brings the pool back cleanly.
 kill_pg_at "after_stop" "rehearsal-c4-planted" upgrade "$NEW_TAG"
+relay_saas_cid="$(dc ps -q flow-relay-saas | head -n1)"
+docker pause "$relay_saas_cid" >/dev/null
 cp "${CELL_CONTRACT_STORE_DIR}/${FLOWS_CHANNEL}/index.json" "${WORK_DIR}/index.before-c4.json"
 cp "${CELL_CONTRACT_STORE_DIR}/next/5/${FLOWS_CHANNEL}/index.json" \
   "${CELL_CONTRACT_STORE_DIR}/${FLOWS_CHANNEL}/index.json"
 rc=0; c4_out="$(run_wrapper "rehearsal-c4-planted" upgrade "$NEW_TAG" 0 2>&1)" || rc=$?
 cp "${WORK_DIR}/index.before-c4.json" "${CELL_CONTRACT_STORE_DIR}/${FLOWS_CHANNEL}/index.json"
+docker unpause "$relay_saas_cid" >/dev/null
 if [ "$rc" -eq 0 ] || ! grep -q "post_move_flows_changed" <<<"$c4_out"; then
   echo "::error::C-4 planted newly-startable version was not refused by post-move check (rc=${rc})" >&2; exit 1
 fi
