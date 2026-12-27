@@ -77,6 +77,10 @@ section_done() {
 cleanup() {
   local rc=$?
   if [ "$rc" -ne 0 ]; then
+    if [ -f "${WORK_DIR}/last-move-output.log" ]; then
+      echo "--- output of the last move command ---" >&2
+      tail -n 40 "${WORK_DIR}/last-move-output.log" >&2 || true
+    fi
     echo "=== REHEARSAL FAILED after section '${LAST_SECTION}' (exit $rc) ===" >&2
     for dlog in "${STATE_DIR}/detail-desktop.log" "${STATE_DIR}/detail-saas.log"; do
       if [ -f "$dlog" ]; then
@@ -643,6 +647,7 @@ PY
 run_wrapper() {
   local op_id="$1" action="$2" tag="$3" accept="$4"; shift 4
   local pool="${MOVE_POOL:-desktop}"
+  # The output is also kept in a file, so a failed drill shows what the move itself said.
   env \
     ADMIN_TOKEN="$ADMIN_TOK" \
     RUN_ATTEMPT="${RUN_ATTEMPT:-1}" \
@@ -664,7 +669,8 @@ run_wrapper() {
     WAIT_TIMEOUT=180 \
     "$@" \
     bash "${MOVE_SCRIPTS_DIR}/invoke-pool-move.sh" \
-      "$op_id" "$action" "$pool" "$tag" "$accept" "rehearsal@local" 22 "$SSH_DIR"
+      "$op_id" "$action" "$pool" "$tag" "$accept" "rehearsal@local" 22 "$SSH_DIR" \
+    2>&1 | tee "${WORK_DIR}/last-move-output.log"
 }
 
 # Launch wrapper in its own process group (setsid), wait for exact kill point,
@@ -1335,17 +1341,18 @@ rm -f "$unread_sum" "$unread_hits"
 : > "$unread_sum"
 rc=0; unread_out="$(PATH="${BARRIER_BIN}:${PATH}" \
   GITHUB_STEP_SUMMARY="$unread_sum" \
-  MANIFEST_TIMEOUT=4 MANIFEST_TRY_TIMEOUT=2 MANIFEST_RETRY_INTERVAL=1 \
   REHEARSAL_BLOCK_MANIFEST_SVC="desktop-cell-1" \
   REHEARSAL_BLOCK_MANIFEST_AFTER_FILE="${STATE_DIR}/move-desktop.env" \
   REHEARSAL_BLOCK_MANIFEST_HITS="$unread_hits" \
   run_wrapper "$OP_UNREAD" upgrade "$NEW_TAG" 0 2>&1)" || rc=$?
-hit_cnt="$(wc -l < "$unread_hits" 2>/dev/null | tr -d ' ' || echo 0)"
+hit_cnt=0
+if [ -f "$unread_hits" ]; then hit_cnt="$(wc -l < "$unread_hits" | tr -d ' ')"; fi
 if [ "$hit_cnt" -lt 2 ]; then
-  echo "::error::3e: manifest block did not intercept post-move reads (hits=${hit_cnt})" >&2; exit 1
+  echo "::error::3e: manifest block did not intercept post-move reads (hits=${hit_cnt}, rc=${rc})" >&2; exit 1
 fi
 if [ "$rc" -eq 0 ] || ! grep -q "post_move_manifest_unreadable" <<<"$unread_out" \
-   || ! grep -q "desktop-cell-1" <<<"$unread_out" || ! grep -q "nothing was lost" <<<"$unread_out"; then
+   || ! grep -q "desktop-cell-1" <<<"$unread_out" || ! grep -q "nothing was lost" <<<"$unread_out" \
+   || ! grep -q "within 120s" <<<"$unread_out"; then
   echo "::error::3e: unreadable post-move manifest did not return post_move_manifest_unreadable (rc=${rc}): ${unread_out}" >&2; exit 1
 fi
 if ! grep -q "post_move_manifest_unreadable" "$unread_sum" \
