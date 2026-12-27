@@ -447,40 +447,9 @@ python3 tests/cell-upgrade/driver.py check-saas "$GATEWAY_URL" "$KEY_DIR" "$RUNS
 # mark case (e) middle subtask finished normally while grandchild stays live, restart 7b9904a
 # so its startup sweep runs, verify control closes and all 6 protected runs stay Running.
 dc stop -t 30 desktop-cell-1 desktop-cell-2 >/dev/null
-# Case (e): mark tree-mid (addressed by root CorrelationId + DefinitionId='tree-mid') Finished
-# with 0 bookmarks while tree-root and contract-part grandchild stay Running, verifying exact row counts.
-root_3l_id="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["cancel_3level_run"]["run_id"])' "$RUNS_JSON")"
-c3_setup="$(run_rehearsal_psql elsa-desktop-db -t -A -v root_id="$root_3l_id" <<'SQL'
-WITH mid AS (
-  SELECT "Id" FROM "Elsa"."WorkflowInstances"
-  WHERE "CorrelationId" = :'root_id' AND "DefinitionId" = 'tree-mid' AND "ParentWorkflowInstanceId" IS NOT NULL
-),
-upd AS (
-  UPDATE "Elsa"."WorkflowInstances"
-  SET "Status" = 'Finished', "SubStatus" = 'Finished', "FinishedAt" = NOW()
-  WHERE "Id" IN (SELECT "Id" FROM mid)
-  RETURNING "Id"
-),
-del_bm AS (
-  DELETE FROM "Elsa"."Bookmarks"
-  WHERE "WorkflowInstanceId" IN (SELECT "Id" FROM mid)
-  RETURNING "Id"
-)
-SELECT
-  (SELECT COUNT(*) FROM upd) || '|' ||
-  (SELECT COUNT(*) FROM del_bm) || '|' ||
-  (SELECT COUNT(*) || ':' || COALESCE(MIN("Status"), 'NONE') || ':' || COALESCE(MIN("SubStatus"), 'NONE')
-     FROM "Elsa"."WorkflowInstances" WHERE "CorrelationId" = :'root_id' AND "DefinitionId" = 'tree-root' AND "ParentWorkflowInstanceId" IS NULL) || '|' ||
-  (SELECT COUNT(*) || ':' || COALESCE(MIN("Status"), 'NONE') || ':' || COALESCE(MIN("SubStatus"), 'NONE')
-     FROM "Elsa"."WorkflowInstances" WHERE "CorrelationId" = :'root_id' AND "DefinitionId" = 'contract-part' AND "ParentWorkflowInstanceId" IS NOT NULL);
-SQL
-)"
-IFS='|' read -r c3_upd_n c3_bm_n c3_root_st c3_leaf_st <<<"$c3_setup"
-if [ "$c3_upd_n" != "1" ] || [ "$c3_bm_n" -lt 1 ] || [[ "$c3_root_st" != 1:Running:* ]] || [[ "$c3_leaf_st" != 1:Running:* ]]; then
-  echo "::error::[case (e) setup] cancel_3level_run unexpected state (mid_updated=${c3_upd_n} mid_bm_deleted=${c3_bm_n} root=${c3_root_st} leaf=${c3_leaf_st})" >&2
-  exit 1
-fi
-echo ">>> [case (e) setup] cancel_3level_run verified: mid=Finished (rows=${c3_upd_n}, bm_deleted=${c3_bm_n}), root=${c3_root_st}, leaf=${c3_leaf_st}"
+# Case (e): mark tree-mid Finished consistently in BOTH DB columns and serialized Data
+# (with 0 bookmarks) while tree-root and contract-part stay Running, reading back both halves.
+python3 tests/cell-upgrade/seed.py mark-3level-mid-finished "$PROJ" "$WORK_DIR" "$REPO_ROOT" "$RUNS_JSON"
 age_time_limit_runs tl_control_pre_run
 dc up -d --wait --wait-timeout 180 desktop-cell-1 desktop-cell-2 >/dev/null
 verify_time_limit_sweep "pre-move-7b9904a" tl_control_pre_run
@@ -1065,6 +1034,7 @@ sample_db_conns desktop "on-b1be75c"
 sample_db_conns saas    "on-b1be75c"
 
 python3 tests/cell-upgrade/driver.py verify-reopened "$GATEWAY_URL" "$KEY_DIR" "$RUNS_JSON" after-move "$SEED_STATE_JSON"
+python3 tests/cell-upgrade/seed.py verify-3level-after-cancel "$PROJ" "$WORK_DIR" "$REPO_ROOT" "$RUNS_JSON"
 
 # Cancel widest fan-out run (6 children) on b1be75c while sampling DB connections.
 python3 tests/cell-upgrade/driver.py cancel-wide "$GATEWAY_URL" "$KEY_DIR" "$RUNS_JSON" &

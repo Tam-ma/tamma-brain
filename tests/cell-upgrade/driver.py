@@ -1900,10 +1900,10 @@ def cmd_verify_reopened(
             assert_ok("[after-move] cancel_3level_run leaf /events", st_le, b_le)
             leaf_fin = [
                 e for e in b_le.get("events", [])
-                if isinstance(e, dict) and e.get("kind") == "run.finished"
+                if isinstance(e, dict) and e.get("kind") == "run.finished" and e.get("outcome") == "cancelled"
             ]
             if len(leaf_fin) != 1:
-                raise RuntimeError("[after-move] cancel_3level_run grandchild did not finish on parent cancel")
+                raise RuntimeError("[after-move] cancel_3level_run grandchild did not end with 1 cancelled event")
             print(
                 ">>> [after-move] case (e) cancel_3level_run: root & live grandchild below finished subtask ended; "
                 "repeated cancel matched"

@@ -2371,13 +2371,309 @@ def cmd_self_test(repo_root: Path, relay_bin: str | None = None) -> None:
             stats = verify_built_store(out_dir, "production")
             print(f"self-test store OK: {stats}")
 
+    # 8b) Verify make_finished_workflow_data round-trips cleanly for None and GZip.
+    for algo in ("None", "GZip"):
+        orig_json = json.dumps(
+            {
+                "status": "Running",
+                "subStatus": "Suspended",
+                "isExecuting": False,
+                "bookmarks": [{"id": "bm1", "name": "tamma-brain-step"}],
+                "properties": {
+                    "Tamma:BrainCell:Directive": json.dumps({"kind": "execute", "stageId": "parts"}),
+                    "Tamma:BrainCell:Events": json.dumps([{"seq": 1, "kind": "run.started", "at_ms": 100}]),
+                },
+            }
+        )
+        encoded = encode_workflow_data(orig_json, algo)
+        fin_encoded = make_finished_workflow_data(encoded, algo, "2026-01-01T00:00:00.000000Z")
+        info = inspect_row_consistency(
+            "mid",
+            {
+                "status": "Finished",
+                "sub_status": "Finished",
+                "finished_at": "2026-01-01 00:00:00+00",
+                "data": fin_encoded,
+                "algo": algo,
+                "bm_count": 0,
+            },
+        )
+        assert info["status"] == "Finished" and info["sub_status"] == "Finished"
+        assert info["data_bm_count"] == 0 and info["directive_kind"] == "complete"
+        assert info["finished_outcomes"] == ["completed"]
+
     print("self-test OK")
+
+
+def make_finished_workflow_data(raw_data: str, algo: str | None, finished_at_iso: str) -> str:
+    """
+    Update a serialized Elsa WorkflowState so its in-Data state matches a normally
+    completed instance (status/subStatus/finishedAt/bookmarks/Directive/Events),
+    preserving DataCompressionAlgorithm and Elsa's $values list wrapper if present.
+    """
+    state = json.loads(decode_workflow_data(raw_data, algo))
+    if not isinstance(state, dict):
+        raise RuntimeError("make_finished_workflow_data: decoded Data is not a JSON object")
+    state["status"] = "Finished"
+    state["subStatus"] = "Finished"
+    state["finishedAt"] = finished_at_iso
+    if "isExecuting" in state:
+        state["isExecuting"] = False
+    if isinstance(state.get("bookmarks"), dict) and "$values" in state["bookmarks"]:
+        state["bookmarks"]["$values"] = []
+    else:
+        state["bookmarks"] = []
+
+    props = state.setdefault("properties", {})
+    if not isinstance(props, dict):
+        raise RuntimeError("make_finished_workflow_data: properties is not a JSON object")
+    stage_id = "parts"
+    old_dir_raw = props.get("Tamma:BrainCell:Directive")
+    if isinstance(old_dir_raw, str) and old_dir_raw:
+        try:
+            old_dir = json.loads(old_dir_raw)
+            if isinstance(old_dir, dict) and isinstance(old_dir.get("stageId"), str) and old_dir["stageId"]:
+                stage_id = old_dir["stageId"]
+        except Exception:
+            pass
+    props["Tamma:BrainCell:Directive"] = json.dumps(
+        {"kind": "complete", "stageId": stage_id, "summary": "Completed."},
+        separators=(",", ":"),
+    )
+    ev_raw = props.get("Tamma:BrainCell:Events")
+    evs: list[dict[str, Any]] = []
+    if isinstance(ev_raw, str) and ev_raw:
+        parsed_evs = json.loads(ev_raw)
+        if isinstance(parsed_evs, list):
+            evs = [e for e in parsed_evs if isinstance(e, dict)]
+    next_seq = max((int(e.get("seq", 0)) for e in evs), default=0) + 1
+    evs.append(
+        {
+            "seq": next_seq,
+            "kind": "run.finished",
+            "at_ms": int(os.environ.get("REHEARSAL_NOW_MS", "1700000000000")),
+            "stage_id": stage_id,
+            "outcome": "completed",
+        }
+    )
+    props["Tamma:BrainCell:Events"] = json.dumps(evs, separators=(",", ":"))
+    if isinstance(state.get("output"), dict):
+        state["output"]["outcome"] = "completed"
+    return encode_workflow_data(json.dumps(state, separators=(",", ":")), algo)
+
+
+def read_3level_rows(
+    proj: str, work_dir: Path, repo_root: Path, root_run_id: str
+) -> dict[str, dict[str, Any]]:
+    """Fetch root (tree-root), mid (tree-mid), and leaf (contract-part) rows with bookmark counts."""
+    q_root = sql_quote(root_run_id)
+    sql = f"""
+    SELECT COALESCE(json_agg(row_to_json(x)), '[]'::json)::text FROM (
+      SELECT
+        w."Id" AS wi_id,
+        w."DefinitionId" AS def_id,
+        w."ParentWorkflowInstanceId" AS parent_id,
+        w."Status" AS status,
+        w."SubStatus" AS sub_status,
+        w."FinishedAt"::text AS finished_at,
+        w."Data" AS data,
+        w."DataCompressionAlgorithm" AS algo,
+        (SELECT COUNT(*) FROM "Elsa"."Bookmarks" b WHERE b."WorkflowInstanceId" = w."Id")::int AS bm_count
+      FROM "Elsa"."WorkflowInstances" w
+      WHERE w."CorrelationId" = {q_root}
+    ) x;
+    """
+    rows = json.loads(run_psql(proj, work_dir, repo_root, "desktop", sql, operation="read-3level"))
+    by_role: dict[str, list[dict[str, Any]]] = {"root": [], "mid": [], "leaf": []}
+    for r in rows:
+        def_id = r.get("def_id")
+        is_root = r.get("parent_id") is None
+        if def_id == "tree-root" and is_root:
+            by_role["root"].append(r)
+        elif def_id == "tree-mid" and not is_root:
+            by_role["mid"].append(r)
+        elif def_id == "contract-part" and not is_root:
+            by_role["leaf"].append(r)
+    for role in ("root", "mid", "leaf"):
+        if len(by_role[role]) != 1:
+            raise RuntimeError(
+                f"[case (e)] expected 1 {role} row in cancel_3level_run, got {len(by_role[role])}"
+            )
+    return {role: by_role[role][0] for role in ("root", "mid", "leaf")}
+
+
+def inspect_row_consistency(role: str, row: dict[str, Any]) -> dict[str, Any]:
+    """Decode Data and return both column and Data state for consistency assertions."""
+    state = json.loads(decode_workflow_data(row["data"], row.get("algo")))
+    props = state.get("properties") or {}
+    dir_raw = props.get("Tamma:BrainCell:Directive")
+    directive = json.loads(dir_raw) if isinstance(dir_raw, str) and dir_raw else {}
+    ev_raw = props.get("Tamma:BrainCell:Events")
+    events = json.loads(ev_raw) if isinstance(ev_raw, str) and ev_raw else []
+    fin_outcomes = [
+        e.get("outcome")
+        for e in events
+        if isinstance(e, dict) and e.get("kind") == "run.finished"
+    ]
+    data_bms = _unwrap_elsa_list(state.get("bookmarks"))
+    col_st = row.get("status")
+    col_sub = row.get("sub_status")
+    data_st = state.get("status")
+    data_sub = state.get("subStatus")
+    if col_st != data_st or col_sub != data_sub:
+        raise RuntimeError(
+            f"[case (e)] {role} column/Data mismatch: col={col_st}/{col_sub} data={data_st}/{data_sub}"
+        )
+    return {
+        "status": col_st,
+        "sub_status": col_sub,
+        "finished_at": row.get("finished_at"),
+        "data_finished_at": state.get("finishedAt"),
+        "bm_count": int(row.get("bm_count", 0)),
+        "data_bm_count": len(data_bms),
+        "directive_kind": directive.get("kind") if isinstance(directive, dict) else None,
+        "finished_outcomes": fin_outcomes,
+    }
+
+
+def cmd_mark_3level_mid_finished(
+    proj: str, work_dir: Path, repo_root: Path, runs_json: Path
+) -> None:
+    """
+    Prepare case (e): mark tree-mid Finished consistently across both PostgreSQL
+    columns and serialized WorkflowState Data (handling compression) and delete its
+    bookmarks, then read back all 3 rows (root, mid, leaf) and verify both halves agree.
+    """
+    runs = json.loads(runs_json.read_text(encoding="utf-8"))
+    root_run_id = runs["cancel_3level_run"]["run_id"]
+    before = read_3level_rows(proj, work_dir, repo_root, root_run_id)
+    for role in ("root", "mid", "leaf"):
+        info = inspect_row_consistency(role, before[role])
+        if info["status"] != "Running" or info["bm_count"] < 1:
+            raise RuntimeError(
+                f"[case (e) pre-setup] {role} not Running with bookmark (status={info['status']} bm={info['bm_count']})"
+            )
+
+    mid = before["mid"]
+    ts_iso = run_psql(
+        proj, work_dir, repo_root, "desktop",
+        "SELECT to_char(NOW() AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS.US\"Z\"');",
+        operation="now-iso",
+    )
+    new_data = make_finished_workflow_data(mid["data"], mid.get("algo"), ts_iso)
+    q_mid_id = sql_quote(mid["wi_id"])
+    q_ts = sql_quote(ts_iso)
+    q_data = sql_quote(new_data)
+    upd_sql = f"""
+    BEGIN;
+    WITH upd AS (
+      UPDATE "Elsa"."WorkflowInstances"
+      SET "Status" = 'Finished',
+          "SubStatus" = 'Finished',
+          "FinishedAt" = {q_ts}::timestamptz,
+          "IsExecuting" = FALSE,
+          "Data" = {q_data}
+      WHERE "Id" = {q_mid_id}
+      RETURNING "Id"
+    ),
+    del_bm AS (
+      DELETE FROM "Elsa"."Bookmarks"
+      WHERE "WorkflowInstanceId" = {q_mid_id}
+      RETURNING "Id"
+    )
+    SELECT (SELECT COUNT(*) FROM upd) || '|' || (SELECT COUNT(*) FROM del_bm);
+    COMMIT;
+    """
+    res = run_psql(proj, work_dir, repo_root, "desktop", upd_sql, operation="mark-3level-mid")
+    parts = res.splitlines()[-1].split("|")
+    if len(parts) != 2 or parts[0] != "1" or int(parts[1]) < 1:
+        raise RuntimeError(
+            f"[case (e) setup] unexpected row counts updating tree-mid (updated={parts[0] if parts else '?'} bm_deleted={parts[1] if len(parts) > 1 else '?'})"
+        )
+
+    after = read_3level_rows(proj, work_dir, repo_root, root_run_id)
+    r_info = inspect_row_consistency("root", after["root"])
+    m_info = inspect_row_consistency("mid", after["mid"])
+    l_info = inspect_row_consistency("leaf", after["leaf"])
+    if r_info["status"] != "Running" or r_info["bm_count"] < 1 or r_info["data_bm_count"] < 1:
+        raise RuntimeError(f"[case (e) read-back] root not Running (status={r_info['status']} bm={r_info['bm_count']})")
+    if (
+        m_info["status"] != "Finished"
+        or m_info["sub_status"] != "Finished"
+        or not m_info["finished_at"]
+        or not m_info["data_finished_at"]
+        or m_info["bm_count"] != 0
+        or m_info["data_bm_count"] != 0
+        or m_info["directive_kind"] != "complete"
+        or m_info["finished_outcomes"] != ["completed"]
+    ):
+        raise RuntimeError(
+            f"[case (e) read-back] mid not consistently Finished "
+            f"(status={m_info['status']}/{m_info['sub_status']} bm={m_info['bm_count']}/{m_info['data_bm_count']} dir={m_info['directive_kind']})"
+        )
+    if l_info["status"] != "Running" or l_info["bm_count"] < 1 or l_info["data_bm_count"] < 1:
+        raise RuntimeError(f"[case (e) read-back] leaf not Running (status={l_info['status']} bm={l_info['bm_count']})")
+    print(
+        f">>> [case (e) setup] verified both columns & Data: "
+        f"root={r_info['status']}/{r_info['sub_status']}(bm={r_info['bm_count']}), "
+        f"mid={m_info['status']}/{m_info['sub_status']}(bm=0,dir=complete,outcomes={m_info['finished_outcomes']}), "
+        f"leaf={l_info['status']}/{l_info['sub_status']}(bm={l_info['bm_count']})"
+    )
+
+
+def cmd_verify_3level_after_cancel(
+    proj: str, work_dir: Path, repo_root: Path, runs_json: Path
+) -> None:
+    """
+    After explicit cancel of cancel_3level_run, assert both columns & Data:
+    - root: Finished/Cancelled, 0 bookmarks
+    - mid: UNCHANGED Finished/Finished, 0 bookmarks, directive=complete, outcome=completed (never cancelled)
+    - leaf: Finished/Cancelled, 0 bookmarks, 1 run.finished event with outcome=cancelled
+    """
+    runs = json.loads(runs_json.read_text(encoding="utf-8"))
+    root_run_id = runs["cancel_3level_run"]["run_id"]
+    rows = read_3level_rows(proj, work_dir, repo_root, root_run_id)
+    r_info = inspect_row_consistency("root", rows["root"])
+    m_info = inspect_row_consistency("mid", rows["mid"])
+    l_info = inspect_row_consistency("leaf", rows["leaf"])
+
+    if r_info["status"] != "Finished" or r_info["sub_status"] != "Cancelled" or r_info["bm_count"] != 0:
+        raise RuntimeError(
+            f"[case (e) post-cancel] root not Finished/Cancelled (status={r_info['status']}/{r_info['sub_status']} bm={r_info['bm_count']})"
+        )
+    if (
+        m_info["status"] != "Finished"
+        or m_info["sub_status"] != "Finished"
+        or m_info["bm_count"] != 0
+        or m_info["directive_kind"] != "complete"
+        or m_info["finished_outcomes"] != ["completed"]
+    ):
+        raise RuntimeError(
+            f"[case (e) post-cancel] mid was altered by cancel "
+            f"(status={m_info['status']}/{m_info['sub_status']} bm={m_info['bm_count']} dir={m_info['directive_kind']} outcomes={m_info['finished_outcomes']})"
+        )
+    if (
+        l_info["status"] != "Finished"
+        or l_info["sub_status"] != "Cancelled"
+        or l_info["bm_count"] != 0
+        or l_info["finished_outcomes"] != ["cancelled"]
+    ):
+        raise RuntimeError(
+            f"[case (e) post-cancel] leaf not Finished/Cancelled with 1 cancelled event "
+            f"(status={l_info['status']}/{l_info['sub_status']} bm={l_info['bm_count']} outcomes={l_info['finished_outcomes']})"
+        )
+    print(
+        f">>> [case (e) post-cancel] verified both columns & Data: "
+        f"root={r_info['status']}/{r_info['sub_status']}(bm=0), "
+        f"mid={m_info['status']}/{m_info['sub_status']}(bm=0,dir=complete,outcomes={m_info['finished_outcomes']}), "
+        f"leaf={l_info['status']}/{l_info['sub_status']}(bm=0,outcomes={l_info['finished_outcomes']})"
+    )
 
 
 def main() -> None:
     if len(sys.argv) < 2:
         raise SystemExit(
-            "usage: seed.py <build-store|seed-runs|verify-after-move|self-test> ..."
+            "usage: seed.py <build-store|seed-runs|verify-after-move|mark-3level-mid-finished|verify-3level-after-cancel|self-test> ..."
         )
     cmd = sys.argv[1]
     if cmd == "build-store":
@@ -2407,6 +2703,20 @@ def main() -> None:
             Path(sys.argv[7]),
             Path(sys.argv[8]),
             Path(sys.argv[9]),
+        )
+    elif cmd == "mark-3level-mid-finished":
+        cmd_mark_3level_mid_finished(
+            sys.argv[2],
+            Path(sys.argv[3]),
+            Path(sys.argv[4]),
+            Path(sys.argv[5]),
+        )
+    elif cmd == "verify-3level-after-cancel":
+        cmd_verify_3level_after_cancel(
+            sys.argv[2],
+            Path(sys.argv[3]),
+            Path(sys.argv[4]),
+            Path(sys.argv[5]),
         )
     elif cmd == "self-test":
         cmd_self_test(
