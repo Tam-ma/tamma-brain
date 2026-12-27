@@ -1772,15 +1772,22 @@ dc exec -T elsa-desktop-db pg_dump -U elsa -d elsa -Fc > "$e28_dump"
 
 # Helper to switch desktop cells to a specific image and re-register them cleanly.
 switch_desktop_cells() {
-  local target_img="$1" c
+  local target_img="$1" c want_id got_id
   for c in desktop-cell-1 desktop-cell-2; do
     printf 'header = "Authorization: Bearer %s"\n' "$ADMIN_TOK" \
       | curl -fsS -K - -X POST "${GATEWAY_URL}/v1/admin/cells/offline" -H 'content-type: application/json' --data-binary "{\"cell_id\":\"${c}\"}" >/dev/null || true
   done
   dc stop -t 30 desktop-cell-1 desktop-cell-2 >/dev/null
   if [ "$target_img" != "STOP_ONLY" ]; then
-    sed -i "s|^TAMMA_ELSA_DESKTOP_IMAGE=.*|TAMMA_ELSA_DESKTOP_IMAGE=${target_img}|" "${WORK_DIR}/pool-desktop.env"
+    sed -i "s|^TAMMA_ELSA_DESKTOP_IMAGE=.*|TAMMA_ELSA_DESKTOP_IMAGE=${target_img}|" "${WORK_DIR}/.env"
     dc up -d --wait --wait-timeout 180 desktop-cell-1 desktop-cell-2 >/dev/null
+    want_id="$(docker image inspect --format '{{.Id}}' "$target_img")"
+    for c in desktop-cell-1 desktop-cell-2; do
+      got_id="$(docker inspect --format '{{.Image}}' "$(dc ps -q "$c" | head -n1)")"
+      [ -n "$want_id" ] && [ "$got_id" = "$want_id" ] \
+        || { echo "::error::switch_desktop_cells: ${c} runs ${got_id}, expected ${target_img} (${want_id})" >&2; exit 1; }
+    done
+    echo ">>> [switch] both Desktop cells run ${target_img}"
     for c in desktop-cell-1 desktop-cell-2; do
       printf 'header = "Authorization: Bearer %s"\n' "$ADMIN_TOK" \
         | curl -fsS -K - -X POST "${GATEWAY_URL}/v1/admin/cells/register" -H 'content-type: application/json' \

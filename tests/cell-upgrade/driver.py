@@ -2153,14 +2153,20 @@ def _all_open_run_ids(d: "Client") -> set[str]:
     return found
 
 
-def _all_active_run_ids(d: "Client") -> set[str]:
+def _active_run_ids_and_cut(d: "Client") -> tuple[set[str], bool]:
+    """The run ids in /active, and whether the answer says it left older runs out (`more`)."""
     st, _, body = d.request("POST", "/v1/workflows/active", {}, caps=CAP_BY_RUN_ID, retries=5)
     assert_ok("/v1/workflows/active", st, body)
-    return {
+    ids = {
         item["run_id"]
         for item in body.get("runs", [])
         if isinstance(item, dict) and isinstance(item.get("run_id"), str)
     }
+    return ids, body.get("more") is True
+
+
+def _all_active_run_ids(d: "Client") -> set[str]:
+    return _active_run_ids_and_cut(d)[0]
 
 
 def cmd_seed_engine28(gateway_url: str, key_dir: Path, runs_path: Path) -> None:
@@ -2245,7 +2251,7 @@ def cmd_verify_engine28_on_old_cell(gateway_url: str, key_dir: Path, runs_path: 
     d = build_clients(gateway_url, key_dir)["desktop"]
     state = json.loads(runs_path.read_text(encoding="utf-8"))
     open_ids = _all_open_run_ids(d)
-    active_ids = _all_active_run_ids(d)
+    active_ids, active_cut = _active_run_ids_and_cut(d)
 
     for key in ("e28_24h_run", "e28_ret_idle_run", "e28_ret_age_run"):
         r = state[key]
@@ -2263,11 +2269,13 @@ def cmd_verify_engine28_on_old_cell(gateway_url: str, key_dir: Path, runs_path: 
             retries=1,
         )
         print(
-            f">>> [engine28-old-cell] case={key} open={vis_open} active={vis_active} "
+            f">>> [engine28-old-cell] case={key} open={vis_open} active={vis_active} active_cut={active_cut} "
             f"continue={st_cont}:{err_code(b_cont)} "
             f"open_cancel={st_can}:{b_can.get('outcome') if isinstance(b_can, dict) and 'outcome' in b_can else err_code(b_can)}"
         )
-        if not vis_open or not vis_active:
+        # /active lists only the runs updated last: an aged run may be missing there only when
+        # the answer says it was cut. /open must always list it.
+        if not vis_open or not (vis_active or active_cut):
             raise RuntimeError(f"[engine28-old-cell] {key} not visible: open={vis_open} active={vis_active}")
         # On 7b9904a (engine 27), BrainCellBridgeService returns 409 needs_newer_cell for BOTH
         # ContinueAsync and CancelInstanceAsync (line 2093), which the gateway surfaces as 409 conflict.
@@ -2281,10 +2289,10 @@ def cmd_verify_engine28_on_old_cell(gateway_url: str, key_dir: Path, runs_path: 
             )
 
     open_after = _all_open_run_ids(d)
-    active_after = _all_active_run_ids(d)
+    active_after, cut_after = _active_run_ids_and_cut(d)
     for key in ("e28_24h_run", "e28_ret_idle_run", "e28_ret_age_run"):
         rid = state[key]["run_id"]
-        if rid not in open_after or rid not in active_after:
+        if rid not in open_after or not (rid in active_after or cut_after):
             raise RuntimeError(f"[engine28-old-cell] {key} disappeared after 409 conflict cancel")
 
 
