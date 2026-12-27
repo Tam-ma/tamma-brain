@@ -81,6 +81,8 @@ fn main() {
                 };
                 next.push(Next::Active(id, version));
             }
+            "--next-disable" => next.push(Next::Disable(value)),
+            "--next-enable" => next.push(Next::Enable(value)),
             _ => {}
         }
         opts.entry(flag.as_str()).or_default().push(value.as_str());
@@ -157,6 +159,10 @@ enum Next<'a> {
     Flows(&'a Path),
     /// This version of a flow is its active one.
     Active(&'a str, &'a str),
+    /// Switch this flow off (`enabled: false`) in this publish and later ones.
+    Disable(&'a str),
+    /// Switch this flow back on (`enabled: true`) in this publish and later ones.
+    Enable(&'a str),
 }
 
 /// The `N` of a flow's `requires.engine` (`>=N`).
@@ -173,6 +179,7 @@ fn build_stores(
 ) -> Result<BTreeMap<String, Vec<u8>>, String> {
     let mut files = build_store(store, key)?;
     let mut flows = store.flows.to_vec();
+    let mut disabled = store.disabled.to_vec();
     let index = format!("{}/{INDEX_FILE}", store.channel);
     for (seq, next) in (store.seq + 1..).zip(next) {
         let active = match *next {
@@ -181,10 +188,21 @@ fn build_stores(
                 None
             }
             Next::Active(id, version) => Some((id, version)),
+            Next::Disable(id) => {
+                if !disabled.contains(&id) {
+                    disabled.push(id);
+                }
+                None
+            }
+            Next::Enable(id) => {
+                disabled.retain(|&x| x != id);
+                None
+            }
         };
         let published = Store {
             flows: &flows,
             seq,
+            disabled: &disabled,
             active,
             ..*store
         };
@@ -449,6 +467,10 @@ impl Relay {
     }
 }
 
+fn is_blocked(block_file: Option<&Path>) -> bool {
+    block_file.is_some_and(Path::is_file)
+}
+
 fn serve(store: &Path, listen: &str) {
     let keys = std::env::var("FLOW_RELAY_KEYS")
         .map_err(|_| "FLOW_RELAY_KEYS is not set".to_string())
@@ -461,6 +483,12 @@ fn serve(store: &Path, listen: &str) {
         keys,
         channels: channels(std::env::var("BRAIN_FLOW_CHANNELS").ok().as_deref()),
     });
+    let block_file: std::sync::Arc<Option<PathBuf>> = std::sync::Arc::new(
+        std::env::var("FLOW_RELAY_BLOCK_FILE")
+            .ok()
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from),
+    );
     let dir: std::sync::Arc<Path> = store.into();
     let rt = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
@@ -468,32 +496,45 @@ fn serve(store: &Path, listen: &str) {
         .build()
         .expect("runtime");
     rt.block_on(async move {
-        let app = axum::Router::new().fallback(move |req: axum::extract::Request| {
-            let (relay, dir) = (relay.clone(), dir.clone());
-            async move {
-                let headers: Vec<(String, String)> = req
-                    .headers()
-                    .iter()
-                    .filter_map(|(k, v)| {
-                        Some((k.as_str().to_string(), v.to_str().ok()?.to_string()))
-                    })
-                    .collect();
-                let path = req.uri().path().to_string();
-                let r = relay.answer(
-                    &DirStore(&dir),
-                    req.method().as_str(),
-                    &path,
-                    req.uri().query().is_some(),
-                    &headers,
-                );
-                eprintln!("flow relay: {} {path} {}", req.method(), r.status);
-                let mut out = axum::response::Response::builder().status(r.status);
-                for (k, v) in &r.headers {
-                    out = out.header(k, v);
+        let app = axum::Router::new()
+            .route(
+                "/health",
+                axum::routing::get(|| async { (axum::http::StatusCode::OK, "ok\n") }),
+            )
+            .fallback(move |req: axum::extract::Request| {
+                let (relay, dir, block_file) = (relay.clone(), dir.clone(), block_file.clone());
+                async move {
+                    let path = req.uri().path().to_string();
+                    if is_blocked(block_file.as_deref()) {
+                        eprintln!("flow relay: {} {path} 503 (blocked)", req.method());
+                        return axum::response::Response::builder()
+                            .status(axum::http::StatusCode::SERVICE_UNAVAILABLE)
+                            .header("content-type", "application/json")
+                            .body(axum::body::Body::from(r#"{"error":"store_unavailable"}"#))
+                            .expect("response");
+                    }
+                    let headers: Vec<(String, String)> = req
+                        .headers()
+                        .iter()
+                        .filter_map(|(k, v)| {
+                            Some((k.as_str().to_string(), v.to_str().ok()?.to_string()))
+                        })
+                        .collect();
+                    let r = relay.answer(
+                        &DirStore(&dir),
+                        req.method().as_str(),
+                        &path,
+                        req.uri().query().is_some(),
+                        &headers,
+                    );
+                    eprintln!("flow relay: {} {path} {}", req.method(), r.status);
+                    let mut out = axum::response::Response::builder().status(r.status);
+                    for (k, v) in &r.headers {
+                        out = out.header(k, v);
+                    }
+                    out.body(axum::body::Body::from(r.body)).expect("response")
                 }
-                out.body(axum::body::Body::from(r.body)).expect("response")
-            }
-        });
+            });
         let listener = tokio::net::TcpListener::bind(listen)
             .await
             .unwrap_or_else(|e| {
@@ -797,5 +838,17 @@ mod tests {
             ),
         );
         assert_eq!(missing_dir.status, 404);
+    }
+
+    #[test]
+    fn block_switch_file_toggles_without_restart() {
+        let dir = tempfile::tempdir().expect("tmp");
+        let switch = dir.path().join(".block-desktop");
+        assert!(!is_blocked(None));
+        assert!(!is_blocked(Some(&switch)));
+        std::fs::write(&switch, b"1").expect("write");
+        assert!(is_blocked(Some(&switch)));
+        std::fs::remove_file(&switch).expect("remove");
+        assert!(!is_blocked(Some(&switch)));
     }
 }

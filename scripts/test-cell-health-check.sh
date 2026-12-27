@@ -12,7 +12,7 @@ new_image="ghcr.io/tam-ma/tamma-elsa:sha-0123456"
 mid_image="ghcr.io/tam-ma/tamma-elsa:sha-89abcde"
 old_image="ghcr.io/tam-ma/tamma-elsa:sha-65fa001"
 digest="sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
-hint="To go back, set the pool's previous image tag and deploy\."
+hint="To go back while a move is still closed, run pool_upgrade_action=restore with its named backup; otherwise fix forward\."
 failures=0
 
 b64() { if [ -n "$1" ]; then printf '%s' "$1" | base64 | tr -d '\n'; else printf -- '-'; fi; }

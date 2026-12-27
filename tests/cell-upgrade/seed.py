@@ -67,8 +67,11 @@ REQUIRED_ENABLED_FLOWS = (
     "desktop-coding",
     "hold-notes",
     "hosted-notes",
+    "read-notes",
     "split-work",
     "contract-part",
+    "tree-root",
+    "tree-mid",
 )
 
 ELSA_TABLES = (
@@ -142,10 +145,52 @@ def stage_synthetic_store_inputs(
         if entry.is_dir():
             shutil.copytree(entry, flows_dir / entry.name)
 
+    read_notes_src = base_flows_dir.parent / "flows-next" / "read-notes"
+    if read_notes_src.is_dir() and not (flows_dir / "read-notes").exists():
+        shutil.copytree(read_notes_src, flows_dir / "read-notes")
+
+    # Engine-28 rehearsal flow (requires engine >= 28) for rollback & retention checks.
+    hold_tpl = json.loads((base_flows_dir / "hold-notes" / "1.0.0.json").read_text(encoding="utf-8"))
+    e28_flow = json.loads(json.dumps(hold_tpl))
+    e28_flow["definitionId"] = "engine28-notes"
+    e28_flow["name"] = "Rehearsal engine28-notes"
+    e28_flow["requires"] = {"engine": ">=28"}
+    (flows_dir / "engine28-notes").mkdir(parents=True, exist_ok=True)
+    (flows_dir / "engine28-notes" / "1.0.0.json").write_text(
+        json.dumps(e28_flow, indent=2, ensure_ascii=False) + "\n", encoding="utf-8"
+    )
+
+    # 3-level rehearsal flow (tree-root -> tree-mid -> contract-part) for deep-tree cancel checks.
+    # tree-root uses a plain sub_flow stage (not for_each) so tree-mid may use for_each + sub_flow
+    # (BrainFlowSubflows forbids nesting for_each+sub_flow inside for_each+sub_flow).
+    split_tpl = json.loads((base_flows_dir / "split-work" / "1.0.0.json").read_text(encoding="utf-8"))
+    part_tpl = json.loads((base_flows_dir / "contract-part" / "1.0.0.json").read_text(encoding="utf-8"))
+    for fid, child_fid in (("tree-mid", "contract-part"), ("tree-root", "tree-mid")):
+        flow = json.loads(json.dumps(split_tpl))
+        flow["definitionId"] = fid
+        flow["name"] = f"Rehearsal {fid}"
+        flow["requires"]["flows"] = {child_fid: "1.0.0"}
+        if fid == "tree-mid":
+            flow["customProperties"]["tamma:subflow"] = json.loads(
+                json.dumps(part_tpl["customProperties"]["tamma:subflow"])
+            )
+        for stg in flow["customProperties"]["tamma:catalogSpec"]["stages"]:
+            if isinstance(stg.get("sub_flow"), dict):
+                stg["sub_flow"]["workflow_id"] = child_fid
+                if fid == "tree-root":
+                    stg.pop("for_each", None)
+                    stg["sub_flow"]["inputs"] = {}
+        out_dir = flows_dir / fid
+        out_dir.mkdir(parents=True, exist_ok=True)
+        (out_dir / "1.0.0.json").write_text(
+            json.dumps(flow, indent=2, ensure_ascii=False) + "\n",
+            encoding="utf-8",
+        )
+
     template_path = base_flows_dir / "hold-notes" / "1.0.0.json"
     template_flow = json.loads(template_path.read_text(encoding="utf-8"))
 
-    disabled_flows = ["research"]
+    disabled_flows = ["research", "engine28-notes"]
     for i in range(1, SYNTH_FLOW_COUNT + 1):
         fid = f"synth-flow-{i:03d}"
         flow = json.loads(json.dumps(template_flow))
@@ -282,6 +327,19 @@ def cmd_build_store(
         ]
         for fid in disabled_flows:
             cmd.extend(["--disable", fid])
+        # Monotonic publishes for rehearsal flow-guard drills:
+        # seq 2: engine28-notes enabled (preflight refusal on engine 27)
+        # seq 3: engine28-notes disabled again (clean 27->29 moves)
+        # seq 4: local-notes disabled (blocked-store restore drill)
+        # seq 5: engine28-notes enabled (post-start planted check)
+        # seq 6: engine28-notes disabled again (the corrected list after that check)
+        # seq 7: engine28-notes enabled (engine-28-floor rollback)
+        cmd.extend(["--next-enable", "engine28-notes"])
+        cmd.extend(["--next-disable", "engine28-notes"])
+        cmd.extend(["--next-disable", "local-notes"])
+        cmd.extend(["--next-enable", "engine28-notes"])
+        cmd.extend(["--next-disable", "engine28-notes"])
+        cmd.extend(["--next-enable", "engine28-notes"])
         proc = subprocess.run(cmd, check=True, capture_output=True, text=True)
         store_key = proc.stdout.strip()
         if not store_key:
@@ -948,35 +1006,65 @@ def fetch_and_verify_open_directive_bookmarks(
     verify_open_rows_directive_bookmarks(rows, expected_wi_ids, label)
 
 
+# Open runs that age_time_limit_runs in rehearse.sh moves back by 23 to 48 hours.
+AGED_DESKTOP_RUN_KEYS = (
+    "tl_question_run",
+    "tl_parent_under_run",
+    "tl_parent_recent_child_run",
+    "tl_parent_human_child_run",
+    "tl_close_to_limit_run",
+    "tl_partial_close_run",
+)
+
+
 def expected_desktop_open_originals(runs: dict[str, Any], phase: str) -> set[str]:
     """Exact set of driver-seeded open root run IDs on Desktop at a given rehearsal point."""
-    base_keys = [
-        "step_run",
-        "human_run",
+    stay_open_keys = [
         "continue_run",
         "interrupted_resume_run",
+        "tl_parent_under_run",
+        "tl_parent_recent_child_run",
+        "tl_parent_human_child_run",
+        "tl_partial_close_run",
+    ]
+    move_finish_keys = [
+        "step_run",
+        "human_run",
         "fanout_cycle_run",
+        "nested_subflow_run",
+        "read_notes_run",
+        "cancel_parent_run",
+        "cancel_wide_run",
+        "cancel_3level_run",
+        "tl_question_run",
+        "tl_close_to_limit_run",
+    ]
+    restore_finish_keys = [
         "restore_step_run",
         "restore_human_run",
+        "restore_nested_run",
+        "tl_control_move_run",
     ]
     if phase == "after-restore":
-        # Before verify-reopened(after-restore) finishes restore_nested_run.
-        keys = base_keys + ["nested_subflow_run", "restore_nested_run"]
+        # Before verify-reopened(after-restore) finishes restore_* runs.
+        # tl_control_pre_run and tl_control_restore_run were already closed by sweeps.
+        keys = stay_open_keys + move_finish_keys + restore_finish_keys
         post_reopen: list[str] = []
     elif phase == "after-move":
-        # At the start of verify-reopened(after-move): restore_nested_run is finished,
-        # nested_subflow_run is still open, and after-restore started one post_reopen run.
-        keys = base_keys + ["nested_subflow_run"]
+        # At the start of verify-reopened(after-move): restore_* runs are finished,
+        # tl_control_move_run was closed by target startup sweep, timer_run expired,
+        # and after-restore started one post_reopen run.
+        keys = stay_open_keys + move_finish_keys
         post_reopen = list(runs.get("post_reopen_runs", []))
     elif phase == "post-verify-after-move":
-        # After verify-reopened(after-move) finished nested_subflow_run and started
+        # After verify-reopened(after-move) finished move_finish_keys and started
         # a second post_reopen run.
-        keys = base_keys
+        keys = stay_open_keys
         post_reopen = list(runs.get("post_reopen_runs", []))
     else:
         raise RuntimeError(f"unknown desktop phase: {phase!r}")
 
-    ids = {runs[k]["run_id"] for k in keys}
+    ids = {runs[k]["run_id"] for k in keys if k in runs}
     ids.update(r for r in post_reopen if isinstance(r, str) and r)
     return ids
 
@@ -1906,6 +1994,13 @@ def cmd_self_test(repo_root: Path, relay_bin: str | None = None) -> None:
     sys.path.insert(0, str(Path(__file__).resolve().parent))
     import driver  # type: ignore
 
+    # Every stage the driver reports must use a document kind the protocol knows.
+    for stage in ("plan", "implement", "verify", "sync", "review", "accept"):
+        driver.receipt_for_cycle_stage(stage)
+    for stage in ("push", "open_pull_request", "merge"):
+        done = driver.receipt_for_cycle_stage(stage)
+        assert (done["action_key"], done["action_outcome"]) == (stage, "done"), stage
+
     orig_set = {"orig-1", "orig-2"}
     clone_set_small = {clone_corr_id("desktop", "open", i) for i in range(1, 4)}
     allowed_small = orig_set | clone_set_small
@@ -1922,7 +2017,7 @@ def cmd_self_test(repo_root: Path, relay_bin: str | None = None) -> None:
         {"run_id": rid} for rid in sorted(clone_set_large)[:48]
     ]
     driver.verify_active_runs(
-        {"runs": capped_runs},
+        {"runs": capped_runs, "more": True},
         orig_set,
         allowed_large,
         "self-test-active-capped-50",
@@ -1958,7 +2053,7 @@ def cmd_self_test(repo_root: Path, relay_bin: str | None = None) -> None:
             {"run_id": rid} for rid in sorted(clone_set_large)[:49]
         ]
         driver.verify_active_runs(
-            {"runs": too_many},
+            {"runs": too_many, "more": True},
             orig_set,
             allowed_large,
             "self-test-active-over-50",
@@ -1970,14 +2065,39 @@ def cmd_self_test(repo_root: Path, relay_bin: str | None = None) -> None:
     # Missing original id must fail
     try:
         driver.verify_active_runs(
-            {"runs": [{"run_id": "orig-1"}] + [{"run_id": rid} for rid in sorted(clone_set_large)[:49]]},
+            {
+                "runs": [{"run_id": "orig-1"}] + [{"run_id": rid} for rid in sorted(clone_set_large)[:49]],
+                "more": True,
+            },
             orig_set,
             allowed_large,
             "self-test-active-missing-orig",
         )
         raise AssertionError("expected missing original run_id in /active to fail")
-    except RuntimeError:
-        pass
+    except RuntimeError as exc:
+        assert "missing 1 expected original" in str(exc), exc
+
+    # A full list may leave out an aged original, and only when it says `more`.
+    one_left_out = [{"run_id": "orig-1"}] + [{"run_id": rid} for rid in sorted(clone_set_large)[:49]]
+    driver.verify_active_runs(
+        {"runs": one_left_out, "more": True},
+        orig_set,
+        allowed_large,
+        "self-test-active-aged",
+        aged_orig=frozenset({"orig-2"}),
+    )
+    for name, answer, allowed, aged in (
+        ("full list without more", {"runs": one_left_out}, allowed_large, {"orig-2"}),
+        ("another original left out", {"runs": one_left_out, "more": True}, allowed_large, {"orig-1"}),
+        ("short list", {"runs": [{"run_id": "orig-1"}], "more": True}, {"orig-1", "orig-2"}, {"orig-2"}),
+    ):
+        try:
+            driver.verify_active_runs(
+                answer, orig_set, allowed, "self-test-active-aged", aged_orig=frozenset(aged)
+            )
+        except RuntimeError:
+            continue
+        raise AssertionError(f"expected /active to fail: {name}")
 
     # 7b) Q12: driver.py (696, 749) and seed.py (1387) failure messages use fixed text, never actual values.
     class _FakeClient:
@@ -2309,7 +2429,7 @@ def cmd_self_test(repo_root: Path, relay_bin: str | None = None) -> None:
                     "--channel",
                     "production",
                     "--max-engine",
-                    "25",
+                    "28",
                 ]
                 for fid in disabled:
                     cmd.extend(["--disable", fid])
@@ -2318,13 +2438,309 @@ def cmd_self_test(repo_root: Path, relay_bin: str | None = None) -> None:
             stats = verify_built_store(out_dir, "production")
             print(f"self-test store OK: {stats}")
 
+    # 8b) Verify make_finished_workflow_data round-trips cleanly for None and GZip.
+    for algo in ("None", "GZip"):
+        orig_json = json.dumps(
+            {
+                "status": "Running",
+                "subStatus": "Suspended",
+                "isExecuting": False,
+                "bookmarks": [{"id": "bm1", "name": "tamma-brain-step"}],
+                "properties": {
+                    "Tamma:BrainCell:Directive": json.dumps({"kind": "execute", "stageId": "parts"}),
+                    "Tamma:BrainCell:Events": json.dumps([{"seq": 1, "kind": "run.started", "at_ms": 100}]),
+                },
+            }
+        )
+        encoded = encode_workflow_data(orig_json, algo)
+        fin_encoded = make_finished_workflow_data(encoded, algo, "2026-01-01T00:00:00.000000Z")
+        info = inspect_row_consistency(
+            "mid",
+            {
+                "status": "Finished",
+                "sub_status": "Finished",
+                "finished_at": "2026-01-01 00:00:00+00",
+                "data": fin_encoded,
+                "algo": algo,
+                "bm_count": 0,
+            },
+        )
+        assert info["status"] == "Finished" and info["sub_status"] == "Finished"
+        assert info["data_bm_count"] == 0 and info["directive_kind"] == "complete"
+        assert info["finished_outcomes"] == ["completed"]
+
     print("self-test OK")
+
+
+def make_finished_workflow_data(raw_data: str, algo: str | None, finished_at_iso: str) -> str:
+    """
+    Update a serialized Elsa WorkflowState so its in-Data state matches a normally
+    completed instance (status/subStatus/finishedAt/bookmarks/Directive/Events),
+    preserving DataCompressionAlgorithm and Elsa's $values list wrapper if present.
+    """
+    state = json.loads(decode_workflow_data(raw_data, algo))
+    if not isinstance(state, dict):
+        raise RuntimeError("make_finished_workflow_data: decoded Data is not a JSON object")
+    state["status"] = "Finished"
+    state["subStatus"] = "Finished"
+    state["finishedAt"] = finished_at_iso
+    if "isExecuting" in state:
+        state["isExecuting"] = False
+    if isinstance(state.get("bookmarks"), dict) and "$values" in state["bookmarks"]:
+        state["bookmarks"]["$values"] = []
+    else:
+        state["bookmarks"] = []
+
+    props = state.setdefault("properties", {})
+    if not isinstance(props, dict):
+        raise RuntimeError("make_finished_workflow_data: properties is not a JSON object")
+    stage_id = "parts"
+    old_dir_raw = props.get("Tamma:BrainCell:Directive")
+    if isinstance(old_dir_raw, str) and old_dir_raw:
+        try:
+            old_dir = json.loads(old_dir_raw)
+            if isinstance(old_dir, dict) and isinstance(old_dir.get("stageId"), str) and old_dir["stageId"]:
+                stage_id = old_dir["stageId"]
+        except Exception:
+            pass
+    props["Tamma:BrainCell:Directive"] = json.dumps(
+        {"kind": "complete", "stageId": stage_id, "summary": "Completed."},
+        separators=(",", ":"),
+    )
+    ev_raw = props.get("Tamma:BrainCell:Events")
+    evs: list[dict[str, Any]] = []
+    if isinstance(ev_raw, str) and ev_raw:
+        parsed_evs = json.loads(ev_raw)
+        if isinstance(parsed_evs, list):
+            evs = [e for e in parsed_evs if isinstance(e, dict)]
+    next_seq = max((int(e.get("seq", 0)) for e in evs), default=0) + 1
+    evs.append(
+        {
+            "seq": next_seq,
+            "kind": "run.finished",
+            "at_ms": int(os.environ.get("REHEARSAL_NOW_MS", "1700000000000")),
+            "stage_id": stage_id,
+            "outcome": "completed",
+        }
+    )
+    props["Tamma:BrainCell:Events"] = json.dumps(evs, separators=(",", ":"))
+    if isinstance(state.get("output"), dict):
+        state["output"]["outcome"] = "completed"
+    return encode_workflow_data(json.dumps(state, separators=(",", ":")), algo)
+
+
+def read_3level_rows(
+    proj: str, work_dir: Path, repo_root: Path, root_run_id: str
+) -> dict[str, dict[str, Any]]:
+    """Fetch root (tree-root), mid (tree-mid), and leaf (contract-part) rows with bookmark counts."""
+    q_root = sql_quote(root_run_id)
+    sql = f"""
+    SELECT COALESCE(json_agg(row_to_json(x)), '[]'::json)::text FROM (
+      SELECT
+        w."Id" AS wi_id,
+        w."DefinitionId" AS def_id,
+        w."ParentWorkflowInstanceId" AS parent_id,
+        w."Status" AS status,
+        w."SubStatus" AS sub_status,
+        w."FinishedAt"::text AS finished_at,
+        w."Data" AS data,
+        w."DataCompressionAlgorithm" AS algo,
+        (SELECT COUNT(*) FROM "Elsa"."Bookmarks" b WHERE b."WorkflowInstanceId" = w."Id")::int AS bm_count
+      FROM "Elsa"."WorkflowInstances" w
+      WHERE w."CorrelationId" = {q_root}
+    ) x;
+    """
+    rows = json.loads(run_psql(proj, work_dir, repo_root, "desktop", sql, operation="read-3level"))
+    by_role: dict[str, list[dict[str, Any]]] = {"root": [], "mid": [], "leaf": []}
+    for r in rows:
+        def_id = r.get("def_id")
+        is_root = r.get("parent_id") is None
+        if def_id == "tree-root" and is_root:
+            by_role["root"].append(r)
+        elif def_id == "tree-mid" and not is_root:
+            by_role["mid"].append(r)
+        elif def_id == "contract-part" and not is_root:
+            by_role["leaf"].append(r)
+    for role in ("root", "mid", "leaf"):
+        if len(by_role[role]) != 1:
+            raise RuntimeError(
+                f"[case (e)] expected 1 {role} row in cancel_3level_run, got {len(by_role[role])}"
+            )
+    return {role: by_role[role][0] for role in ("root", "mid", "leaf")}
+
+
+def inspect_row_consistency(role: str, row: dict[str, Any]) -> dict[str, Any]:
+    """Decode Data and return both column and Data state for consistency assertions."""
+    state = json.loads(decode_workflow_data(row["data"], row.get("algo")))
+    props = state.get("properties") or {}
+    dir_raw = props.get("Tamma:BrainCell:Directive")
+    directive = json.loads(dir_raw) if isinstance(dir_raw, str) and dir_raw else {}
+    ev_raw = props.get("Tamma:BrainCell:Events")
+    events = json.loads(ev_raw) if isinstance(ev_raw, str) and ev_raw else []
+    fin_outcomes = [
+        e.get("outcome")
+        for e in events
+        if isinstance(e, dict) and e.get("kind") == "run.finished"
+    ]
+    data_bms = _unwrap_elsa_list(state.get("bookmarks"))
+    col_st = row.get("status")
+    col_sub = row.get("sub_status")
+    data_st = state.get("status")
+    data_sub = state.get("subStatus")
+    if col_st != data_st or col_sub != data_sub:
+        raise RuntimeError(
+            f"[case (e)] {role} column/Data mismatch: col={col_st}/{col_sub} data={data_st}/{data_sub}"
+        )
+    return {
+        "status": col_st,
+        "sub_status": col_sub,
+        "finished_at": row.get("finished_at"),
+        "data_finished_at": state.get("finishedAt"),
+        "bm_count": int(row.get("bm_count", 0)),
+        "data_bm_count": len(data_bms),
+        "directive_kind": directive.get("kind") if isinstance(directive, dict) else None,
+        "finished_outcomes": fin_outcomes,
+    }
+
+
+def cmd_mark_3level_mid_finished(
+    proj: str, work_dir: Path, repo_root: Path, runs_json: Path
+) -> None:
+    """
+    Prepare case (e): mark tree-mid Finished consistently across both PostgreSQL
+    columns and serialized WorkflowState Data (handling compression) and delete its
+    bookmarks, then read back all 3 rows (root, mid, leaf) and verify both halves agree.
+    """
+    runs = json.loads(runs_json.read_text(encoding="utf-8"))
+    root_run_id = runs["cancel_3level_run"]["run_id"]
+    before = read_3level_rows(proj, work_dir, repo_root, root_run_id)
+    for role in ("root", "mid", "leaf"):
+        info = inspect_row_consistency(role, before[role])
+        if info["status"] != "Running" or info["bm_count"] < 1:
+            raise RuntimeError(
+                f"[case (e) pre-setup] {role} not Running with bookmark (status={info['status']} bm={info['bm_count']})"
+            )
+
+    mid = before["mid"]
+    ts_iso = run_psql(
+        proj, work_dir, repo_root, "desktop",
+        "SELECT to_char(NOW() AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS.US\"Z\"');",
+        operation="now-iso",
+    )
+    new_data = make_finished_workflow_data(mid["data"], mid.get("algo"), ts_iso)
+    q_mid_id = sql_quote(mid["wi_id"])
+    q_ts = sql_quote(ts_iso)
+    q_data = sql_quote(new_data)
+    upd_sql = f"""
+    BEGIN;
+    WITH upd AS (
+      UPDATE "Elsa"."WorkflowInstances"
+      SET "Status" = 'Finished',
+          "SubStatus" = 'Finished',
+          "FinishedAt" = {q_ts}::timestamptz,
+          "IsExecuting" = FALSE,
+          "Data" = {q_data}
+      WHERE "Id" = {q_mid_id}
+      RETURNING "Id"
+    ),
+    del_bm AS (
+      DELETE FROM "Elsa"."Bookmarks"
+      WHERE "WorkflowInstanceId" = {q_mid_id}
+      RETURNING "Id"
+    )
+    SELECT (SELECT COUNT(*) FROM upd) || '|' || (SELECT COUNT(*) FROM del_bm);
+    COMMIT;
+    """
+    res = run_psql(proj, work_dir, repo_root, "desktop", upd_sql, operation="mark-3level-mid")
+    parts = res.splitlines()[-1].split("|")
+    if len(parts) != 2 or parts[0] != "1" or int(parts[1]) < 1:
+        raise RuntimeError(
+            f"[case (e) setup] unexpected row counts updating tree-mid (updated={parts[0] if parts else '?'} bm_deleted={parts[1] if len(parts) > 1 else '?'})"
+        )
+
+    after = read_3level_rows(proj, work_dir, repo_root, root_run_id)
+    r_info = inspect_row_consistency("root", after["root"])
+    m_info = inspect_row_consistency("mid", after["mid"])
+    l_info = inspect_row_consistency("leaf", after["leaf"])
+    if r_info["status"] != "Running" or r_info["bm_count"] < 1 or r_info["data_bm_count"] < 1:
+        raise RuntimeError(f"[case (e) read-back] root not Running (status={r_info['status']} bm={r_info['bm_count']})")
+    if (
+        m_info["status"] != "Finished"
+        or m_info["sub_status"] != "Finished"
+        or not m_info["finished_at"]
+        or not m_info["data_finished_at"]
+        or m_info["bm_count"] != 0
+        or m_info["data_bm_count"] != 0
+        or m_info["directive_kind"] != "complete"
+        or m_info["finished_outcomes"] != ["completed"]
+    ):
+        raise RuntimeError(
+            f"[case (e) read-back] mid not consistently Finished "
+            f"(status={m_info['status']}/{m_info['sub_status']} bm={m_info['bm_count']}/{m_info['data_bm_count']} dir={m_info['directive_kind']})"
+        )
+    if l_info["status"] != "Running" or l_info["bm_count"] < 1 or l_info["data_bm_count"] < 1:
+        raise RuntimeError(f"[case (e) read-back] leaf not Running (status={l_info['status']} bm={l_info['bm_count']})")
+    print(
+        f">>> [case (e) setup] verified both columns & Data: "
+        f"root={r_info['status']}/{r_info['sub_status']}(bm={r_info['bm_count']}), "
+        f"mid={m_info['status']}/{m_info['sub_status']}(bm=0,dir=complete,outcomes={m_info['finished_outcomes']}), "
+        f"leaf={l_info['status']}/{l_info['sub_status']}(bm={l_info['bm_count']})"
+    )
+
+
+def cmd_verify_3level_after_cancel(
+    proj: str, work_dir: Path, repo_root: Path, runs_json: Path
+) -> None:
+    """
+    After explicit cancel of cancel_3level_run, assert both columns & Data:
+    - root: Finished/Cancelled, 0 bookmarks
+    - mid: UNCHANGED Finished/Finished, 0 bookmarks, directive=complete, outcome=completed (never cancelled)
+    - leaf: Finished/Cancelled, 0 bookmarks, 1 run.finished event with outcome=cancelled
+    """
+    runs = json.loads(runs_json.read_text(encoding="utf-8"))
+    root_run_id = runs["cancel_3level_run"]["run_id"]
+    rows = read_3level_rows(proj, work_dir, repo_root, root_run_id)
+    r_info = inspect_row_consistency("root", rows["root"])
+    m_info = inspect_row_consistency("mid", rows["mid"])
+    l_info = inspect_row_consistency("leaf", rows["leaf"])
+
+    if r_info["status"] != "Finished" or r_info["sub_status"] != "Cancelled" or r_info["bm_count"] != 0:
+        raise RuntimeError(
+            f"[case (e) post-cancel] root not Finished/Cancelled (status={r_info['status']}/{r_info['sub_status']} bm={r_info['bm_count']})"
+        )
+    if (
+        m_info["status"] != "Finished"
+        or m_info["sub_status"] != "Finished"
+        or m_info["bm_count"] != 0
+        or m_info["directive_kind"] != "complete"
+        or m_info["finished_outcomes"] != ["completed"]
+    ):
+        raise RuntimeError(
+            f"[case (e) post-cancel] mid was altered by cancel "
+            f"(status={m_info['status']}/{m_info['sub_status']} bm={m_info['bm_count']} dir={m_info['directive_kind']} outcomes={m_info['finished_outcomes']})"
+        )
+    if (
+        l_info["status"] != "Finished"
+        or l_info["sub_status"] != "Cancelled"
+        or l_info["bm_count"] != 0
+        or l_info["finished_outcomes"] != ["cancelled"]
+    ):
+        raise RuntimeError(
+            f"[case (e) post-cancel] leaf not Finished/Cancelled with 1 cancelled event "
+            f"(status={l_info['status']}/{l_info['sub_status']} bm={l_info['bm_count']} outcomes={l_info['finished_outcomes']})"
+        )
+    print(
+        f">>> [case (e) post-cancel] verified both columns & Data: "
+        f"root={r_info['status']}/{r_info['sub_status']}(bm=0), "
+        f"mid={m_info['status']}/{m_info['sub_status']}(bm=0,dir=complete,outcomes={m_info['finished_outcomes']}), "
+        f"leaf={l_info['status']}/{l_info['sub_status']}(bm=0,outcomes={l_info['finished_outcomes']})"
+    )
 
 
 def main() -> None:
     if len(sys.argv) < 2:
         raise SystemExit(
-            "usage: seed.py <build-store|seed-runs|verify-after-move|self-test> ..."
+            "usage: seed.py <build-store|seed-runs|verify-after-move|mark-3level-mid-finished|verify-3level-after-cancel|self-test> ..."
         )
     cmd = sys.argv[1]
     if cmd == "build-store":
@@ -2354,6 +2770,20 @@ def main() -> None:
             Path(sys.argv[7]),
             Path(sys.argv[8]),
             Path(sys.argv[9]),
+        )
+    elif cmd == "mark-3level-mid-finished":
+        cmd_mark_3level_mid_finished(
+            sys.argv[2],
+            Path(sys.argv[3]),
+            Path(sys.argv[4]),
+            Path(sys.argv[5]),
+        )
+    elif cmd == "verify-3level-after-cancel":
+        cmd_verify_3level_after_cancel(
+            sys.argv[2],
+            Path(sys.argv[3]),
+            Path(sys.argv[4]),
+            Path(sys.argv[5]),
         )
     elif cmd == "self-test":
         cmd_self_test(

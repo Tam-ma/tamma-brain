@@ -214,6 +214,10 @@ case "${1:-}" in
     for i in ${PINS_IMAGES:-}; do
       if [[ "${!#}" == *":${i%%=*}" ]]; then echo "${i#*=}"; exit 0; fi
     done; exit 1 ;;
+  exec)
+    if [ "${PINS_HEALTH_BAD:-0}" = "1" ]; then exit 1; fi
+    if [ "${PINS_HEALTH_NO_FLOWS:-0}" = "1" ]; then printf '{"ready":true}\n'; exit 0; fi
+    printf '{"ready":true,"flows":{"channel":"%s","seq":1,"checked_at":"2026-01-01T00:00:00Z","last_failure":null}}\n' "${PINS_FLOW_CHANNEL:-production}" ;;
   *) exit 1 ;;
 esac
 STUB
@@ -396,6 +400,7 @@ if [ "$nb" = "some" ] && [ -n "${STUB_UNEXP_NB_DEFS:-}" ]; then echo "unexpected
 echo "unexpected runs (disabled-brain): $2 ${db}"
 if [ "$db" = "some" ] && [ -n "${STUB_UNEXP_DB_DEFS:-}" ]; then echo "unexpected runs (disabled-brain) definitions: $2 ${STUB_UNEXP_DB_DEFS}"; fi
 if [ -n "${STUB_UNEXP_EXTRA:-}" ]; then echo "$STUB_UNEXP_EXTRA"; fi
+if [ -n "${STUB_UNEXP_SEQ:-}" ] && [ -f "$(dirname "$1")/state/move-$2.env" ]; then echo "$STUB_UNEXP_SEQ" > "$FLOW_SEQ_OUT"; fi
 if [ -n "${STUB_UNEXP_RC:-}" ]; then exit "$STUB_UNEXP_RC"; fi
 [ "$nb" = "none" ] && [ "$db" = "none" ] && exit 0
 exit 1
@@ -513,6 +518,8 @@ STUB
 
 cat > "$stub/u/bin/docker" <<'STUB'
 #!/usr/bin/env bash
+# With STUB_SEQ_AFTER_PIN a new list is published right after the comparison (the pin is written then).
+if [ -n "${STUB_SEQ_AFTER_PIN:-}" ] && [ -f "$STUB_DIR/state/pin-desktop.env" ]; then export STUB_FLOW_SEQ="$STUB_SEQ_AFTER_PIN"; fi
 set -euo pipefail
 find_script_pid() {
   local p="$PPID" cmd=""
@@ -653,6 +660,8 @@ case "$cmd" in
           env_img="$(grep -m1 "^TAMMA_ELSA_${pool_key}_IMAGE=" "$STUB_DIR/.env" 2>/dev/null | cut -d= -f2- || echo "ghcr.io/tam-ma/tamma-elsa:sha-c9dc5e4")"
           id_for_ref "$env_img"
         fi ;;
+      *".State.StartedAt"*)
+        echo "${STUB_STARTED_AT:-2026-01-01T00:00:00Z}" ;;
       *".State.Running"*)
         svc_name="${target#cid-}"
         if [ "${STUB_INSPECT_FAILS_LATE:-0}" = "1" ] && [ -f "$STUB_DIR/state/move-desktop.env" ]; then
@@ -751,7 +760,59 @@ case "$cmd" in
             echo "0"
           fi
         fi
+        if grep -q "KeyValuePairs" <<<"$sql"; then
+          if [ "${STUB_FLOW_INDEX_FAIL:-0}" = "1" ]; then exit 1; fi
+          if [ "${STUB_POST_INDEX_FAIL:-0}" = "1" ] && grep -q '^compose up ' "$STUB_LOG" 2>/dev/null; then exit 1; fi
+          if [ -n "${STUB_POST_INDEX_JSON:-}" ] && grep -q '^compose up ' "$STUB_LOG" 2>/dev/null; then
+            # With STUB_POST_INDEX_ONCE the store answers once and can't be read after that.
+            if [ "${STUB_POST_INDEX_ONCE:-0}" = "1" ]; then
+              if [ -f "$STUB_DIR/post_index_read" ]; then exit 1; fi
+              : > "$STUB_DIR/post_index_read"
+            fi
+            # With STUB_POST_INDEX_SLOW every answer after the first takes longer than the time that is left.
+            if [ "${STUB_POST_INDEX_SLOW:-0}" = "1" ]; then
+              if [ -f "$STUB_DIR/post_index_read" ]; then : > "$STUB_DIR/post_index_slow"; sleep 9; fi
+              : > "$STUB_DIR/post_index_read"
+            fi
+            printf '%s\n' "$STUB_POST_INDEX_JSON"; exit 0
+          fi
+          if [ -n "${STUB_FLOW_INDEX_JSON:-}" ]; then
+            printf '%s\n' "$STUB_FLOW_INDEX_JSON"
+          else
+            # Default valid signed flow index: channel=production, seq=5, hold-notes@1.0.0 (engine >=1)
+            python3 -c '
+import base64, json, os
+ch = os.environ.get("STUB_FLOW_CHANNEL", "production")
+seq = int(os.environ.get("STUB_FLOW_SEQ", "5"))
+payload = {
+    "schema": "tamma.flow-index.v1",
+    "target": "brain",
+    "channel": ch,
+    "seq": seq,
+    "commit": "0000000",
+    "flows": {
+        "hold-notes": {
+            "enabled": True,
+            "active": "1.0.0",
+            "versions": {
+                "1.0.0": {
+                    "path": "flows/hold-notes/1.0.0.json",
+                    "sha256": "a" * 64,
+                    "size": 100,
+                    "requires": {"engine": ">=1"},
+                }
+            },
+        }
+    },
+}
+b64 = base64.urlsafe_b64encode(json.dumps(payload).encode()).decode().rstrip("=")
+print(json.dumps({"schema": "tamma.signed-flow-index.v1", "payload": b64, "signatures": []}))
+'
+          fi
+          exit 0
+        fi
         if grep -q "DROP DATABASE" <<<"$sql"; then printf 'db_drop\n' >> "$STUB_LOG"; fi
+        if [ "${STUB_DB_CREATE_FAILS:-0}" = "1" ] && grep -q "CREATE DATABASE" <<<"$sql"; then exit 1; fi
         if grep -q "pg_restore" <<<"$*"; then printf 'db_restore\n' >> "$STUB_LOG"; fi
         if grep -q "pg_database_size" <<<"$sql"; then echo "1048576"; fi
         exit 0 ;;
@@ -794,7 +855,9 @@ case "$cmd" in
         echo "exited false" > "$STUB_DIR/cell_state.desktop-cell-2"
         printf 'stop_ended\n' >> "$STUB_LOG"; exit 0 ;;
       up)
+        printf 'up_env %s\n' "${TAMMA_ELSA_DESKTOP_IMAGE-none}${TAMMA_ELSA_SAAS_IMAGE-none}${TAMMA_ELSA_SERVER_IMAGE-none}" >> "$STUB_LOG"
         if [ "${STUB_LIMIT_HIT:-}" = "up" ]; then exec sleep 60 9>&-; fi
+        if [ "${STUB_UP_FAILS:-0}" = "1" ]; then exit 1; fi
         if [[ "$*" == *--no-recreate* ]]; then
           if [ "${STUB_GOBACK_UP_FAILS:-0}" = "1" ]; then
             echo "exited false" > "$STUB_DIR/cell_state.desktop-cell-1"
@@ -851,7 +914,11 @@ case "$cmd" in
         if [ "$ps_only_running" -eq 1 ] && [ -n "${STUB_STOPPED_CELL:-}" ] && [ "$ps_svc" = "$STUB_STOPPED_CELL" ]; then
           exit 0
         fi
-        echo "cid-${ps_svc}"
+        if [ "${STUB_MANIFEST_RESTART_ONCE:-0}" = "1" ] && [ "$ps_svc" = "desktop-cell-1" ] && [ -f "$STUB_DIR/mf_restarted" ]; then
+          echo "cid-${ps_svc}-restarted"
+        else
+          echo "cid-${ps_svc}"
+        fi
         if [ "$ps_only_running" -eq 0 ]; then
           if { [ -n "${STUB_SECOND_CID_RUNNING:-}" ] && [ "$ps_svc" = "$STUB_SECOND_CID_RUNNING" ]; } \
             || { [ -n "${STUB_SECOND_CID_UNCLEAN:-}" ] && [ "$ps_svc" = "$STUB_SECOND_CID_UNCLEAN" ]; } \
@@ -867,19 +934,132 @@ case "$cmd" in
         for a in "$@"; do
           if [[ "$a" =~ ^(desktop|saas)-cell-[12]$ ]]; then svc="$a"; break; fi
         done
+        if [[ "$*" == *"/internal/brain/v1/manifest"* ]]; then
+          mt_arg="" prev_a=""
+          for a in "$@"; do
+            if [ "$prev_a" = "--max-time" ]; then mt_arg="$a"; break; fi
+            prev_a="$a"
+          done
+          if [ -n "${STUB_MANIFEST_REQUIRE_MAX_TIME:-}" ] && [ "$mt_arg" != "$STUB_MANIFEST_REQUIRE_MAX_TIME" ]; then
+            echo "manifest --max-time=${mt_arg} != ${STUB_MANIFEST_REQUIRE_MAX_TIME}" >&2; exit 2
+          fi
+          if [ "${STUB_MANIFEST_CHECK_SERIAL:-0}" = "1" ]; then
+            mf_lock="$STUB_DIR/mf_inflight"
+            if ! mkdir "$mf_lock" 2>/dev/null; then
+              echo "concurrent manifest read detected" >&2; exit 99
+            fi
+            trap 'rmdir "$mf_lock" 2>/dev/null || true' EXIT
+            if [ -n "${STUB_MANIFEST_TRACE:-}" ]; then
+              printf '%s %s %s\n' "$svc" "$mt_arg" "$(date +%s)" >> "$STUB_MANIFEST_TRACE"
+            fi
+          fi
+          if [ -n "${STUB_MANIFEST_DELAY_SECS:-}" ] && [ "$svc" = "${STUB_MANIFEST_DELAY_SVC:-desktop-cell-1}" ] && \
+             { [ "${STUB_MANIFEST_DELAY_PHASE:-post}" != "post" ] || grep -q '^compose up ' "$STUB_LOG" 2>/dev/null; }; then
+            if [ -n "$mt_arg" ] && [ "$STUB_MANIFEST_DELAY_SECS" -gt "$mt_arg" ]; then
+              sleep "$mt_arg"
+              exit 28
+            fi
+            sleep "$STUB_MANIFEST_DELAY_SECS"
+          fi
+          if [[ "$svc" == saas-* ]]; then
+            if [ "${STUB_OTHER_MANIFEST_FAIL:-0}" = "1" ]; then exit 1; fi
+            if [ -n "${STUB_OTHER_MANIFEST_JSON:-}" ]; then
+              printf '%s\n' "$STUB_OTHER_MANIFEST_JSON"; exit 0
+            fi
+            printf '{"manifest_version":1,"cell_version":"stub","engine_version":27,"protocol_versions":["v1"],"flow_store":{"channel":"%s","seq":%s,"commit":"0000000","checked_at":"2099-01-01T00:00:00Z","last_failure":null,"left_out":[]},"flows":[{"flow_id":"hold-notes","version":"1.0.0","requires_engine":1,"pools":["desktop","saas"],"sha256":"%s","calls":{},"called_by":[]}]}\n' \
+              "${STUB_FLOW_CHANNEL:-production}" "${STUB_FLOW_SEQ:-5}" "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+            exit 0
+          fi
+          if [ "${STUB_MANIFEST_FAIL:-0}" = "1" ]; then exit 1; fi
+          if [ "${STUB_MANIFEST_EMPTY:-0}" = "1" ] && grep -q '^compose up ' "$STUB_LOG" 2>/dev/null; then exit 0; fi
+          if [ "${STUB_MANIFEST_BROKEN:-0}" = "1" ] && grep -q '^compose up ' "$STUB_LOG" 2>/dev/null; then printf 'not-json\n'; exit 0; fi
+          if [ -n "${STUB_MANIFEST_FAIL_N:-}" ] && [ "$svc" = "desktop-cell-1" ] && grep -q '^compose up ' "$STUB_LOG" 2>/dev/null; then
+            mf_file="${STUB_DIR}/mf_fail.count"; printf x >> "$mf_file"
+            if [ "$(wc -c < "$mf_file" | tr -d ' ')" -le "$STUB_MANIFEST_FAIL_N" ]; then exit 28; fi
+          fi
+          if [ -n "${STUB_MANIFEST_HTTP_ERR_N:-}" ] && [ "$svc" = "desktop-cell-1" ] && grep -q '^compose up ' "$STUB_LOG" 2>/dev/null; then
+            mh_file="${STUB_DIR}/mf_http.count"; printf x >> "$mh_file"
+            if [ "$(wc -c < "$mh_file" | tr -d ' ')" -le "$STUB_MANIFEST_HTTP_ERR_N" ]; then
+              if [[ "$*" == *" -fsS "* ]]; then echo "curl: (22) The requested URL returned error: 503" >&2; exit 22; fi
+              printf '{"error":"service unavailable"}\n'; exit 0
+            fi
+          fi
+          # A complete answer, but the read ended with an error (as when the time ran out at the very end).
+          if [ "${STUB_MANIFEST_FULL_BUT_ERR:-0}" = "1" ] && grep -q '^compose up ' "$STUB_LOG" 2>/dev/null; then
+            printf '{"manifest_version":1,"flow_store":{"channel":"production","seq":5},"flows":[{"flow_id":"hold-notes","version":"1.0.0","pools":["desktop","saas"],"sha256":"%s"}]}\n' "$(printf 'a%.0s' {1..64})"
+            exit 28
+          fi
+          # The first N answers of cell 1 after the start still name an older list.
+          if [ -n "${STUB_MANIFEST_BEHIND_N:-}" ] && [ "$svc" = "desktop-cell-1" ] && grep -q '^compose up ' "$STUB_LOG" 2>/dev/null; then
+            mb_file="${STUB_DIR}/mf_behind.count"; printf x >> "$mb_file"
+            if [ "$(wc -c < "$mb_file" | tr -d ' ')" -le "$STUB_MANIFEST_BEHIND_N" ]; then
+              printf '{"manifest_version":1,"flow_store":{"channel":"production","seq":4},"flows":[]}\n'; exit 0
+            fi
+          fi
+          if [ "${STUB_MANIFEST_RESTART_ONCE:-0}" = "1" ] && [ "$svc" = "desktop-cell-1" ] && grep -q '^compose up ' "$STUB_LOG" 2>/dev/null && [ ! -f "$STUB_DIR/mf_restarted" ]; then
+            : > "$STUB_DIR/mf_restarted"
+            printf '{"manifest_version":1,"cell_version":"stub","engine_version":29,"protocol_versions":["v1"],"flow_store":{"channel":"production","seq":5,"commit":"0000000","checked_at":"2099-01-01T00:00:00Z","last_failure":null,"left_out":[]},"flows":[]}\n'
+            exit 0
+          fi
+          if [ -n "${STUB_POST_MANIFEST_JSON:-}" ] && grep -q '^compose up ' "$STUB_LOG" 2>/dev/null; then
+            printf '%s\n' "$STUB_POST_MANIFEST_JSON"; exit 0
+          fi
+          if [ "$svc" = "desktop-cell-2" ] && [ -n "${STUB_MANIFEST_CELL2_JSON:-}" ]; then
+            printf '%s\n' "$STUB_MANIFEST_CELL2_JSON"; exit 0
+          fi
+          if [ -n "${STUB_MANIFEST_JSON:-}" ]; then
+            printf '%s\n' "$STUB_MANIFEST_JSON"; exit 0
+          fi
+          printf '{"manifest_version":1,"cell_version":"stub","engine_version":27,"protocol_versions":["v1"],"flow_store":{"channel":"%s","seq":%s,"commit":"0000000","checked_at":"2099-01-01T00:00:00Z","last_failure":null,"left_out":[]},"flows":[{"flow_id":"hold-notes","version":"1.0.0","requires_engine":1,"pools":["desktop","saas"],"sha256":"%s","calls":{},"called_by":[]}]}\n' \
+            "${STUB_FLOW_CHANNEL:-production}" "${STUB_FLOW_SEQ:-5}" "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+          exit 0
+        fi
         # The two switches for every cell mean the pool that moves (desktop in all tests).
-        if [[ "$svc" == saas-* ]] && [ "$svc" != "${STUB_UNHEALTHY_CELL:-}" ]; then printf '{"ready":true}\n'; exit 0; fi
+        if [[ "$svc" == saas-* ]] && [ "$svc" != "${STUB_UNHEALTHY_CELL:-}" ]; then
+          printf '{"ready":true,"flows":{"channel":"%s","seq":%s,"checked_at":"2099-01-01T00:00:00Z","last_failure":null}}\n' \
+            "${STUB_FLOW_CHANNEL:-production}" "${STUB_FLOW_SEQ:-5}"
+          exit 0
+        fi
+        if [ "${STUB_FLOW_UNREADABLE:-0}" = "1" ]; then exit 1; fi
         hc_fail=0
+        case "${STUB_FAIL_HEALTH_PHASE:-}" in
+          pre_reopen)
+            if [ -f "$STUB_DIR/state/pin-desktop.env" ] && ! grep -q '/v1/admin/cells/register' "$STUB_LOG" 2>/dev/null; then
+              hc_fail=1
+            fi ;;
+          post_reopen_cell2)
+            if [ "$svc" = "desktop-cell-2" ] && grep -q '/v1/admin/cells/register' "$STUB_LOG" 2>/dev/null; then
+              hc_fail=1
+            fi ;;
+          after_back_open)
+            if grep -q '^compose up --pull never -d --no-recreate' "$STUB_LOG" 2>/dev/null && grep -q '/v1/admin/cells/register' "$STUB_LOG" 2>/dev/null; then
+              hc_fail=1
+            fi ;;
+        esac
         if [ -n "${STUB_FAIL_HEALTH_AFTER:-}" ]; then
           hc_file="${STUB_DIR}/hc.count"
           printf x >> "$hc_file"
           hc_n="$(wc -c < "$hc_file" | tr -d ' ')"
           if [ "$hc_n" -gt "$STUB_FAIL_HEALTH_AFTER" ]; then hc_fail=1; fi
         fi
+        f_ch="${STUB_FLOW_CHANNEL:-production}"
+        f_seq="${STUB_FLOW_SEQ:-5}"
+        f_chk="${STUB_FLOW_CHECKED_AT:-\"2099-01-01T00:00:00Z\"}"
+        f_fail="${STUB_FLOW_LAST_FAILURE:-null}"
+        if [ "$svc" = "desktop-cell-2" ]; then
+          [ -n "${STUB_FLOW_CELL2_CHANNEL:-}" ] && f_ch="$STUB_FLOW_CELL2_CHANNEL"
+          [ -n "${STUB_FLOW_CELL2_SEQ:-}" ] && f_seq="$STUB_FLOW_CELL2_SEQ"
+          [ -n "${STUB_FLOW_CELL2_CHECKED_AT:-}" ] && f_chk="$STUB_FLOW_CELL2_CHECKED_AT"
+          [ -n "${STUB_FLOW_CELL2_LAST_FAILURE:-}" ] && f_fail="$STUB_FLOW_CELL2_LAST_FAILURE"
+        fi
         if [ "$hc_fail" -eq 1 ] || [ "${STUB_UNHEALTHY:-0}" = "1" ] || { [ -n "${STUB_UNHEALTHY_CELL:-}" ] && [ "$svc" = "$STUB_UNHEALTHY_CELL" ]; }; then
-          printf '{"ready":false}\n'
-        else
+          printf '{"ready":false,"flows":{"channel":"%s","seq":%s,"checked_at":%s,"last_failure":%s}}\n' \
+            "$f_ch" "$f_seq" "$f_chk" "$f_fail"
+        elif [ "${STUB_FLOW_NO_FLOWS:-0}" = "1" ]; then
           printf '{"ready":true}\n'
+        else
+          printf '{"ready":true,"flows":{"channel":"%s","seq":%s,"checked_at":%s,"last_failure":%s}}\n' \
+            "$f_ch" "$f_seq" "$f_chk" "$f_fail"
         fi
         exit 0 ;;
     esac
@@ -906,6 +1086,29 @@ exec "\$REAL_PY" "\$@"
 STUB
 chmod +x "$stub/u/bin/python3"
 
+# Stage a test copy of the move scripts alongside a test paused-runs.sh listing the
+# synthetic tags used by existing stub tests (no production off-switches).
+mkdir -p "$stub/u/scripts"
+cp "$upgrade" "$invoke" deploy/hetzner/run-pool-move-remote.sh "$stub/u/scripts/"
+cat > "$stub/u/scripts/paused-runs.sh" <<'PAUSED_STUB'
+#!/usr/bin/env bash
+set -euo pipefail
+if [ "${1:-}" = "--engine-of" ]; then
+  ref="${2:-}"
+  tag="${ref##*:}"
+  case "$tag" in
+    sha-6ddd6c0*|sha-c9dc5e4*) echo 25 ;;
+    sha-7b9904a*) echo 27 ;;
+    sha-e290001*|sha-e290002*) echo 29 ;;
+    sha-b1be75c*|sha-deadbee*|sha-unlisted*) ;;
+    sha-*) echo 26 ;;
+  esac
+  exit 0
+fi
+exit 0
+PAUSED_STUB
+chmod +x "$stub/u/scripts/paused-runs.sh"
+
 run_u() {
   local op_id="$1" action="$2"; shift 2
   local arg
@@ -916,11 +1119,19 @@ run_u() {
   done
   local pool="${STUB_POOL:-desktop}"
   local attempt="${STUB_RUN_ATTEMPT-1}"
+  if [ "${STUB_NO_DEFAULT_RELAY:-0}" != "1" ] && [ -w "$stub/u/.env" ]; then
+    if ! grep -q '^FLOWS_DESKTOP_RELAY_URL=' "$stub/u/.env" 2>/dev/null; then
+      printf 'FLOWS_DESKTOP_RELAY_URL=http://flow-relay-desktop:8080/v1/lite/flow-store\n' >> "$stub/u/.env"
+    fi
+    if ! grep -q '^FLOWS_SAAS_RELAY_URL=' "$stub/u/.env" 2>/dev/null; then
+      printf 'FLOWS_SAAS_RELAY_URL=http://flow-relay-saas:8080/v1/lite/flow-store\n' >> "$stub/u/.env"
+    fi
+  fi
   printf '%s' "test-admin-secret" | env PATH="$stub/u/bin:$PATH" \
     OP_ID="$op_id" RUN_ATTEMPT="$attempt" STUB_DIR="$stub/u" STUB_LOG="$stub/u/log" STATE_DIR="$stub/u/state" \
     STUCK_RUNS_SCRIPT="$stub/u/stuck-runs.sh" UNEXPECTED_RUNS_SCRIPT="$stub/u/unexpected-runs.sh" \
-    MIN_FREE_MIB=1 DRAIN_WAIT=0 WAIT_TIMEOUT=2 CLOSE_RETRY_WAIT=0 \
-    "$@" bash "$upgrade" "$action" "$stub/u/docker-compose.cells.yml" -- "$pool"
+    MIN_FREE_MIB=1 DRAIN_WAIT=0 WAIT_TIMEOUT=2 MANIFEST_TIMEOUT=6 MANIFEST_TRY_TIMEOUT=2 MANIFEST_RETRY_INTERVAL=1 CLOSE_RETRY_WAIT=0 \
+    "$@" bash "$stub/u/scripts/upgrade-cell-pool.sh" "$action" "$stub/u/docker-compose.cells.yml" -- "$pool"
 }
 
 # A second signal that arrives before the clean-up's first line does not skip the way back.
@@ -942,6 +1153,10 @@ for first in 'kill -TERM $$; sleep 1' 'exit 1'; do
   [ "$out" = "went-back" ] || fail "a second signal at the start of the clean-up ($first) gave [$out], want one way back"
 done
 
+# Gives a hand-written saved flow list the checksum the script checks.
+add_checksum() {
+  python3 -c 'import hashlib,json,sys; d=json.load(open(sys.argv[1])); d["checksum"]=hashlib.sha256(json.dumps(d,sort_keys=True).encode()).hexdigest(); json.dump(d,open(sys.argv[1],"w"),sort_keys=True)' "$1"
+}
 if ! command -v flock >/dev/null 2>&1; then
   echo "SKIP: flock not installed on this host (live flock & upgrade-cell-pool.sh stub checks run on Linux/CI)"
 else
@@ -992,7 +1207,7 @@ STUB
     rc=0
     ADMIN_TOKEN="tok" RUN_ATTEMPT="9" SSH_BIN="$stub/p4/bin/ssh" SCP_BIN="$stub/p4/bin/scp" \
       REMOTE_DEPLOY_DIR="$stub/p4/deploy" TAMMA_DEPLOY_DIR="$stub/p4/deploy" TAMMA_STATE_DIR="$stub/p4/state" \
-      SKIP_DOCKER_PULL=1 bash "$invoke" op-p4 upgrade desktop sha-abcdef1 0 local@host 22 "$stub/ssh" >/dev/null 2>&1 || rc=$?
+      SKIP_DOCKER_PULL=1 bash "$stub/u/scripts/invoke-pool-move.sh" op-p4 upgrade desktop sha-abcdef1 0 local@host 22 "$stub/ssh" >/dev/null 2>&1 || rc=$?
     [ "$rc" -ne 0 ] || echo "FAIL_LOCK" > "$stub/p4/err"
   )
   [ ! -f "$stub/p4/err" ] || fail "Point 4: invoke-pool-move.sh succeeded while deploy.lock was held"
@@ -1023,8 +1238,9 @@ STUB
   if [ "$rc" -eq 0 ] || ! grep -q "was not closed" <<<"$out"; then fail "did not refuse while other pool closed: $out"; fi
 
   # 5c. Fix-forward takeover after bad target image (unhealthy) keeps the 1 checked backup!
-  rc=0; run_u op-bad upgrade TARGET_IMAGE="ghcr.io/tam-ma/tamma-elsa:sha-bad0001" STUB_UNHEALTHY=1 >/dev/null 2>&1 || rc=$?
+  rc=0; bad_out="$(run_u op-bad upgrade TARGET_IMAGE="ghcr.io/tam-ma/tamma-elsa:sha-bad0001" STUB_UNHEALTHY=1 2>&1)" || rc=$?
   [ "$rc" -ne 0 ] || fail "bad target image should fail health check"
+  [ -f "$stub/u/state/move-desktop.env" ] || fail "5c: expected unfinished move-desktop.env after unhealthy start (rc=$rc): $bad_out"
   # shellcheck disable=SC1091
   bak_before="$(. "$stub/u/state/move-desktop.env" && printf '%s' "$BACKUP_FILE")"
   out="$(run_u op-fix upgrade TARGET_IMAGE="ghcr.io/tam-ma/tamma-elsa:sha-fix0002" 2>&1)" || fail "fix-forward takeover failed: $out"
@@ -1379,7 +1595,7 @@ STUB
 
   # Point 1 tests through real run-pool-move-remote.sh:
   mkdir -p "$stub/u/stage-p1"
-  cp "$remote" "$upgrade" "$stub/u/stage-p1/"
+  cp "$remote" "$upgrade" "$stub/u/scripts/paused-runs.sh" "$stub/u/stage-p1/"
   run_remote_p1() {
     local op="$1" act="$2" tag="$3" rmid="$4"; shift 4
     printf 'test-admin-secret' | env PATH="$stub/u/bin:$PATH" STUB_DIR="$stub/u" STUB_LOG="$stub/u/log" \
@@ -1446,7 +1662,7 @@ STUB
     || fail "Point 2: restore pin-desktop.env PIN_TAG wrong"
   [ ! -f "$stub/u/pool-desktop.env" ] || fail "Round 6 Point 3: restore did not restore earlier unset resume switch"
   # Verify paused-runs.sh still recognizes the restored image's engine (25)!
-  pr_eng="$(bash -c 'eval "$(sed -n "/^engine_of()/,/^}/p;/^image_engine()/,/^}/p" deploy/hetzner/paused-runs.sh)"; compose_file="$1"; image_engine desktop' _ "$stub/u/docker-compose.cells.yml")"
+  pr_eng="$(bash -c 'eval "$(sed -n "/^engine_of()/,/^}/p;/^engine_of_ref()/,/^}/p;/^image_engine()/,/^}/p" deploy/hetzner/paused-runs.sh)"; compose_file="$1"; image_engine desktop' _ "$stub/u/docker-compose.cells.yml")"
   [ "$pr_eng" = "25" ] || fail "Point 2: paused-runs.sh could not determine engine after restore (got '$pr_eng')"
   # Normal deploy via apply-pool-pins.sh: stale var keeps pin, matching saved var clears pin!
   cp "$stub/u/.env" "$stub/u/nd-new.env"
@@ -1459,7 +1675,7 @@ STUB
   grep -q '^POOL_MOVE_DONE action=upgrade pool=desktop tag=sha-7b9904a$' <<<"$out_next" \
     || fail "Point 2: next move did not finish cleanly: $out_next"
   # Restore .env back to sha-c9dc5e4 for subsequent legacy/saas tests.
-  printf 'TAMMA_ELSA_DESKTOP_IMAGE=ghcr.io/tam-ma/tamma-elsa:sha-c9dc5e4\n' > "$stub/u/.env"
+  printf 'TAMMA_ELSA_DESKTOP_IMAGE=ghcr.io/tam-ma/tamma-elsa:sha-c9dc5e4\nFLOWS_DESKTOP_RELAY_URL=http://flow-relay-desktop:8080/v1/lite/flow-store\nFLOWS_SAAS_RELAY_URL=http://flow-relay-saas:8080/v1/lite/flow-store\n' > "$stub/u/.env"
   rm -f "$stub/u/pool-desktop.env" "$stub/u/state/pin-desktop.env" "$stub/u/state/done-desktop.env" "$stub/u/running_img."*
 
   # Point 3 live test: legacy move file written by older script on main (no MOVE_ID / OLD_IMAGE_ID)
@@ -1728,11 +1944,11 @@ LEG
     fail "E2: a close that failed halfway did not open the pool again! rc=$rc out=$out"
   fi
 
-  # Point 2a: cell turns unhealthy AFTER initial wait_cell_ready (2 probes) and BEFORE register ->
+  # Point 2a: cell turns unhealthy AFTER pin write (post wait_cell_ready) and BEFORE register ->
   # MUST fail pre_reopen_health, open NOTHING (no /register call), and keep pool CLOSED!
-  rm -f "$stub/u/hc.count"
+  rm -f "$stub/u/hc.count" "$stub/u/state/pin-desktop.env"
   : > "$stub/u/log"
-  rc=0; out="$(run_u op-pre-reopen upgrade TARGET_IMAGE="ghcr.io/tam-ma/tamma-elsa:sha-next603" STUB_FAIL_HEALTH_AFTER=2 2>&1)" || rc=$?
+  rc=0; out="$(run_u op-pre-reopen upgrade TARGET_IMAGE="ghcr.io/tam-ma/tamma-elsa:sha-next603" STUB_FAIL_HEALTH_PHASE=pre_reopen 2>&1)" || rc=$?
   if [ "$rc" -eq 0 ] || ! grep -q "pre_reopen_health" <<<"$out" || ! grep -q "remains CLOSED" <<<"$out"; then
     fail "Point 2a: pre-reopen health failure did not stop cleanly closed! rc=$rc out=$out"
   fi
@@ -1742,11 +1958,11 @@ LEG
   rm -f "$stub/u/hc.count"
   out="$(run_u op-pre-reopen upgrade TARGET_IMAGE="ghcr.io/tam-ma/tamma-elsa:sha-next603" RUN_ATTEMPT=2 2>&1)" || fail "Point 2a cleanup failed: $out"
 
-  # Point 2b: both cells pass wait_cell_ready (2) AND pre-reopen check (2 -> total 4), then desktop-cell-2 fails
-  # post-reopen live health check (6th probe: cell-1 is #5, cell-2 is #6) -> MUST close desktop-cell-2 FIRST, then cell-1, and report CLOSED!
-  rm -f "$stub/u/hc.count"
+  # Point 2b: both cells pass wait_cell_ready AND pre-reopen check, then desktop-cell-2 fails
+  # post-reopen live health check -> MUST close desktop-cell-2 FIRST, then cell-1, and report CLOSED!
+  rm -f "$stub/u/hc.count" "$stub/u/state/pin-desktop.env"
   : > "$stub/u/log"
-  rc=0; out="$(run_u op-post-reopen upgrade TARGET_IMAGE="ghcr.io/tam-ma/tamma-elsa:sha-next604" STUB_FAIL_HEALTH_AFTER=5 2>&1)" || rc=$?
+  rc=0; out="$(run_u op-post-reopen upgrade TARGET_IMAGE="ghcr.io/tam-ma/tamma-elsa:sha-next604" STUB_FAIL_HEALTH_PHASE=post_reopen_cell2 2>&1)" || rc=$?
   if [ "$rc" -eq 0 ] || ! grep -q "post_reopen_health" <<<"$out" || ! grep -q "closed both cells again" <<<"$out" || ! grep -q "remains CLOSED" <<<"$out"; then
     fail "Point 2b: post-reopen health failure did not close pool back! rc=$rc out=$out"
   fi
@@ -1980,12 +2196,13 @@ LEG
   #     must NEVER print "was not closed", MUST print "UNKNOWN, check"!
   : > "$stub/u/log"
   rm -f "$stub/u/hc.count"
-  # 2 health checks pass for wait_cell_ready (cell-1, cell-2), 3rd fails in check_cell_live after open_pool!
+  # In try_go_back, wait_cell_ready passes, open_pool registers cells, then post-open check_cell_live fails!
   rc=0; out_r5="$(run_u op-r5-state upgrade TARGET_IMAGE="ghcr.io/tam-ma/tamma-elsa:sha-next805" \
-    STUB_UNEXP_LATE=1 STUB_UNEXP_NB=some STUB_FAIL_HEALTH_AFTER=2 STUB_FAIL_OFFLINE_AFTER_BACK=1 2>&1)" || rc=$?
+    STUB_UNEXP_LATE=1 STUB_UNEXP_NB=some STUB_FAIL_HEALTH_PHASE=after_back_open STUB_FAIL_OFFLINE_AFTER_BACK=1 2>&1)" || rc=$?
   if [ "$rc" -eq 0 ] || grep -q "was not closed" <<<"$out_r5" || ! grep -qi "unknown, check" <<<"$out_r5"; then
     fail "R5: failed way-back with active gateway printed wrong state! rc=$rc out=$out_r5"
   fi
+  echo "PASS group: Point 2a/2b & R5"
   rm -f "$stub/u/state/move-desktop.env" "$stub/u/hc.count"
   echo "active" > "$stub/u/status.desktop-cell-1"; echo "active" > "$stub/u/status.desktop-cell-2"
 
@@ -2015,7 +2232,7 @@ print(p.pid)
     TARGET_IMAGE="ghcr.io/tam-ma/tamma-elsa:sha-next809" \
     TEST_KILL_AT=during_stop TEST_KILL_MARKER="$stub/u/r9.kill" \
     STUB_STOP_STARTED_MARKER="$stub/u/r9.stop" STUB_STOP_SLEEP=4 \
-    bash "$upgrade" upgrade "$stub/u/docker-compose.cells.yml" -- desktop)"
+    bash "$stub/u/scripts/upgrade-cell-pool.sh" upgrade "$stub/u/docker-compose.cells.yml" -- desktop)"
   for _ in $(seq 1 100); do [ -f "$stub/u/r9.kill" ] && [ -f "$stub/u/r9.stop" ] && break; sleep 0.1; done
   kill -9 -- "-${r9_pgid}" 2>/dev/null || true
   for _ in $(seq 1 50); do
@@ -2076,7 +2293,7 @@ PY
   echo "active" > "$stub/u/status.desktop-cell-1"; echo "active" > "$stub/u/status.desktop-cell-2"
 
   # P0: Pin exactly the three CI jobs that need GNU timeout to ubuntu-24.04.
-  for job_id in flow-store-env pool-move-script cell-pool-move-rehearsal; do
+  for job_id in flow-store-env pool-move-script cell-pool-move-rehearsal-part; do
     job_runs_on="$(awk -v j="$job_id" '
       $0 ~ "^  " j ":" { on=1; next }
       on && /^  [a-zA-Z0-9_-]+:/ { exit }
@@ -2125,7 +2342,7 @@ PY
       fail "P3 (${p3_case}): upgrade to OLD_IMAGE was not refused before stop! rc=$rc out=$out_p3"
     fi
     if [ "$p3_case" = "after_one_registered" ]; then
-      if grep -qi 'restore' <<<"$out_p3"; then fail "P3 (${p3_case}): message named restore even though reopening already started: $out_p3"; fi
+      if grep -q 'pool_upgrade_action=restore\|[Rr]un restore\|[Uu]se restore' <<<"$out_p3" || ! grep -q '^- Next step: .*pool_upgrade_action=upgrade' <<<"$out_p3"; then fail "P3 (${p3_case}): message named restore even though reopening already started: $out_p3"; fi
     else
       if ! grep -q "restore" <<<"$out_p3"; then fail "P3 (${p3_case}): message omitted restore where restore is allowed: $out_p3"; fi
     fi
@@ -2141,7 +2358,8 @@ PY
   sed -i.bak 's/^PHASE=.*/PHASE=fix_forward/' "$stub/u/state/move-desktop.env" && rm -f "$stub/u/state/move-desktop.env.bak"
   : > "$stub/u/log"
   rc=0; out_p3ff="$(run_u op-p3-ff upgrade TARGET_IMAGE="ghcr.io/tam-ma/tamma-elsa:sha-c9dc5e4" 2>&1)" || rc=$?
-  if [ "$rc" -eq 0 ] || ! grep -q "upgrade_to_old_image" <<<"$out_p3ff" || grep -q '^compose stop ' "$stub/u/log" || grep -qi 'restore' <<<"$out_p3ff"; then
+  if [ "$rc" -eq 0 ] || ! grep -q "upgrade_to_old_image" <<<"$out_p3ff" || grep -q '^compose stop ' "$stub/u/log" \
+     || grep -q 'pool_upgrade_action=restore\|[Rr]un restore\|[Uu]se restore' <<<"$out_p3ff" || ! grep -q '^- Next step: .*pool_upgrade_action=upgrade' <<<"$out_p3ff"; then
     fail "P3 (fix_forward): wrong refusal or named restore! rc=$rc out=$out_p3ff"
   fi
   rm -f "$stub/u/state/move-desktop.env" "$stub/u/running_img."*
@@ -2156,10 +2374,10 @@ p.stdin.write(b"test-admin-secret"); p.stdin.close()
 print(p.pid)
 ' env PATH="$stub/u/bin:$PATH" OP_ID=op-p4-adm RUN_ATTEMPT=1 STUB_DIR="$stub/u" STUB_LOG="$stub/u/log" STATE_DIR="$stub/u/state" \
     STUCK_RUNS_SCRIPT="$stub/u/stuck-runs.sh" UNEXPECTED_RUNS_SCRIPT="$stub/u/unexpected-runs.sh" \
-    MIN_FREE_MIB=1 DRAIN_WAIT=0 WAIT_TIMEOUT=2 CLOSE_RETRY_WAIT=0 \
+    MIN_FREE_MIB=1 DRAIN_WAIT=0 WAIT_TIMEOUT=2 MANIFEST_TIMEOUT=2 MANIFEST_TRY_TIMEOUT=2 MANIFEST_RETRY_INTERVAL=1 CLOSE_RETRY_WAIT=0 \
     TARGET_IMAGE="ghcr.io/tam-ma/tamma-elsa:sha-p4test" \
     STUB_OFFLINE_STARTED_MARKER="$stub/u/p4.off" STUB_OFFLINE_SLEEP=2 \
-    bash "$upgrade" upgrade "$stub/u/docker-compose.cells.yml" -- desktop)"
+    bash "$stub/u/scripts/upgrade-cell-pool.sh" upgrade "$stub/u/docker-compose.cells.yml" -- desktop)"
   for _ in $(seq 1 100); do [ -f "$stub/u/p4.off" ] && break; sleep 0.1; done
   kill -9 -- "-${p4_pgid}" 2>/dev/null || true
   for _ in $(seq 1 50); do
@@ -2216,9 +2434,14 @@ print(p.pid)
   grep -q 'TOTAL_WORST_CASE_BUDGET=' "$upgrade" || fail "P7: upgrade-cell-pool.sh missing TOTAL_WORST_CASE_BUDGET calculation"
   job_move_min="$(sed -nE 's/^    timeout-minutes: \$\{\{ inputs\.pool_upgrade_action != '\'''\'' && ([0-9]+) \|\| [0-9]+ \}\}$/\1/p' "$wf" | head -n1)"
   job_norm_min="$(sed -nE 's/^    timeout-minutes: \$\{\{ inputs\.pool_upgrade_action != '\'''\'' && [0-9]+ \|\| ([0-9]+) \}\}$/\1/p' "$wf" | head -n1)"
-  [ -n "$job_norm_min" ] && [ "$job_norm_min" -ge 120 ] || fail "Q5/M6: normal deploy job timeout (${job_norm_min:-unset}m) must be >= 120m to cover 15m lock wait + 712s cell health/manifest polling + bounded steps"
+  [ -n "$job_norm_min" ] && [ "$job_norm_min" -ge 145 ] || fail "Q5/M6: normal deploy job timeout (${job_norm_min:-unset}m) must be >= 145m to cover 15m lock wait + 30s manifest polling + bounded steps"
+  grep -qE '^MANIFEST_TRY_TIMEOUT="\$\{MANIFEST_TRY_TIMEOUT:-30\}"$' "$upgrade" || fail "P7: MANIFEST_TRY_TIMEOUT default must be 30"
+  grep -qE '^MANIFEST_TIMEOUT="\$\{MANIFEST_TIMEOUT:-120\}"$' "$upgrade" || fail "P7: MANIFEST_TIMEOUT default must be 120"
+  grep -qE '^MANIFEST_RETRY_INTERVAL="\$\{MANIFEST_RETRY_INTERVAL:-3\}"$' "$upgrade" || fail "P7: MANIFEST_RETRY_INTERVAL default must be 3"
+  grep -q 'curl --http2-prior-knowledge -fsS --max-time 30 http://localhost:8080/internal/brain/v1/manifest' "$wf" \
+    || fail "P7: deploy-hetzner.yml collect_cell manifest read must use --max-time 30"
   p7_calc="$(bash -c '
-    CMD_TIMEOUT=30 STOP_TIMEOUT=60 WAIT_TIMEOUT=240 DRAIN_WAIT=10 DUMP_TIMEOUT=300 PULL_TIMEOUT=900
+    CMD_TIMEOUT=30 MANIFEST_TIMEOUT=120 MANIFEST_TRY_TIMEOUT=30 STOP_TIMEOUT=60 WAIT_TIMEOUT=240 DRAIN_WAIT=10 DUMP_TIMEOUT=300 PULL_TIMEOUT=900
     STOP_LIMIT=$((STOP_TIMEOUT + 60)) UP_LIMIT=$((WAIT_TIMEOUT + 60)) DUMP_LIMIT=$((DUMP_TIMEOUT + 30)) PULL_LIMIT="$PULL_TIMEOUT"
     eval "$(awk "/^KILL_GRACE=/,/^TOTAL_WORST_CASE_BUDGET=/ { print }" "$1")"
     printf "%s %s %s %s\n" "${GO_BACK_BUDGET:-0}" "${CLOSE_TO_END_BUDGET:-0}" "${TOTAL_WORST_CASE_BUDGET:-0}" "${RUN_DEADLINE_SECONDS:-0}"
@@ -2272,7 +2495,7 @@ print(p.pid)
     STUCK_RUNS_SCRIPT="$stub/u/stuck-runs.sh" UNEXPECTED_RUNS_SCRIPT="$stub/u/unexpected-runs.sh" \
     MIN_FREE_MIB=1 DRAIN_WAIT=0 WAIT_TIMEOUT=2 CLOSE_RETRY_WAIT=0 RESTORE_MOVE_ID="op-p8-upg" \
     TEST_KILL_AT=during_load TEST_KILL_MARKER="$stub/u/p8.load" \
-    bash "$upgrade" restore "$stub/u/docker-compose.cells.yml" -- desktop)"
+    bash "$stub/u/scripts/upgrade-cell-pool.sh" restore "$stub/u/docker-compose.cells.yml" -- desktop)"
   for _ in $(seq 1 100); do [ -f "$stub/u/p8.load" ] && break; sleep 0.1; done
   kill -9 -- "-${p8_pgid}" 2>/dev/null || true
   for _ in $(seq 1 50); do
@@ -2294,7 +2517,7 @@ print(p.pid)
 
   # Q1: atomic_write keeps FD 9 so a surviving writer blocks concurrent upgrade & restore with Deploy locked.
   rm -f "$stub/u/q1.aw" "$stub/u/cell_state."* "$stub/u/no_containers" "$stub/u/stop_attempted"
-  printf 'TAMMA_ELSA_DESKTOP_IMAGE=ghcr.io/tam-ma/tamma-elsa:sha-c9dc5e4\n' > "$stub/u/.env"
+  printf 'TAMMA_ELSA_DESKTOP_IMAGE=ghcr.io/tam-ma/tamma-elsa:sha-c9dc5e4\nFLOWS_DESKTOP_RELAY_URL=http://flow-relay-desktop:8080/v1/lite/flow-store\n' > "$stub/u/.env"
   echo "active" > "$stub/u/status.desktop-cell-1"; echo "active" > "$stub/u/status.desktop-cell-2"
   q1_pgid="$(python3 -c '
 import subprocess, sys
@@ -2303,10 +2526,10 @@ p.stdin.write(b"test-admin-secret"); p.stdin.close()
 print(p.pid)
 ' env PATH="$stub/u/bin:$PATH" OP_ID=op-q1 RUN_ATTEMPT=1 STUB_DIR="$stub/u" STUB_LOG="$stub/u/log" STATE_DIR="$stub/u/state" \
     STUCK_RUNS_SCRIPT="$stub/u/stuck-runs.sh" UNEXPECTED_RUNS_SCRIPT="$stub/u/unexpected-runs.sh" \
-    MIN_FREE_MIB=1 DRAIN_WAIT=0 WAIT_TIMEOUT=2 CLOSE_RETRY_WAIT=0 \
+    MIN_FREE_MIB=1 DRAIN_WAIT=0 WAIT_TIMEOUT=2 MANIFEST_TIMEOUT=2 MANIFEST_TRY_TIMEOUT=2 MANIFEST_RETRY_INTERVAL=1 CLOSE_RETRY_WAIT=0 \
     TARGET_IMAGE="ghcr.io/tam-ma/tamma-elsa:sha-q1new" \
     STUB_ATOMIC_WRITE_MARKER="$stub/u/q1.aw" STUB_ATOMIC_WRITE_SLEEP=2 \
-    bash "$upgrade" upgrade "$stub/u/docker-compose.cells.yml" -- desktop)"
+    bash "$stub/u/scripts/upgrade-cell-pool.sh" upgrade "$stub/u/docker-compose.cells.yml" -- desktop)"
   for _ in $(seq 1 100); do [ -f "$stub/u/q1.aw" ] && break; sleep 0.1; done
   [ -f "$stub/u/q1.aw" ] || fail "Q1/R11: atomic_write never reached the pre-replace writer marker"
   kill -9 -- "-${q1_pgid}" 2>/dev/null || true
@@ -3235,14 +3458,14 @@ assert 'refusing to fall back to an older day' in src, "missing clear failure re
 PY
 
   # M6 / Q5: deploy-hetzner.yml normal deploy waits bounded up to 15m (900s) with distinct exit code 75
-  #          for held lock vs SSH error, true backup/move message, and 120m timeout covering 712s cell polling;
+  #          for held lock vs SSH error, true backup/move message, and 145m timeout covering 2212s cell polling;
   #          upgrade-cell-pool.sh keeps non-blocking flock -n 9.
   grep -q 'flock -w 900 9 || exit 75' "$wf" || fail "Q5/M6: deploy-hetzner.yml missing distinct exit 75 for held deploy.lock"
   grep -q 'flock -w "\$DEPLOY_LOCK_REM" 9' "$wf" || fail "M6: deploy-hetzner.yml REMOTE_DEPLOY missing bounded wait"
   grep -q 'Another deploy, backup, or cell move is still running' "$wf" || fail "M6: deploy-hetzner.yml missing true backup/move lock message"
   grep -q 'title=Deploy lock SSH failed' "$wf" || fail "Q5: deploy-hetzner.yml missing distinct SSH failure message for lock check"
   grep -q 'title=Deploy SSH failed' "$wf" || fail "Q5: deploy-hetzner.yml missing distinct SSH failure message for REMOTE_DEPLOY"
-  grep -q '712s' "$wf" || fail "Q5: deploy-hetzner.yml timeout comment missing 712s cell health/manifest polling sum"
+  grep -q '2212s' "$wf" || fail "Q5: deploy-hetzner.yml timeout comment missing 2212s cell health/manifest polling sum"
   grep -q '^flock -n 9 ' "$upgrade" || fail "M6: upgrade-cell-pool.sh must keep non-blocking flock -n 9"
 
   # Q1 (M2): A->B starts & fails -> C starts & fails -> restore writes MOVE_ACTION=restore and
@@ -3348,6 +3571,8 @@ DB_STATE=''
 CLOSED_AT=1700000000
 CELLS_STARTED=yes
 MAINCS1
+  printf '{"channel":"production","enabled":{"hold-notes":true},"loaded":[{"enabled":true,"flow_id":"hold-notes","sha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","version":"1.0.0"}],"pool":"desktop","seq":5}\n' > "$stub/u/state/flows-desktop-op-r3d-1.json"
+  add_checksum "$stub/u/state/flows-desktop-op-r3d-1.json"
   out_r3d1="$(STUB_RUN_ATTEMPT=2 run_u op-r3d-1 upgrade TARGET_IMAGE="ghcr.io/tam-ma/tamma-elsa:sha-r3d0001" 2>&1)" \
     || fail "R3d (main-era CELLS_STARTED=yes without STARTED_IMAGE_IDS): failed: $out_r3d1"
   grep -q '^POOL_MOVE_DONE action=upgrade pool=desktop tag=sha-r3d0001$' <<<"$out_r3d1" || fail "R3d-1: missing POOL_MOVE_DONE"
@@ -3371,6 +3596,8 @@ DB_STATE=''
 CLOSED_AT=1700000000
 CELLS_STARTED=yes
 MAINCS2
+  printf '{"channel":"production","enabled":{"hold-notes":true},"loaded":[{"enabled":true,"flow_id":"hold-notes","sha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","version":"1.0.0"}],"pool":"desktop","seq":5}\n' > "$stub/u/state/flows-desktop-op-r3d-2.json"
+  add_checksum "$stub/u/state/flows-desktop-op-r3d-2.json"
   : > "$stub/u/log"
   rc=0; out_r3d2_ref="$(run_u op-r3d-2-back upgrade TARGET_IMAGE="ghcr.io/tam-ma/tamma-elsa:sha-r3d0001" 2>&1)" || rc=$?
   if [ "$rc" -eq 0 ] || ! grep -q "upgrade_to_prior_image" <<<"$out_r3d2_ref" || grep -q '^compose stop ' "$stub/u/log"; then
@@ -3463,6 +3690,8 @@ DB_STATE=''
 CLOSED_AT=1700000000
 CELLS_STARTED=no
 MAINMV
+  printf '{"channel":"production","enabled":{"hold-notes":true},"loaded":[{"enabled":true,"flow_id":"hold-notes","sha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","version":"1.0.0"}],"pool":"desktop","seq":5}\n' > "$stub/u/state/flows-desktop-op-q2d-main.json"
+  add_checksum "$stub/u/state/flows-desktop-op-q2d-main.json"
   : > "$stub/u/log"
   rc=0; out_q2d_ref="$(STUB_RUN_ATTEMPT=2 run_u op-q2d-main upgrade TARGET_IMAGE="ghcr.io/tam-ma/tamma-elsa:sha-q2new04" \
     STUB_NO_RUNNING_CELLS=1 STUB_FOREIGN_PG_DUMP=1 2>&1)" || rc=$?
@@ -3525,7 +3754,950 @@ M7MV
     fail "M8: rehearse.sh still pipes gunzip -c into head -c under pipefail"
   fi
   grep -q 'sys\.stdin\.buffer\.read()' "$rehearse" || fail "M8: rehearse.sh does not read full Redis RDB stream to EOF"
+
+  # M9: REAL upgrade-cell-pool.sh refuses unlisted/unknown target engine (including sha-b1be75c)
+  # before closing anything, even if ALLOW_UNLISTED_TARGET_ENGINE=1 and PAUSED_RUNS_SCRIPT=<fake> are set!
+  cat > "$stub/u/fake-paused-runs.sh" <<'FAKE'
+#!/usr/bin/env bash
+echo 99
+FAKE
+  chmod +x "$stub/u/fake-paused-runs.sh"
+  for bad_tag in sha-b1be75c sha-deadbee; do
+    : > "$stub/u/log"
+    rc=0; out_unk="$(printf '%s' "test-admin-secret" | env PATH="$stub/u/bin:$PATH" \
+      OP_ID="op-unk-${bad_tag}" RUN_ATTEMPT=1 STUB_DIR="$stub/u" STUB_LOG="$stub/u/log" STATE_DIR="$stub/u/state" \
+      STUCK_RUNS_SCRIPT="$stub/u/stuck-runs.sh" UNEXPECTED_RUNS_SCRIPT="$stub/u/unexpected-runs.sh" \
+      ALLOW_UNLISTED_TARGET_ENGINE=1 PAUSED_RUNS_SCRIPT="$stub/u/fake-paused-runs.sh" \
+      TARGET_IMAGE="ghcr.io/tam-ma/tamma-elsa:${bad_tag}" \
+      MIN_FREE_MIB=1 DRAIN_WAIT=0 WAIT_TIMEOUT=2 MANIFEST_TIMEOUT=2 MANIFEST_TRY_TIMEOUT=2 MANIFEST_RETRY_INTERVAL=1 CLOSE_RETRY_WAIT=0 \
+      bash "$upgrade" upgrade "$stub/u/docker-compose.cells.yml" -- desktop 2>&1)" || rc=$?
+    if [ "$rc" -eq 0 ] || ! grep -q "unknown_target_engine" <<<"$out_unk" || grep -q '^compose stop' "$stub/u/log"; then
+      fail "M9 (${bad_tag}): expected unknown_target_engine refusal before closing (env overrides ignored)! rc=$rc out=$out_unk"
+    fi
+  done
+
+  # M12: Lower-engine refusal & engine progression (27->25 refused, unlisted current refused,
+  #      27->29 works, 29->27 refused, 29->another 29 works, restore after started 29 works).
+  rm -f "$stub/u/state/move-desktop.env" "$stub/u/state/done-desktop.env" "$stub/u/state/pin-desktop.env" "$stub/u/cell_state."* "$stub/u/running_img."*
+  echo "active" > "$stub/u/status.desktop-cell-1"; echo "active" > "$stub/u/status.desktop-cell-2"
+  printf 'TAMMA_ELSA_DESKTOP_IMAGE=ghcr.io/tam-ma/tamma-elsa:sha-7b9904a\n' > "$stub/u/.env"
+  # 12a: 7b9904a (27) -> 6ddd6c0 (25): refused before closing!
+  : > "$stub/u/log"
+  rc=0; out_12a="$(run_u op-m12-down25 upgrade TARGET_IMAGE="ghcr.io/tam-ma/tamma-elsa:sha-6ddd6c0" 2>&1)" || rc=$?
+  if [ "$rc" -eq 0 ] || ! grep -q "downgrade_engine_refused" <<<"$out_12a" || grep -q '^compose stop' "$stub/u/log"; then
+    fail "M12a (27->25): expected downgrade_engine_refused with nothing touched! rc=$rc out=$out_12a"
+  fi
+  # 12b: unlisted current image -> 29: refused with unknown_current_engine!
+  printf 'TAMMA_ELSA_DESKTOP_IMAGE=ghcr.io/tam-ma/tamma-elsa:sha-deadbee\n' > "$stub/u/.env"
+  : > "$stub/u/log"
+  rc=0; out_12b="$(run_u op-m12-curunk upgrade TARGET_IMAGE="ghcr.io/tam-ma/tamma-elsa:sha-e290001" 2>&1)" || rc=$?
+  if [ "$rc" -eq 0 ] || ! grep -q "unknown_current_engine" <<<"$out_12b" || grep -q '^compose stop' "$stub/u/log"; then
+    fail "M12b (unlisted current): expected unknown_current_engine with nothing touched! rc=$rc out=$out_12b"
+  fi
+  # 12c: 27 -> 29 works!
+  printf 'TAMMA_ELSA_DESKTOP_IMAGE=ghcr.io/tam-ma/tamma-elsa:sha-7b9904a\n' > "$stub/u/.env"
+  : > "$stub/u/log"
+  out_12c="$(run_u op-m12-up29 upgrade TARGET_IMAGE="ghcr.io/tam-ma/tamma-elsa:sha-e290001" 2>&1)" || fail "M12c (27->29) failed: $out_12c"
+  grep -q '^POOL_MOVE_DONE action=upgrade pool=desktop tag=sha-e290001$' <<<"$out_12c" || fail "M12c missing POOL_MOVE_DONE: $out_12c"
+  # 12d: 29 -> 27 refused with nothing touched!
+  rm -f "$stub/u/state/done-desktop.env" "$stub/u/state/pin-desktop.env"
+  : > "$stub/u/log"
+  rc=0; out_12d="$(run_u op-m12-down27 upgrade TARGET_IMAGE="ghcr.io/tam-ma/tamma-elsa:sha-7b9904a" 2>&1)" || rc=$?
+  if [ "$rc" -eq 0 ] || ! grep -q "downgrade_engine_refused" <<<"$out_12d" || grep -q '^compose stop' "$stub/u/log"; then
+    fail "M12d (29->27): expected downgrade_engine_refused with nothing touched! rc=$rc out=$out_12d"
+  fi
+  # 12e: 29 -> another 29 works (fix forward)!
+  : > "$stub/u/log"
+  out_12e="$(run_u op-m12-fix29 upgrade TARGET_IMAGE="ghcr.io/tam-ma/tamma-elsa:sha-e290002" 2>&1)" || fail "M12e (29->29) failed: $out_12e"
+  grep -q '^POOL_MOVE_DONE action=upgrade pool=desktop tag=sha-e290002$' <<<"$out_12e" || fail "M12e missing POOL_MOVE_DONE: $out_12e"
+  # 12f: unfinished move 27 -> started 29 -> restore back to 27 still works!
+  rm -f "$stub/u/state/move-desktop.env" "$stub/u/state/done-desktop.env" "$stub/u/state/pin-desktop.env" "$stub/u/cell_state."* "$stub/u/running_img."*
+  printf 'TAMMA_ELSA_DESKTOP_IMAGE=ghcr.io/tam-ma/tamma-elsa:sha-7b9904a\n' > "$stub/u/.env"
+  echo "active" > "$stub/u/status.desktop-cell-1"; echo "active" > "$stub/u/status.desktop-cell-2"
+  rc=0; run_u op-m12-start29 upgrade TARGET_IMAGE="ghcr.io/tam-ma/tamma-elsa:sha-e290001" STUB_UNHEALTHY=1 >/dev/null 2>&1 || rc=$?
+  [ "$rc" -ne 0 ] || fail "M12f: expected stop after starting engine 29 cells"
+  # Trying to upgrade back to 27 (OLD_IMAGE) during unfinished move where 29 started -> refused (upgrade_to_old_image)!
+  rc=0; out_12f_ref="$(run_u op-m12-ref27 upgrade TARGET_IMAGE="ghcr.io/tam-ma/tamma-elsa:sha-7b9904a" 2>&1)" || rc=$?
+  if [ "$rc" -eq 0 ] || ! grep -q "upgrade_to_old_image" <<<"$out_12f_ref"; then
+    fail "M12f (unfinished 29 -> upgrade old 27): expected upgrade_to_old_image! rc=$rc out=$out_12f_ref"
+  fi
+  # Trying to upgrade to a different lower engine (6ddd6c0 = 25) during unfinished move where 29 started -> refused (downgrade_engine_refused)!
+  rc=0; out_12f_ref25="$(run_u op-m12-ref25 upgrade TARGET_IMAGE="ghcr.io/tam-ma/tamma-elsa:sha-6ddd6c0" 2>&1)" || rc=$?
+  if [ "$rc" -eq 0 ] || ! grep -q "downgrade_engine_refused" <<<"$out_12f_ref25"; then
+    fail "M12f (unfinished 29 -> upgrade 25): expected downgrade_engine_refused! rc=$rc out=$out_12f_ref25"
+  fi
+  # Restore back to 27 with matching RESTORE_MOVE_ID -> succeeds!
+  out_12f_rest="$(run_u op-m12-rest27 restore RESTORE_MOVE_ID=op-m12-start29 2>&1)" || fail "M12f (restore after started 29) failed: $out_12f_rest"
+  grep -q '^POOL_MOVE_DONE action=restore pool=desktop tag=sha-7b9904a$' <<<"$out_12f_rest" || fail "M12f missing restore POOL_MOVE_DONE: $out_12f_rest"
+
+  # B2: Pool move refuses changed FLOWS_CHANNEL or unreadable flows before closing anything.
+  rm -f "$stub/u/state/move-desktop.env" "$stub/u/state/done-desktop.env" "$stub/u/state/pin-desktop.env" "$stub/u/cell_state."* "$stub/u/running_img."*
+  echo "active" > "$stub/u/status.desktop-cell-1"; echo "active" > "$stub/u/status.desktop-cell-2"
+  printf 'TAMMA_ELSA_DESKTOP_IMAGE=ghcr.io/tam-ma/tamma-elsa:sha-7b9904a\nFLOWS_CHANNEL=staging\n' > "$stub/u/.env"
+  : > "$stub/u/log"
+  rc=0; out_b2_chg="$(run_u op-b2-chg upgrade TARGET_IMAGE="ghcr.io/tam-ma/tamma-elsa:sha-e290001" STUB_FLOW_CHANNEL="production" 2>&1)" || rc=$?
+  if [ "$rc" -eq 0 ] || ! grep -q "flow_channel_changed" <<<"$out_b2_chg" || ! grep -q "production" <<<"$out_b2_chg" || ! grep -q "staging" <<<"$out_b2_chg" || grep -q '^compose stop' "$stub/u/log" || [ -f "$stub/u/state/move-desktop.env" ]; then
+    fail "B2 (changed channel): expected flow_channel_changed naming both channels with nothing touched! rc=$rc out=$out_b2_chg"
+  fi
+  printf 'TAMMA_ELSA_DESKTOP_IMAGE=ghcr.io/tam-ma/tamma-elsa:sha-7b9904a\n' > "$stub/u/.env"
+  : > "$stub/u/log"
+  rc=0; out_b2_unr="$(run_u op-b2-unr upgrade TARGET_IMAGE="ghcr.io/tam-ma/tamma-elsa:sha-e290001" STUB_FLOW_NO_FLOWS=1 2>&1)" || rc=$?
+  if [ "$rc" -eq 0 ] || ! grep -q "flows_unreadable" <<<"$out_b2_unr" || grep -q '^compose stop' "$stub/u/log"; then
+    fail "B2 (unreadable flows): expected flows_unreadable before closing! rc=$rc out=$out_b2_unr"
+  fi
+
+  # A1-A4: Restore opens pool only when both cells confirmed a fresh flow-store check
+  #        after their own container start, no last_failure, same channel, seq >= recorded.
+  rm -f "$stub/u/state/move-desktop.env" "$stub/u/state/done-desktop.env" "$stub/u/state/pin-desktop.env" "$stub/u/cell_state."* "$stub/u/running_img."*
+  printf 'TAMMA_ELSA_DESKTOP_IMAGE=ghcr.io/tam-ma/tamma-elsa:sha-7b9904a\n' > "$stub/u/.env"
+  echo "active" > "$stub/u/status.desktop-cell-1"; echo "active" > "$stub/u/status.desktop-cell-2"
+  # Create an unfinished move (fails at start of engine 29) which records FLOW_CHANNEL=production, FLOW_SEQ=5.
+  rc=0; run_u op-a-move upgrade TARGET_IMAGE="ghcr.io/tam-ma/tamma-elsa:sha-e290001" STUB_FLOW_SEQ=5 STUB_UNHEALTHY=1 >/dev/null 2>&1 || rc=$?
+  [ "$rc" -ne 0 ] || fail "A-setup: expected unfinished move"
+  grep -q '^FLOW_CHANNEL=production$' "$stub/u/state/move-desktop.env" || fail "A-setup: FLOW_CHANNEL not recorded in move file"
+  grep -q '^FLOW_SEQ=5$' "$stub/u/state/move-desktop.env" || fail "A-setup: FLOW_SEQ not recorded in move file"
+  # A2: Older move file without FLOW_CHANNEL/FLOW_SEQ -> restore fails closed!
+  cp "$stub/u/state/move-desktop.env" "$stub/u/state/move-desktop.env.bak"
+  grep -vE '^FLOW_(CHANNEL|SEQ)=' "$stub/u/state/move-desktop.env.bak" > "$stub/u/state/move-desktop.env"
+  rc=0; out_a2="$(run_u op-a2-old restore RESTORE_MOVE_ID=op-a-move 2>&1)" || rc=$?
+  if [ "$rc" -eq 0 ] || ! grep -q "restore_flows_missing" <<<"$out_a2" || [ "$(cat "$stub/u/status.desktop-cell-1")" = "active" ]; then
+    fail "A2 (older move file): expected restore_flows_missing with pool closed! rc=$rc out=$out_a2"
+  fi
+  mv "$stub/u/state/move-desktop.env.bak" "$stub/u/state/move-desktop.env"
+  # A3: Each restore freshness condition failing alone (pool stays closed, PHASE != reopening, repeatable):
+  for a3_case in \
+    "null_checked_at|STUB_FLOW_CHECKED_AT=null" \
+    "stale_checked_at|STUB_STARTED_AT=2026-06-01T12:00:00Z|STUB_FLOW_CHECKED_AT=\"2026-06-01T12:00:00Z\"" \
+    "last_failure|STUB_FLOW_LAST_FAILURE=\"unreachable\"" \
+    "wrong_channel|STUB_FLOW_CELL2_CHANNEL=staging" \
+    "low_seq|STUB_FLOW_CELL2_SEQ=4"; do
+    IFS='|' read -r a3_name a3_e1 a3_e2 <<<"$a3_case"
+    rc=0
+    if [ -n "${a3_e2:-}" ]; then
+      out_a3="$(run_u "op-a3-${a3_name}" restore RESTORE_MOVE_ID=op-a-move WAIT_TIMEOUT=2 "$a3_e1" "$a3_e2" 2>&1)" || rc=$?
+    else
+      out_a3="$(run_u "op-a3-${a3_name}" restore RESTORE_MOVE_ID=op-a-move WAIT_TIMEOUT=2 "$a3_e1" 2>&1)" || rc=$?
+    fi
+    if [ "$rc" -eq 0 ] || ! grep -q "restore_flows_stale" <<<"$out_a3" || [ "$(cat "$stub/u/status.desktop-cell-1")" = "active" ] || grep -q '^PHASE=reopening$' "$stub/u/state/move-desktop.env"; then
+      fail "A3 (${a3_name}): expected restore_flows_stale with pool closed and PHASE!=reopening! rc=$rc out=$out_a3"
+    fi
+  done
+  # A4: Once flow store is healthy and fresh (checked_at > StartedAt, seq >= 5, no last_failure), repeat restore succeeds!
+  out_a4="$(run_u op-a4-ok restore RESTORE_MOVE_ID=op-a-move STUB_STARTED_AT="2026-06-01T12:00:00Z" STUB_FLOW_CHECKED_AT='"2026-06-01T12:00:05Z"' STUB_FLOW_SEQ=6 2>&1)" || fail "A4 (repeat restore ok) failed: $out_a4"
+  grep -q '^POOL_MOVE_DONE action=restore pool=desktop tag=sha-7b9904a$' <<<"$out_a4" || fail "A4 missing POOL_MOVE_DONE: $out_a4"
+  grep -q 'Post-move flow list: channel=production seq=6' <<<"$out_a4" || fail "A4 missing post-move flow list print: $out_a4"
+
+  # C1-C4: Newly startable flows & loaded manifest vs index comparison at preflight.
+  rm -f "$stub/u/state/move-desktop.env" "$stub/u/state/done-desktop.env" "$stub/u/state/pin-desktop.env" "$stub/u/cell_state."* "$stub/u/running_img."*
+  printf 'TAMMA_ELSA_DESKTOP_IMAGE=ghcr.io/tam-ma/tamma-elsa:sha-7b9904a\n' > "$stub/u/.env"
+  echo "active" > "$stub/u/status.desktop-cell-1"; echo "active" > "$stub/u/status.desktop-cell-2"
+  make_c_index() {
+    python3 -c '
+import base64, json, sys
+mode = sys.argv[1]
+flows = {
+    "hold-notes": {
+        "enabled": True, "active": "1.0.0",
+        "versions": {"1.0.0": {"path": "flows/hold-notes/1.0.0.json", "sha256": "a"*64, "size": 100, "requires": {"engine": ">=1"}}}
+    }
+}
+if mode == "new_active":
+    flows["engine28-notes"] = {
+        "enabled": True, "active": "1.0.0",
+        "versions": {"1.0.0": {"path": "flows/engine28-notes/1.0.0.json", "sha256": "b"*64, "size": 100, "requires": {"engine": ">=28"}}}
+    }
+elif mode == "new_below_active":
+    flows["hold-notes"]["active"] = "2.0.0"
+    flows["hold-notes"]["versions"]["1.5.0"] = {"path": "flows/hold-notes/1.5.0.json", "sha256": "c"*64, "size": 100, "requires": {"engine": ">=28"}}
+    flows["hold-notes"]["versions"]["2.0.0"] = {"path": "flows/hold-notes/2.0.0.json", "sha256": "d"*64, "size": 100, "requires": {"engine": ">=1"}}
+elif mode == "hash_diff":
+    flows["hold-notes"]["versions"]["1.0.0"]["sha256"] = "f"*64
+payload = {"schema": "tamma.flow-index.v1", "target": "brain", "channel": "production", "seq": 5, "commit": "0000000", "flows": flows}
+b64 = base64.urlsafe_b64encode(json.dumps(payload).encode()).decode().rstrip("=")
+print(json.dumps({"schema": "tamma.signed-flow-index.v1", "payload": b64, "signatures": []}))
+' "$1"
+  }
+  # C1: Newly startable active version (engine >=28 on 27->29) -> printed & refused at preflight!
+  : > "$stub/u/log"
+  rc=0; out_c1="$(run_u op-c1 upgrade TARGET_IMAGE="ghcr.io/tam-ma/tamma-elsa:sha-e290001" STUB_FLOW_INDEX_JSON="$(make_c_index new_active)" 2>&1)" || rc=$?
+  if [ "$rc" -eq 0 ] || ! grep -q "newly_startable_flows" <<<"$out_c1" || ! grep -q "engine28-notes@1.0.0" <<<"$out_c1" || grep -q '^compose stop' "$stub/u/log"; then
+    fail "C1 (newly startable active): expected newly_startable_flows naming engine28-notes@1.0.0 before closing! rc=$rc out=$out_c1"
+  fi
+  # C2: Newly startable version below active (1.5.0 <= 2.0.0, engine >=28) -> printed & refused!
+  : > "$stub/u/log"
+  rc=0; out_c2="$(run_u op-c2 upgrade TARGET_IMAGE="ghcr.io/tam-ma/tamma-elsa:sha-e290001" STUB_FLOW_INDEX_JSON="$(make_c_index new_below_active)" 2>&1)" || rc=$?
+  if [ "$rc" -eq 0 ] || ! grep -q "newly_startable_flows" <<<"$out_c2" || ! grep -q "hold-notes@1.5.0" <<<"$out_c2" || grep -q '^compose stop' "$stub/u/log"; then
+    fail "C2 (newly startable below active): expected newly_startable_flows naming hold-notes@1.5.0 before closing! rc=$rc out=$out_c2"
+  fi
+  # C3: Loaded flow hash in cell manifest differs from index.json -> refused at preflight!
+  : > "$stub/u/log"
+  rc=0; out_c3="$(run_u op-c3 upgrade TARGET_IMAGE="ghcr.io/tam-ma/tamma-elsa:sha-e290001" STUB_FLOW_INDEX_JSON="$(make_c_index hash_diff)" 2>&1)" || rc=$?
+  if [ "$rc" -eq 0 ] || ! grep -q "flow_manifest_mismatch" <<<"$out_c3" || grep -q '^compose stop' "$stub/u/log"; then
+    fail "C3 (loaded hash mismatch): expected flow_manifest_mismatch before closing! rc=$rc out=$out_c3"
+  fi
+  # C4: Cell 2 manifest disagrees with Cell 1 loaded flows -> refused at preflight!
+  : > "$stub/u/log"
+  rc=0; out_c4="$(run_u op-c4 upgrade TARGET_IMAGE="ghcr.io/tam-ma/tamma-elsa:sha-e290001" STUB_MANIFEST_CELL2_JSON='{"manifest_version":1,"cell_version":"stub","engine_version":27,"protocol_versions":["v1"],"flow_store":{"channel":"production","seq":5,"commit":"0000000","checked_at":"2099-01-01T00:00:00Z","last_failure":null,"left_out":[]},"flows":[]}' 2>&1)" || rc=$?
+  if [ "$rc" -eq 0 ] || ! grep -q "flow_manifest_mismatch" <<<"$out_c4" || grep -q '^compose stop' "$stub/u/log"; then
+    fail "C4 (cell1 vs cell2 manifest mismatch): expected flow_manifest_mismatch before closing! rc=$rc out=$out_c4"
+  fi
+  # C5: Clean move prints "newly startable flows (...): none", flow index source, and post-move comparison, and succeeds!
+  out_c5="$(run_u op-c5 upgrade TARGET_IMAGE="ghcr.io/tam-ma/tamma-elsa:sha-e290001" 2>&1)" || fail "C5 (clean move) failed: $out_c5"
+  grep -q 'newly startable flows (desktop, engine 27->29, channel=production, seq=5): none' <<<"$out_c5" || fail "C5 missing newly startable none line: $out_c5"
+  grep -q 'Flow index source: database (rehearsal relay http://flow-relay-desktop:8080/v1/lite/flow-store)' <<<"$out_c5" || fail "C5 missing flow index source print: $out_c5"
+  grep -q 'Post-move loaded flows (upgrade): 1 loaded, added=none changed=none missing=none newly_enabled=none' <<<"$out_c5" || fail "C5 missing post-move comparison: $out_c5"
+
+  # C-1a: Enabled flow <= active needing engine <= 27 that desktop cells skipped (left_out) and
+  #       other pool did not load -> named with left_out reason and refused at preflight!
+  rm -f "$stub/u/state/move-desktop.env" "$stub/u/state/done-desktop.env" "$stub/u/state/pin-desktop.env" "$stub/u/cell_state."* "$stub/u/running_img."*
+  printf 'TAMMA_ELSA_DESKTOP_IMAGE=ghcr.io/tam-ma/tamma-elsa:sha-7b9904a\n' > "$stub/u/.env"
+  echo "active" > "$stub/u/status.desktop-cell-1"; echo "active" > "$stub/u/status.desktop-cell-2"
+  : > "$stub/u/log"
+  rc=0; out_c1a="$(run_u op-c1a upgrade TARGET_IMAGE="ghcr.io/tam-ma/tamma-elsa:sha-e290001" \
+    STUB_MANIFEST_JSON='{"manifest_version":1,"cell_version":"stub","engine_version":27,"protocol_versions":["v1"],"flow_store":{"channel":"production","seq":5,"commit":"0000000","checked_at":"2099-01-01T00:00:00Z","last_failure":null,"left_out":[{"flow_id":"hold-notes","version":"1.0.0","reason":"missing_prompt"}]},"flows":[]}' \
+    STUB_OTHER_MANIFEST_JSON='{"manifest_version":1,"cell_version":"stub","engine_version":27,"protocol_versions":["v1"],"flow_store":{"channel":"production","seq":5,"commit":"0000000","checked_at":"2099-01-01T00:00:00Z","last_failure":null,"left_out":[]},"flows":[]}' 2>&1)" || rc=$?
+  if [ "$rc" -eq 0 ] || ! grep -q "newly_startable_flows" <<<"$out_c1a" || ! grep -q "hold-notes@1.0.0" <<<"$out_c1a" || ! grep -q "missing_prompt" <<<"$out_c1a" || grep -q '^compose stop' "$stub/u/log"; then
+    fail "C-1a (skipped/left_out <=27): expected newly_startable_flows naming hold-notes@1.0.0 + missing_prompt before closing! rc=$rc out=$out_c1a"
+  fi
+  # C-1b: Enabled flow loaded ONLY on other pool (pools=["saas"] without desktop) -> accepted!
+  # C-1c: Other pool manifest unreadable -> refused at preflight!
+  c1b_idx="$(python3 -c '
+import base64, json
+payload = {"schema":"tamma.flow-index.v1","target":"brain","channel":"production","seq":5,"commit":"0000000","flows":{
+    "hold-notes":{"enabled":True,"active":"1.0.0","versions":{"1.0.0":{"path":"flows/hold-notes/1.0.0.json","sha256":"a"*64,"size":100,"requires":{"engine":">=1"}}}},
+    "hosted-notes":{"enabled":True,"active":"1.0.0","versions":{"1.0.0":{"path":"flows/hosted-notes/1.0.0.json","sha256":"e"*64,"size":100,"requires":{"engine":">=1"}}}},
+}}
+b64 = base64.urlsafe_b64encode(json.dumps(payload).encode()).decode().rstrip("=")
+print(json.dumps({"schema":"tamma.signed-flow-index.v1","payload":b64,"signatures":[]}))
+')"
+  c1b_other='{"manifest_version":1,"cell_version":"stub","engine_version":27,"protocol_versions":["v1"],"flow_store":{"channel":"production","seq":5,"commit":"0000000","checked_at":"2099-01-01T00:00:00Z","last_failure":null,"left_out":[]},"flows":[{"flow_id":"hold-notes","version":"1.0.0","requires_engine":1,"pools":["desktop","saas"],"sha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","calls":{},"called_by":[]},{"flow_id":"hosted-notes","version":"1.0.0","requires_engine":1,"pools":["saas"],"sha256":"eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee","calls":{},"called_by":[]}]}'
+  : > "$stub/u/log"
+  rc=0; out_c1c="$(run_u op-c1c upgrade TARGET_IMAGE="ghcr.io/tam-ma/tamma-elsa:sha-e290001" STUB_FLOW_INDEX_JSON="$c1b_idx" STUB_OTHER_MANIFEST_FAIL=1 2>&1)" || rc=$?
+  if [ "$rc" -eq 0 ] || ! grep -q "flow_manifest_mismatch" <<<"$out_c1c" || grep -q '^compose stop' "$stub/u/log"; then
+    fail "C-1c (other pool manifest unreadable): expected flow_manifest_mismatch before closing! rc=$rc out=$out_c1c"
+  fi
+  out_c1b="$(run_u op-c1b upgrade TARGET_IMAGE="ghcr.io/tam-ma/tamma-elsa:sha-e290001" STUB_FLOW_INDEX_JSON="$c1b_idx" STUB_OTHER_MANIFEST_JSON="$c1b_other" 2>&1)" || fail "C-1b (other-pool-only flow) failed: $out_c1b"
+  grep -q '^POOL_MOVE_DONE action=upgrade pool=desktop tag=sha-e290001$' <<<"$out_c1b" || fail "C-1b missing POOL_MOVE_DONE: $out_c1b"
+
+  # C-2: Unknown requires key or unparseable requires.engine on enabled flow -> named & refused!
+  rm -f "$stub/u/state/move-desktop.env" "$stub/u/state/done-desktop.env" "$stub/u/state/pin-desktop.env" "$stub/u/cell_state."* "$stub/u/running_img."*
+  printf 'TAMMA_ELSA_DESKTOP_IMAGE=ghcr.io/tam-ma/tamma-elsa:sha-7b9904a\n' > "$stub/u/.env"
+  for req_case in '{"engine":">=1","feature":"beta"}' '{"engine":"weird"}'; do
+    c2_idx="$(python3 -c '
+import base64, json, sys
+reqs = json.loads(sys.argv[1])
+payload = {"schema":"tamma.flow-index.v1","target":"brain","channel":"production","seq":5,"commit":"0000000","flows":{
+    "hold-notes":{"enabled":True,"active":"1.0.0","versions":{"1.0.0":{"path":"flows/hold-notes/1.0.0.json","sha256":"a"*64,"size":100,"requires":reqs}}},
+}}
+b64 = base64.urlsafe_b64encode(json.dumps(payload).encode()).decode().rstrip("=")
+print(json.dumps({"schema":"tamma.signed-flow-index.v1","payload":b64,"signatures":[]}))
+' "$req_case")"
+    : > "$stub/u/log"
+    rc=0; out_c2="$(run_u op-c2-req upgrade TARGET_IMAGE="ghcr.io/tam-ma/tamma-elsa:sha-e290001" STUB_FLOW_INDEX_JSON="$c2_idx" 2>&1)" || rc=$?
+    if [ "$rc" -eq 0 ] || ! grep -q "newly_startable_flows" <<<"$out_c2" || ! grep -q "unknown-requires" <<<"$out_c2" || grep -q '^compose stop' "$stub/u/log"; then
+      fail "C-2 (unknown requires ${req_case}): expected newly_startable_flows + unknown-requires before closing! rc=$rc out=$out_c2"
+    fi
+  done
+
+  # C-3: Empty or malformed FLOWS_DESKTOP_RELAY_URL refuses at preflight (no silent DB fallback)!
+  for r_case in "empty|" "malformed|http://evil.example/v1/lite/flow-store"; do
+    IFS='|' read -r r_name r_url <<<"$r_case"
+    printf 'TAMMA_ELSA_DESKTOP_IMAGE=ghcr.io/tam-ma/tamma-elsa:sha-7b9904a\n%s' "${r_url:+FLOWS_DESKTOP_RELAY_URL=${r_url}$'\n'}" > "$stub/u/.env"
+    : > "$stub/u/log"
+    rc=0; out_c3r="$(STUB_NO_DEFAULT_RELAY=1 run_u "op-c3-${r_name}" upgrade TARGET_IMAGE="ghcr.io/tam-ma/tamma-elsa:sha-e290001" 2>&1)" || rc=$?
+    if [ "$rc" -eq 0 ] || ! grep -q "flow_relay_url_invalid" <<<"$out_c3r" || grep -q '^compose stop' "$stub/u/log"; then
+      fail "C-3 (${r_name} relay URL): expected flow_relay_url_invalid before closing! rc=$rc out=$out_c3r"
+    fi
+  done
+
+  # C-4: Post-move loaded manifest check (added version, changed hash, missing version, restore diff) keeps pool CLOSED!
+  for c4_case in \
+    'added|[{"flow_id":"hold-notes","version":"1.0.0","requires_engine":1,"pools":["desktop","saas"],"sha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","calls":{},"called_by":[]},{"flow_id":"hold-notes","version":"1.1.0","requires_engine":29,"pools":["desktop","saas"],"sha256":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","calls":{},"called_by":[]}]' \
+    'changed|[{"flow_id":"hold-notes","version":"1.0.0","requires_engine":1,"pools":["desktop","saas"],"sha256":"cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc","calls":{},"called_by":[]}]' \
+    'missing|[]'; do
+    IFS='|' read -r c4_name c4_flows <<<"$c4_case"
+    rm -f "$stub/u/state/move-desktop.env" "$stub/u/state/done-desktop.env" "$stub/u/state/pin-desktop.env" "$stub/u/state/flows-desktop-"* "$stub/u/cell_state."* "$stub/u/running_img."*
+    printf 'TAMMA_ELSA_DESKTOP_IMAGE=ghcr.io/tam-ma/tamma-elsa:sha-7b9904a\n' > "$stub/u/.env"
+    echo "active" > "$stub/u/status.desktop-cell-1"; echo "active" > "$stub/u/status.desktop-cell-2"
+    : > "$stub/u/log"
+    c4_post="{\"manifest_version\":1,\"cell_version\":\"stub\",\"engine_version\":29,\"protocol_versions\":[\"v1\"],\"flow_store\":{\"channel\":\"production\",\"seq\":5,\"commit\":\"0000000\",\"checked_at\":\"2099-01-01T00:00:00Z\",\"last_failure\":null,\"left_out\":[]},\"flows\":${c4_flows}}"
+    rc=0; out_c4p="$(run_u "op-c4-${c4_name}" upgrade TARGET_IMAGE="ghcr.io/tam-ma/tamma-elsa:sha-e290001" STUB_POST_MANIFEST_JSON="$c4_post" 2>&1)" || rc=$?
+    if [ "$rc" -eq 0 ] || ! grep -q "post_move_flows_changed" <<<"$out_c4p" || [ "$(cat "$stub/u/status.desktop-cell-1")" = "active" ] || grep -q '^PHASE=reopening$' "$stub/u/state/move-desktop.env"; then
+      fail "C-4 (${c4_name}): expected post_move_flows_changed with pool CLOSED! rc=$rc out=$out_c4p"
+    fi
+    grep -q "^- Next step: run workflow .*pool_upgrade_action=restore, .*pool_upgrade_restore_move_id=op-c4-${c4_name}\$" <<<"$out_c4p" \
+      || fail "C-4 (${c4_name}): the list did not change, expected the plain restore as next step: $out_c4p"
+  done
+  # C-4d: Restore when live list is newer and loaded set changed -> prints differences and stays CLOSED!
+  : > "$stub/u/log"
+  c4_rest_post='{"manifest_version":1,"cell_version":"stub","engine_version":27,"protocol_versions":["v1"],"flow_store":{"channel":"production","seq":6,"commit":"0000000","checked_at":"2099-01-01T00:00:00Z","last_failure":null,"left_out":[]},"flows":[{"flow_id":"hold-notes","version":"1.0.0","requires_engine":1,"pools":["desktop","saas"],"sha256":"dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd","calls":{},"called_by":[]}]}'
+  rc=0; out_c4r="$(run_u op-c4-rest restore RESTORE_MOVE_ID=op-c4-missing STUB_FLOW_SEQ=6 STUB_POST_MANIFEST_JSON="$c4_rest_post" 2>&1)" || rc=$?
+  if [ "$rc" -eq 0 ] || ! grep -q "post_move_flows_changed" <<<"$out_c4r" || [ "$(cat "$stub/u/status.desktop-cell-1")" = "active" ]; then
+    fail "C-4d (restore changed loaded): expected post_move_flows_changed with pool CLOSED! rc=$rc out=$out_c4r"
+  fi
+  rm -f "$stub/u/state/flows-desktop-"*
+  echo "PASS group: M12, B2, A1-A4, C1-C5, C-1..C-4"
+
+  # Point 1: Missing pre-move snapshot on upgrade MUST fail closed (post_move_flows_missing) and keep pool CLOSED!
+  rm -f "$stub/u/state/move-desktop.env" "$stub/u/state/done-desktop.env" "$stub/u/state/pin-desktop.env" "$stub/u/state/flows-desktop-"* "$stub/u/cell_state."* "$stub/u/running_img."*
+  printf 'TAMMA_ELSA_DESKTOP_IMAGE=ghcr.io/tam-ma/tamma-elsa:sha-7b9904a\n' > "$stub/u/.env"
+  echo "active" > "$stub/u/status.desktop-cell-1"; echo "active" > "$stub/u/status.desktop-cell-2"
+  rc=0; run_u op-p1-miss upgrade TARGET_IMAGE="ghcr.io/tam-ma/tamma-elsa:sha-e290001" STUB_UNHEALTHY=1 >/dev/null 2>&1 || rc=$?
+  [ "$rc" -ne 0 ] && [ -f "$stub/u/state/flows-desktop-op-p1-miss.json" ] || fail "P1a setup: expected move + snapshot"
+  rm -f "$stub/u/state/flows-desktop-op-p1-miss.json"
+  rc=0; out_p1a="$(run_u op-p1-res upgrade TARGET_IMAGE="ghcr.io/tam-ma/tamma-elsa:sha-e290001" 2>&1)" || rc=$?
+  if [ "$rc" -eq 0 ] || ! grep -q "post_move_flows_missing" <<<"$out_p1a" || [ "$(cat "$stub/u/status.desktop-cell-1")" = "active" ] || grep -q '^PHASE=reopening$' "$stub/u/state/move-desktop.env"; then
+    fail "Point 1 (missing snapshot on upgrade): expected post_move_flows_missing with pool CLOSED! rc=$rc out=$out_p1a"
+  fi
+  echo "PASS group: Point 1 (missing snapshot on upgrade)"
+
+  # Point 2: Unreadable or unparseable current flow index after start MUST stop closed (post_move_index_unreadable) and be repeatable!
+  rm -f "$stub/u/state/move-desktop.env" "$stub/u/state/done-desktop.env" "$stub/u/state/pin-desktop.env" "$stub/u/state/flows-desktop-"* "$stub/u/cell_state."* "$stub/u/running_img."*
+  printf 'TAMMA_ELSA_DESKTOP_IMAGE=ghcr.io/tam-ma/tamma-elsa:sha-7b9904a\n' > "$stub/u/.env"
+  echo "active" > "$stub/u/status.desktop-cell-1"; echo "active" > "$stub/u/status.desktop-cell-2"
+  : > "$stub/u/log"
+  rc=0; out_p2a="$(run_u op-p2-idx upgrade TARGET_IMAGE="ghcr.io/tam-ma/tamma-elsa:sha-e290001" STUB_POST_INDEX_FAIL=1 2>&1)" || rc=$?
+  if [ "$rc" -eq 0 ] || ! grep -q "post_move_index_unreadable" <<<"$out_p2a" || [ "$(cat "$stub/u/status.desktop-cell-1")" = "active" ] || grep -q '^PHASE=reopening$' "$stub/u/state/move-desktop.env"; then
+    fail "Point 2a (post index fetch fail): expected post_move_index_unreadable with pool CLOSED! rc=$rc out=$out_p2a"
+  fi
+  if ! grep -q '^- Next step: make sure the flow store can be reached, then repeat the upgrade' <<<"$out_p2a" || ! grep '^Next action: ' <<<"$out_p2a" | grep -q 'then repeat the upgrade'; then
+    fail "Point 2a: expected one next step, the repeated upgrade: $out_p2a"
+  fi
+  : > "$stub/u/log"
+  rc=0; out_p2b="$(run_u op-p2-corrupt upgrade TARGET_IMAGE="ghcr.io/tam-ma/tamma-elsa:sha-e290001" STUB_POST_INDEX_JSON="not-json" 2>&1)" || rc=$?
+  if [ "$rc" -eq 0 ] || ! grep -q "post_move_index_unreadable" <<<"$out_p2b" || [ "$(cat "$stub/u/status.desktop-cell-1")" = "active" ]; then
+    fail "Point 2b (post index corrupt): expected post_move_index_unreadable with pool CLOSED! rc=$rc out=$out_p2b"
+  fi
+  out_p2c="$(run_u op-p2-ok upgrade TARGET_IMAGE="ghcr.io/tam-ma/tamma-elsa:sha-e290001" 2>&1)" || fail "Point 2c (repeat once readable) failed: $out_p2c"
+  grep -q '^POOL_MOVE_DONE action=upgrade pool=desktop tag=sha-e290001$' <<<"$out_p2c" || fail "Point 2c missing POOL_MOVE_DONE: $out_p2c"
+  echo "PASS group: Point 2 (post index unreadable/corrupt + repeatable)"
+
+  # Point 3: Kept older BACKUP_FILE retains its own snapshot when newer backups exist; orphaned snapshot is pruned!
+  rm -f "$stub/u/state/move-desktop.env" "$stub/u/state/done-desktop.env" "$stub/u/state/pin-desktop.env" "$stub/u/state/flows-desktop-"* "$stub/u/state/elsa-desktop-"* "$stub/u/cell_state."* "$stub/u/running_img."*
+  printf 'TAMMA_ELSA_DESKTOP_IMAGE=ghcr.io/tam-ma/tamma-elsa:sha-7b9904a\n' > "$stub/u/.env"
+  echo "active" > "$stub/u/status.desktop-cell-1"; echo "active" > "$stub/u/status.desktop-cell-2"
+  rc=0; run_u op-p3-oldbak upgrade TARGET_IMAGE="ghcr.io/tam-ma/tamma-elsa:sha-e290001" STUB_UNHEALTHY=1 >/dev/null 2>&1 || rc=$?
+  [ -f "$stub/u/state/elsa-desktop-op-p3-oldbak.pgdump.gz" ] && [ -f "$stub/u/state/flows-desktop-op-p3-oldbak.json" ] || fail "Point 3 setup: missing backup/snapshot"
+  touch -t 202001010000 "$stub/u/state/elsa-desktop-op-p3-oldbak.pgdump.gz" "$stub/u/state/flows-desktop-op-p3-oldbak.json"
+  for nm in op-p3-newer1 op-p3-newer2; do
+    : > "$stub/u/state/elsa-desktop-${nm}.pgdump.gz"
+    : > "$stub/u/state/flows-desktop-${nm}.json"
+  done
+  : > "$stub/u/state/flows-desktop-op-p3-orphan.json"
+  touch -t 202101010000 "$stub/u/state/flows-desktop-op-p3-orphan.json"
+  out_p3s="$(run_u op-p3-fin upgrade TARGET_IMAGE="ghcr.io/tam-ma/tamma-elsa:sha-e290001" 2>&1)" || fail "Point 3 finish failed: $out_p3s"
+  [ -f "$stub/u/state/elsa-desktop-op-p3-oldbak.pgdump.gz" ] || fail "Point 3: BACKUP_FILE was pruned"
+  [ -f "$stub/u/state/flows-desktop-op-p3-oldbak.json" ] || fail "Point 3: snapshot of kept older BACKUP_FILE was pruned!"
+  [ ! -f "$stub/u/state/flows-desktop-op-p3-orphan.json" ] || fail "Point 3: orphaned snapshot was not pruned"
+  echo "PASS group: Point 3 (kept backup retains snapshot)"
+
+  # Point 4: Newly loaded version of a switched-off flow after upgrade is printed by name without stopping!
+  rm -f "$stub/u/state/move-desktop.env" "$stub/u/state/done-desktop.env" "$stub/u/state/pin-desktop.env" "$stub/u/state/flows-desktop-"* "$stub/u/cell_state."* "$stub/u/running_img."*
+  printf 'TAMMA_ELSA_DESKTOP_IMAGE=ghcr.io/tam-ma/tamma-elsa:sha-7b9904a\n' > "$stub/u/.env"
+  echo "active" > "$stub/u/status.desktop-cell-1"; echo "active" > "$stub/u/status.desktop-cell-2"
+  p4_idx="$(python3 -c '
+import base64, json
+payload = {"schema":"tamma.flow-index.v1","target":"brain","channel":"production","seq":5,"commit":"0000000","flows":{
+    "hold-notes":{"enabled":True,"active":"1.0.0","versions":{"1.0.0":{"path":"flows/hold-notes/1.0.0.json","sha256":"a"*64,"size":100,"requires":{"engine":">=1"}}}},
+    "engine28-notes":{"enabled":False,"active":"1.0.0","versions":{"1.0.0":{"path":"flows/engine28-notes/1.0.0.json","sha256":"b"*64,"size":100,"requires":{"engine":">=28"}}}},
+}}
+b64 = base64.urlsafe_b64encode(json.dumps(payload).encode()).decode().rstrip("=")
+print(json.dumps({"schema":"tamma.signed-flow-index.v1","payload":b64,"signatures":[]}))
+')"
+  p4_post='{"manifest_version":1,"cell_version":"stub","engine_version":29,"protocol_versions":["v1"],"flow_store":{"channel":"production","seq":5,"commit":"0000000","checked_at":"2099-01-01T00:00:00Z","last_failure":null,"left_out":[]},"flows":[{"flow_id":"hold-notes","version":"1.0.0","requires_engine":1,"pools":["desktop","saas"],"sha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","calls":{},"called_by":[]},{"flow_id":"engine28-notes","version":"1.0.0","requires_engine":28,"pools":["desktop","saas"],"sha256":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","calls":{},"called_by":[]}]}'
+  : > "$stub/u/log"
+  out_p4d="$(run_u op-p4-dis upgrade TARGET_IMAGE="ghcr.io/tam-ma/tamma-elsa:sha-e290001" STUB_FLOW_INDEX_JSON="$p4_idx" STUB_POST_MANIFEST_JSON="$p4_post" 2>&1)" || fail "Point 4 (switched-off newly loaded flow) failed: $out_p4d"
+  grep -q '^POOL_MOVE_DONE action=upgrade pool=desktop tag=sha-e290001$' <<<"$out_p4d" || fail "Point 4 missing POOL_MOVE_DONE: $out_p4d"
+  grep -q 'disabled_added=engine28-notes@1.0.0' <<<"$out_p4d" || fail "Point 4 did not print disabled_added=engine28-notes@1.0.0: $out_p4d"
+  echo "PASS group: Point 4 (disabled_added printed)"
+
+  # Manifest retry & validation tests (M-retry-1..5):
+  # 1: first post-move read fails, second succeeds -> move completes!
+  rm -f "$stub/u/state/move-desktop.env" "$stub/u/state/done-desktop.env" "$stub/u/state/pin-desktop.env" "$stub/u/state/flows-desktop-"* "$stub/u/mf_fail.count" "$stub/u/mf_http.count" "$stub/u/mf_restarted" "$stub/u/cell_state."* "$stub/u/running_img."*
+  printf 'TAMMA_ELSA_DESKTOP_IMAGE=ghcr.io/tam-ma/tamma-elsa:sha-7b9904a\n' > "$stub/u/.env"
+  echo "active" > "$stub/u/status.desktop-cell-1"; echo "active" > "$stub/u/status.desktop-cell-2"
+  : > "$stub/u/log"
+  out_mr1="$(run_u op-mr1 upgrade TARGET_IMAGE="ghcr.io/tam-ma/tamma-elsa:sha-e290001" MANIFEST_TIMEOUT=6 STUB_MANIFEST_FAIL_N=1 2>&1)" || fail "M-retry-1 (transient fail) failed: $out_mr1"
+  grep -q '^POOL_MOVE_DONE action=upgrade pool=desktop tag=sha-e290001$' <<<"$out_mr1" || fail "M-retry-1 missing POOL_MOVE_DONE: $out_mr1"
+  # 2: HTTP 503 with body (curl -f rejects), then HTTP 200 -> move completes!
+  rm -f "$stub/u/state/move-desktop.env" "$stub/u/state/done-desktop.env" "$stub/u/state/pin-desktop.env" "$stub/u/state/flows-desktop-"* "$stub/u/mf_http.count" "$stub/u/cell_state."* "$stub/u/running_img."*
+  printf 'TAMMA_ELSA_DESKTOP_IMAGE=ghcr.io/tam-ma/tamma-elsa:sha-7b9904a\n' > "$stub/u/.env"
+  : > "$stub/u/log"
+  out_mr2="$(run_u op-mr2 upgrade TARGET_IMAGE="ghcr.io/tam-ma/tamma-elsa:sha-e290001" MANIFEST_TIMEOUT=6 STUB_MANIFEST_HTTP_ERR_N=1 2>&1)" || fail "M-retry-2 (HTTP 503 then 200) failed: $out_mr2"
+  grep -q '^POOL_MOVE_DONE action=upgrade pool=desktop tag=sha-e290001$' <<<"$out_mr2" || fail "M-retry-2 missing POOL_MOVE_DONE: $out_mr2"
+  # 3: all post-move reads fail -> refused with post_move_manifest_unreadable, single restore next step, pool closed, no /register!
+  rm -f "$stub/u/state/move-desktop.env" "$stub/u/state/done-desktop.env" "$stub/u/state/pin-desktop.env" "$stub/u/state/flows-desktop-"* "$stub/u/mf_fail.count" "$stub/u/cell_state."* "$stub/u/running_img."*
+  printf 'TAMMA_ELSA_DESKTOP_IMAGE=ghcr.io/tam-ma/tamma-elsa:sha-7b9904a\n' > "$stub/u/.env"
+  : > "$stub/u/log"
+  rc=0; out_mr3="$(run_u op-mr3 upgrade TARGET_IMAGE="ghcr.io/tam-ma/tamma-elsa:sha-e290001" MANIFEST_TIMEOUT=2 STUB_MANIFEST_FAIL_N=99 2>&1)" || rc=$?
+  if [ "$rc" -eq 0 ] || ! grep -q "post_move_manifest_unreadable" <<<"$out_mr3" || ! grep -q "desktop-cell-1" <<<"$out_mr3" \
+     || ! grep -q "nothing was lost" <<<"$out_mr3" || ! grep -q 'pool_upgrade_action=restore, pool_upgrade_pool=desktop, pool_upgrade_image_tag= (empty; restores saved tag sha-7b9904a), pool_upgrade_restore_move_id=op-mr3' <<<"$out_mr3" \
+     || ! grep -q '^- Next step: .*pool_upgrade_restore_move_id=op-mr3$' <<<"$out_mr3" \
+     || ! grep -q '^POOL_MOVE_SUMMARY_BEGIN$' <<<"$out_mr3" || grep -q '/v1/admin/cells/register' "$stub/u/log" || [ "$(cat "$stub/u/status.desktop-cell-1")" = "active" ]; then
+    fail "M-retry-3 (all fail): expected post_move_manifest_unreadable with single restore step and pool closed! rc=$rc out=$out_mr3"
+  fi
+  # 4: empty or broken JSON on post-move manifest -> refused with post_move_manifest_unreadable, pool closed!
+  for mr4_var in "STUB_MANIFEST_EMPTY=1" "STUB_MANIFEST_BROKEN=1"; do
+    rm -f "$stub/u/state/move-desktop.env" "$stub/u/state/done-desktop.env" "$stub/u/state/pin-desktop.env" "$stub/u/state/flows-desktop-"* "$stub/u/cell_state."* "$stub/u/running_img."*
+    printf 'TAMMA_ELSA_DESKTOP_IMAGE=ghcr.io/tam-ma/tamma-elsa:sha-7b9904a\n' > "$stub/u/.env"
+    echo "active" > "$stub/u/status.desktop-cell-1"; echo "active" > "$stub/u/status.desktop-cell-2"
+    : > "$stub/u/log"
+    rc=0; out_mr4="$(run_u op-mr4 upgrade TARGET_IMAGE="ghcr.io/tam-ma/tamma-elsa:sha-e290001" MANIFEST_TIMEOUT=2 "$mr4_var" 2>&1)" || rc=$?
+    if [ "$rc" -eq 0 ] || ! grep -q "post_move_manifest_unreadable" <<<"$out_mr4" || grep -q '/v1/admin/cells/register' "$stub/u/log"; then
+      fail "M-retry-4 (${mr4_var}): expected post_move_manifest_unreadable with pool closed! rc=$rc out=$out_mr4"
+    fi
+  done
+  # 5: container restarts mid-read (first read returns empty flows on old CID, second read returns valid manifest on new CID) -> uses new CID's manifest and succeeds!
+  rm -f "$stub/u/state/move-desktop.env" "$stub/u/state/done-desktop.env" "$stub/u/state/pin-desktop.env" "$stub/u/state/flows-desktop-"* "$stub/u/mf_restarted" "$stub/u/cell_state."* "$stub/u/running_img."*
+  printf 'TAMMA_ELSA_DESKTOP_IMAGE=ghcr.io/tam-ma/tamma-elsa:sha-7b9904a\n' > "$stub/u/.env"
+  echo "active" > "$stub/u/status.desktop-cell-1"; echo "active" > "$stub/u/status.desktop-cell-2"
+  : > "$stub/u/log"
+  out_mr5="$(run_u op-mr5 upgrade TARGET_IMAGE="ghcr.io/tam-ma/tamma-elsa:sha-e290001" MANIFEST_TIMEOUT=6 STUB_MANIFEST_RESTART_ONCE=1 2>&1)" || fail "M-retry-5 (restart mid-read) failed: $out_mr5"
+  grep -q '^POOL_MOVE_DONE action=upgrade pool=desktop tag=sha-e290001$' <<<"$out_mr5" || fail "M-retry-5 missing POOL_MOVE_DONE: $out_mr5"
+  rm -f "$stub/u/mf_fail.count" "$stub/u/mf_http.count" "$stub/u/mf_restarted"
+  # 6: slow manifest answer passes within per-try limit (scaled down from 8s/30s), prints manifest_read_secs,
+  #    and default MANIFEST_TRY_TIMEOUT passes --max-time 30.
+  rm -f "$stub/u/state/move-desktop.env" "$stub/u/state/done-desktop.env" "$stub/u/state/pin-desktop.env" "$stub/u/state/flows-desktop-"* "$stub/u/cell_state."* "$stub/u/running_img."*
+  printf 'TAMMA_ELSA_DESKTOP_IMAGE=ghcr.io/tam-ma/tamma-elsa:sha-7b9904a\n' > "$stub/u/.env"
+  echo "active" > "$stub/u/status.desktop-cell-1"; echo "active" > "$stub/u/status.desktop-cell-2"
+  : > "$stub/u/log"
+  out_mr6d="$(run_u op-mr6-def upgrade TARGET_IMAGE="ghcr.io/tam-ma/tamma-elsa:sha-e290001" \
+    MANIFEST_TRY_TIMEOUT=30 MANIFEST_TIMEOUT=120 STUB_MANIFEST_REQUIRE_MAX_TIME=30 2>&1)" || fail "M-retry-6 (default --max-time 30) failed: $out_mr6d"
+  grep -q '^POOL_MOVE_DONE action=upgrade pool=desktop tag=sha-e290001$' <<<"$out_mr6d" || fail "M-retry-6 default missing POOL_MOVE_DONE: $out_mr6d"
+  grep -qE '^manifest_read_secs cell=desktop-cell-1 secs=[0-9]+$' <<<"$out_mr6d" || fail "M-retry-6 missing manifest_read_secs output: $out_mr6d"
+  rm -f "$stub/u/state/move-desktop.env" "$stub/u/state/done-desktop.env" "$stub/u/state/pin-desktop.env" "$stub/u/state/flows-desktop-"* "$stub/u/cell_state."* "$stub/u/running_img."*
+  printf 'TAMMA_ELSA_DESKTOP_IMAGE=ghcr.io/tam-ma/tamma-elsa:sha-7b9904a\n' > "$stub/u/.env"
+  : > "$stub/u/log"
+  out_mr6="$(run_u op-mr6-slow upgrade TARGET_IMAGE="ghcr.io/tam-ma/tamma-elsa:sha-e290001" \
+    MANIFEST_TRY_TIMEOUT=4 MANIFEST_TIMEOUT=10 MANIFEST_RETRY_INTERVAL=1 \
+    STUB_MANIFEST_DELAY_SECS=2 STUB_MANIFEST_CHECK_SERIAL=1 2>&1)" || fail "M-retry-6 (slow manifest answer) failed: $out_mr6"
+  grep -q '^POOL_MOVE_DONE action=upgrade pool=desktop tag=sha-e290001$' <<<"$out_mr6" || fail "M-retry-6 slow missing POOL_MOVE_DONE: $out_mr6"
+  # 7: cell that never answers fails closed after budget, with sequential tries spaced by MANIFEST_RETRY_INTERVAL.
+  rm -f "$stub/u/state/move-desktop.env" "$stub/u/state/done-desktop.env" "$stub/u/state/pin-desktop.env" "$stub/u/state/flows-desktop-"* "$stub/u/cell_state."* "$stub/u/running_img."* "$stub/u/mf_trace"
+  printf 'TAMMA_ELSA_DESKTOP_IMAGE=ghcr.io/tam-ma/tamma-elsa:sha-7b9904a\n' > "$stub/u/.env"
+  : > "$stub/u/log"
+  rc=0; out_mr7="$(run_u op-mr7-hang upgrade TARGET_IMAGE="ghcr.io/tam-ma/tamma-elsa:sha-e290001" \
+    MANIFEST_TRY_TIMEOUT=2 MANIFEST_TIMEOUT=5 MANIFEST_RETRY_INTERVAL=1 \
+    STUB_MANIFEST_DELAY_SECS=60 STUB_MANIFEST_CHECK_SERIAL=1 STUB_MANIFEST_TRACE="$stub/u/mf_trace" 2>&1)" || rc=$?
+  if [ "$rc" -eq 0 ] || ! grep -q "post_move_manifest_unreadable" <<<"$out_mr7" || grep -q '/v1/admin/cells/register' "$stub/u/log"; then
+    fail "M-retry-7 (never answers): expected post_move_manifest_unreadable with pool closed! rc=$rc out=$out_mr7"
+  fi
+  mr7_tries="$(grep -c '^desktop-cell-1 ' "$stub/u/mf_trace" 2>/dev/null || echo 0)"
+  if [ "$mr7_tries" -lt 3 ]; then
+    fail "M-retry-7 (never answers): expected >= 3 desktop-cell-1 reads (1 preflight + >=2 post-move retries), got ${mr7_tries}"
+  fi
+  # 8: cell that always returns an HTTP error stays an error (fails closed, pool closed).
+  rm -f "$stub/u/state/move-desktop.env" "$stub/u/state/done-desktop.env" "$stub/u/state/pin-desktop.env" "$stub/u/state/flows-desktop-"* "$stub/u/mf_http.count" "$stub/u/cell_state."* "$stub/u/running_img."*
+  printf 'TAMMA_ELSA_DESKTOP_IMAGE=ghcr.io/tam-ma/tamma-elsa:sha-7b9904a\n' > "$stub/u/.env"
+  echo "active" > "$stub/u/status.desktop-cell-1"; echo "active" > "$stub/u/status.desktop-cell-2"
+  : > "$stub/u/log"
+  rc=0; out_mr8="$(run_u op-mr8-err upgrade TARGET_IMAGE="ghcr.io/tam-ma/tamma-elsa:sha-e290001" \
+    MANIFEST_TRY_TIMEOUT=2 MANIFEST_TIMEOUT=4 MANIFEST_RETRY_INTERVAL=1 STUB_MANIFEST_HTTP_ERR_N=99 2>&1)" || rc=$?
+  if [ "$rc" -eq 0 ] || ! grep -q "post_move_manifest_unreadable" <<<"$out_mr8" || grep -q '/v1/admin/cells/register' "$stub/u/log"; then
+    fail "M-retry-8 (persistent HTTP error): expected post_move_manifest_unreadable with pool closed! rc=$rc out=$out_mr8"
+  fi
+  # 9: preflight unreadable manifest stops before closing (pool untouched and open);
+  #    post-move unreadable manifest writes exact summary to GITHUB_STEP_SUMMARY via invoke-pool-move.sh
+  #    (no host/address/secret), and restore from that exact state succeeds without reading new-image manifest.
+  rm -f "$stub/u/state/move-desktop.env" "$stub/u/state/done-desktop.env" "$stub/u/state/pin-desktop.env" "$stub/u/state/flows-desktop-"* "$stub/u/mf_fail.count" "$stub/u/cell_state."* "$stub/u/running_img."*
+  printf 'TAMMA_ELSA_DESKTOP_IMAGE=ghcr.io/tam-ma/tamma-elsa:sha-7b9904a\n' > "$stub/u/.env"
+  echo "active" > "$stub/u/status.desktop-cell-1"; echo "active" > "$stub/u/status.desktop-cell-2"
+  : > "$stub/u/log"
+  rc=0; out_mr9_pf="$(run_u op-mr9-pf upgrade TARGET_IMAGE="ghcr.io/tam-ma/tamma-elsa:sha-e290001" \
+    MANIFEST_TRY_TIMEOUT=1 MANIFEST_TIMEOUT=2 MANIFEST_RETRY_INTERVAL=1 STUB_MANIFEST_FAIL=1 2>&1)" || rc=$?
+  if [ "$rc" -eq 0 ] || ! grep -q "flow_manifest_mismatch" <<<"$out_mr9_pf" || ! grep -q "was not touched and remains open" <<<"$out_mr9_pf" \
+     || grep -q '/offline' "$stub/u/log" || [ "$(cat "$stub/u/status.desktop-cell-1")" != "active" ]; then
+    fail "M-retry-9 (preflight unreadable): expected flow_manifest_mismatch with pool untouched and open! rc=$rc out=$out_mr9_pf"
+  fi
+  # Post-move unreadable -> then restore from exact state with RESTORE_MOVE_ID=op-mr9-post
+  : > "$stub/u/log"
+  rc=0; out_mr9_post="$(run_u op-mr9-post upgrade TARGET_IMAGE="ghcr.io/tam-ma/tamma-elsa:sha-e290001" \
+    MANIFEST_TRY_TIMEOUT=1 MANIFEST_TIMEOUT=2 MANIFEST_RETRY_INTERVAL=1 STUB_MANIFEST_FAIL_N=99 2>&1)" || rc=$?
+  if [ "$rc" -eq 0 ] || ! grep -q "post_move_manifest_unreadable" <<<"$out_mr9_post"; then
+    fail "M-retry-9 (post-move setup): expected post_move_manifest_unreadable! rc=$rc out=$out_mr9_post"
+  fi
+  # Wrong move id must still be refused from this state
+  rc=0; out_mr9_wrong="$(run_u op-mr9-wrong restore RESTORE_MOVE_ID="wrong-id" 2>&1)" || rc=$?
+  if [ "$rc" -eq 0 ] || ! grep -q "restore_move_id_mismatch" <<<"$out_mr9_wrong"; then
+    fail "M-retry-9 (wrong move id): expected restore_move_id_mismatch! rc=$rc out=$out_mr9_wrong"
+  fi
+  # Exact move id restores cleanly to sha-7b9904a and reopens pool
+  rm -f "$stub/u/mf_fail.count"
+  out_mr9_rest="$(run_u op-mr9-rest restore RESTORE_MOVE_ID="op-mr9-post" 2>&1)" || fail "M-retry-9 (restore from unreadable manifest state) failed: $out_mr9_rest"
+  grep -q '^POOL_MOVE_DONE action=restore pool=desktop tag=sha-7b9904a$' <<<"$out_mr9_rest" || fail "M-retry-9 restore missing POOL_MOVE_DONE: $out_mr9_rest"
+  # Verify invoke-pool-move.sh copies POOL_MOVE_SUMMARY_BEGIN..END into GITHUB_STEP_SUMMARY on failure without secrets/hosts
+  mkdir -p "$stub/u/mr9-inv"
+  cat > "$stub/u/mr9-inv/ssh" <<'STUB'
+#!/usr/bin/env bash
+if [[ "$*" == *"run-pool-move-remote.sh"* ]]; then
+  cat >/dev/null
+  cat <<'OUT'
+POOL_MOVE_SUMMARY_BEGIN
+### Pool move stopped: `post_move_manifest_unreadable`
+
+- Cell: `desktop-cell-1`
+- Status: pool `desktop` is still closed; nothing was lost (database backup for move `op-mr9-sum` is intact).
+- Next step: run workflow "Deploy Hetzner Docker Compose" (.github/workflows/deploy-hetzner.yml) with pool_upgrade_action=restore, pool_upgrade_pool=desktop, pool_upgrade_image_tag= (empty; restores saved tag sha-7b9904a), pool_upgrade_restore_move_id=op-mr9-sum
+POOL_MOVE_SUMMARY_END
+::error::post_move_manifest_unreadable
+OUT
+  exit 1
 fi
+exit 0
+STUB
+  cat > "$stub/u/mr9-inv/scp" <<'STUB'
+#!/usr/bin/env bash
+exit 0
+STUB
+  chmod +x "$stub/u/mr9-inv/ssh" "$stub/u/mr9-inv/scp"
+  mr9_sum="$stub/u/mr9-inv/summary.md"
+  : > "$mr9_sum"
+  rc=0; ADMIN_TOKEN="super-secret-admin-tok" RUN_ATTEMPT="1" GITHUB_STEP_SUMMARY="$mr9_sum" \
+    SSH_BIN="$stub/u/mr9-inv/ssh" SCP_BIN="$stub/u/mr9-inv/scp" \
+    bash "$invoke" "op-mr9-sum" upgrade desktop "sha-7b9904a" 0 "deploy@10.20.30.40" 22 "$stub/u/mr9-inv" >/dev/null 2>&1 || rc=$?
+  if [ "$rc" -eq 0 ] || ! grep -q "post_move_manifest_unreadable" "$mr9_sum" \
+     || ! grep -q "pool_upgrade_restore_move_id=op-mr9-sum" "$mr9_sum" \
+     || grep -qE 'super-secret-admin-tok|10\.20\.30\.40|POOL_MOVE_SUMMARY_' "$mr9_sum"; then
+    fail "M-retry-9 (GITHUB_STEP_SUMMARY): summary missing text or leaked secret/host! rc=$rc sum=$(cat "$mr9_sum")"
+  fi
+  rm -f "$stub/u/mf_http.count" "$stub/u/mf_trace" "$stub/u/mf_fail.count"
+  echo "PASS group: Manifest retries (M-retry-1..9)"
+
+  # F1-F27: the cells must hold the list the store has now; the printed next step fits the phase and works.
+  f_reset() {
+    rm -f "$stub/u/state/move-desktop.env" "$stub/u/state/done-desktop.env" "$stub/u/state/pin-desktop.env" "$stub/u/state/flows-desktop-"* \
+      "$stub/u/mf_fail.count" "$stub/u/mf_behind.count" "$stub/u/cell_state."* "$stub/u/running_img."*
+    printf 'TAMMA_ELSA_DESKTOP_IMAGE=ghcr.io/tam-ma/tamma-elsa:sha-7b9904a\n' > "$stub/u/.env"
+    echo "active" > "$stub/u/status.desktop-cell-1"; echo "active" > "$stub/u/status.desktop-cell-2"
+    : > "$stub/u/log"
+  }
+  f_closed() { [ "$(cat "$stub/u/status.desktop-cell-1")" != "active" ] && [ "$(cat "$stub/u/status.desktop-cell-2")" != "active" ] && ! grep -q '/v1/admin/cells/register' "$stub/u/log"; }
+  F_NEW="ghcr.io/tam-ma/tamma-elsa:sha-e290001"
+  # The store's list 6 switches hold-notes off while the cells still hold list 5.
+  f_idx6="$(python3 -c '
+import base64, json
+payload = {"schema":"tamma.flow-index.v1","target":"brain","channel":"production","seq":6,"commit":"0000000","flows":{
+    "hold-notes":{"enabled":False,"active":"1.0.0","versions":{"1.0.0":{"path":"flows/hold-notes/1.0.0.json","sha256":"a"*64,"size":100,"requires":{"engine":">=1"}}}}}}
+print(json.dumps({"schema":"tamma.signed-flow-index.v1","payload":base64.urlsafe_b64encode(json.dumps(payload).encode()).decode().rstrip("="),"signatures":[]}))
+')"
+  # F1: upgrade: refused with the pool closed; the printed step (repeat the upgrade) finishes once the cells hold list 6.
+  f_reset
+  rc=0; out_f1="$(run_u op-f1 upgrade TARGET_IMAGE="$F_NEW" STUB_POST_INDEX_JSON="$f_idx6" 2>&1)" || rc=$?
+  if [ "$rc" -eq 0 ] || ! grep -q "post_move_flows_behind" <<<"$out_f1" || ! grep -q "cell-1 seq=5, cell-2 seq=5, current list seq=6" <<<"$out_f1" \
+     || ! grep -q '^- Next step: .*pool_upgrade_action=upgrade, pool_upgrade_pool=desktop, pool_upgrade_image_tag=sha-e290001$' <<<"$out_f1" \
+     || ! grep -q '^- If it stops here again: go back.*pool_upgrade_restore_move_id=op-f1$' <<<"$out_f1" || ! f_closed; then
+    fail "F1 (cells hold an older list): expected post_move_flows_behind with pool closed! rc=$rc out=$out_f1"
+  fi
+  out_f1b="$(run_u op-f1b upgrade TARGET_IMAGE="$F_NEW" STUB_FLOW_SEQ=6 STUB_POST_INDEX_JSON="$f_idx6" 2>&1)" || fail "F1 (repeat with the current list) failed: $out_f1b"
+  grep -q '^POOL_MOVE_DONE action=upgrade pool=desktop tag=sha-e290001$' <<<"$out_f1b" || fail "F1 repeat missing POOL_MOVE_DONE: $out_f1b"
+  #     Time that runs out while the store is read again does not hide that the cells are behind.
+  f_reset; rm -f "$stub/u/post_index_read" "$stub/u/post_index_slow"
+  rc=0; out_f1c="$(run_u op-f1c upgrade TARGET_IMAGE="$F_NEW" MANIFEST_TIMEOUT=6 STUB_FLOW_SEQ=6 STUB_MANIFEST_BEHIND_N=1 STUB_POST_INDEX_JSON="$f_idx6" STUB_POST_INDEX_SLOW=1 2>&1)" || rc=$?
+  if [ "$rc" -eq 0 ] || ! grep -q "post_move_flows_behind" <<<"$out_f1c" || grep -q "post_move_index_unreadable" <<<"$out_f1c" || ! f_closed || [ ! -f "$stub/u/post_index_slow" ]; then
+    fail "F1 (time runs out in the second round): expected post_move_flows_behind with pool closed! rc=$rc out=$out_f1c"
+  fi
+  # F18: a flow switched on during the move: correct the list first, then the printed restore finishes.
+  f_reset
+  f18_idx="$(python3 -c '
+import base64, json
+v = lambda f, c: {"enabled": True, "active": "1.0.0", "versions": {"1.0.0": {"path": f"flows/{f}/1.0.0.json", "sha256": c * 64, "size": 100, "requires": {"engine": ">=1"}}}}
+payload = {"schema":"tamma.flow-index.v1","target":"brain","channel":"production","seq":6,"commit":"0000000","flows":{"hold-notes": v("hold-notes","a"), "local-notes": v("local-notes","b")}}
+print(json.dumps({"schema":"tamma.signed-flow-index.v1","payload":base64.urlsafe_b64encode(json.dumps(payload).encode()).decode().rstrip("="),"signatures":[]}))
+')"
+  f18_post="$(printf '{"manifest_version":1,"flow_store":{"channel":"production","seq":6},"flows":[{"flow_id":"hold-notes","version":"1.0.0","pools":["desktop"],"sha256":"%s"},{"flow_id":"local-notes","version":"1.0.0","pools":["desktop"],"sha256":"%s"}]}' "$(printf 'a%.0s' {1..64})" "$(printf 'b%.0s' {1..64})")"
+  rc=0; out_f18="$(run_u op-f18 upgrade TARGET_IMAGE="$F_NEW" STUB_POST_INDEX_JSON="$f18_idx" STUB_POST_MANIFEST_JSON="$f18_post" 2>&1)" || rc=$?
+  if [ "$rc" -eq 0 ] || ! grep -q "post_move_flows_changed" <<<"$out_f18" || ! f_closed \
+     || ! grep -q '^- Next step: publish a flow list with a higher number .*as list 5, then .*pool_upgrade_action=restore, .*pool_upgrade_restore_move_id=op-f18$' <<<"$out_f18"; then
+    fail "F18 (flow switched on during the move): expected the corrected list and the restore as next step! rc=$rc out=$out_f18"
+  fi
+  out_f18b="$(run_u op-f18b restore RESTORE_MOVE_ID=op-f18 STUB_FLOW_SEQ=7 2>&1)" || fail "F18 (printed step) failed: $out_f18b"
+  grep -q '^POOL_MOVE_DONE action=restore ' <<<"$out_f18b" || fail "F18 printed step missing POOL_MOVE_DONE: $out_f18b"
+  # F19: once a move has closed the pool, any later failure names the dispatch its state allows.
+  f_reset
+  rc=0; run_u op-f19 upgrade TARGET_IMAGE="$F_NEW" STUB_MANIFEST_FAIL_N=99 >/dev/null 2>&1 || rc=$?
+  { [ "$rc" -ne 0 ] && grep -q '^CELLS_STARTED=yes$' "$stub/u/state/move-desktop.env"; } || fail "F19 setup: expected new cells started"
+  rm -f "$stub/u/mf_fail.count"
+  rc=0; out_f19="$(run_u op-f19b upgrade TARGET_IMAGE="$F_NEW" PULL_TARGET=1 STUB_REGISTRY_DOWN=1 2>&1)" || rc=$?
+  if [ "$rc" -eq 0 ] || ! grep -q "(pull_image)" <<<"$out_f19" || ! grep -q '^- Next step: .*pool_upgrade_action=restore, .*pool_upgrade_restore_move_id=op-f19$' <<<"$out_f19"; then
+    fail "F19 (image not pulled while closed): expected the restore as next step! rc=$rc out=$out_f19"
+  fi
+  out_f19c="$(run_u op-f19c restore RESTORE_MOVE_ID=op-f19 2>&1)" || fail "F19 (printed step) failed: $out_f19c"
+  # F20: which list numbers let the old cells open again; every number seen counts (cell 1, cell 2, store, wanted).
+  f20="$(bash -c '
+    eval "$(sed -n "/^old_cells_hold_current_list()/,/^}/p;/^raise_flow_seq()/,/^}/p" "$1")"
+    GO_BACK_LIST_WAIT=0 FLOW_CHANNEL=production DB_CID=x POOL=desktop CELL1=c1 CELL2=c2 MOVE_FILE=/nonexistent
+    read_cell_flows() { if [ "$1" = c1 ]; then echo "production $C1"; else echo "production $C2"; fi; }
+    fetch_flow_index() { [ "$STORE" != none ]; }
+    flow_index_seq() { echo "$STORE"; }
+    for t in "5 5 none" "6 6 none" "6 5 none" "5 5 6" "6 6 6" "6 6 5"; do
+      read -r C1 C2 STORE <<<"$t"; FLOW_SEQ=5
+      if old_cells_hold_current_list 2>/dev/null; then echo "$t open"; else echo "$t closed $FLOW_SEQ"; fi
+    done' _ "$upgrade" 2>&1)"
+  [ "$f20" = "$(printf '5 5 none open\n6 6 none open\n6 5 none closed 6\n5 5 6 closed 6\n6 6 6 open\n6 6 5 closed 6')" ] || fail "F20 (list numbers): got: $f20"
+  # F21: a newer list that only the check of the unfinished runs has read counts as well.
+  f_reset
+  rc=0; out_f21="$(run_u op-f21 upgrade TARGET_IMAGE="$F_NEW" STUB_UNEXP_LATE=1 STUB_UNEXP_NB=some STUB_UNEXP_SEQ=6 STUB_POST_INDEX_FAIL=1 GO_BACK_LIST_WAIT=1 2>&1)" || rc=$?
+  if [ "$rc" -eq 0 ] || ! grep -q "needed: 6); not opening" <<<"$out_f21" || ! f_closed; then
+    fail "F21 (list seen by the check of unfinished runs): expected the pool to stay closed! rc=$rc out=$out_f21"
+  fi
+  # F22: a store that answers with an older list than one seen before does not open the pool.
+  rc=0; out_f22="$(run_u op-f22 upgrade TARGET_IMAGE="$F_NEW" 2>&1)" || rc=$?
+  if [ "$rc" -eq 0 ] || ! grep -q "post_move_flows_behind" <<<"$out_f22" || ! grep -q "list 6 was seen before" <<<"$out_f22" || ! f_closed; then
+    fail "F22 (store went back to an older list): expected post_move_flows_behind with pool closed! rc=$rc out=$out_f22"
+  fi
+  grep -q '^- Next step: publish a flow list with a number above 6, then .*pool_upgrade_action=upgrade' <<<"$out_f22" || fail "F22: expected the newer list as next step: $out_f22"
+  # F23: the number of a list for another channel does not count.
+  f_reset
+  f23_idx="$(F_IDX="$f_idx6" python3 -c '
+import base64, json, os
+e = json.loads(os.environ["F_IDX"]); p = e["payload"]
+d = json.loads(base64.urlsafe_b64decode(p + "=" * (-len(p) % 4))); d["channel"] = "other"; d["seq"] = 9999999
+e["payload"] = base64.urlsafe_b64encode(json.dumps(d).encode()).decode().rstrip("="); print(json.dumps(e))')"
+  rc=0; out_f23="$(run_u op-f23 upgrade TARGET_IMAGE="$F_NEW" STUB_POST_INDEX_JSON="$f23_idx" 2>&1)" || rc=$?
+  if [ "$rc" -eq 0 ] || ! grep -q "post_move_index_unreadable" <<<"$out_f23" || ! grep -q '^FLOW_SEQ=5$' "$stub/u/state/move-desktop.env" || ! f_closed; then
+    fail "F23 (list of another channel): expected post_move_index_unreadable and the number kept! rc=$rc out=$out_f23"
+  fi
+  # F24: the last look before opening counts as well.
+  f24="$(bash -c '
+    eval "$(sed -n "/^list_still_current()/,/^}/p;/^raise_flow_seq()/,/^}/p" "$1")"
+    within_deadline() { shift; "$@"; }; fetch_flow_index() { :; }; flow_index_seq() { echo 6; }; read_cell_flows() { echo "production 5"; }
+    LIST_END=9 VERIFIED_LIST="production 5" CELL1=a CELL2=b FLOW_SEQ=5 MOVE_FILE=/nonexistent
+    list_still_current || echo "again $FLOW_SEQ"' _ "$upgrade" 2>&1)"
+  [ "$f24" = "again 6" ] || fail "F24 (last look): got: $f24"
+  # F25: after a failed going back (no closing time in the move file) a later early failure still names the dispatch.
+  f_reset
+  rc=0; run_u op-f25 upgrade TARGET_IMAGE="$F_NEW" STUB_UNEXP_LATE=1 STUB_UNEXP_NB=some STUB_UNHEALTHY=1 >/dev/null 2>&1 || rc=$?
+  { [ "$rc" -ne 0 ] && grep -q "^CLOSED_AT=''$" "$stub/u/state/move-desktop.env"; } || fail "F25 setup: expected a failed going back: $(cat "$stub/u/state/move-desktop.env")"
+  rc=0; out_f25="$(run_u op-f25b upgrade TARGET_IMAGE="$F_NEW" STUB_FOREIGN_DB_LOOKUP_FAILS=1 2>&1)" || rc=$?
+  if [ "$rc" -eq 0 ] || ! grep -q "(backup_check_failed)" <<<"$out_f25" || ! grep -q '^- Next step: repeat the upgrade: .*pool_upgrade_action=upgrade' <<<"$out_f25"; then
+    fail "F25 (early failure after a failed going back): expected the upgrade as next step! rc=$rc out=$out_f25"
+  fi
+  # F26: a saved backup that is damaged: no dispatch leads out, the guide's manual way is named.
+  f_reset
+  rc=0; run_u op-f26 upgrade TARGET_IMAGE="$F_NEW" STUB_MANIFEST_FAIL_N=99 >/dev/null 2>&1 || rc=$?
+  rm -f "$stub/u/mf_fail.count"
+  f26_bak="$(sed -n 's/^BACKUP_FILE=//p' "$stub/u/state/move-desktop.env")"
+  if [ -f "$f26_bak" ]; then echo damaged > "$f26_bak"; else fail "F26 setup: no saved backup"; fi
+  rc=0; out_f26="$(run_u op-f26b restore RESTORE_MOVE_ID=op-f26 2>&1)" || rc=$?
+  if [ "$rc" -eq 0 ] || ! grep -q '^- Next step: .*Manual recovery when move state is lost' <<<"$out_f26" || grep -q '^- Next step: .*pool_upgrade_action=' <<<"$out_f26"; then
+    fail "F26 (damaged backup): expected the manual way! rc=$rc out=$out_f26"
+  fi
+  # F27: a saved flow list that is there but damaged: the same, the pool stays closed.
+  # One changed character of a file hash is enough; what was not touched is taken (here: nothing loaded at all).
+  f27_check="$(sed -n '/^flow_snapshot_ok()/,/^}/p' "$upgrade")"
+  f27_ok() { bash -c 'run_bounded() { shift; "$@"; }; CMD_TIMEOUT=30; eval "$1"; flow_snapshot_ok "$2"' _ "$f27_check" "$1"; }
+  printf '{"channel":"production","seq":5,"pool":"desktop","enabled":{"other":true},"loaded":[]}\n' > "$stub/u/f27.json"; add_checksum "$stub/u/f27.json"
+  f27_ok "$stub/u/f27.json" || fail "F27: a list with nothing loaded was not taken"
+  rm -f "$stub/u/f27.json"
+  for f27_bad in 'not json' 'one character'; do
+    f_reset
+    rc=0; run_u op-f27 upgrade TARGET_IMAGE="$F_NEW" STUB_UNHEALTHY=1 >/dev/null 2>&1 || rc=$?
+    f27_file="$stub/u/state/flows-desktop-op-f27.json"
+    f27_ok "$f27_file" || fail "F27 setup: the saved flow list is missing or not accepted"
+    if [ "$f27_bad" = "not json" ]; then echo "$f27_bad" > "$f27_file"
+    else sed -i.bak 's/"sha256": "./"sha256": "z/' "$f27_file"; rm -f "$f27_file.bak"; fi
+    : > "$stub/u/log"
+    rc=0; out_f27="$(run_u op-f27b upgrade TARGET_IMAGE="$F_NEW" 2>&1)" || rc=$?
+    if [ "$rc" -eq 0 ] || ! grep -q "(post_move_flows_missing)" <<<"$out_f27" || ! f_closed \
+       || ! grep -q '^- Next step: .*Manual recovery when move state is lost' <<<"$out_f27" || grep -q '^- Next step: .*pool_upgrade_action=' <<<"$out_f27"; then
+      fail "F27 (damaged flow list: ${f27_bad}): expected the manual way with the pool closed! rc=$rc out=$out_f27"
+    fi
+  done
+  # F2: a cell that takes the current list over within the time does not stop the move.
+  f_reset
+  out_f2="$(run_u op-f2 upgrade TARGET_IMAGE="$F_NEW" MANIFEST_TIMEOUT=12 STUB_MANIFEST_BEHIND_N=1 2>&1)" || fail "F2 (list taken over in time) failed: $out_f2"
+  if ! grep -q "cell-1 seq=4, cell-2 seq=5, current list seq=5" <<<"$out_f2" || ! grep -q '^POOL_MOVE_DONE action=upgrade ' <<<"$out_f2"; then
+    fail "F2: expected one wait for the current list, then POOL_MOVE_DONE: $out_f2"
+  fi
+  # F3: a complete answer from a read that ended with an error does not count.
+  f_reset
+  rc=0; out_f3="$(run_u op-f3 upgrade TARGET_IMAGE="$F_NEW" STUB_MANIFEST_FULL_BUT_ERR=1 2>&1)" || rc=$?
+  if [ "$rc" -eq 0 ] || ! grep -q "post_move_manifest_unreadable" <<<"$out_f3" || ! f_closed; then
+    fail "F3 (read ended with an error): expected post_move_manifest_unreadable with pool closed! rc=$rc out=$out_f3"
+  fi
+  # F4: the restore of that move can't read the old cells either: repeat once (database not loaded again), then forward.
+  rm -f "$stub/u/mf_fail.count"; : > "$stub/u/log"
+  rc=0; out_f4="$(run_u op-f4 restore RESTORE_MOVE_ID=op-f3 STUB_MANIFEST_FAIL_N=99 2>&1)" || rc=$?
+  if [ "$rc" -eq 0 ] || ! grep -q "post_move_manifest_unreadable" <<<"$out_f4" || ! grep -q '^PHASE=db_done$' "$stub/u/state/move-desktop.env" \
+     || ! grep -q '^- Next step: repeat the restore .*pool_upgrade_restore_move_id=op-f3$' <<<"$out_f4" \
+     || ! grep -q '^- If it stops here again: do not repeat it a third time.*pool_upgrade_action=upgrade' <<<"$out_f4" || ! f_closed; then
+    fail "F4 (restore, manifest unreadable): expected the restore's own next step with pool closed! rc=$rc out=$out_f4"
+  fi
+  rm -f "$stub/u/mf_fail.count"; : > "$stub/u/log"
+  rc=0; run_u op-f4b restore RESTORE_MOVE_ID=op-f3 STUB_MANIFEST_FAIL_N=99 >/dev/null 2>&1 || rc=$?
+  if [ "$rc" -eq 0 ] || grep -q 'DROP DATABASE\|^db_drop\|^db_load' "$stub/u/log" || ! f_closed; then
+    fail "F4 (repeated restore): expected it to stop again without touching the database: $(cat "$stub/u/log")"
+  fi
+  rm -f "$stub/u/mf_fail.count"
+  out_f4c="$(run_u op-f4c upgrade TARGET_IMAGE="$F_NEW" 2>&1)" || fail "F4 (go forward after the restore) failed: $out_f4c"
+  grep -q '^POOL_MOVE_DONE action=upgrade pool=desktop tag=sha-e290001$' <<<"$out_f4c" || fail "F4 forward missing POOL_MOVE_DONE: $out_f4c"
+  # F5: once reopening has begun, the next step is never restore.
+  f_reset
+  rc=0; run_u op-f5 upgrade TARGET_IMAGE="$F_NEW" STUB_HALF_REOPEN=1 >/dev/null 2>&1 || rc=$?
+  { [ "$rc" -ne 0 ] && grep -q '^PHASE=reopening$' "$stub/u/state/move-desktop.env"; } || fail "F5 setup: expected PHASE=reopening"
+  rc=0; out_f5="$(run_u op-f5b upgrade TARGET_IMAGE="$F_NEW" STUB_MANIFEST_FAIL_N=99 2>&1)" || rc=$?
+  if [ "$rc" -eq 0 ] || ! grep -q "post_move_manifest_unreadable" <<<"$out_f5" || grep -q 'pool_upgrade_action=restore' <<<"$out_f5" \
+     || ! grep -q '^- Next step: .*pool_upgrade_action=upgrade, pool_upgrade_pool=desktop, pool_upgrade_image_tag=sha-e290001$' <<<"$out_f5"; then
+    fail "F5 (reopening, manifest unreadable): expected upgrade as next step, never restore! rc=$rc out=$out_f5"
+  fi
+  rm -f "$stub/u/mf_fail.count"
+  out_f5c="$(run_u op-f5c upgrade TARGET_IMAGE="$F_NEW" 2>&1)" || fail "F5 (printed step) failed: $out_f5c"
+  grep -q '^POOL_MOVE_DONE action=upgrade ' <<<"$out_f5c" || fail "F5 printed step missing POOL_MOVE_DONE: $out_f5c"
+  # F6: a reset_empty interrupted while reopening finishes by itself (same tag, database untouched),
+  #     and an upgrade can go forward from it. Another tag is refused.
+  for f6_way in same forward; do
+    f_reset
+    rc=0; run_u "op-f6-${f6_way}" reset_empty TARGET_IMAGE="$F_NEW" STUB_HALF_REOPEN=1 >/dev/null 2>&1 || rc=$?
+    { [ "$rc" -ne 0 ] && grep -q '^PHASE=reopening$' "$stub/u/state/move-desktop.env"; } || fail "F6 setup: expected PHASE=reopening"
+    : > "$stub/u/log"
+    rc=0; out_f6r="$(run_u op-f6-other reset_empty TARGET_IMAGE="ghcr.io/tam-ma/tamma-elsa:sha-e290002" 2>&1)" || rc=$?
+    { [ "$rc" -ne 0 ] && grep -q "reopening_locked" <<<"$out_f6r"; } || fail "F6 (reset with another tag): expected reopening_locked! rc=$rc out=$out_f6r"
+    if [ "$f6_way" = same ]; then f6_act=reset_empty f6_tag=sha-e290001; else f6_act=upgrade f6_tag=sha-e290002; fi
+    out_f6="$(run_u "op-f6-${f6_way}-2" "$f6_act" TARGET_IMAGE="ghcr.io/tam-ma/tamma-elsa:${f6_tag}" 2>&1)" || fail "F6 (${f6_way}) failed: $out_f6"
+    grep -q "^POOL_MOVE_DONE action=${f6_act} pool=desktop tag=${f6_tag}\$" <<<"$out_f6" || fail "F6 (${f6_way}) missing POOL_MOVE_DONE: $out_f6"
+    if grep -q 'DROP DATABASE\|^db_drop\|^db_load' "$stub/u/log"; then fail "F6 (${f6_way}): the database was touched again"; fi
+  done
+  # F7: going back by itself: the old cells open only with the store's list; a store that can't be read does not keep them closed.
+  f_reset
+  rc=0; out_f7="$(run_u op-f7 upgrade TARGET_IMAGE="$F_NEW" STUB_UNEXP_LATE=1 STUB_UNEXP_NB=some STUB_POST_INDEX_JSON="$f_idx6" GO_BACK_LIST_WAIT=1 2>&1)" || rc=$?
+  if [ "$rc" -eq 0 ] || ! grep -q "do not hold the current flow list" <<<"$out_f7" || ! f_closed || ! grep -q '^CELLS_STARTED=no$' "$stub/u/state/move-desktop.env" \
+     || ! grep -q '^- Next step: repeat the upgrade: .*pool_upgrade_action=upgrade, pool_upgrade_pool=desktop, pool_upgrade_image_tag=sha-e290001$' <<<"$out_f7"; then
+    fail "F7 (going back with an older list): expected the pool to stay closed and the upgrade as next step! rc=$rc out=$out_f7"
+  fi
+  : > "$stub/u/log"
+  out_f7b="$(run_u op-f7b upgrade TARGET_IMAGE="$F_NEW" STUB_FLOW_SEQ=6 STUB_POST_INDEX_JSON="$f_idx6" 2>&1)" || fail "F7 (printed step) failed: $out_f7b"
+  grep -q '^POOL_MOVE_DONE action=upgrade ' <<<"$out_f7b" || fail "F7 printed step missing POOL_MOVE_DONE: $out_f7b"
+  f_reset
+  rc=0; out_f7c="$(run_u op-f7c upgrade TARGET_IMAGE="$F_NEW" STUB_UNEXP_LATE=1 STUB_UNEXP_NB=some STUB_POST_INDEX_FAIL=1 GO_BACK_LIST_WAIT=1 2>&1)" || rc=$?
+  if [ "$rc" -eq 0 ] || ! grep -q "Flow list not checked" <<<"$out_f7c" || ! grep -q "is OPEN again on its old image" <<<"$out_f7c" || grep -q '^POOL_MOVE_SUMMARY_BEGIN$' <<<"$out_f7c"; then
+    fail "F7 (going back, store unreadable): expected the pool open again with a warning! rc=$rc out=$out_f7c"
+  fi
+  # F8: reset_empty compares the loaded flows too, also when it is repeated.
+  f_reset
+  f8_post="$(printf '{"manifest_version":1,"flow_store":{"channel":"production","seq":5},"flows":[{"flow_id":"hold-notes","version":"1.0.0","pools":["desktop"],"sha256":"%s"},{"flow_id":"local-notes","version":"1.0.0","pools":["desktop"],"sha256":"%s"}]}' "$(printf 'a%.0s' {1..64})" "$(printf 'b%.0s' {1..64})")"
+  for f8_try in 1 2; do
+    : > "$stub/u/log"
+    rc=0; out_f8="$(run_u "op-f8-${f8_try}" reset_empty TARGET_IMAGE="$F_NEW" STUB_POST_MANIFEST_JSON="$f8_post" 2>&1)" || rc=$?
+    if [ "$rc" -eq 0 ] || ! grep -q "post_move_flows_changed" <<<"$out_f8" || ! f_closed; then
+      fail "F8 (reset_empty, try ${f8_try}, a flow that was not loaded before): expected post_move_flows_changed with pool closed! rc=$rc out=$out_f8"
+    fi
+  done
+  # F9: a list published after the comparison is compared as well; cells that lag behind it keep the pool closed.
+  f_reset
+  out_f9="$(run_u op-f9 upgrade TARGET_IMAGE="$F_NEW" STUB_SEQ_AFTER_PIN=6 2>&1)" || fail "F9 (new list, taken over) failed: $out_f9"
+  if ! grep -q "comparing again" <<<"$out_f9" || ! grep -q '^POOL_MOVE_DONE action=upgrade ' <<<"$out_f9"; then
+    fail "F9: expected a second comparison, then POOL_MOVE_DONE: $out_f9"
+  fi
+  f_reset
+  rc=0; out_f9b="$(run_u op-f9b upgrade TARGET_IMAGE="$F_NEW" STUB_SEQ_AFTER_PIN=6 STUB_FLOW_CELL2_SEQ=5 2>&1)" || rc=$?
+  if [ "$rc" -eq 0 ] || ! grep -q "post_move_flows_behind" <<<"$out_f9b" || ! f_closed; then
+    fail "F9 (cell 2 does not take the new list over): expected post_move_flows_behind with pool closed! rc=$rc out=$out_f9b"
+  fi
+  # F10: other failures of a closed pool name the one dispatch their state allows, and it works.
+  f_reset
+  rc=0; run_u op-f10 upgrade TARGET_IMAGE="$F_NEW" STUB_UNHEALTHY=1 >"$stub/u/f10.out" 2>&1 || rc=$?
+  if [ "$rc" -eq 0 ] || ! grep -q "(health_check)" "$stub/u/f10.out" || ! grep -q '^- Next step: .*pool_upgrade_action=restore, .*pool_upgrade_restore_move_id=op-f10$' "$stub/u/f10.out" || ! f_closed; then
+    fail "F10 (new cells not healthy): expected the restore as next step! rc=$rc out=$(cat "$stub/u/f10.out")"
+  fi
+  rc=0; run_u op-f10b restore RESTORE_MOVE_ID=op-f10 STUB_DB_CREATE_FAILS=1 >"$stub/u/f10.out" 2>&1 || rc=$?
+  if [ "$rc" -eq 0 ] || ! grep -q "(db_create)" "$stub/u/f10.out" || ! grep -q '^DB_STATE=restore$' "$stub/u/state/move-desktop.env" \
+     || ! grep -q '^- Next step: repeat the restore (its database work .*pool_upgrade_restore_move_id=op-f10$' "$stub/u/f10.out" || ! f_closed; then
+    fail "F10 (database not created): expected the same restore as next step! rc=$rc out=$(cat "$stub/u/f10.out")"
+  fi
+  rc=0; run_u op-f10c restore RESTORE_MOVE_ID=op-f10 STUB_HALF_REOPEN=1 >/dev/null 2>&1 || rc=$?
+  { [ "$rc" -ne 0 ] && grep -q '^PHASE=reopening$' "$stub/u/state/move-desktop.env"; } || fail "F10 setup: expected PHASE=reopening"
+  rc=0; run_u op-f10d restore RESTORE_MOVE_ID=op-f10 STUB_UP_FAILS=1 >"$stub/u/f10.out" 2>&1 || rc=$?
+  if [ "$rc" -eq 0 ] || ! grep -q "(start_cells)" "$stub/u/f10.out" || grep -q 'restore and reset_empty are refused' "$stub/u/f10.out" \
+     || ! grep -q '^- Next step: repeat the restore .*pool_upgrade_restore_move_id=op-f10$' "$stub/u/f10.out"; then
+    fail "F10 (start fails while a restore reopens): expected the same restore as next step! rc=$rc out=$(cat "$stub/u/f10.out")"
+  fi
+  : > "$stub/u/log"
+  out_f10e="$(run_u op-f10e restore RESTORE_MOVE_ID=op-f10 2>&1)" || fail "F10 (printed step) failed: $out_f10e"
+  grep -q '^POOL_MOVE_DONE action=restore pool=desktop tag=sha-7b9904a$' <<<"$out_f10e" || fail "F10 printed step missing POOL_MOVE_DONE: $out_f10e"
+  if grep -q '^db_drop' "$stub/u/log"; then fail "F10 (printed step): the database was touched again"; fi
+  # F11: an image in the environment does not reach Compose.
+  f_reset
+  out_f11="$(TAMMA_ELSA_DESKTOP_IMAGE=ghcr.io/tam-ma/tamma-elsa:sha-0000000 TAMMA_ELSA_SERVER_IMAGE=other run_u op-f11 upgrade TARGET_IMAGE="$F_NEW" 2>&1)" || fail "F11 failed: $out_f11"
+  if ! grep -q '^up_env nonenonenone$' "$stub/u/log" || grep '^up_env ' "$stub/u/log" | grep -qv '^up_env nonenonenone$'; then
+    fail "F11: Compose started the cells with an image from the environment: $(grep '^up_env ' "$stub/u/log")"
+  fi
+  # F12: a read that ends after the shared deadline does not count, and commands get only the time that is left.
+  f12="$(bash -c '
+    eval "$(sed -n "/^within_deadline()/,/^}/p;/^is_manifest()/,/^}/p;/^read_cell_manifest()/,/^}/p" "$1")"
+    CMD_TIMEOUT=30 MANIFEST_TRY_TIMEOUT=30 MANIFEST_TIMEOUT=120 MANIFEST_RETRY_INTERVAL=1 DETAIL_LOG=/dev/null DC=(true)
+    single_running_cid() { echo cid; }
+    run_bounded() { if [ "$2" = true ]; then sleep 3; fi; echo "{\"flows\":[],\"flow_store\":{}}"; }
+    show() { echo "limit=$CMD_TIMEOUT"; }
+    if read_cell_manifest c "$((SECONDS + 1))" >/dev/null; then echo late-taken; else echo late-refused; fi
+    within_deadline "$((SECONDS + 5))" show; echo "after=$CMD_TIMEOUT"
+    within_deadline "$SECONDS" show || echo expired' _ "$upgrade" 2>&1)"
+  [ "$f12" = "$(printf 'late-refused\nlimit=5\nafter=30\nexpired')" ] || fail "F12 (shared deadline): got: $f12"
+  # F13: a newer list that was seen once still counts when the store can't be read afterwards.
+  f_reset; rm -f "$stub/u/post_index_read"
+  rc=0; out_f13="$(run_u op-f13 upgrade TARGET_IMAGE="$F_NEW" STUB_UNEXP_LATE=1 STUB_UNEXP_NB=some STUB_POST_INDEX_JSON="$f_idx6" STUB_POST_INDEX_ONCE=1 GO_BACK_LIST_WAIT=3 2>&1)" || rc=$?
+  if [ "$rc" -eq 0 ] || ! grep -q "store: unreadable, needed: 6); not opening" <<<"$out_f13" || ! f_closed; then
+    fail "F13 (newer list seen, then store unreadable): expected the pool to stay closed! rc=$rc out=$out_f13"
+  fi
+  #      The next attempt still knows it, also when it can't read the store at all; then the printed step finishes.
+  : > "$stub/u/log"
+  rc=0; out_f13b="$(run_u op-f13b upgrade TARGET_IMAGE="$F_NEW" STUB_UNEXP_LATE=1 STUB_UNEXP_NB=some STUB_POST_INDEX_FAIL=1 GO_BACK_LIST_WAIT=1 2>&1)" || rc=$?
+  if [ "$rc" -eq 0 ] || ! grep -q "store: unreadable, needed: 6); not opening" <<<"$out_f13b" || ! f_closed || ! grep -q '^FLOW_SEQ=6$' "$stub/u/state/move-desktop.env"; then
+    fail "F13 (second attempt, store unreadable): expected the pool to stay closed! rc=$rc out=$out_f13b"
+  fi
+  out_f13c="$(run_u op-f13c upgrade TARGET_IMAGE="$F_NEW" STUB_FLOW_SEQ=6 STUB_POST_INDEX_JSON="$f_idx6" 2>&1)" || fail "F13 (printed step) failed: $out_f13c"
+  grep -q '^POOL_MOVE_DONE action=upgrade ' <<<"$out_f13c" || fail "F13 printed step missing POOL_MOVE_DONE: $out_f13c"
+  # F14: a reset whose closing can't be confirmed names its next step, on the server as well.
+  f_reset
+  rc=0; out_f14="$(run_u op-f14 reset_empty TARGET_IMAGE="$F_NEW" STUB_READBACK_FAIL=1 2>&1)" || rc=$?
+  if [ "$rc" -eq 0 ] || ! grep -q "(close_pool)" <<<"$out_f14" || ! grep -q '^- Next step: repeat the reset_empty: .*pool_upgrade_action=reset_empty, pool_upgrade_pool=desktop, pool_upgrade_image_tag=sha-e290001$' <<<"$out_f14" \
+     || ! tail -n 3 "$stub/u/state/detail-desktop.log" | grep -q 'next action: Next step: repeat the reset_empty'; then
+    fail "F14 (reset, closing not confirmed): expected its next step! rc=$rc out=$out_f14"
+  fi
+  # F15: a reset that was reopening finishes with the same tag even if its containers are gone.
+  f_reset
+  rc=0; run_u op-f15 reset_empty TARGET_IMAGE="$F_NEW" STUB_HALF_REOPEN=1 >/dev/null 2>&1 || rc=$?
+  { [ "$rc" -ne 0 ] && grep -q '^PHASE=reopening$' "$stub/u/state/move-desktop.env"; } || fail "F15 setup: expected PHASE=reopening"
+  : > "$stub/u/no_containers"; rm -f "$stub/u/running_img."* "$stub/u/cell_state."*
+  out_f15="$(run_u op-f15b reset_empty TARGET_IMAGE="$F_NEW" 2>&1)" || fail "F15 (containers gone) failed: $out_f15"
+  grep -q '^POOL_MOVE_DONE action=reset_empty pool=desktop tag=sha-e290001$' <<<"$out_f15" || fail "F15 missing POOL_MOVE_DONE: $out_f15"
+  rm -f "$stub/u/no_containers"
+  # F16: a move begun by an older script version, without any saved flow list, is refused before anything changes.
+  f_reset
+  rc=0; run_u op-f16 upgrade TARGET_IMAGE="$F_NEW" STUB_HALF_REOPEN=1 >/dev/null 2>&1 || rc=$?
+  sed -i.bak '/^FLOW_CHANNEL=/d;/^FLOW_SEQ=/d' "$stub/u/state/move-desktop.env"; rm -f "$stub/u/state/move-desktop.env.bak" "$stub/u/state/flows-desktop-op-f16.json"
+  cp "$stub/u/state/move-desktop.env" "$stub/u/f16.keep"; : > "$stub/u/log"
+  rc=0; out_f16="$(run_u op-f16b upgrade TARGET_IMAGE="$F_NEW" 2>&1)" || rc=$?
+  if [ "$rc" -eq 0 ] || ! grep -q "(older_move_file)" <<<"$out_f16" || grep -qE '/v1/admin/cells/(offline|register)|^compose (up|stop)' "$stub/u/log" || ! cmp -s "$stub/u/f16.keep" "$stub/u/state/move-desktop.env"; then
+    fail "F16 (older move file): expected a refusal with nothing changed! rc=$rc out=$out_f16"
+  fi
+  # F17: a repeated comparison keeps the first one's limit; further compose files are refused in production only.
+  f17="$(bash -c '
+    eval "$(sed -n "/^within_deadline()/,/^}/p;/^verify_post_move_flows()/,/^}/p;/^raise_flow_seq()/,/^}/p;/^refuse_extra_compose_files()/,/^}/p" "$1")"
+    CMD_TIMEOUT=30 MANIFEST_TIMEOUT=50 MANIFEST_RETRY_INTERVAL=1 MOVE_ACTION=upgrade PHASE="" POOL=desktop MOVE_ID=m CELL1=a CELL2=b FLOW_CHANNEL=production LIST_END="" POST_FLOWS_OUT="" STATE_DIR="$2"
+    : > "$2/flows-desktop-m.json"
+    flow_snapshot_ok() { :; }
+    read_cell_flows() { echo "production 5"; }; fetch_flow_index() { :; }; flow_index_seq() { echo 5; }; compare_post_move_flows() { :; }
+    read_cell_manifest() { echo "$2" >> "$STATE_DIR/f17.ends"; CELL_MANIFEST_RAW="{}"; }
+    verify_post_move_flows; SECONDS=$((SECONDS + 20)); verify_post_move_flows
+    sort -u "$STATE_DIR/f17.ends" | wc -l | tr -d " "
+    COMPOSE_DIR=x EXTRA_COMPOSE_FILES=other.yml
+    is_prod_path() { return 1; }; ( refuse_extra_compose_files ) && echo rehearsal-ok
+    is_prod_path() { return 0; }; ( refuse_extra_compose_files ) 2>/dev/null || echo production-refused' _ "$upgrade" "$stub/u/state" 2>&1)"
+  rm -f "$stub/u/state/f17.ends" "$stub/u/state/flows-desktop-m.json"
+  [ "$f17" = "$(printf '1\nrehearsal-ok\nproduction-refused')" ] || fail "F17: got: $f17"
+  rm -f "$stub/u/mf_fail.count" "$stub/u/mf_behind.count" "$stub/u/f10.out" "$stub/u/f16.keep" "$stub/u/post_index_read" "$stub/u/state/move-desktop.env"
+  echo "PASS group: current list and next steps (F1-F27)"
+  rm -f "$stub/u/state/flows-desktop-"* "$stub/u/state/elsa-desktop-"*
+
+  rm -f "$stub/u/state/move-desktop.env" "$stub/u/state/done-desktop.env" "$stub/u/state/pin-desktop.env" "$stub/u/cell_state."* "$stub/u/running_img."*
+  printf 'TAMMA_ELSA_DESKTOP_IMAGE=ghcr.io/tam-ma/tamma-elsa:sha-c9dc5e4\n' > "$stub/u/.env"
+fi
+
+# M10: REAL invoke-pool-move.sh refuses unlisted/unknown target engine (including sha-b1be75c) BEFORE SSH,
+#      even if ALLOW_UNLISTED_TARGET_ENGINE=1 and PAUSED_RUNS_SCRIPT=<fake> are set!
+mkdir -p "$stub/m10/bin" "$stub/m10/ssh"
+: > "$stub/m10/ssh/id"; : > "$stub/m10/ssh/known_hosts"
+cat > "$stub/m10/fake-paused-runs.sh" <<'FAKE'
+#!/usr/bin/env bash
+echo 99
+FAKE
+cat > "$stub/m10/bin/ssh" <<'STUB'
+#!/usr/bin/env bash
+echo "SSH_CALLED" >&2; exit 99
+STUB
+chmod +x "$stub/m10/bin/ssh" "$stub/m10/fake-paused-runs.sh"
+for bad_tag in sha-b1be75c sha-deadbee; do
+  rc=0; out_inv="$(ADMIN_TOKEN="tok" RUN_ATTEMPT="1" ALLOW_UNLISTED_TARGET_ENGINE=1 PAUSED_RUNS_SCRIPT="$stub/m10/fake-paused-runs.sh" \
+    SSH_BIN="$stub/m10/bin/ssh" SCP_BIN="$stub/m10/bin/ssh" \
+    bash "$invoke" "op-inv-${bad_tag}" upgrade desktop "$bad_tag" 0 local@host 22 "$stub/m10/ssh" 2>&1)" || rc=$?
+  if [ "$rc" -eq 0 ] || grep -q "SSH_CALLED" <<<"$out_inv" || ! grep -q "not in .*/paused-runs.sh" <<<"$out_inv"; then
+    fail "M10 (${bad_tag}): invoke-pool-move.sh did not refuse unlisted tag before SSH (env overrides ignored)! rc=$rc out=$out_inv"
+  fi
+done
+
+# M11: apply-pool-pins.sh normal-deploy engine guard:
+#   (a) pre-move 7b9904a (no move/pin state), unchanged tag -> works;
+#   (b) after a move (pin cleared), tag changed BACK to 7b9904a -> refused, nothing touched;
+#   (c) tag changed FORWARD without a move -> refused, nothing touched;
+#   (d) tag unchanged -> works;
+#   (e) after a real restore back to 7b9904a -> subsequent normal deploy with 7b9904a works.
+mkdir -p "$stub/m11/bin" "$stub/m11/state"
+cat > "$stub/m11/bin/timeout" <<'STUB'
+#!/usr/bin/env bash
+while [ "$#" -gt 0 ]; do
+  case "$1" in -k) shift 2 ;; -*) shift ;; *) shift; break ;; esac
+done
+exec "$@"
+STUB
+cat > "$stub/m11/bin/docker" <<'STUB'
+#!/usr/bin/env bash
+set -euo pipefail
+case "${1:-}" in
+  ps) echo "cid-desktop-cell-1" ;;
+  inspect) cat "$M11_DIR/running_id" ;;
+  image)
+    shift 2 # image inspect
+    ref="${@: -1}"
+    printf 'sha256:id-%s\n' "${ref##*:}" ;;
+  exec)
+    if [ "${M11_HEALTH_BAD:-0}" = "1" ]; then exit 1; fi
+    printf '{"ready":true,"flows":{"channel":"%s","seq":1,"checked_at":"2026-01-01T00:00:00Z","last_failure":null}}\n' "${M11_FLOW_CHANNEL:-production}" ;;
+  volume) echo "vol-elsa-desktop-pg" ;;
+esac
+STUB
+chmod +x "$stub/m11/bin/timeout" "$stub/m11/bin/docker"
+run_pins_m11() {
+  local old_t="$1" new_t="$2" run_t="$3"
+  printf 'TAMMA_ELSA_DESKTOP_IMAGE=ghcr.io/tam-ma/tamma-elsa:%s\nTAMMA_ELSA_SAAS_IMAGE=ghcr.io/tam-ma/tamma-elsa:%s\n' "$old_t" "$old_t" > "$stub/m11/old.env"
+  printf 'TAMMA_ELSA_DESKTOP_IMAGE=ghcr.io/tam-ma/tamma-elsa:%s\nTAMMA_ELSA_SAAS_IMAGE=ghcr.io/tam-ma/tamma-elsa:%s\n' "$new_t" "$old_t" > "$stub/m11/new.env"
+  printf 'sha256:id-%s\n' "$run_t" > "$stub/m11/running_id"
+  PATH="$stub/m11/bin:$PATH" M11_DIR="$stub/m11" \
+    SAVED_ELSA_TAG_DESKTOP="$new_t" SAVED_ELSA_TAG_SAAS="$old_t" \
+    bash "$pins" "$stub/m11/old.env" "$stub/m11/new.env" "$stub/m11/state" "desktop-cell-1=desktop saas-cell-1=saas"
+}
+# (a) pre-move 7b9904a unchanged -> works
+out_a="$(run_pins_m11 sha-7b9904a sha-7b9904a sha-7b9904a 2>&1)" || fail "M11a (pre-move 7b9904a unchanged) failed: $out_a"
+# (b) after move to sha-e290000, tag changed back to 7b9904a -> refused (exit 3)
+rc=0; out_b="$(run_pins_m11 sha-e290000 sha-7b9904a sha-e290000 2>&1)" || rc=$?
+if [ "$rc" -ne 3 ] || ! grep -q "Engine change refused" <<<"$out_b"; then
+  fail "M11b (back to 7b9904a) not refused: rc=$rc out=$out_b"
+fi
+# (c) tag changed forward without a move -> refused (exit 3)
+rc=0; out_c="$(run_pins_m11 sha-7b9904a sha-e290000 sha-7b9904a 2>&1)" || rc=$?
+if [ "$rc" -ne 3 ] || ! grep -q "Engine change refused" <<<"$out_c"; then
+  fail "M11c (forward without move) not refused: rc=$rc out=$out_c"
+fi
+# (d) unchanged after move -> works
+out_d="$(run_pins_m11 sha-e290000 sha-e290000 sha-e290000 2>&1)" || fail "M11d (unchanged after move) failed: $out_d"
+# (e) after real restore back to 7b9904a -> subsequent normal deploy with 7b9904a works
+out_e="$(run_pins_m11 sha-7b9904a sha-7b9904a sha-7b9904a 2>&1)" || fail "M11e (after restore to 7b9904a) failed: $out_e"
+
+# B1: apply-pool-pins.sh flow channel guard (same, changed, first install, unreadable).
+mkdir -p "$stub/b1/state"
+run_pins_b1() {
+  local want_rc="$1" what="$2" ch_in="$3"; shift 3
+  printf 'TAMMA_ELSA_DESKTOP_IMAGE=ghcr.io/tam-ma/tamma-elsa:sha-7b9904a\nTAMMA_ELSA_SAAS_IMAGE=ghcr.io/tam-ma/tamma-elsa:sha-7b9904a\n' > "$stub/b1/old.env"
+  printf 'TAMMA_ELSA_DESKTOP_IMAGE=ghcr.io/tam-ma/tamma-elsa:sha-7b9904a\nTAMMA_ELSA_SAAS_IMAGE=ghcr.io/tam-ma/tamma-elsa:sha-7b9904a\n%s' \
+    "${ch_in:+FLOWS_CHANNEL=${ch_in}$'\n'}" > "$stub/b1/new.env"
+  local rc=0 out=""
+  out="$(PATH="$stub/pins/bin:$PATH" env "$@" \
+    SAVED_ELSA_TAG_DESKTOP="sha-7b9904a" SAVED_ELSA_TAG_SAAS="sha-7b9904a" \
+    bash "$pins" "$stub/b1/old.env" "$stub/b1/new.env" "$stub/b1/state" "desktop-cell-1=desktop saas-cell-1=saas" 2>&1)" || rc=$?
+  [ "$rc" -eq "$want_rc" ] || fail "B1 ($what): rc=$rc, want $want_rc ($out)"
+  printf '%s' "$out"
+}
+b1_cells="desktop-cell-1=sha256:c saas-cell-1=sha256:c"
+b1_imgs="sha-7b9904a=sha256:c"
+run_pins_b1 0 "same channel" "production" PINS_CELLS="$b1_cells" PINS_IMAGES="$b1_imgs" PINS_FLOW_CHANNEL="production" >/dev/null
+printf 'PIN_IMAGE=ghcr.io/tam-ma/tamma-elsa:sha-7b9904a\nPIN_TAG=sha-7b9904a\n' > "$stub/b1/state/pin-desktop.env"
+out_b1_chg="$(run_pins_b1 3 "changed channel" "staging" PINS_CELLS="$b1_cells" PINS_IMAGES="$b1_imgs" PINS_FLOW_CHANNEL="production")"
+if ! grep -q "production" <<<"$out_b1_chg" || ! grep -q "staging" <<<"$out_b1_chg" || [ ! -f "$stub/b1/state/pin-desktop.env" ]; then
+  fail "B1 (changed channel): must name both channels and keep pin untouched: $out_b1_chg"
+fi
+rm -f "$stub/b1/state/pin-desktop.env"
+run_pins_b1 0 "first installation (no cells)" "staging" PINS_CELLS="" PINS_IMAGES="" PINS_VOLUMES="" >/dev/null
+run_pins_b1 3 "unreadable health" "production" PINS_CELLS="$b1_cells" PINS_IMAGES="$b1_imgs" PINS_HEALTH_BAD=1 >/dev/null
+run_pins_b1 3 "missing flows.channel" "production" PINS_CELLS="$b1_cells" PINS_IMAGES="$b1_imgs" PINS_HEALTH_NO_FLOWS=1 >/dev/null
 
 if [ "$failures" -gt 0 ]; then echo "test-upgrade-cell-pool.sh: $failures failure(s)" >&2; exit 1; fi
 echo "test-upgrade-cell-pool.sh: all checks passed"

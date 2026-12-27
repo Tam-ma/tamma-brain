@@ -146,7 +146,7 @@ classify="$(cat <<'PY'
 import base64, json, os, sys
 
 # Fixed allowlist of definition IDs that are already public:
-# - Built-in Elsa workflow DefinitionIds in Tam-ma/tamma (apps/tamma-elsa/src/, commit 7b9904a13)
+# - Built-in Elsa workflow DefinitionIds in Tam-ma/tamma (apps/tamma-elsa/src/)
 # - Coded Brain flow IDs in Tam-ma/tamma (BrainCellBridgeService.cs RootWorkflows + ChildWorkflows)
 # - Public Brain catalog / contract-test flow IDs in Tam-ma/tamma-brain (tests/cell-contract/flows*)
 # Every definition ID not in this set is printed as "<other>" so private flow
@@ -253,6 +253,7 @@ PUBLIC_DEFINITION_IDS = frozenset({
     "commit-plain",
     "contract-part",
     "drop-preview",
+    "engine28-notes",
     "file-issues",
     "fix-and-check",
     "hold-notes",
@@ -263,6 +264,7 @@ PUBLIC_DEFINITION_IDS = frozenset({
     "merge-when-green",
     "plan",
     "publish-release",
+    "read-notes",
     "release-part",
     "requirement-question",
     "review-changes",
@@ -276,6 +278,8 @@ PUBLIC_DEFINITION_IDS = frozenset({
     "split-work",
     "tidy-branches",
     "tool-availability",
+    "tree-mid",
+    "tree-root",
 })
 # END PUBLIC_DEFINITION_IDS
 
@@ -313,6 +317,10 @@ try:
         brain_flows.add(fid)
         if not enabled:
             disabled_flows.add(fid)
+    # A pool move asks for the number of the list that was read here.
+    if os.environ.get("FLOW_SEQ_OUT") and type(doc.get("seq")) is int:
+        with open(os.environ["FLOW_SEQ_OUT"], "w", encoding="ascii") as fh:
+            fh.write(str(doc["seq"]))
 except Exception:
     print("unknown|unknown|flow list unreadable||")
     sys.exit(0)

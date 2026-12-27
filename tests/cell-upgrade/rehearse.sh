@@ -14,8 +14,8 @@ REPO_ROOT="$PWD"
 : "${ELSA_LIVE_DIR:?ELSA_LIVE_DIR is required}"
 : "${ELSA_NEXT_DIR:?ELSA_NEXT_DIR is required}"
 
-OLD_TAG="${OLD_TAG:-sha-$(git -C "$ELSA_LIVE_DIR" rev-parse --short=7 HEAD 2>/dev/null || echo 6ddd6c0)}"
-NEW_TAG="${NEW_TAG:-sha-$(git -C "$ELSA_NEXT_DIR" rev-parse --short=7 HEAD 2>/dev/null || echo 7b9904a)}"
+OLD_TAG="${OLD_TAG:-sha-$(git -C "$ELSA_LIVE_DIR" rev-parse --short=7 HEAD 2>/dev/null || echo 7b9904a)}"
+NEW_TAG="${NEW_TAG:-sha-$(git -C "$ELSA_NEXT_DIR" rev-parse --short=7 HEAD 2>/dev/null || echo 2900001)}"
 NEW2_TAG="${NEW2_TAG:-sha-abcdef2}"
 # Validate image tags against invoke-pool-move.sh before building any images.
 for _t in "$OLD_TAG" "$NEW_TAG" "$NEW2_TAG"; do
@@ -56,15 +56,40 @@ dc() {
 }
 
 LAST_SECTION="init"
+REHEARSAL_PART="${REHEARSAL_PART:-all}"
+case "$REHEARSAL_PART" in
+  all|part1|part2|part3) ;;
+  *) echo "::error::Invalid REHEARSAL_PART='${REHEARSAL_PART}' (expected all, part1, part2, or part3)" >&2; exit 2 ;;
+esac
+REHEARSAL_SUMMARY_DIR="${REHEARSAL_SUMMARY_DIR:-}"
+if [ -n "$REHEARSAL_SUMMARY_DIR" ]; then
+  mkdir -p "$REHEARSAL_SUMMARY_DIR"
+  : > "${REHEARSAL_SUMMARY_DIR}/sections.txt"
+fi
 section_done() {
   LAST_SECTION="$1"
   echo "=== SECTION PASSED: $1 ==="
+  if [ -n "$REHEARSAL_SUMMARY_DIR" ]; then
+    printf '%s\n' "${1%%. *}" >> "${REHEARSAL_SUMMARY_DIR}/sections.txt"
+  fi
 }
 
+HELD_PGID=""  # process group of the move that kill_pg_at has started and not ended yet
 cleanup() {
   local rc=$?
+  if [ -n "$HELD_PGID" ]; then kill -9 -- "-${HELD_PGID}" 2>/dev/null || true; fi
   if [ "$rc" -ne 0 ]; then
+    if [ -f "${WORK_DIR}/last-move-output.log" ]; then
+      echo "--- output of the last move command ---" >&2
+      tail -n 40 "${WORK_DIR}/last-move-output.log" >&2 || true
+    fi
     echo "=== REHEARSAL FAILED after section '${LAST_SECTION}' (exit $rc) ===" >&2
+    for dlog in "${STATE_DIR}/detail-desktop.log" "${STATE_DIR}/detail-saas.log"; do
+      if [ -f "$dlog" ]; then
+        echo "--- tail of $(basename "$dlog") ---" >&2
+        tail -n 40 "$dlog" >&2 || true
+      fi
+    done
   fi
   dc down -v --remove-orphans >/dev/null 2>&1 || true
   docker image rm "$NEW2_IMAGE" "$NEW_IMAGE" "$OLD_IMAGE" >/dev/null 2>&1 || true
@@ -109,7 +134,8 @@ if [ -n "\${REHEARSAL_HOLD_KIND:-}" ] && [ -n "\${REHEARSAL_HOLD_RELEASE:-}" ]; 
     load)
       if [[ " \$* " == *" exec "*" pg_restore "*" -d elsa "* ]] && [ ! -f "\${REHEARSAL_HOLD_RELEASE}" ]; then hold=1; fi ;;
     backup_dump)
-      if [[ " \$* " == *" exec "*" pg_dump "* ]] && [ ! -f "\${REHEARSAL_HOLD_RELEASE}" ]; then hold=1; fi ;;
+      # REHEARSAL_HOLD_IF_FILE: hold only once that file is there (the move's own backup, not the trial one).
+      if [[ " \$* " == *" exec "*" pg_dump "* ]] && [ ! -f "\${REHEARSAL_HOLD_RELEASE}" ] && { [ -z "\${REHEARSAL_HOLD_IF_FILE:-}" ] || [ -f "\${REHEARSAL_HOLD_IF_FILE}" ]; }; then hold=1; fi ;;
   esac
   if [ "\$hold" -eq 1 ]; then
     if [ -n "\${REHEARSAL_HOLD_STARTED:-}" ]; then : > "\${REHEARSAL_HOLD_STARTED}"; fi
@@ -117,6 +143,12 @@ if [ -n "\${REHEARSAL_HOLD_KIND:-}" ] && [ -n "\${REHEARSAL_HOLD_RELEASE:-}" ]; 
     while [ ! -f "\${REHEARSAL_HOLD_RELEASE}" ] && [ "\$SECONDS" -lt "\$w_end" ]; do
       sleep 0.1 </dev/null 9>&-
     done
+  fi
+fi
+if [ -n "\${REHEARSAL_BLOCK_MANIFEST_SVC:-}" ] && [ -n "\${REHEARSAL_BLOCK_MANIFEST_AFTER_FILE:-}" ] && [ -f "\${REHEARSAL_BLOCK_MANIFEST_AFTER_FILE}" ]; then
+  if [[ " \$* " == *" exec "*" \${REHEARSAL_BLOCK_MANIFEST_SVC} "*"/internal/brain/v1/manifest"* ]]; then
+    if [ -n "\${REHEARSAL_BLOCK_MANIFEST_HITS:-}" ]; then echo "hit" >> "\${REHEARSAL_BLOCK_MANIFEST_HITS}"; fi
+    exit 28
   fi
 fi
 exec "\$REAL_DOCKER" "\$@"
@@ -149,6 +181,165 @@ run_rehearsal_psql() {
   fi
 }
 
+# Sample PostgreSQL max_connections, superuser_reserved_connections, and active client
+# connections for a pool DB. Fails if client connections come within 20 of max_connections.
+DB_PEAK_DESKTOP=0
+DB_PEAK_SAAS=0
+sample_db_conns() {
+  local pool="$1" phase="$2" db_svc="elsa-${1}-db" row max_c res_c cur_c limit_c
+  row="$(run_rehearsal_psql "$db_svc" -t -A -c "SELECT current_setting('max_connections')::int || '|' || current_setting('superuser_reserved_connections')::int || '|' || (SELECT count(*) FROM pg_stat_activity WHERE backend_type = 'client backend');")"
+  IFS='|' read -r max_c res_c cur_c <<<"$row"
+  if [ "$pool" = "desktop" ] && [ "$cur_c" -gt "$DB_PEAK_DESKTOP" ]; then DB_PEAK_DESKTOP="$cur_c"; fi
+  if [ "$pool" = "saas" ] && [ "$cur_c" -gt "$DB_PEAK_SAAS" ]; then DB_PEAK_SAAS="$cur_c"; fi
+  echo ">>> [db-conns] pool=${pool} phase=${phase} max_connections=${max_c} superuser_reserved=${res_c} client_connections=${cur_c}"
+  limit_c=$((max_c - 20))
+  if [ "$cur_c" -gt "$limit_c" ]; then
+    echo "::error::[db-conns] pool=${pool} phase=${phase} client_connections=${cur_c} came within 20 of max_connections=${max_c}" >&2
+    exit 1
+  fi
+}
+
+# Assert no old cell sessions remain connected to the pool DB once both cells are stopped.
+assert_no_cell_sessions() {
+  local pool="$1" phase="$2" db_svc="elsa-${1}-db" rem
+  rem="$(run_rehearsal_psql "$db_svc" -t -A -c "SELECT count(*) FROM pg_stat_activity WHERE backend_type = 'client backend' AND usename = 'elsa' AND pid <> pg_backend_pid();")"
+  echo ">>> [db-conns] pool=${pool} phase=${phase} remaining_cell_sessions=${rem}"
+  if [ "$rem" != "0" ]; then
+    echo "::error::[db-conns] pool=${pool} phase=${phase}: ${rem} cell session(s) still connected after stop" >&2
+    exit 1
+  fi
+}
+
+# Age UpdatedAt of our own time-limit parity runs in elsa-desktop-db while desktop cells
+# are stopped (same SQL for engine 27 and engine 29; no change to product settings).
+# The gateway maps Elsa child instance IDs to opaque UUIDs on the wire, while in Elsa's DB
+# every instance in a tree shares the root's CorrelationId. Roots are addressed by
+# CorrelationId + ParentWorkflowInstanceId IS NULL; children are addressed by CorrelationId
+# + ParentWorkflowInstanceId IS NOT NULL (and Status / deterministic ORDER BY "Id").
+# Every UPDATE checks its exact row count and reads back Status/SubStatus/UpdatedAt age.
+age_time_limit_runs() {
+  local ctrl_key="$1" ret_ctrl_key="$2" tmp_out="${WORK_DIR}/age-check.out"
+  python3 - "$RUNS_JSON" "$ctrl_key" "$ret_ctrl_key" <<'PY' | run_rehearsal_psql elsa-desktop-db -t -A > "$tmp_out"
+import json, sys
+runs = json.load(open(sys.argv[1]))
+ctrl_key = sys.argv[2]
+ret_ctrl_key = sys.argv[3]
+def q(s): return "'" + s.replace("'", "''") + "'"
+
+u_id = runs["tl_parent_under_run"]["run_id"]
+rc_id = runs["tl_parent_recent_child_run"]["run_id"]
+hc_id = runs["tl_parent_human_child_run"]["run_id"]
+pc_id = runs["tl_partial_close_run"]["run_id"]
+
+# (case_label, where_sql, interval_sql, expected_rows, expected_status, min_age_h, max_age_h)
+# Protected runs meant to survive BOTH 24h parked-run AND 46h Desktop retention stay at 48h
+# (a: open-ended person wait; b2: recently active child; b3: child waiting for person;
+# d: recently finished child). Idle-sweep control is aged 30h (strictly between 24h and 46h)
+# so retention cannot delete it before the parked-run sweep closes it as run_expired;
+# retention has its own control aged 48h (>46h) which must be deleted on both versions.
+specs = [
+    ("a:tl_question_run:root", f'"CorrelationId" = {q(runs["tl_question_run"]["run_id"])} AND "ParentWorkflowInstanceId" IS NULL', "48 hours", 1, "Running", 47, 49),
+    ("b1:tl_parent_under_run:root", f'"CorrelationId" = {q(u_id)} AND "ParentWorkflowInstanceId" IS NULL', "23 hours", 1, "Running", 22, 24),
+    ("b1:tl_parent_under_run:children", f'"CorrelationId" = {q(u_id)} AND "ParentWorkflowInstanceId" IS NOT NULL', "23 hours", 2, "Running", 22, 24),
+    ("b2:tl_parent_recent_child_run:root", f'"CorrelationId" = {q(rc_id)} AND "ParentWorkflowInstanceId" IS NULL', "48 hours", 1, "Running", 47, 49),
+    ("b2:tl_parent_recent_child_run:child0_old", f'"Id" = (SELECT "Id" FROM "Elsa"."WorkflowInstances" WHERE "CorrelationId" = {q(rc_id)} AND "ParentWorkflowInstanceId" IS NOT NULL ORDER BY "Id" LIMIT 1 OFFSET 0)', "48 hours", 1, "Running", 47, 49),
+    ("b2:tl_parent_recent_child_run:child1_recent", f'"Id" = (SELECT "Id" FROM "Elsa"."WorkflowInstances" WHERE "CorrelationId" = {q(rc_id)} AND "ParentWorkflowInstanceId" IS NOT NULL ORDER BY "Id" LIMIT 1 OFFSET 1)', "1 hour", 1, "Running", 0, 2),
+    ("b3:tl_parent_human_child_run:root", f'"CorrelationId" = {q(hc_id)} AND "ParentWorkflowInstanceId" IS NULL', "48 hours", 1, "Running", 47, 49),
+    ("b3:tl_parent_human_child_run:children", f'"CorrelationId" = {q(hc_id)} AND "ParentWorkflowInstanceId" IS NOT NULL', "48 hours", 2, "Running", 47, 49),
+    ("c:tl_close_to_limit_run:root", f'"CorrelationId" = {q(runs["tl_close_to_limit_run"]["run_id"])} AND "ParentWorkflowInstanceId" IS NULL', "23 hours", 1, "Running", 22, 24),
+    ("d:tl_partial_close_run:root", f'"CorrelationId" = {q(pc_id)} AND "ParentWorkflowInstanceId" IS NULL', "48 hours", 1, "Running", 47, 49),
+    ("d:tl_partial_close_run:child_open", f'"CorrelationId" = {q(pc_id)} AND "ParentWorkflowInstanceId" IS NOT NULL AND "Status" = \'Running\'', "48 hours", 1, "Running", 47, 49),
+    ("d:tl_partial_close_run:child_finished", f'"CorrelationId" = {q(pc_id)} AND "ParentWorkflowInstanceId" IS NOT NULL AND "Status" = \'Finished\'', "1 hour", 1, "Finished", 0, 2),
+    (f"ctrl_idle:{ctrl_key}:root", f'"CorrelationId" = {q(runs[ctrl_key]["run_id"])} AND "ParentWorkflowInstanceId" IS NULL', "30 hours", 1, "Running", 29, 31),
+    (f"ctrl_ret:{ret_ctrl_key}:root", f'"CorrelationId" = {q(runs[ret_ctrl_key]["run_id"])} AND "ParentWorkflowInstanceId" IS NULL', "48 hours", 1, "Finished", 47, 49),
+]
+
+stmts = ["BEGIN;"]
+for label, where_sql, interval_sql, exp_rows, exp_st, min_h, max_h in specs:
+    stmts.append(f"""
+WITH upd AS (
+  UPDATE "Elsa"."WorkflowInstances"
+  SET "UpdatedAt" = NOW() - interval '{interval_sql}'
+  WHERE {where_sql}
+  RETURNING "Status", "SubStatus", EXTRACT(EPOCH FROM (NOW() - "UpdatedAt")) / 3600.0 AS age_h
+)
+SELECT {q(label)} || '|' || COUNT(*) || '|' || {exp_rows} || '|' ||
+       COALESCE(string_agg(DISTINCT "Status", ','), 'NONE') || '|' || {q(exp_st)} || '|' ||
+       COALESCE(string_agg(DISTINCT COALESCE("SubStatus", ''), ','), 'NONE') || '|' ||
+       CASE WHEN COUNT(*) = {exp_rows}
+             AND COUNT(*) FILTER (WHERE "Status" = {q(exp_st)} AND age_h >= {min_h} AND age_h <= {max_h}) = {exp_rows}
+            THEN 'OK' ELSE 'FAIL' END
+FROM upd;
+""")
+stmts.append("COMMIT;")
+print("\n".join(stmts))
+PY
+  local lbl got_n exp_n got_st exp_st got_sub verdict age_failed=0
+  while IFS='|' read -r lbl got_n exp_n got_st exp_st got_sub verdict; do
+    [ -n "$lbl" ] || continue
+    if [ "$verdict" != "OK" ]; then
+      echo "::error::[age_time_limit_runs] case=${lbl} rows=${got_n} (expected ${exp_n}) status=${got_st} (expected ${exp_st}) sub_status=${got_sub}" >&2
+      age_failed=1
+      break
+    fi
+  done < "$tmp_out"
+  rm -f "$tmp_out"
+  [ "$age_failed" -eq 0 ] || exit 1
+}
+
+# Prove BOTH sweeps really ran:
+#   - idle-sweep control (30h, between 24h and 46h) closed to Finished with reason run_expired;
+#   - Desktop retention control (48h, > 46h) deleted (rows=0);
+# and assert all 6 protected runs (a, b1, b2, b3, c, d) stayed Running (reporting rows=0 as deleted).
+verify_time_limit_sweep() {
+  local phase="$1" ctrl_key="$2" ret_ctrl_key="$3" ctrl_id ret_id ctrl_row ret_row ok=0
+  ctrl_id="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))[sys.argv[2]]["run_id"])' "$RUNS_JSON" "$ctrl_key")"
+  ret_id="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))[sys.argv[2]]["run_id"])' "$RUNS_JSON" "$ret_ctrl_key")"
+  for _ in $(seq 1 60); do
+    ctrl_row="$(run_rehearsal_psql elsa-desktop-db -t -A -v run_id="$ctrl_id" <<'SQL'
+SELECT COUNT(*) || '|' || COALESCE(MIN("Status"), 'NONE') || '|' || COALESCE(MIN("SubStatus"), 'NONE')
+FROM "Elsa"."WorkflowInstances"
+WHERE "CorrelationId" = :'run_id' AND "ParentWorkflowInstanceId" IS NULL;
+SQL
+)"
+    ret_row="$(run_rehearsal_psql elsa-desktop-db -t -A -v run_id="$ret_id" <<'SQL'
+SELECT COUNT(*) || '|' || COALESCE(MIN("Status"), 'NONE') || '|' || COALESCE(MIN("SubStatus"), 'NONE')
+FROM "Elsa"."WorkflowInstances"
+WHERE "CorrelationId" = :'run_id' AND "ParentWorkflowInstanceId" IS NULL;
+SQL
+)"
+    if [[ "$ctrl_row" == 1\|Finished\|* && "$ret_row" == 0\|NONE\|NONE ]]; then ok=1; break; fi
+    sleep 1
+  done
+  if [ "$ok" -ne 1 ]; then
+    IFS='|' read -r c_rows c_st c_sub <<<"$ctrl_row"
+    IFS='|' read -r r_rows r_st r_sub <<<"$ret_row"
+    echo "::error::[time-limit:${phase}] sweeps not confirmed within 60s (idle=${ctrl_key}: rows=${c_rows} status=${c_st} sub_status=${c_sub}; retention=${ret_ctrl_key}: rows=${r_rows} status=${r_st} sub_status=${r_sub})" >&2
+    exit 1
+  fi
+  python3 tests/cell-upgrade/driver.py verify-run-expired "$GATEWAY_URL" "$KEY_DIR" "$RUNS_JSON" "$ctrl_key"
+  local check_key cid row r_cnt r_st r_sub r_fin
+  for check_key in tl_question_run tl_parent_under_run tl_parent_recent_child_run tl_parent_human_child_run tl_close_to_limit_run tl_partial_close_run; do
+    cid="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))[sys.argv[2]]["run_id"])' "$RUNS_JSON" "$check_key")"
+    row="$(run_rehearsal_psql elsa-desktop-db -t -A -v run_id="$cid" <<'SQL'
+SELECT COUNT(*) || '|' || COALESCE(MIN("Status"), 'NONE') || '|' || COALESCE(MIN("SubStatus"), 'NONE') || '|' || COALESCE(MIN("FinishedAt"::text), 'NULL')
+FROM "Elsa"."WorkflowInstances"
+WHERE "CorrelationId" = :'run_id' AND "ParentWorkflowInstanceId" IS NULL;
+SQL
+)"
+    IFS='|' read -r r_cnt r_st r_sub r_fin <<<"$row"
+    if [ "$r_cnt" = "0" ]; then
+      echo "::error::[time-limit:${phase}] protected case=${check_key} was deleted (rows=0)" >&2
+      exit 1
+    fi
+    if [ "$r_cnt" != "1" ] || [ "$r_st" != "Running" ] || [ "$r_fin" != "NULL" ]; then
+      echo "::error::[time-limit:${phase}] protected case=${check_key} did not stay Running (rows=${r_cnt} status=${r_st} sub_status=${r_sub})" >&2
+      exit 1
+    fi
+  done
+  echo ">>> [time-limit:${phase}] sweeps confirmed (${ctrl_key}=Finished/run_expired, ${ret_ctrl_key}=deleted); all 6 protected runs (a, b1, b2, b3, c, d) stayed Running"
+}
+
 # 1. Build gateway + relay binaries and released cell image.
 if [ -z "${TAMMA_BRAIN_SERVER_BIN:-}" ] || [ -z "${CELL_CONTRACT_RELAY_BIN:-}" ]; then
   cargo build --release -p tamma-brain-server
@@ -167,7 +358,7 @@ store_key="$(python3 tests/cell-upgrade/seed.py build-store \
   tests/cell-contract/prompts \
   "$STORE_DIR" \
   "$FLOWS_CHANNEL" \
-  25)"
+  28)"
 chmod -R a+rX "$STORE_DIR"
 
 docker build -q -t "$OLD_IMAGE" \
@@ -257,6 +448,11 @@ for cell in desktop-cell-1 desktop-cell-2 saas-cell-1 saas-cell-2; do
     sleep 1
   done
   [ "$ok" -eq 1 ] || { echo "::error::${cell} did not load flow index 1" >&2; exit 1; }
+  if skipped_lines="$(dc logs --no-color "$cell" 2>/dev/null | grep -E 'Brain flow [^ ]+ .*skipped' | grep -vE 'Brain flow engine28-notes@1\.0\.0 skipped: it needs cell engine 28; this cell runs engine 27' || true)" && [ -n "$skipped_lines" ]; then
+    echo "::error::${cell} skipped an unexpected flow of the rehearsal store:" >&2
+    echo "$skipped_lines" >&2
+    exit 1
+  fi
 done
 
 # Record all 4 cell container IDs & StartedAt on origin/main's compose file, then
@@ -288,7 +484,96 @@ check_resume_env() {
   got="$(docker inspect --format '{{range .Config.Env}}{{println .}}{{end}}' "$cid" | sed -n 's/^TAMMA_BRAIN_CELL_RESUME_UNCLAIMED=//p')"
   [ "$got" = "$want" ] || { echo "::error::${svc}: TAMMA_BRAIN_CELL_RESUME_UNCLAIMED=${got:-unset}, want ${want:-unset}" >&2; exit 1; }
 }
+# Check the distributed lock pool size in use for each cell (expected 50 on both 7b9904a and
+# engine 29). Inspects ONLY the lock-pool settings in container env & appsettings plus any
+# startup log line; prints no other setting so public logs stay clean.
+check_lock_pool_size() {
+  local phase="$1"; shift
+  local c cid env_raw cfg_raw log_raw res
+  for c in "$@"; do
+    cid="$(dc ps -q "$c" | head -n1)"
+    [ -n "$cid" ] || { echo "::error::[lock-pool] phase=${phase} cell=${c}: container not running" >&2; exit 1; }
+    env_raw="$(docker inspect --format '{{range .Config.Env}}{{println .}}{{end}}' "$cid" \
+      | grep -E '^(Elsa__DistributedLocking__MaxPoolSize|Elsa:DistributedLocking:MaxPoolSize|TAMMA_LOCK_MAX_POOL_SIZE)=' || true)"
+    cfg_raw="$(
+      {
+        docker cp "${cid}:/app/appsettings.json" - 2>/dev/null | tar -xOf - appsettings.json 2>/dev/null || true
+        printf '\n===SPLIT===\n'
+        docker cp "${cid}:/app/appsettings.Production.json" - 2>/dev/null | tar -xOf - appsettings.Production.json 2>/dev/null || true
+      } | python3 -c '
+import json, sys
+parts = sys.stdin.read().split("\n===SPLIT===\n")
+found = {}
+for idx, raw in enumerate(parts):
+    raw = raw.strip()
+    if not raw:
+        continue
+    try:
+        doc = json.loads(raw)
+    except Exception:
+        continue
+    if not isinstance(doc, dict):
+        continue
+    val = doc.get("Elsa", {}).get("DistributedLocking", {}).get("MaxPoolSize") if isinstance(doc.get("Elsa"), dict) and isinstance(doc.get("Elsa", {}).get("DistributedLocking"), dict) else None
+    if val is not None:
+        found["Elsa:DistributedLocking:MaxPoolSize"] = str(val)
+    if "TAMMA_LOCK_MAX_POOL_SIZE" in doc and doc["TAMMA_LOCK_MAX_POOL_SIZE"] is not None:
+        found["TAMMA_LOCK_MAX_POOL_SIZE"] = str(doc["TAMMA_LOCK_MAX_POOL_SIZE"])
+for k, v in sorted(found.items()):
+    print(f"{k}={v}")
+'
+    )"
+    log_raw="$(dc logs --no-color "$c" 2>/dev/null | python3 -c '
+import re, sys
+pat = re.compile(r"(?:distributed\s+lock\s+pool|lock\s+pool\s+size|MaxPoolSize)[^0-9]{0,24}([0-9]{1,6})", re.I)
+got = ""
+for line in sys.stdin:
+    m = pat.search(line)
+    if m:
+        got = m.group(1)
+print(got)
+')"
+    res="$(python3 - "$phase" "$c" "$env_raw" "$cfg_raw" "$log_raw" <<'PY'
+import sys
+phase, cell, env_raw, cfg_raw, log_raw = sys.argv[1:6]
+env_map = {}
+for line in env_raw.splitlines():
+    if "=" in line:
+        k, v = line.split("=", 1)
+        env_map[k] = v
+cfg_map = {}
+for line in cfg_raw.splitlines():
+    if "=" in line:
+        k, v = line.split("=", 1)
+        cfg_map[k] = v
+elsa_val = (
+    env_map.get("Elsa__DistributedLocking__MaxPoolSize")
+    or env_map.get("Elsa:DistributedLocking:MaxPoolSize")
+    or cfg_map.get("Elsa:DistributedLocking:MaxPoolSize")
+)
+tamma_val = env_map.get("TAMMA_LOCK_MAX_POOL_SIZE") or cfg_map.get("TAMMA_LOCK_MAX_POOL_SIZE")
+raw = elsa_val or tamma_val
+if raw is not None and raw.isdigit() and int(raw) > 0:
+    eff = int(raw)
+    src = "override"
+else:
+    eff = 50
+    src = "default"
+env_state = "none" if not env_map else ",".join(sorted(env_map.keys()))
+cfg_state = "none" if not cfg_map else ",".join(sorted(cfg_map.keys()))
+log_val = log_raw.strip() or "none"
+print(f">>> [lock-pool] phase={phase} cell={cell} max_pool_size={eff} source={src} env_override={env_state} appsettings_override={cfg_state} log_reported={log_val}")
+if eff != 50:
+    sys.exit(2)
+if log_val != "none" and int(log_val) != 50:
+    sys.exit(3)
+PY
+)" || { echo "::error::[lock-pool] phase=${phase} cell=${c}: lock pool size check failed (expected 50)" >&2; exit 1; }
+    echo "$res"
+  done
+}
 for c in desktop-cell-1 desktop-cell-2 saas-cell-1 saas-cell-2; do check_resume_env "$c" ""; done
+check_lock_pool_size before desktop-cell-1 desktop-cell-2 saas-cell-1 saas-cell-2
 # Proof on real Elsa DB: print KeyValuePairs column names and whether flow-index row exists (no values).
 kv_cols="$(run_rehearsal_psql elsa-desktop-db -t -A \
   -c "SELECT string_agg(column_name, ',' ORDER BY ordinal_position) FROM information_schema.columns WHERE table_schema='Elsa' AND table_name='KeyValuePairs';")"
@@ -299,10 +584,22 @@ echo ">>> [proof] Elsa.KeyValuePairs columns=${kv_cols} flow_index_row=${kv_has}
 section_done "1. booted on main compose, applied new compose: all 4 container IDs unchanged, switch unset"
 
 # 2. Seed Desktop runs (step, question, an interrupted resume, fan-out issue cycle,
-#    nested sub-flow, plus restore set) & SaaS live probe.
+#    nested sub-flow, read-notes, cancel parent/wide, time-limit parity, plus restore set) & SaaS live probe.
 python3 tests/cell-upgrade/driver.py seed       "$GATEWAY_URL" "$KEY_DIR" "$RUNS_JSON"
 python3 tests/cell-upgrade/driver.py check-saas "$GATEWAY_URL" "$KEY_DIR" "$RUNS_JSON"
+# Time-limit parity pre-move check on 7b9904a: age UpdatedAt while desktop cells are stopped,
+# mark case (e) middle subtask finished normally while grandchild stays live, restart 7b9904a
+# so its startup sweep runs, verify control closes and all 6 protected runs stay Running.
+dc stop -t 30 desktop-cell-1 desktop-cell-2 >/dev/null
+# Case (e): mark tree-mid Finished consistently in BOTH DB columns and serialized Data
+# (with 0 bookmarks) while tree-root and contract-part stay Running, reading back both halves.
+python3 tests/cell-upgrade/seed.py mark-3level-mid-finished "$PROJ" "$WORK_DIR" "$REPO_ROOT" "$RUNS_JSON"
+age_time_limit_runs tl_control_pre_run tl_ret_control_pre_run
+dc up -d --wait --wait-timeout 180 desktop-cell-1 desktop-cell-2 >/dev/null
+verify_time_limit_sweep "pre-move-7b9904a" tl_control_pre_run tl_ret_control_pre_run
 python3 tests/cell-upgrade/seed.py   seed-runs  "$PROJ" "$WORK_DIR" "$REPO_ROOT" "$RUNS_JSON" "$SEED_STATE_JSON"
+sample_db_conns desktop "on-7b9904a"
+sample_db_conns saas    "on-7b9904a"
 # An interrupted resume: delete its bookmark row from Elsa.Bookmarks while WorkflowInstances stays Suspended.
 resume_run_id="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["interrupted_resume_run"]["run_id"])' "$RUNS_JSON")"
 deleted_bm="$(run_rehearsal_psql elsa-desktop-db -t -A -v run_id="$resume_run_id" <<'SQL' | wc -l | tr -d ' '
@@ -310,6 +607,7 @@ DELETE FROM "Elsa"."Bookmarks" b
 USING "Elsa"."WorkflowInstances" w
 WHERE b."WorkflowInstanceId" = w."Id"
   AND w."CorrelationId" = :'run_id'
+  AND w."ParentWorkflowInstanceId" IS NULL
 RETURNING b."Id";
 SQL
 )"
@@ -317,7 +615,7 @@ SQL
 finished_run_id="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["finished_run"]["run_id"])' "$RUNS_JSON")"
 pre_fin_row="$(run_rehearsal_psql elsa-desktop-db -t -A -v run_id="$finished_run_id" <<'SQL'
 SELECT COUNT(*) || '|' || COALESCE(MIN("Id"), '') || '|' || COALESCE(MIN("Status"), '') || '|' || COALESCE(MIN("FinishedAt"::text), '')
-FROM "Elsa"."WorkflowInstances" WHERE "CorrelationId" = :'run_id';
+FROM "Elsa"."WorkflowInstances" WHERE "CorrelationId" = :'run_id' AND "ParentWorkflowInstanceId" IS NULL;
 SQL
 )"
 [[ "$pre_fin_row" == 1\|*\|Finished\|* ]] \
@@ -326,11 +624,33 @@ python3 tests/cell-upgrade/driver.py verify-before-move "$GATEWAY_URL" "$KEY_DIR
 python3 tests/cell-upgrade/driver.py check-saas         "$GATEWAY_URL" "$KEY_DIR" "$RUNS_JSON"
 section_done "2. seeded desktop runs (incl. interrupted resume, fanout cycle, nested sub-flow), verified baseline responses & SaaS probe"
 
-# Run the REAL workflow wrapper (invoke-pool-move.sh -> ssh/scp stand-in ->
+# Stage a rehearsal copy of the move scripts alongside a rehearsal paused-runs.sh that lists
+# the rehearsal tags (OLD_TAG=27, NEW_TAG=29, NEW2_TAG=29) with no production off-switches.
+MOVE_SCRIPTS_DIR="${WORK_DIR}/move-scripts"
+mkdir -p "$MOVE_SCRIPTS_DIR"
+cp deploy/hetzner/invoke-pool-move.sh deploy/hetzner/upgrade-cell-pool.sh \
+  deploy/hetzner/run-pool-move-remote.sh deploy/hetzner/stuck-runs.sh \
+  deploy/hetzner/unexpected-runs.sh deploy/hetzner/paused-runs.sh "$MOVE_SCRIPTS_DIR/"
+python3 - "${MOVE_SCRIPTS_DIR}/paused-runs.sh" "${OLD_TAG#sha-}" "${NEW_TAG#sha-}" "${NEW2_TAG#sha-}" <<'PY'
+from pathlib import Path
+import sys
+p, old_s, new_s, new2_s = Path(sys.argv[1]), sys.argv[2], sys.argv[3], sys.argv[4]
+txt = p.read_text(encoding="utf-8")
+add = []
+for sha, eng in ((old_s, 27), (new_s, 29), (new2_s, 29)):
+    if f"  {sha}) " not in txt:
+        add.append(f"  {sha}) echo {eng} ;;")
+if add:
+    txt = txt.replace("  esac\n}", "\n".join(add) + "\n  esac\n}", 1)
+    p.write_text(txt, encoding="utf-8")
+PY
+
+# Run the REAL workflow wrapper (staged invoke-pool-move.sh -> ssh/scp stand-in ->
 # run-pool-move-remote.sh -> upgrade-cell-pool.sh).
 run_wrapper() {
   local op_id="$1" action="$2" tag="$3" accept="$4"; shift 4
   local pool="${MOVE_POOL:-desktop}"
+  # The output is also kept in a file, so a failed drill shows what the move itself said.
   env \
     ADMIN_TOKEN="$ADMIN_TOK" \
     RUN_ATTEMPT="${RUN_ATTEMPT:-1}" \
@@ -351,8 +671,9 @@ run_wrapper() {
     DRAIN_WAIT="${DRAIN_WAIT:-10}" \
     WAIT_TIMEOUT=180 \
     "$@" \
-    bash deploy/hetzner/invoke-pool-move.sh \
-      "$op_id" "$action" "$pool" "$tag" "$accept" "rehearsal@local" 22 "$SSH_DIR"
+    bash "${MOVE_SCRIPTS_DIR}/invoke-pool-move.sh" \
+      "$op_id" "$action" "$pool" "$tag" "$accept" "rehearsal@local" 22 "$SSH_DIR" \
+    2>&1 | tee "${WORK_DIR}/last-move-output.log"
 }
 
 # Launch wrapper in its own process group (setsid), wait for exact kill point,
@@ -386,6 +707,7 @@ kill_pg_at() {
     TAMMA_DEPLOY_DIR="$WORK_DIR" \
     TAMMA_STATE_DIR="$STATE_DIR" \
     TAMMA_ELSA_IMAGE_REPO="$IMAGE_REPO" \
+    ALLOW_UNLISTED_TARGET_ENGINE="${ALLOW_UNLISTED_TARGET_ENGINE:-1}" \
     SKIP_DOCKER_PULL=1 \
     CLOSED_WARN_SECONDS=90 \
     GATEWAY_URL="$GATEWAY_URL" \
@@ -398,10 +720,11 @@ kill_pg_at() {
     TEST_KILL_AT="$point" \
     TEST_KILL_MARKER="$marker" \
     "$@" \
-    bash deploy/hetzner/invoke-pool-move.sh \
+    bash "${MOVE_SCRIPTS_DIR}/invoke-pool-move.sh" \
       "$op_id" "$action" "$pool" "$tag" 0 "rehearsal@local" 22 "$SSH_DIR" \
       > "${WORK_DIR}/bg-${point}.log" 2>&1 &
   local pgid=$!
+  HELD_PGID="$pgid"
 
   local reached=0
   for _ in $(seq 1 600); do
@@ -429,16 +752,25 @@ kill_pg_at() {
     exit 1
   fi
   if [ "$point" = "after_stop" ]; then
-    local lock_rc=0 dc_before dc_after
+    # Another move, with an id of its own, while this one still runs.
+    local lock_rc=0 dc_before dc_after second_id="${op_id}-second"
+    snapshot_pool_state "$pool" "${WORK_DIR}/second-move.before"
     dc_before="$(sha256sum "${WORK_DIR}/docker-compose.cells.yml" | cut -d' ' -f1)"
-    RUN_ATTEMPT=2 run_wrapper "$op_id" "$action" "$tag" 0 >/dev/null 2>&1 || lock_rc=$?
-    [ "$lock_rc" -ne 0 ] || { kill -9 -- "-${pgid}" 2>/dev/null || true; echo "::error::deploy.lock allowed 2nd move" >&2; exit 1; }
+    RUN_ATTEMPT=1 run_wrapper "$second_id" "$action" "$tag" 0 >"${WORK_DIR}/second-move.log" 2>&1 || lock_rc=$?
+    { [ "$lock_rc" -ne 0 ] && grep -q '^::error title=Deploy locked::' "${WORK_DIR}/second-move.log"; } || { kill -9 -- "-${pgid}" 2>/dev/null || true; echo "::error::deploy.lock allowed 2nd move" >&2; exit 1; }
     dc_after="$(sha256sum "${WORK_DIR}/docker-compose.cells.yml" | cut -d' ' -f1)"
-    if [ "$dc_before" != "$dc_after" ] || [ -d "${WORK_DIR}/.stage-${op_id}-2" ]; then
+    if [ "$dc_before" != "$dc_after" ] || [ -d "${WORK_DIR}/.stage-${second_id}-1" ]; then
       kill -9 -- "-${pgid}" 2>/dev/null || true
       echo "::error::rejected 2nd move modified shared files or left staging dir" >&2
       exit 1
     fi
+    snapshot_pool_state "$pool" "${WORK_DIR}/second-move.after"
+    if ! diff -u "${WORK_DIR}/second-move.before" "${WORK_DIR}/second-move.after" >&2; then
+      kill -9 -- "-${pgid}" 2>/dev/null || true
+      echo "::error::rejected 2nd move changed the state of ${pool}" >&2
+      exit 1
+    fi
+    echo ">>> [refusal-unchanged] second move ${second_id} while ${op_id} runs: refused, ${pool} as it was"
 
     # Point 8: normal deploy's lock step while a move holds deploy.lock must stop cleanly
     # with the exact message and leave .env untouched!
@@ -464,6 +796,7 @@ kill_pg_at() {
 
   # Kill the WHOLE process group and verify every process AND the lock are gone.
   kill -9 -- "-${pgid}" 2>/dev/null || true
+  HELD_PGID=""
   wait "$pgid" 2>/dev/null || true
 
   local alive=1
@@ -555,7 +888,7 @@ PY
         OP_ID="$op_id" RUN_ATTEMPT=2 TARGET_IMAGE="${IMAGE_REPO}:${probe_tag}" \
         GATEWAY_URL="$GATEWAY_URL" STATE_DIR="$STATE_DIR" COMPOSE_PROJECT="$PROJ" \
         EXTRA_COMPOSE_FILES="$EXTRA_FILES" STUCK_RUNS_SCRIPT="${WORK_DIR}/stuck-runs.sh" \
-        bash "${REPO_ROOT}/deploy/hetzner/upgrade-cell-pool.sh" upgrade \
+        bash "${MOVE_SCRIPTS_DIR}/upgrade-cell-pool.sh" upgrade \
           "${WORK_DIR}/docker-compose.cells.yml" --profile shared-stores -- "$pool" \
         >"$c_upg_log" 2>&1 ) &
     c_upg_pid=$!
@@ -563,7 +896,7 @@ PY
         OP_ID="${op_id}-lock-rest" RUN_ATTEMPT=1 RESTORE_MOVE_ID="$probe_move_id" \
         GATEWAY_URL="$GATEWAY_URL" STATE_DIR="$STATE_DIR" COMPOSE_PROJECT="$PROJ" \
         EXTRA_COMPOSE_FILES="$EXTRA_FILES" STUCK_RUNS_SCRIPT="${WORK_DIR}/stuck-runs.sh" \
-        bash "${REPO_ROOT}/deploy/hetzner/upgrade-cell-pool.sh" restore \
+        bash "${MOVE_SCRIPTS_DIR}/upgrade-cell-pool.sh" restore \
           "${WORK_DIR}/docker-compose.cells.yml" --profile shared-stores -- "$pool" \
         >"$c_rest_log" 2>&1 ) &
     c_rest_pid=$!
@@ -634,6 +967,298 @@ kill_cell_unclean() {
     || { echo "::error::kill_cell_unclean: ${svc} ended as '${st}', want 'exited 137'" >&2; exit 1; }
 }
 
+# Captures a pool's full observable state (containers & image IDs, .env, pin/move/done state files, gateway registrations,
+# and DB table row counts + content digest) so refusal checks prove nothing changed.
+# claims=outline (only while the database is half loaded): its id and its number of tables, not the rows.
+# claims=stored (only where the cells themselves were restarted): the claims digest leaves out the
+# lock counter and its time. The lock counter goes to <out>.locks, because a starting cell
+# takes the lock of runs it looks at, and that counts up.
+snapshot_pool_state() {
+  local pool="$1" out="$2" claims="${3:-full}"
+  local db_svc="elsa-${pool}-db"
+  local claim_row="md5(t::text)"
+  if [ "$claims" = "stored" ]; then
+    claim_row="md5((to_jsonb(t) - 'generation' - 'updated_at')::text)"
+    run_rehearsal_psql "$db_svc" -t -A \
+      <<<'SELECT instance_id, generation FROM "Elsa"."tamma_brain_run_claims" ORDER BY instance_id COLLATE "C";' > "${out}.locks"
+  fi
+  {
+    echo "=== CONTAINERS ==="
+    docker ps -a --no-trunc --filter "label=com.docker.compose.project=${PROJ}" \
+      --format '{{.Label "com.docker.compose.service"}} {{.ID}} {{.Image}} {{.State}}' \
+      | grep -E '^(desktop|saas)-cell-[12] ' | sort
+    echo "=== ENV_AND_STATE ==="
+    for f in "${WORK_DIR}/.env" "${STATE_DIR}/pin-${pool}.env" "${STATE_DIR}/move-${pool}.env" "${STATE_DIR}/done-${pool}.env" "${WORK_DIR}/pool-${pool}.env"; do
+      if [ -f "$f" ]; then
+        printf '%s %s\n' "$(basename "$f")" "$(sha256sum "$f" | cut -d' ' -f1)"
+      else
+        printf '%s ABSENT\n' "$(basename "$f")"
+      fi
+    done
+    echo "=== GATEWAY ==="
+    printf 'header = "Authorization: Bearer %s"\n' "$ADMIN_TOK" | curl -fsS -K - "${GATEWAY_URL}/v1/admin/cells" \
+      | python3 -c 'import json,sys; keep=("cell_id","pool","status","base_url","region","weight","max_tenants"); [print(json.dumps({k: c.get(k) for k in keep})) for c in sorted(json.load(sys.stdin)["cells"], key=lambda c: c["cell_id"]) if c["pool"]==sys.argv[1]]' "$pool"
+    echo "=== DB ==="
+    if [ "$claims" = "outline" ]; then
+      run_rehearsal_psql "$db_svc" -t -A <<<"SELECT (SELECT oid FROM pg_database WHERE datname = current_database()) || '|' || (SELECT COUNT(*) FROM pg_class);"
+    else
+    run_rehearsal_psql "$db_svc" -t -A -v claim_row="$claim_row" <<'SQL'
+SELECT k || '|' || cnt || '|' || dig FROM (
+  SELECT 1 AS ord, 'wi' AS k, COUNT(*) AS cnt,
+    COALESCE(md5(string_agg("Id" || ':' || COALESCE("Status",'') || ':' || COALESCE("SubStatus",'') || ':' || COALESCE("UpdatedAt"::text,'') || ':' || COALESCE(md5("Data"),''), ',' ORDER BY "Id" COLLATE "C")), 'empty') AS dig
+  FROM "Elsa"."WorkflowInstances"
+  UNION ALL
+  SELECT 2, 'bm', COUNT(*),
+    COALESCE(md5(string_agg(md5(t::text), ',' ORDER BY t."Id" COLLATE "C")), 'empty')
+  FROM "Elsa"."Bookmarks" t
+  UNION ALL
+  SELECT 3, 'claims', COUNT(*),
+    COALESCE(md5(string_agg(:claim_row, ',' ORDER BY t.instance_id COLLATE "C")), 'empty')
+  FROM "Elsa"."tamma_brain_run_claims" t
+  UNION ALL
+  SELECT 4, 'act', COUNT(*),
+    COALESCE(md5(string_agg("Id", ',' ORDER BY "Id" COLLATE "C")), 'empty')
+  FROM "Elsa"."ActivityExecutionRecords"
+  UNION ALL
+  SELECT 5, 'log', COUNT(*),
+    COALESCE(md5(string_agg("Id", ',' ORDER BY "Id" COLLATE "C")), 'empty')
+  FROM "Elsa"."WorkflowExecutionLogRecords"
+) s ORDER BY ord;
+SQL
+    fi
+  } > "$out"
+}
+
+assert_desktop_offline() {
+  printf 'header = "Authorization: Bearer %s"\n' "$ADMIN_TOK" | curl -fsS -K - "${GATEWAY_URL}/v1/admin/cells" \
+    | python3 -c 'import json,sys; c={x["cell_id"]: x["status"] for x in json.load(sys.stdin)["cells"] if x["pool"]=="desktop"}; assert c=={"desktop-cell-1":"offline","desktop-cell-2":"offline"}, c' \
+    || { echo "::error::desktop cells are not both offline after: $1" >&2; exit 1; }
+}
+
+REFUSAL_SUMMARY_FILE="${WORK_DIR}/refusal-summary.tsv"
+REFUSAL_FAILURES=0
+LAST_STATE_UNCHANGED=yes # result of the last state comparison, taken over by the next record_refusal
+: > "$REFUSAL_SUMMARY_FILE"
+record_refusal() {
+  printf '%s\t%s\t%s\n' "$1" "$2" "${3:-$LAST_STATE_UNCHANGED}" >> "$REFUSAL_SUMMARY_FILE"
+  LAST_STATE_UNCHANGED=yes
+}
+
+# The same runs hold a claim row before and after, and no lock counter went down.
+assert_claim_locks_only_rose() {
+  local label="$1" before="$2" after="$3"
+  if ! awk -F'|' -v label="$label" '
+      NR==FNR { was[$1]=$2; n++; next }
+      { if (!($1 in was)) { print "new claim row " $1; bad=1; next }
+        seen++
+        if ($2+0 < was[$1]+0) { print "lock counter of " $1 " fell from " was[$1] " to " $2; bad=1 }
+        else if ($2+0 > was[$1]+0) { rose++; print "lock counter of " $1 " rose from " was[$1] " to " $2 } }
+      END { if (n==0 || seen!=n) { print "claim rows before=" n+0 " still there=" seen+0; bad=1 }
+        print ">>> [claim-locks] " label ": rows=" n+0 " rose=" rose+0; exit bad+0 }' "$before" "$after"; then
+    echo "::error::${label}: claim rows changed in more than a rising lock counter" >&2
+    REFUSAL_FAILURES=$((REFUSAL_FAILURES + 1))
+    LAST_STATE_UNCHANGED=no
+  fi
+}
+
+# One refused move: the exact code, and the pool as it was. Prints nothing of its own; the output is in REFUSED_OUT.
+# refused <case> <code> <pool> <claims> <run_wrapper arguments...>
+REFUSED_OUT=""
+refused() {
+  local case_id="$1" code="$2" pool="$3" claims="$4" rc=0; shift 4
+  snapshot_pool_state "$pool" "${WORK_DIR}/ref-${case_id}.before" "$claims"
+  REFUSED_OUT="$(run_wrapper "$@" 2>&1)" || rc=$?
+  if [ "$rc" -eq 0 ] || ! grep -qF "(${code})" <<<"$REFUSED_OUT"; then
+    echo "::error::refusal ${case_id}: expected (${code}), got rc=${rc}" >&2; tail -n 30 <<<"$REFUSED_OUT" >&2; exit 1
+  fi
+  snapshot_pool_state "$pool" "${WORK_DIR}/ref-${case_id}.after" "$claims"
+  assert_pool_state_unchanged "refusal ${case_id}" "${WORK_DIR}/ref-${case_id}.before" "${WORK_DIR}/ref-${case_id}.after"
+  record_refusal "$case_id" "$code"
+}
+
+assert_pool_state_unchanged() {
+  local label="$1" before="$2" after="$3" case_id="${4:-}" code="${5:-}"
+  if ! diff -u "$before" "$after" >&2; then
+    echo "::error::${label}: observable state changed during refused command" >&2
+    REFUSAL_FAILURES=$((REFUSAL_FAILURES + 1))
+    LAST_STATE_UNCHANGED=no
+    if [ -n "$case_id" ]; then record_refusal "$case_id" "${code:-unknown}" "no"; fi
+    return 0
+  fi
+  echo ">>> [refusal-unchanged] ${label}: containers, image IDs, .env, pins, move state, and DB identical"
+  if [ -n "$case_id" ]; then record_refusal "$case_id" "${code:-unknown}" "yes"; fi
+}
+
+wait_pool_flow_seq() {
+  local pool="$1" want_seq="$2" cell ok
+  for cell in "${pool}-cell-1" "${pool}-cell-2"; do
+    ok=0
+    for _ in $(seq 1 90); do
+      if dc exec -T "$cell" curl --http2-prior-knowledge -sS --max-time 5 http://localhost:8080/internal/brain/v1/health \
+        | python3 -c 'import json,sys; f=json.load(sys.stdin)["flows"]; sys.exit(0 if f.get("seq",0)>=int(sys.argv[1]) and f.get("last_failure") is None else 1)' "$want_seq" 2>/dev/null; then
+        ok=1; break
+      fi
+      sleep 1
+    done
+    [ "$ok" -eq 1 ] || { echo "::error::${cell} did not load flow index ${want_seq}" >&2; exit 1; }
+  done
+}
+
+# Shared by the rehearsal parts.
+extract_timing() {
+  local pool="$1" action="$2" out="$3" line
+  line="$(grep -m1 -E "^>>> \[${pool}\] pool closed duration \(${action}\): [0-9]+s \(drain=[0-9]+s stop=[0-9]+s backup=[0-9]+s check=[0-9]+s db=[0-9]+s start_health=[0-9]+s stuck=[0-9]+s reopen=[0-9]+s\); the gateway holds requests up to 45s while closed unless waiter limits are reached$" <<<"$out" || true)"
+  [ -n "$line" ] || { echo "::error::missing per-phase closed duration line for ${pool} ${action}" >&2; exit 1; }
+  echo "$line"
+}
+total_of() { sed -nE 's/^>>> \[[^]]+\] pool closed duration \([^)]+\): ([0-9]+)s .*/\1/p' <<<"$1"; }
+
+# Publish one of the prepared flow lists and wait until both pools have loaded it.
+publish_flow_list() {
+  local seq="$1"
+  cp "${CELL_CONTRACT_STORE_DIR}/next/${seq}/${FLOWS_CHANNEL}/index.json" \
+    "${CELL_CONTRACT_STORE_DIR}/${FLOWS_CHANNEL}/index.json"
+  wait_pool_flow_seq desktop "$seq"
+  wait_pool_flow_seq saas "$seq"
+}
+
+# Time-limit parity check on restored 7b9904a: age UpdatedAt while stopped, restart 7b9904a,
+# verify tl_control_restore_run closes and all 5 protected runs stay Running.
+check_restored_desktop() {
+  dc stop -t 30 desktop-cell-1 desktop-cell-2 >/dev/null
+  age_time_limit_runs tl_control_restore_run tl_ret_control_restore_run
+  dc up -d --wait --wait-timeout 180 desktop-cell-1 desktop-cell-2 >/dev/null
+  verify_time_limit_sweep "after-restore-7b9904a" tl_control_restore_run tl_ret_control_restore_run
+  python3 tests/cell-upgrade/driver.py verify-reopened "$GATEWAY_URL" "$KEY_DIR" "$RUNS_JSON" after-restore "$SEED_STATE_JSON"
+}
+
+# Parts 2 and 3 run on their own machine: bring it to the state the parts before them leave
+# behind, with real moves only (nothing is written by hand).
+prepare_move_to_new() {
+  local pool="$1" op_id="$2" out
+  out="$(MOVE_POOL="$pool" run_wrapper "$op_id" upgrade "$NEW_TAG" 0 2>&1)"
+  grep -q "^POOL_MOVE_DONE action=upgrade pool=${pool} tag=${NEW_TAG}$" <<<"$out" \
+    || { echo "::error::preparation: ${pool} did not finish its move to ${NEW_TAG}" >&2; tail -n 25 <<<"$out" >&2; exit 1; }
+  check_resume_env "${pool}-cell-1" "true"
+  check_resume_env "${pool}-cell-2" "true"
+}
+
+if [ "$REHEARSAL_PART" = "all" ] || [ "$REHEARSAL_PART" = "part1" ]; then
+# 2b. Real-cell pre-move refusal checks (while desktop is open on OLD_TAG=27, no pin):
+#   - Refusal 1a: normal deploy (apply-pool-pins.sh) with newer engine image (29)
+#   - Refusal 3:  move script (invoke-pool-move.sh) with unlisted engine image (sha-b1be75c)
+#   - Refusal 4b: two cells of desktop on different images at start (extra container on NEW_IMAGE, sleep only, never touches DB)
+#   - Refusal C:  non-empty newly-startable flow list (engine28-notes enabled at seq=2)
+snapshot_pool_state desktop "${WORK_DIR}/ref-1a.before"
+cp "${WORK_DIR}/.env" "${WORK_DIR}/ref-1a-new.env"
+sed -i "s|^TAMMA_ELSA_DESKTOP_IMAGE=.*|TAMMA_ELSA_DESKTOP_IMAGE=${NEW_IMAGE}|" "${WORK_DIR}/ref-1a-new.env"
+rc=0; ref1a_out="$(COMPOSE_PROJECT="$PROJ" SAVED_ELSA_TAG_DESKTOP="$NEW_TAG" SAVED_ELSA_TAG_SAAS="$OLD_TAG" \
+  bash deploy/hetzner/apply-pool-pins.sh "${WORK_DIR}/.env" "${WORK_DIR}/ref-1a-new.env" "$STATE_DIR" \
+  "desktop-cell-1=desktop desktop-cell-2=desktop saas-cell-1=saas saas-cell-2=saas" 2>&1)" || rc=$?
+if [ "$rc" -ne 3 ] || ! grep -q "Engine change refused" <<<"$ref1a_out"; then
+  echo "::error::Refusal 1a (normal deploy newer image) was not refused (rc=${rc}): ${ref1a_out}" >&2; exit 1
+fi
+echo ">>> [refusal-1a] normal deploy newer image (27->29): rc=${rc} $(grep 'Engine change refused' <<<"$ref1a_out" | head -n1)"
+snapshot_pool_state desktop "${WORK_DIR}/ref-1a.after"
+assert_pool_state_unchanged "refusal-1a (normal deploy newer image)" "${WORK_DIR}/ref-1a.before" "${WORK_DIR}/ref-1a.after"
+record_refusal "1a" "engine_change_refused"
+
+# Self-check of assert_pool_state_unchanged: prove a harmless change to a state file is detected.
+printf '# self-check\n' > "${STATE_DIR}/pin-desktop.env"
+snapshot_pool_state desktop "${WORK_DIR}/ref-1a.mutated"
+rm -f "${STATE_DIR}/pin-desktop.env"
+if diff -q "${WORK_DIR}/ref-1a.before" "${WORK_DIR}/ref-1a.mutated" >/dev/null 2>&1; then
+  echo "::error::assert_pool_state_unchanged self-check did not detect pin file mutation" >&2; exit 1
+fi
+echo ">>> [self-check] assert_pool_state_unchanged detected state-file mutation"
+
+snapshot_pool_state desktop "${WORK_DIR}/ref-3.before"
+rc=0; ref3_out="$(run_wrapper "rehearsal-ref-3-unlisted" upgrade "sha-b1be75c" 0 2>&1)" || rc=$?
+if [ "$rc" -eq 0 ] || ! grep -q "not in .*/paused-runs.sh" <<<"$ref3_out"; then
+  echo "::error::Refusal 3 (unlisted sha-b1be75c) was not refused (rc=${rc}): ${ref3_out}" >&2; exit 1
+fi
+echo ">>> [refusal-3] unlisted engine image (sha-b1be75c): rc=${rc} $(grep 'paused-runs.sh' <<<"$ref3_out" | head -n1)"
+snapshot_pool_state desktop "${WORK_DIR}/ref-3.after"
+assert_pool_state_unchanged "refusal-3 (unlisted sha-b1be75c)" "${WORK_DIR}/ref-3.before" "${WORK_DIR}/ref-3.after"
+record_refusal "3" "unlisted_target_engine"
+
+# Refusal 4b (both variants: desktop-cell-2 and desktop-cell-1):
+# Use a Compose override so Compose itself owns the container carrying NEW_IMAGE with
+# `sleep 300` (no server running, never touches Postgres). Verify Compose lists exact 1
+# container with NEW_IMAGE, then require preflight_old_image_mismatch and unchanged state.
+for mixed_svc in desktop-cell-2 desktop-cell-1; do
+  mixed_case="4b_${mixed_svc#desktop-}"
+  mixed_case="${mixed_case//-/_}"
+  mixed_ov="${WORK_DIR}/mixed-${mixed_svc}.yml"
+  cat > "$mixed_ov" <<YML
+services:
+  ${mixed_svc}:
+    image: ${NEW_IMAGE}
+    entrypoint: ["/bin/sh", "-c", "sleep 300"]
+    command: []
+    healthcheck:
+      disable: true
+    restart: "no"
+YML
+  docker compose -p "$PROJ" \
+    -f "${WORK_DIR}/docker-compose.cells.yml" \
+    -f "${REPO_ROOT}/tests/cell-upgrade/compose.yml" \
+    -f "${REPO_ROOT}/tests/cell-contract/flow-store.yml" \
+    -f "$mixed_ov" \
+    --profile shared-stores \
+    up --pull never -d --no-deps --force-recreate "$mixed_svc" >/dev/null
+  mixed_cids="$(dc ps -a -q "$mixed_svc")"
+  mixed_cnt="$(printf '%s\n' "$mixed_cids" | grep -c . || true)"
+  mixed_img="$(docker inspect --format '{{.Image}}' "$mixed_cids")"
+  if [ "$mixed_cnt" -ne 1 ] || [ "$mixed_img" != "$new_img_id" ]; then
+    echo "::error::Refusal ${mixed_case}: expected 1 Compose container for ${mixed_svc} on ${NEW_IMAGE}, got count=${mixed_cnt} img=${mixed_img}" >&2
+    exit 1
+  fi
+  snapshot_pool_state desktop "${WORK_DIR}/ref-${mixed_case}.before"
+  rc=0; ref4b_out="$(run_wrapper "rehearsal-ref-${mixed_case}" upgrade "$NEW_TAG" 0 2>&1)" || rc=$?
+  snapshot_pool_state desktop "${WORK_DIR}/ref-${mixed_case}.after"
+  if [ "$rc" -eq 0 ] || ! grep -q "preflight_old_image_mismatch" <<<"$ref4b_out"; then
+    echo "::error::Refusal ${mixed_case} (mixed cell images at start) did not return preflight_old_image_mismatch (rc=${rc}): ${ref4b_out}" >&2
+    exit 1
+  fi
+  echo ">>> [refusal-${mixed_case}] mixed cell images at start (${mixed_svc} carries ${NEW_TAG} only, no server running): rc=${rc} $(grep '::error' <<<"$ref4b_out" | head -n1)"
+  assert_pool_state_unchanged "refusal-${mixed_case} (${mixed_svc} on ${NEW_TAG})" "${WORK_DIR}/ref-${mixed_case}.before" "${WORK_DIR}/ref-${mixed_case}.after"
+  record_refusal "$mixed_case" "preflight_old_image_mismatch"
+  dc up --pull never -d --no-deps --force-recreate --wait --wait-timeout 180 "$mixed_svc" >/dev/null
+  wait_pool_flow_seq desktop 1
+done
+
+# Observation only (no pass/fail): whether a container created outside Compose with
+# project/service/oneoff labels is listed by `docker compose ps`.
+non_compose_cid="$(docker run -d --name "${PROJ}-non-compose-obs" \
+  --label "com.docker.compose.project=${PROJ}" \
+  --label "com.docker.compose.service=desktop-cell-2" \
+  --label "com.docker.compose.oneoff=False" \
+  --entrypoint /bin/sh "$NEW_IMAGE" -c 'sleep 30')"
+obs_seen="no"
+if dc ps -a -q desktop-cell-2 | grep -q "^${non_compose_cid:0:12}"; then obs_seen="yes"; fi
+echo ">>> [observation] non-compose container with project/service labels visible to compose ps: ${obs_seen}"
+docker stop -t 2 "$non_compose_cid" >/dev/null 2>&1 || true
+docker rm -f "$non_compose_cid" >/dev/null 2>&1 || true
+
+# Refusal C (preflight): publish seq=2 with engine28-notes enabled on engine 27, verify preflight refuses,
+# then publish seq=3 with engine28-notes disabled again for the subsequent clean moves.
+cp "${CELL_CONTRACT_STORE_DIR}/next/2/${FLOWS_CHANNEL}/index.json" "${CELL_CONTRACT_STORE_DIR}/${FLOWS_CHANNEL}/index.json"
+wait_pool_flow_seq desktop 2
+snapshot_pool_state desktop "${WORK_DIR}/ref-c.before"
+rc=0; refc_out="$(run_wrapper "rehearsal-ref-c-startable" upgrade "$NEW_TAG" 0 2>&1)" || rc=$?
+if [ "$rc" -eq 0 ] || ! grep -q "newly_startable_flows" <<<"$refc_out" || ! grep -q "engine28-notes@1.0.0" <<<"$refc_out"; then
+  echo "::error::Refusal C (non-empty newly-startable list) was not refused (rc=${rc}): ${refc_out}" >&2; exit 1
+fi
+echo ">>> [refusal-c] non-empty newly-startable list: rc=${rc} $(grep 'newly startable flows' <<<"$refc_out" | head -n1)"
+snapshot_pool_state desktop "${WORK_DIR}/ref-c.after"
+assert_pool_state_unchanged "refusal-c (non-empty newly-startable)" "${WORK_DIR}/ref-c.before" "${WORK_DIR}/ref-c.after"
+record_refusal "start_list" "newly_startable_flows"
+cp "${CELL_CONTRACT_STORE_DIR}/next/3/${FLOWS_CHANNEL}/index.json" "${CELL_CONTRACT_STORE_DIR}/${FLOWS_CHANNEL}/index.json"
+wait_pool_flow_seq desktop 3
+wait_pool_flow_seq saas 3
+section_done "2b. pre-move refusals verified (normal deploy newer, unlisted sha-b1be75c, mixed cell images, non-empty startable list)"
+
 # 3. Point 6: Named unfinished-move restore drills (OLD -> NEW interrupted BEFORE reopening,
 #    then restore back to OLD with RESTORE_MOVE_ID matching that exact unfinished move):
 #    - missing/wrong RESTORE_MOVE_ID -> refused, DB untouched
@@ -645,18 +1270,24 @@ OP_PRE_REST="rehearsal-upg-pre-rest"
 OP_REST="rehearsal-rest-1"
 kill_pg_at "after_one_started" "$OP_PRE_REST" upgrade "$NEW_TAG"
 for bad_mid in "" "wrong-move-id"; do
-  rc=0; RESTORE_MOVE_ID="$bad_mid" run_wrapper "rehearsal-rest-bad" restore "" 0 >/dev/null 2>&1 || rc=$?
-  [ "$rc" -ne 0 ] || { echo "::error::restore with bad RESTORE_MOVE_ID='${bad_mid}' was not refused!" >&2; exit 1; }
+  snapshot_pool_state desktop "${WORK_DIR}/ref-5-bad.before"
+  rc=0; bad_rest_out="$(RESTORE_MOVE_ID="$bad_mid" run_wrapper "rehearsal-rest-bad" restore "" 0 2>&1)" || rc=$?
+  if [ -z "$bad_mid" ]; then want_rc=2; want_txt="pool_upgrade_restore_move_id is required for restore"
+  else want_rc=1; want_txt="(restore_move_id_mismatch)"; fi
+  if [ "$rc" -ne "$want_rc" ] || ! grep -qF "$want_txt" <<<"$bad_rest_out"; then
+    echo "::error::restore with bad RESTORE_MOVE_ID='${bad_mid}' was not refused for that reason (rc=${rc}): ${bad_rest_out}" >&2; exit 1
+  fi
+  echo ">>> [refusal-5-bad-id] RESTORE_MOVE_ID='${bad_mid}': rc=${rc} $(grep '::error' <<<"$bad_rest_out" | head -n1)"
+  snapshot_pool_state desktop "${WORK_DIR}/ref-5-bad.after"
+  assert_pool_state_unchanged "refusal-5 (wrong RESTORE_MOVE_ID=${bad_mid})" "${WORK_DIR}/ref-5-bad.before" "${WORK_DIR}/ref-5-bad.after"
+  if [ -z "$bad_mid" ]; then record_refusal "5_empty" "restore_move_id_required"; else record_refusal "5_wrong" "restore_move_id_mismatch"; fi
 done
 
 kill_pg_at "between_drop_and_create" "$OP_REST" restore "" RESTORE_MOVE_ID="$OP_PRE_REST"
 section_done "3a. restore kill #1 between_drop_and_create (named move_id=${OP_PRE_REST}): PGID & lock gone, SaaS OK"
 
 kill_pg_at "during_load" "$OP_REST" restore "" RESTORE_MOVE_ID="$OP_PRE_REST"
-rc=0; bad_upg="$(run_wrapper "rehearsal-upg-mid-restore" upgrade "$NEW_TAG" 0 2>&1)" || rc=$?
-if [ "$rc" -eq 0 ] || ! grep -q "db_unfinished" <<<"$bad_upg"; then
-  echo "::error::upgrade was allowed after interrupted pg_restore!" >&2; exit 1
-fi
+refused db_unfinished db_unfinished desktop outline "rehearsal-upg-mid-restore" upgrade "$NEW_TAG" 0
 section_done "3b. restore kill #2 during_load: PGID & lock gone, upgrade refused, SaaS OK"
 
 kill_pg_at "after_one_started" "$OP_REST" restore "" RESTORE_MOVE_ID="$OP_PRE_REST"
@@ -667,33 +1298,271 @@ m1="$(run_rehearsal_psql elsa-desktop-db -t -A -c 'SELECT v FROM _restore_marker
 [ "$m1" = "42" ] || { echo "::error::repeated restore after after_one_started dropped DB and lost marker!" >&2; exit 1; }
 section_done "3c. restore kills (after_one_started + after_pin): PHASE=db_done preserved marker row"
 
+# Addition A rehearsal check: publish seq=4 with local-notes switched off while flow-relay-desktop
+# returns 503 via its mounted switch file (container stays up and healthy, no docker pause/stop).
+# Restore must refuse (restore_flows_stale) and keep the pool closed; once unblocked, repeating
+# restore succeeds with seq>=4 and local-notes cannot be started.
+cp "${CELL_CONTRACT_STORE_DIR}/next/4/${FLOWS_CHANNEL}/index.json" \
+  "${CELL_CONTRACT_STORE_DIR}/${FLOWS_CHANNEL}/index.json"
+relay_desk_cid_before="$(dc ps -q flow-relay-desktop | head -n1)"
+[ -n "$relay_desk_cid_before" ] || { echo "::error::flow-relay-desktop container not running" >&2; exit 1; }
+: > "${CELL_CONTRACT_STORE_DIR}/.block-desktop"
+relay_probe() {
+  local svc="$1" path="$2"
+  # shellcheck disable=SC2016 # expanded by the shell in the container
+  dc exec -T "$svc" bash -c 'exec 3<>/dev/tcp/127.0.0.1/8080 && printf "GET %s HTTP/1.0\r\nHost: localhost\r\n\r\n" "$1" >&3 && head -n1 <&3' _ "$path" 2>/dev/null || true
+}
+h_before="$(relay_probe flow-relay-desktop /health)"
+s_before="$(relay_probe flow-relay-desktop "/v1/lite/flow-store/${FLOWS_CHANNEL}/index.json")"
+grep -q ' 200 ' <<<"$h_before" || { echo "::error::flow-relay-desktop /health not 200 while blocked: ${h_before}" >&2; exit 1; }
+grep -q ' 503 ' <<<"$s_before" || { echo "::error::flow-relay-desktop store request not 503 while blocked: ${s_before}" >&2; exit 1; }
+rc=0; blk_out="$(RESTORE_MOVE_ID="$OP_PRE_REST" run_wrapper "rehearsal-rest-blocked" restore "" 0 2>&1)" || rc=$?
+relay_desk_cid_after="$(dc ps -q flow-relay-desktop | head -n1)"
+relay_desk_health="$(docker inspect --format '{{if .State.Health}}{{.State.Health.Status}}{{else}}none{{end}}' "$relay_desk_cid_after" 2>/dev/null || true)"
+h_after="$(relay_probe flow-relay-desktop /health)"
+s_after="$(relay_probe flow-relay-desktop "/v1/lite/flow-store/${FLOWS_CHANNEL}/index.json")"
+rm -f "${CELL_CONTRACT_STORE_DIR}/.block-desktop"
+# The probe is not signed: a relay that serves the store again answers it with 401.
+s_unblocked="$(relay_probe flow-relay-desktop "/v1/lite/flow-store/${FLOWS_CHANNEL}/index.json")"
+if [ "$relay_desk_cid_after" != "$relay_desk_cid_before" ] || [ "$relay_desk_health" != "healthy" ] \
+   || ! grep -q ' 200 ' <<<"$h_after" || ! grep -q ' 503 ' <<<"$s_after" || ! grep -q ' 401 ' <<<"$s_unblocked"; then
+  echo "::error::flow-relay-desktop block check failed (cid_same=$([ "$relay_desk_cid_after" = "$relay_desk_cid_before" ] && echo yes || echo no) health=${relay_desk_health} h_after=${h_after} s_after=${s_after} s_unblocked=${s_unblocked})" >&2
+  exit 1
+fi
+if [ "$rc" -eq 0 ] || ! grep -q "restore_flows_stale" <<<"$blk_out"; then
+  echo "::error::restore with blocked flow store did not fail with restore_flows_stale (rc=${rc}): ${blk_out}" >&2; exit 1
+fi
+echo ">>> [refusal-5-blocked-store] restore with blocked flow store (cid unchanged, healthy, 503->unblocked): rc=${rc} $(grep 'restore_flows_stale' <<<"$blk_out" | head -n1)"
+# The pool must really be closed: both cells offline in the gateway, no answer for the app, not reopening.
+if grep -q '^PHASE=reopening' "${STATE_DIR}/move-desktop.env"; then
+  echo "::error::restore with blocked flow store began to reopen" >&2; exit 1
+fi
+assert_desktop_offline "refused restore"
+python3 tests/cell-upgrade/driver.py check-pool-offline "$GATEWAY_URL" "$KEY_DIR"
+record_refusal "5_blocked_store" "restore_flows_stale" "closed"
+
 kill_pg_at "after_one_registered" "$OP_REST" restore "" RESTORE_MOVE_ID="$OP_PRE_REST"
-rc=0; run_wrapper "rehearsal-reopen-refuse" reset_empty "$NEW_TAG" 0 >/dev/null 2>&1 || rc=$?
-[ "$rc" -ne 0 ] || { echo "::error::reset_empty was allowed once phase=reopening was set" >&2; exit 1; }
+snapshot_pool_state desktop "${WORK_DIR}/ref-5-reop.before"
+rc=0; reopen_out="$(run_wrapper "rehearsal-reopen-refuse" reset_empty "$NEW_TAG" 0 2>&1)" || rc=$?
+if [ "$rc" -eq 0 ] || ! grep -q "reopening_locked" <<<"$reopen_out"; then
+  echo "::error::reset_empty was not refused with reopening_locked once phase=reopening was set (rc=${rc}): ${reopen_out}" >&2; exit 1
+fi
+snapshot_pool_state desktop "${WORK_DIR}/ref-5-reop.after"
+assert_pool_state_unchanged "refusal-5 (reset while a restore reopens)" "${WORK_DIR}/ref-5-reop.before" "${WORK_DIR}/ref-5-reop.after"
+record_refusal "5_reopening" "reopening_locked"
 dc stop -t 10 desktop-cell-2 >/dev/null
 rest_out="$(RUN_ATTEMPT=2 RESTORE_MOVE_ID="$OP_PRE_REST" run_wrapper "$OP_REST" restore "" 0 2>&1)"
 grep -q "^POOL_MOVE_DONE action=restore pool=desktop tag=${OLD_TAG}$" <<<"$rest_out" \
   || { echo "::error::restore did not finish after after_one_registered kill" >&2; exit 1; }
+for cell in desktop-cell-1 desktop-cell-2; do
+  dc exec -T "$cell" curl --http2-prior-knowledge -sS --max-time 5 http://localhost:8080/internal/brain/v1/health \
+    | python3 -c 'import json,sys; f=json.load(sys.stdin)["flows"]; assert f["seq"]>=4 and f["last_failure"] is None and f["checked_at"]' \
+    || { echo "::error::${cell} did not report fresh seq>=4 after restore" >&2; exit 1; }
+done
+python3 - "$GATEWAY_URL" "$KEY_DIR" <<'PY'
+from pathlib import Path
+import sys
+sys.path.insert(0, "tests/cell-upgrade")
+import driver
+d = driver.build_clients(sys.argv[1], Path(sys.argv[2]))["desktop"]
+st, _, body = d.request("POST", "/v1/workflows/start", {
+    "workflow_id": "local-notes",
+    "issue": driver.make_issue("Disabled after restore check", []),
+    "protocol_version": "v2",
+}, caps=driver.CAP_BY_RUN_ID)
+if st != 409 or driver.err_code(body) != "WORKFLOW.NOT_AVAILABLE":
+    raise SystemExit(f"local-notes switched off after backup: expected 409 WORKFLOW.NOT_AVAILABLE, got HTTP {st} {body}")
+print(f">>> [restore-flows] disabled local-notes refused after restore (HTTP {st})")
+PY
 m2="$(run_rehearsal_psql elsa-desktop-db -t -A -c 'SELECT v FROM _restore_marker;')"
 [ "$m2" = "42" ] || { echo "::error::repeated restore after after_pin/after_one_registered wiped DB!" >&2; exit 1; }
 run_rehearsal_psql elsa-desktop-db -c 'DROP TABLE _restore_marker;' >/dev/null
 check_resume_env desktop-cell-1 ""
 check_resume_env desktop-cell-2 ""
-python3 tests/cell-upgrade/driver.py verify-reopened "$GATEWAY_URL" "$KEY_DIR" "$RUNS_JSON" after-restore "$SEED_STATE_JSON"
+check_restored_desktop
 python3 tests/cell-upgrade/driver.py check-saas      "$GATEWAY_URL" "$KEY_DIR" "$RUNS_JSON"
 
 # Point 6: finished move (done-desktop.env only) AND preflight failure followed by restore MUST be refused!
+snapshot_pool_state desktop "${WORK_DIR}/ref-5-fin.before"
 rc=0; fin_rest="$(RESTORE_MOVE_ID="$OP_PRE_REST" run_wrapper "rehearsal-rest-finished" restore "" 0 2>&1)" || rc=$?
 if [ "$rc" -eq 0 ] || ! grep -q "restore_no_unfinished_move" <<<"$fin_rest"; then
   echo "::error::restore on finished move was not refused!" >&2; exit 1
 fi
-rc=0; run_wrapper "rehearsal-preflight-fail" upgrade "$NEW_TAG" 0 MIN_FREE_MIB=999999999 >/dev/null 2>&1 || rc=$?
-[ "$rc" -ne 0 ] || { echo "::error::preflight low-disk upgrade unexpectedly succeeded!" >&2; exit 1; }
-rc=0; pf_rest="$(RESTORE_MOVE_ID="$OP_PRE_REST" run_wrapper "rehearsal-rest-after-pf" restore "" 0 2>&1)" || rc=$?
-if [ "$rc" -eq 0 ] || ! grep -q "restore_no_unfinished_move" <<<"$pf_rest"; then
-  echo "::error::restore after preflight failure was not refused!" >&2; exit 1
-fi
+snapshot_pool_state desktop "${WORK_DIR}/ref-5-fin.after"
+assert_pool_state_unchanged "refusal-5 (restore after pool opened)" "${WORK_DIR}/ref-5-fin.before" "${WORK_DIR}/ref-5-fin.after"
+record_refusal "5_post_open" "restore_no_unfinished_move"
+refused low_disk preflight_disk desktop full "rehearsal-preflight-fail" upgrade "$NEW_TAG" 0 MIN_FREE_MIB=999999999
+RESTORE_MOVE_ID="$OP_PRE_REST" refused 5_after_low_disk restore_no_unfinished_move desktop full "rehearsal-rest-after-pf" restore "" 0
 section_done "3d. restore finished on real backup (${OLD_TAG}), saved runs advanced, finished & preflight-fail restores refused"
+
+# 3e. Real-cell unreadable post-move manifest: block ONLY /internal/brain/v1/manifest on desktop-cell-1
+#     after move-desktop.env is written (cell itself stays healthy on /health) -> move refuses with
+#     post_move_manifest_unreadable, prints single restore step to stdout & GITHUB_STEP_SUMMARY,
+#     pool stays closed (503 CELL.UNAVAILABLE) -> run the exact printed step -> old image live,
+#     pre-move run still visible and answerable, pool open.
+unread_run_id="$(python3 - "$GATEWAY_URL" "$KEY_DIR" <<'PY'
+from pathlib import Path
+import sys
+sys.path.insert(0, "tests/cell-upgrade")
+import driver
+d = driver.build_clients(sys.argv[1], Path(sys.argv[2]))["desktop"]
+st, _, body = d.request("POST", "/v1/workflows/start", {
+    "workflow_id": "hold-notes",
+    "issue": driver.make_issue("Unreadable manifest pre-move run", []),
+    "protocol_version": "v2",
+}, caps=driver.CAP_BY_RUN_ID)
+if st != 200 or not body.get("run_id"):
+    raise SystemExit(f"failed to start pre-move run for 3e: HTTP {st} {body}")
+print(body["run_id"])
+PY
+)"
+OP_UNREAD="rehearsal-upg-unread-manifest"
+unread_sum="${WORK_DIR}/unread-summary.md"
+unread_hits="${WORK_DIR}/unread-manifest.hits"
+rm -f "$unread_sum" "$unread_hits"
+: > "$unread_sum"
+rc=0; unread_out="$(PATH="${BARRIER_BIN}:${PATH}" \
+  GITHUB_STEP_SUMMARY="$unread_sum" \
+  REHEARSAL_BLOCK_MANIFEST_SVC="desktop-cell-1" \
+  REHEARSAL_BLOCK_MANIFEST_AFTER_FILE="${STATE_DIR}/move-desktop.env" \
+  REHEARSAL_BLOCK_MANIFEST_HITS="$unread_hits" \
+  run_wrapper "$OP_UNREAD" upgrade "$NEW_TAG" 0 2>&1)" || rc=$?
+hit_cnt=0
+if [ -f "$unread_hits" ]; then hit_cnt="$(wc -l < "$unread_hits" | tr -d ' ')"; fi
+if [ "$hit_cnt" -lt 2 ]; then
+  echo "::error::3e: manifest block did not intercept post-move reads (hits=${hit_cnt}, rc=${rc})" >&2; exit 1
+fi
+if [ "$rc" -eq 0 ] || ! grep -q "post_move_manifest_unreadable" <<<"$unread_out" \
+   || ! grep -q "desktop-cell-1" <<<"$unread_out" || ! grep -q "nothing was lost" <<<"$unread_out" \
+   || ! grep -q "within 120s" <<<"$unread_out"; then
+  echo "::error::3e: unreadable post-move manifest did not return post_move_manifest_unreadable (rc=${rc}): ${unread_out}" >&2; exit 1
+fi
+if ! grep -q "post_move_manifest_unreadable" "$unread_sum" \
+   || ! grep -q "pool_upgrade_restore_move_id=${OP_UNREAD}" "$unread_sum" \
+   || ! grep -q "restores saved tag ${OLD_TAG}" "$unread_sum" \
+   || grep -qF "$ADMIN_TOK" "$unread_sum"; then
+  echo "::error::3e: GITHUB_STEP_SUMMARY missing expected text or leaked secret: $(cat "$unread_sum")" >&2; exit 1
+fi
+# Pool must be closed (503 CELL.UNAVAILABLE)
+python3 - "$GATEWAY_URL" "$KEY_DIR" <<'PY'
+from pathlib import Path
+import sys
+sys.path.insert(0, "tests/cell-upgrade")
+import driver
+d = driver.build_clients(sys.argv[1], Path(sys.argv[2]))["desktop"]
+st, _, body = d.request("POST", "/v1/workflows/active", {}, caps=driver.CAP_BY_RUN_ID,
+                        timeout=driver.CLOSED_POOL_REQUEST_TIMEOUT)
+if st != 503 or body.get("code") != "CELL.UNAVAILABLE":
+    raise SystemExit(f"3e: expected 503 CELL.UNAVAILABLE while pool closed, got HTTP {st} {body}")
+PY
+# Parse and execute the exact printed restore step from the summary
+parsed_act="$(sed -nE 's/.*pool_upgrade_action=([a-z_]+).*/\1/p' "$unread_sum" | head -n1)"
+parsed_pool="$(sed -nE 's/.*pool_upgrade_pool=([a-z]+).*/\1/p' "$unread_sum" | head -n1)"
+parsed_mid="$(sed -nE 's/.*pool_upgrade_restore_move_id=([A-Za-z0-9._-]+).*/\1/p' "$unread_sum" | head -n1)"
+if [ "$parsed_act" != "restore" ] || [ "$parsed_pool" != "desktop" ] || [ "$parsed_mid" != "$OP_UNREAD" ]; then
+  echo "::error::3e: could not parse exact next step from summary (act=${parsed_act} pool=${parsed_pool} mid=${parsed_mid})" >&2; exit 1
+fi
+unread_rest_out="$(MOVE_POOL="$parsed_pool" RESTORE_MOVE_ID="$parsed_mid" run_wrapper "rehearsal-rest-unread" "$parsed_act" "" 0 2>&1)"
+grep -q "^POOL_MOVE_DONE action=restore pool=desktop tag=${OLD_TAG}$" <<<"$unread_rest_out" \
+  || { echo "::error::3e: printed restore step did not finish cleanly: ${unread_rest_out}" >&2; exit 1; }
+for cell in desktop-cell-1 desktop-cell-2; do
+  img_now="$(dc ps --format '{{.Image}}' "$cell" | head -n1)"
+  [ "$img_now" = "${IMAGE_REPO}:${OLD_TAG}" ] \
+    || { echo "::error::3e: ${cell} image after restore is ${img_now}, expected ${IMAGE_REPO}:${OLD_TAG}" >&2; exit 1; }
+done
+python3 - "$GATEWAY_URL" "$KEY_DIR" "$unread_run_id" <<'PY'
+from pathlib import Path
+import sys
+sys.path.insert(0, "tests/cell-upgrade")
+import driver
+d = driver.build_clients(sys.argv[1], Path(sys.argv[2]))["desktop"]
+rid = sys.argv[3]
+st, _, act = d.request("POST", "/v1/workflows/active", {}, caps=driver.CAP_BY_RUN_ID, retries=5)
+if st != 200 or not any(r.get("run_id") == rid for r in (act.get("runs") or [])):
+    raise SystemExit(f"3e: pre-move run {rid} not visible in /active after restore: HTTP {st} {act}")
+st2, _, cont = d.request("POST", "/v1/workflows/continue", {"run_id": rid}, caps=driver.CAP_BY_RUN_ID, retries=5)
+token = (cont.get("next") or {}).get("run_token")
+if st2 != 200 or not token:
+    raise SystemExit(f"3e: pre-move run {rid} not answerable via /continue after restore: HTTP {st2} {cont.get('code')} {cont.get('outcome')}")
+st3, _, can = d.request("POST", "/v1/workflows/cancel", {"run_token": token}, caps=driver.CAP_BY_RUN_ID, retries=5)
+if st3 != 200:
+    raise SystemExit(f"3e: pre-move run {rid} cancel cleanup failed: HTTP {st3} {can}")
+print(f">>> [3e-unread-manifest] restore from printed step succeeded; pre-move run {rid[:12]} visible, answerable, and cleaned up")
+PY
+section_done "3e_unread. unreadable post-move manifest (hits=${hit_cnt}): post_move_manifest_unreadable + summary + printed restore step -> old image live & run intact"
+
+# Refusal 4a: one cell started again during the move (after compose stop, while backup runs).
+# upgrade-cell-pool.sh must detect it at the second assert_pool_stopped (still_running) before
+# starting any engine-29 container, and return cleanly to engine 27.
+snapshot_pool_state desktop "${WORK_DIR}/ref-4a.before" stored
+ref4a_log="${WORK_DIR}/ref-4a.log"
+ref4a_held="${WORK_DIR}/ref-4a.held"
+ref4a_go="${WORK_DIR}/ref-4a.go"
+rm -f "$ref4a_log" "$ref4a_held" "$ref4a_go"
+# The move's backup is held until the restarted cell really runs, so the check after it must see it.
+run_wrapper "rehearsal-ref-4a-running" upgrade "$NEW_TAG" 0 \
+  PATH="${BARRIER_BIN}:${PATH}" \
+  REHEARSAL_HOLD_KIND="backup_dump" \
+  REHEARSAL_HOLD_IF_FILE="${STATE_DIR}/move-desktop.env" \
+  REHEARSAL_HOLD_STARTED="$ref4a_held" \
+  REHEARSAL_HOLD_RELEASE="$ref4a_go" \
+  >"$ref4a_log" 2>&1 &
+ref4a_pid=$!
+restarted_4a=0
+for _ in $(seq 1 900); do
+  if [ -f "$ref4a_held" ]; then
+    dc start desktop-cell-1 >/dev/null 2>&1 || true
+    if [ "$(docker inspect --format '{{.State.Running}}' "$(dc ps -aq desktop-cell-1 | head -n1)")" = "true" ]; then restarted_4a=1; fi
+    break
+  fi
+  kill -0 "$ref4a_pid" 2>/dev/null || break
+  sleep 0.2
+done
+: > "$ref4a_go"
+ref4a_rc=0; wait "$ref4a_pid" || ref4a_rc=$?
+if [ "$restarted_4a" -ne 1 ] || [ "$ref4a_rc" -eq 0 ] || ! grep -q "still_running" "$ref4a_log"; then
+  echo "::error::Refusal 4a (cell restarted during move) did not refuse with still_running (restarted=${restarted_4a} rc=${ref4a_rc})" >&2
+  tail -n 30 "$ref4a_log" >&2 || true
+  exit 1
+fi
+if grep -q "Starting desktop-cell-1 and desktop-cell-2 together" "$ref4a_log"; then
+  echo "::error::Refusal 4a: new cells were started while an old cell was still running" >&2
+  exit 1
+fi
+for cell in desktop-cell-1 desktop-cell-2; do
+  cid_4a="$(dc ps -q "$cell" | head -n1)"
+  img_4a="$(docker inspect --format '{{.Image}}' "$cid_4a")"
+  [ "$img_4a" = "$old_img_id" ] || { echo "::error::Refusal 4a: ${cell} image changed from old_img_id" >&2; exit 1; }
+done
+snapshot_pool_state desktop "${WORK_DIR}/ref-4a.after" stored
+assert_pool_state_unchanged "refusal-4a (cell restarted during move)" "${WORK_DIR}/ref-4a.before" "${WORK_DIR}/ref-4a.after"
+assert_claim_locks_only_rose "refusal-4a" "${WORK_DIR}/ref-4a.before.locks" "${WORK_DIR}/ref-4a.after.locks"
+record_refusal "4a" "still_running"
+echo ">>> [refusal-4a] cell restarted during move: rc=${ref4a_rc} $(grep 'still_running\|is still running' "$ref4a_log" | head -n1)"
+section_done "3d1. Refusal 4a (cell restarted during move refused before new cells start; back on OLD image)"
+
+# C-4 rehearsal check: plant a flow version (engine28-notes, requires >=28) that only the new
+# engine can load, enabled AFTER preflight (while the pool is closed at after_stop) so the
+# forecast could not see it. Resuming the upgrade MUST refuse (post_move_flows_changed) and
+# keep the pool CLOSED; the printed step (publish a corrected, higher list, then restore) brings the pool back.
+kill_pg_at "after_stop" "rehearsal-c4-planted" upgrade "$NEW_TAG"
+: > "${CELL_CONTRACT_STORE_DIR}/.block-saas"
+cp "${CELL_CONTRACT_STORE_DIR}/next/5/${FLOWS_CHANNEL}/index.json" \
+  "${CELL_CONTRACT_STORE_DIR}/${FLOWS_CHANNEL}/index.json"
+rc=0; c4_out="$(run_wrapper "rehearsal-c4-planted" upgrade "$NEW_TAG" 0 2>&1)" || rc=$?
+cp "${CELL_CONTRACT_STORE_DIR}/next/6/${FLOWS_CHANNEL}/index.json" \
+  "${CELL_CONTRACT_STORE_DIR}/${FLOWS_CHANNEL}/index.json"
+rm -f "${CELL_CONTRACT_STORE_DIR}/.block-saas"
+if [ "$rc" -eq 0 ] || ! grep -q "post_move_flows_changed" <<<"$c4_out"; then
+  echo "::error::C-4 planted newly-startable version was not refused by post-move check (rc=${rc})" >&2; exit 1
+fi
+grep -q '^- Next step: publish a flow list with a higher number .*pool_upgrade_action=restore, .*pool_upgrade_restore_move_id=rehearsal-c4-planted$' <<<"$c4_out" \
+  || { echo "::error::C-4 planted flow: the printed step does not name the corrected list and the restore" >&2; exit 1; }
+assert_desktop_offline "refused planted flow"
+c4_rest="$(RESTORE_MOVE_ID="rehearsal-c4-planted" run_wrapper "rehearsal-c4-restore" restore "" 0 2>&1)"
+grep -q "^POOL_MOVE_DONE action=restore pool=desktop tag=${OLD_TAG}$" <<<"$c4_rest" \
+  || { echo "::error::C-4 cleanup restore did not finish" >&2; exit 1; }
+section_done "3d2. C-4 planted newly-startable version kept pool closed; restore succeeded"
 
 # 3e. Go-back drill (OLD -> NEW): Desktop runs OLD_IMAGE, starts moving to NEW_TAG,
 #     fails with unclean_stop before any new cell starts, and proves by image ID that
@@ -711,16 +1580,8 @@ if [ "$rc" -eq 0 ] || ! grep -q "unclean_stop" <<<"$unc_out"; then
   tail -n 25 <<<"$unc_out" >&2
   exit 1
 fi
-extract_timing() {
-  local pool="$1" action="$2" out="$3" line
-  line="$(grep -m1 -E "^>>> \[${pool}\] pool closed duration \(${action}\): [0-9]+s \(drain=[0-9]+s stop=[0-9]+s backup=[0-9]+s check=[0-9]+s db=[0-9]+s start_health=[0-9]+s stuck=[0-9]+s reopen=[0-9]+s\); the gateway holds requests up to 45s while closed unless waiter limits are reached$" <<<"$out" || true)"
-  [ -n "$line" ] || { echo "::error::missing per-phase closed duration line for ${pool} ${action}" >&2; exit 1; }
-  echo "$line"
-}
-total_of() { sed -nE 's/^>>> \[[^]]+\] pool closed duration \([^)]+\): ([0-9]+)s .*/\1/p' <<<"$1"; }
-
 assert_went_back "unclean stop (OLD->NEW)" "$unc_out" "$old_img_id"
-section_done "3e. OLD->NEW failure before new cells start went back to OLD image (verified by image ID)"
+section_done "3e_unclean. OLD->NEW failure before new cells start went back to OLD image (verified by image ID)"
 
 # 3f. Production move order (SaaS first, then Desktop):
 #     clean SaaS OLD->NEW move -> read back (gateway + full-table clone verification) ->
@@ -732,6 +1593,7 @@ saas_first_line="$(extract_timing saas upgrade "$saas_first_out")"
 echo "$saas_first_line"
 check_resume_env saas-cell-1 "true"
 check_resume_env saas-cell-2 "true"
+check_lock_pool_size after saas-cell-1 saas-cell-2
 python3 tests/cell-upgrade/driver.py check-saas "$GATEWAY_URL" "$KEY_DIR" "$RUNS_JSON"
 python3 tests/cell-upgrade/seed.py verify-after-move saas "$PROJ" "$WORK_DIR" "$REPO_ROOT" "$GATEWAY_URL" "$KEY_DIR" "$RUNS_JSON" "$SEED_STATE_JSON"
 
@@ -746,7 +1608,25 @@ grep -q "^TAMMA_ELSA_DESKTOP_IMAGE=${OLD_IMAGE}$" "${WORK_DIR}/saas-pin-old-gh.e
   || { echo "::error::normal deploy changed Desktop image while only SaaS had moved" >&2; exit 1; }
 [ -f "${STATE_DIR}/pin-saas.env" ] || { echo "::error::SaaS pin cleared prematurely while saved var was old" >&2; exit 1; }
 section_done "3f. SaaS-first move (OLD->NEW), read back, and normal deploy with SaaS pin"
+fi
 
+if [ "$REHEARSAL_PART" = "all" ] || [ "$REHEARSAL_PART" = "part2" ]; then
+if [ "$REHEARSAL_PART" = "part2" ]; then
+  snapshot_pool_state desktop "${WORK_DIR}/ref-1a.before"
+  # State part 1 leaves: flow list 6 (the same flows as list 4), one earlier Desktop move that was restored (its real
+  # backup is still there) with the restored runs checked and finished, and SaaS on NEW with its pin.
+  publish_flow_list 6
+  OP_PRE_REST="rehearsal-upg-pre-rest"
+  kill_pg_at "after_one_started" "$OP_PRE_REST" upgrade "$NEW_TAG"
+  prep_rest="$(RESTORE_MOVE_ID="$OP_PRE_REST" run_wrapper "rehearsal-rest-1" restore "" 0 2>&1)"
+  grep -q "^POOL_MOVE_DONE action=restore pool=desktop tag=${OLD_TAG}$" <<<"$prep_rest" \
+    || { echo "::error::preparation: Desktop restore did not finish" >&2; tail -n 25 <<<"$prep_rest" >&2; exit 1; }
+  check_resume_env desktop-cell-1 ""
+  check_resume_env desktop-cell-2 ""
+  check_restored_desktop
+  prepare_move_to_new saas "rehearsal-saas-first-upg"
+  section_done "prepared part 2: earlier Desktop move restored from its real backup, SaaS on ${NEW_TAG}"
+fi
 # 4. Full upgrade kill drills (OLD -> NEW) + Point 7 overdue timer + Point 8 finished-run cell read:
 #    Use a generous rehearsal-only deadline (default 135s) covering 3 kill drills, 2x 10s drain,
 #    and up to a 60s container stop on a slow runner so the deadline stays strictly after stop.
@@ -782,7 +1662,7 @@ SELECT COUNT(DISTINCT w."Id") || '|' || COALESCE(MIN(w."Status"), '') || '|' ||
        COUNT(b."Id") FILTER (WHERE b."Name" = 'Elsa.Delay')
 FROM "Elsa"."WorkflowInstances" w
 LEFT JOIN "Elsa"."Bookmarks" b ON b."WorkflowInstanceId" = w."Id"
-WHERE w."CorrelationId" = :'run_id';
+WHERE w."CorrelationId" = :'run_id' AND w."ParentWorkflowInstanceId" IS NULL;
 SQL
 )"
   [ "$row" = "1|Running|NULL|1" ] \
@@ -796,17 +1676,64 @@ python3 tests/cell-upgrade/driver.py check-closed-pool "$GATEWAY_URL" "$KEY_DIR"
 # Wait relative to the stored deadline until strictly past expires_at_ms while both old cells stay stopped.
 python3 -c 'import sys,time; rem=(int(sys.argv[1])+2000-int(time.time()*1000))/1000.0; rem>0 and time.sleep(rem)' "$timer_exp_ms"
 check_timer_stopped_db "after-deadline-still-stopped"
+# Assert no old cell sessions remain before starting the first new cell, and age time-limit
+# parity runs while desktop cells are stopped so the target's startup sweep checks them.
+assert_no_cell_sessions desktop "after-stop-before-${NEW_TAG}"
+age_time_limit_runs tl_control_move_run tl_ret_control_move_run
 cp "${WORK_DIR}/.env" "${WORK_DIR}/incoming.env"
 sed -i "s|^TAMMA_ELSA_DESKTOP_IMAGE=.*|TAMMA_ELSA_DESKTOP_IMAGE=${NEW_IMAGE}|" "${WORK_DIR}/incoming.env"
-filt_err="$(COMPOSE_PROJECT="$PROJ" bash deploy/hetzner/apply-pool-pins.sh "${WORK_DIR}/.env" "${WORK_DIR}/incoming.env" "$STATE_DIR" \
-  "desktop-cell-1=desktop desktop-cell-2=desktop saas-cell-1=saas saas-cell-2=saas" 2>&1 >/dev/null || true)"
-grep -q "unfinished whole-pool move" <<<"$filt_err" || { echo "::error::normal deploy did not skip unfinished move" >&2; exit 1; }
+filt_out="$(COMPOSE_PROJECT="$PROJ" bash deploy/hetzner/apply-pool-pins.sh "${WORK_DIR}/.env" "${WORK_DIR}/incoming.env" "$STATE_DIR" \
+  "desktop-cell-1=desktop desktop-cell-2=desktop saas-cell-1=saas saas-cell-2=saas" 2>"${WORK_DIR}/filt.err")" \
+  || { echo "::error::normal deploy's pin step failed during an unfinished move: $(cat "${WORK_DIR}/filt.err")" >&2; exit 1; }
+if [ "$filt_out" != "saas-cell-1=saas saas-cell-2=saas" ] || ! grep -q "unfinished whole-pool move" "${WORK_DIR}/filt.err"; then
+  echo "::error::normal deploy did not skip exactly the pool with the unfinished move (cells: ${filt_out}): $(cat "${WORK_DIR}/filt.err")" >&2; exit 1
+fi
 section_done "4b. upgrade kill #2 during_stop: both old cells stopped, timer verified before & after deadline while stopped, 6-endpoint 503"
 
 # Note (Point 7): once the first new cell starts here, Elsa's startup scheduler MAY fire the
 # overdue DelayFor timer before the gateway opens; the guarantee is one firing after stop_confirmed_ms.
 kill_pg_at "after_one_started" "$OP_UPG" upgrade "$NEW_TAG" RUN_ATTEMPT=2
-section_done "4c. upgrade kill #3 after_one_started (attempt 2 continuation, half-started pool): PGID & lock gone, SaaS OK"
+sample_db_conns desktop "during-move-half-started"
+# Refusal 2a: lower-engine upgrades BEFORE the pool is opened (after engine 29 started):
+#   - 2a_old:    to OLD_TAG (7b9904a) -> exact code upgrade_to_old_image
+#   - 2a_engine: to another lower approved engine (sha-6ddd6c0 = engine 25) -> exact code downgrade_engine_refused
+snapshot_pool_state desktop "${WORK_DIR}/ref-2a.before"
+rc=0; ref2a_out="$(run_wrapper "rehearsal-ref-2a-down" upgrade "$OLD_TAG" 0 2>&1)" || rc=$?
+if [ "$rc" -eq 0 ] || ! grep -q "upgrade_to_old_image" <<<"$ref2a_out"; then
+  echo "::error::Refusal 2a (lower engine OLD_TAG before open) did not return upgrade_to_old_image (rc=${rc}): ${ref2a_out}" >&2; exit 1
+fi
+echo ">>> [refusal-2a-old] lower engine OLD_TAG before pool opened (29->27): rc=${rc} $(grep '::error' <<<"$ref2a_out" | head -n1)"
+snapshot_pool_state desktop "${WORK_DIR}/ref-2a.after"
+assert_pool_state_unchanged "refusal-2a-old (OLD_TAG before open)" "${WORK_DIR}/ref-2a.before" "${WORK_DIR}/ref-2a.after"
+record_refusal "2a_old" "upgrade_to_old_image"
+
+docker tag "$NEW2_IMAGE" "${IMAGE_REPO}:sha-6ddd6c0"
+snapshot_pool_state desktop "${WORK_DIR}/ref-2a-eng.before"
+rc=0; ref2ae_out="$(run_wrapper "rehearsal-ref-2a-eng25" upgrade "sha-6ddd6c0" 0 2>&1)" || rc=$?
+docker rmi "${IMAGE_REPO}:sha-6ddd6c0" >/dev/null 2>&1 || true
+if [ "$rc" -eq 0 ] || ! grep -q "downgrade_engine_refused" <<<"$ref2ae_out"; then
+  echo "::error::Refusal 2a_engine (engine 25 before open) did not return downgrade_engine_refused (rc=${rc}): ${ref2ae_out}" >&2; exit 1
+fi
+echo ">>> [refusal-2a-engine] lower engine 25 before pool opened (29->25): rc=${rc} $(grep '::error' <<<"$ref2ae_out" | head -n1)"
+snapshot_pool_state desktop "${WORK_DIR}/ref-2a-eng.after"
+assert_pool_state_unchanged "refusal-2a-engine (engine 25 before open)" "${WORK_DIR}/ref-2a-eng.before" "${WORK_DIR}/ref-2a-eng.after"
+record_refusal "2a_engine" "downgrade_engine_refused"
+
+# Refusal 5 (another move's real backup ID): take the newest Desktop backup that is not this move's.
+other_backup="$(find "$STATE_DIR" -maxdepth 1 -name 'elsa-desktop-*.pgdump.gz' ! -name "elsa-desktop-${OP_UPG}.pgdump.gz" -printf '%T@ %f\n' | sort -rn | head -n1 | cut -d' ' -f2-)"
+[ -n "$other_backup" ] || { echo "::error::no backup of an earlier Desktop move to try" >&2; exit 1; }
+other_move_id="${other_backup#elsa-desktop-}"
+other_move_id="${other_move_id%.pgdump.gz}"
+snapshot_pool_state desktop "${WORK_DIR}/ref-5-other.before"
+rc=0; ref5o_out="$(RESTORE_MOVE_ID="$other_move_id" run_wrapper "rehearsal-ref-5-other-mid" restore "" 0 2>&1)" || rc=$?
+if [ "$rc" -eq 0 ] || ! grep -q "restore_move_id_mismatch" <<<"$ref5o_out"; then
+  echo "::error::Refusal 5 (another move's backup ID) was not refused (rc=${rc}): ${ref5o_out}" >&2; exit 1
+fi
+echo ">>> [refusal-5-other-move] restore with earlier move ID (${other_move_id}): rc=${rc} $(grep '::error' <<<"$ref5o_out" | head -n1)"
+snapshot_pool_state desktop "${WORK_DIR}/ref-5-other.after"
+assert_pool_state_unchanged "refusal-5 (another move's backup ID)" "${WORK_DIR}/ref-5-other.before" "${WORK_DIR}/ref-5-other.after"
+record_refusal "5_other_move" "restore_move_id_mismatch"
+section_done "4c. upgrade kill #3 after_one_started (attempt 2 continuation, half-started pool) + Refusal 2a & 5: PGID & lock gone, SaaS OK"
 
 kill_pg_at "after_pin" "$OP_UPG" upgrade "$NEW_TAG"
 [ -f "${STATE_DIR}/pin-desktop.env" ] || { echo "::error::pin file missing at after_pin" >&2; exit 1; }
@@ -814,15 +1741,26 @@ section_done "4d. upgrade kill #4 after_pin: PGID & lock gone, pin present, SaaS
 
 kill_pg_at "after_one_registered" "$OP_UPG" upgrade "$NEW_TAG"
 # Point 6: restore once PHASE=reopening has begun MUST be refused (even with matching RESTORE_MOVE_ID)!
+snapshot_pool_state desktop "${WORK_DIR}/ref-5-uprop.before"
 rc=0; reop_rest="$(RESTORE_MOVE_ID="$OP_UPG" run_wrapper "rehearsal-rest-reopening" restore "" 0 2>&1)" || rc=$?
 if [ "$rc" -eq 0 ] || ! grep -q "reopening_locked" <<<"$reop_rest"; then
   echo "::error::restore during PHASE=reopening was not refused!" >&2; exit 1
 fi
+snapshot_pool_state desktop "${WORK_DIR}/ref-5-uprop.after"
+assert_pool_state_unchanged "refusal-5 (restore while an upgrade reopens)" "${WORK_DIR}/ref-5-uprop.before" "${WORK_DIR}/ref-5-uprop.after"
+record_refusal "5_upgrade_reopening" "reopening_locked"
 # Round 6 Point 2: desktop killed after 1 cell registered -> saas MUST refuse!
+snapshot_pool_state desktop "${WORK_DIR}/ref-other-unf.desktop.before"
+snapshot_pool_state saas "${WORK_DIR}/ref-other-unf.saas.before"
 rc=0; saas_early="$(MOVE_POOL=saas run_wrapper "rehearsal-saas-early" upgrade "$NEW_TAG" 0 2>&1)" || rc=$?
-if [ "$rc" -eq 0 ] || ! grep -q "was not closed" <<<"$saas_early"; then
-  echo "::error::saas move started while desktop was unfinished (1 cell registered)!" >&2; exit 1
+if [ "$rc" -eq 0 ] || ! grep -q "(other_pool_unfinished)" <<<"$saas_early"; then
+  echo "::error::saas move was not refused with other_pool_unfinished while desktop was unfinished (1 cell registered)!" >&2; exit 1
 fi
+snapshot_pool_state desktop "${WORK_DIR}/ref-other-unf.desktop.after"
+snapshot_pool_state saas "${WORK_DIR}/ref-other-unf.saas.after"
+assert_pool_state_unchanged "other pool unfinished (desktop)" "${WORK_DIR}/ref-other-unf.desktop.before" "${WORK_DIR}/ref-other-unf.desktop.after"
+assert_pool_state_unchanged "other pool unfinished (saas)" "${WORK_DIR}/ref-other-unf.saas.before" "${WORK_DIR}/ref-other-unf.saas.after"
+record_refusal "other_unfinished" "other_pool_unfinished"
 section_done "4d2. kill after_one_registered on desktop: restore refused (reopening_locked) & saas refused"
 
 kill_pg_at "before_final_line" "$OP_UPG" upgrade "$NEW_TAG"
@@ -845,6 +1783,7 @@ check_resume_env desktop-cell-1 "true"
 check_resume_env desktop-cell-2 "true"
 check_resume_env saas-cell-1    "true"
 check_resume_env saas-cell-2    "true"
+check_lock_pool_size after desktop-cell-1 desktop-cell-2
 
 # Point 7 (part 2): read /v1/workflows/events FIRST (WITHOUT /continue!) and verify DB state.
 python3 tests/cell-upgrade/driver.py verify-timer "$GATEWAY_URL" "$KEY_DIR" "$RUNS_JSON" "$stop_confirmed_ms"
@@ -854,7 +1793,7 @@ SELECT COUNT(DISTINCT w."Id") || '|' || COALESCE(MIN(w."Status"), '') || '|' ||
        COUNT(b."Id")
 FROM "Elsa"."WorkflowInstances" w
 LEFT JOIN "Elsa"."Bookmarks" b ON b."WorkflowInstanceId" = w."Id"
-WHERE w."CorrelationId" = :'run_id';
+WHERE w."CorrelationId" = :'run_id' AND w."ParentWorkflowInstanceId" IS NULL;
 SQL
 )"
 IFS='|' read -r t_cnt t_st t_fin_ms t_bms <<<"$timer_db"
@@ -862,7 +1801,29 @@ if [ "$t_cnt" != "1" ] || [ "$t_st" != "Finished" ] || [ "$t_bms" != "0" ] || [ 
   echo "::error::timer_run post-move DB check did not match expected Finished state with 0 bookmarks" >&2; exit 1
 fi
 
+# Time-limit parity check on target: verify startup sweep closed tl_control_move_run and
+# left all 6 protected runs (a, b1, b2, b3, c, d) Running before verify-reopened finishes (a) & (c).
+verify_time_limit_sweep "after-move-${NEW_TAG}" tl_control_move_run tl_ret_control_move_run
+sample_db_conns desktop "on-${NEW_TAG}"
+sample_db_conns saas    "on-${NEW_TAG}"
+
 python3 tests/cell-upgrade/driver.py verify-reopened "$GATEWAY_URL" "$KEY_DIR" "$RUNS_JSON" after-move "$SEED_STATE_JSON"
+python3 tests/cell-upgrade/seed.py verify-3level-after-cancel "$PROJ" "$WORK_DIR" "$REPO_ROOT" "$RUNS_JSON"
+
+# Cancel widest fan-out run on target while sampling DB connections.
+python3 tests/cell-upgrade/driver.py cancel-wide "$GATEWAY_URL" "$KEY_DIR" "$RUNS_JSON" &
+cw_pid=$!
+while kill -0 "$cw_pid" 2>/dev/null; do
+  sample_db_conns desktop "on-${NEW_TAG}-cancel-wide"
+  sleep 0.2
+done
+wait "$cw_pid"
+sample_db_conns desktop "on-${NEW_TAG}-after-cancel-wide"
+echo ">>> [db-conns] PEAK client_connections desktop=${DB_PEAK_DESKTOP} saas=${DB_PEAK_SAAS}"
+
+# Addition 3: after runs started/advanced on target following reopening, restore MUST be refused!
+RESTORE_MOVE_ID="$OP_UPG" refused 5_after_new_runs restore_no_unfinished_move desktop full "rehearsal-rest-post-reopen" restore "" 0
+echo ">>> [after-move] restore after post-reopen ${NEW_TAG} runs refused (restore_no_unfinished_move)"
 
 # Point 8: prove finished_run read actually hits the upgraded 7b9904a cell (not Redis alone!),
 # returns the exact same instance & complete ending, and nothing new started in Postgres.
@@ -873,7 +1834,7 @@ ev_hits_after="$(dc logs --no-color desktop-cell-1 desktop-cell-2 2>/dev/null | 
   || { echo "::error::finished_run /events did not hit upgraded desktop cell (before=${ev_hits_before} after=${ev_hits_after})" >&2; exit 1; }
 post_fin_row="$(run_rehearsal_psql elsa-desktop-db -t -A -v run_id="$finished_run_id" <<'SQL'
 SELECT COUNT(*) || '|' || COALESCE(MIN("Id"), '') || '|' || COALESCE(MIN("Status"), '') || '|' || COALESCE(MIN("FinishedAt"::text), '')
-FROM "Elsa"."WorkflowInstances" WHERE "CorrelationId" = :'run_id';
+FROM "Elsa"."WorkflowInstances" WHERE "CorrelationId" = :'run_id' AND "ParentWorkflowInstanceId" IS NULL;
 SQL
 )"
 [ "$post_fin_row" = "$pre_fin_row" ] \
@@ -898,6 +1859,198 @@ for c in desktop-cell-1 desktop-cell-2; do
 done
 wait "$hold_pid"
 section_done "4f. closed-pool hold: requests sent before reopen were held and returned HTTP 200 on reopen"
+
+# 4g. Engine-28 run after going back to 7b9904a:
+#     (a) Real restore of OP_UPG's pre-move backup after starting an engine-28 run on NEW_IMAGE:
+#         verify gateway answers on /open, /active, /continue, /cancel, /open/cancel are clear
+#         and non-repeating (no 5xx).
+#     (b) Separately, 7b9904a on a DB that still contains engine-28 runs aged past:
+#         - 24h parked-run sweep (UpdatedAt = -25h)
+#         - 46h Desktop retention idle limit (UpdatedAt = -48h, CreatedAt = -50h)
+#         - 166h Desktop retention max-age cap (CreatedAt = -170h, UpdatedAt = -1h)
+#         With hold-notes control runs proving both sweeps really ran on 7b9904a: all three
+#         engine-28 runs must stay open & visible, return 409 needs_newer_cell on /continue,
+#         and answer a cancel the same way.
+cp "${CELL_CONTRACT_STORE_DIR}/next/7/${FLOWS_CHANNEL}/index.json" \
+  "${CELL_CONTRACT_STORE_DIR}/${FLOWS_CHANNEL}/index.json"
+wait_pool_flow_seq desktop 7
+python3 tests/cell-upgrade/driver.py seed-engine28 "$GATEWAY_URL" "$KEY_DIR" "$RUNS_JSON"
+e28_dump="${WORK_DIR}/e28-db.pgdump"
+dc exec -T elsa-desktop-db pg_dump -U elsa -d elsa -Fc > "$e28_dump"
+
+# Helper to switch desktop cells to a specific image and re-register them cleanly.
+switch_desktop_cells() {
+  local target_img="$1" c want_id got_id
+  for c in desktop-cell-1 desktop-cell-2; do
+    printf 'header = "Authorization: Bearer %s"\n' "$ADMIN_TOK" \
+      | curl -fsS -K - -X POST "${GATEWAY_URL}/v1/admin/cells/offline" -H 'content-type: application/json' --data-binary "{\"cell_id\":\"${c}\"}" >/dev/null || true
+  done
+  dc stop -t 30 desktop-cell-1 desktop-cell-2 >/dev/null
+  if [ "$target_img" != "STOP_ONLY" ]; then
+    sed -i "s|^TAMMA_ELSA_DESKTOP_IMAGE=.*|TAMMA_ELSA_DESKTOP_IMAGE=${target_img}|" "${WORK_DIR}/.env"
+    dc up -d --wait --wait-timeout 180 desktop-cell-1 desktop-cell-2 >/dev/null
+    want_id="$(docker image inspect --format '{{.Id}}' "$target_img")"
+    for c in desktop-cell-1 desktop-cell-2; do
+      got_id="$(docker inspect --format '{{.Image}}' "$(dc ps -q "$c" | head -n1)")"
+      if [ -z "$want_id" ] || [ "$got_id" != "$want_id" ]; then
+        echo "::error::switch_desktop_cells: ${c} runs ${got_id}, expected ${target_img} (${want_id})" >&2; exit 1
+      fi
+    done
+    echo ">>> [switch] both Desktop cells run ${target_img}"
+    for c in desktop-cell-1 desktop-cell-2; do
+      printf 'header = "Authorization: Bearer %s"\n' "$ADMIN_TOK" \
+        | curl -fsS -K - -X POST "${GATEWAY_URL}/v1/admin/cells/register" -H 'content-type: application/json' \
+            --data-binary "{\"cell_id\":\"${c}\",\"pool\":\"desktop\",\"base_url\":\"http://${c}:8080\",\"region\":\"\",\"weight\":100,\"max_tenants\":0}" >/dev/null
+    done
+  fi
+}
+
+# Helper: count (root_runs, answers_given, steps_finished) in elsa-desktop-db so a restore
+# rehearsal can print the exact loss counts per kind without leaking any IDs.
+count_desktop_progress() {
+  run_rehearsal_psql elsa-desktop-db -t -A <<'SQL'
+WITH roots AS (
+  SELECT "Id", "Data", "DataCompressionAlgorithm"
+  FROM "Elsa"."WorkflowInstances"
+  WHERE "ParentWorkflowInstanceId" IS NULL
+),
+ev_counts AS (
+  SELECT
+    COUNT(*) AS root_cnt,
+    COALESCE(SUM(
+      CASE WHEN "DataCompressionAlgorithm" = 'None' AND "Data" LIKE '{%' THEN
+        (SELECT COUNT(*) FROM jsonb_array_elements(
+          COALESCE(("Data"::jsonb -> 'properties' ->> 'Tamma:BrainCell:Events')::jsonb, '[]'::jsonb)
+        ) e WHERE e ->> 'kind' = 'run.resumed')
+      ELSE 0 END
+    ), 0) AS ans_cnt,
+    COALESCE(SUM(
+      CASE WHEN "DataCompressionAlgorithm" = 'None' AND "Data" LIKE '{%' THEN
+        (SELECT COUNT(*) FROM jsonb_array_elements(
+          COALESCE(("Data"::jsonb -> 'properties' ->> 'Tamma:BrainCell:Events')::jsonb, '[]'::jsonb)
+        ) e WHERE (e ->> 'kind' = 'stage.changed' AND COALESCE((e ->> 'seq')::int, 0) > 2)
+               OR e ->> 'kind' = 'run.finished')
+      ELSE 0 END
+    ), 0) AS step_cnt
+  FROM roots
+)
+SELECT root_cnt || '|' || ans_cnt || '|' || step_cnt FROM ev_counts;
+SQL
+}
+
+# 4g(a): Restore OP_UPG's real pre-move backup onto elsa-desktop-db and run 7b9904a.
+switch_desktop_cells "STOP_ONLY"
+pre_restore_counts="$(count_desktop_progress)"
+dc exec -T elsa-desktop-db psql -X -q -v ON_ERROR_STOP=1 -U elsa -d postgres \
+  -c "SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname='elsa' AND pid <> pg_backend_pid();" \
+  -c "DROP DATABASE elsa;" -c "CREATE DATABASE elsa OWNER elsa;" >/dev/null 2>&1
+gzip -dc "${STATE_DIR}/elsa-desktop-${OP_UPG}.pgdump.gz" \
+  | dc exec -T elsa-desktop-db pg_restore -U elsa -d elsa --no-owner --no-privileges >/dev/null 2>&1
+post_restore_counts="$(count_desktop_progress)"
+IFS='|' read -r pre_r pre_a pre_s <<<"$pre_restore_counts"
+IFS='|' read -r post_r post_a post_s <<<"$post_restore_counts"
+lost_r=$((pre_r - post_r)); [ "$lost_r" -lt 0 ] && lost_r=0
+lost_a=$((pre_a - post_a)); [ "$lost_a" -lt 0 ] && lost_a=0
+lost_s=$((pre_s - post_s)); [ "$lost_s" -lt 0 ] && lost_s=0
+echo ">>> [restore-loss] runs_begun=${lost_r} answers_given=${lost_a} steps_finished=${lost_s}"
+switch_desktop_cells "$OLD_IMAGE"
+python3 tests/cell-upgrade/driver.py verify-engine28-after-restore "$GATEWAY_URL" "$KEY_DIR" "$RUNS_JSON"
+
+# 4g(b): Load DB that still contains the engine-28 runs, age them past 24h / 46h idle / 166h age,
+#        and start 7b9904a so both parked-run and Desktop retention sweeps run.
+switch_desktop_cells "STOP_ONLY"
+dc exec -T elsa-desktop-db psql -X -q -v ON_ERROR_STOP=1 -U elsa -d postgres \
+  -c "SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname='elsa' AND pid <> pg_backend_pid();" \
+  -c "DROP DATABASE elsa;" -c "CREATE DATABASE elsa OWNER elsa;" >/dev/null 2>&1
+dc exec -T elsa-desktop-db pg_restore -U elsa -d elsa --no-owner --no-privileges < "$e28_dump" >/dev/null 2>&1
+
+e28_age_out="${WORK_DIR}/e28-age.out"
+python3 - "$RUNS_JSON" <<'PY' | run_rehearsal_psql elsa-desktop-db -t -A > "$e28_age_out"
+import json, sys
+runs = json.load(open(sys.argv[1]))
+def q(s): return "'" + s.replace("'", "''") + "'"
+specs = [
+    ("e28_24h", runs["e28_24h_run"]["run_id"], "26 hours", "25 hours", "Running", 24, 26),
+    ("e28_ctrl_24h", runs["e28_ctrl_24h_run"]["run_id"], "26 hours", "25 hours", "Running", 24, 26),
+    ("e28_ret_idle", runs["e28_ret_idle_run"]["run_id"], "50 hours", "48 hours", "Running", 47, 49),
+    ("e28_ctrl_ret_idle", runs["e28_ctrl_ret_idle_run"]["run_id"], "50 hours", "48 hours", "Finished", 47, 49),
+    ("e28_ret_age", runs["e28_ret_age_run"]["run_id"], "170 hours", "1 hour", "Running", 0, 2),
+    ("e28_ctrl_ret_age", runs["e28_ctrl_ret_age_run"]["run_id"], "170 hours", "1 hour", "Running", 0, 2),
+]
+stmts = ["BEGIN;"]
+for lbl, rid, c_int, u_int, exp_st, umin, umax in specs:
+    stmts.append(f"""
+WITH upd AS (
+  UPDATE "Elsa"."WorkflowInstances"
+  SET "CreatedAt" = NOW() - interval '{c_int}', "UpdatedAt" = NOW() - interval '{u_int}'
+  WHERE "CorrelationId" = {q(rid)} AND "ParentWorkflowInstanceId" IS NULL
+  RETURNING "Status", EXTRACT(EPOCH FROM (NOW() - "UpdatedAt")) / 3600.0 AS u_h
+)
+SELECT {q(lbl)} || '|' || COUNT(*) || '|' || COALESCE(MIN("Status"), 'NONE') || '|' ||
+       CASE WHEN COUNT(*) = 1 AND MIN("Status") = {q(exp_st)} AND MIN(u_h) >= {umin} AND MIN(u_h) <= {umax} THEN 'OK' ELSE 'FAIL' END
+FROM upd;
+""")
+stmts.append("COMMIT;")
+print("\n".join(stmts))
+PY
+e28_age_failed=0
+while IFS='|' read -r lbl cnt st v; do
+  [ -n "$lbl" ] || continue
+  if [ "$v" != "OK" ]; then
+    echo "::error::[engine28-age] case=${lbl} rows=${cnt} status=${st} verdict=${v}" >&2
+    e28_age_failed=1
+    break
+  fi
+done < "$e28_age_out"
+rm -f "$e28_age_out"
+[ "$e28_age_failed" -eq 0 ] || exit 1
+
+switch_desktop_cells "$OLD_IMAGE"
+e28_sw_ok=0
+for _ in $(seq 1 90); do
+  e28_sw="$(python3 - "$RUNS_JSON" <<'PY' | run_rehearsal_psql elsa-desktop-db -t -A
+import json, sys
+runs = json.load(open(sys.argv[1]))
+def q(s): return "'" + s.replace("'", "''") + "'"
+for lbl, key in (
+    ("ctrl_24h", "e28_ctrl_24h_run"),
+    ("ctrl_ret_idle", "e28_ctrl_ret_idle_run"),
+    ("ctrl_ret_age", "e28_ctrl_ret_age_run"),
+    ("e28_24h", "e28_24h_run"),
+    ("e28_ret_idle", "e28_ret_idle_run"),
+    ("e28_ret_age", "e28_ret_age_run"),
+):
+    rid = runs[key]["run_id"]
+    print(f"SELECT {q(lbl)} || '|' || COUNT(*) || '|' || COALESCE(MIN(\"Status\"), 'GONE') || '|' || COALESCE(MIN(\"SubStatus\"), 'GONE') FROM \"Elsa\".\"WorkflowInstances\" WHERE \"CorrelationId\" = {q(rid)} AND \"ParentWorkflowInstanceId\" IS NULL;")
+PY
+)"
+  if grep -q '^ctrl_24h|1|Finished|' <<<"$e28_sw" \
+     && grep -q '^ctrl_ret_idle|0|GONE|GONE$' <<<"$e28_sw" \
+     && grep -q '^ctrl_ret_age|0|GONE|GONE$' <<<"$e28_sw"; then
+    e28_sw_ok=1
+    break
+  fi
+  sleep 1
+done
+if [ "$e28_sw_ok" -ne 1 ]; then
+  echo "::error::[engine28-old-cell] 7b9904a sweeps did not complete on control runs:" >&2
+  echo "$e28_sw" >&2
+  exit 1
+fi
+for e28_lbl in e28_24h e28_ret_idle e28_ret_age; do
+  if ! grep -q "^${e28_lbl}|1|Running|Suspended$" <<<"$e28_sw"; then
+    echo "::error::[engine28-old-cell] ${e28_lbl} did not stay Running/Suspended on 7b9904a:" >&2
+    echo "$e28_sw" >&2
+    exit 1
+  fi
+done
+echo ">>> [engine28-old-cell] 7b9904a sweeps proved: ctrl_24h=Finished, ctrl_ret_idle=deleted, ctrl_ret_age=deleted; e28_24h/e28_ret_idle/e28_ret_age all stayed Running/Suspended"
+python3 tests/cell-upgrade/driver.py verify-engine28-on-old-cell "$GATEWAY_URL" "$KEY_DIR" "$RUNS_JSON"
+
+# Restore NEW_IMAGE on Desktop before sections 5-9.
+switch_desktop_cells "$NEW_IMAGE"
+rm -f "$e28_dump"
+section_done "4g. engine-28 run rollback (real pre-move backup restore + 7b9904a >24h/>46h/>166h retention & cancel)"
 
 # 5. Normal deploy after successful move:
 #    - one-off elsa_image_tag matching PIN_TAG while saved var is old MUST keep pin
@@ -924,6 +2077,50 @@ COMPOSE_PROJECT="$PROJ" SAVED_ELSA_TAG_DESKTOP="$NEW_TAG" SAVED_ELSA_TAG_SAAS="$
 [ -f "${WORK_DIR}/pool-saas.env" ] || { echo "::error::pool-saas.env disappeared" >&2; exit 1; }
 section_done "5. pin kept on one-off tag, protected old tag & cleared when saved var matched (desktop & saas)"
 
+# 5b. Post-open refusal checks (desktop open on NEW_TAG=29, pin cleared):
+#   - Refusal 1b: normal deploy (apply-pool-pins.sh) with older engine image (7b9904a)
+#   - Refusal 2b: move script (invoke-pool-move.sh) with lower engine image (7b9904a) after pool opened
+snapshot_pool_state desktop "${WORK_DIR}/ref-1b.before"
+cp "${WORK_DIR}/.env" "${WORK_DIR}/ref-1b-old.env"
+sed -i "s|^TAMMA_ELSA_DESKTOP_IMAGE=.*|TAMMA_ELSA_DESKTOP_IMAGE=${OLD_IMAGE}|" "${WORK_DIR}/ref-1b-old.env"
+rc=0; ref1b_out="$(COMPOSE_PROJECT="$PROJ" SAVED_ELSA_TAG_DESKTOP="$OLD_TAG" SAVED_ELSA_TAG_SAAS="$NEW_TAG" \
+  bash deploy/hetzner/apply-pool-pins.sh "${WORK_DIR}/.env" "${WORK_DIR}/ref-1b-old.env" "$STATE_DIR" \
+  "desktop-cell-1=desktop desktop-cell-2=desktop saas-cell-1=saas saas-cell-2=saas" 2>&1)" || rc=$?
+if [ "$rc" -ne 3 ] || ! grep -q "Engine change refused" <<<"$ref1b_out"; then
+  echo "::error::Refusal 1b (normal deploy older image) was not refused (rc=${rc}): ${ref1b_out}" >&2; exit 1
+fi
+echo ">>> [refusal-1b] normal deploy older image (29->27): rc=${rc} $(grep 'Engine change refused' <<<"$ref1b_out" | head -n1)"
+snapshot_pool_state desktop "${WORK_DIR}/ref-1b.after"
+assert_pool_state_unchanged "refusal-1b (normal deploy older image)" "${WORK_DIR}/ref-1b.before" "${WORK_DIR}/ref-1b.after"
+record_refusal "1b" "engine_change_refused"
+
+# Self-check of DB digest sensitivity: DB snapshot before section 3 vs after section 5 must differ.
+if diff -q <(sed -n '/^=== DB ===/,$p' "${WORK_DIR}/ref-1a.before") <(sed -n '/^=== DB ===/,$p' "${WORK_DIR}/ref-1b.before") >/dev/null 2>&1; then
+  echo "::error::assert_pool_state_unchanged self-check did not detect DB change between sections 2b and 5b" >&2; exit 1
+fi
+echo ">>> [self-check] assert_pool_state_unchanged detected DB digest change"
+
+snapshot_pool_state desktop "${WORK_DIR}/ref-2b.before"
+rc=0; ref2b_out="$(run_wrapper "rehearsal-ref-2b-down" upgrade "$OLD_TAG" 0 2>&1)" || rc=$?
+if [ "$rc" -eq 0 ] || ! grep -q "downgrade_engine_refused" <<<"$ref2b_out"; then
+  echo "::error::Refusal 2b (lower engine after open) did not return downgrade_engine_refused (rc=${rc}): ${ref2b_out}" >&2; exit 1
+fi
+echo ">>> [refusal-2b] lower engine after pool opened (29->27): rc=${rc} $(grep '::error' <<<"$ref2b_out" | head -n1)"
+snapshot_pool_state desktop "${WORK_DIR}/ref-2b.after"
+assert_pool_state_unchanged "refusal-2b (lower engine after open)" "${WORK_DIR}/ref-2b.before" "${WORK_DIR}/ref-2b.after"
+record_refusal "2b" "downgrade_engine_refused"
+section_done "5b. post-open refusals verified (normal deploy older image 29->27, move script lower engine 29->27)"
+fi
+
+if [ "$REHEARSAL_PART" = "all" ] || [ "$REHEARSAL_PART" = "part3" ]; then
+if [ "$REHEARSAL_PART" = "part3" ]; then
+  # State parts 1 and 2 leave: SaaS moved first, then Desktop, then flow list 7.
+  publish_flow_list 6
+  prepare_move_to_new saas "rehearsal-saas-first-upg"
+  prepare_move_to_new desktop "rehearsal-upg-1"
+  publish_flow_list 7
+  section_done "prepared part 3: SaaS and Desktop on ${NEW_TAG}, flow list 7 loaded"
+fi
 # 6. Clean uninterrupted Desktop upgrade timing & unfinished-move restore timing (10s drain).
 desk_upg_out="$(run_wrapper "rehearsal-time-desk-upg" upgrade "$NEW_TAG" 0 2>&1)"
 desk_upg_line="$(extract_timing desktop upgrade "$desk_upg_out")"
@@ -940,22 +2137,27 @@ for c in saas-cell-1 saas-cell-2; do
   printf 'header = "Authorization: Bearer %s"\n' "$ADMIN_TOK" \
     | curl -fsS -K - -X POST "${GATEWAY_URL}/v1/admin/cells/offline" -H 'content-type: application/json' --data-binary "{\"cell_id\":\"${c}\"}" >/dev/null
 done
+snapshot_pool_state desktop "${WORK_DIR}/ref-other-closed.desktop.before"
+snapshot_pool_state saas "${WORK_DIR}/ref-other-closed.saas.before"
 rc=0; other_out="$(run_wrapper "rehearsal-other-closed" upgrade "$NEW_TAG" 0 2>&1)" || rc=$?
+snapshot_pool_state desktop "${WORK_DIR}/ref-other-closed.desktop.after"
+snapshot_pool_state saas "${WORK_DIR}/ref-other-closed.saas.after"
 for c in saas-cell-1 saas-cell-2; do
   printf 'header = "Authorization: Bearer %s"\n' "$ADMIN_TOK" \
     | curl -fsS -K - -X POST "${GATEWAY_URL}/v1/admin/cells/register" -H 'content-type: application/json' \
         --data-binary "{\"cell_id\":\"${c}\",\"pool\":\"saas\",\"base_url\":\"http://${c}:8080\",\"region\":\"\",\"weight\":100,\"max_tenants\":0}" >/dev/null
 done
-if [ "$rc" -eq 0 ] || ! grep -q "was not closed" <<<"$other_out"; then
-  echo "::error::did not refuse closing desktop while saas was closed" >&2; exit 1
+if [ "$rc" -eq 0 ] || ! grep -q "(preflight_gateway)" <<<"$other_out"; then
+  echo "::error::did not refuse closing desktop with preflight_gateway while saas was closed" >&2; exit 1
 fi
+assert_pool_state_unchanged "other pool closed (desktop)" "${WORK_DIR}/ref-other-closed.desktop.before" "${WORK_DIR}/ref-other-closed.desktop.after"
+assert_pool_state_unchanged "other pool closed (saas)" "${WORK_DIR}/ref-other-closed.saas.before" "${WORK_DIR}/ref-other-closed.saas.after"
+record_refusal "other_closed" "preflight_gateway"
 
 # Point 4: fresh move with a stopped cell MUST be refused at preflight before closing anything.
 dc stop -t 10 desktop-cell-1 >/dev/null
-rc=0; fresh_stop_out="$(run_wrapper "rehearsal-fresh-stopped" upgrade "$NEW_TAG" 0 2>&1)" || rc=$?
-if [ "$rc" -eq 0 ] || ! grep -q "preflight_old_image" <<<"$fresh_stop_out" || [ -f "${STATE_DIR}/move-desktop.env" ]; then
-  echo "::error::fresh move with stopped cell was not refused at preflight" >&2; exit 1
-fi
+refused stopped_cell preflight_old_image desktop stored "rehearsal-fresh-stopped" upgrade "$NEW_TAG" 0
+[ ! -f "${STATE_DIR}/move-desktop.env" ] || { echo "::error::refused fresh move left a move file" >&2; exit 1; }
 dc up -d --wait --wait-timeout 120 desktop-cell-1 >/dev/null
 # Resumed move with an uncleanly stopped cell proceeds when ACCEPT_UNCLEAN_STOP=1.
 # (The go-back path on unclean_stop runs in 3e for OLD -> NEW.)
@@ -988,8 +2190,9 @@ CREATE TEMP TABLE _tpl AS SELECT * FROM "Elsa"."WorkflowInstances" WHERE "Status
 UPDATE _tpl SET "Id" = 'drill-nonbrain-1', "DefinitionId" = 'create-issues', "Status" = 'Running', "SubStatus" = 'Suspended', "ParentWorkflowInstanceId" = NULL;
 INSERT INTO "Elsa"."WorkflowInstances" SELECT * FROM _tpl;
 SQL
-rc=0; unexp_a="$(run_wrapper "rehearsal-unexp-a" upgrade "$NEW_TAG" 0 2>&1)" || rc=$?
-if [ "$rc" -eq 0 ] || ! grep -q '^unexpected runs (non-brain): desktop some$' <<<"$unexp_a" \
+refused unexpected_desktop unexpected_runs desktop full "rehearsal-unexp-a" upgrade "$NEW_TAG" 0
+unexp_a="$REFUSED_OUT"
+if ! grep -q '^unexpected runs (non-brain): desktop some$' <<<"$unexp_a" \
    || ! grep -q '^unexpected runs (non-brain) definitions: desktop create-issues$' <<<"$unexp_a" \
    || ! grep -q '^unexpected runs (disabled-brain): desktop none$' <<<"$unexp_a" \
    || ! grep -q 'pool_upgrade_accept_unexpected_runs=true' <<<"$unexp_a"; then
@@ -1005,11 +2208,9 @@ run_rehearsal_psql elsa-desktop-db \
   -c "DELETE FROM \"Elsa\".\"WorkflowInstances\" WHERE \"Id\" = 'drill-nonbrain-1';" >/dev/null
 # (b) appears only once the pool is closed and its cells are stopped.
 # Desktop runs NEW_IMAGE here and moves toward NEW2_TAG (a distinct newer image; OLD_TAG is
-# refused by Q4) so go-back proves NEW -> NEW2 returns to NEW_IMAGE.
-rc=0; prior_ref="$(run_wrapper "rehearsal-prior-old" upgrade "$OLD_TAG" 0 2>&1)" || rc=$?
-if [ "$rc" -eq 0 ] || ! grep -q "upgrade_to_prior_image" <<<"$prior_ref" || ! grep -q "was not closed" <<<"$prior_ref"; then
-  echo "::error::upgrading back to superseded OLD_TAG was not refused at preflight" >&2; exit 1
-fi
+# refused: its engine is lower) so go-back proves NEW -> NEW2 returns to NEW_IMAGE.
+refused prior_engine downgrade_engine_refused desktop full "rehearsal-prior-old" upgrade "$OLD_TAG" 0
+grep -q "was not closed" <<<"$REFUSED_OUT" || { echo "::error::upgrade back to ${OLD_TAG} was not refused at preflight" >&2; exit 1; }
 kill_pg_at "after_stop" "rehearsal-unexp-b" upgrade "$NEW2_TAG"
 run_rehearsal_psql elsa-desktop-db <<'SQL'
 CREATE TEMP TABLE _tpl AS SELECT * FROM "Elsa"."WorkflowInstances" WHERE "Status" = 'Running' AND "ParentWorkflowInstanceId" IS NULL LIMIT 1;
@@ -1017,7 +2218,7 @@ UPDATE _tpl SET "ParentWorkflowInstanceId" = "Id", "Id" = 'drill-disabled-child-
 INSERT INTO "Elsa"."WorkflowInstances" SELECT * FROM _tpl;
 SQL
 rc=0; unexp_b="$(run_wrapper "rehearsal-unexp-b" upgrade "$NEW2_TAG" 0 2>&1)" || rc=$?
-if [ "$rc" -eq 0 ] || ! grep -q '^unexpected runs (non-brain): desktop none$' <<<"$unexp_b" \
+if [ "$rc" -eq 0 ] || ! grep -qF "(unexpected_runs)" <<<"$unexp_b" || ! grep -q '^unexpected runs (non-brain): desktop none$' <<<"$unexp_b" \
    || ! grep -q '^unexpected runs (disabled-brain): desktop some$' <<<"$unexp_b" \
    || ! grep -q '^unexpected runs (disabled-brain) definitions: desktop research$' <<<"$unexp_b"; then
   echo "::error::unexpected disabled-brain child drill did not fail closed as expected" >&2; exit 1
@@ -1026,6 +2227,8 @@ assert_went_back "unexpected runs after closing (NEW->NEW2)" "$unexp_b" "$new_im
 if grep -q 'drill-disabled-child-1' <<<"$unexp_b"; then
   echo "::error::public log leaked disabled-brain run ID" >&2; exit 1
 fi
+[ "$(run_rehearsal_psql elsa-desktop-db -t -A -c "SELECT COUNT(*) FROM \"Elsa\".\"WorkflowInstances\" WHERE \"Id\" = 'drill-disabled-child-1';")" = "1" ] \
+  || { echo "::error::the unfinished run found after closing is gone after going back" >&2; exit 1; }
 unexp_acc="$(run_wrapper "rehearsal-unexp-acc" upgrade "$NEW_TAG" 0 ACCEPT_UNEXPECTED_RUNS=1 2>&1)"
 grep -q "^POOL_MOVE_DONE action=upgrade pool=desktop tag=${NEW_TAG}$" <<<"$unexp_acc" \
   || { echo "::error::explicit ACCEPT_UNEXPECTED_RUNS=1 did not complete upgrade" >&2; exit 1; }
@@ -1049,8 +2252,9 @@ CREATE TEMP TABLE _tpl AS SELECT * FROM "Elsa"."WorkflowInstances" LIMIT 1;
 UPDATE _tpl SET "Id" = 'drill-saas-analytics-1', "DefinitionId" = 'hourly-analytics-rollup', "Status" = 'Running', "SubStatus" = 'Suspended', "ParentWorkflowInstanceId" = NULL;
 INSERT INTO "Elsa"."WorkflowInstances" SELECT * FROM _tpl;
 SQL
-rc=0; saas_unexp="$(MOVE_POOL=saas run_wrapper "rehearsal-saas-unexp" upgrade "$NEW_TAG" 0 2>&1)" || rc=$?
-if [ "$rc" -eq 0 ] || ! grep -q '^unexpected runs (non-brain): saas some$' <<<"$saas_unexp" \
+MOVE_POOL=saas refused unexpected_saas unexpected_runs saas full "rehearsal-saas-unexp" upgrade "$NEW_TAG" 0
+saas_unexp="$REFUSED_OUT"
+if ! grep -q '^unexpected runs (non-brain): saas some$' <<<"$saas_unexp" \
    || ! grep -q '^unexpected runs (non-brain) definitions: saas hourly-analytics-rollup$' <<<"$saas_unexp" \
    || ! grep -q '^unexpected runs (disabled-brain): saas none$' <<<"$saas_unexp"; then
   echo "::error::saas hourly-analytics-rollup drill did not fail closed with non-brain=some" >&2; exit 1
@@ -1078,10 +2282,7 @@ grep -q "^POOL_MOVE_DONE action=reset_empty pool=desktop tag=${NEW_TAG}$" <<<"$e
 check_resume_env desktop-cell-1 "true"
 check_resume_env desktop-cell-2 "true"
 python3 tests/cell-upgrade/driver.py verify-empty "$GATEWAY_URL" "$KEY_DIR" "$RUNS_JSON"
-rc=0; stale_out="$(RUN_ATTEMPT=2 run_wrapper "$OP_EMPTY_A" reset_empty "$NEW_TAG" 0 2>&1)" || rc=$?
-if [ "$rc" -eq 0 ] || ! grep -q "This job can't continue: start a new dispatch." <<<"$stale_out"; then
-  echo "::error::stale retry of reset_empty A was not refused!" >&2; exit 1
-fi
+RUN_ATTEMPT=2 refused stale_retry retry_refused desktop full "$OP_EMPTY_A" reset_empty "$NEW_TAG" 0
 python3 tests/cell-upgrade/driver.py verify-post-empty-survived "$GATEWAY_URL" "$KEY_DIR" "$RUNS_JSON"
 python3 tests/cell-upgrade/driver.py check-saas                 "$GATEWAY_URL" "$KEY_DIR" "$RUNS_JSON"
 section_done "8. reset_empty A killed -> B finished -> fresh run started -> stale retry A refused -> fresh run survived"
@@ -1159,6 +2360,7 @@ if [ "$bk1_ok" -ne 1 ]; then
   tail -n 20 "${WORK_DIR}/bk1.err" >&2 || true
   exit 1
 fi
+snapshot_pool_state desktop "${WORK_DIR}/ref-backup-runs.before"
 bk1_mv_rc=0; bk1_mv_out="$(run_wrapper "rehearsal-bk1-upg" upgrade "$NEW_TAG" 0 DRAIN_WAIT=0 2>&1)" || bk1_mv_rc=$?
 : > "${WORK_DIR}/bk1.release"
 if [ "$bk1_mv_rc" -eq 0 ] || ! grep -q '^::error title=Deploy locked::' <<<"$bk1_mv_out"; then
@@ -1166,6 +2368,9 @@ if [ "$bk1_mv_rc" -eq 0 ] || ! grep -q '^::error title=Deploy locked::' <<<"$bk1
   echo "::error::move was not refused with Deploy locked while backup ran (rc=${bk1_mv_rc})" >&2
   exit 1
 fi
+snapshot_pool_state desktop "${WORK_DIR}/ref-backup-runs.after"
+assert_pool_state_unchanged "move while a backup runs" "${WORK_DIR}/ref-backup-runs.before" "${WORK_DIR}/ref-backup-runs.after"
+record_refusal "backup_runs" "deploy_locked"
 bk1_rc=0; wait "$bk1_pid" || bk1_rc=$?
 if [ "$bk1_rc" -ne 0 ]; then
   echo "::error::backup-stores.sh failed after move refusal in section 9a (rc=${bk1_rc})" >&2
@@ -1240,3 +2445,15 @@ fi
 verify_backup_manifest "${WORK_DIR}/bk2.manifest"
 rm -f "$bk_key"
 section_done "9. backup/move lock coordination: move refused during backup, backup waited for move, both backups readable"
+fi
+
+# Final refusal summary & self-check: every refusal case of this part ran once, with its exact code and result.
+if [ -n "$REHEARSAL_SUMMARY_DIR" ]; then
+  cp "$REFUSAL_SUMMARY_FILE" "${REHEARSAL_SUMMARY_DIR}/refusals.tsv"
+fi
+python3 tests/cell-upgrade/check_summaries.py part "$REHEARSAL_PART" "$REFUSAL_SUMMARY_FILE" \
+  || REFUSAL_FAILURES=$((REFUSAL_FAILURES + 1))
+if [ "$REFUSAL_FAILURES" -gt 0 ]; then
+  echo "::error::Refusal self-check recorded ${REFUSAL_FAILURES} failure(s)" >&2
+  exit 1
+fi

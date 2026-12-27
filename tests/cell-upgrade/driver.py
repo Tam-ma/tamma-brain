@@ -229,7 +229,14 @@ def make_issue(title: str, labels: list[str]) -> dict[str, Any]:
     }
 
 
+# DocumentKind in crates/tamma-brain-protocol/src/v1.rs.
+DOCUMENT_KINDS = frozenset({"plan", "patch", "review", "test_report", "summary", "other"})
+
+
 def make_receipt(doc_kinds: list[str], executed_role: str | None = None) -> dict[str, Any]:
+    unknown = set(doc_kinds) - DOCUMENT_KINDS
+    if unknown:
+        raise ValueError(f"unknown document kind(s): {sorted(unknown)}")
     r: dict[str, Any] = {
         "status": "succeeded",
         "documents": [
@@ -254,9 +261,10 @@ def cursor_from_start(body: dict[str, Any]) -> dict[str, Any]:
     }
 
 
-def assert_ok(label: str, status: int, body: dict[str, Any]) -> None:
+def assert_ok(label: str, status: int, body: dict[str, Any], workflow_id: str | None = None) -> None:
     if status != 200:
-        raise RuntimeError(f"{label} failed HTTP {status} code={err_code(body)}")
+        wf = f" flow={workflow_id}" if workflow_id else ""
+        raise RuntimeError(f"{label}{wf} failed HTTP {status} code={err_code(body)}")
 
 
 def assert_pool_closed(
@@ -311,11 +319,17 @@ def run_closed_pool_checks(
 def build_clients(gateway_url: str, key_dir: Path) -> dict[str, SeatClient]:
     issuer = key_dir / "issuer.pem"
     dev_d = key_dir / "dev-desktop.pem"
+    dev_o = key_dir / "dev-desktop-other.pem"
     dev_s = key_dir / "dev-saas.pem"
-    return {
+    clients = {
         "desktop": SeatClient(gateway_url, issuer, dev_d, "rehearsal-tenant", "seat-desktop", "dev-desktop", "desktop"),
         "saas": SeatClient(gateway_url, issuer, dev_s, "rehearsal-tenant", "seat-saas", "dev-saas", "saas"),
     }
+    if dev_o.is_file():
+        clients["desktop_other"] = SeatClient(
+            gateway_url, issuer, dev_o, "rehearsal-tenant", "seat-desktop-other", "dev-desktop-other", "desktop"
+        )
+    return clients
 
 
 def cmd_gen_keys(key_dir: Path) -> None:
@@ -323,6 +337,7 @@ def cmd_gen_keys(key_dir: Path) -> None:
     os.chmod(key_dir, 0o700)
     issuer_pub = gen_ed25519(key_dir / "issuer.pem")
     gen_ed25519(key_dir / "dev-desktop.pem")
+    gen_ed25519(key_dir / "dev-desktop-other.pem")
     gen_ed25519(key_dir / "dev-saas.pem")
     print(f"rehearsal:{b64u(issuer_pub)}")
 
@@ -338,6 +353,146 @@ def verify_seed_finished_events(pre_ev: dict[str, Any]) -> None:
 def assert_continue_outcome(label: str, body: dict[str, Any]) -> None:
     if body.get("outcome") != "continued":
         raise RuntimeError(f"{label} did not return outcome=continued")
+
+
+def receipt_for_cycle_stage(stage_id: str) -> dict[str, Any]:
+    if stage_id == "plan":
+        return make_receipt(["plan"])
+    if stage_id == "implement":
+        return make_receipt(["patch"])
+    if stage_id == "verify":
+        return make_receipt(["test_report"])
+    if stage_id == "review":
+        return make_receipt(["review"])
+    if stage_id == "sync":
+        r = make_receipt([])
+        r["action_outcome"] = "done"
+        r["changed"] = False
+        return r
+    if stage_id in ("push", "open_pull_request", "merge"):
+        r = make_receipt([])
+        r["action_key"] = stage_id
+        r["action_outcome"] = "done"
+        return r
+    if stage_id == "accept":
+        r = make_receipt([])
+        r["acceptance"] = {"criteria": 1, "met": 1, "unmet": 0, "untested": 0}
+        return r
+    return make_receipt([])
+
+
+def drive_cycle_to_complete(
+    d: SeatClient,
+    run_token: str,
+    step_seq: int,
+    stage_id: str,
+    label: str,
+    max_steps: int = 20,
+) -> list[str]:
+    """Advance a desktop-issue-cycle run from its current step to complete, asserting each stage."""
+    stages = [stage_id]
+    cur_tok = run_token
+    cur_seq = step_seq
+    cur_stage = stage_id
+    for _ in range(max_steps):
+        st, _, body = d.request(
+            "POST",
+            "/v1/workflows/next-step",
+            {
+                "run_token": cur_tok,
+                "step_seq": cur_seq,
+                "stage_id": cur_stage,
+                "receipt": receipt_for_cycle_stage(cur_stage),
+            },
+            caps=CAP_BY_RUN_ID,
+            retries=5,
+        )
+        assert_ok(f"{label} step {cur_stage}", st, body)
+        cur_tok = body["run_token"]
+        dec = body["decision"]
+        kind = dec["kind"]
+        if kind == "complete":
+            stages.append("complete")
+            return stages
+        if kind == "await_human":
+            wait_id = dec["body"]["wait_id"]
+            st_r, _, b_r = d.request(
+                "POST",
+                "/v1/workflows/respond",
+                {
+                    "run_token": cur_tok,
+                    "wait_id": wait_id,
+                    "choice": "approve",
+                    "answered_by": "user",
+                },
+                caps=CAP_BY_RUN_ID,
+                retries=5,
+            )
+            assert_ok(f"{label} approve at {cur_stage}", st_r, b_r)
+            cur_tok = b_r["run_token"]
+            dec = b_r["decision"]
+            kind = dec["kind"]
+            if kind == "complete":
+                stages.append("complete")
+                return stages
+        if kind != "execute":
+            raise RuntimeError(f"{label} at {cur_stage} unexpected {err_code(body)}")
+        cur_seq = dec["body"]["step_seq"]
+        cur_stage = dec["body"]["stage_id"]
+        stages.append(cur_stage)
+    raise RuntimeError(f"{label} did not reach complete within {max_steps} steps")
+
+
+def drive_hold_notes_to_complete(
+    d: SeatClient,
+    run_token: str,
+    step_seq: int,
+    stage_id: str,
+    label: str,
+) -> list[str]:
+    """Advance a hold-notes run from its current step to complete, asserting each stage."""
+    stages = [stage_id]
+    cur_tok, cur_seq, cur_stage = run_token, step_seq, stage_id
+    for _ in range(6):
+        st, _, body = d.request(
+            "POST",
+            "/v1/workflows/next-step",
+            {
+                "run_token": cur_tok,
+                "step_seq": cur_seq,
+                "stage_id": cur_stage,
+                "receipt": make_receipt([], executed_role="developer"),
+            },
+            caps=CAP_BY_RUN_ID,
+            retries=5,
+        )
+        assert_ok(f"{label} step {cur_stage}", st, body)
+        cur_tok = body["run_token"]
+        kind = body["decision"]["kind"]
+        if kind == "complete":
+            stages.append("complete")
+            return stages
+        if kind != "execute":
+            raise RuntimeError(f"{label} at {cur_stage} unexpected {err_code(body)}")
+        cur_seq = body["decision"]["body"]["step_seq"]
+        cur_stage = body["decision"]["body"]["stage_id"]
+        stages.append(cur_stage)
+    raise RuntimeError(f"{label} did not reach complete within 6 steps")
+
+
+def catalog_delivers_changes(d: SeatClient, workflow_id: str, label: str) -> bool:
+    st, _, body = d.request("GET", "/v1/workflows/catalog", None, caps=CAP_BY_RUN_ID, retries=5)
+    assert_ok(f"{label} /v1/workflows/catalog", st, body)
+    workflows = body.get("workflows")
+    if not isinstance(workflows, list):
+        raise RuntimeError(f"{label} catalog missing workflows list")
+    for entry in workflows:
+        if isinstance(entry, dict) and entry.get("id") == workflow_id:
+            val = entry.get("delivers_changes")
+            if not isinstance(val, bool):
+                raise RuntimeError(f"{label} catalog {workflow_id} missing bool delivers_changes")
+            return val
+    raise RuntimeError(f"{label} catalog missing {workflow_id}")
 
 
 def cmd_seed(gateway_url: str, key_dir: Path, state_path: Path) -> None:
@@ -356,7 +511,7 @@ def cmd_seed(gateway_url: str, key_dir: Path, state_path: Path) -> None:
         {"workflow_id": "hosted-notes", "issue": make_issue("SaaS control run", []), "protocol_version": "v2"},
         caps=CAP_BASE,
     )
-    assert_ok("seed saas", st, body)
+    assert_ok("seed saas", st, body, workflow_id="hosted-notes")
     state["saas_run"] = cursor_from_start(body)
 
     # Desktop run 1: paused at step wait (used for next-step closed-pool & post-move/restore checks)
@@ -366,7 +521,7 @@ def cmd_seed(gateway_url: str, key_dir: Path, state_path: Path) -> None:
         {"workflow_id": "desktop-issue-cycle", "issue": make_issue("Step wait run", ["docs"]), "protocol_version": "v2"},
         caps=CAP_BY_RUN_ID,
     )
-    assert_ok("seed step_run", st, body)
+    assert_ok("seed step_run", st, body, workflow_id="desktop-issue-cycle")
     state["step_run"] = cursor_from_start(body)
 
     # Desktop run 2: paused at human wait (used for respond closed-pool & post-move/restore checks)
@@ -380,7 +535,7 @@ def cmd_seed(gateway_url: str, key_dir: Path, state_path: Path) -> None:
         },
         caps=CAP_BY_RUN_ID,
     )
-    assert_ok("seed human_run start", st, body)
+    assert_ok("seed human_run start", st, body, workflow_id="desktop-issue-cycle")
     hr = cursor_from_start(body)
     st, _, body = d.request(
         "POST",
@@ -409,7 +564,7 @@ def cmd_seed(gateway_url: str, key_dir: Path, state_path: Path) -> None:
         {"workflow_id": "hold-notes", "issue": make_issue("Continue target run", []), "protocol_version": "v2"},
         caps=CAP_BY_RUN_ID,
     )
-    assert_ok("seed continue_run", st, body)
+    assert_ok("seed continue_run", st, body, workflow_id="hold-notes")
     state["continue_run"] = cursor_from_start(body)
 
     # Desktop run 3b: an interrupted resume (rehearse.sh removes its Elsa.Bookmarks row). It goes
@@ -420,7 +575,7 @@ def cmd_seed(gateway_url: str, key_dir: Path, state_path: Path) -> None:
         {"workflow_id": "hold-notes", "issue": make_issue("Interrupted resume run", []), "protocol_version": "v2"},
         caps=CAP_BY_RUN_ID,
     )
-    assert_ok("seed interrupted_resume_run", st, body)
+    assert_ok("seed interrupted_resume_run", st, body, workflow_id="hold-notes")
     state["interrupted_resume_run"] = cursor_from_start(body)
 
     # Desktop run 3c: issue cycle waiting for its subtasks (fanout:2).
@@ -435,7 +590,7 @@ def cmd_seed(gateway_url: str, key_dir: Path, state_path: Path) -> None:
         },
         caps=CAP_BY_RUN_ID,
     )
-    assert_ok("seed fanout_cycle_run start", st, body)
+    assert_ok("seed fanout_cycle_run start", st, body, workflow_id="desktop-issue-cycle")
     fc = cursor_from_start(body)
     st, _, body = d.request(
         "POST",
@@ -453,19 +608,19 @@ def cmd_seed(gateway_url: str, key_dir: Path, state_path: Path) -> None:
         raise RuntimeError(f"expected spawn_sub_workflows for fanout_cycle_run, got {err_code(body)}")
     state["fanout_cycle_run"] = {"run_id": fc["run_id"]}
 
-    # Desktop run 3d: nested sub-flow (split-work -> 2x contract-part children).
-    def seed_split_work(label: str) -> dict[str, Any]:
+    # Desktop run 3d: nested sub-flow (split-work -> Nx contract-part children).
+    def seed_split_work(label: str, targets: int = 2) -> dict[str, Any]:
         st_s, _, b_s = d.request(
             "POST",
             "/v1/workflows/start",
             {"workflow_id": "split-work", "issue": make_issue(label, []), "protocol_version": "v2"},
             caps=CAP_BY_RUN_ID,
         )
-        assert_ok(f"seed {label} start", st_s, b_s)
+        assert_ok(f"seed {label} start", st_s, b_s, workflow_id="split-work")
         cur_s = cursor_from_start(b_s)
         role_s = b_s["directive"].get("role", "architect")
         rcpt_s = make_receipt([], executed_role=role_s)
-        rcpt_s["targets"] = 2
+        rcpt_s["targets"] = targets
         st_n, _, b_n = d.request(
             "POST",
             "/v1/workflows/next-step",
@@ -493,8 +648,8 @@ def cmd_seed(gateway_url: str, key_dir: Path, state_path: Path) -> None:
                     "target": ch.get("target"),
                 }
             )
-        if len(kids) != 2:
-            raise RuntimeError(f"expected 2 children for {label}, got {len(kids)}")
+        if len(kids) != targets:
+            raise RuntimeError(f"expected {targets} children for {label}, got {len(kids)}")
         return {
             "run_id": cur_s["run_id"],
             "run_token": b_n["run_token"],
@@ -504,6 +659,263 @@ def cmd_seed(gateway_url: str, key_dir: Path, state_path: Path) -> None:
         }
 
     state["nested_subflow_run"] = seed_split_work("Nested sub-flow move")
+    state["cancel_parent_run"] = seed_split_work("Cancel parent with children", targets=2)
+
+    # Widest fan-out run (desktop-issue-cycle with fanout:8 -> 8 children) for DB connection peak check.
+    st_w, _, b_w = d.request(
+        "POST",
+        "/v1/workflows/start",
+        {
+            "workflow_id": "desktop-issue-cycle",
+            "issue": make_issue("Wide fan-out cancel run", ["docs", "fanout:8"]),
+            "protocol_version": "v2",
+        },
+        caps=CAP_BY_RUN_ID,
+    )
+    assert_ok("seed cancel_wide_run start", st_w, b_w, workflow_id="desktop-issue-cycle")
+    w_cur = cursor_from_start(b_w)
+    st_w2, _, b_w2 = d.request(
+        "POST",
+        "/v1/workflows/next-step",
+        {
+            "run_token": w_cur["run_token"],
+            "step_seq": w_cur["step_seq"],
+            "stage_id": w_cur["stage_id"],
+            "receipt": make_receipt(["plan"]),
+        },
+        caps=CAP_BY_RUN_ID,
+    )
+    assert_ok("seed cancel_wide_run spawn", st_w2, b_w2)
+    if b_w2["decision"]["kind"] != "spawn_sub_workflows":
+        raise RuntimeError(f"expected spawn_sub_workflows for cancel_wide_run, got {err_code(b_w2)}")
+    w_kids = [
+        {"child_run_id": ch["child_run_id"], "run_token": ch["child_run_token"]}
+        for ch in b_w2["decision"]["body"]["children"]
+    ]
+    if len(w_kids) != 8:
+        raise RuntimeError(f"expected 8 children for cancel_wide_run, got {len(w_kids)}")
+    state["cancel_wide_run"] = {"run_id": w_cur["run_id"], "children": w_kids}
+
+    # Case (e): 3-level tree (tree-root -> tree-mid -> contract-part); rehearse.sh marks tree-mid
+    # finished normally while contract-part stays live before testing explicit cancel after the move.
+    st_3r, _, b_3r = d.request(
+        "POST",
+        "/v1/workflows/start",
+        {"workflow_id": "tree-root", "issue": make_issue("Three-level cancel tree", []), "protocol_version": "v2"},
+        caps=CAP_BY_RUN_ID,
+    )
+    assert_ok("seed cancel_3level_run start", st_3r, b_3r, workflow_id="tree-root")
+    c3_root = cursor_from_start(b_3r)
+    rcpt_3r = make_receipt([], executed_role=b_3r["directive"].get("role", "architect"))
+    st_3m, _, b_3m = d.request(
+        "POST",
+        "/v1/workflows/next-step",
+        {
+            "run_token": c3_root["run_token"],
+            "step_seq": c3_root["step_seq"],
+            "stage_id": c3_root["stage_id"],
+            "receipt": rcpt_3r,
+        },
+        caps=CAP_BY_RUN_ID,
+    )
+    assert_ok("seed cancel_3level_run spawn mid", st_3m, b_3m)
+    mid_ch = b_3m["decision"]["body"]["children"][0]
+    rcpt_3m = make_receipt([], executed_role=mid_ch["directive"].get("role", "architect"))
+    rcpt_3m["targets"] = 1
+    st_3g, _, b_3g = d.request(
+        "POST",
+        "/v1/workflows/next-step",
+        {
+            "run_token": mid_ch["child_run_token"],
+            "step_seq": mid_ch["directive"]["step_seq"],
+            "stage_id": mid_ch["directive"]["stage_id"],
+            "receipt": rcpt_3m,
+        },
+        caps=CAP_BY_RUN_ID,
+    )
+    assert_ok("seed cancel_3level_run spawn leaf", st_3g, b_3g)
+    leaf_ch = b_3g["decision"]["body"]["children"][0]
+    state["cancel_3level_run"] = {
+        "run_id": c3_root["run_id"],
+        "mid_run_id": mid_ch["child_run_id"],
+        "leaf_run_id": leaf_ch["child_run_id"],
+        "leaf_run_token": leaf_ch["child_run_token"],
+    }
+
+    # Case (d): parent tree where one subtask ended normally (recently) while root & sibling stay open.
+    pc_run = seed_split_work("Time-limit partial close tree", targets=2)
+    pc_ch0 = pc_run["children"][0]
+    st_pc0, _, b_pc0 = d.request(
+        "POST",
+        "/v1/workflows/next-step",
+        {
+            "run_token": pc_ch0["run_token"],
+            "step_seq": pc_ch0["step_seq"],
+            "stage_id": pc_ch0["stage_id"],
+            "receipt": make_receipt([], executed_role=pc_ch0["role"]),
+        },
+        caps=CAP_BY_RUN_ID,
+    )
+    assert_ok("seed tl_partial_close_run finish child0", st_pc0, b_pc0)
+    if b_pc0["decision"]["kind"] != "complete":
+        raise RuntimeError(f"expected complete for tl_partial_close_run child0, got {err_code(b_pc0)}")
+    state["tl_partial_close_run"] = pc_run
+
+    # Reading flow (read-notes, git_read/forge_read/web): delivers_changes is true on 7b9904a,
+    # false on engine 29 (#939). Save client_request_id to verify repeated-start replay keeps true.
+    read_notes_req_id = "rehearsal-read-notes-start-1"
+    read_notes_issue = make_issue("Reading flow delivery check", [])
+    if catalog_delivers_changes(d, "read-notes", "[seed]") is not True:
+        raise RuntimeError("[seed] expected read-notes catalog delivers_changes=True on 7b9904a")
+    st_rn, _, b_rn = d.request(
+        "POST",
+        "/v1/workflows/start",
+        {
+            "workflow_id": "read-notes",
+            "issue": read_notes_issue,
+            "protocol_version": "v2",
+            "client_request_id": read_notes_req_id,
+        },
+        caps=CAP_BY_RUN_ID,
+    )
+    assert_ok("seed read_notes_run", st_rn, b_rn, workflow_id="read-notes")
+    if b_rn.get("delivers_changes") is not True:
+        raise RuntimeError("[seed] expected read_notes_run start delivers_changes=True on 7b9904a")
+    rn_cur = cursor_from_start(b_rn)
+    rn_cur["client_request_id"] = read_notes_req_id
+    rn_cur["issue"] = read_notes_issue
+    state["read_notes_run"] = rn_cur
+
+    # Time-limit parity runs (all started on 7b9904a, UpdatedAt aged while stopped):
+    # (a) waiting at a question, >24h old
+    st_tq, _, b_tq = d.request(
+        "POST",
+        "/v1/workflows/start",
+        {
+            "workflow_id": "desktop-issue-cycle",
+            "issue": make_issue("Time-limit question run", ["docs", "plan-approval"]),
+            "protocol_version": "v2",
+        },
+        caps=CAP_BY_RUN_ID,
+    )
+    assert_ok("seed tl_question_run start", st_tq, b_tq, workflow_id="desktop-issue-cycle")
+    tq_cur = cursor_from_start(b_tq)
+    st_tq2, _, b_tq2 = d.request(
+        "POST",
+        "/v1/workflows/next-step",
+        {
+            "run_token": tq_cur["run_token"],
+            "step_seq": tq_cur["step_seq"],
+            "stage_id": tq_cur["stage_id"],
+            "receipt": make_receipt(["plan"]),
+        },
+        caps=CAP_BY_RUN_ID,
+    )
+    assert_ok("seed tl_question_run await_human", st_tq2, b_tq2)
+    if b_tq2["decision"]["kind"] != "await_human":
+        raise RuntimeError(f"expected await_human for tl_question_run, got {err_code(b_tq2)}")
+    state["tl_question_run"] = {
+        "run_id": tq_cur["run_id"],
+        "run_token": b_tq2["run_token"],
+        "wait_id": b_tq2["decision"]["body"]["wait_id"],
+    }
+
+    # (b1) parent with parked subtasks just under 24h; (b2) root >24h with recent child
+    state["tl_parent_under_run"] = seed_split_work("Time-limit parent under 24h", targets=2)
+    state["tl_parent_recent_child_run"] = seed_split_work("Time-limit parent recent child", targets=2)
+
+    # (b3) parent >24h where one subtask waits for a person (>24h)
+    st_th, _, b_th = d.request(
+        "POST",
+        "/v1/workflows/start",
+        {
+            "workflow_id": "desktop-issue-cycle",
+            "issue": make_issue("Time-limit parent human child", ["docs", "fanout:2"]),
+            "protocol_version": "v2",
+        },
+        caps=CAP_BY_RUN_ID,
+    )
+    assert_ok("seed tl_parent_human_child_run start", st_th, b_th, workflow_id="desktop-issue-cycle")
+    th_cur = cursor_from_start(b_th)
+    st_th2, _, b_th2 = d.request(
+        "POST",
+        "/v1/workflows/next-step",
+        {
+            "run_token": th_cur["run_token"],
+            "step_seq": th_cur["step_seq"],
+            "stage_id": th_cur["stage_id"],
+            "receipt": make_receipt(["plan"]),
+        },
+        caps=CAP_BY_RUN_ID,
+    )
+    assert_ok("seed tl_parent_human_child_run spawn", st_th2, b_th2)
+    if b_th2["decision"]["kind"] != "spawn_sub_workflows":
+        raise RuntimeError(f"expected spawn_sub_workflows for tl_parent_human_child_run, got {err_code(b_th2)}")
+    th_children = b_th2["decision"]["body"]["children"]
+    ch0 = th_children[0]
+    st_ch0, _, b_ch0 = d.request(
+        "POST",
+        "/v1/workflows/respond",
+        {
+            "run_token": ch0["child_run_token"],
+            "resume_state": "interrupted",
+            "step_waits_for_person": True,
+        },
+        caps=CAP_BY_RUN_ID,
+    )
+    assert_ok("seed tl_parent_human_child_run child0 step_waits_for_person", st_ch0, b_ch0)
+    if b_ch0["decision"]["kind"] != "execute":
+        raise RuntimeError(
+            f"expected child0 execute (step_waits_for_person) for tl_parent_human_child_run, got {err_code(b_ch0)}"
+        )
+    state["tl_parent_human_child_run"] = {
+        "run_id": th_cur["run_id"],
+        "children": [
+            {"child_run_id": ch0["child_run_id"], "run_token": b_ch0["run_token"]},
+            {"child_run_id": th_children[1]["child_run_id"]},
+        ],
+    }
+
+    # (c) single run close to 24h limit + 3 idle-sweep control runs (30h, closed as run_expired)
+    for key, title in (
+        ("tl_close_to_limit_run", "Time-limit close to 24h"),
+        ("tl_control_pre_run", "Time-limit control pre-move"),
+        ("tl_control_restore_run", "Time-limit control restore"),
+        ("tl_control_move_run", "Time-limit control move"),
+    ):
+        st_tl, _, b_tl = d.request(
+            "POST",
+            "/v1/workflows/start",
+            {"workflow_id": "hold-notes", "issue": make_issue(title, []), "protocol_version": "v2"},
+            caps=CAP_BY_RUN_ID,
+        )
+        assert_ok(f"seed {key}", st_tl, b_tl, workflow_id="hold-notes")
+        state[key] = cursor_from_start(b_tl)
+
+    # 3 Desktop retention control runs: finished at seed time so parked-run sweep ignores them
+    # and Desktop retention (>46h idle) deterministically deletes them on both versions.
+    for key, title in (
+        ("tl_ret_control_pre_run", "Retention control pre-move"),
+        ("tl_ret_control_restore_run", "Retention control restore"),
+        ("tl_ret_control_move_run", "Retention control move"),
+    ):
+        st_tl, _, b_tl = d.request(
+            "POST",
+            "/v1/workflows/start",
+            {"workflow_id": "hold-notes", "issue": make_issue(title, []), "protocol_version": "v2"},
+            caps=CAP_BY_RUN_ID,
+        )
+        assert_ok(f"seed {key}", st_tl, b_tl, workflow_id="hold-notes")
+        cur_ret = cursor_from_start(b_tl)
+        st_c, _, b_c = d.request(
+            "POST",
+            "/v1/workflows/open/cancel",
+            {"run_id": cur_ret["run_id"]},
+            caps=CAP_BY_RUN_ID,
+            retries=5,
+        )
+        assert_ok(f"seed {key} finish", st_c, b_c)
+        state[key] = cur_ret
 
     # Desktop runs 4, 5 & 6: untouched during after-move so they verify cleanly after backup restore
     # without colliding with Redis position high-water marks from after-move.
@@ -610,9 +1022,28 @@ def cmd_seed(gateway_url: str, key_dir: Path, state_path: Path) -> None:
         "pre_move_events": pre_ev.get("events", []),
     }
 
+    # Record pre-move active-list snapshot for core runs (stage, waiting kind, step_seq, child count)
+    # so after-move and after-restore verify sweeps did not alter any live run.
+    st_act, _, b_act = d.request("POST", "/v1/workflows/active", {}, caps=CAP_BY_RUN_ID, retries=3)
+    assert_ok("seed /v1/workflows/active snapshot", st_act, b_act)
+    act_by_id = {r["run_id"]: r for r in b_act.get("runs", []) if isinstance(r, dict) and isinstance(r.get("run_id"), str)}
+    pre_snap: dict[str, dict[str, Any]] = {}
+    for key in ("step_run", "human_run", "fanout_cycle_run", "nested_subflow_run", "restore_step_run", "restore_human_run", "restore_nested_run"):
+        rid = state[key]["run_id"]
+        entry = act_by_id.get(rid)
+        if entry is None:
+            raise RuntimeError(f"seed active snapshot missing {key}")
+        pre_snap[key] = {
+            "stage_id": entry.get("stage_id"),
+            "step_seq": entry.get("step_seq"),
+            "waiting_for": entry.get("waiting_for"),
+            "child_count": len(entry.get("child_states") or []),
+        }
+    state["pre_move_active_snapshot"] = pre_snap
+
     state_path.write_text(json.dumps(state), encoding="utf-8")
     os.chmod(state_path, 0o600)
-    print(">>> Seeded desktop runs (move + interrupted resume + fanout + nested + finished + restore sets) and SaaS control run")
+    print(">>> Seeded desktop runs (move + interrupted resume + fanout + nested + read-notes + cancel + time-limit + finished + restore sets) and SaaS control run")
 
 
 def cmd_seed_timer(gateway_url: str, key_dir: Path, state_path: Path, timeout_s: int) -> None:
@@ -782,7 +1213,7 @@ def cmd_verify_before_move(gateway_url: str, key_dir: Path, state_path: Path) ->
         raise RuntimeError(f"[before-move] expected HTTP 409 for interrupted_resume_run, got HTTP {st} code={err_code(body)}")
     print(f">>> [before-move] interrupted_resume_run: response verified")
 
-    # 2. The issue cycle that waits for its subtasks.
+    # 2. The issue cycle that waits for its subtasks (7b9904a already has #908).
     fc = state["fanout_cycle_run"]
     st, _, body = d.request(
         "POST",
@@ -791,9 +1222,12 @@ def cmd_verify_before_move(gateway_url: str, key_dir: Path, state_path: Path) ->
         caps=CAP_BY_RUN_ID,
         retries=1,
     )
-    if st != 502:
-        raise RuntimeError(f"[before-move] expected HTTP 502 for fanout_cycle_run /continue, got HTTP {st} code={err_code(body)}")
-    print(f">>> [before-move] fanout_cycle_run /continue: response verified")
+    assert_ok("[before-move] fanout_cycle_run /continue", st, body)
+    assert_continue_outcome("[before-move] fanout_cycle_run /continue", body)
+    children = body.get("next", {}).get("decision", {}).get("body", {}).get("children", [])
+    if len(children) != 2:
+        raise RuntimeError(f"[before-move] fanout_cycle_run expected 2 live children, got {len(children)}")
+    print(f">>> [before-move] fanout_cycle_run /continue: HTTP 200 outcome=continued (2 live children)")
 
 
 def cmd_check_saas(gateway_url: str, key_dir: Path, state_path: Path) -> None:
@@ -944,6 +1378,7 @@ def verify_active_runs(
     allowed_ids: set[str],
     label: str,
     limit: int = ACTIVE_RUNS_LIMIT,
+    aged_orig: frozenset[str] = frozenset(),
 ) -> set[str]:
     """
     Validate a POST /v1/workflows/active response:
@@ -952,7 +1387,9 @@ def verify_active_runs(
       or full limit when total > limit)
     - refuse duplicate run IDs
     - refuse any run ID outside originals + clones (allowed_ids)
-    - require all expected original open run IDs to be present
+    - require all expected original open run IDs to be present; the list holds the most
+      recently updated runs first, so when it is full the runs the rehearsal aged itself
+      (aged_orig) may be left out, and only when the answer says `more`
     """
     if not isinstance(body, dict):
         raise RuntimeError(f"{label}: non-object response")
@@ -981,7 +1418,12 @@ def verify_active_runs(
         raise RuntimeError(
             f"{label}: returned {len(seen)} runs, expected {want_count} (total allowed={len(allowed_ids)}, limit={limit})"
         )
+    is_cut = len(allowed_ids) > limit
+    if is_cut and body.get("more") is not True:
+        raise RuntimeError(f"{label}: a full list did not say that there are more runs")
     missing_orig = expected_orig - seen
+    if is_cut:
+        missing_orig -= aged_orig
     if missing_orig:
         raise RuntimeError(
             f"{label}: missing {len(missing_orig)} expected original run(s)"
@@ -1001,7 +1443,8 @@ def cmd_verify_reopened(
     import seed  # type: ignore
 
     state = json.loads(state_path.read_text(encoding="utf-8"))
-    d = build_clients(gateway_url, key_dir)["desktop"]
+    clients = build_clients(gateway_url, key_dir)
+    d = clients["desktop"]
     if phase == "after-restore":
         sr = state["restore_step_run"]
         hr = state["restore_human_run"]
@@ -1029,12 +1472,51 @@ def cmd_verify_reopened(
         expected_open,
         f"[{phase}] /v1/workflows/active",
         limit=ACTIVE_RUNS_LIMIT,
+        # Moved 23 to 48 hours back by age_time_limit_runs; /open below lists every one of them.
+        aged_orig=frozenset(
+            state[key]["run_id"] for key in seed.AGED_DESKTOP_RUN_KEYS if key in state
+        ),
     )
     print(
         f">>> [{phase}] POST /v1/workflows/active: HTTP 200 "
         f"({len(active_ids)} unique runs within limit {ACTIVE_RUNS_LIMIT}, "
-        f"{len(expected_orig)} original runs verified by id)"
+        f"{len(expected_orig & active_ids)} of {len(expected_orig)} original runs in it, the others are aged ones)"
     )
+
+    # 1b: compare active entries of core runs against pre-move snapshot
+    #     (proving sweeps did not close or alter stage/step/waiting/children).
+    pre_snap = state.get("pre_move_active_snapshot")
+    if isinstance(pre_snap, dict):
+        act_by_id = {
+            r["run_id"]: r
+            for r in body.get("runs", [])
+            if isinstance(r, dict) and isinstance(r.get("run_id"), str)
+        }
+        check_keys = (
+            ("restore_step_run", "restore_human_run", "restore_nested_run", "step_run", "human_run", "fanout_cycle_run", "nested_subflow_run")
+            if phase == "after-restore"
+            else ("step_run", "human_run", "fanout_cycle_run", "nested_subflow_run")
+        )
+        for key in check_keys:
+            if key not in state or key not in pre_snap:
+                continue
+            rid = state[key]["run_id"]
+            entry = act_by_id.get(rid)
+            if entry is None:
+                raise RuntimeError(f"[{phase}] sweep stability snapshot check: {key} missing from /active")
+            want = pre_snap[key]
+            got = {
+                "stage_id": entry.get("stage_id"),
+                "step_seq": entry.get("step_seq"),
+                "waiting_for": entry.get("waiting_for"),
+                "child_count": len(entry.get("child_states") or []),
+            }
+            if got != want:
+                raise RuntimeError(
+                    f"[{phase}] sweep stability snapshot check: {key} changed across move/sweeps "
+                    f"(stage/step/waiting/children mismatch)"
+                )
+        print(f">>> [{phase}] sweep stability: {len(check_keys)} core runs unchanged in stage/step/waiting/children")
 
     # 2. /v1/workflows/open: page through to the end, refuse incomplete, exact set check.
     def fetch_open_page(after_cursor: dict[str, Any] | None) -> dict[str, Any]:
@@ -1055,6 +1537,25 @@ def cmd_verify_reopened(
         f"({open_pages} page(s), exact {len(seen_open)} open runs verified)"
     )
 
+    # 2b: ownership isolation — another Desktop seat sees 0 runs in /active & /open,
+    #     and SaaS seat sees 0 of Desktop's runs in /active & /open.
+    other_d = clients.get("desktop_other")
+    if other_d is not None:
+        for ep in ("/v1/workflows/active", "/v1/workflows/open"):
+            st_od, _, b_od = other_d.request("POST", ep, {}, caps=CAP_BY_RUN_ID, retries=5)
+            assert_ok(f"[{phase}] desktop_other {ep}", st_od, b_od)
+            if b_od.get("runs"):
+                raise RuntimeError(f"[{phase}] #923 ownership isolation: desktop_other saw runs on {ep}")
+    saas_c = clients.get("saas")
+    if saas_c is not None and expected_orig:
+        for ep in ("/v1/workflows/active", "/v1/workflows/open"):
+            st_s, _, b_s = saas_c.request("POST", ep, {}, caps=CAP_BY_RUN_ID, retries=5)
+            assert_ok(f"[{phase}] saas {ep}", st_s, b_s)
+            saas_ids = {r.get("run_id") for r in b_s.get("runs", []) if isinstance(r, dict)}
+            if saas_ids & expected_orig:
+                raise RuntimeError(f"[{phase}] ownership isolation: saas saw desktop run on {ep}")
+        print(f">>> [{phase}] ownership isolation: desktop_other=0 runs, saas=0 desktop runs")
+
     # 3. /v1/workflows/continue (fresh on after-move; also works on restore_step_run)
     cont_id = cr["run_id"] if phase != "after-restore" else sr["run_id"]
     if phase != "after-restore":
@@ -1063,25 +1564,17 @@ def cmd_verify_reopened(
         assert_continue_outcome(f"[{phase}] /continue", body)
         print(f">>> [{phase}] POST /v1/workflows/continue: HTTP 200 outcome=continued")
 
-    # 4. /v1/workflows/next-step
-    st, _, body = d.request(
-        "POST",
-        "/v1/workflows/next-step",
-        {
-            "run_token": sr["run_token"],
-            "step_seq": sr["step_seq"],
-            "stage_id": sr["stage_id"],
-            "receipt": make_receipt(["plan"]),
-        },
-        caps=CAP_BY_RUN_ID,
-        retries=5,
+    # 4. /v1/workflows/next-step: drive step_run (or restore_step_run) all the way to complete!
+    step_stages = drive_cycle_to_complete(
+        d,
+        sr["run_token"],
+        sr["step_seq"],
+        sr["stage_id"],
+        f"[{phase}] step_run",
     )
-    assert_ok(f"[{phase}] /v1/workflows/next-step", st, body)
-    if body["decision"]["kind"] != "execute":
-        raise RuntimeError(f"[{phase}] /next-step expected execute, got {err_code(body)}")
-    print(f">>> [{phase}] POST /v1/workflows/next-step: HTTP 200 -> {body['decision']['body']['stage_id']}")
+    print(f">>> [{phase}] step_run completed: {' -> '.join(step_stages)}")
 
-    # 5. /v1/workflows/respond
+    # 5. /v1/workflows/respond: answer human_run (or restore_human_run) and drive all the way to complete!
     st, _, body = d.request(
         "POST",
         "/v1/workflows/respond",
@@ -1097,7 +1590,101 @@ def cmd_verify_reopened(
     assert_ok(f"[{phase}] /v1/workflows/respond", st, body)
     if body["decision"]["kind"] != "execute":
         raise RuntimeError(f"[{phase}] /respond expected execute, got {err_code(body)}")
-    print(f">>> [{phase}] POST /v1/workflows/respond: HTTP 200 -> {body['decision']['body']['stage_id']}")
+    human_stages = drive_cycle_to_complete(
+        d,
+        body["run_token"],
+        body["decision"]["body"]["step_seq"],
+        body["decision"]["body"]["stage_id"],
+        f"[{phase}] human_run",
+    )
+    print(f">>> [{phase}] human_run responded & completed: approve -> {' -> '.join(human_stages)}")
+
+    # 5b (Addition 2): reading flow (read-notes) delivers_changes across move & restore.
+    if "read_notes_run" in state:
+        rn = state["read_notes_run"]
+        want_new_delivers = phase == "after-restore"
+        # Repeated start with same client_request_id: must return stored delivers_changes=True
+        # and the same run_id on BOTH engine 29 and restored 7b9904a!
+        st_rep, _, b_rep = d.request(
+            "POST",
+            "/v1/workflows/start",
+            {
+                "workflow_id": "read-notes",
+                "issue": rn["issue"],
+                "protocol_version": "v2",
+                "client_request_id": rn["client_request_id"],
+            },
+            caps=CAP_BY_RUN_ID,
+            retries=5,
+        )
+        assert_ok(f"[{phase}] read_notes repeated start", st_rep, b_rep)
+        if b_rep.get("run_id") != rn["run_id"]:
+            raise RuntimeError(f"[{phase}] read_notes repeated start returned a different run_id")
+        if b_rep.get("delivers_changes") is not True:
+            raise RuntimeError(
+                f"[{phase}] read_notes repeated start delivers_changes={b_rep.get('delivers_changes')!r}, expected True"
+            )
+        # Catalog delivers_changes: false on engine 29 (after-move), true on 7b9904a (after-restore).
+        cat_dc = catalog_delivers_changes(d, "read-notes", f"[{phase}]")
+        if cat_dc is not want_new_delivers:
+            raise RuntimeError(
+                f"[{phase}] read-notes catalog delivers_changes={cat_dc!r}, expected {want_new_delivers!r}"
+            )
+        # New start delivers_changes: false on engine 29, true on 7b9904a.
+        st_new, _, b_new = d.request(
+            "POST",
+            "/v1/workflows/start",
+            {
+                "workflow_id": "read-notes",
+                "issue": make_issue(f"Fresh read-notes {phase}", []),
+                "protocol_version": "v2",
+            },
+            caps=CAP_BY_RUN_ID,
+            retries=5,
+        )
+        assert_ok(f"[{phase}] read_notes new start", st_new, b_new)
+        if b_new.get("delivers_changes") is not want_new_delivers:
+            raise RuntimeError(
+                f"[{phase}] read_notes new start delivers_changes={b_new.get('delivers_changes')!r}, expected {want_new_delivers!r}"
+            )
+        # Finish the fresh read-notes run so it doesn't linger in /open.
+        fresh_cur = cursor_from_start(b_new)
+        st_fn, _, b_fn = d.request(
+            "POST",
+            "/v1/workflows/next-step",
+            {
+                "run_token": fresh_cur["run_token"],
+                "step_seq": fresh_cur["step_seq"],
+                "stage_id": fresh_cur["stage_id"],
+                "receipt": make_receipt([], executed_role="developer"),
+            },
+            caps=CAP_BY_RUN_ID,
+            retries=5,
+        )
+        assert_ok(f"[{phase}] fresh read_notes finish", st_fn, b_fn)
+        if b_fn["decision"]["kind"] != "complete":
+            raise RuntimeError(f"[{phase}] fresh read_notes expected complete, got {err_code(b_fn)}")
+        if phase == "after-move":
+            # Also finish the original read_notes_run on engine 29.
+            st_fo, _, b_fo = d.request(
+                "POST",
+                "/v1/workflows/next-step",
+                {
+                    "run_token": rn["run_token"],
+                    "step_seq": rn["step_seq"],
+                    "stage_id": rn["stage_id"],
+                    "receipt": make_receipt([], executed_role="developer"),
+                },
+                caps=CAP_BY_RUN_ID,
+                retries=5,
+            )
+            assert_ok(f"[{phase}] original read_notes finish", st_fo, b_fo)
+            if b_fo["decision"]["kind"] != "complete":
+                raise RuntimeError(f"[{phase}] original read_notes expected complete, got {err_code(b_fo)}")
+        print(
+            f">>> [{phase}] read-notes delivers_changes: repeated_start=True "
+            f"catalog={cat_dc} new_start={b_new.get('delivers_changes')}"
+        )
 
     # 6. /v1/workflows/start
     st, _, body = d.request(
@@ -1266,10 +1853,154 @@ def cmd_verify_reopened(
         assert_ok("[after-move] fanout_cycle fan-in", st, body)
         if body["decision"]["kind"] != "execute" or body["decision"]["body"]["stage_id"] != "verify":
             raise RuntimeError(f"[after-move] fanout_cycle fan-in expected verify, got {err_code(body)}")
-        print(">>> [after-move] fanout_cycle_run /continue returned 200, children completed, parent -> verify")
+        fc_stages = drive_cycle_to_complete(
+            d,
+            body["run_token"],
+            body["decision"]["body"]["step_seq"],
+            body["decision"]["body"]["stage_id"],
+            "[after-move] fanout_cycle_run",
+        )
+        print(
+            f">>> [after-move] fanout_cycle_run /continue -> children completed -> fan-in -> "
+            f"{' -> '.join(fc_stages)}"
+        )
 
         # 9. Nested sub-flow (split-work -> contract-part) started on old cells completes on new cells.
         finish_nested_split_work("nested_subflow_run", state["nested_subflow_run"])
+
+        # 9b: Cancel an extra waiting parent with children; children end too;
+        #     repeated cancel returns identical outcome, done_actions, and open_actions.
+        if "cancel_parent_run" in state:
+            cp = state["cancel_parent_run"]
+            st_c1, _, b_c1 = d.request(
+                "POST",
+                "/v1/workflows/open/cancel",
+                {"run_id": cp["run_id"]},
+                caps=CAP_BY_RUN_ID,
+                retries=5,
+            )
+            assert_ok("[after-move] cancel_parent_run 1st cancel", st_c1, b_c1)
+            if b_c1.get("outcome") != "cancelled":
+                raise RuntimeError(f"[after-move] cancel_parent_run expected cancelled, got {err_code(b_c1)}")
+            st_c2, _, b_c2 = d.request(
+                "POST",
+                "/v1/workflows/open/cancel",
+                {"run_id": cp["run_id"]},
+                caps=CAP_BY_RUN_ID,
+                retries=5,
+            )
+            assert_ok("[after-move] cancel_parent_run 2nd cancel", st_c2, b_c2)
+            if (
+                b_c2.get("outcome") != b_c1.get("outcome")
+                or b_c2.get("done_actions") != b_c1.get("done_actions")
+                or b_c2.get("open_actions") != b_c1.get("open_actions")
+            ):
+                raise RuntimeError("[after-move] repeated cancel differed in outcome/done_actions/open_actions")
+            for idx, ch in enumerate(cp["children"]):
+                st_ce, _, b_ce = d.request(
+                    "POST",
+                    "/v1/workflows/events",
+                    {"run_token": ch["run_token"]},
+                    caps=CAP_BY_RUN_ID,
+                    retries=5,
+                )
+                assert_ok(f"[after-move] cancel_parent child {idx} /events", st_ce, b_ce)
+                fin_evs = [
+                    e for e in b_ce.get("events", [])
+                    if isinstance(e, dict) and e.get("kind") == "run.finished" and e.get("outcome") == "cancelled"
+                ]
+                if len(fin_evs) != 1:
+                    raise RuntimeError(f"[after-move] cancel_parent child {idx} did not end cancelled")
+            print(
+                ">>> [after-move] cancel_parent_run: parent & 2 children cancelled; "
+                "repeated cancel matched outcome, done_actions, and open_actions"
+            )
+
+        # Case (e): explicit cancel of 3-level tree where middle subtask finished normally
+        # while grandchild stayed live -> every unfinished part ends; repeated cancel matches.
+        if "cancel_3level_run" in state:
+            c3 = state["cancel_3level_run"]
+            st_3c1, _, b_3c1 = d.request(
+                "POST",
+                "/v1/workflows/open/cancel",
+                {"run_id": c3["run_id"]},
+                caps=CAP_BY_RUN_ID,
+                retries=5,
+            )
+            assert_ok("[after-move] cancel_3level_run 1st cancel", st_3c1, b_3c1)
+            if b_3c1.get("outcome") != "cancelled":
+                raise RuntimeError(f"[after-move] cancel_3level_run expected cancelled, got {err_code(b_3c1)}")
+            st_3c2, _, b_3c2 = d.request(
+                "POST",
+                "/v1/workflows/open/cancel",
+                {"run_id": c3["run_id"]},
+                caps=CAP_BY_RUN_ID,
+                retries=5,
+            )
+            assert_ok("[after-move] cancel_3level_run 2nd cancel", st_3c2, b_3c2)
+            if (
+                b_3c2.get("outcome") != b_3c1.get("outcome")
+                or b_3c2.get("done_actions") != b_3c1.get("done_actions")
+                or b_3c2.get("open_actions") != b_3c1.get("open_actions")
+            ):
+                raise RuntimeError("[after-move] cancel_3level_run repeated cancel differed")
+            st_le, _, b_le = d.request(
+                "POST",
+                "/v1/workflows/events",
+                {"run_token": c3["leaf_run_token"]},
+                caps=CAP_BY_RUN_ID,
+                retries=5,
+            )
+            assert_ok("[after-move] cancel_3level_run leaf /events", st_le, b_le)
+            leaf_fin = [
+                e for e in b_le.get("events", [])
+                if isinstance(e, dict) and e.get("kind") == "run.finished" and e.get("outcome") == "cancelled"
+            ]
+            if len(leaf_fin) != 1:
+                raise RuntimeError("[after-move] cancel_3level_run grandchild did not end with 1 cancelled event")
+            print(
+                ">>> [after-move] case (e) cancel_3level_run: root & live grandchild below finished subtask ended; "
+                "repeated cancel matched"
+            )
+
+        # 9c (Time-limit parity): answer >24h tl_question_run and finish it;
+        #     advance 23h tl_close_to_limit_run to complete.
+        if "tl_question_run" in state:
+            tq = state["tl_question_run"]
+            st_tq, _, b_tq = d.request(
+                "POST",
+                "/v1/workflows/respond",
+                {
+                    "run_token": tq["run_token"],
+                    "wait_id": tq["wait_id"],
+                    "choice": "approve",
+                    "answered_by": "user",
+                },
+                caps=CAP_BY_RUN_ID,
+                retries=5,
+            )
+            assert_ok("[after-move] tl_question_run /respond (>24h)", st_tq, b_tq)
+            if b_tq["decision"]["kind"] != "execute":
+                raise RuntimeError(f"[after-move] tl_question_run expected execute, got {err_code(b_tq)}")
+            tq_stages = drive_cycle_to_complete(
+                d,
+                b_tq["run_token"],
+                b_tq["decision"]["body"]["step_seq"],
+                b_tq["decision"]["body"]["stage_id"],
+                "[after-move] tl_question_run",
+            )
+            print(f">>> [after-move] tl_question_run (>24h) answered & completed: {' -> '.join(tq_stages)}")
+
+        if "tl_close_to_limit_run" in state:
+            tc = state["tl_close_to_limit_run"]
+            tc_stages = drive_hold_notes_to_complete(
+                d,
+                tc["run_token"],
+                tc["step_seq"],
+                tc["stage_id"],
+                "[after-move] tl_close_to_limit_run",
+            )
+            print(f">>> [after-move] tl_close_to_limit_run (23h) completed: {' -> '.join(tc_stages)}")
 
         # 10. Finished-before-move replay proof: repeating its last receipt (next-step has no
         #     client_request_id) returns the EXACT same full ending response JSON.
@@ -1371,9 +2102,233 @@ def cmd_verify_post_empty_survived(gateway_url: str, key_dir: Path, state_path: 
     print(">>> [stale-retry] Post-reset run survived stale retry A intact (active + events HTTP 200)")
 
 
+def cmd_cancel_wide(gateway_url: str, key_dir: Path, state_path: Path) -> None:
+    """Cancel the widest fan-out run on target cells while rehearse.sh samples DB connections."""
+    state = json.loads(state_path.read_text(encoding="utf-8"))
+    cw = state["cancel_wide_run"]
+    d = build_clients(gateway_url, key_dir)["desktop"]
+    st, _, body = d.request(
+        "POST",
+        "/v1/workflows/open/cancel",
+        {"run_id": cw["run_id"]},
+        caps=CAP_BY_RUN_ID,
+        retries=5,
+    )
+    assert_ok("[after-move] cancel_wide_run /open/cancel", st, body)
+    if body.get("outcome") != "cancelled":
+        raise RuntimeError(f"[after-move] cancel_wide_run expected cancelled, got {err_code(body)}")
+    for idx, ch in enumerate(cw["children"]):
+        st_ce, _, b_ce = d.request(
+            "POST",
+            "/v1/workflows/events",
+            {"run_token": ch["run_token"]},
+            caps=CAP_BY_RUN_ID,
+            retries=5,
+        )
+        assert_ok(f"[after-move] cancel_wide child {idx} /events", st_ce, b_ce)
+        fin_evs = [
+            e for e in b_ce.get("events", [])
+            if isinstance(e, dict) and e.get("kind") == "run.finished" and e.get("outcome") == "cancelled"
+        ]
+        if len(fin_evs) != 1:
+            raise RuntimeError(f"[after-move] cancel_wide child {idx} did not end cancelled")
+    print(f">>> [after-move] cancel_wide_run (parent + {len(cw['children'])} children) cancelled")
+
+
+def _all_open_run_ids(d: "Client") -> set[str]:
+    found: set[str] = set()
+    after: Any = None
+    for _ in range(100):
+        req_body: dict[str, Any] = {}
+        if after is not None:
+            req_body["after"] = after
+        st, _, body = d.request("POST", "/v1/workflows/open", req_body, caps=CAP_BY_RUN_ID, retries=5)
+        assert_ok("/v1/workflows/open", st, body)
+        for item in body.get("runs", []):
+            if isinstance(item, dict) and isinstance(item.get("run_id"), str):
+                found.add(item["run_id"])
+        after = body.get("next_after")
+        if not after:
+            break
+    return found
+
+
+# /active returns at most this many runs, the newest first; only then may it say `more`.
+ACTIVE_PAGE = 50
+
+
+def _active_run_ids_and_cut(d: "Client") -> tuple[set[str], bool]:
+    """The run ids in /active, and whether the answer says it left older runs out (`more`)."""
+    st, _, body = d.request("POST", "/v1/workflows/active", {}, caps=CAP_BY_RUN_ID, retries=5)
+    assert_ok("/v1/workflows/active", st, body)
+    ids = {
+        item["run_id"]
+        for item in body.get("runs", [])
+        if isinstance(item, dict) and isinstance(item.get("run_id"), str)
+    }
+    more = body.get("more") is True
+    if more and not len(ids) == len(body.get("runs", [])) == ACTIVE_PAGE:
+        raise AssertionError(f"/active says `more` with {len(body.get('runs', []))} rows, {len(ids)} different runs (want {ACTIVE_PAGE})")
+    return ids, more
+
+
+def _all_active_run_ids(d: "Client") -> set[str]:
+    return _active_run_ids_and_cut(d)[0]
+
+
+def cmd_seed_engine28(gateway_url: str, key_dir: Path, runs_path: Path) -> None:
+    d = build_clients(gateway_url, key_dir)["desktop"]
+    state = json.loads(runs_path.read_text(encoding="utf-8"))
+    specs = (
+        ("e28_restore_run", "engine28-notes", "Engine-28 real restore check"),
+        ("e28_24h_run", "engine28-notes", "Engine-28 24h idle check"),
+        ("e28_ret_idle_run", "engine28-notes", "Engine-28 46h retention idle check"),
+        ("e28_ret_age_run", "engine28-notes", "Engine-28 166h retention age check"),
+        ("e28_ctrl_24h_run", "hold-notes", "Engine-28 control 24h idle"),
+        ("e28_ctrl_ret_idle_run", "hold-notes", "Engine-28 control 46h retention idle"),
+        ("e28_ctrl_ret_age_run", "hold-notes", "Engine-28 control 166h retention age"),
+    )
+    for key, wf_id, title in specs:
+        st, _, body = d.request(
+            "POST",
+            "/v1/workflows/start",
+            {"workflow_id": wf_id, "issue": make_issue(title, []), "protocol_version": "v2"},
+            caps=CAP_BY_RUN_ID,
+            retries=5,
+        )
+        assert_ok(f"seed-engine28 {key}", st, body, workflow_id=wf_id)
+        cur = cursor_from_start(body)
+        if key == "e28_ctrl_ret_idle_run":
+            # Finish the 46h idle retention control so parked-run sweep (24h) cannot race with
+            # Desktop retention (46h) and refresh UpdatedAt before retention deletes it.
+            st_c, _, b_c = d.request(
+                "POST", "/v1/workflows/open/cancel", {"run_id": cur["run_id"]}, caps=CAP_BY_RUN_ID, retries=5
+            )
+            assert_ok(f"seed-engine28 {key} finish", st_c, b_c)
+        state[key] = cur
+    runs_path.write_text(json.dumps(state, indent=2), encoding="utf-8")
+    print(">>> [engine28] seeded 4 engine28-notes runs + 3 hold-notes control runs on engine 28")
+
+
+def cmd_verify_engine28_after_restore(gateway_url: str, key_dir: Path, runs_path: Path) -> None:
+    d = build_clients(gateway_url, key_dir)["desktop"]
+    state = json.loads(runs_path.read_text(encoding="utf-8"))
+    r = state["e28_restore_run"]
+    rid = r["run_id"]
+    rtok = r["run_token"]
+
+    in_open = rid in _all_open_run_ids(d)
+    in_active = rid in _all_active_run_ids(d)
+    st_cont, _, b_cont = d.request(
+        "POST", "/v1/workflows/continue", {"run_id": rid}, caps=CAP_BY_RUN_ID, retries=1
+    )
+    st_can_tok, _, b_can_tok = d.request(
+        "POST", "/v1/workflows/cancel", {"run_token": rtok}, caps=CAP_BY_RUN_ID, retries=1
+    )
+    st_can_id, _, b_can_id = d.request(
+        "POST", "/v1/workflows/open/cancel", {"run_id": rid}, caps=CAP_BY_RUN_ID, retries=1
+    )
+    in_open_after = rid in _all_open_run_ids(d)
+    in_active_after = rid in _all_active_run_ids(d)
+
+    print(
+        f">>> [engine28-restore] open_before={in_open} active_before={in_active} "
+        f"continue={st_cont}:{err_code(b_cont)} "
+        f"cancel_tok={st_can_tok}:{err_code(b_can_tok)} "
+        f"open_cancel={st_can_id}:{err_code(b_can_id)} "
+        f"open_after={in_open_after} active_after={in_active_after}"
+    )
+    # Every response must be a clear, non-5xx answer (never a transient error that repeats forever).
+    for label, st, body in (
+        ("continue", st_cont, b_cont),
+        ("cancel_tok", st_can_tok, b_can_tok),
+        ("open_cancel", st_can_id, b_can_id),
+    ):
+        if st >= 500 or st == 429:
+            raise RuntimeError(
+                f"[engine28-restore] {label} returned retryable/server error HTTP {st} ({err_code(body)})"
+            )
+    if in_open or in_active:
+        raise RuntimeError(
+            f"[engine28-restore] run started after backup still appeared in open={in_open} active={in_active}"
+        )
+
+
+def cmd_verify_engine28_on_old_cell(gateway_url: str, key_dir: Path, runs_path: Path) -> None:
+    d = build_clients(gateway_url, key_dir)["desktop"]
+    state = json.loads(runs_path.read_text(encoding="utf-8"))
+    open_ids = _all_open_run_ids(d)
+    active_ids, active_cut = _active_run_ids_and_cut(d)
+
+    for key in ("e28_24h_run", "e28_ret_idle_run", "e28_ret_age_run"):
+        r = state[key]
+        rid = r["run_id"]
+        vis_open = rid in open_ids
+        vis_active = rid in active_ids
+        st_cont, _, b_cont = d.request(
+            "POST", "/v1/workflows/continue", {"run_id": rid}, caps=CAP_BY_RUN_ID, retries=1
+        )
+        st_can, _, b_can = d.request(
+            "POST",
+            "/v1/workflows/open/cancel",
+            {"run_id": rid},
+            caps=CAP_BY_RUN_ID,
+            retries=1,
+        )
+        print(
+            f">>> [engine28-old-cell] case={key} open={vis_open} active={vis_active} active_cut={active_cut} "
+            f"continue={st_cont}:{err_code(b_cont)} "
+            f"open_cancel={st_can}:{b_can.get('outcome') if isinstance(b_can, dict) and 'outcome' in b_can else err_code(b_can)}"
+        )
+        # /active lists only the runs updated last: an aged run may be missing there only when
+        # the answer says it was cut. /open must always list it.
+        if not vis_open or not (vis_active or active_cut):
+            raise RuntimeError(f"[engine28-old-cell] {key} not visible: open={vis_open} active={vis_active}")
+        # On 7b9904a (engine 27), BrainCellBridgeService returns 409 needs_newer_cell for BOTH
+        # ContinueAsync and CancelInstanceAsync (line 2093), which the gateway surfaces as 409 conflict.
+        if st_cont != 409 or err_code(b_cont) != "conflict":
+            raise RuntimeError(
+                f"[engine28-old-cell] {key} continue expected 409 conflict, got {st_cont} {err_code(b_cont)}"
+            )
+        if st_can != 409 or err_code(b_can) != "conflict":
+            raise RuntimeError(
+                f"[engine28-old-cell] {key} open_cancel expected 409 conflict on 7b9904a, got {st_can} {err_code(b_can)}"
+            )
+
+    open_after = _all_open_run_ids(d)
+    active_after, cut_after = _active_run_ids_and_cut(d)
+    for key in ("e28_24h_run", "e28_ret_idle_run", "e28_ret_age_run"):
+        rid = state[key]["run_id"]
+        if rid not in open_after or not (rid in active_after or cut_after):
+            raise RuntimeError(f"[engine28-old-cell] {key} disappeared after 409 conflict cancel")
+
+
+def cmd_verify_run_expired(gateway_url: str, key_dir: Path, runs_path: Path, run_key: str) -> None:
+    d = build_clients(gateway_url, key_dir)["desktop"]
+    state = json.loads(runs_path.read_text(encoding="utf-8"))
+    rtok = state[run_key]["run_token"]
+    st, _, body = d.request(
+        "POST", "/v1/workflows/events", {"run_token": rtok}, caps=CAP_BY_RUN_ID, retries=5
+    )
+    assert_ok(f"verify-run-expired {run_key} /events", st, body)
+    events = body.get("events", [])
+    has_parked = any(
+        isinstance(e, dict) and e.get("kind") == "run.parked_expired" for e in events
+    )
+    fin = [
+        e for e in events
+        if isinstance(e, dict) and e.get("kind") == "run.finished"
+    ]
+    reasons = [e.get("reason_code") or e.get("reason") for e in fin]
+    if not has_parked and "run_expired" not in reasons:
+        raise RuntimeError(
+            f"verify-run-expired {run_key}: expected run.parked_expired / run_expired, got fin={fin}"
+        )
+
+
 def main() -> None:
     if len(sys.argv) < 3:
-        raise SystemExit("usage: driver.py <gen-keys|seed|seed-timer|verify-before-move|verify-timer|verify-finished-cell|check-saas|check-closed-pool|check-pool-offline|check-pool-open|check-hold-succeeds|verify-reopened|verify-empty|verify-post-empty-survived> ...")
+        raise SystemExit("usage: driver.py <gen-keys|seed|seed-timer|seed-engine28|verify-before-move|verify-timer|verify-finished-cell|verify-run-expired|verify-engine28-after-restore|verify-engine28-on-old-cell|cancel-wide|check-saas|check-closed-pool|check-pool-offline|check-pool-open|check-hold-succeeds|verify-reopened|verify-empty|verify-post-empty-survived> ...")
     cmd = sys.argv[1]
     if cmd == "gen-keys":
         cmd_gen_keys(Path(sys.argv[2]))
@@ -1381,12 +2336,22 @@ def main() -> None:
         cmd_seed(sys.argv[2], Path(sys.argv[3]), Path(sys.argv[4]))
     elif cmd == "seed-timer":
         cmd_seed_timer(sys.argv[2], Path(sys.argv[3]), Path(sys.argv[4]), int(sys.argv[5]))
+    elif cmd == "seed-engine28":
+        cmd_seed_engine28(sys.argv[2], Path(sys.argv[3]), Path(sys.argv[4]))
     elif cmd == "verify-before-move":
         cmd_verify_before_move(sys.argv[2], Path(sys.argv[3]), Path(sys.argv[4]))
     elif cmd == "verify-timer":
         cmd_verify_timer(sys.argv[2], Path(sys.argv[3]), Path(sys.argv[4]), int(sys.argv[5]))
     elif cmd == "verify-finished-cell":
         cmd_verify_finished_cell(sys.argv[2], Path(sys.argv[3]), Path(sys.argv[4]))
+    elif cmd == "verify-run-expired":
+        cmd_verify_run_expired(sys.argv[2], Path(sys.argv[3]), Path(sys.argv[4]), sys.argv[5])
+    elif cmd == "verify-engine28-after-restore":
+        cmd_verify_engine28_after_restore(sys.argv[2], Path(sys.argv[3]), Path(sys.argv[4]))
+    elif cmd == "verify-engine28-on-old-cell":
+        cmd_verify_engine28_on_old_cell(sys.argv[2], Path(sys.argv[3]), Path(sys.argv[4]))
+    elif cmd == "cancel-wide":
+        cmd_cancel_wide(sys.argv[2], Path(sys.argv[3]), Path(sys.argv[4]))
     elif cmd == "check-saas":
         cmd_check_saas(sys.argv[2], Path(sys.argv[3]), Path(sys.argv[4]))
     elif cmd == "check-closed-pool":

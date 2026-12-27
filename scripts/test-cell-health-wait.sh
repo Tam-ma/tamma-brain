@@ -11,7 +11,7 @@ remote_sh="deploy/hetzner/cell-collect-again.sh"
 fixtures="tests/cell-health"
 image="ghcr.io/tam-ma/tamma-elsa:sha-0123456"
 digest="sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
-hint="To go back, set the pool's previous image tag and deploy\."
+hint="To go back while a move is still closed, run pool_upgrade_action=restore with its named backup; otherwise fix forward\."
 pending="the first flow store check has not finished \(no checked_at\)"
 failures=0
 

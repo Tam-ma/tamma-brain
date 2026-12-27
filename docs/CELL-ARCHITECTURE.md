@@ -978,6 +978,13 @@ person's.
 - `#918`: direction document `sha256` marker on stuck `desktop-coding`/`desktop-debug` review loops (gateway #168).
 - `#912` (engine 27): durable temporary-error retry (`temporary_error_retry`). Today's gateway does not declare or forward `temporary_error_retry` yet, so runs keep today's behaviour until the gateway adopts it.
 
+**Tamma `release/engine-29` (engine 29: #933, #934, #935, #938, #939; engine 28 is not moved).**
+- `#933`: answers to review questions; covered by the engine's own tests. An app needs no change.
+- `#934` (feature floor engine 28): verify steps announce `accepts_checks_absent` (`["build", "lint"]`) and accept `checks_absent` for checks a project does not define (`400 invalid_checks_absent` on unknown names).
+- `#935`: `desktop-debug` runs for clients declaring `settle_choices` advance from exhausted `settle` without votes to `settle_orchestrator` (`review_settle_person`).
+- `#938`: stage-level `action.outcome` is recorded (omitting `action_key`) when a step asks for `action_outcome` without a declared action call (`desktop-issue-cycle`/`sync`).
+- `#939`: `delivers_changes` in catalog and start answers means landing code in the repository (`desktop-issue-cycle`: `true`; `desktop-triage` and reading flows with `git_read`/`forge_read`/`web`: `false`).
+
 **Tamma engine 26 ("Change something first").** The gateway takes this before the cells move; a cell
 of engine 25 ignores it and offers no such option. What a client does is in DESKTOP-CLIENT.md
 (`approval_changes`).

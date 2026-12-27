@@ -210,6 +210,11 @@ run_case "some of (b): switched-off child under enabled parent" 1 none some "" "
 run_case "both (a) and (b)" 1 some some "" "triage-item-cycle" "research" \
   STUB_KV="$GOOD_INDEX" STUB_RUNS="D|triage-item-cycle\nD|research\nEND|OK\n"
 
+# 6b. A caller can ask for the number of the list that was read.
+env PATH="$stub/bin:$PATH" STUB_DIR="$stub" STUB_KV="$GOOD_INDEX" STUB_RUNS="END|OK\n" FLOW_SEQ_OUT="$stub/seq" \
+  bash "$script" "$stub/docker-compose.cells.yml" desktop >/dev/null 2>&1 || true
+[[ "$(cat "$stub/seq" 2>/dev/null)" =~ ^[0-9]+$ ]] || fail "the list number was not written for the caller"
+
 # 7. Unreadable database / runs query cases -> unknown + exact fixed-word reason on stderr.
 run_case "unreadable DB (runs query docker exec fails)" 1 unknown unknown "runs query" "" "" \
   STUB_KV="$GOOD_INDEX" STUB_RUNS="fail"
@@ -323,6 +328,8 @@ if grep -qE '^ +for sf in .*unexpected-runs\.sh' "$wf"; then
 fi
 grep -qF 'deploy/hetzner/unexpected-runs.sh' deploy/hetzner/invoke-pool-move.sh \
   || fail "invoke-pool-move.sh must keep staging its own copy of unexpected-runs.sh"
+grep -qF 'paused-runs.sh' deploy/hetzner/invoke-pool-move.sh \
+  || fail "invoke-pool-move.sh must stage paused-runs.sh"
 paused_ln="$(grep -nF 'bash paused-runs.sh ' "$wf" | head -n1 | cut -d: -f1 || true)"
 stuck_ln="$(grep -nF 'bash stuck-runs.sh ' "$wf" | head -n1 | cut -d: -f1 || true)"
 relay_fin_ln="$(grep -nF 'bash deploy/hetzner/flow-relay-keys.sh finish' "$wf" | head -n1 | cut -d: -f1 || true)"
