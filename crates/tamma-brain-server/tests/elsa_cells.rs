@@ -4010,7 +4010,7 @@ async fn release_publish_cases(c: &Client<'_>) {
     for id in [FLOW, PARENT] {
         let entry = catalog_entry(&listed, id)
             .unwrap_or_else(|| panic!("{id} is not listed: {}", shown(&r.body)));
-        let want = reaches_outside(id);
+        let want = expected_catalog_delivers_changes(id);
         eprintln!(
             ">>> Release check: with release_publish: {id} available={} delivers_changes={} (files: {want})",
             entry["available"], entry["delivers_changes"]
@@ -4024,15 +4024,15 @@ async fn release_publish_cases(c: &Client<'_>) {
     let parent_entry = catalog_entry(&listed, PARENT).expect("listed").clone();
     let started = start_declaring(c, PARENT, EVERY_CAPABILITY).await;
     assert_eq!(started.status, StatusCode::OK, "{}", shown(&started.body));
+    let parent_want = expected_catalog_delivers_changes(PARENT);
     eprintln!(
-        ">>> Release check: start of {PARENT}: delivers_changes={} (catalog: {}, files: {})",
+        ">>> Release check: start of {PARENT}: delivers_changes={} (catalog: {}, files: {parent_want})",
         started.body["delivers_changes"],
         parent_entry["delivers_changes"],
-        reaches_outside(PARENT)
     );
     assert_eq!(
         started.body["delivers_changes"],
-        reaches_outside(PARENT),
+        parent_want,
         "{}",
         shown(&started.body)
     );
@@ -4084,17 +4084,17 @@ async fn release_publish_cases(c: &Client<'_>) {
     );
 
     // One run of the root flow to the call for each answer the client may give.
+    let flow_want = expected_catalog_delivers_changes(FLOW);
     for outcome in ["done", "denied"] {
         let start = start_declaring(c, FLOW, EVERY_CAPABILITY).await;
         assert_eq!(start.status, StatusCode::OK, "{}", shown(&start.body));
         eprintln!(
-            ">>> Release check: start of {FLOW} ({outcome} run): delivers_changes={} (files: {})",
+            ">>> Release check: start of {FLOW} ({outcome} run): delivers_changes={} (files: {flow_want})",
             start.body["delivers_changes"],
-            reaches_outside(FLOW)
         );
         assert_eq!(
             start.body["delivers_changes"],
-            reaches_outside(FLOW),
+            flow_want,
             "{}",
             shown(&start.body)
         );
@@ -4338,7 +4338,7 @@ async fn listed_with(c: &Client<'_>, check: &str, flow: &str) {
     let entry = catalog_entry(&listed, flow)
         .unwrap_or_else(|| panic!("{flow} is not listed: {}", shown(&r.body)))
         .clone();
-    let want = reaches_outside(flow);
+    let want = expected_catalog_delivers_changes(flow);
     eprintln!(
         ">>> {check}: every capability: {flow} available={} delivers_changes={} (files: {want})",
         entry["available"], entry["delivers_changes"]
@@ -4354,14 +4354,14 @@ async fn listed_with(c: &Client<'_>, check: &str, flow: &str) {
 async fn started_in_body(c: &Client<'_>, check: &str, flow: &str) -> (Cursor, Value) {
     let start = start_declaring_in_body(c, flow, EVERY_CAPABILITY).await;
     assert_eq!(start.status, StatusCode::OK, "{}", shown(&start.body));
+    let want = expected_catalog_delivers_changes(flow);
     eprintln!(
-        ">>> {check}: start of {flow}, capabilities in the body: delivers_changes={} (files: {})",
+        ">>> {check}: start of {flow}, capabilities in the body: delivers_changes={} (files: {want})",
         start.body["delivers_changes"],
-        reaches_outside(flow)
     );
     assert_eq!(
         start.body["delivers_changes"],
-        reaches_outside(flow),
+        want,
         "{}",
         shown(&start.body)
     );

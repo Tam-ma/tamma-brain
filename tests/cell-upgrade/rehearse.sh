@@ -179,70 +179,106 @@ assert_no_cell_sessions() {
 }
 
 # Age UpdatedAt of our own time-limit parity runs in elsa-desktop-db while desktop cells
-# are stopped (same SQL for 7b9904a and b1be75c; no change to product settings).
+# are stopped (same SQL for 7b9904a and engine 28; no change to product settings).
+# The gateway maps Elsa child instance IDs to opaque UUIDs on the wire, while in Elsa's DB
+# every instance in a tree shares the root's CorrelationId. Roots are addressed by
+# CorrelationId + ParentWorkflowInstanceId IS NULL; children are addressed by CorrelationId
+# + ParentWorkflowInstanceId IS NOT NULL (and Status / deterministic ORDER BY "Id").
+# Every UPDATE checks its exact row count and reads back Status/SubStatus/UpdatedAt age.
 age_time_limit_runs() {
-  local ctrl_key="$1"
-  python3 - "$RUNS_JSON" "$ctrl_key" <<'PY' | run_rehearsal_psql elsa-desktop-db >/dev/null
+  local ctrl_key="$1" tmp_out="${WORK_DIR}/age-check.out"
+  python3 - "$RUNS_JSON" "$ctrl_key" <<'PY' | run_rehearsal_psql elsa-desktop-db -t -A > "$tmp_out"
 import json, sys
 runs = json.load(open(sys.argv[1]))
 ctrl_key = sys.argv[2]
 def q(s): return "'" + s.replace("'", "''") + "'"
+
+u_id = runs["tl_parent_under_run"]["run_id"]
+rc_id = runs["tl_parent_recent_child_run"]["run_id"]
+hc_id = runs["tl_parent_human_child_run"]["run_id"]
+pc_id = runs["tl_partial_close_run"]["run_id"]
+
+# (case_label, where_sql, interval_sql, expected_rows, expected_status, min_age_h, max_age_h)
+specs = [
+    ("a:tl_question_run:root", f'"CorrelationId" = {q(runs["tl_question_run"]["run_id"])} AND "ParentWorkflowInstanceId" IS NULL', "48 hours", 1, "Running", 47, 49),
+    ("b1:tl_parent_under_run:root", f'"CorrelationId" = {q(u_id)} AND "ParentWorkflowInstanceId" IS NULL', "23 hours", 1, "Running", 22, 24),
+    ("b1:tl_parent_under_run:children", f'"CorrelationId" = {q(u_id)} AND "ParentWorkflowInstanceId" IS NOT NULL', "23 hours", 2, "Running", 22, 24),
+    ("b2:tl_parent_recent_child_run:root", f'"CorrelationId" = {q(rc_id)} AND "ParentWorkflowInstanceId" IS NULL', "48 hours", 1, "Running", 47, 49),
+    ("b2:tl_parent_recent_child_run:child0_old", f'"Id" = (SELECT "Id" FROM "Elsa"."WorkflowInstances" WHERE "CorrelationId" = {q(rc_id)} AND "ParentWorkflowInstanceId" IS NOT NULL ORDER BY "Id" LIMIT 1 OFFSET 0)', "48 hours", 1, "Running", 47, 49),
+    ("b2:tl_parent_recent_child_run:child1_recent", f'"Id" = (SELECT "Id" FROM "Elsa"."WorkflowInstances" WHERE "CorrelationId" = {q(rc_id)} AND "ParentWorkflowInstanceId" IS NOT NULL ORDER BY "Id" LIMIT 1 OFFSET 1)', "1 hour", 1, "Running", 0, 2),
+    ("b3:tl_parent_human_child_run:root", f'"CorrelationId" = {q(hc_id)} AND "ParentWorkflowInstanceId" IS NULL', "48 hours", 1, "Running", 47, 49),
+    ("b3:tl_parent_human_child_run:children", f'"CorrelationId" = {q(hc_id)} AND "ParentWorkflowInstanceId" IS NOT NULL', "48 hours", 2, "Running", 47, 49),
+    ("c:tl_close_to_limit_run:root", f'"CorrelationId" = {q(runs["tl_close_to_limit_run"]["run_id"])} AND "ParentWorkflowInstanceId" IS NULL', "23 hours", 1, "Running", 22, 24),
+    ("d:tl_partial_close_run:root", f'"CorrelationId" = {q(pc_id)} AND "ParentWorkflowInstanceId" IS NULL', "48 hours", 1, "Running", 47, 49),
+    ("d:tl_partial_close_run:child_open", f'"CorrelationId" = {q(pc_id)} AND "ParentWorkflowInstanceId" IS NOT NULL AND "Status" = \'Running\'', "48 hours", 1, "Running", 47, 49),
+    ("d:tl_partial_close_run:child_finished", f'"CorrelationId" = {q(pc_id)} AND "ParentWorkflowInstanceId" IS NOT NULL AND "Status" = \'Finished\'', "1 hour", 1, "Finished", 0, 2),
+    (f"ctrl:{ctrl_key}:root", f'"CorrelationId" = {q(runs[ctrl_key]["run_id"])} AND "ParentWorkflowInstanceId" IS NULL', "48 hours", 1, "Running", 47, 49),
+]
+
 stmts = ["BEGIN;"]
-# (a) waiting at a question, >24h old
-stmts.append(f'UPDATE "Elsa"."WorkflowInstances" SET "UpdatedAt" = NOW() - interval \'48 hours\' WHERE "CorrelationId" = {q(runs["tl_question_run"]["run_id"])};')
-# (b1) parent with parked subtasks just under 24h (root + all children)
-u = runs["tl_parent_under_run"]
-u_ids = [u["run_id"]] + [c["child_run_id"] for c in u["children"]]
-stmts.append(f'UPDATE "Elsa"."WorkflowInstances" SET "UpdatedAt" = NOW() - interval \'23 hours\' WHERE "CorrelationId" IN ({",".join(q(x) for x in u_ids)});')
-# (b2) root >24h, child 0 >24h, child 1 touched 1h ago
-rc = runs["tl_parent_recent_child_run"]
-stmts.append(f'UPDATE "Elsa"."WorkflowInstances" SET "UpdatedAt" = NOW() - interval \'48 hours\' WHERE "CorrelationId" IN ({q(rc["run_id"])}, {q(rc["children"][0]["child_run_id"])});')
-stmts.append(f'UPDATE "Elsa"."WorkflowInstances" SET "UpdatedAt" = NOW() - interval \'1 hour\' WHERE "CorrelationId" = {q(rc["children"][1]["child_run_id"])};')
-# (b3) parent >24h where child 0 waits for a person (>24h)
-hc = runs["tl_parent_human_child_run"]
-hc_ids = [hc["run_id"]] + [c["child_run_id"] for c in hc["children"]]
-stmts.append(f'UPDATE "Elsa"."WorkflowInstances" SET "UpdatedAt" = NOW() - interval \'48 hours\' WHERE "CorrelationId" IN ({",".join(q(x) for x in hc_ids)});')
-# (c) single run close to 24h limit
-stmts.append(f'UPDATE "Elsa"."WorkflowInstances" SET "UpdatedAt" = NOW() - interval \'23 hours\' WHERE "CorrelationId" = {q(runs["tl_close_to_limit_run"]["run_id"])};')
-# (d) tree with one recently finished subtask (1h) under an old root + open sibling (48h)
-pc = runs["tl_partial_close_run"]
-stmts.append(f'UPDATE "Elsa"."WorkflowInstances" SET "UpdatedAt" = NOW() - interval \'48 hours\' WHERE "CorrelationId" IN ({q(pc["run_id"])}, {q(pc["children"][1]["child_run_id"])});')
-stmts.append(f'UPDATE "Elsa"."WorkflowInstances" SET "UpdatedAt" = NOW() - interval \'1 hour\' WHERE "CorrelationId" = {q(pc["children"][0]["child_run_id"])};')
-# control run well over 24h (must be closed by the sweep on both versions)
-stmts.append(f'UPDATE "Elsa"."WorkflowInstances" SET "UpdatedAt" = NOW() - interval \'48 hours\' WHERE "CorrelationId" = {q(runs[ctrl_key]["run_id"])};')
+for label, where_sql, interval_sql, exp_rows, exp_st, min_h, max_h in specs:
+    stmts.append(f"""
+WITH upd AS (
+  UPDATE "Elsa"."WorkflowInstances"
+  SET "UpdatedAt" = NOW() - interval '{interval_sql}'
+  WHERE {where_sql}
+  RETURNING "Status", "SubStatus", EXTRACT(EPOCH FROM (NOW() - "UpdatedAt")) / 3600.0 AS age_h
+)
+SELECT {q(label)} || '|' || COUNT(*) || '|' || {exp_rows} || '|' ||
+       COALESCE(string_agg(DISTINCT "Status", ','), 'NONE') || '|' || {q(exp_st)} || '|' ||
+       COALESCE(string_agg(DISTINCT COALESCE("SubStatus", ''), ','), 'NONE') || '|' ||
+       CASE WHEN COUNT(*) = {exp_rows}
+             AND COUNT(*) FILTER (WHERE "Status" = {q(exp_st)} AND age_h >= {min_h} AND age_h <= {max_h}) = {exp_rows}
+            THEN 'OK' ELSE 'FAIL' END
+FROM upd;
+""")
 stmts.append("COMMIT;")
 print("\n".join(stmts))
 PY
+  local line lbl got_n exp_n got_st exp_st got_sub verdict
+  while IFS='|' read -r lbl got_n exp_n got_st exp_st got_sub verdict; do
+    [ -n "$lbl" ] || continue
+    if [ "$verdict" != "OK" ]; then
+      echo "::error::[age_time_limit_runs] case=${lbl} rows=${got_n} (expected ${exp_n}) status=${got_st} (expected ${exp_st}) sub_status=${got_sub}" >&2
+      rm -f "$tmp_out"
+      exit 1
+    fi
+  done < "$tmp_out"
+  rm -f "$tmp_out"
 }
 
 # Prove a parked-run sweep really ran (control run closed to Finished) and assert all 6
 # protected runs (a, b1, b2, b3, c, d) stayed Running/open.
 verify_time_limit_sweep() {
-  local phase="$1" ctrl_key="$2" ctrl_id ctrl_st ok=0
+  local phase="$1" ctrl_key="$2" ctrl_id ctrl_row ok=0
   ctrl_id="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))[sys.argv[2]]["run_id"])' "$RUNS_JSON" "$ctrl_key")"
   for _ in $(seq 1 60); do
-    ctrl_st="$(run_rehearsal_psql elsa-desktop-db -t -A -v run_id="$ctrl_id" <<'SQL'
-SELECT COALESCE(MIN("Status"), '') FROM "Elsa"."WorkflowInstances" WHERE "CorrelationId" = :'run_id';
-SQL
-)"
-    if [ "$ctrl_st" = "Finished" ]; then ok=1; break; fi
-    sleep 1
-  done
-  if [ "$ok" -ne 1 ]; then
-    echo "::error::[time-limit:${phase}] control run (${ctrl_key}) was not closed by parked-run sweep within 60s" >&2
-    exit 1
-  fi
-  local check_key cid st
-  for check_key in tl_question_run tl_parent_under_run tl_parent_recent_child_run tl_parent_human_child_run tl_close_to_limit_run tl_partial_close_run; do
-    cid="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))[sys.argv[2]]["run_id"])' "$RUNS_JSON" "$check_key")"
-    st="$(run_rehearsal_psql elsa-desktop-db -t -A -v run_id="$cid" <<'SQL'
-SELECT COALESCE(MIN("Status"), '') || '|' || COALESCE(MIN("FinishedAt"::text), 'NULL')
+    ctrl_row="$(run_rehearsal_psql elsa-desktop-db -t -A -v run_id="$ctrl_id" <<'SQL'
+SELECT COUNT(*) || '|' || COALESCE(MIN("Status"), 'NONE') || '|' || COALESCE(MIN("SubStatus"), 'NONE')
 FROM "Elsa"."WorkflowInstances"
 WHERE "CorrelationId" = :'run_id' AND "ParentWorkflowInstanceId" IS NULL;
 SQL
 )"
-    if [ "$st" != "Running|NULL" ]; then
-      echo "::error::[time-limit:${phase}] protected run ${check_key} did not stay Running" >&2
+    if [[ "$ctrl_row" == 1\|Finished\|* ]]; then ok=1; break; fi
+    sleep 1
+  done
+  if [ "$ok" -ne 1 ]; then
+    IFS='|' read -r c_rows c_st c_sub <<<"$ctrl_row"
+    echo "::error::[time-limit:${phase}] control case=${ctrl_key} not closed within 60s (rows=${c_rows} status=${c_st} sub_status=${c_sub})" >&2
+    exit 1
+  fi
+  local check_key cid row r_cnt r_st r_sub r_fin
+  for check_key in tl_question_run tl_parent_under_run tl_parent_recent_child_run tl_parent_human_child_run tl_close_to_limit_run tl_partial_close_run; do
+    cid="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))[sys.argv[2]]["run_id"])' "$RUNS_JSON" "$check_key")"
+    row="$(run_rehearsal_psql elsa-desktop-db -t -A -v run_id="$cid" <<'SQL'
+SELECT COUNT(*) || '|' || COALESCE(MIN("Status"), 'NONE') || '|' || COALESCE(MIN("SubStatus"), 'NONE') || '|' || COALESCE(MIN("FinishedAt"::text), 'NULL')
+FROM "Elsa"."WorkflowInstances"
+WHERE "CorrelationId" = :'run_id' AND "ParentWorkflowInstanceId" IS NULL;
+SQL
+)"
+    IFS='|' read -r r_cnt r_st r_sub r_fin <<<"$row"
+    if [ "$r_cnt" != "1" ] || [ "$r_st" != "Running" ] || [ "$r_fin" != "NULL" ]; then
+      echo "::error::[time-limit:${phase}] protected case=${check_key} did not stay Running (rows=${r_cnt} status=${r_st} sub_status=${r_sub})" >&2
       exit 1
     fi
   done
@@ -411,15 +447,40 @@ python3 tests/cell-upgrade/driver.py check-saas "$GATEWAY_URL" "$KEY_DIR" "$RUNS
 # mark case (e) middle subtask finished normally while grandchild stays live, restart 7b9904a
 # so its startup sweep runs, verify control closes and all 6 protected runs stay Running.
 dc stop -t 30 desktop-cell-1 desktop-cell-2 >/dev/null
-mid_3l_id="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["cancel_3level_run"]["mid_run_id"])' "$RUNS_JSON")"
-run_rehearsal_psql elsa-desktop-db -v mid_id="$mid_3l_id" <<'SQL' >/dev/null
-UPDATE "Elsa"."WorkflowInstances"
-SET "Status" = 'Finished', "SubStatus" = 'Finished', "FinishedAt" = NOW()
-WHERE "CorrelationId" = :'mid_id';
-DELETE FROM "Elsa"."Bookmarks" b
-USING "Elsa"."WorkflowInstances" w
-WHERE b."WorkflowInstanceId" = w."Id" AND w."CorrelationId" = :'mid_id';
+# Case (e): mark tree-mid (addressed by root CorrelationId + DefinitionId='tree-mid') Finished
+# with 0 bookmarks while tree-root and contract-part grandchild stay Running, verifying exact row counts.
+root_3l_id="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["cancel_3level_run"]["run_id"])' "$RUNS_JSON")"
+c3_setup="$(run_rehearsal_psql elsa-desktop-db -t -A -v root_id="$root_3l_id" <<'SQL'
+WITH mid AS (
+  SELECT "Id" FROM "Elsa"."WorkflowInstances"
+  WHERE "CorrelationId" = :'root_id' AND "DefinitionId" = 'tree-mid' AND "ParentWorkflowInstanceId" IS NOT NULL
+),
+upd AS (
+  UPDATE "Elsa"."WorkflowInstances"
+  SET "Status" = 'Finished', "SubStatus" = 'Finished', "FinishedAt" = NOW()
+  WHERE "Id" IN (SELECT "Id" FROM mid)
+  RETURNING "Id"
+),
+del_bm AS (
+  DELETE FROM "Elsa"."Bookmarks"
+  WHERE "WorkflowInstanceId" IN (SELECT "Id" FROM mid)
+  RETURNING "Id"
+)
+SELECT
+  (SELECT COUNT(*) FROM upd) || '|' ||
+  (SELECT COUNT(*) FROM del_bm) || '|' ||
+  (SELECT COUNT(*) || ':' || COALESCE(MIN("Status"), 'NONE') || ':' || COALESCE(MIN("SubStatus"), 'NONE')
+     FROM "Elsa"."WorkflowInstances" WHERE "CorrelationId" = :'root_id' AND "DefinitionId" = 'tree-root' AND "ParentWorkflowInstanceId" IS NULL) || '|' ||
+  (SELECT COUNT(*) || ':' || COALESCE(MIN("Status"), 'NONE') || ':' || COALESCE(MIN("SubStatus"), 'NONE')
+     FROM "Elsa"."WorkflowInstances" WHERE "CorrelationId" = :'root_id' AND "DefinitionId" = 'contract-part' AND "ParentWorkflowInstanceId" IS NOT NULL);
 SQL
+)"
+IFS='|' read -r c3_upd_n c3_bm_n c3_root_st c3_leaf_st <<<"$c3_setup"
+if [ "$c3_upd_n" != "1" ] || [ "$c3_bm_n" -lt 1 ] || [[ "$c3_root_st" != 1:Running:* ]] || [[ "$c3_leaf_st" != 1:Running:* ]]; then
+  echo "::error::[case (e) setup] cancel_3level_run unexpected state (mid_updated=${c3_upd_n} mid_bm_deleted=${c3_bm_n} root=${c3_root_st} leaf=${c3_leaf_st})" >&2
+  exit 1
+fi
+echo ">>> [case (e) setup] cancel_3level_run verified: mid=Finished (rows=${c3_upd_n}, bm_deleted=${c3_bm_n}), root=${c3_root_st}, leaf=${c3_leaf_st}"
 age_time_limit_runs tl_control_pre_run
 dc up -d --wait --wait-timeout 180 desktop-cell-1 desktop-cell-2 >/dev/null
 verify_time_limit_sweep "pre-move-7b9904a" tl_control_pre_run
@@ -433,6 +494,7 @@ DELETE FROM "Elsa"."Bookmarks" b
 USING "Elsa"."WorkflowInstances" w
 WHERE b."WorkflowInstanceId" = w."Id"
   AND w."CorrelationId" = :'run_id'
+  AND w."ParentWorkflowInstanceId" IS NULL
 RETURNING b."Id";
 SQL
 )"
@@ -440,7 +502,7 @@ SQL
 finished_run_id="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["finished_run"]["run_id"])' "$RUNS_JSON")"
 pre_fin_row="$(run_rehearsal_psql elsa-desktop-db -t -A -v run_id="$finished_run_id" <<'SQL'
 SELECT COUNT(*) || '|' || COALESCE(MIN("Id"), '') || '|' || COALESCE(MIN("Status"), '') || '|' || COALESCE(MIN("FinishedAt"::text), '')
-FROM "Elsa"."WorkflowInstances" WHERE "CorrelationId" = :'run_id';
+FROM "Elsa"."WorkflowInstances" WHERE "CorrelationId" = :'run_id' AND "ParentWorkflowInstanceId" IS NULL;
 SQL
 )"
 [[ "$pre_fin_row" == 1\|*\|Finished\|* ]] \
@@ -911,7 +973,7 @@ SELECT COUNT(DISTINCT w."Id") || '|' || COALESCE(MIN(w."Status"), '') || '|' ||
        COUNT(b."Id") FILTER (WHERE b."Name" = 'Elsa.Delay')
 FROM "Elsa"."WorkflowInstances" w
 LEFT JOIN "Elsa"."Bookmarks" b ON b."WorkflowInstanceId" = w."Id"
-WHERE w."CorrelationId" = :'run_id';
+WHERE w."CorrelationId" = :'run_id' AND w."ParentWorkflowInstanceId" IS NULL;
 SQL
 )"
   [ "$row" = "1|Running|NULL|1" ] \
@@ -988,7 +1050,7 @@ SELECT COUNT(DISTINCT w."Id") || '|' || COALESCE(MIN(w."Status"), '') || '|' ||
        COUNT(b."Id")
 FROM "Elsa"."WorkflowInstances" w
 LEFT JOIN "Elsa"."Bookmarks" b ON b."WorkflowInstanceId" = w."Id"
-WHERE w."CorrelationId" = :'run_id';
+WHERE w."CorrelationId" = :'run_id' AND w."ParentWorkflowInstanceId" IS NULL;
 SQL
 )"
 IFS='|' read -r t_cnt t_st t_fin_ms t_bms <<<"$timer_db"
@@ -1031,7 +1093,7 @@ ev_hits_after="$(dc logs --no-color desktop-cell-1 desktop-cell-2 2>/dev/null | 
   || { echo "::error::finished_run /events did not hit upgraded desktop cell (before=${ev_hits_before} after=${ev_hits_after})" >&2; exit 1; }
 post_fin_row="$(run_rehearsal_psql elsa-desktop-db -t -A -v run_id="$finished_run_id" <<'SQL'
 SELECT COUNT(*) || '|' || COALESCE(MIN("Id"), '') || '|' || COALESCE(MIN("Status"), '') || '|' || COALESCE(MIN("FinishedAt"::text), '')
-FROM "Elsa"."WorkflowInstances" WHERE "CorrelationId" = :'run_id';
+FROM "Elsa"."WorkflowInstances" WHERE "CorrelationId" = :'run_id' AND "ParentWorkflowInstanceId" IS NULL;
 SQL
 )"
 [ "$post_fin_row" = "$pre_fin_row" ] \
