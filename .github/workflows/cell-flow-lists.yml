@@ -61,44 +61,87 @@ jobs:
           chmod 600 "$SSH_DIR/id"
           printf '%s\n' "$HETZNER_SSH_HOST_KEY" > "$SSH_DIR/known_hosts"
 
-          ssh_rc=0
-          rows="$(ssh -i "$SSH_DIR/id" -p "${HETZNER_SSH_PORT:-22}" \
-            -o BatchMode=yes -o StrictHostKeyChecking=yes -o ConnectTimeout=15 \
-            -o UserKnownHostsFile="$SSH_DIR/known_hosts" \
-            "${HETZNER_SSH_USER:-root}@$HETZNER_HOST" \
-            "CELLS='$CELLS' bash -s" <<'REMOTE'
+          retry_secs="${CELL_FLOW_LISTS_RETRY_SECS:-60}"
+          poll_secs="${CELL_FLOW_LISTS_POLL_SECS:-5}"
+          [[ "$retry_secs" =~ ^[0-9]+$ ]] && [ "$retry_secs" -le 60 ] || retry_secs=60
+          [[ "$poll_secs" =~ ^[0-9]+$ ]] && [ "$poll_secs" -le 60 ] || poll_secs=5
+          deadline=$((SECONDS + retry_secs))
+
+          while :; do
+            ssh_rc=0
+            rows="$(ssh -i "$SSH_DIR/id" -p "${HETZNER_SSH_PORT:-22}" \
+              -o BatchMode=yes -o StrictHostKeyChecking=yes -o ConnectTimeout=15 \
+              -o UserKnownHostsFile="$SSH_DIR/known_hosts" \
+              "${HETZNER_SSH_USER:-root}@$HETZNER_HOST" \
+              "CELLS='$CELLS' bash -s" <<'REMOTE' 2>/dev/null
           set -euo pipefail
           cd /opt/tamma-brain/deploy
           for entry in $CELLS; do
             cell="${entry%%=*}"
             pool="${entry#*=}"
-            image="$(docker compose -f docker-compose.cells.yml ps --format '{{.Image}}' "$cell" </dev/null 2>/dev/null | head -n1 | tr -d '\t\r\n' || true)"
-            cid="$(docker compose -f docker-compose.cells.yml ps -q "$cell" </dev/null 2>/dev/null | head -n1 || true)"
-            digest=""
-            if [ -n "$cid" ]; then
-              img_id="$(docker inspect --format '{{.Image}}' "$cid" </dev/null 2>/dev/null | head -n1 || true)"
-              if [ -n "$img_id" ]; then
-                digest="$(docker image inspect --format '{{index .RepoDigests 0}}' "$img_id" </dev/null 2>/dev/null | head -n1 | tr -d '\t\r\n' || true)"
-                digest="${digest##*@}"
+            cids="$(docker compose -f docker-compose.cells.yml ps --status running -q "$cell" </dev/null 2>/dev/null | sed '/^$/d' || true)"
+            if [ -z "$cids" ]; then
+              printf '%s\t%s\tno_container\t-\t-\t-\t-\n' "$cell" "$pool"
+              continue
+            fi
+            cid_count="$(printf '%s\n' "$cids" | wc -l | tr -d ' ')"
+            if [ "$cid_count" -ne 1 ]; then
+              printf '%s\t%s\tmultiple_containers\t-\t-\t-\t-\n' "$cell" "$pool"
+              continue
+            fi
+            cid="$cids"
+            image="$(docker inspect --format '{{.Config.Image}}' "$cid" </dev/null 2>/dev/null | head -n1 | tr -d '\t\r\n' || true)"
+            img_id="$(docker inspect --format '{{.Image}}' "$cid" </dev/null 2>/dev/null | head -n1 | tr -d '\t\r\n' || true)"
+            digest="-"
+            if [ -n "$img_id" ]; then
+              if raw_digests="$(docker image inspect --format '{{range .RepoDigests}}{{.}}{{"\n"}}{{end}}' "$img_id" </dev/null 2>/dev/null)"; then
+                first_digest="$(printf '%s\n' "$raw_digests" | head -n1 | tr -d '\t\r\n')"
+                if [ -n "$first_digest" ]; then
+                  digest="${first_digest##*@}"
+                else
+                  digest="none"
+                fi
+              else
+                digest="-"
               fi
             fi
-            if manifest="$(docker compose -f docker-compose.cells.yml exec -T "$cell" \
-              curl --http2-prior-knowledge -fsS --max-time 5 http://localhost:8080/internal/brain/v1/manifest \
-              </dev/null 2>/dev/null)" && [ -n "$manifest" ]; then
-              manifest_b64="$(printf '%s' "$manifest" | base64 -w0)"
-            else
-              manifest_b64="-"
+            # Bound collected bytes before base64 (1 MiB + 1 byte so truncation is detected).
+            manifest_b64="$(
+              set +o pipefail
+              docker exec "$cid" curl --http2-prior-knowledge -fsS --max-time 5 \
+                http://localhost:8080/internal/brain/v1/manifest </dev/null 2>/dev/null \
+                | head -c 1048577 | base64 -w0
+            )"
+            cids_after="$(docker compose -f docker-compose.cells.yml ps --status running -q "$cell" </dev/null 2>/dev/null | sed '/^$/d' || true)"
+            if [ "$cids_after" != "$cid" ]; then
+              printf '%s\t%s\tcontainer_changed\t-\t-\t-\t-\n' "$cell" "$pool"
+              continue
             fi
-            printf '%s\t%s\t%s\t%s\t%s\n' \
-              "$cell" "$pool" "${image:--}" "${digest:--}" "${manifest_b64:--}"
+            printf '%s\t%s\tok\t%s\t%s\t%s\t%s\n' \
+              "$cell" "$pool" "${image:--}" "${img_id:--}" "${digest:--}" "${manifest_b64:--}"
           done
           REMOTE
-          )" || ssh_rc=$?
+            )" || ssh_rc=$?
 
-          parse_rc=0
-          printf '%s\n' "$rows" | python3 -I deploy/hetzner/cell-flow-lists.py "${CELL_LIST[@]}" || parse_rc=$?
-          if [ "$ssh_rc" -ne 0 ]; then
-            echo "::error::SSH collection failed (exit $ssh_rc)."
-            exit "$ssh_rc"
-          fi
-          exit "$parse_rc"
+            pending_flag=()
+            if [ "$ssh_rc" -eq 0 ] && [ "$SECONDS" -lt "$deadline" ]; then
+              pending_flag=(--pending-ok)
+            fi
+
+            parse_rc=0
+            out="$(printf '%s\n' "$rows" | python3 -I deploy/hetzner/cell-flow-lists.py ${pending_flag[@]+"${pending_flag[@]}"} "${CELL_LIST[@]}")" || parse_rc=$?
+            if [ "$ssh_rc" -eq 0 ] && [ "$parse_rc" -eq 3 ] && [ "$SECONDS" -lt "$deadline" ]; then
+              if [ "$poll_secs" -gt 0 ]; then
+                rem=$((deadline - SECONDS))
+                sleep "$((poll_secs < rem ? poll_secs : rem))"
+              fi
+              continue
+            fi
+
+            printf '%s\n' "$out"
+            if [ "$ssh_rc" -ne 0 ]; then
+              echo "::error::SSH collection failed (exit $ssh_rc)."
+              exit "$ssh_rc"
+            fi
+            exit "$parse_rc"
+          done
