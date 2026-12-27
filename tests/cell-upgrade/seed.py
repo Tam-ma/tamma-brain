@@ -1002,6 +1002,17 @@ def fetch_and_verify_open_directive_bookmarks(
     verify_open_rows_directive_bookmarks(rows, expected_wi_ids, label)
 
 
+# Open runs that age_time_limit_runs in rehearse.sh moves back by 23 to 48 hours.
+AGED_DESKTOP_RUN_KEYS = (
+    "tl_question_run",
+    "tl_parent_under_run",
+    "tl_parent_recent_child_run",
+    "tl_parent_human_child_run",
+    "tl_close_to_limit_run",
+    "tl_partial_close_run",
+)
+
+
 def expected_desktop_open_originals(runs: dict[str, Any], phase: str) -> set[str]:
     """Exact set of driver-seeded open root run IDs on Desktop at a given rehearsal point."""
     stay_open_keys = [
@@ -1995,7 +2006,7 @@ def cmd_self_test(repo_root: Path, relay_bin: str | None = None) -> None:
         {"run_id": rid} for rid in sorted(clone_set_large)[:48]
     ]
     driver.verify_active_runs(
-        {"runs": capped_runs},
+        {"runs": capped_runs, "more": True},
         orig_set,
         allowed_large,
         "self-test-active-capped-50",
@@ -2031,7 +2042,7 @@ def cmd_self_test(repo_root: Path, relay_bin: str | None = None) -> None:
             {"run_id": rid} for rid in sorted(clone_set_large)[:49]
         ]
         driver.verify_active_runs(
-            {"runs": too_many},
+            {"runs": too_many, "more": True},
             orig_set,
             allowed_large,
             "self-test-active-over-50",
@@ -2043,14 +2054,39 @@ def cmd_self_test(repo_root: Path, relay_bin: str | None = None) -> None:
     # Missing original id must fail
     try:
         driver.verify_active_runs(
-            {"runs": [{"run_id": "orig-1"}] + [{"run_id": rid} for rid in sorted(clone_set_large)[:49]]},
+            {
+                "runs": [{"run_id": "orig-1"}] + [{"run_id": rid} for rid in sorted(clone_set_large)[:49]],
+                "more": True,
+            },
             orig_set,
             allowed_large,
             "self-test-active-missing-orig",
         )
         raise AssertionError("expected missing original run_id in /active to fail")
-    except RuntimeError:
-        pass
+    except RuntimeError as exc:
+        assert "missing 1 expected original" in str(exc), exc
+
+    # A full list may leave out an aged original, and only when it says `more`.
+    one_left_out = [{"run_id": "orig-1"}] + [{"run_id": rid} for rid in sorted(clone_set_large)[:49]]
+    driver.verify_active_runs(
+        {"runs": one_left_out, "more": True},
+        orig_set,
+        allowed_large,
+        "self-test-active-aged",
+        aged_orig=frozenset({"orig-2"}),
+    )
+    for name, answer, allowed, aged in (
+        ("full list without more", {"runs": one_left_out}, allowed_large, {"orig-2"}),
+        ("another original left out", {"runs": one_left_out, "more": True}, allowed_large, {"orig-1"}),
+        ("short list", {"runs": [{"run_id": "orig-1"}], "more": True}, {"orig-1", "orig-2"}, {"orig-2"}),
+    ):
+        try:
+            driver.verify_active_runs(
+                answer, orig_set, allowed, "self-test-active-aged", aged_orig=frozenset(aged)
+            )
+        except RuntimeError:
+            continue
+        raise AssertionError(f"expected /active to fail: {name}")
 
     # 7b) Q12: driver.py (696, 749) and seed.py (1387) failure messages use fixed text, never actual values.
     class _FakeClient:

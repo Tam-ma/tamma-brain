@@ -1026,6 +1026,45 @@ wait_pool_flow_seq() {
   done
 }
 
+# Shared by the rehearsal parts.
+extract_timing() {
+  local pool="$1" action="$2" out="$3" line
+  line="$(grep -m1 -E "^>>> \[${pool}\] pool closed duration \(${action}\): [0-9]+s \(drain=[0-9]+s stop=[0-9]+s backup=[0-9]+s check=[0-9]+s db=[0-9]+s start_health=[0-9]+s stuck=[0-9]+s reopen=[0-9]+s\); the gateway holds requests up to 45s while closed unless waiter limits are reached$" <<<"$out" || true)"
+  [ -n "$line" ] || { echo "::error::missing per-phase closed duration line for ${pool} ${action}" >&2; exit 1; }
+  echo "$line"
+}
+total_of() { sed -nE 's/^>>> \[[^]]+\] pool closed duration \([^)]+\): ([0-9]+)s .*/\1/p' <<<"$1"; }
+
+# Publish one of the prepared flow lists and wait until both pools have loaded it.
+publish_flow_list() {
+  local seq="$1"
+  cp "${CELL_CONTRACT_STORE_DIR}/next/${seq}/${FLOWS_CHANNEL}/index.json" \
+    "${CELL_CONTRACT_STORE_DIR}/${FLOWS_CHANNEL}/index.json"
+  wait_pool_flow_seq desktop "$seq"
+  wait_pool_flow_seq saas "$seq"
+}
+
+# Time-limit parity check on restored 7b9904a: age UpdatedAt while stopped, restart 7b9904a,
+# verify tl_control_restore_run closes and all 5 protected runs stay Running.
+check_restored_desktop() {
+  dc stop -t 30 desktop-cell-1 desktop-cell-2 >/dev/null
+  age_time_limit_runs tl_control_restore_run tl_ret_control_restore_run
+  dc up -d --wait --wait-timeout 180 desktop-cell-1 desktop-cell-2 >/dev/null
+  verify_time_limit_sweep "after-restore-7b9904a" tl_control_restore_run tl_ret_control_restore_run
+  python3 tests/cell-upgrade/driver.py verify-reopened "$GATEWAY_URL" "$KEY_DIR" "$RUNS_JSON" after-restore "$SEED_STATE_JSON"
+}
+
+# Parts 2 and 3 run on their own machine: bring it to the state the parts before them leave
+# behind, with real moves only (nothing is written by hand).
+prepare_move_to_new() {
+  local pool="$1" op_id="$2" out
+  out="$(MOVE_POOL="$pool" run_wrapper "$op_id" upgrade "$NEW_TAG" 0 2>&1)"
+  grep -q "^POOL_MOVE_DONE action=upgrade pool=${pool} tag=${NEW_TAG}$" <<<"$out" \
+    || { echo "::error::preparation: ${pool} did not finish its move to ${NEW_TAG}" >&2; tail -n 25 <<<"$out" >&2; exit 1; }
+  check_resume_env "${pool}-cell-1" "true"
+  check_resume_env "${pool}-cell-2" "true"
+}
+
 if [ "$REHEARSAL_PART" = "all" ] || [ "$REHEARSAL_PART" = "part1" ]; then
 # 2b. Real-cell pre-move refusal checks (while desktop is open on OLD_TAG=27, no pin):
 #   - Refusal 1a: normal deploy (apply-pool-pins.sh) with newer engine image (29)
@@ -1248,13 +1287,7 @@ m2="$(run_rehearsal_psql elsa-desktop-db -t -A -c 'SELECT v FROM _restore_marker
 run_rehearsal_psql elsa-desktop-db -c 'DROP TABLE _restore_marker;' >/dev/null
 check_resume_env desktop-cell-1 ""
 check_resume_env desktop-cell-2 ""
-# Time-limit parity check on restored 7b9904a: age UpdatedAt while stopped, restart 7b9904a,
-# verify tl_control_restore_run closes and all 5 protected runs stay Running.
-dc stop -t 30 desktop-cell-1 desktop-cell-2 >/dev/null
-age_time_limit_runs tl_control_restore_run tl_ret_control_restore_run
-dc up -d --wait --wait-timeout 180 desktop-cell-1 desktop-cell-2 >/dev/null
-verify_time_limit_sweep "after-restore-7b9904a" tl_control_restore_run tl_ret_control_restore_run
-python3 tests/cell-upgrade/driver.py verify-reopened "$GATEWAY_URL" "$KEY_DIR" "$RUNS_JSON" after-restore "$SEED_STATE_JSON"
+check_restored_desktop
 python3 tests/cell-upgrade/driver.py check-saas      "$GATEWAY_URL" "$KEY_DIR" "$RUNS_JSON"
 
 # Point 6: finished move (done-desktop.env only) AND preflight failure followed by restore MUST be refused!
@@ -1443,14 +1476,6 @@ if [ "$rc" -eq 0 ] || ! grep -q "unclean_stop" <<<"$unc_out"; then
   tail -n 25 <<<"$unc_out" >&2
   exit 1
 fi
-extract_timing() {
-  local pool="$1" action="$2" out="$3" line
-  line="$(grep -m1 -E "^>>> \[${pool}\] pool closed duration \(${action}\): [0-9]+s \(drain=[0-9]+s stop=[0-9]+s backup=[0-9]+s check=[0-9]+s db=[0-9]+s start_health=[0-9]+s stuck=[0-9]+s reopen=[0-9]+s\); the gateway holds requests up to 45s while closed unless waiter limits are reached$" <<<"$out" || true)"
-  [ -n "$line" ] || { echo "::error::missing per-phase closed duration line for ${pool} ${action}" >&2; exit 1; }
-  echo "$line"
-}
-total_of() { sed -nE 's/^>>> \[[^]]+\] pool closed duration \([^)]+\): ([0-9]+)s .*/\1/p' <<<"$1"; }
-
 assert_went_back "unclean stop (OLD->NEW)" "$unc_out" "$old_img_id"
 section_done "3e_unclean. OLD->NEW failure before new cells start went back to OLD image (verified by image ID)"
 
@@ -1484,7 +1509,19 @@ fi
 if [ "$REHEARSAL_PART" = "all" ] || [ "$REHEARSAL_PART" = "part2" ]; then
 if [ "$REHEARSAL_PART" = "part2" ]; then
   snapshot_pool_state desktop "${WORK_DIR}/ref-1a.before"
+  # State part 1 leaves: flow list 4, one earlier Desktop move that was restored (its real
+  # backup is still there) with the restored runs checked and finished, and SaaS on NEW with its pin.
+  publish_flow_list 4
   OP_PRE_REST="rehearsal-upg-pre-rest"
+  kill_pg_at "after_one_started" "$OP_PRE_REST" upgrade "$NEW_TAG"
+  prep_rest="$(RESTORE_MOVE_ID="$OP_PRE_REST" run_wrapper "rehearsal-rest-1" restore "" 0 2>&1)"
+  grep -q "^POOL_MOVE_DONE action=restore pool=desktop tag=${OLD_TAG}$" <<<"$prep_rest" \
+    || { echo "::error::preparation: Desktop restore did not finish" >&2; tail -n 25 <<<"$prep_rest" >&2; exit 1; }
+  check_resume_env desktop-cell-1 ""
+  check_resume_env desktop-cell-2 ""
+  check_restored_desktop
+  prepare_move_to_new saas "rehearsal-saas-first-upg"
+  section_done "prepared part 2: earlier Desktop move restored from its real backup, SaaS on ${NEW_TAG}"
 fi
 # 4. Full upgrade kill drills (OLD -> NEW) + Point 7 overdue timer + Point 8 finished-run cell read:
 #    Use a generous rehearsal-only deadline (default 135s) covering 3 kill drills, 2x 10s drain,
@@ -1575,17 +1612,17 @@ snapshot_pool_state desktop "${WORK_DIR}/ref-2a-eng.after"
 assert_pool_state_unchanged "refusal-2a-engine (engine 25 before open)" "${WORK_DIR}/ref-2a-eng.before" "${WORK_DIR}/ref-2a-eng.after"
 record_refusal "2a_engine" "downgrade_engine_refused"
 
-# Refusal 5 (another move's real backup ID): OP_PRE_REST belongs to an earlier move, not OP_UPG.
-if [ ! -f "${STATE_DIR}/elsa-desktop-${OP_PRE_REST}.pgdump.gz" ]; then
-  cp "${STATE_DIR}/elsa-desktop-${OP_UPG}.pgdump.gz" "${STATE_DIR}/elsa-desktop-${OP_PRE_REST}.pgdump.gz"
-  cp "${STATE_DIR}/elsa-desktop-${OP_UPG}.pgdump.gz.sha256" "${STATE_DIR}/elsa-desktop-${OP_PRE_REST}.pgdump.gz.sha256" 2>/dev/null || true
-fi
+# Refusal 5 (another move's real backup ID): take the newest Desktop backup that is not this move's.
+other_backup="$(find "$STATE_DIR" -maxdepth 1 -name 'elsa-desktop-*.pgdump.gz' ! -name "elsa-desktop-${OP_UPG}.pgdump.gz" -printf '%T@ %f\n' | sort -rn | head -n1 | cut -d' ' -f2-)"
+[ -n "$other_backup" ] || { echo "::error::no backup of an earlier Desktop move to try" >&2; exit 1; }
+other_move_id="${other_backup#elsa-desktop-}"
+other_move_id="${other_move_id%.pgdump.gz}"
 snapshot_pool_state desktop "${WORK_DIR}/ref-5-other.before"
-rc=0; ref5o_out="$(RESTORE_MOVE_ID="$OP_PRE_REST" run_wrapper "rehearsal-ref-5-other-mid" restore "" 0 2>&1)" || rc=$?
+rc=0; ref5o_out="$(RESTORE_MOVE_ID="$other_move_id" run_wrapper "rehearsal-ref-5-other-mid" restore "" 0 2>&1)" || rc=$?
 if [ "$rc" -eq 0 ] || ! grep -q "restore_move_id_mismatch" <<<"$ref5o_out"; then
   echo "::error::Refusal 5 (another move's backup ID) was not refused (rc=${rc}): ${ref5o_out}" >&2; exit 1
 fi
-echo ">>> [refusal-5-other-move] restore with earlier move ID (${OP_PRE_REST}): rc=${rc} $(grep '::error' <<<"$ref5o_out" | head -n1)"
+echo ">>> [refusal-5-other-move] restore with earlier move ID (${other_move_id}): rc=${rc} $(grep '::error' <<<"$ref5o_out" | head -n1)"
 snapshot_pool_state desktop "${WORK_DIR}/ref-5-other.after"
 assert_pool_state_unchanged "refusal-5 (another move's backup ID)" "${WORK_DIR}/ref-5-other.before" "${WORK_DIR}/ref-5-other.after"
 record_refusal "5_other_move" "restore_move_id_mismatch"
@@ -1953,6 +1990,14 @@ section_done "5b. post-open refusals verified (normal deploy older image 29->27,
 fi
 
 if [ "$REHEARSAL_PART" = "all" ] || [ "$REHEARSAL_PART" = "part3" ]; then
+if [ "$REHEARSAL_PART" = "part3" ]; then
+  # State parts 1 and 2 leave: SaaS moved first, then Desktop, then flow list 5.
+  publish_flow_list 4
+  prepare_move_to_new saas "rehearsal-saas-first-upg"
+  prepare_move_to_new desktop "rehearsal-upg-1"
+  publish_flow_list 5
+  section_done "prepared part 3: SaaS and Desktop on ${NEW_TAG}, flow list 5 loaded"
+fi
 # 6. Clean uninterrupted Desktop upgrade timing & unfinished-move restore timing (10s drain).
 desk_upg_out="$(run_wrapper "rehearsal-time-desk-upg" upgrade "$NEW_TAG" 0 2>&1)"
 desk_upg_line="$(extract_timing desktop upgrade "$desk_upg_out")"

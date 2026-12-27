@@ -1361,6 +1361,7 @@ def verify_active_runs(
     allowed_ids: set[str],
     label: str,
     limit: int = ACTIVE_RUNS_LIMIT,
+    aged_orig: frozenset[str] = frozenset(),
 ) -> set[str]:
     """
     Validate a POST /v1/workflows/active response:
@@ -1369,7 +1370,9 @@ def verify_active_runs(
       or full limit when total > limit)
     - refuse duplicate run IDs
     - refuse any run ID outside originals + clones (allowed_ids)
-    - require all expected original open run IDs to be present
+    - require all expected original open run IDs to be present; the list holds the most
+      recently updated runs first, so when it is full the runs the rehearsal aged itself
+      (aged_orig) may be left out, and only when the answer says `more`
     """
     if not isinstance(body, dict):
         raise RuntimeError(f"{label}: non-object response")
@@ -1398,7 +1401,12 @@ def verify_active_runs(
         raise RuntimeError(
             f"{label}: returned {len(seen)} runs, expected {want_count} (total allowed={len(allowed_ids)}, limit={limit})"
         )
+    is_cut = len(allowed_ids) > limit
+    if is_cut and body.get("more") is not True:
+        raise RuntimeError(f"{label}: a full list did not say that there are more runs")
     missing_orig = expected_orig - seen
+    if is_cut:
+        missing_orig -= aged_orig
     if missing_orig:
         raise RuntimeError(
             f"{label}: missing {len(missing_orig)} expected original run(s)"
@@ -1447,11 +1455,15 @@ def cmd_verify_reopened(
         expected_open,
         f"[{phase}] /v1/workflows/active",
         limit=ACTIVE_RUNS_LIMIT,
+        # Moved 23 to 48 hours back by age_time_limit_runs; /open below lists every one of them.
+        aged_orig=frozenset(
+            state[key]["run_id"] for key in seed.AGED_DESKTOP_RUN_KEYS if key in state
+        ),
     )
     print(
         f">>> [{phase}] POST /v1/workflows/active: HTTP 200 "
         f"({len(active_ids)} unique runs within limit {ACTIVE_RUNS_LIMIT}, "
-        f"{len(expected_orig)} original runs verified by id)"
+        f"{len(expected_orig & active_ids)} of {len(expected_orig)} original runs in it, the others are aged ones)"
     )
 
     # 1b: compare active entries of core runs against pre-move snapshot

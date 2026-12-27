@@ -428,7 +428,7 @@ jobs:
     name: Whole-pool cell move rehearsal (${{ matrix.part }})
     # Pinned to ubuntu-24.04 for GNU timeout (ubuntu-26.04 ships uutils timeout).
     runs-on: ubuntu-24.04
-    timeout-minutes: 35
+    timeout-minutes: 50
     strategy:
       fail-fast: false
       matrix:
