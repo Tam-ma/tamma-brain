@@ -2079,10 +2079,10 @@ run_rehearsal_psql elsa-desktop-db \
   -c "DELETE FROM \"Elsa\".\"WorkflowInstances\" WHERE \"Id\" = 'drill-nonbrain-1';" >/dev/null
 # (b) appears only once the pool is closed and its cells are stopped.
 # Desktop runs NEW_IMAGE here and moves toward NEW2_TAG (a distinct newer image; OLD_TAG is
-# refused by Q4) so go-back proves NEW -> NEW2 returns to NEW_IMAGE.
+# refused: its engine is lower) so go-back proves NEW -> NEW2 returns to NEW_IMAGE.
 rc=0; prior_ref="$(run_wrapper "rehearsal-prior-old" upgrade "$OLD_TAG" 0 2>&1)" || rc=$?
-if [ "$rc" -eq 0 ] || ! grep -q "upgrade_to_prior_image" <<<"$prior_ref" || ! grep -q "was not closed" <<<"$prior_ref"; then
-  echo "::error::upgrading back to superseded OLD_TAG was not refused at preflight" >&2; exit 1
+if [ "$rc" -eq 0 ] || ! grep -q "downgrade_engine_refused" <<<"$prior_ref" || ! grep -q "was not closed" <<<"$prior_ref"; then
+  echo "::error::upgrading back to superseded OLD_TAG was not refused at preflight (rc=${rc}): ${prior_ref}" >&2; exit 1
 fi
 kill_pg_at "after_stop" "rehearsal-unexp-b" upgrade "$NEW2_TAG"
 run_rehearsal_psql elsa-desktop-db <<'SQL'
