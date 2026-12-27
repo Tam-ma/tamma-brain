@@ -13,8 +13,8 @@
 //!   `person_only: true`) and a person's `accept` advances to `fix`; without
 //!   `settle_choices`, exhausting `settle` stays on `settle` with `step_failed`.
 //! - #939: `delivers_changes` in `/v1/workflows/catalog` and `/v1/workflows/start`
-//!   is `true` for `desktop-issue-cycle`, `false` for `desktop-triage`, and
-//!   `false` for `read-notes` (reading flow with `git_read`/`forge_read`/`web`).
+//!   is `true` for `desktop-issue-cycle`, `false` for `fix-and-check`, and
+//!   `false` for `read-notes` (reading flow with `git_read`/`forge_read`/`web_fetch`).
 //!
 //! Part of `real_cell_disputes` (real_engine22.rs). Made-up runs only.
 
@@ -626,18 +626,16 @@ pub(super) async fn delivers_changes_on_real_cells(c: &Client<'_>) {
             .unwrap_or_else(|| panic!("{CHECK}: {fid} missing bool delivers_changes in catalog"))
     };
 
-    for (fid, in_catalog, want) in [
-        ("desktop-issue-cycle", true, true),
-        ("desktop-triage", false, false),
-        ("read-notes", true, false),
+    for (fid, want) in [
+        ("desktop-issue-cycle", true),
+        ("fix-and-check", false),
+        ("read-notes", false),
     ] {
-        if in_catalog {
-            assert_eq!(
-                catalog_delivers(fid),
-                want,
-                "{CHECK}: #939 catalog delivers_changes for {fid} must be {want}"
-            );
-        }
+        assert_eq!(
+            catalog_delivers(fid),
+            want,
+            "{CHECK}: #939 catalog delivers_changes for {fid} must be {want}"
+        );
         let start = start_in_context(c, fid, None, NONE).await;
         assert_eq!(
             start.status,
@@ -656,6 +654,6 @@ pub(super) async fn delivers_changes_on_real_cells(c: &Client<'_>) {
     }
 
     eprintln!(
-        ">>> {CHECK}: engine 28 #939 (delivers_changes: cycle=true, triage=false, read-notes=false) passed"
+        ">>> {CHECK}: engine 28 #939 (delivers_changes: cycle=true, fix-and-check=false, read-notes=false) passed"
     );
 }
