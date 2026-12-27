@@ -340,8 +340,8 @@ jobs:
               if [ -n "$POOL_UPGRADE_RESTORE_MOVE_ID" ]; then
                 echo "::error::Do not set pool_upgrade_restore_move_id except for restore."; exit 1
               fi
-              if [[ ! "$POOL_UPGRADE_IMAGE_TAG" =~ ^(sha-[0-9a-f]{7,40}|[0-9]+\.[0-9]+\.[0-9]+)$ ]]; then
-                echo "::error::pool_upgrade_image_tag must be a pinned sha-<commit> or semver tag (never main/latest)."; exit 1
+              if [[ ! "$POOL_UPGRADE_IMAGE_TAG" =~ ^sha-[0-9a-f]{7,40}$ ]]; then
+                echo "::error::pool_upgrade_image_tag must be an approved sha-<commit> tag (never main/latest)."; exit 1
               fi
             fi
             if [ -z "$ADMIN_TOKEN" ]; then

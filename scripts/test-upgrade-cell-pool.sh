@@ -4256,7 +4256,7 @@ STUB
   rm -f "$stub/u/mf_http.count" "$stub/u/mf_trace" "$stub/u/mf_fail.count"
   echo "PASS group: Manifest retries (M-retry-1..9)"
 
-  # F1-F22: the cells must hold the list the store has now; the printed next step fits the phase and works.
+  # F1-F26: the cells must hold the list the store has now; the printed next step fits the phase and works.
   f_reset() {
     rm -f "$stub/u/state/move-desktop.env" "$stub/u/state/done-desktop.env" "$stub/u/state/pin-desktop.env" "$stub/u/state/flows-desktop-"* \
       "$stub/u/mf_fail.count" "$stub/u/mf_behind.count" "$stub/u/cell_state."* "$stub/u/running_img."*
@@ -4337,6 +4337,43 @@ print(json.dumps({"schema":"tamma.signed-flow-index.v1","payload":base64.urlsafe
   rc=0; out_f22="$(run_u op-f22 upgrade TARGET_IMAGE="$F_NEW" 2>&1)" || rc=$?
   if [ "$rc" -eq 0 ] || ! grep -q "post_move_flows_behind" <<<"$out_f22" || ! grep -q "list 6 was seen before" <<<"$out_f22" || ! f_closed; then
     fail "F22 (store went back to an older list): expected post_move_flows_behind with pool closed! rc=$rc out=$out_f22"
+  fi
+  grep -q '^- Next step: publish a flow list with a number above 6, then .*pool_upgrade_action=upgrade' <<<"$out_f22" || fail "F22: expected the newer list as next step: $out_f22"
+  # F23: the number of a list for another channel does not count.
+  f_reset
+  f23_idx="$(F_IDX="$f_idx6" python3 -c '
+import base64, json, os
+e = json.loads(os.environ["F_IDX"]); p = e["payload"]
+d = json.loads(base64.urlsafe_b64decode(p + "=" * (-len(p) % 4))); d["channel"] = "other"; d["seq"] = 9999999
+e["payload"] = base64.urlsafe_b64encode(json.dumps(d).encode()).decode().rstrip("="); print(json.dumps(e))')"
+  rc=0; out_f23="$(run_u op-f23 upgrade TARGET_IMAGE="$F_NEW" STUB_POST_INDEX_JSON="$f23_idx" 2>&1)" || rc=$?
+  if [ "$rc" -eq 0 ] || ! grep -q "post_move_index_unreadable" <<<"$out_f23" || ! grep -q '^FLOW_SEQ=5$' "$stub/u/state/move-desktop.env" || ! f_closed; then
+    fail "F23 (list of another channel): expected post_move_index_unreadable and the number kept! rc=$rc out=$out_f23"
+  fi
+  # F24: the last look before opening counts as well.
+  f24="$(bash -c '
+    eval "$(sed -n "/^list_still_current()/,/^}/p;/^raise_flow_seq()/,/^}/p" "$1")"
+    within_deadline() { shift; "$@"; }; fetch_flow_index() { :; }; flow_index_seq() { echo 6; }; read_cell_flows() { echo "production 5"; }
+    LIST_END=9 VERIFIED_LIST="production 5" CELL1=a CELL2=b FLOW_SEQ=5 MOVE_FILE=/nonexistent
+    list_still_current || echo "again $FLOW_SEQ"' _ "$upgrade" 2>&1)"
+  [ "$f24" = "again 6" ] || fail "F24 (last look): got: $f24"
+  # F25: after a failed going back (no closing time in the move file) a later early failure still names the dispatch.
+  f_reset
+  rc=0; run_u op-f25 upgrade TARGET_IMAGE="$F_NEW" STUB_UNEXP_LATE=1 STUB_UNEXP_NB=some STUB_UNHEALTHY=1 >/dev/null 2>&1 || rc=$?
+  { [ "$rc" -ne 0 ] && grep -q "^CLOSED_AT=''$" "$stub/u/state/move-desktop.env"; } || fail "F25 setup: expected a failed going back: $(cat "$stub/u/state/move-desktop.env")"
+  rc=0; out_f25="$(run_u op-f25b upgrade TARGET_IMAGE="$F_NEW" STUB_FOREIGN_DB_LOOKUP_FAILS=1 2>&1)" || rc=$?
+  if [ "$rc" -eq 0 ] || ! grep -q "(backup_check_failed)" <<<"$out_f25" || ! grep -q '^- Next step: repeat the upgrade: .*pool_upgrade_action=upgrade' <<<"$out_f25"; then
+    fail "F25 (early failure after a failed going back): expected the upgrade as next step! rc=$rc out=$out_f25"
+  fi
+  # F26: a saved backup that is damaged: no dispatch leads out, the guide's manual way is named.
+  f_reset
+  rc=0; run_u op-f26 upgrade TARGET_IMAGE="$F_NEW" STUB_MANIFEST_FAIL_N=99 >/dev/null 2>&1 || rc=$?
+  rm -f "$stub/u/mf_fail.count"
+  f26_bak="$(sed -n 's/^BACKUP_FILE=//p' "$stub/u/state/move-desktop.env")"
+  if [ -f "$f26_bak" ]; then echo damaged > "$f26_bak"; else fail "F26 setup: no saved backup"; fi
+  rc=0; out_f26="$(run_u op-f26b restore RESTORE_MOVE_ID=op-f26 2>&1)" || rc=$?
+  if [ "$rc" -eq 0 ] || ! grep -q '^- Next step: .*Manual recovery when move state is lost' <<<"$out_f26" || grep -q '^- Next step: .*pool_upgrade_action=' <<<"$out_f26"; then
+    fail "F26 (damaged backup): expected the manual way! rc=$rc out=$out_f26"
   fi
   # F2: a cell that takes the current list over within the time does not stop the move.
   f_reset
@@ -4520,7 +4557,7 @@ print(json.dumps({"schema":"tamma.signed-flow-index.v1","payload":base64.urlsafe
   rm -f "$stub/u/state/f17.ends" "$stub/u/state/flows-desktop-m.json"
   [ "$f17" = "$(printf '1\nrehearsal-ok\nproduction-refused')" ] || fail "F17: got: $f17"
   rm -f "$stub/u/mf_fail.count" "$stub/u/mf_behind.count" "$stub/u/f10.out" "$stub/u/f16.keep" "$stub/u/post_index_read" "$stub/u/state/move-desktop.env"
-  echo "PASS group: current list and next steps (F1-F22)"
+  echo "PASS group: current list and next steps (F1-F26)"
   rm -f "$stub/u/state/flows-desktop-"* "$stub/u/state/elsa-desktop-"*
 
   rm -f "$stub/u/state/move-desktop.env" "$stub/u/state/done-desktop.env" "$stub/u/state/pin-desktop.env" "$stub/u/cell_state."* "$stub/u/running_img."*

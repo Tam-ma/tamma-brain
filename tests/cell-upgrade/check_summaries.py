@@ -40,6 +40,7 @@ CASES: dict[str, tuple[str, str, str]] = {
     "unexpected_saas": ("part3", "unexpected_runs", "yes"),
     "prior_engine": ("part3", "downgrade_engine_refused", "yes"),
     "stale_retry": ("part3", "retry_refused", "yes"),
+    "backup_runs": ("part3", "deploy_locked", "yes"),
     "start_list": ("part1", "newly_startable_flows", "yes"),
 }
 SECTIONS = (

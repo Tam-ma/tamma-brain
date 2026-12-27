@@ -412,9 +412,14 @@ report_final_state() {
   esac
   echo "State: pool=${POOL_STATE} cells=${cells_desc} db=\"${db_desc}\" move_file=${mf_desc}" >&2 || true
   # After closing, the move file decides which dispatch is allowed now, not where the script stopped.
-  if [ "$disk_ok" -eq 1 ] && { [ "$NEXT_BY_STATE" = "1" ] || [ "$GO_BACK_FAILED" = "1" ] || [ -z "$next_action" ]; } \
-    && { [ -n "$disk_closed" ] || [ -n "$disk_phase" ] || [ "$CLOSE_TRIED" = "1" ] || [ "$GO_BACK_FAILED" = "1" ]; }; then
-    next_action="$disk_step"
+  # A failed going back leaves no closing time behind: a closed or unknown pool with a move file counts too.
+  if [ "$disk_ok" -eq 1 ] && { [ -n "$disk_closed" ] || [ -n "$disk_phase" ] || [ "$CLOSE_TRIED" = "1" ] || [ "$GO_BACK_FAILED" = "1" ] \
+    || [ "$POOL_STATE" = "closed" ] || [ "$POOL_STATE" = "unknown" ]; }; then
+    if [ "$BY_HAND" = "1" ]; then
+      next_action="Next step: the saved backup, image or flow list of this move can't be used, so no dispatch leads out. Keep the pool closed and follow \"Manual recovery when move state is lost\" in docs/HETZNER-DEPLOYMENT.md"
+    elif [ "$NEXT_BY_STATE" = "1" ] || [ "$GO_BACK_FAILED" = "1" ] || [ -z "$next_action" ]; then
+      next_action="$disk_step"
+    fi
     if [ "$SUMMARY_PRINTED" = "0" ]; then
       printf '%s\n' "POOL_MOVE_SUMMARY_BEGIN" "### Pool move stopped" "" "- Status: pool ${POOL} is ${POOL_STATE} (move ${MOVE_ID:-unknown})." \
         "- ${next_action%% | *}" || true
@@ -430,14 +435,14 @@ report_final_state() {
   fi
 }
 
-NEXT_BY_STATE=0 SUMMARY_PRINTED=0 CLOSE_TRIED=0
+NEXT_BY_STATE=0 BY_HAND=0 SUMMARY_PRINTED=0 CLOSE_TRIED=0
 fail_stop() {
   LAST_NEXT_ACTION="$2"
   # The message says what went wrong; once a move has closed the pool, what to do next depends on how
   # far it came. Only these name their own next step.
   case "$1" in
-    unclean_stop|unexpected_runs|legacy_move_file|older_move_file|move_file_unreadable|done_file_unreadable|other_pool_*|restore_flows_missing \
-    |preflight_restore_image_mismatch|post_move_*) ;;
+    preflight_backup|backup_verify|preflight_restore_image_mismatch|restore_flows_missing|post_move_flows_missing) BY_HAND=1 ;;
+    unclean_stop|unexpected_runs|legacy_move_file|older_move_file|move_file_unreadable|done_file_unreadable|other_pool_*|restore_flows_stale|post_move_*) ;;
     *) NEXT_BY_STATE=1 ;;
   esac
   echo "::error title=Pool ${POOL} ${ACTION} failed ($1)::$2" >&2
@@ -1358,12 +1363,17 @@ with urllib.request.build_opener(NoRedir).open(req, timeout=10) as r:
   return 0
 }
 
-# The list number in FLOW_INDEX_RAW.
+# The list number in FLOW_INDEX_RAW; nothing for a list that is not this channel's list for the cells.
 flow_index_seq() {
-  printf '%s' "$FLOW_INDEX_RAW" | run_bounded "$CMD_TIMEOUT" python3 -c '
-import base64, json, sys
-b64 = json.load(sys.stdin)["payload"]
-seq = json.loads(base64.urlsafe_b64decode(b64 + "=" * (-len(b64) % 4)).decode("utf-8"))["seq"]
+  printf '%s' "$FLOW_INDEX_RAW" | WANT_CH="${FLOW_CHANNEL:-}" run_bounded "$CMD_TIMEOUT" python3 -c '
+import base64, json, os, sys
+env = json.load(sys.stdin)
+b64 = env["payload"]
+doc = json.loads(base64.urlsafe_b64decode(b64 + "=" * (-len(b64) % 4)).decode("utf-8"))
+want = os.environ["WANT_CH"]
+if env.get("schema") != "tamma.signed-flow-index.v1" or doc.get("schema") != "tamma.flow-index.v1": sys.exit(1)
+if doc.get("target") != "brain" or (want and doc.get("channel") != want): sys.exit(1)
+seq = doc["seq"]
 if not isinstance(seq, int) or isinstance(seq, bool) or seq < 0: sys.exit(1)
 print(seq)
 ' 2>/dev/null
@@ -1663,7 +1673,12 @@ fail_post_move_flows_changed() {
 }
 
 fail_post_move_flows_behind() {
+  local now_seq=""
   set_store_step
+  now_seq="$(flow_index_seq || true)"
+  if [[ "$now_seq" =~ ^[0-9]+$ ]] && [ "$now_seq" -lt "${FLOW_SEQ:-0}" ]; then
+    NEXT_STEP="Next step: publish a flow list with a number above ${FLOW_SEQ}, then ${NEXT_STEP#Next step: }"
+  fi
   fail_post_move "post_move_flows_behind" "The ${POOL} cells did not take over the current flow list within ${MANIFEST_TIMEOUT}s ($1)."
 }
 
@@ -1791,6 +1806,7 @@ verify_post_move_flows() {
     # Read before the manifests: a cell that takes over a new list during its manifest shows here.
     h1="$(within_deadline "$deadline" read_cell_flows "$CELL1" || true)"
     h2="$(within_deadline "$deadline" read_cell_flows "$CELL2" || true)"
+    { raise_flow_seq "${h1#"${eff_ch} "}" && raise_flow_seq "${h2#"${eff_ch} "}"; } || fail_stop "write_move_file" "Could not write the pool move file on disk."
     for svc in "$CELL1" "$CELL2"; do
       if ! read_cell_manifest "$svc" "$deadline"; then
         if [ -n "$behind" ]; then fail_post_move_flows_behind "$behind"; fi
@@ -1843,6 +1859,7 @@ list_still_current() {
   local seq=""
   within_deadline "$LIST_END" fetch_flow_index "${VERIFIED_LIST% *}" "post" >/dev/null || return 1
   seq="$(flow_index_seq)" || return 1
+  raise_flow_seq "$seq" || return 1
   [ "${VERIFIED_LIST##* }" = "$seq" ] && [ "$(within_deadline "$LIST_END" read_cell_flows "$CELL1" || true)" = "$VERIFIED_LIST" ] \
     && [ "$(within_deadline "$LIST_END" read_cell_flows "$CELL2" || true)" = "$VERIFIED_LIST" ]
 }

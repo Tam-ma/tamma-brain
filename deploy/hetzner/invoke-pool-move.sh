@@ -46,8 +46,8 @@ else
     echo "::error::Do not provide pool_upgrade_restore_move_id except for restore." >&2
     exit 2
   fi
-  [[ "$IMAGE_TAG" =~ ^(sha-[0-9a-f]{7,40}|[0-9]+\.[0-9]+\.[0-9]+)$ ]] \
-    || { echo "::error::pool_upgrade_image_tag must be a pinned sha-<commit> or semver tag." >&2; exit 2; }
+  [[ "$IMAGE_TAG" =~ ^sha-[0-9a-f]{7,40}$ ]] \
+    || { echo "::error::pool_upgrade_image_tag must be an approved sha-<commit> tag." >&2; exit 2; }
   SCRIPT_DIR="$(cd -P "$(dirname "$0")" && pwd -P)"
   PAUSED_RUNS_LOCAL="${SCRIPT_DIR}/paused-runs.sh"
   [ -r "$PAUSED_RUNS_LOCAL" ] \

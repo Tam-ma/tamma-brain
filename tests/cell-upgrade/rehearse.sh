@@ -751,8 +751,8 @@ kill_pg_at() {
   if [ "$point" = "after_stop" ]; then
     local lock_rc=0 dc_before dc_after
     dc_before="$(sha256sum "${WORK_DIR}/docker-compose.cells.yml" | cut -d' ' -f1)"
-    RUN_ATTEMPT=2 run_wrapper "$op_id" "$action" "$tag" 0 >/dev/null 2>&1 || lock_rc=$?
-    [ "$lock_rc" -ne 0 ] || { kill -9 -- "-${pgid}" 2>/dev/null || true; echo "::error::deploy.lock allowed 2nd move" >&2; exit 1; }
+    RUN_ATTEMPT=2 run_wrapper "$op_id" "$action" "$tag" 0 >"${WORK_DIR}/second-move.log" 2>&1 || lock_rc=$?
+    { [ "$lock_rc" -ne 0 ] && grep -q '^::error title=Deploy locked::' "${WORK_DIR}/second-move.log"; } || { kill -9 -- "-${pgid}" 2>/dev/null || true; echo "::error::deploy.lock allowed 2nd move" >&2; exit 1; }
     dc_after="$(sha256sum "${WORK_DIR}/docker-compose.cells.yml" | cut -d' ' -f1)"
     if [ "$dc_before" != "$dc_after" ] || [ -d "${WORK_DIR}/.stage-${op_id}-2" ]; then
       kill -9 -- "-${pgid}" 2>/dev/null || true
@@ -975,7 +975,7 @@ snapshot_pool_state() {
       --format '{{.Label "com.docker.compose.service"}} {{.ID}} {{.Image}} {{.State}}' \
       | grep -E '^(desktop|saas)-cell-[12] ' | sort
     echo "=== ENV_AND_STATE ==="
-    for f in "${WORK_DIR}/.env" "${STATE_DIR}/pin-${pool}.env" "${STATE_DIR}/move-${pool}.env" "${STATE_DIR}/done-${pool}.env"; do
+    for f in "${WORK_DIR}/.env" "${STATE_DIR}/pin-${pool}.env" "${STATE_DIR}/move-${pool}.env" "${STATE_DIR}/done-${pool}.env" "${WORK_DIR}/pool-${pool}.env"; do
       if [ -f "$f" ]; then
         printf '%s %s\n' "$(basename "$f")" "$(sha256sum "$f" | cut -d' ' -f1)"
       else
@@ -1857,7 +1857,7 @@ section_done "4f. closed-pool hold: requests sent before reopen were held and re
 #         - 166h Desktop retention max-age cap (CreatedAt = -170h, UpdatedAt = -1h)
 #         With hold-notes control runs proving both sweeps really ran on 7b9904a: all three
 #         engine-28 runs must stay open & visible, return 409 needs_newer_cell on /continue,
-#         and be cancellable by a person.
+#         and answer a cancel the same way.
 cp "${CELL_CONTRACT_STORE_DIR}/next/7/${FLOWS_CHANNEL}/index.json" \
   "${CELL_CONTRACT_STORE_DIR}/${FLOWS_CHANNEL}/index.json"
 wait_pool_flow_seq desktop 7
@@ -2205,7 +2205,7 @@ UPDATE _tpl SET "ParentWorkflowInstanceId" = "Id", "Id" = 'drill-disabled-child-
 INSERT INTO "Elsa"."WorkflowInstances" SELECT * FROM _tpl;
 SQL
 rc=0; unexp_b="$(run_wrapper "rehearsal-unexp-b" upgrade "$NEW2_TAG" 0 2>&1)" || rc=$?
-if [ "$rc" -eq 0 ] || ! grep -q '^unexpected runs (non-brain): desktop none$' <<<"$unexp_b" \
+if [ "$rc" -eq 0 ] || ! grep -qF "(unexpected_runs)" <<<"$unexp_b" || ! grep -q '^unexpected runs (non-brain): desktop none$' <<<"$unexp_b" \
    || ! grep -q '^unexpected runs (disabled-brain): desktop some$' <<<"$unexp_b" \
    || ! grep -q '^unexpected runs (disabled-brain) definitions: desktop research$' <<<"$unexp_b"; then
   echo "::error::unexpected disabled-brain child drill did not fail closed as expected" >&2; exit 1
@@ -2214,6 +2214,8 @@ assert_went_back "unexpected runs after closing (NEW->NEW2)" "$unexp_b" "$new_im
 if grep -q 'drill-disabled-child-1' <<<"$unexp_b"; then
   echo "::error::public log leaked disabled-brain run ID" >&2; exit 1
 fi
+[ "$(run_rehearsal_psql elsa-desktop-db -t -A -c "SELECT COUNT(*) FROM \"Elsa\".\"WorkflowInstances\" WHERE \"Id\" = 'drill-disabled-child-1';")" = "1" ] \
+  || { echo "::error::the unfinished run found after closing is gone after going back" >&2; exit 1; }
 unexp_acc="$(run_wrapper "rehearsal-unexp-acc" upgrade "$NEW_TAG" 0 ACCEPT_UNEXPECTED_RUNS=1 2>&1)"
 grep -q "^POOL_MOVE_DONE action=upgrade pool=desktop tag=${NEW_TAG}$" <<<"$unexp_acc" \
   || { echo "::error::explicit ACCEPT_UNEXPECTED_RUNS=1 did not complete upgrade" >&2; exit 1; }
@@ -2345,6 +2347,7 @@ if [ "$bk1_ok" -ne 1 ]; then
   tail -n 20 "${WORK_DIR}/bk1.err" >&2 || true
   exit 1
 fi
+snapshot_pool_state desktop "${WORK_DIR}/ref-backup-runs.before"
 bk1_mv_rc=0; bk1_mv_out="$(run_wrapper "rehearsal-bk1-upg" upgrade "$NEW_TAG" 0 DRAIN_WAIT=0 2>&1)" || bk1_mv_rc=$?
 : > "${WORK_DIR}/bk1.release"
 if [ "$bk1_mv_rc" -eq 0 ] || ! grep -q '^::error title=Deploy locked::' <<<"$bk1_mv_out"; then
@@ -2352,6 +2355,9 @@ if [ "$bk1_mv_rc" -eq 0 ] || ! grep -q '^::error title=Deploy locked::' <<<"$bk1
   echo "::error::move was not refused with Deploy locked while backup ran (rc=${bk1_mv_rc})" >&2
   exit 1
 fi
+snapshot_pool_state desktop "${WORK_DIR}/ref-backup-runs.after"
+assert_pool_state_unchanged "move while a backup runs" "${WORK_DIR}/ref-backup-runs.before" "${WORK_DIR}/ref-backup-runs.after"
+record_refusal "backup_runs" "deploy_locked"
 bk1_rc=0; wait "$bk1_pid" || bk1_rc=$?
 if [ "$bk1_rc" -ne 0 ]; then
   echo "::error::backup-stores.sh failed after move refusal in section 9a (rc=${bk1_rc})" >&2
