@@ -956,9 +956,18 @@ kill_cell_unclean() {
 
 # Captures a pool's full observable state (containers & image IDs, .env, pin/move/done state files,
 # and DB table row counts + content digest) so refusal checks prove nothing changed.
+# claims=stored (only where the cells themselves were restarted): the claims digest covers the run,
+# its bookmark and its stored input. The lock counter goes to <out>.locks, because a starting cell
+# takes the lock of runs it looks at, and that counts up.
 snapshot_pool_state() {
-  local pool="$1" out="$2"
+  local pool="$1" out="$2" claims="${3:-full}"
   local db_svc="elsa-${pool}-db"
+  local claim_row="md5(t::text)"
+  if [ "$claims" = "stored" ]; then
+    claim_row="md5(jsonb_build_array(t.instance_id, t.claimed_bookmark_id, t.claimed_input_json)::text)"
+    run_rehearsal_psql "$db_svc" -t -A \
+      <<<'SELECT instance_id, generation FROM "Elsa"."tamma_brain_run_claims" ORDER BY instance_id COLLATE "C";' > "${out}.locks"
+  fi
   {
     echo "=== CONTAINERS ==="
     docker ps -a --no-trunc --filter "label=com.docker.compose.project=${PROJ}" \
@@ -973,7 +982,7 @@ snapshot_pool_state() {
       fi
     done
     echo "=== DB ==="
-    run_rehearsal_psql "$db_svc" -t -A <<'SQL'
+    run_rehearsal_psql "$db_svc" -t -A -v claim_row="$claim_row" <<'SQL'
 SELECT k || '|' || cnt || '|' || dig FROM (
   SELECT 1 AS ord, 'wi' AS k, COUNT(*) AS cnt,
     COALESCE(md5(string_agg("Id" || ':' || COALESCE("Status",'') || ':' || COALESCE("SubStatus",'') || ':' || COALESCE("UpdatedAt"::text,'') || ':' || COALESCE(md5("Data"),''), ',' ORDER BY "Id" COLLATE "C")), 'empty') AS dig
@@ -984,7 +993,7 @@ SELECT k || '|' || cnt || '|' || dig FROM (
   FROM "Elsa"."Bookmarks" t
   UNION ALL
   SELECT 3, 'claims', COUNT(*),
-    COALESCE(md5(string_agg(md5(t::text), ',' ORDER BY t.instance_id COLLATE "C")), 'empty')
+    COALESCE(md5(string_agg(:claim_row, ',' ORDER BY t.instance_id COLLATE "C")), 'empty')
   FROM "Elsa"."tamma_brain_run_claims" t
   UNION ALL
   SELECT 4, 'act', COUNT(*),
@@ -1001,9 +1010,28 @@ SQL
 
 REFUSAL_SUMMARY_FILE="${WORK_DIR}/refusal-summary.tsv"
 REFUSAL_FAILURES=0
+LAST_STATE_UNCHANGED=yes # result of the last state comparison, taken over by the next record_refusal
 : > "$REFUSAL_SUMMARY_FILE"
 record_refusal() {
-  printf '%s\t%s\t%s\n' "$1" "$2" "${3:-yes}" >> "$REFUSAL_SUMMARY_FILE"
+  printf '%s\t%s\t%s\n' "$1" "$2" "${3:-$LAST_STATE_UNCHANGED}" >> "$REFUSAL_SUMMARY_FILE"
+  LAST_STATE_UNCHANGED=yes
+}
+
+# The same runs hold a claim row before and after, and no lock counter went down.
+assert_claim_locks_only_rose() {
+  local label="$1" before="$2" after="$3"
+  if ! awk -F'|' -v label="$label" '
+      NR==FNR { was[$1]=$2; n++; next }
+      { if (!($1 in was)) { print "new claim row " $1; bad=1; next }
+        seen++
+        if ($2+0 < was[$1]+0) { print "lock counter of " $1 " fell from " was[$1] " to " $2; bad=1 }
+        else if ($2+0 > was[$1]+0) { rose++; print "lock counter of " $1 " rose from " was[$1] " to " $2 } }
+      END { if (n==0 || seen!=n) { print "claim rows before=" n+0 " still there=" seen+0; bad=1 }
+        print ">>> [claim-locks] " label ": rows=" n+0 " rose=" rose+0; exit bad+0 }' "$before" "$after"; then
+    echo "::error::${label}: claim rows changed in more than a rising lock counter" >&2
+    REFUSAL_FAILURES=$((REFUSAL_FAILURES + 1))
+    LAST_STATE_UNCHANGED=no
+  fi
 }
 
 assert_pool_state_unchanged() {
@@ -1011,6 +1039,7 @@ assert_pool_state_unchanged() {
   if ! diff -u "$before" "$after" >&2; then
     echo "::error::${label}: observable state changed during refused command" >&2
     REFUSAL_FAILURES=$((REFUSAL_FAILURES + 1))
+    LAST_STATE_UNCHANGED=no
     if [ -n "$case_id" ]; then record_refusal "$case_id" "${code:-unknown}" "no"; fi
     return 0
   fi
@@ -1413,7 +1442,7 @@ section_done "3e_unread. unreadable post-move manifest (hits=${hit_cnt}): post_m
 # Refusal 4a: one cell started again during the move (after compose stop, while backup runs).
 # upgrade-cell-pool.sh must detect it at the second assert_pool_stopped (still_running) before
 # starting any engine-29 container, and return cleanly to engine 27.
-snapshot_pool_state desktop "${WORK_DIR}/ref-4a.before"
+snapshot_pool_state desktop "${WORK_DIR}/ref-4a.before" stored
 ref4a_log="${WORK_DIR}/ref-4a.log"
 ref4a_held="${WORK_DIR}/ref-4a.held"
 ref4a_go="${WORK_DIR}/ref-4a.go"
@@ -1453,8 +1482,9 @@ for cell in desktop-cell-1 desktop-cell-2; do
   img_4a="$(docker inspect --format '{{.Image}}' "$cid_4a")"
   [ "$img_4a" = "$old_img_id" ] || { echo "::error::Refusal 4a: ${cell} image changed from old_img_id" >&2; exit 1; }
 done
-snapshot_pool_state desktop "${WORK_DIR}/ref-4a.after"
+snapshot_pool_state desktop "${WORK_DIR}/ref-4a.after" stored
 assert_pool_state_unchanged "refusal-4a (cell restarted during move)" "${WORK_DIR}/ref-4a.before" "${WORK_DIR}/ref-4a.after"
+assert_claim_locks_only_rose "refusal-4a" "${WORK_DIR}/ref-4a.before.locks" "${WORK_DIR}/ref-4a.after.locks"
 record_refusal "4a" "still_running"
 echo ">>> [refusal-4a] cell restarted during move: rc=${ref4a_rc} $(grep 'still_running\|is still running' "$ref4a_log" | head -n1)"
 section_done "3d1. Refusal 4a (cell restarted during move refused before new cells start; back on OLD image)"
