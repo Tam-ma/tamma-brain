@@ -81,6 +81,8 @@ fn main() {
                 };
                 next.push(Next::Active(id, version));
             }
+            "--next-disable" => next.push(Next::Disable(value)),
+            "--next-enable" => next.push(Next::Enable(value)),
             _ => {}
         }
         opts.entry(flag.as_str()).or_default().push(value.as_str());
@@ -157,6 +159,10 @@ enum Next<'a> {
     Flows(&'a Path),
     /// This version of a flow is its active one.
     Active(&'a str, &'a str),
+    /// Switch this flow off (`enabled: false`) in this publish and later ones.
+    Disable(&'a str),
+    /// Switch this flow back on (`enabled: true`) in this publish and later ones.
+    Enable(&'a str),
 }
 
 /// The `N` of a flow's `requires.engine` (`>=N`).
@@ -173,6 +179,7 @@ fn build_stores(
 ) -> Result<BTreeMap<String, Vec<u8>>, String> {
     let mut files = build_store(store, key)?;
     let mut flows = store.flows.to_vec();
+    let mut disabled = store.disabled.to_vec();
     let index = format!("{}/{INDEX_FILE}", store.channel);
     for (seq, next) in (store.seq + 1..).zip(next) {
         let active = match *next {
@@ -181,10 +188,21 @@ fn build_stores(
                 None
             }
             Next::Active(id, version) => Some((id, version)),
+            Next::Disable(id) => {
+                if !disabled.contains(&id) {
+                    disabled.push(id);
+                }
+                None
+            }
+            Next::Enable(id) => {
+                disabled.retain(|&x| x != id);
+                None
+            }
         };
         let published = Store {
             flows: &flows,
             seq,
+            disabled: &disabled,
             active,
             ..*store
         };

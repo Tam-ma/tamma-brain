@@ -955,6 +955,19 @@ m1="$(run_rehearsal_psql elsa-desktop-db -t -A -c 'SELECT v FROM _restore_marker
 [ "$m1" = "42" ] || { echo "::error::repeated restore after after_one_started dropped DB and lost marker!" >&2; exit 1; }
 section_done "3c. restore kills (after_one_started + after_pin): PHASE=db_done preserved marker row"
 
+# Addition A rehearsal check: publish seq=2 with local-notes switched off while flow-relay-desktop
+# is stopped (blocked). Restore must refuse (restore_flows_stale) and keep the pool closed; once
+# flow-relay-desktop is started again, repeating restore succeeds with seq>=2 and local-notes
+# cannot be started.
+cp "${CELL_CONTRACT_STORE_DIR}/next/2/${FLOWS_CHANNEL}/index.json" \
+  "${CELL_CONTRACT_STORE_DIR}/${FLOWS_CHANNEL}/index.json"
+dc stop -t 10 flow-relay-desktop >/dev/null
+rc=0; blk_out="$(WAIT_TIMEOUT=20 RESTORE_MOVE_ID="$OP_PRE_REST" run_wrapper "rehearsal-rest-blocked" restore "" 0 2>&1)" || rc=$?
+if [ "$rc" -eq 0 ] || ! grep -q "restore_flows_stale" <<<"$blk_out"; then
+  echo "::error::restore with blocked flow store did not fail with restore_flows_stale (rc=${rc})" >&2; exit 1
+fi
+dc start flow-relay-desktop >/dev/null
+
 kill_pg_at "after_one_registered" "$OP_REST" restore "" RESTORE_MOVE_ID="$OP_PRE_REST"
 rc=0; run_wrapper "rehearsal-reopen-refuse" reset_empty "$NEW_TAG" 0 >/dev/null 2>&1 || rc=$?
 [ "$rc" -ne 0 ] || { echo "::error::reset_empty was allowed once phase=reopening was set" >&2; exit 1; }
@@ -962,6 +975,24 @@ dc stop -t 10 desktop-cell-2 >/dev/null
 rest_out="$(RUN_ATTEMPT=2 RESTORE_MOVE_ID="$OP_PRE_REST" run_wrapper "$OP_REST" restore "" 0 2>&1)"
 grep -q "^POOL_MOVE_DONE action=restore pool=desktop tag=${OLD_TAG}$" <<<"$rest_out" \
   || { echo "::error::restore did not finish after after_one_registered kill" >&2; exit 1; }
+for cell in desktop-cell-1 desktop-cell-2; do
+  dc exec -T "$cell" curl --http2-prior-knowledge -sS --max-time 5 http://localhost:8080/internal/brain/v1/health \
+    | python3 -c 'import json,sys; f=json.load(sys.stdin)["flows"]; assert f["seq"]>=2 and f["last_failure"] is None and f["checked_at"]' \
+    || { echo "::error::${cell} did not report fresh seq>=2 after restore" >&2; exit 1; }
+done
+python3 - "$GATEWAY_URL" "$KEY_DIR" <<'PY'
+import json, sys, urllib.error, urllib.request
+sys.path.insert(0, "tests/cell-upgrade")
+import driver
+gw, key_dir = sys.argv[1], sys.argv[2]
+st, body = driver.gw_req(gw, key_dir, "POST", "/v1/workflows/start", {
+    "workflow_id": "local-notes", "client_request_id": "rehearsal-disabled-after-restore",
+    "repo_id": "Tam-ma/tamma-brain", "issue_number": 1,
+})
+if st == 200:
+    raise SystemExit(f"local-notes switched off after backup was still startable after restore: {body}")
+print(f">>> [restore-flows] disabled local-notes refused after restore (HTTP {st})")
+PY
 m2="$(run_rehearsal_psql elsa-desktop-db -t -A -c 'SELECT v FROM _restore_marker;')"
 [ "$m2" = "42" ] || { echo "::error::repeated restore after after_pin/after_one_registered wiped DB!" >&2; exit 1; }
 run_rehearsal_psql elsa-desktop-db -c 'DROP TABLE _restore_marker;' >/dev/null
@@ -1236,6 +1267,19 @@ section_done "4f. closed-pool hold: requests sent before reopen were held and re
 #         With hold-notes control runs proving both sweeps really ran on 7b9904a: all three
 #         engine-28 runs must stay open & visible, return 409 needs_newer_cell on /continue,
 #         and be cancellable by a person.
+cp "${CELL_CONTRACT_STORE_DIR}/next/3/${FLOWS_CHANNEL}/index.json" \
+  "${CELL_CONTRACT_STORE_DIR}/${FLOWS_CHANNEL}/index.json"
+for cell in desktop-cell-1 desktop-cell-2; do
+  ok=0
+  for _ in $(seq 1 90); do
+    if dc exec -T "$cell" curl --http2-prior-knowledge -sS --max-time 5 http://localhost:8080/internal/brain/v1/health \
+      | python3 -c 'import json,sys; f=json.load(sys.stdin)["flows"]; sys.exit(0 if f.get("seq",0)>=3 and f.get("last_failure") is None else 1)' 2>/dev/null; then
+      ok=1; break
+    fi
+    sleep 1
+  done
+  [ "$ok" -eq 1 ] || { echo "::error::${cell} did not load flow index 3 before seed-engine28" >&2; exit 1; }
+done
 python3 tests/cell-upgrade/driver.py seed-engine28 "$GATEWAY_URL" "$KEY_DIR" "$RUNS_JSON"
 e28_dump="${WORK_DIR}/e28-db.pgdump"
 dc exec -T elsa-desktop-db pg_dump -U elsa -d elsa -Fc > "$e28_dump"

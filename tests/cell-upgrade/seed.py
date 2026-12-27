@@ -190,7 +190,7 @@ def stage_synthetic_store_inputs(
     template_path = base_flows_dir / "hold-notes" / "1.0.0.json"
     template_flow = json.loads(template_path.read_text(encoding="utf-8"))
 
-    disabled_flows = ["research"]
+    disabled_flows = ["research", "engine28-notes"]
     for i in range(1, SYNTH_FLOW_COUNT + 1):
         fid = f"synth-flow-{i:03d}"
         flow = json.loads(json.dumps(template_flow))
@@ -327,6 +327,8 @@ def cmd_build_store(
         ]
         for fid in disabled_flows:
             cmd.extend(["--disable", fid])
+        cmd.extend(["--next-disable", "local-notes"])
+        cmd.extend(["--next-enable", "engine28-notes"])
         proc = subprocess.run(cmd, check=True, capture_output=True, text=True)
         store_key = proc.stdout.strip()
         if not store_key:

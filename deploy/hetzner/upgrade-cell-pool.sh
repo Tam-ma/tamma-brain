@@ -604,7 +604,7 @@ sys.exit(0 if ok else 1)
 
 load_state_file() {
   local f="$1" strict_ids=0
-  OP_ID="" MOVE_ID="" MOVE_ACTION="" OLD_IMAGE="" OLD_IMAGE_ID="" OLD_IMAGE_DIGEST="" NEW_IMAGE="" NEW_IMAGE_ID="" PRIOR_IMAGE_IDS="" STARTED_IMAGE_IDS="" LAST_UPGRADE_IMAGE_ID="" MAX_STARTED_ENGINE="" CELL_DB_ADDRS="" OLD_RESUME="" NEW_RESUME="" BACKUP_FILE="" BACKUP_SHA256="" PHASE="" DB_STATE="" CLOSED_AT="" CELLS_STARTED=""
+  OP_ID="" MOVE_ID="" MOVE_ACTION="" OLD_IMAGE="" OLD_IMAGE_ID="" OLD_IMAGE_DIGEST="" NEW_IMAGE="" NEW_IMAGE_ID="" PRIOR_IMAGE_IDS="" STARTED_IMAGE_IDS="" LAST_UPGRADE_IMAGE_ID="" MAX_STARTED_ENGINE="" CELL_DB_ADDRS="" FLOW_CHANNEL="" FLOW_SEQ="" OLD_RESUME="" NEW_RESUME="" BACKUP_FILE="" BACKUP_SHA256="" PHASE="" DB_STATE="" CLOSED_AT="" CELLS_STARTED=""
   if [ ! -f "$f" ] || [ -d "$f" ] || [ ! -r "$f" ] || ! bash -n "$f" 2>/dev/null; then return 1; fi
   if is_prod_path "${COMPOSE_DIR:-}" || is_prod_path "${STATE_DIR:-}"; then strict_ids=1; fi
   STRICT_IDS="$strict_ids" run_bounded "$CMD_TIMEOUT" python3 -c '
@@ -624,6 +624,7 @@ want = {
     "PRIOR_IMAGE_IDS": img_list, "STARTED_IMAGE_IDS": img_list, "LAST_UPGRADE_IMAGE_ID": opt_img_id,
     "MAX_STARTED_ENGINE": sq + "|[0-9]+",
     "CELL_DB_ADDRS": sq + r"|[0-9a-fA-F:.,\\]+",
+    "FLOW_CHANNEL": sq + r"|[a-z0-9-]+", "FLOW_SEQ": sq + "|[0-9]+",
     "OLD_RESUME": flag, "NEW_RESUME": flag, "BACKUP_FILE": word, "BACKUP_SHA256": word,
     "PHASE": sq + "|db_done|reopening|fix_forward", "DB_STATE": sq + "|restore|reset_empty", "CLOSED_AT": sq + "|[0-9]+",
     "CELLS_STARTED": sq + "|yes|no",
@@ -631,7 +632,7 @@ want = {
 with open(sys.argv[1], encoding="utf-8") as fh:
     lines = [ln.partition("=") for ln in fh.read().split("\n") if ln]
 keys = [k for k, _, _ in lines]
-req = set(want) - {"CELLS_STARTED", "NEW_IMAGE_ID", "PRIOR_IMAGE_IDS", "STARTED_IMAGE_IDS", "LAST_UPGRADE_IMAGE_ID", "MAX_STARTED_ENGINE", "CELL_DB_ADDRS"}
+req = set(want) - {"CELLS_STARTED", "NEW_IMAGE_ID", "PRIOR_IMAGE_IDS", "STARTED_IMAGE_IDS", "LAST_UPGRADE_IMAGE_ID", "MAX_STARTED_ENGINE", "CELL_DB_ADDRS", "FLOW_CHANNEL", "FLOW_SEQ"}
 ok = len(keys) == len(set(keys)) and req <= set(keys) <= set(want) and all(re.fullmatch(want[k], v, re.ASCII) for k, _, v in lines)
 if ok:
     for k, _, v in lines:
@@ -704,8 +705,8 @@ load_prior_ids_from_done() {
 
 write_move_file_raw() {
   local c
-  c="$(printf 'OP_ID=%q\nMOVE_ID=%q\nMOVE_ACTION=%q\nOLD_IMAGE=%q\nOLD_IMAGE_ID=%q\nOLD_IMAGE_DIGEST=%q\nNEW_IMAGE=%q\nNEW_IMAGE_ID=%q\nPRIOR_IMAGE_IDS=%q\nSTARTED_IMAGE_IDS=%q\nLAST_UPGRADE_IMAGE_ID=%q\nMAX_STARTED_ENGINE=%q\nCELL_DB_ADDRS=%q\nOLD_RESUME=%q\nNEW_RESUME=%q\nBACKUP_FILE=%q\nBACKUP_SHA256=%q\nPHASE=%q\nDB_STATE=%q\nCLOSED_AT=%q\nCELLS_STARTED=%q\n' \
-    "$OP_ID" "$MOVE_ID" "$MOVE_ACTION" "$OLD_IMAGE" "$OLD_IMAGE_ID" "$OLD_IMAGE_DIGEST" "$NEW_IMAGE" "$NEW_IMAGE_ID" "$PRIOR_IMAGE_IDS" "$STARTED_IMAGE_IDS" "$LAST_UPGRADE_IMAGE_ID" "$MAX_STARTED_ENGINE" "$CELL_DB_ADDRS" "$OLD_RESUME" "$NEW_RESUME" "$BACKUP_FILE" "$BACKUP_SHA256" "$PHASE" "$DB_STATE" "$CLOSED_AT" "$CELLS_STARTED")"
+  c="$(printf 'OP_ID=%q\nMOVE_ID=%q\nMOVE_ACTION=%q\nOLD_IMAGE=%q\nOLD_IMAGE_ID=%q\nOLD_IMAGE_DIGEST=%q\nNEW_IMAGE=%q\nNEW_IMAGE_ID=%q\nPRIOR_IMAGE_IDS=%q\nSTARTED_IMAGE_IDS=%q\nLAST_UPGRADE_IMAGE_ID=%q\nMAX_STARTED_ENGINE=%q\nCELL_DB_ADDRS=%q\nFLOW_CHANNEL=%q\nFLOW_SEQ=%q\nOLD_RESUME=%q\nNEW_RESUME=%q\nBACKUP_FILE=%q\nBACKUP_SHA256=%q\nPHASE=%q\nDB_STATE=%q\nCLOSED_AT=%q\nCELLS_STARTED=%q\n' \
+    "$OP_ID" "$MOVE_ID" "$MOVE_ACTION" "$OLD_IMAGE" "$OLD_IMAGE_ID" "$OLD_IMAGE_DIGEST" "$NEW_IMAGE" "$NEW_IMAGE_ID" "$PRIOR_IMAGE_IDS" "$STARTED_IMAGE_IDS" "$LAST_UPGRADE_IMAGE_ID" "$MAX_STARTED_ENGINE" "$CELL_DB_ADDRS" "$FLOW_CHANNEL" "$FLOW_SEQ" "$OLD_RESUME" "$NEW_RESUME" "$BACKUP_FILE" "$BACKUP_SHA256" "$PHASE" "$DB_STATE" "$CLOSED_AT" "$CELLS_STARTED")"
   atomic_write "$MOVE_FILE" "$c"
 }
 
@@ -1145,6 +1146,191 @@ check_cell_healthy() {
   printf '%s' "$body" | run_bounded "$CMD_TIMEOUT" python3 -c 'import json,sys; h=json.load(sys.stdin); assert h.get("ready") is True' 2>/dev/null
 }
 
+# Reads flows.channel and flows.seq from a cell's /internal/brain/v1/health. Prints "<channel> <seq>".
+read_cell_flows() {
+  local svc="$1" body=""
+  body="$(run_bounded "$CMD_TIMEOUT" "${DC[@]}" exec -T "$svc" curl --http2-prior-knowledge -sS --max-time 5 http://localhost:8080/internal/brain/v1/health </dev/null 2>>"$DETAIL_LOG")" || return 1
+  printf '%s' "$body" | run_bounded "$CMD_TIMEOUT" python3 -c '
+import json, re, sys
+h = json.load(sys.stdin)
+f = h.get("flows")
+if not isinstance(f, dict): sys.exit(1)
+ch, seq = f.get("channel"), f.get("seq")
+if not isinstance(ch, str) or not re.fullmatch(r"[a-z0-9-]+", ch): sys.exit(1)
+if not isinstance(seq, int) or isinstance(seq, bool) or seq < 0: sys.exit(1)
+print(f"{ch} {seq}")
+' 2>/dev/null
+}
+
+# After restore, wait within $deadline until BOTH cells show a fresh flow-store check
+# after their own container start (host clock), no last_failure, same channel, seq >= FLOW_SEQ.
+RESTORE_FLOW_REASON=""
+check_cell_flows_fresh() {
+  local svc="$1" cid="" started="" body="" res=""
+  cid="$(single_running_cid "$svc")" || { RESTORE_FLOW_REASON="${svc}: not running"; return 1; }
+  started="$(run_bounded "$CMD_TIMEOUT" docker inspect --format '{{.State.StartedAt}}' "$cid" </dev/null 2>>"$DETAIL_LOG")" || { RESTORE_FLOW_REASON="${svc}: unreadable StartedAt"; return 1; }
+  body="$(run_bounded "$CMD_TIMEOUT" "${DC[@]}" exec -T "$svc" curl --http2-prior-knowledge -sS --max-time 5 http://localhost:8080/internal/brain/v1/health </dev/null 2>>"$DETAIL_LOG")" || { RESTORE_FLOW_REASON="${svc}: health unreadable"; return 1; }
+  res="$(printf '%s' "$body" | STARTED_AT="$started" WANT_CH="$FLOW_CHANNEL" WANT_SEQ="$FLOW_SEQ" run_bounded "$CMD_TIMEOUT" python3 -c '
+import datetime, json, os, re, sys
+def parse_ts(s):
+    if not isinstance(s, str) or not s: return None
+    m = re.fullmatch(r"(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2})(?:\.(\d+))?(Z|[+-]\d{2}:\d{2})", s.strip())
+    if not m: return None
+    frac = (m.group(2) or "0")[:6].ljust(6, "0")
+    tz = "+00:00" if m.group(3) == "Z" else m.group(3)
+    return datetime.datetime.fromisoformat(f"{m.group(1)}.{frac}{tz}").astimezone(datetime.timezone.utc)
+st = parse_ts(os.environ["STARTED_AT"])
+if st is None: print("invalid container StartedAt"); sys.exit(1)
+h = json.load(sys.stdin)
+f = h.get("flows")
+if not isinstance(f, dict): print("health has no flows object"); sys.exit(1)
+chk = parse_ts(f.get("checked_at"))
+if chk is None: print("checked_at is null/missing (flow store not checked yet)"); sys.exit(1)
+if chk <= st: print("checked_at is not later than container start"); sys.exit(1)
+lf = f.get("last_failure")
+if lf is not None: print(f"last_failure={lf}"); sys.exit(1)
+got_ch = f.get("channel")
+want_ch = os.environ["WANT_CH"]
+if got_ch != want_ch: print(f"channel={got_ch} != {want_ch}"); sys.exit(1)
+seq = f.get("seq")
+want_seq = int(os.environ["WANT_SEQ"])
+if not isinstance(seq, int) or isinstance(seq, bool) or seq < want_seq: print(f"seq={seq} < {want_seq}"); sys.exit(1)
+print("ok")
+' 2>/dev/null)" || { RESTORE_FLOW_REASON="${svc}: ${res:-invalid health JSON}"; return 1; }
+  return 0
+}
+
+wait_restore_flows_fresh() {
+  local svc1="$1" svc2="$2" deadline="$3"
+  while :; do
+    if check_cell_flows_fresh "$svc1" && check_cell_flows_fresh "$svc2"; then return 0; fi
+    if [ "$SECONDS" -ge "$deadline" ]; then return 1; fi
+    sleep 2
+  done
+}
+
+# Preflight check C: compares both cells' loaded manifests against the current flow index
+# (every flow <= active, with its sha256, per pool, and active itself) and prints any
+# versions that become startable on target_engine (> cur_engine and <= target_engine).
+check_startable_flows() {
+  local cur_eng="$1" tgt_eng="$2" ch="$3"
+  local relay_url relay_kid relay_key idx_raw="" m1_raw="" m2_raw="" out="" rc=0
+  relay_url="$(get_kv "$ENV_FILE" "FLOWS_${POOL_UPPER}_RELAY_URL")"
+  relay_kid="$(get_kv "$ENV_FILE" "FLOWS_${POOL_UPPER}_RELAY_KEY_ID")"
+  relay_key="$(get_kv "$ENV_FILE" "FLOWS_${POOL_UPPER}_RELAY_KEY")"
+  if [[ "$relay_url" =~ ^https://[a-z0-9.-]+(:[0-9]+)?/v1/lite/flow-store$ ]] \
+     || [[ "$relay_url" =~ ^http://127\.0\.0\.1:[0-9]+/v1/lite/flow-store$ ]]; then
+    [ -n "$relay_kid" ] && [ -n "$relay_key" ] || fail_preflight "flow_manifest_mismatch" "Flow relay credentials missing for ${POOL}; refusing before closing."
+    idx_raw="$(printf '%s:%s' "$relay_kid" "$relay_key" | RELAY_URL="$relay_url" CHANNEL="$ch" run_bounded "$CMD_TIMEOUT" python3 -c '
+import base64, hmac, os, re, sys, time, urllib.request
+m = re.match(r"^([a-z0-9-]{1,32}):([A-Za-z0-9_-]{43})$", sys.stdin.read().strip())
+if not m: sys.exit(1)
+kid, raw = m.group(1), base64.urlsafe_b64decode(m.group(2) + "=")
+ch = os.environ["CHANNEL"]
+path = f"/v1/lite/flow-store/{ch}/index.json"
+url = os.environ["RELAY_URL"].rstrip("/").removesuffix("/v1/lite/flow-store") + path
+ts = str(int(time.time() * 1000))
+sig = hmac.new(raw, f"tamma-flow-relay:v1\nGET\n{path}\n{ts}\n{kid}\n".encode(), "sha256").hexdigest()
+class NoRedir(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, *a): return None
+req = urllib.request.Request(url, headers={"x-tamma-flow-relay-kid": kid, "x-tamma-flow-relay-ts": ts, "x-tamma-flow-relay-sig": sig, "user-agent": "tamma-brain-deploy"})
+with urllib.request.build_opener(NoRedir).open(req, timeout=10) as r:
+    data = r.read(1024 * 1024 + 1)
+    if len(data) > 1024 * 1024: sys.exit(1)
+    sys.stdout.write(data.decode("utf-8"))
+' 2>>"$DETAIL_LOG")" || fail_preflight "flow_manifest_mismatch" "Could not read current flow index from relay for ${POOL}; refusing before closing."
+  else
+    idx_raw="$(printf 'SELECT "SerializedValue" FROM "Elsa"."KeyValuePairs" WHERE "Id" IN (\x27tamma:brain-flows:%s:index\x27, \x27tamma:brain-flows:test-store:%s:index\x27) ORDER BY CASE WHEN "Id" = \x27tamma:brain-flows:%s:index\x27 THEN 0 ELSE 1 END LIMIT 1;\n' "$ch" "$ch" "$ch" \
+      | run_psql "$DB_CID" elsa -t -A)" || fail_preflight "flow_manifest_mismatch" "Could not read current flow index from database for ${POOL}; refusing before closing."
+  fi
+  [ -n "$idx_raw" ] || fail_preflight "flow_manifest_mismatch" "Current flow index is missing for ${POOL}; refusing before closing."
+  m1_raw="$(run_bounded "$CMD_TIMEOUT" "${DC[@]}" exec -T "$CELL1" curl --http2-prior-knowledge -sS --max-time 5 http://localhost:8080/internal/brain/v1/manifest </dev/null 2>>"$DETAIL_LOG")" \
+    || fail_preflight "flow_manifest_mismatch" "Could not read manifest from ${CELL1}; refusing before closing."
+  m2_raw="$(run_bounded "$CMD_TIMEOUT" "${DC[@]}" exec -T "$CELL2" curl --http2-prior-knowledge -sS --max-time 5 http://localhost:8080/internal/brain/v1/manifest </dev/null 2>>"$DETAIL_LOG")" \
+    || fail_preflight "flow_manifest_mismatch" "Could not read manifest from ${CELL2}; refusing before closing."
+  out="$(printf '%s\0%s\0%s' "$idx_raw" "$m1_raw" "$m2_raw" | POOL="$POOL" CUR_ENG="$cur_eng" TGT_ENG="$tgt_eng" CHANNEL="$ch" UNEXP_SCRIPT="$UNEXPECTED_RUNS_SCRIPT" run_bounded "$CMD_TIMEOUT" python3 -c '
+import base64, json, os, re, sys
+pool, cur_e, tgt_e, ch = os.environ["POOL"], int(os.environ["CUR_ENG"]), int(os.environ["TGT_ENG"]), os.environ["CHANNEL"]
+pub = set()
+unexp = os.environ.get("UNEXP_SCRIPT", "")
+if unexp and os.path.isfile(unexp):
+    txt = open(unexp, encoding="utf-8").read()
+    m = re.search(r"# BEGIN PUBLIC_DEFINITION_IDS(.*?)# END PUBLIC_DEFINITION_IDS", txt, re.S)
+    if m: pub = set(re.findall(r"\"([^\"]+)\"", m.group(1)))
+def clean(fid): return fid if (not pub or fid in pub) else "<other>"
+def sv(s):
+    parts = s.split(".")
+    if len(parts) != 3 or not all(p.isdigit() for p in parts): raise ValueError("semver")
+    return tuple(int(p) for p in parts)
+def req_engine(reqs):
+    if not isinstance(reqs, dict) or any(k != "engine" for k in reqs): return None
+    need = reqs.get("engine")
+    if need is None: return 1
+    if not isinstance(need, str) or not need.startswith(">="): return None
+    parts = need[2:].split(".")
+    if not all(p.isdigit() for p in parts): return None
+    nums = [int(p) for p in parts]
+    return (nums[0] + 1) if any(x > 0 for x in nums[1:]) else nums[0]
+raw_idx, raw_m1, raw_m2 = sys.stdin.buffer.read().decode("utf-8", "replace").split("\0")
+try:
+    env = json.loads(raw_idx)
+    if env.get("schema") != "tamma.signed-flow-index.v1": raise ValueError("envelope")
+    b64 = env["payload"]
+    doc = json.loads(base64.urlsafe_b64decode(b64 + "=" * (-len(b64) % 4)).decode("utf-8"))
+    if doc.get("schema") != "tamma.flow-index.v1" or doc.get("target") != "brain" or doc.get("channel") != ch:
+        raise ValueError("index header")
+    seq = doc["seq"]
+    flows = doc["flows"]
+    m1, m2 = json.loads(raw_m1), json.loads(raw_m2)
+except Exception as e:
+    print(f"mismatch: unreadable index or manifest ({type(e).__name__})"); sys.exit(11)
+def loaded_map(m, label):
+    fs = m.get("flow_store") or {}
+    fs_ch, fs_seq = fs.get("channel"), fs.get("seq")
+    if fs_ch != ch or fs_seq != seq:
+        print(f"mismatch: {label} flow_store ({fs_ch}, seq={fs_seq}) != index ({ch}, seq={seq})"); sys.exit(11)
+    out = {}
+    for item in m.get("flows") or []:
+        pools = item.get("pools")
+        if pools and pool not in pools: continue
+        out[(item["flow_id"], item["version"])] = item["sha256"]
+    return out
+l1, l2 = loaded_map(m1, "cell-1"), loaded_map(m2, "cell-2")
+if l1 != l2:
+    print("mismatch: pool cells disagree on loaded flows/hashes"); sys.exit(11)
+idx_allowed = {}
+newly = []
+for fid, meta in sorted(flows.items()):
+    enabled = meta.get("enabled", True)
+    act_str = meta.get("active")
+    act = sv(act_str)
+    for ver_str, vmeta in sorted((meta.get("versions") or {}).items(), key=lambda kv: sv(kv[0])):
+        v = sv(ver_str)
+        if v > act: continue
+        idx_allowed[(fid, ver_str)] = vmeta["sha256"]
+        re_n = req_engine(vmeta.get("requires") or {})
+        if enabled and re_n is not None and cur_e < re_n <= tgt_e:
+            tag = "active" if v == act else "below-active"
+            vsha = vmeta["sha256"][:12]
+            newly.append(f"{clean(fid)}@{ver_str}({tag},e>={re_n},{vsha})")
+for key, sha in sorted(l1.items()):
+    if key not in idx_allowed:
+        print(f"mismatch: loaded {clean(key[0])}@{key[1]} is not at or below active in index"); sys.exit(11)
+    if idx_allowed[key] != sha:
+        print(f"mismatch: loaded {clean(key[0])}@{key[1]} sha256 differs from index"); sys.exit(11)
+if newly:
+    print(f"newly startable flows ({pool}, engine {cur_e}->{tgt_e}, channel={ch}, seq={seq}): " + ", ".join(newly))
+    sys.exit(10)
+print(f"newly startable flows ({pool}, engine {cur_e}->{tgt_e}, channel={ch}, seq={seq}): none")
+' 2>>"$DETAIL_LOG")" || rc=$?
+  if [ -n "$out" ]; then echo ">>> [${POOL}] ${out}"; fi
+  if [ "$rc" -eq 10 ]; then
+    fail_preflight "newly_startable_flows" "Refusing ${ACTION} of ${POOL}: ${out}. Nothing was changed."
+  elif [ "$rc" -ne 0 ]; then
+    fail_preflight "flow_manifest_mismatch" "Refusing ${ACTION} of ${POOL}: ${out:-flow manifest comparison failed}. Nothing was changed."
+  fi
+}
+
 image_id() { run_bounded "$CMD_TIMEOUT" docker image inspect --format '{{.Id}}' "$1" 2>>"$DETAIL_LOG" || true; }
 
 # Whether both cells of the pool have containers and EVERY container has image ID == $1.
@@ -1484,6 +1670,21 @@ if [ "$FRESH_MOVE" = "1" ]; then
       OLD_IMAGE_DIGEST="$rd"; break
     fi
   done < <(run_bounded "$CMD_TIMEOUT" docker image inspect --format '{{range .RepoDigests}}{{println .}}{{end}}' "$OLD_IMAGE_ID" 2>>"$DETAIL_LOG" || true)
+
+  f1="$(read_cell_flows "$CELL1" || true)"
+  f2="$(read_cell_flows "$CELL2" || true)"
+  read -r c1_ch c1_seq <<<"$f1"
+  read -r c2_ch c2_seq <<<"$f2"
+  if [ -z "$c1_ch" ] || [ -z "$c1_seq" ] || [ -z "$c2_ch" ] || [ -z "$c2_seq" ] || [ "$c1_ch" != "$c2_ch" ]; then
+    fail_preflight "flows_unreadable" "Could not read flow channel and list number from both ${POOL} cells; refusing before closing."
+  fi
+  want_ch="${FLOWS_CHANNEL:-$(get_kv "$ENV_FILE" FLOWS_CHANNEL)}"; [ -n "$want_ch" ] || want_ch="production"
+  if [ "$c1_ch" != "$want_ch" ]; then
+    fail_preflight "flow_channel_changed" "Refusing ${ACTION} of ${POOL}: running cells use flow channel '${c1_ch}', deploy has '${want_ch}'. No container or file was changed."
+  fi
+  FLOW_CHANNEL="$c1_ch"
+  FLOW_SEQ=$(( c1_seq > c2_seq ? c1_seq : c2_seq ))
+  echo ">>> [${POOL}] Pre-move flow list: channel=${FLOW_CHANNEL} seq=${FLOW_SEQ}"
 fi
 
 # Always keep the release tag (repo:sha-<tag>) in .env and pins as everywhere else;
@@ -1492,6 +1693,9 @@ fi
 # Step 6 binds the local release tag to OLD_IMAGE_ID before starting cells.
 START_IMAGE="$NEW_IMAGE"
 if [ "$MOVE_ACTION" = "restore" ]; then
+  if [ -z "${FLOW_CHANNEL:-}" ] || [[ ! "${FLOW_SEQ:-}" =~ ^[0-9]+$ ]]; then
+    fail_preflight "restore_flows_missing" "Move file for ${POOL} does not record pre-move flow channel and list number; refusing restore to keep the pool closed."
+  fi
   have_old_id="$(image_id "$OLD_IMAGE_ID")"
   if [ -z "$have_old_id" ] || [ "$have_old_id" != "$OLD_IMAGE_ID" ]; then
     fail_preflight "preflight_restore_image_mismatch" "Recorded immutable image ID for restore is not present on the host; refusing without touching the database."
@@ -1518,6 +1722,9 @@ target_config_ok || fail_preflight "preflight_config" "Docker Compose config che
 run_psql "$DB_CID" postgres -c 'SELECT 1' >/dev/null || fail_preflight "preflight_db" "Database ${DB_SVC} did not answer SELECT 1."
 if [ "$MOVE_ACTION" = "upgrade" ]; then
   run_psql "$DB_CID" elsa -c 'SELECT 1' >/dev/null || fail_preflight "preflight_db" "Database 'elsa' on ${DB_SVC} did not answer SELECT 1."
+  if [ "$FRESH_MOVE" = "1" ] && [ -n "${cur_engine:-}" ] && [ -n "${TARGET_ENGINE:-}" ]; then
+    check_startable_flows "$cur_engine" "$TARGET_ENGINE" "$FLOW_CHANNEL"
+  fi
 fi
 
 # Everything read-only that can fail later runs once now, while the pool is open and serving:
@@ -1738,15 +1945,33 @@ if [ "$PHASE" != "reopening" ] && [ "${TEST_KILL_AT:-}" = "after_one_started" ] 
   run_bounded --keep-lock "$UP_LIMIT" "${DC[@]}" up --pull never -d --wait --wait-timeout "$WAIT_TIMEOUT" "$CELL1" </dev/null >>"$DETAIL_LOG" 2>&1 || fail_stop "start_cells" "Failed starting ${CELL1}."
   test_hook "after_one_started"
 fi
-run_bounded --keep-lock "$UP_LIMIT" "${DC[@]}" up --pull never -d --wait --wait-timeout "$WAIT_TIMEOUT" "$CELL1" "$CELL2" </dev/null >>"$DETAIL_LOG" 2>&1 \
+up_extra=()
+if [ "$MOVE_ACTION" = "restore" ] && [ "$prev_cs" = "yes" ] && [ "$PHASE" != "reopening" ]; then
+  up_extra+=(--force-recreate)
+fi
+run_bounded --keep-lock "$UP_LIMIT" "${DC[@]}" up --pull never -d --wait --wait-timeout "$WAIT_TIMEOUT" "${up_extra[@]}" "$CELL1" "$CELL2" </dev/null >>"$DETAIL_LOG" 2>&1 \
   || { if [ "$PHASE" = "fix_forward" ] || [ "$PHASE" = "reopening" ]; then fail_stop "start_cells" "New cells did not start healthy. Re-run upgrade with the current or a fixed image tag (restore and reset_empty are refused after reopening)."
        elif [ "$PHASE" = "db_done" ]; then fail_stop "start_cells" "Cells did not start healthy after database step. Re-run ${MOVE_ACTION} (database will not be touched again) or run upgrade with a fixed tag."
        else fail_stop "start_cells" "New cells did not start healthy. Run restore (pool_upgrade_restore_move_id=${MOVE_ID}) or upgrade with a fixed tag."; fi; }
 
+restore_deadline=$(( SECONDS + WAIT_TIMEOUT ))
 rc1=0 rc2=0; wait_cell_ready "$CELL1" 9>&- & p1=$!; wait_cell_ready "$CELL2" 9>&- & p2=$!
 wait "$p1" || rc1=$?; wait "$p2" || rc2=$?
 if [ "$rc1" -ne 0 ] || [ "$rc2" -ne 0 ]; then
   fail_stop "health_check" "One or both ${POOL} cells failed health checks or image verification."
+fi
+if [ "$MOVE_ACTION" = "restore" ]; then
+  if [ -z "${FLOW_CHANNEL:-}" ] || [[ ! "${FLOW_SEQ:-}" =~ ^[0-9]+$ ]]; then
+    fail_stop "restore_flows_missing" "Move file for ${POOL} does not record pre-move flow channel and list number; refusing to open the pool."
+  fi
+  wait_restore_flows_fresh "$CELL1" "$CELL2" "$restore_deadline" \
+    || fail_stop "restore_flows_stale" "Restored ${POOL} cells did not confirm a fresh flow list check (need channel=${FLOW_CHANNEL}, seq>=${FLOW_SEQ}, checked_at>container_start, no last_failure; ${RESTORE_FLOW_REASON}); pool remains CLOSED. Fix the flow store and repeat restore (pool_upgrade_restore_move_id=${MOVE_ID})."
+fi
+post_f1="$(read_cell_flows "$CELL1" || true)"; post_f2="$(read_cell_flows "$CELL2" || true)"
+read -r p1_ch p1_seq <<<"$post_f1"; read -r _ p2_seq <<<"$post_f2"
+if [ -n "$p1_ch" ] && [ -n "$p1_seq" ]; then
+  p_seq=$(( p1_seq >= ${p2_seq:-0} ? p1_seq : p2_seq ))
+  echo ">>> [${POOL}] Post-move flow list: channel=${p1_ch} seq=${p_seq}"
 fi
 t_start=$((SECONDS - t0))
 

@@ -74,6 +74,11 @@ refuse_engine() {
   exit 3
 }
 
+refuse_channel() {
+  echo "::error title=Flow channel change refused::Pool ${pool} $1. A deploy does not change a pool's flow channel. No container, setting or pin was changed." >&2
+  exit 3
+}
+
 # Prints the image ID of each container (running or not) of this pool's cells.
 pool_image_ids() {
   local entry cids cid
@@ -81,6 +86,20 @@ pool_image_ids() {
     if [ "${entry#*=}" != "$1" ]; then continue; fi
     cids="$(run_bounded "$PIN_CMD_TIMEOUT" docker ps -aq --no-trunc --filter "$PROJECT_LABEL" --filter "label=com.docker.compose.service=${entry%%=*}" --filter "label=com.docker.compose.oneoff=False" </dev/null)" || return 1
     for cid in $cids; do run_bounded "$PIN_CMD_TIMEOUT" docker inspect --format '{{.Image}}' "$cid" </dev/null || return 1; done
+  done
+}
+
+# Prints the flow channel reported by each cell container of this pool via /internal/brain/v1/health.
+pool_cell_channels() {
+  local entry cids cid body ch
+  for entry in $CELLS_IN; do
+    if [ "${entry#*=}" != "$1" ]; then continue; fi
+    cids="$(run_bounded "$PIN_CMD_TIMEOUT" docker ps -aq --no-trunc --filter "$PROJECT_LABEL" --filter "label=com.docker.compose.service=${entry%%=*}" --filter "label=com.docker.compose.oneoff=False" </dev/null)" || return 1
+    for cid in $cids; do
+      body="$(run_bounded "$PIN_CMD_TIMEOUT" docker exec "$cid" curl --http2-prior-knowledge -sS --max-time 5 http://localhost:8080/internal/brain/v1/health </dev/null 2>/dev/null)" || return 1
+      ch="$(printf '%s' "$body" | run_bounded "$PIN_CMD_TIMEOUT" python3 -c 'import json,sys; d=json.load(sys.stdin); c=(d.get("flows") or {}).get("channel"); assert isinstance(c,str) and c; print(c)' 2>/dev/null)" || return 1
+      printf '%s\n' "$ch"
+    done
   done
 }
 
@@ -135,6 +154,12 @@ for pool in desktop saas; do
     new_id="$(run_bounded "$PIN_CMD_TIMEOUT" docker image inspect --format '{{.Id}}' "$new_img" </dev/null 2>/dev/null || true)"
     if [ "$run_ids" != "$new_id" ]; then
       refuse_engine "has cells that do not all run the image that ${new_img##*:} names on this host"
+    fi
+    new_ch="$(get_kv "$NEW_ENV" FLOWS_CHANNEL)"; [ -n "$new_ch" ] || new_ch="production"
+    run_chs="$(pool_cell_channels "$pool")" || refuse_channel "could not read the flow channel of its running cells"
+    run_chs="$(sort -u <<<"$run_chs")"
+    if [ -z "$run_chs" ] || [ "$run_chs" != "$new_ch" ]; then
+      refuse_channel "runs flow channel '${run_chs//$'\n'/,}', this deploy has '${new_ch}'"
     fi
   else
     db_vol="$(run_bounded "$PIN_CMD_TIMEOUT" docker volume ls -q --filter "$PROJECT_LABEL" --filter "label=com.docker.compose.volume=elsa-${pool}-pg" </dev/null)" \
