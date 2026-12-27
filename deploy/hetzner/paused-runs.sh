@@ -62,12 +62,37 @@ engine_of() {
   esac
 }
 
+# The same images by their full commit. A full commit must be one of these: the same first seven
+# characters alone are not the approved image.
+full_commits="
+65fa001f8d9cfbd868404bae371100c8ccb54d69
+dff2ab5ed336880477e2033610aaa42bda6e875c
+bb8d481e5946790b64e170b0e479a75145fe9fc2
+f7aced72938783ac2b9826079d9153ef82cc7425
+a24fdbf5207358e7d1f5a5f11c785cebaf75d4fe
+b1bd00b58e694f33dee2095dd48989dbf701ebd2
+4f6b6f9468dbb936f2e470b3015cbe4481b123b3
+314d8b447a6da450bcc60770ff0710b01c5e3918
+cc645aa04196f7bb8e343ff1253e04238c34acfd
+bf98df12b493211a82e3fe437d4501e81a611873
+c9dc5e4a3c40d6edc0e7fff998dd8f7feed92bcf
+6ddd6c0feb22758234daa322f442d2be3559a416
+7b9904a13ccd3f97ef3648b87f1e6db6c467d0d9
+a9aad36f6abba0a01efd943c667fa50d15798d24
+"
+
+# engine_of_ref <image-ref>: the engine of a sha-<commit> image ref, or nothing.
+engine_of_ref() {
+  if [[ "$1" =~ :sha-([0-9a-f]{7})([0-9a-f]{33})?$ ]]; then
+    if [ -n "${BASH_REMATCH[2]}" ] && [[ "$full_commits" != *$'\n'"${BASH_REMATCH[1]}${BASH_REMATCH[2]}"$'\n'* ]]; then return 0; fi
+    engine_of "${BASH_REMATCH[1]}"
+  fi
+}
+
 # --engine-of <image-ref>: prints the approved engine number for a listed
 # sha-<commit> image ref, or empty when unlisted/unknown.
 if [ "${1:-}" = "--engine-of" ]; then
-  if [[ "${2:-}" =~ :sha-([0-9a-f]{7})([0-9a-f]{33})?$ ]]; then
-    engine_of "${BASH_REMATCH[1]}"
-  fi
+  engine_of_ref "${2:-}"
   exit 0
 fi
 
@@ -105,7 +130,7 @@ image_engine() {
     image="$(grep -m1 "^$name=" "$(dirname "$compose_file")/.env" 2>/dev/null | cut -d= -f2-)"
     [ -n "$image" ] && break
   done
-  if [[ "$image" =~ :sha-([0-9a-f]{7})([0-9a-f]{33})?$ ]]; then engine_of "${BASH_REMATCH[1]}"; fi
+  engine_of_ref "$image"
 }
 
 # ask <pool> <SQL>: the answer of the pool's database, or nothing.

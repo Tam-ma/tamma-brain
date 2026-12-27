@@ -2153,6 +2153,10 @@ def _all_open_run_ids(d: "Client") -> set[str]:
     return found
 
 
+# /active returns at most this many runs, the newest first; only then may it say `more`.
+ACTIVE_PAGE = 50
+
+
 def _active_run_ids_and_cut(d: "Client") -> tuple[set[str], bool]:
     """The run ids in /active, and whether the answer says it left older runs out (`more`)."""
     st, _, body = d.request("POST", "/v1/workflows/active", {}, caps=CAP_BY_RUN_ID, retries=5)
@@ -2162,7 +2166,10 @@ def _active_run_ids_and_cut(d: "Client") -> tuple[set[str], bool]:
         for item in body.get("runs", [])
         if isinstance(item, dict) and isinstance(item.get("run_id"), str)
     }
-    return ids, body.get("more") is True
+    more = body.get("more") is True
+    if more and len(body.get("runs", [])) < ACTIVE_PAGE:
+        raise AssertionError(f"/active says `more` with only {len(body.get('runs', []))} runs (a full answer has {ACTIVE_PAGE})")
+    return ids, more
 
 
 def _all_active_run_ids(d: "Client") -> set[str]:

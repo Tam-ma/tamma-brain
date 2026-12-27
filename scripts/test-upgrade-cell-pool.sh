@@ -968,6 +968,18 @@ print(json.dumps({"schema": "tamma.signed-flow-index.v1", "payload": b64, "signa
               printf '{"error":"service unavailable"}\n'; exit 0
             fi
           fi
+          # A complete answer, but the read ended with an error (as when the time ran out at the very end).
+          if [ "${STUB_MANIFEST_FULL_BUT_ERR:-0}" = "1" ] && grep -q '^compose up ' "$STUB_LOG" 2>/dev/null; then
+            printf '{"manifest_version":1,"flow_store":{"channel":"production","seq":5},"flows":[{"flow_id":"hold-notes","version":"1.0.0","pools":["desktop","saas"],"sha256":"%s"}]}\n' "$(printf 'a%.0s' {1..64})"
+            exit 28
+          fi
+          # The first N answers of cell 1 after the start still name an older list.
+          if [ -n "${STUB_MANIFEST_BEHIND_N:-}" ] && [ "$svc" = "desktop-cell-1" ] && grep -q '^compose up ' "$STUB_LOG" 2>/dev/null; then
+            mb_file="${STUB_DIR}/mf_behind.count"; printf x >> "$mb_file"
+            if [ "$(wc -c < "$mb_file" | tr -d ' ')" -le "$STUB_MANIFEST_BEHIND_N" ]; then
+              printf '{"manifest_version":1,"flow_store":{"channel":"production","seq":4},"flows":[]}\n'; exit 0
+            fi
+          fi
           if [ "${STUB_MANIFEST_RESTART_ONCE:-0}" = "1" ] && [ "$svc" = "desktop-cell-1" ] && grep -q '^compose up ' "$STUB_LOG" 2>/dev/null && [ ! -f "$STUB_DIR/mf_restarted" ]; then
             : > "$STUB_DIR/mf_restarted"
             printf '{"manifest_version":1,"cell_version":"stub","engine_version":29,"protocol_versions":["v1"],"flow_store":{"channel":"production","seq":5,"commit":"0000000","checked_at":"2099-01-01T00:00:00Z","last_failure":null,"left_out":[]},"flows":[]}\n'
@@ -1630,7 +1642,7 @@ STUB
     || fail "Point 2: restore pin-desktop.env PIN_TAG wrong"
   [ ! -f "$stub/u/pool-desktop.env" ] || fail "Round 6 Point 3: restore did not restore earlier unset resume switch"
   # Verify paused-runs.sh still recognizes the restored image's engine (25)!
-  pr_eng="$(bash -c 'eval "$(sed -n "/^engine_of()/,/^}/p;/^image_engine()/,/^}/p" deploy/hetzner/paused-runs.sh)"; compose_file="$1"; image_engine desktop' _ "$stub/u/docker-compose.cells.yml")"
+  pr_eng="$(bash -c 'eval "$(sed -n "/^engine_of()/,/^}/p;/^engine_of_ref()/,/^}/p;/^image_engine()/,/^}/p" deploy/hetzner/paused-runs.sh)"; compose_file="$1"; image_engine desktop' _ "$stub/u/docker-compose.cells.yml")"
   [ "$pr_eng" = "25" ] || fail "Point 2: paused-runs.sh could not determine engine after restore (got '$pr_eng')"
   # Normal deploy via apply-pool-pins.sh: stale var keeps pin, matching saved var clears pin!
   cp "$stub/u/.env" "$stub/u/nd-new.env"
@@ -4221,6 +4233,90 @@ STUB
   fi
   rm -f "$stub/u/mf_http.count" "$stub/u/mf_trace" "$stub/u/mf_fail.count"
   echo "PASS group: Manifest retries (M-retry-1..9)"
+
+  # F1-F6: the cells must hold the list the store has now; the printed next step fits the phase and works.
+  f_reset() {
+    rm -f "$stub/u/state/move-desktop.env" "$stub/u/state/done-desktop.env" "$stub/u/state/pin-desktop.env" "$stub/u/state/flows-desktop-"* \
+      "$stub/u/mf_fail.count" "$stub/u/mf_behind.count" "$stub/u/cell_state."* "$stub/u/running_img."*
+    printf 'TAMMA_ELSA_DESKTOP_IMAGE=ghcr.io/tam-ma/tamma-elsa:sha-7b9904a\n' > "$stub/u/.env"
+    echo "active" > "$stub/u/status.desktop-cell-1"; echo "active" > "$stub/u/status.desktop-cell-2"
+    : > "$stub/u/log"
+  }
+  f_closed() { [ "$(cat "$stub/u/status.desktop-cell-1")" != "active" ] && [ "$(cat "$stub/u/status.desktop-cell-2")" != "active" ] && ! grep -q '/v1/admin/cells/register' "$stub/u/log"; }
+  F_NEW="ghcr.io/tam-ma/tamma-elsa:sha-e290001"
+  # The store's list 6 switches hold-notes off while the cells still hold list 5.
+  f_idx6="$(python3 -c '
+import base64, json
+payload = {"schema":"tamma.flow-index.v1","target":"brain","channel":"production","seq":6,"commit":"0000000","flows":{
+    "hold-notes":{"enabled":False,"active":"1.0.0","versions":{"1.0.0":{"path":"flows/hold-notes/1.0.0.json","sha256":"a"*64,"size":100,"requires":{"engine":">=1"}}}}}}
+print(json.dumps({"schema":"tamma.signed-flow-index.v1","payload":base64.urlsafe_b64encode(json.dumps(payload).encode()).decode().rstrip("="),"signatures":[]}))
+')"
+  # F1: upgrade: refused with the pool closed; the printed step (repeat the upgrade) finishes once the cells hold list 6.
+  f_reset
+  rc=0; out_f1="$(run_u op-f1 upgrade TARGET_IMAGE="$F_NEW" STUB_POST_INDEX_JSON="$f_idx6" 2>&1)" || rc=$?
+  if [ "$rc" -eq 0 ] || ! grep -q "post_move_flows_behind" <<<"$out_f1" || ! grep -q "cell-1 seq=5, cell-2 seq=5, current list seq=6" <<<"$out_f1" \
+     || ! grep -q '^- Next step: .*pool_upgrade_action=upgrade, pool_upgrade_pool=desktop, pool_upgrade_image_tag=sha-e290001$' <<<"$out_f1" \
+     || ! grep -q '^- If it stops here again: go back.*pool_upgrade_restore_move_id=op-f1$' <<<"$out_f1" || ! f_closed; then
+    fail "F1 (cells hold an older list): expected post_move_flows_behind with pool closed! rc=$rc out=$out_f1"
+  fi
+  out_f1b="$(run_u op-f1b upgrade TARGET_IMAGE="$F_NEW" STUB_FLOW_SEQ=6 STUB_POST_INDEX_JSON="$f_idx6" 2>&1)" || fail "F1 (repeat with the current list) failed: $out_f1b"
+  grep -q '^POOL_MOVE_DONE action=upgrade pool=desktop tag=sha-e290001$' <<<"$out_f1b" || fail "F1 repeat missing POOL_MOVE_DONE: $out_f1b"
+  # F2: a cell that takes the current list over within the time does not stop the move.
+  f_reset
+  out_f2="$(run_u op-f2 upgrade TARGET_IMAGE="$F_NEW" MANIFEST_TIMEOUT=12 STUB_MANIFEST_BEHIND_N=1 2>&1)" || fail "F2 (list taken over in time) failed: $out_f2"
+  if ! grep -q "cell-1 seq=4, cell-2 seq=5, current list seq=5" <<<"$out_f2" || ! grep -q '^POOL_MOVE_DONE action=upgrade ' <<<"$out_f2"; then
+    fail "F2: expected one wait for the current list, then POOL_MOVE_DONE: $out_f2"
+  fi
+  # F3: a complete answer from a read that ended with an error does not count.
+  f_reset
+  rc=0; out_f3="$(run_u op-f3 upgrade TARGET_IMAGE="$F_NEW" STUB_MANIFEST_FULL_BUT_ERR=1 2>&1)" || rc=$?
+  if [ "$rc" -eq 0 ] || ! grep -q "post_move_manifest_unreadable" <<<"$out_f3" || ! f_closed; then
+    fail "F3 (read ended with an error): expected post_move_manifest_unreadable with pool closed! rc=$rc out=$out_f3"
+  fi
+  # F4: the restore of that move can't read the old cells either: repeat once (database not loaded again), then forward.
+  rm -f "$stub/u/mf_fail.count"; : > "$stub/u/log"
+  rc=0; out_f4="$(run_u op-f4 restore RESTORE_MOVE_ID=op-f3 STUB_MANIFEST_FAIL_N=99 2>&1)" || rc=$?
+  if [ "$rc" -eq 0 ] || ! grep -q "post_move_manifest_unreadable" <<<"$out_f4" || ! grep -q '^PHASE=db_done$' "$stub/u/state/move-desktop.env" \
+     || ! grep -q '^- Next step: repeat the restore .*pool_upgrade_restore_move_id=op-f3$' <<<"$out_f4" \
+     || ! grep -q '^- If it stops here again: do not repeat it a third time.*pool_upgrade_action=upgrade' <<<"$out_f4" || ! f_closed; then
+    fail "F4 (restore, manifest unreadable): expected the restore's own next step with pool closed! rc=$rc out=$out_f4"
+  fi
+  rm -f "$stub/u/mf_fail.count"; : > "$stub/u/log"
+  rc=0; run_u op-f4b restore RESTORE_MOVE_ID=op-f3 STUB_MANIFEST_FAIL_N=99 >/dev/null 2>&1 || rc=$?
+  if [ "$rc" -eq 0 ] || grep -q 'DROP DATABASE\|^db_drop\|^db_load' "$stub/u/log" || ! f_closed; then
+    fail "F4 (repeated restore): expected it to stop again without touching the database: $(cat "$stub/u/log")"
+  fi
+  rm -f "$stub/u/mf_fail.count"
+  out_f4c="$(run_u op-f4c upgrade TARGET_IMAGE="$F_NEW" 2>&1)" || fail "F4 (go forward after the restore) failed: $out_f4c"
+  grep -q '^POOL_MOVE_DONE action=upgrade pool=desktop tag=sha-e290001$' <<<"$out_f4c" || fail "F4 forward missing POOL_MOVE_DONE: $out_f4c"
+  # F5: once reopening has begun, the next step is never restore.
+  f_reset
+  rc=0; run_u op-f5 upgrade TARGET_IMAGE="$F_NEW" STUB_HALF_REOPEN=1 >/dev/null 2>&1 || rc=$?
+  { [ "$rc" -ne 0 ] && grep -q '^PHASE=reopening$' "$stub/u/state/move-desktop.env"; } || fail "F5 setup: expected PHASE=reopening"
+  rc=0; out_f5="$(run_u op-f5b upgrade TARGET_IMAGE="$F_NEW" STUB_MANIFEST_FAIL_N=99 2>&1)" || rc=$?
+  if [ "$rc" -eq 0 ] || ! grep -q "post_move_manifest_unreadable" <<<"$out_f5" || grep -q 'pool_upgrade_action=restore' <<<"$out_f5" \
+     || ! grep -q '^- Next step: .*pool_upgrade_action=upgrade, pool_upgrade_pool=desktop, pool_upgrade_image_tag=sha-e290001$' <<<"$out_f5"; then
+    fail "F5 (reopening, manifest unreadable): expected upgrade as next step, never restore! rc=$rc out=$out_f5"
+  fi
+  rm -f "$stub/u/mf_fail.count"
+  out_f5c="$(run_u op-f5c upgrade TARGET_IMAGE="$F_NEW" 2>&1)" || fail "F5 (printed step) failed: $out_f5c"
+  grep -q '^POOL_MOVE_DONE action=upgrade ' <<<"$out_f5c" || fail "F5 printed step missing POOL_MOVE_DONE: $out_f5c"
+  # F6: a reset_empty interrupted while reopening finishes by itself (same tag, database untouched),
+  #     and an upgrade can go forward from it. Another tag is refused.
+  for f6_way in same forward; do
+    f_reset
+    rc=0; run_u "op-f6-${f6_way}" reset_empty TARGET_IMAGE="$F_NEW" STUB_HALF_REOPEN=1 >/dev/null 2>&1 || rc=$?
+    { [ "$rc" -ne 0 ] && grep -q '^PHASE=reopening$' "$stub/u/state/move-desktop.env"; } || fail "F6 setup: expected PHASE=reopening"
+    : > "$stub/u/log"
+    rc=0; out_f6r="$(run_u op-f6-other reset_empty TARGET_IMAGE="ghcr.io/tam-ma/tamma-elsa:sha-e290002" 2>&1)" || rc=$?
+    { [ "$rc" -ne 0 ] && grep -q "reopening_locked" <<<"$out_f6r"; } || fail "F6 (reset with another tag): expected reopening_locked! rc=$rc out=$out_f6r"
+    if [ "$f6_way" = same ]; then f6_act=reset_empty f6_tag=sha-e290001; else f6_act=upgrade f6_tag=sha-e290002; fi
+    out_f6="$(run_u "op-f6-${f6_way}-2" "$f6_act" TARGET_IMAGE="ghcr.io/tam-ma/tamma-elsa:${f6_tag}" 2>&1)" || fail "F6 (${f6_way}) failed: $out_f6"
+    grep -q "^POOL_MOVE_DONE action=${f6_act} pool=desktop tag=${f6_tag}\$" <<<"$out_f6" || fail "F6 (${f6_way}) missing POOL_MOVE_DONE: $out_f6"
+    if grep -q 'DROP DATABASE\|^db_drop\|^db_load' "$stub/u/log"; then fail "F6 (${f6_way}): the database was touched again"; fi
+  done
+  rm -f "$stub/u/mf_fail.count" "$stub/u/mf_behind.count"
+  echo "PASS group: current list and next steps (F1-F6)"
   rm -f "$stub/u/state/flows-desktop-"* "$stub/u/state/elsa-desktop-"*
 
   rm -f "$stub/u/state/move-desktop.env" "$stub/u/state/done-desktop.env" "$stub/u/state/pin-desktop.env" "$stub/u/cell_state."* "$stub/u/running_img."*

@@ -544,36 +544,14 @@ jobs:
             echo "::error::Rehearsal parts result: ${{ needs.cell-pool-move-rehearsal-part.result }} (expected success)" >&2
             exit 1
           fi
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - uses: actions/download-artifact@v4
         with:
           pattern: rehearsal-summary-part*
           path: ${{ runner.temp }}/summaries
       - name: Verify complete section and refusal coverage across all parts
         run: |
-          set -euo pipefail
-          sdir="${{ runner.temp }}/summaries"
-          cat "$sdir"/rehearsal-summary-part*/sections.txt > "$sdir/all-sections.txt"
-          cat "$sdir"/rehearsal-summary-part*/refusals.tsv > "$sdir/all-refusals.tsv"
-          missing=0
-          for sec in 1 2 2b 3a 3b 3c 3d 3e_unread 3d1 3d2 3e_unclean 3f 4a 4b 4c 4d 4d2 4e 4f 4g 5 5b 6 7a 7b 7c 8 9; do
-            if ! grep -qxF "$sec" "$sdir/all-sections.txt"; then
-              echo "::error::Missing rehearsal section '${sec}'" >&2
-              missing=$((missing + 1))
-            fi
-          done
-          for ref in 1a 1b 2a_old 2a_engine 2b 3 4a 4b_cell_2 4b_cell_1 5_empty 5_wrong 5_other_move 5_post_open 5_blocked_store start_list; do
-            row="$(awk -F'\t' -v c="$ref" '$1 == c { print; exit }' "$sdir/all-refusals.tsv")"
-            if [ -z "$row" ]; then
-              echo "::error::Missing refusal case '${ref}'" >&2
-              missing=$((missing + 1))
-              continue
-            fi
-            IFS=$'\t' read -r r_case r_code r_unch <<<"$row"
-            echo "REFUSAL_SUMMARY case=${r_case} code=${r_code} unchanged=${r_unch}"
-            if [ "$r_unch" = "no" ]; then
-              echo "::error::Refusal case '${ref}' changed pool state" >&2
-              missing=$((missing + 1))
-            fi
-          done
-          [ "$missing" -eq 0 ] || exit 1
-          echo "All 28 rehearsal sections and 15 refusal cases verified."
+          python3 tests/cell-upgrade/check_summaries.py self-test
+          python3 tests/cell-upgrade/check_summaries.py all "${{ runner.temp }}/summaries"

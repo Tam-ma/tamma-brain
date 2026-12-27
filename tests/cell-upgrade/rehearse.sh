@@ -209,7 +209,7 @@ assert_no_cell_sessions() {
 }
 
 # Age UpdatedAt of our own time-limit parity runs in elsa-desktop-db while desktop cells
-# are stopped (same SQL for 7b9904a and engine 28; no change to product settings).
+# are stopped (same SQL for engine 27 and engine 29; no change to product settings).
 # The gateway maps Elsa child instance IDs to opaque UUIDs on the wire, while in Elsa's DB
 # every instance in a tree shares the root's CorrelationId. Roots are addressed by
 # CorrelationId + ParentWorkflowInstanceId IS NULL; children are addressed by CorrelationId
@@ -1230,7 +1230,11 @@ kill_pg_at "after_one_started" "$OP_PRE_REST" upgrade "$NEW_TAG"
 for bad_mid in "" "wrong-move-id"; do
   snapshot_pool_state desktop "${WORK_DIR}/ref-5-bad.before"
   rc=0; bad_rest_out="$(RESTORE_MOVE_ID="$bad_mid" run_wrapper "rehearsal-rest-bad" restore "" 0 2>&1)" || rc=$?
-  [ "$rc" -ne 0 ] || { echo "::error::restore with bad RESTORE_MOVE_ID='${bad_mid}' was not refused!" >&2; exit 1; }
+  if [ -z "$bad_mid" ]; then want_rc=2; want_txt="pool_upgrade_restore_move_id is required for restore"
+  else want_rc=1; want_txt="(restore_move_id_mismatch)"; fi
+  if [ "$rc" -ne "$want_rc" ] || ! grep -qF "$want_txt" <<<"$bad_rest_out"; then
+    echo "::error::restore with bad RESTORE_MOVE_ID='${bad_mid}' was not refused for that reason (rc=${rc}): ${bad_rest_out}" >&2; exit 1
+  fi
   echo ">>> [refusal-5-bad-id] RESTORE_MOVE_ID='${bad_mid}': rc=${rc} $(grep '::error' <<<"$bad_rest_out" | head -n1)"
   snapshot_pool_state desktop "${WORK_DIR}/ref-5-bad.after"
   assert_pool_state_unchanged "refusal-5 (wrong RESTORE_MOVE_ID=${bad_mid})" "${WORK_DIR}/ref-5-bad.before" "${WORK_DIR}/ref-5-bad.after"
@@ -1281,7 +1285,7 @@ s_after="$(relay_probe flow-relay-desktop "/v1/lite/flow-store/${FLOWS_CHANNEL}/
 rm -f "${CELL_CONTRACT_STORE_DIR}/.block-desktop"
 s_unblocked="$(relay_probe flow-relay-desktop "/v1/lite/flow-store/${FLOWS_CHANNEL}/index.json")"
 if [ "$relay_desk_cid_after" != "$relay_desk_cid_before" ] || [ "$relay_desk_health" != "healthy" ] \
-   || ! grep -q ' 200 ' <<<"$h_after" || ! grep -q ' 503 ' <<<"$s_after" || grep -q ' 503 ' <<<"$s_unblocked"; then
+   || ! grep -q ' 200 ' <<<"$h_after" || ! grep -q ' 503 ' <<<"$s_after" || ! grep -q ' 200 ' <<<"$s_unblocked"; then
   echo "::error::flow-relay-desktop block check failed (cid_same=$([ "$relay_desk_cid_after" = "$relay_desk_cid_before" ] && echo yes || echo no) health=${relay_desk_health} h_after=${h_after} s_after=${s_after} s_unblocked=${s_unblocked})" >&2
   exit 1
 fi
@@ -1289,11 +1293,21 @@ if [ "$rc" -eq 0 ] || ! grep -q "restore_flows_stale" <<<"$blk_out"; then
   echo "::error::restore with blocked flow store did not fail with restore_flows_stale (rc=${rc}): ${blk_out}" >&2; exit 1
 fi
 echo ">>> [refusal-5-blocked-store] restore with blocked flow store (cid unchanged, healthy, 503->unblocked): rc=${rc} $(grep 'restore_flows_stale' <<<"$blk_out" | head -n1)"
-record_refusal "5_blocked_store" "restore_flows_stale"
+# The pool must really be closed: both cells offline in the gateway, no answer for the app, not reopening.
+if grep -q '^PHASE=reopening' "${STATE_DIR}/move-desktop.env"; then
+  echo "::error::restore with blocked flow store began to reopen" >&2; exit 1
+fi
+printf 'header = "Authorization: Bearer %s"\n' "$ADMIN_TOK" | curl -fsS -K - "${GATEWAY_URL}/v1/admin/cells" \
+  | python3 -c 'import json,sys; c={x["cell_id"]: x["status"] for x in json.load(sys.stdin)["cells"] if x["pool"]=="desktop"}; assert c=={"desktop-cell-1":"offline","desktop-cell-2":"offline"}, c' \
+  || { echo "::error::desktop cells are not both offline after the refused restore" >&2; exit 1; }
+python3 tests/cell-upgrade/driver.py check-pool-offline "$GATEWAY_URL" "$KEY_DIR"
+record_refusal "5_blocked_store" "restore_flows_stale" "closed"
 
 kill_pg_at "after_one_registered" "$OP_REST" restore "" RESTORE_MOVE_ID="$OP_PRE_REST"
-rc=0; run_wrapper "rehearsal-reopen-refuse" reset_empty "$NEW_TAG" 0 >/dev/null 2>&1 || rc=$?
-[ "$rc" -ne 0 ] || { echo "::error::reset_empty was allowed once phase=reopening was set" >&2; exit 1; }
+rc=0; reopen_out="$(run_wrapper "rehearsal-reopen-refuse" reset_empty "$NEW_TAG" 0 2>&1)" || rc=$?
+if [ "$rc" -eq 0 ] || ! grep -q "reopening_locked" <<<"$reopen_out"; then
+  echo "::error::reset_empty was not refused with reopening_locked once phase=reopening was set (rc=${rc}): ${reopen_out}" >&2; exit 1
+fi
 dc stop -t 10 desktop-cell-2 >/dev/null
 rest_out="$(RUN_ATTEMPT=2 RESTORE_MOVE_ID="$OP_PRE_REST" run_wrapper "$OP_REST" restore "" 0 2>&1)"
 grep -q "^POOL_MOVE_DONE action=restore pool=desktop tag=${OLD_TAG}$" <<<"$rest_out" \
@@ -1314,8 +1328,8 @@ st, _, body = d.request("POST", "/v1/workflows/start", {
     "issue": driver.make_issue("Disabled after restore check", []),
     "protocol_version": "v2",
 }, caps=driver.CAP_BY_RUN_ID)
-if st == 200:
-    raise SystemExit(f"local-notes switched off after backup was still startable after restore: {body}")
+if st != 409 or driver.err_code(body) != "WORKFLOW.NOT_AVAILABLE":
+    raise SystemExit(f"local-notes switched off after backup: expected 409 WORKFLOW.NOT_AVAILABLE, got HTTP {st} {body}")
 print(f">>> [restore-flows] disabled local-notes refused after restore (HTTP {st})")
 PY
 m2="$(run_rehearsal_psql elsa-desktop-db -t -A -c 'SELECT v FROM _restore_marker;')"
@@ -1627,9 +1641,12 @@ assert_no_cell_sessions desktop "after-stop-before-${NEW_TAG}"
 age_time_limit_runs tl_control_move_run tl_ret_control_move_run
 cp "${WORK_DIR}/.env" "${WORK_DIR}/incoming.env"
 sed -i "s|^TAMMA_ELSA_DESKTOP_IMAGE=.*|TAMMA_ELSA_DESKTOP_IMAGE=${NEW_IMAGE}|" "${WORK_DIR}/incoming.env"
-filt_err="$(COMPOSE_PROJECT="$PROJ" bash deploy/hetzner/apply-pool-pins.sh "${WORK_DIR}/.env" "${WORK_DIR}/incoming.env" "$STATE_DIR" \
-  "desktop-cell-1=desktop desktop-cell-2=desktop saas-cell-1=saas saas-cell-2=saas" 2>&1 >/dev/null || true)"
-grep -q "unfinished whole-pool move" <<<"$filt_err" || { echo "::error::normal deploy did not skip unfinished move" >&2; exit 1; }
+filt_out="$(COMPOSE_PROJECT="$PROJ" bash deploy/hetzner/apply-pool-pins.sh "${WORK_DIR}/.env" "${WORK_DIR}/incoming.env" "$STATE_DIR" \
+  "desktop-cell-1=desktop desktop-cell-2=desktop saas-cell-1=saas saas-cell-2=saas" 2>"${WORK_DIR}/filt.err")" \
+  || { echo "::error::normal deploy's pin step failed during an unfinished move: $(cat "${WORK_DIR}/filt.err")" >&2; exit 1; }
+if [ "$filt_out" != "saas-cell-1=saas saas-cell-2=saas" ] || ! grep -q "unfinished whole-pool move" "${WORK_DIR}/filt.err"; then
+  echo "::error::normal deploy did not skip exactly the pool with the unfinished move (cells: ${filt_out}): $(cat "${WORK_DIR}/filt.err")" >&2; exit 1
+fi
 section_done "4b. upgrade kill #2 during_stop: both old cells stopped, timer verified before & after deadline while stopped, 6-endpoint 503"
 
 # Note (Point 7): once the first new cell starts here, Elsa's startup scheduler MAY fire the
@@ -2373,26 +2390,12 @@ rm -f "$bk_key"
 section_done "9. backup/move lock coordination: move refused during backup, backup waited for move, both backups readable"
 fi
 
-# Final refusal summary & self-check: every refusal case expected for this part must have run and kept state unchanged.
-case "$REHEARSAL_PART" in
-  all)   want_cases=(1a 1b 2a_old 2a_engine 2b 3 4a 4b_cell_2 4b_cell_1 5_empty 5_wrong 5_other_move 5_post_open 5_blocked_store start_list) ;;
-  part1) want_cases=(1a 3 4a 4b_cell_2 4b_cell_1 5_empty 5_wrong 5_post_open 5_blocked_store start_list) ;;
-  part2) want_cases=(1b 2a_old 2a_engine 2b 5_other_move) ;;
-  part3) want_cases=() ;;
-esac
-for want_case in "${want_cases[@]}"; do
-  row="$(awk -F'\t' -v c="$want_case" '$1 == c { print; exit }' "$REFUSAL_SUMMARY_FILE")"
-  if [ -z "$row" ]; then
-    echo "::error::Refusal self-check failed: case '${want_case}' did not run" >&2
-    REFUSAL_FAILURES=$((REFUSAL_FAILURES + 1))
-    continue
-  fi
-  IFS=$'\t' read -r r_case r_code r_unch <<<"$row"
-  echo "REFUSAL_SUMMARY case=${r_case} code=${r_code} unchanged=${r_unch}"
-done
+# Final refusal summary & self-check: every refusal case of this part ran once, with its exact code and result.
 if [ -n "$REHEARSAL_SUMMARY_DIR" ]; then
   cp "$REFUSAL_SUMMARY_FILE" "${REHEARSAL_SUMMARY_DIR}/refusals.tsv"
 fi
+python3 tests/cell-upgrade/check_summaries.py part "$REHEARSAL_PART" "$REFUSAL_SUMMARY_FILE" \
+  || REFUSAL_FAILURES=$((REFUSAL_FAILURES + 1))
 if [ "$REFUSAL_FAILURES" -gt 0 ]; then
   echo "::error::Refusal self-check recorded ${REFUSAL_FAILURES} failure(s)" >&2
   exit 1

@@ -7,11 +7,13 @@
 //!   that ignores the field works unchanged.
 //! - #938: stage-level `action.outcome` is recorded (omitting `action_key`) on
 //!   `desktop-issue-cycle`/`sync` when the receipt reports `action_outcome`.
-//! - #935 & #933: `desktop-debug` with `settle_choices` advances from `settle`
+//! - #935: `desktop-debug` with `settle_choices` advances from `settle`
 //!   without votes to `settle_orchestrator` -> `review_settle_person`, where an
 //!   automatic `accept` hands over to the person (same `wait_id`,
 //!   `person_only: true`) and a person's `accept` advances to `fix`; without
 //!   `settle_choices`, exhausting `settle` stays on `settle` with `step_failed`.
+//!   This shows the handover as an app sees it. It does not single out #933 (which of the choices
+//!   hand over): that rule is covered by the engine's own `AutomaticAnswersTests`.
 //! - #939: `delivers_changes` in `/v1/workflows/catalog` and `/v1/workflows/start`
 //!   is `true` for `desktop-issue-cycle`, `false` for `fix-and-check`, and
 //!   `false` for `read-notes` (reading flow with `git_read`/`forge_read`/`web_fetch`).
@@ -466,7 +468,7 @@ async fn walk_debug_to_settle(c: &Client<'_>, caps: &str) -> Cursor {
 }
 
 /// #935 (`settle_choices` on `desktop-debug`, with and without capability) and
-/// #933 (automatic `accept` on open-findings settle hands over to the person;
+/// the handover (automatic `accept` on open-findings settle hands over to the person;
 /// person's `accept` is taken).
 pub(super) async fn settle_choices_and_person_handover_on_real_cells(c: &Client<'_>) {
     // Ensure the gateway declares settle_choices.
@@ -513,7 +515,7 @@ pub(super) async fn settle_choices_and_person_handover_on_real_cells(c: &Client<
         shown(&wait)
     );
 
-    // #933: automatic answer to accept open findings hands over to the person
+    // An automatic answer to accept open findings hands over to the person
     // (same wait_id, and a subsequent automatic answer is refused with
     // approval_requires_user; see AutomaticAnswers.cs:43-56).
     let (kind, handed) = answered(
@@ -527,12 +529,12 @@ pub(super) async fn settle_choices_and_person_handover_on_real_cells(c: &Client<
     assert_eq!(
         kind,
         "await_human",
-        "{CHECK}: #933 automatic accept on open findings must hand over to the person: {}",
+        "{CHECK}: automatic accept on open findings must hand over to the person: {}",
         shown(&handed)
     );
     assert_eq!(
         handed["wait_id"], wait["wait_id"],
-        "{CHECK}: #933 handover must keep the same wait_id"
+        "{CHECK}: handover must keep the same wait_id"
     );
     let second_auto = answer_as(
         c,
@@ -545,17 +547,17 @@ pub(super) async fn settle_choices_and_person_handover_on_real_cells(c: &Client<
     assert_eq!(
         second_auto.status,
         StatusCode::BAD_REQUEST,
-        "{CHECK}: #933 second automatic accept after handover must be refused: {}",
+        "{CHECK}: second automatic accept after handover must be refused: {}",
         shown(&second_auto.body)
     );
     assert_eq!(
         second_auto.body["message"].as_str(),
         Some("bad request: approval_requires_user"),
-        "{CHECK}: #933 second automatic accept after handover must report approval_requires_user: {}",
+        "{CHECK}: second automatic accept after handover must report approval_requires_user: {}",
         shown(&second_auto.body)
     );
 
-    // #933: person's answer IS taken and advances to fix.
+    // The person's answer IS taken and advances to fix.
     let (kind, next_body) = answered(
         c,
         &mut with_cap,
@@ -567,7 +569,7 @@ pub(super) async fn settle_choices_and_person_handover_on_real_cells(c: &Client<
     assert_eq!(
         kind,
         "execute",
-        "{CHECK}: #933 person's accept must advance run: {}",
+        "{CHECK}: person's accept must advance run: {}",
         shown(&next_body)
     );
     assert_eq!(with_cap.stage, "fix");
@@ -600,7 +602,7 @@ pub(super) async fn settle_choices_and_person_handover_on_real_cells(c: &Client<
     cancelled(c, CHECK, &without_cap).await;
 
     eprintln!(
-        ">>> {CHECK}: engine 28 #935 (settle_choices on/off) and #933 (auto accept handover -> person accept) passed"
+        ">>> {CHECK}: engine 28 #935 (settle_choices on/off) and the handover (auto accept -> person accept) passed"
     );
 }
 

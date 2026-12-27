@@ -1291,9 +1291,10 @@ with urllib.request.build_opener(NoRedir).open(req, timeout=10) as r:
 # run strictly sequentially, and failed tries wait at least MANIFEST_RETRY_INTERVAL (default 3s).
 # Accepts only HTTP 200 (curl -f) with a valid JSON object containing flows and flow_store,
 # verifies the container ID did not change mid-read, and prints elapsed seconds. Sets CELL_MANIFEST_RAW.
+# An optional second argument is the deadline (in SECONDS) that several reads share.
 CELL_MANIFEST_RAW=""
 read_cell_manifest() {
-  local svc="$1" read_start=$SECONDS deadline=$(( SECONDS + MANIFEST_TIMEOUT )) cid1="" cid2="" body="" rem=0 try_secs=0 exec_limit=0 elapsed=0
+  local svc="$1" read_start=$SECONDS deadline="${2:-$(( SECONDS + MANIFEST_TIMEOUT ))}" cid1="" cid2="" body="" rem=0 try_secs=0 exec_limit=0 elapsed=0
   CELL_MANIFEST_RAW=""
   while :; do
     rem=$((deadline - SECONDS))
@@ -1307,7 +1308,8 @@ read_cell_manifest() {
     exec_limit=$((try_secs + 5))
     cid1="$(single_running_cid "$svc" || true)"
     if [ -n "$cid1" ]; then
-      body="$(run_bounded "$exec_limit" "${DC[@]}" exec -T "$svc" curl --http2-prior-knowledge -fsS --max-time "$try_secs" http://localhost:8080/internal/brain/v1/manifest </dev/null 2>>"$DETAIL_LOG" || true)"
+      # A read that ended with an error does not count, even if what came looks complete.
+      if ! body="$(run_bounded "$exec_limit" "${DC[@]}" exec -T "$svc" curl --http2-prior-knowledge -fsS --max-time "$try_secs" http://localhost:8080/internal/brain/v1/manifest </dev/null 2>>"$DETAIL_LOG")"; then body=""; fi
       if [ -n "$body" ] && printf '%s' "$body" | run_bounded "$CMD_TIMEOUT" python3 -c 'import json,sys; d=json.load(sys.stdin); assert isinstance(d,dict) and isinstance(d.get("flows"),list) and isinstance(d.get("flow_store"),dict)' 2>/dev/null; then
         cid2="$(single_running_cid "$svc" || true)"
         if [ -n "$cid2" ] && [ "$cid2" = "$cid1" ]; then
@@ -1473,53 +1475,65 @@ print(f"newly startable flows ({pool}, engine {cur_e}->{tgt_e}, channel={ch}, se
   fi
 }
 
-fail_post_move_manifest_unreadable() {
-  local svc="$1" old_tag="" next_step="" msg=""
-  old_tag="$(tag_of_image "${OLD_IMAGE:-}")"
-  next_step="Next step: run workflow \"Deploy Hetzner Docker Compose\" (.github/workflows/deploy-hetzner.yml) with pool_upgrade_action=restore, pool_upgrade_pool=${POOL}, pool_upgrade_image_tag= (empty; restores saved tag ${old_tag}), pool_upgrade_restore_move_id=${MOVE_ID}"
-  msg="Could not read post-move manifest from ${svc} within ${MANIFEST_TIMEOUT}s; pool ${POOL} is still CLOSED and nothing was lost. ${next_step}"
-  cat <<EOF
-POOL_MOVE_SUMMARY_BEGIN
-### Pool move stopped: \`post_move_manifest_unreadable\`
-
-- Cell: \`${svc}\`
-- Status: pool \`${POOL}\` is still closed; nothing was lost (database backup for move \`${MOVE_ID}\` is intact).
-- ${next_step}
-POOL_MOVE_SUMMARY_END
-EOF
-  fail_stop "post_move_manifest_unreadable" "$msg"
+# The next step this phase allows after the cells were started, in NEXT_STEP, and what to do if it
+# stops at the same place again, in IF_AGAIN. Only an upgrade that has not begun to reopen can still
+# go back to its backup; a restore has loaded it already; after reopening only forward is allowed.
+NEXT_STEP="" IF_AGAIN=""
+set_next_step() {
+  local wf="run workflow \"Deploy Hetzner Docker Compose\" (.github/workflows/deploy-hetzner.yml) with"
+  local restore_args=""
+  restore_args="pool_upgrade_action=restore, pool_upgrade_pool=${POOL}, pool_upgrade_image_tag= (empty; restores saved tag $(tag_of_image "${OLD_IMAGE:-}")), pool_upgrade_restore_move_id=${MOVE_ID}"
+  IF_AGAIN=""
+  if [ "$MOVE_ACTION" = "restore" ]; then
+    NEXT_STEP="Next step: repeat the restore (the backup is loaded already and is not loaded again; both cells are started again): ${wf} ${restore_args}"
+    IF_AGAIN="If it stops here again: do not repeat it a third time. Look at the log of the named cell, then go forward with pool_upgrade_action=upgrade, pool_upgrade_pool=${POOL} and an approved newer image tag"
+  elif [ -z "$PHASE" ]; then
+    NEXT_STEP="Next step: ${wf} ${restore_args}"
+  else
+    NEXT_STEP="Next step: ${wf} pool_upgrade_action=${MOVE_ACTION}, pool_upgrade_pool=${POOL}, pool_upgrade_image_tag=$(tag_of_image "${NEW_IMAGE:-}")"
+    IF_AGAIN="If it stops here again: look at the log of the named cell, then run upgrade with a fixed newer image tag (restore is refused once reopening has begun)"
+  fi
 }
 
-# Post-start check (C-4): compares what the newly started cells ACTUALLY loaded against the
-# pre-move snapshot saved before closing. On any missing snapshot (for upgrade or restore),
-# unreadable/unparseable current index, unexpected addition, hash change, missing version,
-# newly enabled flow, or cell disagreement, refuses before opening the pool (pool stays closed).
-verify_post_move_flows() {
-  if [ "$MOVE_ACTION" = "reset_empty" ]; then
-    return 0
+# Stops with the pool closed, and the same text for the run's summary page.
+fail_post_move() {
+  local step="$1" what="$2" cell_line="${3:-}"
+  cat <<EOF
+POOL_MOVE_SUMMARY_BEGIN
+### Pool move stopped: \`${step}\`
+
+${cell_line:+- Cell: \`${cell_line}\`
+}- Status: pool \`${POOL}\` is still closed; nothing was lost (move \`${MOVE_ID}\`).
+- ${NEXT_STEP}
+${IF_AGAIN:+- ${IF_AGAIN}
+}POOL_MOVE_SUMMARY_END
+EOF
+  fail_stop "$step" "${what} Pool ${POOL} is still CLOSED and nothing was lost. ${NEXT_STEP}${IF_AGAIN:+ | ${IF_AGAIN}}"
+}
+
+fail_post_move_manifest_unreadable() {
+  set_next_step
+  fail_post_move "post_move_manifest_unreadable" "Could not read post-move manifest from $1 within ${MANIFEST_TIMEOUT}s." "$1"
+}
+
+# The cells answer, but not with the current list: starting them again makes them read it.
+fail_post_move_flows_behind() {
+  set_next_step
+  if [ "$MOVE_ACTION" = "upgrade" ] && [ -z "$PHASE" ]; then
+    IF_AGAIN="If it stops here again: go back. ${NEXT_STEP#Next step: }"
+    NEXT_STEP="Next step: make sure the flow store can be reached, then repeat the upgrade (both cells are started again): run workflow \"Deploy Hetzner Docker Compose\" (.github/workflows/deploy-hetzner.yml) with pool_upgrade_action=upgrade, pool_upgrade_pool=${POOL}, pool_upgrade_image_tag=$(tag_of_image "${NEW_IMAGE:-}")"
   fi
-  local snap_file="${STATE_DIR}/flows-${POOL}-${MOVE_ID}.json"
-  local m1_raw="" m2_raw="" out="" eff_ch="" rc=0
-  if [ ! -f "$snap_file" ]; then
-    fail_stop "post_move_flows_missing" "Pre-move loaded flow snapshot (${snap_file}) is missing; refusing to open ${POOL} after ${MOVE_ACTION}."
-  fi
-  eff_ch="${FLOW_CHANNEL:-}"
-  if [ -z "$eff_ch" ]; then
-    eff_ch="$(run_bounded "$CMD_TIMEOUT" python3 -c 'import json,sys; d=json.load(open(sys.argv[1],encoding="utf-8")); c=d.get("channel"); assert isinstance(c,str) and c; print(c)' "$snap_file" 2>/dev/null || true)"
-  fi
-  if [ -z "$eff_ch" ]; then
-    fail_stop "post_move_flows_missing" "Pre-move flow channel is missing for ${POOL}; refusing to open ${POOL} after ${MOVE_ACTION}."
-  fi
-  read_cell_manifest "$CELL1" || fail_post_move_manifest_unreadable "$CELL1"
-  m1_raw="$CELL_MANIFEST_RAW"
-  read_cell_manifest "$CELL2" || fail_post_move_manifest_unreadable "$CELL2"
-  m2_raw="$CELL_MANIFEST_RAW"
-  FLOW_INDEX_RAW=""
-  if ! fetch_flow_index "$eff_ch" "post"; then
-    fail_stop "post_move_index_unreadable" "Could not read current flow index after ${MOVE_ACTION} for ${POOL}; pool remains CLOSED. Fix the flow store and repeat ${MOVE_ACTION}."
-  fi
-  out="$(printf '%s\0%s\0%s\0%s' "$(cat "$snap_file")" "$m1_raw" "$m2_raw" "$FLOW_INDEX_RAW" \
-    | POOL="$POOL" ACTION="$MOVE_ACTION" CHANNEL="$eff_ch" UNEXP_SCRIPT="$UNEXPECTED_RUNS_SCRIPT" \
+  fail_post_move "post_move_flows_behind" "The ${POOL} cells did not take over the current flow list within ${MANIFEST_TIMEOUT}s ($1)."
+}
+
+# Compares two raw manifests with the pre-move snapshot and FLOW_INDEX_RAW; the finding is in
+# POST_FLOWS_OUT. Returns 0 (as before the move), 10 (loaded flows differ), 11 (unreadable or cells
+# disagree), 12 (index unreadable), 13 (a cell does not hold the current list).
+POST_FLOWS_OUT=""
+compare_post_move_flows() {
+  local snap_file="$1" m1_raw="$2" m2_raw="$3" ch="$4" rc=0
+  POST_FLOWS_OUT="$(printf '%s\0%s\0%s\0%s' "$(cat "$snap_file")" "$m1_raw" "$m2_raw" "$FLOW_INDEX_RAW" \
+    | POOL="$POOL" ACTION="$MOVE_ACTION" CHANNEL="$ch" UNEXP_SCRIPT="$UNEXPECTED_RUNS_SCRIPT" \
     run_bounded "$CMD_TIMEOUT" python3 -c '
 import base64, json, os, re, sys
 pool, action, ch = os.environ["POOL"], os.environ["ACTION"], os.environ["CHANNEL"]
@@ -1545,6 +1559,8 @@ try:
     doc = json.loads(base64.urlsafe_b64decode(b64 + "=" * (-len(b64) % 4)).decode("utf-8"))
     if not isinstance(doc, dict) or doc.get("schema") != "tamma.flow-index.v1" or doc.get("target") != "brain" or doc.get("channel") != ch:
         raise ValueError("index header")
+    idx_seq = doc.get("seq")
+    if not isinstance(idx_seq, int) or isinstance(idx_seq, bool): raise ValueError("seq")
     idx_flows = doc.get("flows")
     if not isinstance(idx_flows, dict) or not idx_flows: raise ValueError("empty flows")
     idx_enabled = {fid: bool(meta.get("enabled", True)) for fid, meta in idx_flows.items()}
@@ -1562,6 +1578,9 @@ def loaded_map(m, label):
         out[(item["flow_id"], item["version"])] = item["sha256"]
     return out
 l1, l2 = loaded_map(m1, "cell-1"), loaded_map(m2, "cell-2")
+seqs = [(m.get("flow_store") or {}).get("seq") for m in (m1, m2)]
+if seqs != [idx_seq, idx_seq]:
+    print(f"cell-1 seq={seqs[0]}, cell-2 seq={seqs[1]}, current list seq={idx_seq}"); sys.exit(13)
 if l1 != l2:
     print("post-move cells disagree on loaded flows/hashes"); sys.exit(11)
 pre_all = {(x["flow_id"], x["version"]): x["sha256"] for x in snap.get("loaded") or []}
@@ -1599,11 +1618,61 @@ print(f"Post-move loaded flows ({action}): {len(l1)} loaded, added={a_s} changed
 if added or changed or missing or newly_en:
     sys.exit(10)
 ' 2>>"$DETAIL_LOG")" || rc=$?
-  if [ -n "$out" ]; then echo ">>> [${POOL}] ${out}"; fi
+  return "$rc"
+}
+
+# Post-start check (C-4): compares what the newly started cells ACTUALLY loaded against the
+# pre-move snapshot saved before closing. On any missing snapshot (for upgrade or restore),
+# unreadable/unparseable current index, unexpected addition, hash change, missing version,
+# newly enabled flow, or cell disagreement, refuses before opening the pool (pool stays closed).
+# Both cells must also hold exactly the list the store has now, not one they kept from before.
+# Both reads and the wait for the current list share MANIFEST_TIMEOUT.
+verify_post_move_flows() {
+  if [ "$MOVE_ACTION" = "reset_empty" ]; then
+    return 0
+  fi
+  local snap_file="${STATE_DIR}/flows-${POOL}-${MOVE_ID}.json"
+  local m1_raw="" m2_raw="" out="" eff_ch="" rc=0 deadline=0 behind="" svc=""
+  if [ ! -f "$snap_file" ]; then
+    fail_stop "post_move_flows_missing" "Pre-move loaded flow snapshot (${snap_file}) is missing; refusing to open ${POOL} after ${MOVE_ACTION}. See \"Whole-pool cell moves and recovery\" in docs/HETZNER-DEPLOYMENT.md."
+  fi
+  eff_ch="${FLOW_CHANNEL:-}"
+  if [ -z "$eff_ch" ]; then
+    eff_ch="$(run_bounded "$CMD_TIMEOUT" python3 -c 'import json,sys; d=json.load(open(sys.argv[1],encoding="utf-8")); c=d.get("channel"); assert isinstance(c,str) and c; print(c)' "$snap_file" 2>/dev/null || true)"
+  fi
+  if [ -z "$eff_ch" ]; then
+    fail_stop "post_move_flows_missing" "Pre-move flow channel is missing for ${POOL}; refusing to open ${POOL} after ${MOVE_ACTION}."
+  fi
+  deadline=$(( SECONDS + MANIFEST_TIMEOUT ))
+  while :; do
+    for svc in "$CELL1" "$CELL2"; do
+      if ! read_cell_manifest "$svc" "$deadline"; then
+        if [ -n "$behind" ]; then fail_post_move_flows_behind "$behind"; fi
+        fail_post_move_manifest_unreadable "$svc"
+      fi
+      if [ "$svc" = "$CELL1" ]; then m1_raw="$CELL_MANIFEST_RAW"; else m2_raw="$CELL_MANIFEST_RAW"; fi
+    done
+    FLOW_INDEX_RAW=""
+    if ! fetch_flow_index "$eff_ch" "post"; then
+      fail_stop "post_move_index_unreadable" "Could not read current flow index after ${MOVE_ACTION} for ${POOL}; pool remains CLOSED. Fix the flow store and repeat ${MOVE_ACTION}."
+    fi
+    rc=0
+    compare_post_move_flows "$snap_file" "$m1_raw" "$m2_raw" "$eff_ch" || rc=$?
+    out="$POST_FLOWS_OUT"
+    if [ -n "$out" ]; then echo ">>> [${POOL}] ${out}"; fi
+    if [ "$rc" -ne 13 ]; then break; fi
+    behind="$out"
+    if [ $((deadline - SECONDS)) -le "$MANIFEST_RETRY_INTERVAL" ]; then fail_post_move_flows_behind "$behind"; fi
+    sleep "$MANIFEST_RETRY_INTERVAL"
+  done
   if [ "$rc" -eq 12 ]; then
     fail_stop "post_move_index_unreadable" "Could not parse current flow index after ${MOVE_ACTION} for ${POOL} (${out}); pool remains CLOSED. Fix the flow store and repeat ${MOVE_ACTION}."
   elif [ "$rc" -ne 0 ]; then
-    fail_stop "post_move_flows_changed" "Loaded flows on ${POOL} after ${MOVE_ACTION} differ from pre-move snapshot (${out}); pool remains CLOSED. Run restore (pool_upgrade_restore_move_id=${MOVE_ID}) or upgrade with a fixed tag."
+    if [ "$MOVE_ACTION" = "upgrade" ] && [ -z "$PHASE" ]; then
+      fail_stop "post_move_flows_changed" "Loaded flows on ${POOL} after ${MOVE_ACTION} differ from pre-move snapshot (${out}); pool remains CLOSED. Run restore (pool_upgrade_restore_move_id=${MOVE_ID}) or upgrade with a fixed tag."
+    fi
+    set_next_step
+    fail_stop "post_move_flows_changed" "Loaded flows on ${POOL} after ${MOVE_ACTION} differ from pre-move snapshot (${out}); pool remains CLOSED. Correct the flow list in the store first. ${NEXT_STEP}${IF_AGAIN:+ | ${IF_AGAIN}}"
   fi
 }
 
@@ -1739,7 +1808,7 @@ if [ -e "$MOVE_FILE" ] || [ -L "$MOVE_FILE" ]; then
       fail_preflight "restore_no_backup" "Unfinished ${POOL} move '${MOVE_ID}' has no verified backup or image identity matching this move; refusing without touching the database."
     fi
   fi
-  if { [ "$PHASE" = "reopening" ] || [ "$PHASE" = "fix_forward" ]; } && [ "$ACTION" != "upgrade" ] && ! { [ "$PHASE" = "reopening" ] && [ "$ACTION" = "restore" ] && [ "$MOVE_ACTION" = "restore" ]; }; then
+  if { [ "$PHASE" = "reopening" ] || [ "$PHASE" = "fix_forward" ]; } && [ "$ACTION" != "upgrade" ] && ! { [ "$PHASE" = "reopening" ] && [ "$ACTION" = "$MOVE_ACTION" ]; }; then
     fail_preflight "reopening_locked" "Pool ${POOL} already started reopening (database is locked; restore and reset_empty are refused). Re-run upgrade with the current or a fixed image tag."
   fi
   if [ "$PHASE" = "db_done" ] && [ "$ACTION" != "upgrade" ] && [ "$ACTION" != "$MOVE_ACTION" ]; then
@@ -1998,9 +2067,10 @@ target_config_ok || fail_preflight "preflight_config" "Docker Compose config che
 run_psql "$DB_CID" postgres -c 'SELECT 1' >/dev/null || fail_preflight "preflight_db" "Database ${DB_SVC} did not answer SELECT 1."
 if [ "$MOVE_ACTION" = "upgrade" ]; then
   run_psql "$DB_CID" elsa -c 'SELECT 1' >/dev/null || fail_preflight "preflight_db" "Database 'elsa' on ${DB_SVC} did not answer SELECT 1."
-  if [ "$FRESH_MOVE" = "1" ] && [ -n "${cur_engine:-}" ] && [ -n "${TARGET_ENGINE:-}" ]; then
-    check_startable_flows "$cur_engine" "$TARGET_ENGINE" "$FLOW_CHANNEL"
-  fi
+fi
+# Also for reset_empty: an upgrade that goes forward from it compares with this snapshot.
+if [ "$MOVE_ACTION" != "restore" ] && [ "$FRESH_MOVE" = "1" ] && [ -n "${cur_engine:-}" ] && [ -n "${TARGET_ENGINE:-}" ]; then
+  check_startable_flows "$cur_engine" "$TARGET_ENGINE" "$FLOW_CHANNEL"
 fi
 
 # Everything read-only that can fail later runs once now, while the pool is open and serving:
@@ -2037,7 +2107,7 @@ if [ "$PHASE" != "reopening" ]; then
   # Re-check for a foreign DB session / backup right before closing the pool.
   refuse_if_foreign_session "$DB_CID"
 
-  if [ "$MOVE_ACTION" = "upgrade" ] && [ "$FRESH_MOVE" = "1" ]; then
+  if [ "$MOVE_ACTION" != "restore" ] && [ "$FRESH_MOVE" = "1" ]; then
     if [ -z "$FLOW_SNAPSHOT_JSON" ]; then
       fail_preflight "flow_manifest_mismatch" "Pre-move loaded flow snapshot is empty for ${POOL}; refusing before closing."
     fi
