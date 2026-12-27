@@ -327,6 +327,13 @@ def cmd_build_store(
         ]
         for fid in disabled_flows:
             cmd.extend(["--disable", fid])
+        # Monotonic publishes for rehearsal flow-guard drills:
+        # seq 2: engine28-notes enabled (preflight refusal on engine 27)
+        # seq 3: engine28-notes disabled again (clean 27->29 moves)
+        # seq 4: local-notes disabled (blocked-store restore drill)
+        # seq 5: engine28-notes enabled (post-start planted check & engine-28-floor rollback)
+        cmd.extend(["--next-enable", "engine28-notes"])
+        cmd.extend(["--next-disable", "engine28-notes"])
         cmd.extend(["--next-disable", "local-notes"])
         cmd.extend(["--next-enable", "engine28-notes"])
         proc = subprocess.run(cmd, check=True, capture_output=True, text=True)
