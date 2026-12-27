@@ -1337,13 +1337,13 @@ check_startable_flows() {
   local cur_eng="$1" tgt_eng="$2" ch="$3"
   local m1_raw="" m2_raw="" o1_raw="" o2_raw="" out="" snap_tmp="" rc=0
   fetch_flow_index "$ch" "preflight"
-  read_cell_manifest "$CELL1" || fail_preflight "flow_manifest_mismatch" "Could not read manifest from ${CELL1}; refusing before closing."
+  read_cell_manifest "$CELL1" || fail_preflight "flow_manifest_mismatch" "Could not read manifest from ${CELL1}; pool ${POOL} was not touched and remains open."
   m1_raw="$CELL_MANIFEST_RAW"
-  read_cell_manifest "$CELL2" || fail_preflight "flow_manifest_mismatch" "Could not read manifest from ${CELL2}; refusing before closing."
+  read_cell_manifest "$CELL2" || fail_preflight "flow_manifest_mismatch" "Could not read manifest from ${CELL2}; pool ${POOL} was not touched and remains open."
   m2_raw="$CELL_MANIFEST_RAW"
-  read_cell_manifest "${OTHER_POOL}-cell-1" || fail_preflight "flow_manifest_mismatch" "Could not read manifest from ${OTHER_POOL}-cell-1; refusing before closing."
+  read_cell_manifest "${OTHER_POOL}-cell-1" || fail_preflight "flow_manifest_mismatch" "Could not read manifest from ${OTHER_POOL}-cell-1; pool ${POOL} was not touched and remains open."
   o1_raw="$CELL_MANIFEST_RAW"
-  read_cell_manifest "${OTHER_POOL}-cell-2" || fail_preflight "flow_manifest_mismatch" "Could not read manifest from ${OTHER_POOL}-cell-2; refusing before closing."
+  read_cell_manifest "${OTHER_POOL}-cell-2" || fail_preflight "flow_manifest_mismatch" "Could not read manifest from ${OTHER_POOL}-cell-2; pool ${POOL} was not touched and remains open."
   o2_raw="$CELL_MANIFEST_RAW"
   snap_tmp="${STATE_DIR}/.flows-${POOL}.tmp.$$"
   out="$(printf '%s\0%s\0%s\0%s\0%s' "$FLOW_INDEX_RAW" "$m1_raw" "$m2_raw" "$o1_raw" "$o2_raw" \
@@ -1473,6 +1473,23 @@ print(f"newly startable flows ({pool}, engine {cur_e}->{tgt_e}, channel={ch}, se
   fi
 }
 
+fail_post_move_manifest_unreadable() {
+  local svc="$1" old_tag="" next_step="" msg=""
+  old_tag="$(tag_of_image "${OLD_IMAGE:-}")"
+  next_step="Next step: run workflow \"Deploy Hetzner Docker Compose\" (.github/workflows/deploy-hetzner.yml) with pool_upgrade_action=restore, pool_upgrade_pool=${POOL}, pool_upgrade_image_tag= (empty; restores saved tag ${old_tag}), pool_upgrade_restore_move_id=${MOVE_ID}."
+  msg="Could not read post-move manifest from ${svc} within ${MANIFEST_TIMEOUT}s; pool ${POOL} is still CLOSED and nothing was lost. ${next_step}"
+  cat <<EOF
+POOL_MOVE_SUMMARY_BEGIN
+### Pool move stopped: \`post_move_manifest_unreadable\`
+
+- Cell: \`${svc}\`
+- Status: pool \`${POOL}\` is still closed; nothing was lost (database backup for move \`${MOVE_ID}\` is intact).
+- ${next_step}
+POOL_MOVE_SUMMARY_END
+EOF
+  fail_stop "post_move_manifest_unreadable" "$msg"
+}
+
 # Post-start check (C-4): compares what the newly started cells ACTUALLY loaded against the
 # pre-move snapshot saved before closing. On any missing snapshot (for upgrade or restore),
 # unreadable/unparseable current index, unexpected addition, hash change, missing version,
@@ -1493,9 +1510,9 @@ verify_post_move_flows() {
   if [ -z "$eff_ch" ]; then
     fail_stop "post_move_flows_missing" "Pre-move flow channel is missing for ${POOL}; refusing to open ${POOL} after ${MOVE_ACTION}."
   fi
-  read_cell_manifest "$CELL1" || fail_stop "post_move_flows_changed" "Could not read post-move manifest from ${CELL1}; pool remains CLOSED."
+  read_cell_manifest "$CELL1" || fail_post_move_manifest_unreadable "$CELL1"
   m1_raw="$CELL_MANIFEST_RAW"
-  read_cell_manifest "$CELL2" || fail_stop "post_move_flows_changed" "Could not read post-move manifest from ${CELL2}; pool remains CLOSED."
+  read_cell_manifest "$CELL2" || fail_post_move_manifest_unreadable "$CELL2"
   m2_raw="$CELL_MANIFEST_RAW"
   FLOW_INDEX_RAW=""
   if ! fetch_flow_index "$eff_ch" "post"; then

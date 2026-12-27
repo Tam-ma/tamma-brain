@@ -88,6 +88,9 @@ printf '%s' "$ADMIN_TOKEN" | "$SSH_BIN" -p "$SSH_PORT" "${COMMON_SSH_OPTS[@]}" -
   | tee "$out_file" || rc=$?
 
 if [ "$rc" -ne 0 ]; then
+  if [ -n "${GITHUB_STEP_SUMMARY:-}" ] && grep -q '^POOL_MOVE_SUMMARY_BEGIN$' "$out_file"; then
+    awk '/^POOL_MOVE_SUMMARY_BEGIN$/{p=1;next}/^POOL_MOVE_SUMMARY_END$/{p=0;exit}p' "$out_file" >> "$GITHUB_STEP_SUMMARY" || true
+  fi
   exit "$rc"
 fi
 

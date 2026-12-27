@@ -125,6 +125,12 @@ if [ -n "\${REHEARSAL_HOLD_KIND:-}" ] && [ -n "\${REHEARSAL_HOLD_RELEASE:-}" ]; 
     done
   fi
 fi
+if [ -n "\${REHEARSAL_BLOCK_MANIFEST_SVC:-}" ] && [ -n "\${REHEARSAL_BLOCK_MANIFEST_AFTER_FILE:-}" ] && [ -f "\${REHEARSAL_BLOCK_MANIFEST_AFTER_FILE}" ]; then
+  if [[ " \$* " == *" exec "*" \${REHEARSAL_BLOCK_MANIFEST_SVC} "*"/internal/brain/v1/manifest"* ]]; then
+    if [ -n "\${REHEARSAL_BLOCK_MANIFEST_HITS:-}" ]; then echo "hit" >> "\${REHEARSAL_BLOCK_MANIFEST_HITS}"; fi
+    exit 28
+  fi
+fi
 exec "\$REAL_DOCKER" "\$@"
 WRAP
 cat > "${BARRIER_BIN}/flock" <<WRAP
@@ -1189,14 +1195,16 @@ for cell in desktop-cell-1 desktop-cell-2; do
     || { echo "::error::${cell} did not report fresh seq>=4 after restore" >&2; exit 1; }
 done
 python3 - "$GATEWAY_URL" "$KEY_DIR" <<'PY'
-import json, sys, urllib.error, urllib.request
+from pathlib import Path
+import sys
 sys.path.insert(0, "tests/cell-upgrade")
 import driver
-gw, key_dir = sys.argv[1], sys.argv[2]
-st, body = driver.gw_req(gw, key_dir, "POST", "/v1/workflows/start", {
-    "workflow_id": "local-notes", "client_request_id": "rehearsal-disabled-after-restore",
-    "repo_id": "Tam-ma/tamma-brain", "issue_number": 1,
-})
+d = driver.build_clients(sys.argv[1], Path(sys.argv[2]))["desktop"]
+st, _, body = d.request("POST", "/v1/workflows/start", {
+    "workflow_id": "local-notes",
+    "issue": driver.make_issue("Disabled after restore check", []),
+    "protocol_version": "v2",
+}, caps=driver.CAP_BY_RUN_ID)
 if st == 200:
     raise SystemExit(f"local-notes switched off after backup was still startable after restore: {body}")
 print(f">>> [restore-flows] disabled local-notes refused after restore (HTTP {st})")
@@ -1231,6 +1239,99 @@ if [ "$rc" -eq 0 ] || ! grep -q "restore_no_unfinished_move" <<<"$pf_rest"; then
   echo "::error::restore after preflight failure was not refused!" >&2; exit 1
 fi
 section_done "3d. restore finished on real backup (${OLD_TAG}), saved runs advanced, finished & preflight-fail restores refused"
+
+# 3e. Real-cell unreadable post-move manifest: block ONLY /internal/brain/v1/manifest on desktop-cell-1
+#     after move-desktop.env is written (cell itself stays healthy on /health) -> move refuses with
+#     post_move_manifest_unreadable, prints single restore step to stdout & GITHUB_STEP_SUMMARY,
+#     pool stays closed (503 CELL.UNAVAILABLE) -> run the exact printed step -> old image live,
+#     pre-move run still visible and answerable, pool open.
+unread_run_id="$(python3 - "$GATEWAY_URL" "$KEY_DIR" <<'PY'
+from pathlib import Path
+import sys
+sys.path.insert(0, "tests/cell-upgrade")
+import driver
+d = driver.build_clients(sys.argv[1], Path(sys.argv[2]))["desktop"]
+st, _, body = d.request("POST", "/v1/workflows/start", {
+    "workflow_id": "hold-notes",
+    "issue": driver.make_issue("Unreadable manifest pre-move run", []),
+    "protocol_version": "v2",
+}, caps=driver.CAP_BY_RUN_ID)
+if st != 200 or not body.get("run_id"):
+    raise SystemExit(f"failed to start pre-move run for 3e: HTTP {st} {body}")
+print(body["run_id"])
+PY
+)"
+OP_UNREAD="rehearsal-upg-unread-manifest"
+unread_sum="${WORK_DIR}/unread-summary.md"
+unread_hits="${WORK_DIR}/unread-manifest.hits"
+rm -f "$unread_sum" "$unread_hits"
+: > "$unread_sum"
+rc=0; unread_out="$(PATH="${BARRIER_BIN}:${PATH}" \
+  GITHUB_STEP_SUMMARY="$unread_sum" \
+  MANIFEST_TIMEOUT=4 MANIFEST_TRY_TIMEOUT=2 MANIFEST_RETRY_INTERVAL=1 \
+  REHEARSAL_BLOCK_MANIFEST_SVC="desktop-cell-1" \
+  REHEARSAL_BLOCK_MANIFEST_AFTER_FILE="${STATE_DIR}/move-desktop.env" \
+  REHEARSAL_BLOCK_MANIFEST_HITS="$unread_hits" \
+  run_wrapper "$OP_UNREAD" upgrade "$NEW_TAG" 0 2>&1)" || rc=$?
+hit_cnt="$(wc -l < "$unread_hits" 2>/dev/null | tr -d ' ' || echo 0)"
+if [ "$hit_cnt" -lt 2 ]; then
+  echo "::error::3e: manifest block did not intercept post-move reads (hits=${hit_cnt})" >&2; exit 1
+fi
+if [ "$rc" -eq 0 ] || ! grep -q "post_move_manifest_unreadable" <<<"$unread_out" \
+   || ! grep -q "desktop-cell-1" <<<"$unread_out" || ! grep -q "nothing was lost" <<<"$unread_out"; then
+  echo "::error::3e: unreadable post-move manifest did not return post_move_manifest_unreadable (rc=${rc}): ${unread_out}" >&2; exit 1
+fi
+if ! grep -q "post_move_manifest_unreadable" "$unread_sum" \
+   || ! grep -q "pool_upgrade_restore_move_id=${OP_UNREAD}" "$unread_sum" \
+   || ! grep -q "restores saved tag ${OLD_TAG}" "$unread_sum" \
+   || grep -qF "$ADMIN_TOK" "$unread_sum"; then
+  echo "::error::3e: GITHUB_STEP_SUMMARY missing expected text or leaked secret: $(cat "$unread_sum")" >&2; exit 1
+fi
+# Pool must be closed (503 CELL.UNAVAILABLE)
+python3 - "$GATEWAY_URL" "$KEY_DIR" <<'PY'
+from pathlib import Path
+import sys
+sys.path.insert(0, "tests/cell-upgrade")
+import driver
+d = driver.build_clients(sys.argv[1], Path(sys.argv[2]))["desktop"]
+st, _, body = d.request("POST", "/v1/workflows/active", {}, caps=driver.CAP_BY_RUN_ID)
+if st != 503 or body.get("code") != "CELL.UNAVAILABLE":
+    raise SystemExit(f"3e: expected 503 CELL.UNAVAILABLE while pool closed, got HTTP {st} {body}")
+PY
+# Parse and execute the exact printed restore step from the summary
+parsed_act="$(sed -nE 's/.*pool_upgrade_action=([a-z_]+).*/\1/p' "$unread_sum" | head -n1)"
+parsed_pool="$(sed -nE 's/.*pool_upgrade_pool=([a-z]+).*/\1/p' "$unread_sum" | head -n1)"
+parsed_mid="$(sed -nE 's/.*pool_upgrade_restore_move_id=([A-Za-z0-9._-]+).*/\1/p' "$unread_sum" | head -n1)"
+if [ "$parsed_act" != "restore" ] || [ "$parsed_pool" != "desktop" ] || [ "$parsed_mid" != "$OP_UNREAD" ]; then
+  echo "::error::3e: could not parse exact next step from summary (act=${parsed_act} pool=${parsed_pool} mid=${parsed_mid})" >&2; exit 1
+fi
+unread_rest_out="$(MOVE_POOL="$parsed_pool" RESTORE_MOVE_ID="$parsed_mid" run_wrapper "rehearsal-rest-unread" "$parsed_act" "" 0 2>&1)"
+grep -q "^POOL_MOVE_DONE action=restore pool=desktop tag=${OLD_TAG}$" <<<"$unread_rest_out" \
+  || { echo "::error::3e: printed restore step did not finish cleanly: ${unread_rest_out}" >&2; exit 1; }
+for cell in desktop-cell-1 desktop-cell-2; do
+  img_now="$(dc ps --format '{{.Image}}' "$cell" | head -n1)"
+  [ "$img_now" = "${IMAGE_REPO}:${OLD_TAG}" ] \
+    || { echo "::error::3e: ${cell} image after restore is ${img_now}, expected ${IMAGE_REPO}:${OLD_TAG}" >&2; exit 1; }
+done
+python3 - "$GATEWAY_URL" "$KEY_DIR" "$unread_run_id" <<'PY'
+from pathlib import Path
+import sys
+sys.path.insert(0, "tests/cell-upgrade")
+import driver
+d = driver.build_clients(sys.argv[1], Path(sys.argv[2]))["desktop"]
+rid = sys.argv[3]
+st, _, act = d.request("POST", "/v1/workflows/active", {}, caps=driver.CAP_BY_RUN_ID, retries=5)
+if st != 200 or not any(r.get("run_id") == rid for r in (act.get("runs") or [])):
+    raise SystemExit(f"3e: pre-move run {rid} not visible in /active after restore: HTTP {st} {act}")
+st2, _, cont = d.request("POST", "/v1/workflows/continue", {"run_id": rid}, caps=driver.CAP_BY_RUN_ID, retries=5)
+if st2 != 200 or not cont.get("run_token"):
+    raise SystemExit(f"3e: pre-move run {rid} not answerable via /continue after restore: HTTP {st2} {cont}")
+st3, _, can = d.request("POST", "/v1/workflows/cancel", {"run_token": cont["run_token"]}, caps=driver.CAP_BY_RUN_ID, retries=5)
+if st3 != 200:
+    raise SystemExit(f"3e: pre-move run {rid} cancel cleanup failed: HTTP {st3} {can}")
+print(f">>> [3e-unread-manifest] restore from printed step succeeded; pre-move run {rid[:12]} visible, answerable, and cleaned up")
+PY
+section_done "3e. unreadable post-move manifest (hits=${hit_cnt}): post_move_manifest_unreadable + summary + printed restore step -> old image live & run intact"
 
 # Refusal 4a: one cell started again during the move (after compose stop, while backup runs).
 # upgrade-cell-pool.sh must detect it at the second assert_pool_stopped (still_running) before

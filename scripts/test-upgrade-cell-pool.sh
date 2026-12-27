@@ -4084,23 +4084,25 @@ print(json.dumps({"schema":"tamma.signed-flow-index.v1","payload":b64,"signature
   : > "$stub/u/log"
   out_mr2="$(run_u op-mr2 upgrade TARGET_IMAGE="ghcr.io/tam-ma/tamma-elsa:sha-e290001" MANIFEST_TIMEOUT=6 STUB_MANIFEST_HTTP_ERR_N=1 2>&1)" || fail "M-retry-2 (HTTP 503 then 200) failed: $out_mr2"
   grep -q '^POOL_MOVE_DONE action=upgrade pool=desktop tag=sha-e290001$' <<<"$out_mr2" || fail "M-retry-2 missing POOL_MOVE_DONE: $out_mr2"
-  # 3: all post-move reads fail -> refused with post_move_flows_changed, pool closed, no /register!
+  # 3: all post-move reads fail -> refused with post_move_manifest_unreadable, single restore next step, pool closed, no /register!
   rm -f "$stub/u/state/move-desktop.env" "$stub/u/state/done-desktop.env" "$stub/u/state/pin-desktop.env" "$stub/u/state/flows-desktop-"* "$stub/u/mf_fail.count" "$stub/u/cell_state."* "$stub/u/running_img."*
   printf 'TAMMA_ELSA_DESKTOP_IMAGE=ghcr.io/tam-ma/tamma-elsa:sha-7b9904a\n' > "$stub/u/.env"
   : > "$stub/u/log"
   rc=0; out_mr3="$(run_u op-mr3 upgrade TARGET_IMAGE="ghcr.io/tam-ma/tamma-elsa:sha-e290001" MANIFEST_TIMEOUT=2 STUB_MANIFEST_FAIL_N=99 2>&1)" || rc=$?
-  if [ "$rc" -eq 0 ] || ! grep -q "post_move_flows_changed" <<<"$out_mr3" || grep -q '/v1/admin/cells/register' "$stub/u/log" || [ "$(cat "$stub/u/status.desktop-cell-1")" = "active" ]; then
-    fail "M-retry-3 (all fail): expected post_move_flows_changed with pool closed and no register! rc=$rc out=$out_mr3"
+  if [ "$rc" -eq 0 ] || ! grep -q "post_move_manifest_unreadable" <<<"$out_mr3" || ! grep -q "desktop-cell-1" <<<"$out_mr3" \
+     || ! grep -q "nothing was lost" <<<"$out_mr3" || ! grep -q 'pool_upgrade_action=restore, pool_upgrade_pool=desktop, pool_upgrade_image_tag= (empty; restores saved tag sha-7b9904a), pool_upgrade_restore_move_id=op-mr3' <<<"$out_mr3" \
+     || ! grep -q '^POOL_MOVE_SUMMARY_BEGIN$' <<<"$out_mr3" || grep -q '/v1/admin/cells/register' "$stub/u/log" || [ "$(cat "$stub/u/status.desktop-cell-1")" = "active" ]; then
+    fail "M-retry-3 (all fail): expected post_move_manifest_unreadable with single restore step and pool closed! rc=$rc out=$out_mr3"
   fi
-  # 4: empty or broken JSON on post-move manifest -> refused with post_move_flows_changed, pool closed!
+  # 4: empty or broken JSON on post-move manifest -> refused with post_move_manifest_unreadable, pool closed!
   for mr4_var in "STUB_MANIFEST_EMPTY=1" "STUB_MANIFEST_BROKEN=1"; do
     rm -f "$stub/u/state/move-desktop.env" "$stub/u/state/done-desktop.env" "$stub/u/state/pin-desktop.env" "$stub/u/state/flows-desktop-"* "$stub/u/cell_state."* "$stub/u/running_img."*
     printf 'TAMMA_ELSA_DESKTOP_IMAGE=ghcr.io/tam-ma/tamma-elsa:sha-7b9904a\n' > "$stub/u/.env"
     echo "active" > "$stub/u/status.desktop-cell-1"; echo "active" > "$stub/u/status.desktop-cell-2"
     : > "$stub/u/log"
     rc=0; out_mr4="$(run_u op-mr4 upgrade TARGET_IMAGE="ghcr.io/tam-ma/tamma-elsa:sha-e290001" MANIFEST_TIMEOUT=2 "$mr4_var" 2>&1)" || rc=$?
-    if [ "$rc" -eq 0 ] || ! grep -q "post_move_flows_changed" <<<"$out_mr4" || grep -q '/v1/admin/cells/register' "$stub/u/log"; then
-      fail "M-retry-4 (${mr4_var}): expected post_move_flows_changed with pool closed! rc=$rc out=$out_mr4"
+    if [ "$rc" -eq 0 ] || ! grep -q "post_move_manifest_unreadable" <<<"$out_mr4" || grep -q '/v1/admin/cells/register' "$stub/u/log"; then
+      fail "M-retry-4 (${mr4_var}): expected post_move_manifest_unreadable with pool closed! rc=$rc out=$out_mr4"
     fi
   done
   # 5: container restarts mid-read (first read returns empty flows on old CID, second read returns valid manifest on new CID) -> uses new CID's manifest and succeeds!
@@ -4135,8 +4137,8 @@ print(json.dumps({"schema":"tamma.signed-flow-index.v1","payload":b64,"signature
   rc=0; out_mr7="$(run_u op-mr7-hang upgrade TARGET_IMAGE="ghcr.io/tam-ma/tamma-elsa:sha-e290001" \
     MANIFEST_TRY_TIMEOUT=2 MANIFEST_TIMEOUT=5 MANIFEST_RETRY_INTERVAL=1 \
     STUB_MANIFEST_DELAY_SECS=60 STUB_MANIFEST_CHECK_SERIAL=1 STUB_MANIFEST_TRACE="$stub/u/mf_trace" 2>&1)" || rc=$?
-  if [ "$rc" -eq 0 ] || ! grep -q "post_move_flows_changed" <<<"$out_mr7" || grep -q '/v1/admin/cells/register' "$stub/u/log"; then
-    fail "M-retry-7 (never answers): expected post_move_flows_changed with pool closed! rc=$rc out=$out_mr7"
+  if [ "$rc" -eq 0 ] || ! grep -q "post_move_manifest_unreadable" <<<"$out_mr7" || grep -q '/v1/admin/cells/register' "$stub/u/log"; then
+    fail "M-retry-7 (never answers): expected post_move_manifest_unreadable with pool closed! rc=$rc out=$out_mr7"
   fi
   mr7_tries="$(grep -c '^desktop-cell-1 ' "$stub/u/mf_trace" 2>/dev/null || echo 0)"
   if [ "$mr7_tries" -lt 3 ]; then
@@ -4149,11 +4151,75 @@ print(json.dumps({"schema":"tamma.signed-flow-index.v1","payload":b64,"signature
   : > "$stub/u/log"
   rc=0; out_mr8="$(run_u op-mr8-err upgrade TARGET_IMAGE="ghcr.io/tam-ma/tamma-elsa:sha-e290001" \
     MANIFEST_TRY_TIMEOUT=2 MANIFEST_TIMEOUT=4 MANIFEST_RETRY_INTERVAL=1 STUB_MANIFEST_HTTP_ERR_N=99 2>&1)" || rc=$?
-  if [ "$rc" -eq 0 ] || ! grep -q "post_move_flows_changed" <<<"$out_mr8" || grep -q '/v1/admin/cells/register' "$stub/u/log"; then
-    fail "M-retry-8 (persistent HTTP error): expected post_move_flows_changed with pool closed! rc=$rc out=$out_mr8"
+  if [ "$rc" -eq 0 ] || ! grep -q "post_move_manifest_unreadable" <<<"$out_mr8" || grep -q '/v1/admin/cells/register' "$stub/u/log"; then
+    fail "M-retry-8 (persistent HTTP error): expected post_move_manifest_unreadable with pool closed! rc=$rc out=$out_mr8"
   fi
-  rm -f "$stub/u/mf_http.count" "$stub/u/mf_trace"
-  echo "PASS group: Manifest retries (M-retry-1..8)"
+  # 9: preflight unreadable manifest stops before closing (pool untouched and open);
+  #    post-move unreadable manifest writes exact summary to GITHUB_STEP_SUMMARY via invoke-pool-move.sh
+  #    (no host/address/secret), and restore from that exact state succeeds without reading new-image manifest.
+  rm -f "$stub/u/state/move-desktop.env" "$stub/u/state/done-desktop.env" "$stub/u/state/pin-desktop.env" "$stub/u/state/flows-desktop-"* "$stub/u/mf_fail.count" "$stub/u/cell_state."* "$stub/u/running_img."*
+  printf 'TAMMA_ELSA_DESKTOP_IMAGE=ghcr.io/tam-ma/tamma-elsa:sha-7b9904a\n' > "$stub/u/.env"
+  echo "active" > "$stub/u/status.desktop-cell-1"; echo "active" > "$stub/u/status.desktop-cell-2"
+  : > "$stub/u/log"
+  rc=0; out_mr9_pf="$(run_u op-mr9-pf upgrade TARGET_IMAGE="ghcr.io/tam-ma/tamma-elsa:sha-e290001" \
+    MANIFEST_TRY_TIMEOUT=1 MANIFEST_TIMEOUT=2 MANIFEST_RETRY_INTERVAL=1 STUB_MANIFEST_FAIL=1 2>&1)" || rc=$?
+  if [ "$rc" -eq 0 ] || ! grep -q "flow_manifest_mismatch" <<<"$out_mr9_pf" || ! grep -q "was not touched and remains open" <<<"$out_mr9_pf" \
+     || grep -q '/offline' "$stub/u/log" || [ "$(cat "$stub/u/status.desktop-cell-1")" != "active" ]; then
+    fail "M-retry-9 (preflight unreadable): expected flow_manifest_mismatch with pool untouched and open! rc=$rc out=$out_mr9_pf"
+  fi
+  # Post-move unreadable -> then restore from exact state with RESTORE_MOVE_ID=op-mr9-post
+  : > "$stub/u/log"
+  rc=0; out_mr9_post="$(run_u op-mr9-post upgrade TARGET_IMAGE="ghcr.io/tam-ma/tamma-elsa:sha-e290001" \
+    MANIFEST_TRY_TIMEOUT=1 MANIFEST_TIMEOUT=2 MANIFEST_RETRY_INTERVAL=1 STUB_MANIFEST_FAIL_N=99 2>&1)" || rc=$?
+  if [ "$rc" -eq 0 ] || ! grep -q "post_move_manifest_unreadable" <<<"$out_mr9_post"; then
+    fail "M-retry-9 (post-move setup): expected post_move_manifest_unreadable! rc=$rc out=$out_mr9_post"
+  fi
+  # Wrong move id must still be refused from this state
+  rc=0; out_mr9_wrong="$(run_u op-mr9-wrong restore RESTORE_MOVE_ID="wrong-id" 2>&1)" || rc=$?
+  if [ "$rc" -eq 0 ] || ! grep -q "restore_move_id_mismatch" <<<"$out_mr9_wrong"; then
+    fail "M-retry-9 (wrong move id): expected restore_move_id_mismatch! rc=$rc out=$out_mr9_wrong"
+  fi
+  # Exact move id restores cleanly to sha-7b9904a and reopens pool
+  rm -f "$stub/u/mf_fail.count"
+  out_mr9_rest="$(run_u op-mr9-rest restore RESTORE_MOVE_ID="op-mr9-post" 2>&1)" || fail "M-retry-9 (restore from unreadable manifest state) failed: $out_mr9_rest"
+  grep -q '^POOL_MOVE_DONE action=restore pool=desktop tag=sha-7b9904a$' <<<"$out_mr9_rest" || fail "M-retry-9 restore missing POOL_MOVE_DONE: $out_mr9_rest"
+  # Verify invoke-pool-move.sh copies POOL_MOVE_SUMMARY_BEGIN..END into GITHUB_STEP_SUMMARY on failure without secrets/hosts
+  mkdir -p "$stub/u/mr9-inv"
+  cat > "$stub/u/mr9-inv/ssh" <<'STUB'
+#!/usr/bin/env bash
+if [[ "$*" == *"run-pool-move-remote.sh"* ]]; then
+  cat >/dev/null
+  cat <<'OUT'
+POOL_MOVE_SUMMARY_BEGIN
+### Pool move stopped: `post_move_manifest_unreadable`
+
+- Cell: `desktop-cell-1`
+- Status: pool `desktop` is still closed; nothing was lost (database backup for move `op-mr9-sum` is intact).
+- Next step: run workflow "Deploy Hetzner Docker Compose" (.github/workflows/deploy-hetzner.yml) with pool_upgrade_action=restore, pool_upgrade_pool=desktop, pool_upgrade_image_tag= (empty; restores saved tag sha-7b9904a), pool_upgrade_restore_move_id=op-mr9-sum.
+POOL_MOVE_SUMMARY_END
+::error::post_move_manifest_unreadable
+OUT
+  exit 1
+fi
+exit 0
+STUB
+  cat > "$stub/u/mr9-inv/scp" <<'STUB'
+#!/usr/bin/env bash
+exit 0
+STUB
+  chmod +x "$stub/u/mr9-inv/ssh" "$stub/u/mr9-inv/scp"
+  mr9_sum="$stub/u/mr9-inv/summary.md"
+  : > "$mr9_sum"
+  rc=0; ADMIN_TOKEN="super-secret-admin-tok" RUN_ATTEMPT="1" GITHUB_STEP_SUMMARY="$mr9_sum" \
+    SSH_BIN="$stub/u/mr9-inv/ssh" SCP_BIN="$stub/u/mr9-inv/scp" \
+    bash "$invoke" "op-mr9-sum" upgrade desktop "sha-7b9904a" 0 "deploy@10.20.30.40" 22 "$stub/u/mr9-inv" >/dev/null 2>&1 || rc=$?
+  if [ "$rc" -eq 0 ] || ! grep -q "post_move_manifest_unreadable" "$mr9_sum" \
+     || ! grep -q "pool_upgrade_restore_move_id=op-mr9-sum" "$mr9_sum" \
+     || grep -qE 'super-secret-admin-tok|10\.20\.30\.40|POOL_MOVE_SUMMARY_' "$mr9_sum"; then
+    fail "M-retry-9 (GITHUB_STEP_SUMMARY): summary missing text or leaked secret/host! rc=$rc sum=$(cat "$mr9_sum")"
+  fi
+  rm -f "$stub/u/mf_http.count" "$stub/u/mf_trace" "$stub/u/mf_fail.count"
+  echo "PASS group: Manifest retries (M-retry-1..9)"
   rm -f "$stub/u/state/flows-desktop-"* "$stub/u/state/elsa-desktop-"*
 
   rm -f "$stub/u/state/move-desktop.env" "$stub/u/state/done-desktop.env" "$stub/u/state/pin-desktop.env" "$stub/u/cell_state."* "$stub/u/running_img."*
