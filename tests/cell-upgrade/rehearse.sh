@@ -132,7 +132,9 @@ if [ -n "\${REHEARSAL_HOLD_KIND:-}" ] && [ -n "\${REHEARSAL_HOLD_RELEASE:-}" ]; 
     load)
       if [[ " \$* " == *" exec "*" pg_restore "*" -d elsa "* ]] && [ ! -f "\${REHEARSAL_HOLD_RELEASE}" ]; then hold=1; fi ;;
     backup_dump)
-      if [[ " \$* " == *" exec "*" pg_dump "* ]] && [ ! -f "\${REHEARSAL_HOLD_RELEASE}" ]; then hold=1; fi ;;
+      # REHEARSAL_HOLD_IF_FILE: hold only once that file is there (the move's own backup, not the trial one).
+      if [[ " \$* " == *" exec "*" pg_dump "* ]] && [ ! -f "\${REHEARSAL_HOLD_RELEASE}" ] \\
+        && { [ -z "\${REHEARSAL_HOLD_IF_FILE:-}" ] || [ -f "\${REHEARSAL_HOLD_IF_FILE}" ]; }; then hold=1; fi ;;
   esac
   if [ "\$hold" -eq 1 ]; then
     if [ -n "\${REHEARSAL_HOLD_STARTED:-}" ]; then : > "\${REHEARSAL_HOLD_STARTED}"; fi
@@ -1414,20 +1416,29 @@ section_done "3e_unread. unreadable post-move manifest (hits=${hit_cnt}): post_m
 # starting any engine-29 container, and return cleanly to engine 27.
 snapshot_pool_state desktop "${WORK_DIR}/ref-4a.before"
 ref4a_log="${WORK_DIR}/ref-4a.log"
-rm -f "$ref4a_log"
-run_wrapper "rehearsal-ref-4a-running" upgrade "$NEW_TAG" 0 >"$ref4a_log" 2>&1 &
+ref4a_held="${WORK_DIR}/ref-4a.held"
+ref4a_go="${WORK_DIR}/ref-4a.go"
+rm -f "$ref4a_log" "$ref4a_held" "$ref4a_go"
+# The move's backup is held until the restarted cell really runs, so the check after it must see it.
+run_wrapper "rehearsal-ref-4a-running" upgrade "$NEW_TAG" 0 \
+  PATH="${BARRIER_BIN}:${PATH}" \
+  REHEARSAL_HOLD_KIND="backup_dump" \
+  REHEARSAL_HOLD_IF_FILE="${STATE_DIR}/move-desktop.env" \
+  REHEARSAL_HOLD_STARTED="$ref4a_held" \
+  REHEARSAL_HOLD_RELEASE="$ref4a_go" \
+  >"$ref4a_log" 2>&1 &
 ref4a_pid=$!
 restarted_4a=0
-for _ in $(seq 1 300); do
-  if ls "${STATE_DIR}/elsa-desktop-rehearsal-ref-4a-running.pgdump.gz.tmp."* >/dev/null 2>&1 \
-    || [ -f "${STATE_DIR}/elsa-desktop-rehearsal-ref-4a-running.pgdump.gz" ]; then
+for _ in $(seq 1 900); do
+  if [ -f "$ref4a_held" ]; then
     dc start desktop-cell-1 >/dev/null 2>&1 || true
-    restarted_4a=1
+    if [ "$(docker inspect --format '{{.State.Running}}' "$(dc ps -aq desktop-cell-1 | head -n1)")" = "true" ]; then restarted_4a=1; fi
     break
   fi
   kill -0 "$ref4a_pid" 2>/dev/null || break
   sleep 0.2
 done
+: > "$ref4a_go"
 ref4a_rc=0; wait "$ref4a_pid" || ref4a_rc=$?
 if [ "$restarted_4a" -ne 1 ] || [ "$ref4a_rc" -eq 0 ] || ! grep -q "still_running" "$ref4a_log"; then
   echo "::error::Refusal 4a (cell restarted during move) did not refuse with still_running (restarted=${restarted_4a} rc=${ref4a_rc})" >&2
