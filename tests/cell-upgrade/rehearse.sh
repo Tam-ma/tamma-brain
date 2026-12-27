@@ -1785,8 +1785,9 @@ switch_desktop_cells() {
     want_id="$(docker image inspect --format '{{.Id}}' "$target_img")"
     for c in desktop-cell-1 desktop-cell-2; do
       got_id="$(docker inspect --format '{{.Image}}' "$(dc ps -q "$c" | head -n1)")"
-      [ -n "$want_id" ] && [ "$got_id" = "$want_id" ] \
-        || { echo "::error::switch_desktop_cells: ${c} runs ${got_id}, expected ${target_img} (${want_id})" >&2; exit 1; }
+      if [ -z "$want_id" ] || [ "$got_id" != "$want_id" ]; then
+        echo "::error::switch_desktop_cells: ${c} runs ${got_id}, expected ${target_img} (${want_id})" >&2; exit 1
+      fi
     done
     echo ">>> [switch] both Desktop cells run ${target_img}"
     for c in desktop-cell-1 desktop-cell-2; do
