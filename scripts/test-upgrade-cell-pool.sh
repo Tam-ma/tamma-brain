@@ -898,7 +898,11 @@ print(json.dumps({"schema": "tamma.signed-flow-index.v1", "payload": b64, "signa
         if [ "$ps_only_running" -eq 1 ] && [ -n "${STUB_STOPPED_CELL:-}" ] && [ "$ps_svc" = "$STUB_STOPPED_CELL" ]; then
           exit 0
         fi
-        echo "cid-${ps_svc}"
+        if [ "${STUB_MANIFEST_RESTART_ONCE:-0}" = "1" ] && [ "$ps_svc" = "desktop-cell-1" ] && [ -f "$STUB_DIR/mf_restarted" ]; then
+          echo "cid-${ps_svc}-restarted"
+        else
+          echo "cid-${ps_svc}"
+        fi
         if [ "$ps_only_running" -eq 0 ]; then
           if { [ -n "${STUB_SECOND_CID_RUNNING:-}" ] && [ "$ps_svc" = "$STUB_SECOND_CID_RUNNING" ]; } \
             || { [ -n "${STUB_SECOND_CID_UNCLEAN:-}" ] && [ "$ps_svc" = "$STUB_SECOND_CID_UNCLEAN" ]; } \
@@ -925,6 +929,24 @@ print(json.dumps({"schema": "tamma.signed-flow-index.v1", "payload": b64, "signa
             exit 0
           fi
           if [ "${STUB_MANIFEST_FAIL:-0}" = "1" ]; then exit 1; fi
+          if [ "${STUB_MANIFEST_EMPTY:-0}" = "1" ] && grep -q '^compose up ' "$STUB_LOG" 2>/dev/null; then exit 0; fi
+          if [ "${STUB_MANIFEST_BROKEN:-0}" = "1" ] && grep -q '^compose up ' "$STUB_LOG" 2>/dev/null; then printf 'not-json\n'; exit 0; fi
+          if [ -n "${STUB_MANIFEST_FAIL_N:-}" ] && [ "$svc" = "desktop-cell-1" ] && grep -q '^compose up ' "$STUB_LOG" 2>/dev/null; then
+            mf_file="${STUB_DIR}/mf_fail.count"; printf x >> "$mf_file"
+            if [ "$(wc -c < "$mf_file" | tr -d ' ')" -le "$STUB_MANIFEST_FAIL_N" ]; then exit 28; fi
+          fi
+          if [ -n "${STUB_MANIFEST_HTTP_ERR_N:-}" ] && [ "$svc" = "desktop-cell-1" ] && grep -q '^compose up ' "$STUB_LOG" 2>/dev/null; then
+            mh_file="${STUB_DIR}/mf_http.count"; printf x >> "$mh_file"
+            if [ "$(wc -c < "$mh_file" | tr -d ' ')" -le "$STUB_MANIFEST_HTTP_ERR_N" ]; then
+              if [[ "$*" == *" -fsS "* ]]; then echo "curl: (22) The requested URL returned error: 503" >&2; exit 22; fi
+              printf '{"error":"service unavailable"}\n'; exit 0
+            fi
+          fi
+          if [ "${STUB_MANIFEST_RESTART_ONCE:-0}" = "1" ] && [ "$svc" = "desktop-cell-1" ] && grep -q '^compose up ' "$STUB_LOG" 2>/dev/null && [ ! -f "$STUB_DIR/mf_restarted" ]; then
+            : > "$STUB_DIR/mf_restarted"
+            printf '{"manifest_version":1,"cell_version":"stub","engine_version":29,"protocol_versions":["v1"],"flow_store":{"channel":"production","seq":5,"commit":"0000000","checked_at":"2099-01-01T00:00:00Z","last_failure":null,"left_out":[]},"flows":[]}\n'
+            exit 0
+          fi
           if [ -n "${STUB_POST_MANIFEST_JSON:-}" ] && grep -q '^compose up ' "$STUB_LOG" 2>/dev/null; then
             printf '%s\n' "$STUB_POST_MANIFEST_JSON"; exit 0
           fi
@@ -1054,7 +1076,7 @@ run_u() {
   printf '%s' "test-admin-secret" | env PATH="$stub/u/bin:$PATH" \
     OP_ID="$op_id" RUN_ATTEMPT="$attempt" STUB_DIR="$stub/u" STUB_LOG="$stub/u/log" STATE_DIR="$stub/u/state" \
     STUCK_RUNS_SCRIPT="$stub/u/stuck-runs.sh" UNEXPECTED_RUNS_SCRIPT="$stub/u/unexpected-runs.sh" \
-    MIN_FREE_MIB=1 DRAIN_WAIT=0 WAIT_TIMEOUT=2 CLOSE_RETRY_WAIT=0 \
+    MIN_FREE_MIB=1 DRAIN_WAIT=0 WAIT_TIMEOUT=2 MANIFEST_TIMEOUT=2 CLOSE_RETRY_WAIT=0 \
     "$@" bash "$stub/u/scripts/upgrade-cell-pool.sh" "$action" "$stub/u/docker-compose.cells.yml" -- "$pool"
 }
 
@@ -2293,7 +2315,7 @@ p.stdin.write(b"test-admin-secret"); p.stdin.close()
 print(p.pid)
 ' env PATH="$stub/u/bin:$PATH" OP_ID=op-p4-adm RUN_ATTEMPT=1 STUB_DIR="$stub/u" STUB_LOG="$stub/u/log" STATE_DIR="$stub/u/state" \
     STUCK_RUNS_SCRIPT="$stub/u/stuck-runs.sh" UNEXPECTED_RUNS_SCRIPT="$stub/u/unexpected-runs.sh" \
-    MIN_FREE_MIB=1 DRAIN_WAIT=0 WAIT_TIMEOUT=2 CLOSE_RETRY_WAIT=0 \
+    MIN_FREE_MIB=1 DRAIN_WAIT=0 WAIT_TIMEOUT=2 MANIFEST_TIMEOUT=2 CLOSE_RETRY_WAIT=0 \
     TARGET_IMAGE="ghcr.io/tam-ma/tamma-elsa:sha-p4test" \
     STUB_OFFLINE_STARTED_MARKER="$stub/u/p4.off" STUB_OFFLINE_SLEEP=2 \
     bash "$stub/u/scripts/upgrade-cell-pool.sh" upgrade "$stub/u/docker-compose.cells.yml" -- desktop)"
@@ -2355,7 +2377,7 @@ print(p.pid)
   job_norm_min="$(sed -nE 's/^    timeout-minutes: \$\{\{ inputs\.pool_upgrade_action != '\'''\'' && [0-9]+ \|\| ([0-9]+) \}\}$/\1/p' "$wf" | head -n1)"
   [ -n "$job_norm_min" ] && [ "$job_norm_min" -ge 120 ] || fail "Q5/M6: normal deploy job timeout (${job_norm_min:-unset}m) must be >= 120m to cover 15m lock wait + 712s cell health/manifest polling + bounded steps"
   p7_calc="$(bash -c '
-    CMD_TIMEOUT=30 STOP_TIMEOUT=60 WAIT_TIMEOUT=240 DRAIN_WAIT=10 DUMP_TIMEOUT=300 PULL_TIMEOUT=900
+    CMD_TIMEOUT=30 MANIFEST_TIMEOUT=60 STOP_TIMEOUT=60 WAIT_TIMEOUT=240 DRAIN_WAIT=10 DUMP_TIMEOUT=300 PULL_TIMEOUT=900
     STOP_LIMIT=$((STOP_TIMEOUT + 60)) UP_LIMIT=$((WAIT_TIMEOUT + 60)) DUMP_LIMIT=$((DUMP_TIMEOUT + 30)) PULL_LIMIT="$PULL_TIMEOUT"
     eval "$(awk "/^KILL_GRACE=/,/^TOTAL_WORST_CASE_BUDGET=/ { print }" "$1")"
     printf "%s %s %s %s\n" "${GO_BACK_BUDGET:-0}" "${CLOSE_TO_END_BUDGET:-0}" "${TOTAL_WORST_CASE_BUDGET:-0}" "${RUN_DEADLINE_SECONDS:-0}"
@@ -2440,7 +2462,7 @@ p.stdin.write(b"test-admin-secret"); p.stdin.close()
 print(p.pid)
 ' env PATH="$stub/u/bin:$PATH" OP_ID=op-q1 RUN_ATTEMPT=1 STUB_DIR="$stub/u" STUB_LOG="$stub/u/log" STATE_DIR="$stub/u/state" \
     STUCK_RUNS_SCRIPT="$stub/u/stuck-runs.sh" UNEXPECTED_RUNS_SCRIPT="$stub/u/unexpected-runs.sh" \
-    MIN_FREE_MIB=1 DRAIN_WAIT=0 WAIT_TIMEOUT=2 CLOSE_RETRY_WAIT=0 \
+    MIN_FREE_MIB=1 DRAIN_WAIT=0 WAIT_TIMEOUT=2 MANIFEST_TIMEOUT=2 CLOSE_RETRY_WAIT=0 \
     TARGET_IMAGE="ghcr.io/tam-ma/tamma-elsa:sha-q1new" \
     STUB_ATOMIC_WRITE_MARKER="$stub/u/q1.aw" STUB_ATOMIC_WRITE_SLEEP=2 \
     bash "$stub/u/scripts/upgrade-cell-pool.sh" upgrade "$stub/u/docker-compose.cells.yml" -- desktop)"
@@ -3680,7 +3702,7 @@ FAKE
       STUCK_RUNS_SCRIPT="$stub/u/stuck-runs.sh" UNEXPECTED_RUNS_SCRIPT="$stub/u/unexpected-runs.sh" \
       ALLOW_UNLISTED_TARGET_ENGINE=1 PAUSED_RUNS_SCRIPT="$stub/u/fake-paused-runs.sh" \
       TARGET_IMAGE="ghcr.io/tam-ma/tamma-elsa:${bad_tag}" \
-      MIN_FREE_MIB=1 DRAIN_WAIT=0 WAIT_TIMEOUT=2 CLOSE_RETRY_WAIT=0 \
+      MIN_FREE_MIB=1 DRAIN_WAIT=0 WAIT_TIMEOUT=2 MANIFEST_TIMEOUT=2 CLOSE_RETRY_WAIT=0 \
       bash "$upgrade" upgrade "$stub/u/docker-compose.cells.yml" -- desktop 2>&1)" || rc=$?
     if [ "$rc" -eq 0 ] || ! grep -q "unknown_target_engine" <<<"$out_unk" || grep -q '^compose stop' "$stub/u/log"; then
       fail "M9 (${bad_tag}): expected unknown_target_engine refusal before closing (env overrides ignored)! rc=$rc out=$out_unk"
@@ -4016,6 +4038,49 @@ print(json.dumps({"schema":"tamma.signed-flow-index.v1","payload":b64,"signature
   grep -q '^POOL_MOVE_DONE action=upgrade pool=desktop tag=sha-e290001$' <<<"$out_p4d" || fail "Point 4 missing POOL_MOVE_DONE: $out_p4d"
   grep -q 'disabled_added=engine28-notes@1.0.0' <<<"$out_p4d" || fail "Point 4 did not print disabled_added=engine28-notes@1.0.0: $out_p4d"
   echo "PASS group: Point 4 (disabled_added printed)"
+
+  # Manifest retry & validation tests (M-retry-1..5):
+  # 1: first post-move read fails, second succeeds -> move completes!
+  rm -f "$stub/u/state/move-desktop.env" "$stub/u/state/done-desktop.env" "$stub/u/state/pin-desktop.env" "$stub/u/state/flows-desktop-"* "$stub/u/mf_fail.count" "$stub/u/mf_http.count" "$stub/u/mf_restarted" "$stub/u/cell_state."* "$stub/u/running_img."*
+  printf 'TAMMA_ELSA_DESKTOP_IMAGE=ghcr.io/tam-ma/tamma-elsa:sha-7b9904a\n' > "$stub/u/.env"
+  echo "active" > "$stub/u/status.desktop-cell-1"; echo "active" > "$stub/u/status.desktop-cell-2"
+  : > "$stub/u/log"
+  out_mr1="$(run_u op-mr1 upgrade TARGET_IMAGE="ghcr.io/tam-ma/tamma-elsa:sha-e290001" MANIFEST_TIMEOUT=6 STUB_MANIFEST_FAIL_N=1 2>&1)" || fail "M-retry-1 (transient fail) failed: $out_mr1"
+  grep -q '^POOL_MOVE_DONE action=upgrade pool=desktop tag=sha-e290001$' <<<"$out_mr1" || fail "M-retry-1 missing POOL_MOVE_DONE: $out_mr1"
+  # 2: HTTP 503 with body (curl -f rejects), then HTTP 200 -> move completes!
+  rm -f "$stub/u/state/move-desktop.env" "$stub/u/state/done-desktop.env" "$stub/u/state/pin-desktop.env" "$stub/u/state/flows-desktop-"* "$stub/u/mf_http.count" "$stub/u/cell_state."* "$stub/u/running_img."*
+  printf 'TAMMA_ELSA_DESKTOP_IMAGE=ghcr.io/tam-ma/tamma-elsa:sha-7b9904a\n' > "$stub/u/.env"
+  : > "$stub/u/log"
+  out_mr2="$(run_u op-mr2 upgrade TARGET_IMAGE="ghcr.io/tam-ma/tamma-elsa:sha-e290001" MANIFEST_TIMEOUT=6 STUB_MANIFEST_HTTP_ERR_N=1 2>&1)" || fail "M-retry-2 (HTTP 503 then 200) failed: $out_mr2"
+  grep -q '^POOL_MOVE_DONE action=upgrade pool=desktop tag=sha-e290001$' <<<"$out_mr2" || fail "M-retry-2 missing POOL_MOVE_DONE: $out_mr2"
+  # 3: all post-move reads fail -> refused with post_move_flows_changed, pool closed, no /register!
+  rm -f "$stub/u/state/move-desktop.env" "$stub/u/state/done-desktop.env" "$stub/u/state/pin-desktop.env" "$stub/u/state/flows-desktop-"* "$stub/u/mf_fail.count" "$stub/u/cell_state."* "$stub/u/running_img."*
+  printf 'TAMMA_ELSA_DESKTOP_IMAGE=ghcr.io/tam-ma/tamma-elsa:sha-7b9904a\n' > "$stub/u/.env"
+  : > "$stub/u/log"
+  rc=0; out_mr3="$(run_u op-mr3 upgrade TARGET_IMAGE="ghcr.io/tam-ma/tamma-elsa:sha-e290001" MANIFEST_TIMEOUT=2 STUB_MANIFEST_FAIL_N=99 2>&1)" || rc=$?
+  if [ "$rc" -eq 0 ] || ! grep -q "post_move_flows_changed" <<<"$out_mr3" || grep -q '/v1/admin/cells/register' "$stub/u/log" || [ "$(cat "$stub/u/status.desktop-cell-1")" = "active" ]; then
+    fail "M-retry-3 (all fail): expected post_move_flows_changed with pool closed and no register! rc=$rc out=$out_mr3"
+  fi
+  # 4: empty or broken JSON on post-move manifest -> refused with post_move_flows_changed, pool closed!
+  for mr4_var in "STUB_MANIFEST_EMPTY=1" "STUB_MANIFEST_BROKEN=1"; do
+    rm -f "$stub/u/state/move-desktop.env" "$stub/u/state/done-desktop.env" "$stub/u/state/pin-desktop.env" "$stub/u/state/flows-desktop-"* "$stub/u/cell_state."* "$stub/u/running_img."*
+    printf 'TAMMA_ELSA_DESKTOP_IMAGE=ghcr.io/tam-ma/tamma-elsa:sha-7b9904a\n' > "$stub/u/.env"
+    echo "active" > "$stub/u/status.desktop-cell-1"; echo "active" > "$stub/u/status.desktop-cell-2"
+    : > "$stub/u/log"
+    rc=0; out_mr4="$(run_u op-mr4 upgrade TARGET_IMAGE="ghcr.io/tam-ma/tamma-elsa:sha-e290001" MANIFEST_TIMEOUT=2 "$mr4_var" 2>&1)" || rc=$?
+    if [ "$rc" -eq 0 ] || ! grep -q "post_move_flows_changed" <<<"$out_mr4" || grep -q '/v1/admin/cells/register' "$stub/u/log"; then
+      fail "M-retry-4 (${mr4_var}): expected post_move_flows_changed with pool closed! rc=$rc out=$out_mr4"
+    fi
+  done
+  # 5: container restarts mid-read (first read returns empty flows on old CID, second read returns valid manifest on new CID) -> uses new CID's manifest and succeeds!
+  rm -f "$stub/u/state/move-desktop.env" "$stub/u/state/done-desktop.env" "$stub/u/state/pin-desktop.env" "$stub/u/state/flows-desktop-"* "$stub/u/mf_restarted" "$stub/u/cell_state."* "$stub/u/running_img."*
+  printf 'TAMMA_ELSA_DESKTOP_IMAGE=ghcr.io/tam-ma/tamma-elsa:sha-7b9904a\n' > "$stub/u/.env"
+  echo "active" > "$stub/u/status.desktop-cell-1"; echo "active" > "$stub/u/status.desktop-cell-2"
+  : > "$stub/u/log"
+  out_mr5="$(run_u op-mr5 upgrade TARGET_IMAGE="ghcr.io/tam-ma/tamma-elsa:sha-e290001" MANIFEST_TIMEOUT=6 STUB_MANIFEST_RESTART_ONCE=1 2>&1)" || fail "M-retry-5 (restart mid-read) failed: $out_mr5"
+  grep -q '^POOL_MOVE_DONE action=upgrade pool=desktop tag=sha-e290001$' <<<"$out_mr5" || fail "M-retry-5 missing POOL_MOVE_DONE: $out_mr5"
+  rm -f "$stub/u/mf_fail.count" "$stub/u/mf_http.count" "$stub/u/mf_restarted"
+  echo "PASS group: Manifest retries (M-retry-1..5)"
   rm -f "$stub/u/state/flows-desktop-"* "$stub/u/state/elsa-desktop-"*
 
   rm -f "$stub/u/state/move-desktop.env" "$stub/u/state/done-desktop.env" "$stub/u/state/pin-desktop.env" "$stub/u/cell_state."* "$stub/u/running_img."*

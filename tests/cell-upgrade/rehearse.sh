@@ -65,6 +65,12 @@ cleanup() {
   local rc=$?
   if [ "$rc" -ne 0 ]; then
     echo "=== REHEARSAL FAILED after section '${LAST_SECTION}' (exit $rc) ===" >&2
+    for dlog in "${STATE_DIR}/detail-desktop.log" "${STATE_DIR}/detail-saas.log"; do
+      if [ -f "$dlog" ]; then
+        echo "--- tail of $(basename "$dlog") ---" >&2
+        tail -n 40 "$dlog" >&2 || true
+      fi
+    done
   fi
   dc down -v --remove-orphans >/dev/null 2>&1 || true
   docker image rm "$NEW2_IMAGE" "$NEW_IMAGE" "$OLD_IMAGE" >/dev/null 2>&1 || true

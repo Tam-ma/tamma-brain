@@ -58,7 +58,7 @@ engine_of() {
   c9dc5e4) echo 25 ;;
   6ddd6c0) echo 25 ;;
   7b9904a) echo 27 ;;
-  666bd48) echo 29 ;; # PROVISIONAL: replace with the final release/engine-29 commit before merge
+  a9aad36) echo 29 ;;
   esac
 }
 

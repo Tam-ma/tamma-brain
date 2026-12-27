@@ -140,7 +140,9 @@ newer "the image for both pools" '1|0\n' 1 "TAMMA_ELSA_SAAS_IMAGE=\nTAMMA_ELSA_S
 [ "$(cat "$stub/stdin-newer")" = "$(newer_sql 25)" ] || fail "the shared image was not used"
 # --engine-of returns the approved engine for listed tags and empty for unlisted / b1be75c.
 [ "$(bash "$script" --engine-of "$image:sha-7b9904a")" = "27" ] || fail "--engine-of missed 7b9904a"
-[ "$(bash "$script" --engine-of "$image:sha-666bd48")" = "29" ] || fail "--engine-of missed provisional 666bd48"
+[ "$(bash "$script" --engine-of "$image:sha-a9aad36")" = "29" ] || fail "--engine-of missed a9aad36"
+[ -z "$(bash "$script" --engine-of "$image:sha-99a7ecd")" ] || fail "--engine-of must not keep superseded 99a7ecd"
+[ -z "$(bash "$script" --engine-of "$image:sha-666bd48")" ] || fail "--engine-of must not keep superseded 666bd48"
 [ -z "$(bash "$script" --engine-of "$image:sha-b1be75c")" ] || fail "--engine-of must not list b1be75c"
 [ -z "$(bash "$script" --engine-of "$image:sha-deadbee")" ] || fail "--engine-of must not list unknown sha"
 newer "a full commit in the tag" '1|0\n' 1 "TAMMA_ELSA_SAAS_IMAGE=$image:sha-bb8d481e5946790b64e170b0e479a75145fe9fc2\n"

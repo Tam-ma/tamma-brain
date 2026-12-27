@@ -111,12 +111,12 @@ jobs:
     # space checks, history reads, foreign backup/network checks, flow-index & manifest checks,
     # second stopped check, repeated session checks, inspections, state writes, and final state
     # report) + go-back (upgrade-cell-pool.sh):
-    #   pre-close 4300s (history/backup/network-checks/stage 440s + pull 910s + preflight/space 1080s
-    #     + flow health/index/manifest reads 400s + trial dump 1360s + checks 110s)
+    #   pre-close 4540s (history/backup/network-checks/stage 440s + pull 910s + preflight/space 1080s
+    #     + flow health/index reads 240s + 4 bounded manifest reads 400s + trial dump 1360s + checks 110s)
     #   + close-to-new 3508s (close/drain 454s + stop/studio/inspect 620s + backup/network/sessions 1964s
     #     + second stopped/post-stop checks 390s + settings/move writes 80s)
     #   + go-back 2604s (re-stop 130s + checks 600s + up 310s + wait_ready 400s + open/live/fallback/report 1164s)
-    #   = 10412s (~173.5m) <= RUN_DEADLINE_SECONDS=10620s (177m) + 13m checkout/SSH/upload margin -> 190m.
+    #   = 10652s (~177.5m) <= RUN_DEADLINE_SECONDS=10740s (179m) + 11m checkout/SSH/upload margin -> 190m.
     timeout-minutes: ${{ inputs.pool_upgrade_action != '' && 190 || 120 }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0

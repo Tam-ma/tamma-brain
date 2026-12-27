@@ -83,12 +83,14 @@ require_nonneg_int() {
   fi
 }
 CMD_TIMEOUT="${CMD_TIMEOUT:-30}"
+MANIFEST_TIMEOUT="${MANIFEST_TIMEOUT:-60}"
 PULL_TIMEOUT="${PULL_TIMEOUT:-900}"
 require_pos_int MIN_FREE_MIB "$MIN_FREE_MIB"
 require_pos_int STOP_TIMEOUT "$STOP_TIMEOUT"
 require_pos_int WAIT_TIMEOUT "$WAIT_TIMEOUT"
 require_pos_int DUMP_TIMEOUT "$DUMP_TIMEOUT"
 require_pos_int CMD_TIMEOUT "$CMD_TIMEOUT"
+require_pos_int MANIFEST_TIMEOUT "$MANIFEST_TIMEOUT"
 require_pos_int PULL_TIMEOUT "$PULL_TIMEOUT"
 require_nonneg_int DRAIN_WAIT "$DRAIN_WAIT"
 require_nonneg_int CLOSE_RETRY_WAIT "$CLOSE_RETRY_WAIT"
@@ -108,18 +110,19 @@ require_pos_int PULL_LIMIT "$PULL_LIMIT"
 
 RUN_START_SECONDS=$SECONDS
 KILL_GRACE=10
-RUN_DEADLINE_SECONDS="${RUN_DEADLINE_SECONDS:-10620}"
+RUN_DEADLINE_SECONDS="${RUN_DEADLINE_SECONDS:-10740}"
 
 # Complete worst-case budget (counting +10s timeout -k grace on every bounded call,
 # two sha256sum passes per dump, repeated space checks, history reads, foreign backup/network
-# checks, flow-index & manifest checks, second stopped check, repeated session checks,
+# checks, flow-index & bounded manifest retries, second stopped check, repeated session checks,
 # inspections, state writes, and final report):
-# Defaults: B_CMD=40s, B_STOP=130s, B_UP=310s, B_DUMP=340s, B_PULL=910s,
+# Defaults: B_CMD=40s, B_MANIFEST=100s, B_STOP=130s, B_UP=310s, B_DUMP=340s, B_PULL=910s,
 #   B_SESSIONS=404s (5 tries x 2 psql + 4s), B_DUMP_OP=1360s (dump + sha + verify sha + restore -f /dev/null),
 #   B_UNEXP=70s, FINAL_REPORT_BUDGET=360s (2 pool + 6 cells + 1 move-file disk read = 9*B_CMD),
 #   GO_BACK_BUDGET=2604s (43.4m), CLOSE_TO_END_BUDGET=6112s (101.9m),
-#   TOTAL_WORST_CASE_BUDGET=10412s (173.5m) <= RUN_DEADLINE_SECONDS=10620s (177m) < 190m job timeout.
+#   TOTAL_WORST_CASE_BUDGET=10652s (177.5m) <= RUN_DEADLINE_SECONDS=10740s (179m) < 190m job timeout.
 B_CMD=$((CMD_TIMEOUT + KILL_GRACE))
+B_MANIFEST=$((MANIFEST_TIMEOUT + CMD_TIMEOUT + KILL_GRACE))
 B_STOP=$((STOP_LIMIT + KILL_GRACE))
 B_UP=$((UP_LIMIT + KILL_GRACE))
 B_DUMP=$((DUMP_LIMIT + KILL_GRACE))
@@ -141,9 +144,9 @@ GO_BACK_BUDGET=$(( B_STOP + B_UP + WAIT_TIMEOUT + 39 * B_CMD + FINAL_REPORT_BUDG
 CLOSE_TO_END_BUDGET=$(( 35 * B_CMD + DRAIN_WAIT + 4 + 2 * B_STOP + B_SESSIONS + B_DUMP_OP + B_UNEXP + GO_BACK_BUDGET ))
 # Pre-close: history/state reads (3*B_CMD) + foreign backup & DB-network checks x2 (5*B_CMD) + stage (3*B_CMD) +
 #   pull (B_PULL) + preflight inspections/queries & repeated check_space x2 (27*B_CMD) +
-#   flow health/index/manifest reads (10*B_CMD) + trial dump (B_DUMP_OP) + stuck/unexpected (B_CMD + B_UNEXP).
+#   flow health/index reads (6*B_CMD) + 4 bounded manifest reads (4*B_MANIFEST) + trial dump (B_DUMP_OP) + stuck/unexpected (B_CMD + B_UNEXP).
 # shellcheck disable=SC2034
-TOTAL_WORST_CASE_BUDGET=$(( 49 * B_CMD + B_PULL + B_DUMP_OP + B_UNEXP + CLOSE_TO_END_BUDGET ))
+TOTAL_WORST_CASE_BUDGET=$(( 45 * B_CMD + 4 * B_MANIFEST + B_PULL + B_DUMP_OP + B_UNEXP + CLOSE_TO_END_BUDGET ))
 
 # Cap a step's timeout by the remaining run budget, keeping GO_BACK_BUDGET reserved while armed.
 cap_secs() {
@@ -1278,6 +1281,30 @@ with urllib.request.build_opener(NoRedir).open(req, timeout=10) as r:
   return 0
 }
 
+# Reads /internal/brain/v1/manifest from a running cell with retries within MANIFEST_TIMEOUT.
+# Accepts only HTTP 200 (curl -f) with a valid JSON object containing flows and flow_store,
+# and verifies the container ID did not change mid-read. Sets CELL_MANIFEST_RAW.
+CELL_MANIFEST_RAW=""
+read_cell_manifest() {
+  local svc="$1" deadline=$(( SECONDS + MANIFEST_TIMEOUT )) cid1="" cid2="" body=""
+  CELL_MANIFEST_RAW=""
+  while :; do
+    cid1="$(single_running_cid "$svc" || true)"
+    if [ -n "$cid1" ]; then
+      body="$(run_bounded "$CMD_TIMEOUT" "${DC[@]}" exec -T "$svc" curl --http2-prior-knowledge -fsS --max-time 5 http://localhost:8080/internal/brain/v1/manifest </dev/null 2>>"$DETAIL_LOG" || true)"
+      if [ -n "$body" ] && printf '%s' "$body" | run_bounded "$CMD_TIMEOUT" python3 -c 'import json,sys; d=json.load(sys.stdin); assert isinstance(d,dict) and isinstance(d.get("flows"),list) and isinstance(d.get("flow_store"),dict)' 2>/dev/null; then
+        cid2="$(single_running_cid "$svc" || true)"
+        if [ -n "$cid2" ] && [ "$cid2" = "$cid1" ]; then
+          CELL_MANIFEST_RAW="$body"
+          return 0
+        fi
+      fi
+    fi
+    if [ "$SECONDS" -ge "$deadline" ]; then return 1; fi
+    sleep 2
+  done
+}
+
 # Preflight check C (C-1, C-2, C-3, C-4): compares both cells' loaded manifests (and the other
 # pool's manifests) against the current flow index: every enabled version <= active must be
 # loaded on this pool or proven loaded on the other pool with pools excluding this pool; unknown
@@ -1287,14 +1314,14 @@ check_startable_flows() {
   local cur_eng="$1" tgt_eng="$2" ch="$3"
   local m1_raw="" m2_raw="" o1_raw="" o2_raw="" out="" snap_tmp="" rc=0
   fetch_flow_index "$ch" "preflight"
-  m1_raw="$(run_bounded "$CMD_TIMEOUT" "${DC[@]}" exec -T "$CELL1" curl --http2-prior-knowledge -sS --max-time 5 http://localhost:8080/internal/brain/v1/manifest </dev/null 2>>"$DETAIL_LOG")" \
-    || fail_preflight "flow_manifest_mismatch" "Could not read manifest from ${CELL1}; refusing before closing."
-  m2_raw="$(run_bounded "$CMD_TIMEOUT" "${DC[@]}" exec -T "$CELL2" curl --http2-prior-knowledge -sS --max-time 5 http://localhost:8080/internal/brain/v1/manifest </dev/null 2>>"$DETAIL_LOG")" \
-    || fail_preflight "flow_manifest_mismatch" "Could not read manifest from ${CELL2}; refusing before closing."
-  o1_raw="$(run_bounded "$CMD_TIMEOUT" "${DC[@]}" exec -T "${OTHER_POOL}-cell-1" curl --http2-prior-knowledge -sS --max-time 5 http://localhost:8080/internal/brain/v1/manifest </dev/null 2>>"$DETAIL_LOG")" \
-    || fail_preflight "flow_manifest_mismatch" "Could not read manifest from ${OTHER_POOL}-cell-1; refusing before closing."
-  o2_raw="$(run_bounded "$CMD_TIMEOUT" "${DC[@]}" exec -T "${OTHER_POOL}-cell-2" curl --http2-prior-knowledge -sS --max-time 5 http://localhost:8080/internal/brain/v1/manifest </dev/null 2>>"$DETAIL_LOG")" \
-    || fail_preflight "flow_manifest_mismatch" "Could not read manifest from ${OTHER_POOL}-cell-2; refusing before closing."
+  read_cell_manifest "$CELL1" || fail_preflight "flow_manifest_mismatch" "Could not read manifest from ${CELL1}; refusing before closing."
+  m1_raw="$CELL_MANIFEST_RAW"
+  read_cell_manifest "$CELL2" || fail_preflight "flow_manifest_mismatch" "Could not read manifest from ${CELL2}; refusing before closing."
+  m2_raw="$CELL_MANIFEST_RAW"
+  read_cell_manifest "${OTHER_POOL}-cell-1" || fail_preflight "flow_manifest_mismatch" "Could not read manifest from ${OTHER_POOL}-cell-1; refusing before closing."
+  o1_raw="$CELL_MANIFEST_RAW"
+  read_cell_manifest "${OTHER_POOL}-cell-2" || fail_preflight "flow_manifest_mismatch" "Could not read manifest from ${OTHER_POOL}-cell-2; refusing before closing."
+  o2_raw="$CELL_MANIFEST_RAW"
   snap_tmp="${STATE_DIR}/.flows-${POOL}.tmp.$$"
   out="$(printf '%s\0%s\0%s\0%s\0%s' "$FLOW_INDEX_RAW" "$m1_raw" "$m2_raw" "$o1_raw" "$o2_raw" \
     | POOL="$POOL" OTHER_POOL="$OTHER_POOL" CUR_ENG="$cur_eng" TGT_ENG="$tgt_eng" CHANNEL="$ch" UNEXP_SCRIPT="$UNEXPECTED_RUNS_SCRIPT" SNAP_OUT="$snap_tmp" \
@@ -1443,10 +1470,10 @@ verify_post_move_flows() {
   if [ -z "$eff_ch" ]; then
     fail_stop "post_move_flows_missing" "Pre-move flow channel is missing for ${POOL}; refusing to open ${POOL} after ${MOVE_ACTION}."
   fi
-  m1_raw="$(run_bounded "$CMD_TIMEOUT" "${DC[@]}" exec -T "$CELL1" curl --http2-prior-knowledge -sS --max-time 5 http://localhost:8080/internal/brain/v1/manifest </dev/null 2>>"$DETAIL_LOG")" \
-    || fail_stop "post_move_flows_changed" "Could not read post-move manifest from ${CELL1}; pool remains CLOSED."
-  m2_raw="$(run_bounded "$CMD_TIMEOUT" "${DC[@]}" exec -T "$CELL2" curl --http2-prior-knowledge -sS --max-time 5 http://localhost:8080/internal/brain/v1/manifest </dev/null 2>>"$DETAIL_LOG")" \
-    || fail_stop "post_move_flows_changed" "Could not read post-move manifest from ${CELL2}; pool remains CLOSED."
+  read_cell_manifest "$CELL1" || fail_stop "post_move_flows_changed" "Could not read post-move manifest from ${CELL1}; pool remains CLOSED."
+  m1_raw="$CELL_MANIFEST_RAW"
+  read_cell_manifest "$CELL2" || fail_stop "post_move_flows_changed" "Could not read post-move manifest from ${CELL2}; pool remains CLOSED."
+  m2_raw="$CELL_MANIFEST_RAW"
   FLOW_INDEX_RAW=""
   if ! fetch_flow_index "$eff_ch" "post"; then
     fail_stop "post_move_index_unreadable" "Could not read current flow index after ${MOVE_ACTION} for ${POOL}; pool remains CLOSED. Fix the flow store and repeat ${MOVE_ACTION}."
