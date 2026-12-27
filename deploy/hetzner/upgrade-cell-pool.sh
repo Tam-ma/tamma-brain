@@ -108,16 +108,17 @@ require_pos_int PULL_LIMIT "$PULL_LIMIT"
 
 RUN_START_SECONDS=$SECONDS
 KILL_GRACE=10
-RUN_DEADLINE_SECONDS="${RUN_DEADLINE_SECONDS:-10200}"
+RUN_DEADLINE_SECONDS="${RUN_DEADLINE_SECONDS:-10620}"
 
 # Complete worst-case budget (counting +10s timeout -k grace on every bounded call,
 # two sha256sum passes per dump, repeated space checks, history reads, foreign backup/network
-# checks, second stopped check, repeated session checks, inspections, state writes, and final report):
+# checks, flow-index & manifest checks, second stopped check, repeated session checks,
+# inspections, state writes, and final report):
 # Defaults: B_CMD=40s, B_STOP=130s, B_UP=310s, B_DUMP=340s, B_PULL=910s,
 #   B_SESSIONS=404s (5 tries x 2 psql + 4s), B_DUMP_OP=1360s (dump + sha + verify sha + restore -f /dev/null),
 #   B_UNEXP=70s, FINAL_REPORT_BUDGET=360s (2 pool + 6 cells + 1 move-file disk read = 9*B_CMD),
 #   GO_BACK_BUDGET=2604s (43.4m), CLOSE_TO_END_BUDGET=6112s (101.9m),
-#   TOTAL_WORST_CASE_BUDGET=10012s (166.9m) <= RUN_DEADLINE_SECONDS=10200s (170m) < 180m job timeout.
+#   TOTAL_WORST_CASE_BUDGET=10412s (173.5m) <= RUN_DEADLINE_SECONDS=10620s (177m) < 190m job timeout.
 B_CMD=$((CMD_TIMEOUT + KILL_GRACE))
 B_STOP=$((STOP_LIMIT + KILL_GRACE))
 B_UP=$((UP_LIMIT + KILL_GRACE))
@@ -140,9 +141,9 @@ GO_BACK_BUDGET=$(( B_STOP + B_UP + WAIT_TIMEOUT + 39 * B_CMD + FINAL_REPORT_BUDG
 CLOSE_TO_END_BUDGET=$(( 35 * B_CMD + DRAIN_WAIT + 4 + 2 * B_STOP + B_SESSIONS + B_DUMP_OP + B_UNEXP + GO_BACK_BUDGET ))
 # Pre-close: history/state reads (3*B_CMD) + foreign backup & DB-network checks x2 (5*B_CMD) + stage (3*B_CMD) +
 #   pull (B_PULL) + preflight inspections/queries & repeated check_space x2 (27*B_CMD) +
-#   trial dump (B_DUMP_OP) + stuck/unexpected (B_CMD + B_UNEXP).
+#   flow health/index/manifest reads (10*B_CMD) + trial dump (B_DUMP_OP) + stuck/unexpected (B_CMD + B_UNEXP).
 # shellcheck disable=SC2034
-TOTAL_WORST_CASE_BUDGET=$(( 39 * B_CMD + B_PULL + B_DUMP_OP + B_UNEXP + CLOSE_TO_END_BUDGET ))
+TOTAL_WORST_CASE_BUDGET=$(( 49 * B_CMD + B_PULL + B_DUMP_OP + B_UNEXP + CLOSE_TO_END_BUDGET ))
 
 # Cap a step's timeout by the remaining run budget, keeping GO_BACK_BUDGET reserved while armed.
 cap_secs() {
@@ -1209,19 +1210,28 @@ wait_restore_flows_fresh() {
   done
 }
 
-# Preflight check C: compares both cells' loaded manifests against the current flow index
-# (every flow <= active, with its sha256, per pool, and active itself) and prints any
-# versions that become startable on target_engine (> cur_engine and <= target_engine).
-check_startable_flows() {
-  local cur_eng="$1" tgt_eng="$2" ch="$3"
-  local relay_url relay_kid relay_key idx_raw="" m1_raw="" m2_raw="" out="" rc=0
+# Fetches the current signed flow index for $POOL into FLOW_INDEX_RAW and prints which source was used.
+# Production/loopback relay URLs read the signed relay; ONLY the rehearsal's exact internal address
+# (http://flow-relay-<pool>:8080/v1/lite/flow-store) may read the database copy. Any empty or
+# malformed URL refuses (C-3).
+FLOW_INDEX_RAW=""
+fetch_flow_index() {
+  local ch="$1" mode="${2:-preflight}"
+  local relay_url relay_kid relay_key rehearsal_url="http://flow-relay-${POOL}:8080/v1/lite/flow-store"
+  FLOW_INDEX_RAW=""
   relay_url="$(get_kv "$ENV_FILE" "FLOWS_${POOL_UPPER}_RELAY_URL")"
   relay_kid="$(get_kv "$ENV_FILE" "FLOWS_${POOL_UPPER}_RELAY_KEY_ID")"
   relay_key="$(get_kv "$ENV_FILE" "FLOWS_${POOL_UPPER}_RELAY_KEY")"
   if [[ "$relay_url" =~ ^https://[a-z0-9.-]+(:[0-9]+)?/v1/lite/flow-store$ ]] \
      || [[ "$relay_url" =~ ^http://127\.0\.0\.1:[0-9]+/v1/lite/flow-store$ ]]; then
-    [ -n "$relay_kid" ] && [ -n "$relay_key" ] || fail_preflight "flow_manifest_mismatch" "Flow relay credentials missing for ${POOL}; refusing before closing."
-    idx_raw="$(printf '%s:%s' "$relay_kid" "$relay_key" | RELAY_URL="$relay_url" CHANNEL="$ch" run_bounded "$CMD_TIMEOUT" python3 -c '
+    if [ -z "$relay_kid" ] || [ -z "$relay_key" ]; then
+      if [ "$mode" = "preflight" ]; then
+        fail_preflight "flow_manifest_mismatch" "Flow relay credentials missing for ${POOL}; refusing before closing."
+      fi
+      return 1
+    fi
+    echo ">>> [${POOL}] Flow index source: relay (${relay_url})"
+    FLOW_INDEX_RAW="$(printf '%s:%s' "$relay_kid" "$relay_key" | RELAY_URL="$relay_url" CHANNEL="$ch" run_bounded "$CMD_TIMEOUT" python3 -c '
 import base64, hmac, os, re, sys, time, urllib.request
 m = re.match(r"^([a-z0-9-]{1,32}):([A-Za-z0-9_-]{43})$", sys.stdin.read().strip())
 if not m: sys.exit(1)
@@ -1238,19 +1248,60 @@ with urllib.request.build_opener(NoRedir).open(req, timeout=10) as r:
     data = r.read(1024 * 1024 + 1)
     if len(data) > 1024 * 1024: sys.exit(1)
     sys.stdout.write(data.decode("utf-8"))
-' 2>>"$DETAIL_LOG")" || fail_preflight "flow_manifest_mismatch" "Could not read current flow index from relay for ${POOL}; refusing before closing."
+' 2>>"$DETAIL_LOG")" || {
+      if [ "$mode" = "preflight" ]; then
+        fail_preflight "flow_manifest_mismatch" "Could not read current flow index from relay for ${POOL}; refusing before closing."
+      fi
+      return 1
+    }
+  elif [ "$relay_url" = "$rehearsal_url" ]; then
+    echo ">>> [${POOL}] Flow index source: database (rehearsal relay ${rehearsal_url})"
+    FLOW_INDEX_RAW="$(printf 'SELECT "SerializedValue" FROM "Elsa"."KeyValuePairs" WHERE "Id" IN (\x27tamma:brain-flows:%s:index\x27, \x27tamma:brain-flows:test-store:%s:index\x27) ORDER BY CASE WHEN "Id" = \x27tamma:brain-flows:%s:index\x27 THEN 0 ELSE 1 END LIMIT 1;\n' "$ch" "$ch" "$ch" \
+      | run_psql "$DB_CID" elsa -t -A)" || {
+      if [ "$mode" = "preflight" ]; then
+        fail_preflight "flow_manifest_mismatch" "Could not read current flow index from database for ${POOL}; refusing before closing."
+      fi
+      return 1
+    }
   else
-    idx_raw="$(printf 'SELECT "SerializedValue" FROM "Elsa"."KeyValuePairs" WHERE "Id" IN (\x27tamma:brain-flows:%s:index\x27, \x27tamma:brain-flows:test-store:%s:index\x27) ORDER BY CASE WHEN "Id" = \x27tamma:brain-flows:%s:index\x27 THEN 0 ELSE 1 END LIMIT 1;\n' "$ch" "$ch" "$ch" \
-      | run_psql "$DB_CID" elsa -t -A)" || fail_preflight "flow_manifest_mismatch" "Could not read current flow index from database for ${POOL}; refusing before closing."
+    if [ "$mode" = "preflight" ]; then
+      fail_preflight "flow_relay_url_invalid" "FLOWS_${POOL_UPPER}_RELAY_URL is empty or invalid for ${POOL}; refusing before closing."
+    fi
+    return 1
   fi
-  [ -n "$idx_raw" ] || fail_preflight "flow_manifest_mismatch" "Current flow index is missing for ${POOL}; refusing before closing."
+  if [ -z "$FLOW_INDEX_RAW" ]; then
+    if [ "$mode" = "preflight" ]; then
+      fail_preflight "flow_manifest_mismatch" "Current flow index is missing for ${POOL}; refusing before closing."
+    fi
+    return 1
+  fi
+  return 0
+}
+
+# Preflight check C (C-1, C-2, C-3, C-4): compares both cells' loaded manifests (and the other
+# pool's manifests) against the current flow index: every enabled version <= active must be
+# loaded on this pool or proven loaded on the other pool with pools excluding this pool; unknown
+# requires refuse; prints newly startable versions and writes the pre-move loaded snapshot.
+FLOW_SNAPSHOT_JSON=""
+check_startable_flows() {
+  local cur_eng="$1" tgt_eng="$2" ch="$3"
+  local m1_raw="" m2_raw="" o1_raw="" o2_raw="" out="" snap_tmp="" rc=0
+  fetch_flow_index "$ch" "preflight"
   m1_raw="$(run_bounded "$CMD_TIMEOUT" "${DC[@]}" exec -T "$CELL1" curl --http2-prior-knowledge -sS --max-time 5 http://localhost:8080/internal/brain/v1/manifest </dev/null 2>>"$DETAIL_LOG")" \
     || fail_preflight "flow_manifest_mismatch" "Could not read manifest from ${CELL1}; refusing before closing."
   m2_raw="$(run_bounded "$CMD_TIMEOUT" "${DC[@]}" exec -T "$CELL2" curl --http2-prior-knowledge -sS --max-time 5 http://localhost:8080/internal/brain/v1/manifest </dev/null 2>>"$DETAIL_LOG")" \
     || fail_preflight "flow_manifest_mismatch" "Could not read manifest from ${CELL2}; refusing before closing."
-  out="$(printf '%s\0%s\0%s' "$idx_raw" "$m1_raw" "$m2_raw" | POOL="$POOL" CUR_ENG="$cur_eng" TGT_ENG="$tgt_eng" CHANNEL="$ch" UNEXP_SCRIPT="$UNEXPECTED_RUNS_SCRIPT" run_bounded "$CMD_TIMEOUT" python3 -c '
+  o1_raw="$(run_bounded "$CMD_TIMEOUT" "${DC[@]}" exec -T "${OTHER_POOL}-cell-1" curl --http2-prior-knowledge -sS --max-time 5 http://localhost:8080/internal/brain/v1/manifest </dev/null 2>>"$DETAIL_LOG")" \
+    || fail_preflight "flow_manifest_mismatch" "Could not read manifest from ${OTHER_POOL}-cell-1; refusing before closing."
+  o2_raw="$(run_bounded "$CMD_TIMEOUT" "${DC[@]}" exec -T "${OTHER_POOL}-cell-2" curl --http2-prior-knowledge -sS --max-time 5 http://localhost:8080/internal/brain/v1/manifest </dev/null 2>>"$DETAIL_LOG")" \
+    || fail_preflight "flow_manifest_mismatch" "Could not read manifest from ${OTHER_POOL}-cell-2; refusing before closing."
+  snap_tmp="${STATE_DIR}/.flows-${POOL}.tmp.$$"
+  out="$(printf '%s\0%s\0%s\0%s\0%s' "$FLOW_INDEX_RAW" "$m1_raw" "$m2_raw" "$o1_raw" "$o2_raw" \
+    | POOL="$POOL" OTHER_POOL="$OTHER_POOL" CUR_ENG="$cur_eng" TGT_ENG="$tgt_eng" CHANNEL="$ch" UNEXP_SCRIPT="$UNEXPECTED_RUNS_SCRIPT" SNAP_OUT="$snap_tmp" \
+    run_bounded "$CMD_TIMEOUT" python3 -c '
 import base64, json, os, re, sys
-pool, cur_e, tgt_e, ch = os.environ["POOL"], int(os.environ["CUR_ENG"]), int(os.environ["TGT_ENG"]), os.environ["CHANNEL"]
+pool, other_pool = os.environ["POOL"], os.environ["OTHER_POOL"]
+cur_e, tgt_e, ch = int(os.environ["CUR_ENG"]), int(os.environ["TGT_ENG"]), os.environ["CHANNEL"]
 pub = set()
 unexp = os.environ.get("UNEXP_SCRIPT", "")
 if unexp and os.path.isfile(unexp):
@@ -1271,7 +1322,7 @@ def req_engine(reqs):
     if not all(p.isdigit() for p in parts): return None
     nums = [int(p) for p in parts]
     return (nums[0] + 1) if any(x > 0 for x in nums[1:]) else nums[0]
-raw_idx, raw_m1, raw_m2 = sys.stdin.buffer.read().decode("utf-8", "replace").split("\0")
+raw_idx, raw_m1, raw_m2, raw_o1, raw_o2 = sys.stdin.buffer.read().decode("utf-8", "replace").split("\0")
 try:
     env = json.loads(raw_idx)
     if env.get("schema") != "tamma.signed-flow-index.v1": raise ValueError("envelope")
@@ -1281,14 +1332,145 @@ try:
         raise ValueError("index header")
     seq = doc["seq"]
     flows = doc["flows"]
-    m1, m2 = json.loads(raw_m1), json.loads(raw_m2)
+    m1, m2, o1, o2 = json.loads(raw_m1), json.loads(raw_m2), json.loads(raw_o1), json.loads(raw_o2)
 except Exception as e:
     print(f"mismatch: unreadable index or manifest ({type(e).__name__})"); sys.exit(11)
-def loaded_map(m, label):
+def loaded_map(m, label, want_pool, check_seq=True):
     fs = m.get("flow_store") or {}
     fs_ch, fs_seq = fs.get("channel"), fs.get("seq")
-    if fs_ch != ch or fs_seq != seq:
+    if fs_ch != ch or (check_seq and fs_seq != seq):
         print(f"mismatch: {label} flow_store ({fs_ch}, seq={fs_seq}) != index ({ch}, seq={seq})"); sys.exit(11)
+    out = {}
+    for item in m.get("flows") or []:
+        pools = item.get("pools")
+        if pools and want_pool not in pools: continue
+        out[(item["flow_id"], item["version"])] = (item["sha256"], list(pools) if isinstance(pools, list) else [])
+    return out
+l1, l2 = loaded_map(m1, "cell-1", pool), loaded_map(m2, "cell-2", pool)
+if l1 != l2:
+    print("mismatch: pool cells disagree on loaded flows/hashes"); sys.exit(11)
+ol1, ol2 = loaded_map(o1, f"{other_pool}-cell-1", other_pool, check_seq=False), loaded_map(o2, f"{other_pool}-cell-2", other_pool, check_seq=False)
+left_out = {}
+for m_obj in (m1, m2):
+    for lo in (m_obj.get("flow_store") or {}).get("left_out") or []:
+        key = (lo.get("flow_id"), lo.get("version"))
+        if key not in left_out and lo.get("reason"):
+            left_out[key] = lo.get("reason")
+idx_allowed = {}
+enabled_map = {}
+problems = []
+for fid, meta in sorted(flows.items()):
+    enabled = meta.get("enabled", True)
+    enabled_map[fid] = bool(enabled)
+    act_str = meta.get("active")
+    act = sv(act_str)
+    for ver_str, vmeta in sorted((meta.get("versions") or {}).items(), key=lambda kv: sv(kv[0])):
+        v = sv(ver_str)
+        if v > act: continue
+        vsha = vmeta["sha256"]
+        idx_allowed[(fid, ver_str)] = vsha
+        if not enabled: continue
+        re_n = req_engine(vmeta.get("requires") or {})
+        tag = "active" if v == act else "below-active"
+        if re_n is None:
+            problems.append(f"{clean(fid)}@{ver_str}({tag},unknown-requires,{vsha[:12]})")
+            continue
+        if (fid, ver_str) in l1:
+            if l1[(fid, ver_str)][0] != vsha:
+                print(f"mismatch: loaded {clean(fid)}@{ver_str} sha256 differs from index"); sys.exit(11)
+            continue
+        if cur_e < re_n <= tgt_e:
+            problems.append(f"{clean(fid)}@{ver_str}({tag},e>={re_n},{vsha[:12]})")
+            continue
+        # Only accepted reason for an enabled version <= active not loaded here: proven for the other pool.
+        in_o1, in_o2 = ol1.get((fid, ver_str)), ol2.get((fid, ver_str))
+        if in_o1 and in_o2 and in_o1[0] == vsha and in_o2[0] == vsha and in_o1[1] and pool not in in_o1[1] and in_o2[1] and pool not in in_o2[1]:
+            continue
+        lo_reason = left_out.get((fid, ver_str))
+        reason_part = f"not-loaded,left_out={lo_reason}" if lo_reason else "not-loaded"
+        problems.append(f"{clean(fid)}@{ver_str}({tag},{reason_part},{vsha[:12]})")
+for key, (sha, _pools) in sorted(l1.items()):
+    if key not in idx_allowed:
+        print(f"mismatch: loaded {clean(key[0])}@{key[1]} is not at or below active in index"); sys.exit(11)
+    if idx_allowed[key] != sha:
+        print(f"mismatch: loaded {clean(key[0])}@{key[1]} sha256 differs from index"); sys.exit(11)
+if problems:
+    print(f"newly startable flows ({pool}, engine {cur_e}->{tgt_e}, channel={ch}, seq={seq}): " + ", ".join(problems))
+    sys.exit(10)
+snap = {
+    "channel": ch,
+    "seq": seq,
+    "pool": pool,
+    "enabled": enabled_map,
+    "loaded": [{"flow_id": k[0], "version": k[1], "sha256": v[0], "enabled": enabled_map.get(k[0], True)} for k, v in sorted(l1.items())],
+}
+with open(os.environ["SNAP_OUT"], "w", encoding="utf-8") as sf:
+    json.dump(snap, sf, sort_keys=True)
+print(f"newly startable flows ({pool}, engine {cur_e}->{tgt_e}, channel={ch}, seq={seq}): none")
+' 2>>"$DETAIL_LOG")" || rc=$?
+  if [ -n "$out" ]; then echo ">>> [${POOL}] ${out}"; fi
+  if [ "$rc" -eq 10 ]; then
+    rm -f "$snap_tmp"
+    fail_preflight "newly_startable_flows" "Refusing ${ACTION} of ${POOL}: ${out}. Nothing was changed."
+  elif [ "$rc" -ne 0 ]; then
+    rm -f "$snap_tmp"
+    fail_preflight "flow_manifest_mismatch" "Refusing ${ACTION} of ${POOL}: ${out:-flow manifest comparison failed}. Nothing was changed."
+  fi
+  FLOW_SNAPSHOT_JSON="$(cat "$snap_tmp" 2>/dev/null || true)"
+  rm -f "$snap_tmp"
+}
+
+# Post-start check (C-4): compares what the newly started cells ACTUALLY loaded against the
+# pre-move snapshot saved before closing. On any unexpected addition, hash change, missing
+# version, or cell disagreement, refuses before opening the pool (pool stays closed).
+verify_post_move_flows() {
+  local snap_file="${STATE_DIR}/flows-${POOL}-${MOVE_ID}.json"
+  local m1_raw="" m2_raw="" out="" rc=0
+  if [ ! -f "$snap_file" ]; then
+    if [ "$MOVE_ACTION" = "restore" ]; then
+      fail_stop "restore_flows_missing" "Pre-move loaded flow snapshot (${snap_file}) is missing; refusing to open ${POOL} after restore."
+    fi
+    return 0
+  fi
+  m1_raw="$(run_bounded "$CMD_TIMEOUT" "${DC[@]}" exec -T "$CELL1" curl --http2-prior-knowledge -sS --max-time 5 http://localhost:8080/internal/brain/v1/manifest </dev/null 2>>"$DETAIL_LOG")" \
+    || fail_stop "post_move_flows_changed" "Could not read post-move manifest from ${CELL1}; pool remains CLOSED."
+  m2_raw="$(run_bounded "$CMD_TIMEOUT" "${DC[@]}" exec -T "$CELL2" curl --http2-prior-knowledge -sS --max-time 5 http://localhost:8080/internal/brain/v1/manifest </dev/null 2>>"$DETAIL_LOG")" \
+    || fail_stop "post_move_flows_changed" "Could not read post-move manifest from ${CELL2}; pool remains CLOSED."
+  FLOW_INDEX_RAW=""
+  fetch_flow_index "$FLOW_CHANNEL" "post" || true
+  out="$(printf '%s\0%s\0%s\0%s' "$(cat "$snap_file")" "$m1_raw" "$m2_raw" "$FLOW_INDEX_RAW" \
+    | POOL="$POOL" ACTION="$MOVE_ACTION" CHANNEL="$FLOW_CHANNEL" UNEXP_SCRIPT="$UNEXPECTED_RUNS_SCRIPT" \
+    run_bounded "$CMD_TIMEOUT" python3 -c '
+import base64, json, os, re, sys
+pool, action, ch = os.environ["POOL"], os.environ["ACTION"], os.environ["CHANNEL"]
+pub = set()
+unexp = os.environ.get("UNEXP_SCRIPT", "")
+if unexp and os.path.isfile(unexp):
+    txt = open(unexp, encoding="utf-8").read()
+    m = re.search(r"# BEGIN PUBLIC_DEFINITION_IDS(.*?)# END PUBLIC_DEFINITION_IDS", txt, re.S)
+    if m: pub = set(re.findall(r"\"([^\"]+)\"", m.group(1)))
+def clean(fid): return fid if (not pub or fid in pub) else "<other>"
+raw_snap, raw_m1, raw_m2, raw_idx = sys.stdin.buffer.read().decode("utf-8", "replace").split("\0")
+try:
+    snap = json.loads(raw_snap)
+    m1, m2 = json.loads(raw_m1), json.loads(raw_m2)
+except Exception as e:
+    print(f"post-move flow check unreadable ({type(e).__name__})"); sys.exit(11)
+idx_enabled = dict(snap.get("enabled") or {})
+if raw_idx.strip():
+    try:
+        env = json.loads(raw_idx)
+        b64 = env["payload"]
+        doc = json.loads(base64.urlsafe_b64decode(b64 + "=" * (-len(b64) % 4)).decode("utf-8"))
+        for fid, meta in (doc.get("flows") or {}).items():
+            idx_enabled[fid] = bool(meta.get("enabled", True))
+    except Exception:
+        pass
+def loaded_map(m, label):
+    fs = m.get("flow_store") or {}
+    fs_ch = fs.get("channel")
+    if fs_ch != ch:
+        print(f"{label} channel={fs_ch} != {ch}"); sys.exit(11)
     out = {}
     for item in m.get("flows") or []:
         pools = item.get("pools")
@@ -1297,37 +1479,41 @@ def loaded_map(m, label):
     return out
 l1, l2 = loaded_map(m1, "cell-1"), loaded_map(m2, "cell-2")
 if l1 != l2:
-    print("mismatch: pool cells disagree on loaded flows/hashes"); sys.exit(11)
-idx_allowed = {}
-newly = []
-for fid, meta in sorted(flows.items()):
-    enabled = meta.get("enabled", True)
-    act_str = meta.get("active")
-    act = sv(act_str)
-    for ver_str, vmeta in sorted((meta.get("versions") or {}).items(), key=lambda kv: sv(kv[0])):
-        v = sv(ver_str)
-        if v > act: continue
-        idx_allowed[(fid, ver_str)] = vmeta["sha256"]
-        re_n = req_engine(vmeta.get("requires") or {})
-        if enabled and re_n is not None and cur_e < re_n <= tgt_e:
-            tag = "active" if v == act else "below-active"
-            vsha = vmeta["sha256"][:12]
-            newly.append(f"{clean(fid)}@{ver_str}({tag},e>={re_n},{vsha})")
-for key, sha in sorted(l1.items()):
-    if key not in idx_allowed:
-        print(f"mismatch: loaded {clean(key[0])}@{key[1]} is not at or below active in index"); sys.exit(11)
-    if idx_allowed[key] != sha:
-        print(f"mismatch: loaded {clean(key[0])}@{key[1]} sha256 differs from index"); sys.exit(11)
-if newly:
-    print(f"newly startable flows ({pool}, engine {cur_e}->{tgt_e}, channel={ch}, seq={seq}): " + ", ".join(newly))
+    print("post-move cells disagree on loaded flows/hashes"); sys.exit(11)
+pre_all = {(x["flow_id"], x["version"]): x["sha256"] for x in snap.get("loaded") or []}
+pre_en = dict(snap.get("enabled") or {})
+added, changed, missing, newly_en = [], [], [], []
+if action == "restore":
+    for k, sha in sorted(l1.items()):
+        if k not in pre_all: added.append(f"{clean(k[0])}@{k[1]}")
+        elif pre_all[k] != sha: changed.append(f"{clean(k[0])}@{k[1]}")
+    for k in sorted(pre_all):
+        if k not in l1: missing.append(f"{clean(k[0])}@{k[1]}")
+    for fid, was_en in sorted(pre_en.items()):
+        if not was_en and idx_enabled.get(fid, False):
+            newly_en.append(clean(fid))
+else:
+    for k, sha in sorted(l1.items()):
+        if not idx_enabled.get(k[0], True): continue
+        if k not in pre_all: added.append(f"{clean(k[0])}@{k[1]}")
+        elif pre_all[k] != sha: changed.append(f"{clean(k[0])}@{k[1]}")
+    for k in sorted(pre_all):
+        if not idx_enabled.get(k[0], True): continue
+        if k not in l1: missing.append(f"{clean(k[0])}@{k[1]}")
+    for fid, was_en in sorted(pre_en.items()):
+        if not was_en and idx_enabled.get(fid, False):
+            newly_en.append(clean(fid))
+a_s = ",".join(added) if added else "none"
+c_s = ",".join(changed) if changed else "none"
+m_s = ",".join(missing) if missing else "none"
+e_s = ",".join(newly_en) if newly_en else "none"
+print(f"Post-move loaded flows ({action}): {len(l1)} loaded, added={a_s} changed={c_s} missing={m_s} newly_enabled={e_s}")
+if added or changed or missing or newly_en:
     sys.exit(10)
-print(f"newly startable flows ({pool}, engine {cur_e}->{tgt_e}, channel={ch}, seq={seq}): none")
 ' 2>>"$DETAIL_LOG")" || rc=$?
   if [ -n "$out" ]; then echo ">>> [${POOL}] ${out}"; fi
-  if [ "$rc" -eq 10 ]; then
-    fail_preflight "newly_startable_flows" "Refusing ${ACTION} of ${POOL}: ${out}. Nothing was changed."
-  elif [ "$rc" -ne 0 ]; then
-    fail_preflight "flow_manifest_mismatch" "Refusing ${ACTION} of ${POOL}: ${out:-flow manifest comparison failed}. Nothing was changed."
+  if [ "$rc" -ne 0 ]; then
+    fail_stop "post_move_flows_changed" "Loaded flows on ${POOL} after ${MOVE_ACTION} differ from pre-move snapshot (${out}); pool remains CLOSED. Run restore (pool_upgrade_restore_move_id=${MOVE_ID}) or upgrade with a fixed tag."
   fi
 }
 
@@ -1761,6 +1947,10 @@ if [ "$PHASE" != "reopening" ]; then
   # Re-check for a foreign DB session / backup right before closing the pool.
   refuse_if_foreign_session "$DB_CID"
 
+  if [ -n "$FLOW_SNAPSHOT_JSON" ]; then
+    atomic_write "${STATE_DIR}/flows-${POOL}-${MOVE_ID}.json" "$FLOW_SNAPSHOT_JSON" \
+      || fail_stop "write_move_file" "Could not write pre-move loaded flow snapshot."
+  fi
   write_move_file
   echo ">>> [${POOL}] Move ID: ${MOVE_ID}"
 
@@ -1967,6 +2157,7 @@ if [ "$MOVE_ACTION" = "restore" ]; then
   wait_restore_flows_fresh "$CELL1" "$CELL2" "$restore_deadline" \
     || fail_stop "restore_flows_stale" "Restored ${POOL} cells did not confirm a fresh flow list check (need channel=${FLOW_CHANNEL}, seq>=${FLOW_SEQ}, checked_at>container_start, no last_failure; ${RESTORE_FLOW_REASON}); pool remains CLOSED. Fix the flow store and repeat restore (pool_upgrade_restore_move_id=${MOVE_ID})."
 fi
+verify_post_move_flows
 post_f1="$(read_cell_flows "$CELL1" || true)"; post_f2="$(read_cell_flows "$CELL2" || true)"
 read -r p1_ch p1_seq <<<"$post_f1"; read -r _ p2_seq <<<"$post_f2"
 if [ -n "$p1_ch" ] && [ -n "$p1_seq" ]; then
@@ -2042,4 +2233,9 @@ while IFS= read -r f; do
   if [ -z "$f" ]; then continue; fi
   if [ "$f" = "$BACKUP_FILE" ] || [ "$kept" -lt 2 ]; then kept=$((kept + 1)); else rm -f "$f"; fi
 done < <(ls -1t "${STATE_DIR}/elsa-${POOL}-"*.pgdump.gz 2>/dev/null || true)
+kept_sf=0
+while IFS= read -r f; do
+  if [ -z "$f" ]; then continue; fi
+  if [ "$kept_sf" -lt 2 ]; then kept_sf=$((kept_sf + 1)); else rm -f "$f"; fi
+done < <(ls -1t "${STATE_DIR}/flows-${POOL}-"*.json 2>/dev/null || true)
 test_hook "before_final_line"; printf 'POOL_MOVE_DONE action=%s pool=%s tag=%s\n' "$MOVE_ACTION" "$POOL" "$TAG"

@@ -1020,6 +1020,24 @@ if [ "$rc" -eq 0 ] || ! grep -q "restore_no_unfinished_move" <<<"$pf_rest"; then
 fi
 section_done "3d. restore finished on real backup (${OLD_TAG}), saved runs advanced, finished & preflight-fail restores refused"
 
+# C-4 rehearsal check: plant a flow version (engine28-notes, requires >=28) that only the new
+# engine can load, enabled AFTER preflight (while the pool is closed at after_stop) so the
+# forecast could not see it. Resuming the upgrade MUST refuse (post_move_flows_changed) and
+# keep the pool CLOSED; restoring the index and running restore brings the pool back cleanly.
+kill_pg_at "after_stop" "rehearsal-c4-planted" upgrade "$NEW_TAG"
+cp "${CELL_CONTRACT_STORE_DIR}/${FLOWS_CHANNEL}/index.json" "${WORK_DIR}/index.before-c4.json"
+cp "${CELL_CONTRACT_STORE_DIR}/next/3/${FLOWS_CHANNEL}/index.json" \
+  "${CELL_CONTRACT_STORE_DIR}/${FLOWS_CHANNEL}/index.json"
+rc=0; c4_out="$(run_wrapper "rehearsal-c4-planted" upgrade "$NEW_TAG" 0 2>&1)" || rc=$?
+cp "${WORK_DIR}/index.before-c4.json" "${CELL_CONTRACT_STORE_DIR}/${FLOWS_CHANNEL}/index.json"
+if [ "$rc" -eq 0 ] || ! grep -q "post_move_flows_changed" <<<"$c4_out"; then
+  echo "::error::C-4 planted newly-startable version was not refused by post-move check (rc=${rc})" >&2; exit 1
+fi
+c4_rest="$(RESTORE_MOVE_ID="rehearsal-c4-planted" run_wrapper "rehearsal-c4-restore" restore "" 0 2>&1)"
+grep -q "^POOL_MOVE_DONE action=restore pool=desktop tag=${OLD_TAG}$" <<<"$c4_rest" \
+  || { echo "::error::C-4 cleanup restore did not finish" >&2; exit 1; }
+section_done "3d2. C-4 planted newly-startable version kept pool closed; restore succeeded"
+
 # 3e. Go-back drill (OLD -> NEW): Desktop runs OLD_IMAGE, starts moving to NEW_TAG,
 #     fails with unclean_stop before any new cell starts, and proves by image ID that
 #     both cells run OLD_IMAGE again (distinct from NEW_IMAGE).
