@@ -165,10 +165,9 @@ STEP_COLLECT="$TMP_ROOT/step_collect.sh"
 extract_step_script "Require main branch" > "$STEP_REF_GUARD"
 extract_step_script "Read and print loaded flow lists" > "$STEP_COLLECT"
 
-# Helper to run the real collect step with a local ssh + docker stand-in.
-# Scenarios are configured via SCENARIO_DIR containing JSON/files read by fake docker/ssh.
 run_workflow_scenario() {
   local name="$1" want="$2" pattern="$3" scenario_script="$4"
+  local retry_secs="${5:-15}" poll_secs="${6:-0}" step_budget="${7:-30}" call_max="${8:-15}"
   local sdir="$TMP_ROOT/sc_${RANDOM}_${RANDOM}"
   local fbin="$sdir/bin"
   local fdeploy="$sdir/deploy"
@@ -181,7 +180,6 @@ run_workflow_scenario() {
 import re, sys
 path = sys.argv[-1]
 text = open(path, encoding="utf-8").read()
-# Parse services with CELL_ID and CELL_POOL from deploy/docker-compose.cells.yml
 lines = text.splitlines()
 in_services = False
 cur_svc = None
@@ -218,6 +216,43 @@ YQ
     chmod +x "$fbin/yq"
   fi
 
+  # Provide a timeout shim ONLY if real timeout is not installed locally (CI has GNU timeout).
+  if ! command -v timeout >/dev/null 2>&1; then
+    cat > "$fbin/timeout" <<'TIMEOUT'
+#!/usr/bin/env python3
+import os, signal, subprocess, sys
+args = sys.argv[1:]
+kill_after = 5.0
+while args and args[0].startswith("-"):
+    if args[0] == "-k":
+        kill_after = float(args[1]); args = args[2:]
+    elif args[0].startswith("--kill-after="):
+        kill_after = float(args[0].split("=", 1)[1]); args = args[1:]
+    else:
+        args = args[1:]
+dur = float(args[0])
+cmd = args[1:]
+proc = subprocess.Popen(cmd, start_new_session=True)
+try:
+    sys.exit(proc.wait(timeout=dur))
+except subprocess.TimeoutExpired:
+    try:
+        os.killpg(proc.pid, signal.SIGTERM)
+    except ProcessLookupError:
+        pass
+    try:
+        proc.wait(timeout=kill_after)
+    except subprocess.TimeoutExpired:
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        proc.wait()
+    sys.exit(124)
+TIMEOUT
+    chmod +x "$fbin/timeout"
+  fi
+
   # On macOS, wrap base64 so -w0 works when running the Linux remote script locally.
   if ! printf 'x' | base64 -w0 >/dev/null 2>&1; then
     cat > "$fbin/base64" <<'B64'
@@ -227,7 +262,6 @@ B64
     chmod +x "$fbin/base64"
   fi
 
-  # Default state files for all 4 cells
   mkdir -p "$sdir/cells"
   printf '%s' "$desktop_manifest_1" > "$sdir/cells/desktop-cell-1.manifest"
   printf '%s' "$desktop_manifest_2" > "$sdir/cells/desktop-cell-2.manifest"
@@ -240,14 +274,12 @@ B64
     printf '%s\n' "ghcr.io/tam-ma/tamma-elsa@$digest" > "$sdir/cells/$c.digests"
   done
 
-  # Fake docker stand-in recording every call and supporting compose ps, inspect, image inspect, exec, compose exec
   cat > "$fbin/docker" <<'DOCKER'
 #!/usr/bin/env bash
 set -euo pipefail
 echo "$*" >> "$SCENARIO_DIR/docker.log"
 if [ "${1:-}" = "compose" ]; then
   shift
-  # Skip -f <file>
   while [ "${1:-}" = "-f" ]; do shift 2; done
   sub="${1:-}"; shift || true
   if [ "$sub" = "ps" ]; then
@@ -272,8 +304,7 @@ if [ "${1:-}" = "compose" ]; then
     fi
     exit 0
   elif [ "$sub" = "exec" ]; then
-    # Record compose exec (used by f594caf)
-    shift # -T
+    shift
     cell="$1"; shift
     echo "COMPOSE_EXEC:$cell:$*" >> "$SCENARIO_DIR/exec.log"
     if [ -f "$SCENARIO_DIR/cells/$cell.exec_hook" ]; then
@@ -289,6 +320,10 @@ elif [ "${1:-}" = "inspect" ]; then
   while [ "${1:-}" = "--format" ]; do fmt="$2"; shift 2; done
   cid="$1"
   cell="${cid#cid-}"
+  if [ -f "$SCENARIO_DIR/cells/$cell.inspect_container_fail" ]; then
+    echo "Error: No such container" >&2
+    exit 1
+  fi
   if [[ "$fmt" == *"Config.Image"* ]]; then
     cat "$SCENARIO_DIR/cells/$cell.image"
   elif [[ "$fmt" == *".Image"* ]]; then
@@ -300,7 +335,6 @@ elif [ "${1:-}" = "image" ] && [ "${2:-}" = "inspect" ]; then
   fmt=""
   while [ "${1:-}" = "--format" ]; do fmt="$2"; shift 2; done
   iid="$1"
-  # Find cell matching this image id (or fallback to desktop-cell-1)
   target="desktop-cell-1"
   for f in "$SCENARIO_DIR/cells/"*.imgid; do
     if [ "$(cat "$f")" = "$iid" ]; then
@@ -332,28 +366,25 @@ exit 99
 DOCKER
   chmod +x "$fbin/docker"
 
-  # Default fake ssh: runs the remote script locally with fake docker in PATH
   cat > "$fbin/ssh" <<'SSH'
 #!/usr/bin/env bash
 set -euo pipefail
-if [ -f "$SCENARIO_DIR/ssh_hook" ]; then
-  exec bash "$SCENARIO_DIR/ssh_hook" "$@"
-fi
-# Last argument is the remote command ("CELLS='...' bash -s")
-remote_cmd="${!#}"
-script="$(cat)"
-script="${script//cd \/opt\/tamma-brain\/deploy/cd \"$SCENARIO_DIR/deploy\"}"
 count_file="$SCENARIO_DIR/ssh_calls"
 n=0
 [ -f "$count_file" ] && n="$(cat "$count_file")"
 n=$((n + 1))
 echo "$n" > "$count_file"
 export SSH_CALL_NUM="$n"
+if [ -f "$SCENARIO_DIR/ssh_hook" ]; then
+  exec bash "$SCENARIO_DIR/ssh_hook" "$@"
+fi
+remote_cmd="${!#}"
+script="$(cat)"
+script="${script//cd \/opt\/tamma-brain\/deploy/cd \"$SCENARIO_DIR/deploy\"}"
 printf '%s\n' "$script" | eval "$remote_cmd"
 SSH
   chmod +x "$fbin/ssh"
 
-  # Apply scenario customization
   if [ -n "$scenario_script" ]; then
     SCENARIO_DIR="$sdir" bash -euo pipefail -c "$scenario_script"
   fi
@@ -367,8 +398,10 @@ SSH
     HETZNER_SSH_PORT="22" \
     HETZNER_SSH_PRIVATE_KEY="dummy-test-value" \
     HETZNER_SSH_HOST_KEY="127.0.0.1 ssh-ed25519 AAAA" \
-    CELL_FLOW_LISTS_RETRY_SECS="1" \
-    CELL_FLOW_LISTS_POLL_SECS="1" \
+    CELL_FLOW_LISTS_RETRY_SECS="$retry_secs" \
+    CELL_FLOW_LISTS_POLL_SECS="$poll_secs" \
+    CELL_FLOW_LISTS_STEP_BUDGET_SECS="$step_budget" \
+    CELL_FLOW_LISTS_CALL_TIMEOUT_SECS="$call_max" \
     bash "$STEP_COLLECT" 2>&1
   )" || status=$?
   printf -- '--- [workflow] %s (exit %s)\n%s\n' "$name" "$status" "$out"
@@ -381,8 +414,8 @@ SSH
   LAST_SDIR="$sdir"
 }
 
-# --- Finding 7: Ref guard shell step actually runs (and reversing it fails) ---
-echo "--- [workflow] Finding 7: ref guard execution"
+# --- Ref guard execution (reversing check fails) ---
+echo "--- [workflow] ref guard execution"
 if ! GITHUB_REF="refs/heads/main" bash "$STEP_REF_GUARD"; then
   fail "ref guard rejected refs/heads/main"
 fi
@@ -393,45 +426,52 @@ if env -u GITHUB_REF bash "$STEP_REF_GUARD" >/dev/null 2>&1; then
   fail "ref guard accepted unset GITHUB_REF"
 fi
 
-# --- Healthy end-to-end 4 cells via workflow shell block ---
+# --- Healthy end-to-end 4 cells ---
 run_workflow_scenario "healthy 4 cells end-to-end" 0 \
   "^cell=desktop-cell-1 pool=desktop image=ghcr\.io/tam-ma/tamma-elsa:sha-7b9904a digest=$digest engine_version=27$" \
   ""
 for c in desktop-cell-1 desktop-cell-2 saas-cell-1 saas-cell-2; do
   grep -qE "^cell=$c " <<<"$LAST_OUT" || fail "healthy e2e: missing $c"
 done
-# Finding 4: must use docker exec <cid>, never docker compose exec
 grep -q '^DOCKER_EXEC:cid-desktop-cell-1:' "$LAST_SDIR/exec.log" \
-  || fail "Finding 4: workflow did not run docker exec on resolved container id"
+  || fail "workflow did not run docker exec on resolved container id"
 if grep -q '^COMPOSE_EXEC:' "$LAST_SDIR/exec.log"; then
-  fail "Finding 4: workflow used docker compose exec instead of docker exec <cid>"
+  fail "workflow used docker compose exec instead of docker exec <cid>"
 fi
-# Finding 7: must request /internal/brain/v1/manifest, not /health
 grep -q 'http://localhost:8080/internal/brain/v1/manifest' "$LAST_SDIR/exec.log" \
-  || fail "Finding 7: workflow did not request /internal/brain/v1/manifest"
+  || fail "workflow did not request /internal/brain/v1/manifest"
 if grep -q '/internal/brain/v1/health' "$LAST_SDIR/exec.log"; then
-  fail "Finding 7: workflow requested /health instead of /manifest"
+  fail "workflow requested /health instead of /manifest"
 fi
-# Finding 6: must print scope note that output covers only what manifest reports
-grep -qiE '^note:.*manifest' <<<"$LAST_OUT" \
-  || fail "Finding 6: missing note explaining output covers only what manifest reports"
+grep -qiE '^note:.*one after the other.*manifest' <<<"$LAST_OUT" \
+  || fail "missing note explaining sequential read and manifest-only scope"
 
-# --- Finding 1: SSH stderr must NOT reach public logs ---
-run_workflow_scenario "Finding 1: failing ssh stderr suppressed" 255 \
-  'SSH collection failed \(exit 255\)' \
+# --- Must 1: SSH failure discards stdout and stderr, prints ONLY fixed message, never exits 3 ---
+run_workflow_scenario "Must 1: failing ssh discards stderr and stdout" 255 \
+  '^::error::SSH collection failed \(exit 255\)\.$' \
   'cat > "$SCENARIO_DIR/ssh_hook" <<'"'"'EOF'"'"'
 #!/usr/bin/env bash
+printf "fixture-unlisted\tfixture-pool\tok\t-\t-\t-\t-\n"
 echo "SSH_STDERR_SECRET_MARKER Permission denied (publickey)" >&2
 exit 255
 EOF
 chmod +x "$SCENARIO_DIR/ssh_hook"'
-if grep -qF 'SSH_STDERR_SECRET_MARKER' <<<"$LAST_OUT"; then
-  fail "Finding 1: ssh stderr leaked into workflow output"
-fi
+for forbidden in SSH_STDERR_SECRET_MARKER fixture-unlisted fixture-pool "no answer was collected"; do
+  if grep -qF -- "$forbidden" <<<"$LAST_OUT"; then
+    fail "Must 1: ssh failure leaked output: $forbidden"
+  fi
+done
 
-# --- Finding 7: SSH non-zero exit with valid stdout still fails ---
-run_workflow_scenario "Finding 7: ssh exit status not ignored even with 4 valid rows" 255 \
-  'SSH collection failed \(exit 255\)' \
+run_workflow_scenario "Must 1: ssh exit 3 never leaves step as 3" 1 \
+  '^::error::SSH collection failed \(exit 3\)\.$' \
+  'cat > "$SCENARIO_DIR/ssh_hook" <<'"'"'EOF'"'"'
+#!/usr/bin/env bash
+exit 3
+EOF
+chmod +x "$SCENARIO_DIR/ssh_hook"'
+
+run_workflow_scenario "ssh exit status not ignored even with 4 valid rows" 255 \
+  '^::error::SSH collection failed \(exit 255\)\.$' \
   'cat > "$SCENARIO_DIR/ssh_hook" <<'"'"'EOF'"'"'
 #!/usr/bin/env bash
 remote_cmd="${!#}"
@@ -443,11 +483,109 @@ exit 255
 EOF
 chmod +x "$SCENARIO_DIR/ssh_hook"'
 if grep -qF 'SSH_DROPPED_AFTER_ROWS' <<<"$LAST_OUT"; then
-  fail "Finding 1/7: ssh stderr leaked when failing after stdout"
+  fail "ssh stderr leaked when failing after stdout"
 fi
 
-# --- Finding 7: Parser non-zero exit with ssh exit 0 still fails ---
-run_workflow_scenario "Finding 7: parser exit status not ignored when ssh succeeds" 1 \
+# --- Must 2: Failed commands with plausible output MUST fail ---
+run_workflow_scenario "Must 2: docker exec complete JSON + exit 18 fails" 1 \
+  'saas-cell-1: manifest could not be read' \
+  'cat > "$SCENARIO_DIR/cells/saas-cell-1.exec_hook" <<'"'"'EOF'"'"'
+#!/usr/bin/env bash
+cat "$SCENARIO_DIR/cells/saas-cell-1.manifest"
+exit 18
+EOF
+chmod +x "$SCENARIO_DIR/cells/saas-cell-1.exec_hook"'
+
+run_workflow_scenario "Must 2: docker exec complete JSON + exit 28 fails" 1 \
+  'saas-cell-1: manifest could not be read' \
+  'cat > "$SCENARIO_DIR/cells/saas-cell-1.exec_hook" <<'"'"'EOF'"'"'
+#!/usr/bin/env bash
+cat "$SCENARIO_DIR/cells/saas-cell-1.manifest"
+exit 28
+EOF
+chmod +x "$SCENARIO_DIR/cells/saas-cell-1.exec_hook"'
+
+run_workflow_scenario "Must 2: compose ps prints valid cid + exits 1 fails" 1 \
+  'saas-cell-1: container state could not be read' \
+  'cat > "$SCENARIO_DIR/cells/saas-cell-1.ps_hook" <<'"'"'EOF'"'"'
+#!/usr/bin/env bash
+echo "cid-saas-cell-1"
+exit 1
+EOF
+chmod +x "$SCENARIO_DIR/cells/saas-cell-1.ps_hook"'
+
+# --- Must 3: Real timeout kills hanging ssh; crossing deadline while pending never exits 3 ---
+run_workflow_scenario "Must 3: hanging ssh killed by timeout" 124 \
+  '^::error::SSH collection failed \(exit 124\)\.$' \
+  'cat > "$SCENARIO_DIR/ssh_hook" <<'"'"'EOF'"'"'
+#!/usr/bin/env bash
+sleep 4
+EOF
+chmod +x "$SCENARIO_DIR/ssh_hook"' \
+  1 0 2 1
+
+run_workflow_scenario "Must 3: pending crossing retry deadline judged strictly (never exits 3)" 1 \
+  'first flow store check has not finished' \
+  'python3 -I - "$SCENARIO_DIR/cells/saas-cell-1.manifest" <<'"'"'PY'"'"'
+import json, sys
+p = sys.argv[1]
+d = json.loads(open(p).read())
+d["flow_store"]["checked_at"] = None
+open(p, "w").write(json.dumps(d))
+PY
+real_py="$(command -v python3)"
+cat > "$SCENARIO_DIR/bin/python3" <<EOF
+#!/usr/bin/env bash
+sleep 2
+exec "$real_py" "\$@"
+EOF
+chmod +x "$SCENARIO_DIR/bin/python3"' \
+  1 0 15 10
+
+# --- Must 4: RepoDigests repo matching, digest-pinned images, ambiguous digests ---
+run_workflow_scenario "Must 4: picks RepoDigest matching configured repo, ignores other repo" 0 \
+  "cell=desktop-cell-1 .* digest=sha256:$sha_b" \
+  'for c in desktop-cell-1 desktop-cell-2 saas-cell-1 saas-cell-2; do
+  printf "other.registry/other/repo@sha256:%s\nghcr.io/tam-ma/tamma-elsa@sha256:%s\n" "'"$sha_a"'" "'"$sha_b"'" > "$SCENARIO_DIR/cells/$c.digests"
+done'
+
+run_workflow_scenario "Must 4: RepoDigests only for another repo prints digest=<unknown> and passes" 0 \
+  'cell=desktop-cell-1 .* digest=<unknown>' \
+  'for c in desktop-cell-1 desktop-cell-2 saas-cell-1 saas-cell-2; do
+  printf "other.registry/other/repo@sha256:%s\n" "'"$sha_a"'" > "$SCENARIO_DIR/cells/$c.digests"
+done'
+
+run_workflow_scenario "Must 4: multiple distinct matching digests for same repo prints digest=<unknown> regardless of order" 0 \
+  'cell=desktop-cell-1 .* digest=<unknown>' \
+  'printf "ghcr.io/tam-ma/tamma-elsa@sha256:%s\nghcr.io/tam-ma/tamma-elsa@sha256:%s\n" "'"$sha_a"'" "'"$sha_b"'" > "$SCENARIO_DIR/cells/desktop-cell-1.digests"
+printf "ghcr.io/tam-ma/tamma-elsa@sha256:%s\nghcr.io/tam-ma/tamma-elsa@sha256:%s\n" "'"$sha_b"'" "'"$sha_a"'" > "$SCENARIO_DIR/cells/desktop-cell-2.digests"'
+
+run_workflow_scenario "Must 4: digest-pinned image matches its pinned digest in RepoDigests" 0 \
+  "cell=desktop-cell-1 .* image=ghcr\.io/tam-ma/tamma-elsa@sha256:$sha_b digest=sha256:$sha_b" \
+  'for c in desktop-cell-1 desktop-cell-2 saas-cell-1 saas-cell-2; do
+  printf "ghcr.io/tam-ma/tamma-elsa@sha256:%s\n" "'"$sha_b"'" > "$SCENARIO_DIR/cells/$c.image"
+  printf "ghcr.io/tam-ma/tamma-elsa@sha256:%s\nghcr.io/tam-ma/tamma-elsa@sha256:%s\n" "'"$sha_a"'" "'"$sha_b"'" > "$SCENARIO_DIR/cells/$c.digests"
+done'
+
+run_workflow_scenario "Must 4: digest-pinned image missing its pinned digest fails" 1 \
+  'pinned digest does not match image RepoDigests' \
+  'for c in desktop-cell-1 desktop-cell-2 saas-cell-1 saas-cell-2; do
+  printf "ghcr.io/tam-ma/tamma-elsa@sha256:%s\n" "'"$sha_b"'" > "$SCENARIO_DIR/cells/$c.image"
+  printf "ghcr.io/tam-ma/tamma-elsa@sha256:%s\n" "'"$sha_a"'" > "$SCENARIO_DIR/cells/$c.digests"
+done'
+
+# --- Must 6: Cell 1 replaced while cell 2 is being read (caught by final re-check of all ids) ---
+run_workflow_scenario "Must 6: first container replaced while peer cell is read fails" 1 \
+  'desktop-cell-1: container changed while reading' \
+  'cat > "$SCENARIO_DIR/cells/desktop-cell-2.exec_hook" <<'"'"'EOF'"'"'
+#!/usr/bin/env bash
+printf "cid-desktop-cell-1-replaced\n" > "$SCENARIO_DIR/cells/desktop-cell-1.cid"
+cat "$SCENARIO_DIR/cells/desktop-cell-2.manifest"
+EOF
+chmod +x "$SCENARIO_DIR/cells/desktop-cell-2.exec_hook"'
+
+# --- Parser exit status not ignored ---
+run_workflow_scenario "parser exit status not ignored when ssh succeeds" 1 \
   'flow_store\.last_failure is store_unreachable' \
   'python3 -I - "$SCENARIO_DIR/cells/saas-cell-1.manifest" <<'"'"'PY'"'"'
 import json, sys
@@ -457,8 +595,8 @@ d["flow_store"]["last_failure"] = "store_unreachable"
 open(p, "w").write(json.dumps(d))
 PY'
 
-# --- Finding 2: Private flow_id / call target / left_out -> <other>; unmasked comparison ---
-run_workflow_scenario "Finding 2: private names masked as <other> (pass when cells agree)" 0 \
+# --- Private names masked as <other>, neutral note when multiple distinct names masked, unmasked comparisons ---
+run_workflow_scenario "private names masked as <other> with neutral multi-other note" 0 \
   "  flow <other> 1\.0\.0 sha256=$sha_c pools=\[saas\] calls=\{<other>:\^1\.0\.0,research:\^1\.1\.0\}" \
   'for c in saas-cell-1 saas-cell-2; do
 python3 -I - "$SCENARIO_DIR/cells/$c.manifest" "'"$sha_c"'" <<'"'"'PY'"'"'
@@ -476,20 +614,22 @@ d["flow_store"]["left_out"] = [{
   "flow_id": "private-left-out-flow",
   "version": "2.0.0",
   "reason": "needs_engine_above_caller",
-  "detail": "PRIVATE_DETAIL_NEVER_SHOWN"
+  "detail": "DETAIL_NEVER_SHOWN"
 }]
 open(p, "w").write(json.dumps(d))
 PY
 done'
 grep -qF '  left_out <other> 2.0.0 reason=needs_engine_above_caller' <<<"$LAST_OUT" \
-  || fail "Finding 2: private left_out flow_id not masked as <other>"
-for secret in private-customer-flow private-helper-flow private-left-out-flow PRIVATE_DETAIL_NEVER_SHOWN; do
+  || fail "private left_out flow_id not masked as <other>"
+grep -qF '  note: multiple distinct non-public flow ids were masked as <other> on this cell' <<<"$LAST_OUT" \
+  || fail "missing neutral note when multiple distinct names print as <other>"
+for secret in private-customer-flow private-helper-flow private-left-out-flow DETAIL_NEVER_SHOWN; do
   if grep -qF -- "$secret" <<<"$LAST_OUT"; then
-    fail "Finding 2: private flow name or detail leaked: $secret"
+    fail "private flow name or detail leaked: $secret"
   fi
 done
 
-run_workflow_scenario "Finding 2: masked <other> names still compared by original value" 1 \
+run_workflow_scenario "masked flow_id still compared by original value" 1 \
   'pool saas: saas-cell-1 and saas-cell-2 differ \(flows\)' \
   'python3 -I - "$SCENARIO_DIR/cells/saas-cell-1.manifest" "$SCENARIO_DIR/cells/saas-cell-2.manifest" "'"$sha_c"'" <<'"'"'PY'"'"'
 import json, sys
@@ -501,11 +641,43 @@ for p, name in [(p1, "private-alpha-flow"), (p2, "private-beta-flow")]:
 PY'
 for secret in private-alpha-flow private-beta-flow; do
   if grep -qF -- "$secret" <<<"$LAST_OUT"; then
-    fail "Finding 2: differing private name leaked into output/error: $secret"
+    fail "differing private flow name leaked: $secret"
   fi
 done
 
-run_workflow_scenario "Finding 2: unknown channel, failure, and reason print <unknown code> and fail" 1 \
+# Mutation killer: rawcall (masked call targets compared by original value)
+run_workflow_scenario "masked call target still compared by original value" 1 \
+  'pool saas: saas-cell-1 and saas-cell-2 differ \(flows\)' \
+  'python3 -I - "$SCENARIO_DIR/cells/saas-cell-1.manifest" "$SCENARIO_DIR/cells/saas-cell-2.manifest" <<'"'"'PY'"'"'
+import json, sys
+for p, target in [(sys.argv[1], "private-call-a"), (sys.argv[2], "private-call-b")]:
+    d = json.loads(open(p).read())
+    d["flows"][0]["calls"] = {target: "^1.0.0"}
+    open(p, "w").write(json.dumps(d))
+PY'
+for secret in private-call-a private-call-b; do
+  if grep -qF -- "$secret" <<<"$LAST_OUT"; then
+    fail "differing private call target leaked: $secret"
+  fi
+done
+
+# Mutation killer: rawleft (masked left_out flow_id compared by original value)
+run_workflow_scenario "masked left_out flow_id still compared by original value" 1 \
+  'pool saas: saas-cell-1 and saas-cell-2 differ \(left_out\)' \
+  'python3 -I - "$SCENARIO_DIR/cells/saas-cell-1.manifest" "$SCENARIO_DIR/cells/saas-cell-2.manifest" <<'"'"'PY'"'"'
+import json, sys
+for p, target in [(sys.argv[1], "private-skip-a"), (sys.argv[2], "private-skip-b")]:
+    d = json.loads(open(p).read())
+    d["flow_store"]["left_out"] = [{"flow_id": target, "version": "2.0.0", "reason": "invalid_sub_flow"}]
+    open(p, "w").write(json.dumps(d))
+PY'
+for secret in private-skip-a private-skip-b; do
+  if grep -qF -- "$secret" <<<"$LAST_OUT"; then
+    fail "differing private left_out flow_id leaked: $secret"
+  fi
+done
+
+run_workflow_scenario "unknown channel, failure, reason, and pool print <unknown code> and fail" 1 \
   'store channel=<unknown code> seq=173 .* last_failure=<unknown code>' \
   'python3 -I - "$SCENARIO_DIR/cells/saas-cell-1.manifest" <<'"'"'PY'"'"'
 import json, sys
@@ -513,19 +685,22 @@ p = sys.argv[1]
 d = json.loads(open(p).read())
 d["flow_store"]["channel"] = "canary-channel"
 d["flow_store"]["last_failure"] = "made_up_failure_code"
-d["flow_store"]["left_out"] = [{"flow_id": "research", "version": "1.0.0", "reason": "made_up_reason_code"}]
+d["flow_store"]["left_out"] = [{"flow_id": "research", "version": "2.0.0", "reason": "made_up_reason_code"}]
+d["flows"][0]["pools"] = ["saas", "fixture-internal"]
 open(p, "w").write(json.dumps(d))
 PY'
-grep -qF '  left_out research 1.0.0 reason=<unknown code>' <<<"$LAST_OUT" \
-  || fail "Finding 2: unknown left_out reason did not print <unknown code>"
-for secret in canary-channel made_up_failure_code made_up_reason_code; do
+grep -qF '  left_out research 2.0.0 reason=<unknown code>' <<<"$LAST_OUT" \
+  || fail "unknown left_out reason did not print <unknown code>"
+grep -qF 'pools=[<unknown code>,saas]' <<<"$LAST_OUT" \
+  || fail "Must 1: unknown pool in flows[].pools did not print <unknown code>"
+for secret in canary-channel made_up_failure_code made_up_reason_code fixture-internal; do
   if grep -qF -- "$secret" <<<"$LAST_OUT"; then
-    fail "Finding 2: unknown code leaked into output: $secret"
+    fail "unknown code/pool leaked into output: $secret"
   fi
 done
 
-# --- Finding 3: Empty flows list & flow for other pool fail (both cells in pool, so pool-diff cannot mask it) ---
-run_workflow_scenario "Finding 3: empty flows list fails" 1 \
+# --- Empty flows & missing own pool ---
+run_workflow_scenario "empty flows list fails" 1 \
   'saas-cell-1:.*flows is empty' \
   'for c in saas-cell-1 saas-cell-2; do
 python3 -I - "$SCENARIO_DIR/cells/$c.manifest" <<'"'"'PY'"'"'
@@ -537,7 +712,7 @@ open(p, "w").write(json.dumps(d))
 PY
 done'
 
-run_workflow_scenario "Finding 3: loaded flow missing cell own pool fails" 1 \
+run_workflow_scenario "loaded flow missing cell own pool fails" 1 \
   'saas-cell-1:.*pools does not include pool saas' \
   'for c in saas-cell-1 saas-cell-2; do
 python3 -I - "$SCENARIO_DIR/cells/$c.manifest" <<'"'"'PY'"'"'
@@ -549,8 +724,8 @@ open(p, "w").write(json.dumps(d))
 PY
 done'
 
-# --- Finding 4: Container changes mid-read or multiple running containers ---
-run_workflow_scenario "Finding 4: container restarted mid-read fails with fixed message" 1 \
+# --- Container restarted mid-read & multiple containers ---
+run_workflow_scenario "container restarted mid-read fails with fixed message" 1 \
   'desktop-cell-1: container changed while reading' \
   'cat > "$SCENARIO_DIR/cells/desktop-cell-1.ps_hook" <<'"'"'EOF'"'"'
 #!/usr/bin/env bash
@@ -562,26 +737,26 @@ if [ "$n" -eq 1 ]; then echo "cid-desktop-cell-1"; else echo "cid-desktop-cell-1
 EOF
 chmod +x "$SCENARIO_DIR/cells/desktop-cell-1.ps_hook"'
 
-run_workflow_scenario "Finding 4: multiple running containers fails with fixed message" 1 \
+run_workflow_scenario "multiple running containers fails with fixed message" 1 \
   'desktop-cell-1: multiple running containers' \
   'printf "cid-desktop-cell-1\ncid-desktop-cell-1-dup\n" > "$SCENARIO_DIR/cells/desktop-cell-1.cid"'
 
-# --- Finding 5: Empty RepoDigests passes + compares image_id; failed inspect fails; checked_at null retries; Int64 seq ---
-run_workflow_scenario "Finding 5: empty RepoDigests prints digest=<unknown> and passes" 0 \
+# --- Empty RepoDigests, image_id comparison, failed inspect, Int64 seq ---
+run_workflow_scenario "empty RepoDigests prints digest=<unknown> and passes" 0 \
   "^cell=desktop-cell-1 pool=desktop image=ghcr\.io/tam-ma/tamma-elsa:sha-7b9904a digest=<unknown> engine_version=27$" \
   'for c in desktop-cell-1 desktop-cell-2; do : > "$SCENARIO_DIR/cells/$c.digests"; done'
 
-run_workflow_scenario "Finding 5: empty RepoDigests still catches differing image_id within pool" 1 \
+run_workflow_scenario "empty RepoDigests still catches differing image_id within pool" 1 \
   'pool desktop: desktop-cell-1 and desktop-cell-2 differ \(image_id\)' \
   'for c in desktop-cell-1 desktop-cell-2; do : > "$SCENARIO_DIR/cells/$c.digests"; done
 printf "%s\n" "'"$img_id_other"'" > "$SCENARIO_DIR/cells/desktop-cell-2.imgid"'
 
-run_workflow_scenario "Finding 5: failed docker image inspect fails" 1 \
+run_workflow_scenario "failed docker image inspect fails" 1 \
   'saas-cell-1:.*digest' \
   'printf "%s\n" "'"$img_id_other"'" > "$SCENARIO_DIR/cells/saas-cell-1.imgid"
 : > "$SCENARIO_DIR/cells/saas-cell-1.inspect_fail"'
 
-run_workflow_scenario "Finding 5: positive Int64 max seq passes" 0 \
+run_workflow_scenario "positive Int64 max seq passes" 0 \
   'seq=9223372036854775807' \
   'for c in saas-cell-1 saas-cell-2; do
 python3 -I - "$SCENARIO_DIR/cells/$c.manifest" <<'"'"'PY'"'"'
@@ -593,7 +768,8 @@ open(p, "w").write(json.dumps(d))
 PY
 done'
 
-run_workflow_scenario "Finding 5: checked_at null retries and passes when second attempt completes" 0 \
+# --- Must 7: Reliable retry test (generous budget, poll 0) + no retry when another error exists ---
+run_workflow_scenario "checked_at null retries and passes when second attempt completes" 0 \
   'checked_at=2026-12-26T10:00:10\+00:00' \
   'cat > "$SCENARIO_DIR/cells/saas-cell-1.exec_hook" <<'"'"'EOF'"'"'
 #!/usr/bin/env bash
@@ -608,21 +784,26 @@ else
   cat "$SCENARIO_DIR/cells/saas-cell-1.manifest"
 fi
 EOF
-chmod +x "$SCENARIO_DIR/cells/saas-cell-1.exec_hook"'
-[ "$(cat "$LAST_SDIR/ssh_calls")" = "2" ] || fail "Finding 5: expected 2 ssh attempts on transient checked_at null"
+chmod +x "$SCENARIO_DIR/cells/saas-cell-1.exec_hook"' \
+  15 0 30 15
+[ "$(cat "$LAST_SDIR/ssh_calls")" = "2" ] || fail "expected 2 ssh attempts on transient checked_at null"
 
-run_workflow_scenario "Finding 5: persistent checked_at null fails after retry limit" 1 \
-  'first flow store check has not finished' \
+# Mutation killer: pendingerrors (must NOT retry when another error also exists)
+run_workflow_scenario "checked_at null with another error fails immediately without retry" 1 \
+  'flow_store\.last_failure is store_empty' \
   'python3 -I - "$SCENARIO_DIR/cells/saas-cell-1.manifest" <<'"'"'PY'"'"'
 import json, sys
 p = sys.argv[1]
 d = json.loads(open(p).read())
 d["flow_store"]["checked_at"] = None
+d["flow_store"]["last_failure"] = "store_empty"
 open(p, "w").write(json.dumps(d))
-PY'
+PY' \
+  15 0 30 15
+[ "$(cat "$LAST_SDIR/ssh_calls")" = "1" ] || fail "must not retry when another error exists alongside checked_at null"
 
-# --- Finding 7: Pool comparison catches engine_version and calls differences ---
-run_workflow_scenario "Finding 7: differing engine_version in same pool fails" 1 \
+# --- Pool comparison catches engine_version and calls differences ---
+run_workflow_scenario "differing engine_version in same pool fails" 1 \
   'pool saas: saas-cell-1 and saas-cell-2 differ \(engine_version\)' \
   'python3 -I - "$SCENARIO_DIR/cells/saas-cell-2.manifest" <<'"'"'PY'"'"'
 import json, sys
@@ -632,7 +813,7 @@ d["engine_version"] = 26
 open(p, "w").write(json.dumps(d))
 PY'
 
-run_workflow_scenario "Finding 7: differing calls in same pool fails" 1 \
+run_workflow_scenario "differing calls in same pool fails" 1 \
   'pool desktop: desktop-cell-1 and desktop-cell-2 differ \(flows\)' \
   'python3 -I - "$SCENARIO_DIR/cells/desktop-cell-2.manifest" <<'"'"'PY'"'"'
 import json, sys
@@ -644,22 +825,44 @@ for f in d["flows"]:
 open(p, "w").write(json.dumps(d))
 PY'
 
-# --- Finding 8: Oversized manifest is capped by head -c before base64 and rejected as unreadable ---
-run_workflow_scenario "Finding 8: oversized (>1 MiB) valid JSON manifest capped and rejected as unreadable" 1 \
+# --- Oversized manifest capped at 1 MiB + 1 byte before base64 (kills cap mutation) ---
+run_workflow_scenario "oversized (>1 MiB) valid JSON manifest capped at 1048577 bytes and rejected" 1 \
   'saas-cell-1: manifest could not be read' \
   'cat > "$SCENARIO_DIR/cells/saas-cell-1.exec_hook" <<'"'"'EOF'"'"'
 #!/usr/bin/env bash
-python3 -I - "$SCENARIO_DIR/cells/saas-cell-1.manifest" <<'"'"'PY'"'"'
-import sys
-base = open(sys.argv[1]).read()
-# Valid JSON padded with leading/trailing spaces past 1 MiB (1,200,000 bytes)
-sys.stdout.write((" " * 1200000) + base)
+python3 -I - "$SCENARIO_DIR/cells/saas-cell-1.manifest" "$SCENARIO_DIR/bytes_written" <<'"'"'PY'"'"'
+import signal, sys
+signal.signal(signal.SIGPIPE, signal.SIG_DFL)
+base = open(sys.argv[1], "rb").read()
+out = open(sys.argv[2], "w")
+chunk = b" " * 65536
+written = 0
+try:
+    for _ in range(32):  # 2 MiB total
+        sys.stdout.buffer.write(chunk)
+        sys.stdout.buffer.flush()
+        written += len(chunk)
+    sys.stdout.buffer.write(base)
+    sys.stdout.buffer.flush()
+    written += len(base)
+except BrokenPipeError:
+    pass
+finally:
+    out.write(str(written))
+    out.close()
 PY
 EOF
 chmod +x "$SCENARIO_DIR/cells/saas-cell-1.exec_hook"'
+# Verify remote head -c stopped reading well below 1.6 MiB (catches cap raised to 2000000)
+if [ -f "$LAST_SDIR/bytes_written" ]; then
+  bw="$(cat "$LAST_SDIR/bytes_written")"
+  if [ "$bw" -gt 1400000 ]; then
+    fail "remote size cap did not stop reading near 1 MiB (writer pushed $bw bytes)"
+  fi
+fi
 
 # ============================================================================
-# Part 2: Direct parser unit tests (hostile values, malformed rows/JSON, etc.)
+# Part 2: Direct parser unit tests
 # ============================================================================
 
 healthy4="$(row desktop-cell-1 desktop "$image" "$digest" "$desktop_manifest_1")
@@ -677,16 +880,16 @@ fi
 extra_manifest="$(python3 -I -c '
 import json, sys
 d = json.loads(sys.argv[1])
-d["secret_top"] = "TOP_SECRET_VALUE"
-d["flow_store"]["secret_store"] = "STORE_SECRET_VALUE"
-d["flows"][0]["secret_flow"] = "FLOW_SECRET_VALUE"
-d["flows"][0]["run_content"] = "PRIVATE_RUN_TEXT"
+d["extra_top"] = "EXTRA_TOP_VALUE"
+d["flow_store"]["extra_store"] = "EXTRA_STORE_VALUE"
+d["flows"][0]["extra_flow"] = "EXTRA_FLOW_VALUE"
+d["flows"][0]["extra_field_a"] = "EXTRA_VALUE_A"
 d["flow_store"]["left_out"] = [{
   "flow_id": "research",
   "version": "2.0.0",
   "reason": "needs_engine_above_caller",
   "detail": "DETAIL_MUST_NOT_APPEAR",
-  "secret_left": "LEFT_SECRET_VALUE"
+  "extra_left": "EXTRA_LEFT_VALUE"
 }]
 print(json.dumps(d))
 ' "$saas_manifest_1")"
@@ -694,12 +897,72 @@ print(json.dumps(d))
 expect_parser "left_out present and unknown fields + detail never printed" 0 \
   '^  left_out research 2\.0\.0 reason=needs_engine_above_caller$' \
   "$(row saas-cell-1 saas "$image" "$digest" "$extra_manifest")" saas-cell-1=saas
-for forbidden in TOP_SECRET_VALUE STORE_SECRET_VALUE FLOW_SECRET_VALUE PRIVATE_RUN_TEXT DETAIL_MUST_NOT_APPEAR LEFT_SECRET_VALUE secret_top secret_store secret_flow run_content detail secret_left; do
+for forbidden in EXTRA_TOP_VALUE EXTRA_STORE_VALUE EXTRA_FLOW_VALUE EXTRA_VALUE_A DETAIL_MUST_NOT_APPEAR EXTRA_LEFT_VALUE extra_top extra_store extra_flow extra_field_a detail extra_left; do
   if grep -qF -- "$forbidden" <<<"$LAST_OUT"; then
     fail "unknown/disallowed field printed: $forbidden"
   fi
 done
 
+# Must 5: Contradictory lists fail (duplicate loaded flow@ver; loaded + left_out overlap);
+# multiple reasons for one left_out version are allowed.
+dup_loaded_manifest="$(python3 -I -c '
+import json, sys
+d = json.loads(sys.argv[1])
+d["flows"].append(dict(d["flows"][0], sha256=sys.argv[2]))
+print(json.dumps(d))
+' "$saas_manifest_1" "$sha_c")"
+expect_parser "Must 5: duplicate loaded flow@version fails" 1 \
+  'duplicates a loaded flow version' \
+  "$(row saas-cell-1 saas "$image" "$digest" "$dup_loaded_manifest")" saas-cell-1=saas
+
+overlap_manifest="$(python3 -I -c '
+import json, sys
+d = json.loads(sys.argv[1])
+d["flow_store"]["left_out"] = [{"flow_id": "research", "version": "1.1.0", "reason": "invalid_sub_flow"}]
+print(json.dumps(d))
+' "$saas_manifest_1")"
+expect_parser "Must 5: same flow@version in both flows and left_out fails" 1 \
+  'appears in both flows and left_out' \
+  "$(row saas-cell-1 saas "$image" "$digest" "$overlap_manifest")" saas-cell-1=saas
+
+overlap_masked_manifest="$(python3 -I -c '
+import json, sys
+d = json.loads(sys.argv[1])
+d["flows"].append({"flow_id": "private-overlap", "version": "1.0.0", "pools": ["saas"], "sha256": sys.argv[2], "calls": {}})
+d["flow_store"]["left_out"] = [{"flow_id": "private-overlap", "version": "1.0.0", "reason": "invalid_sub_flow"}]
+print(json.dumps(d))
+' "$saas_manifest_1" "$sha_c")"
+expect_parser "Must 5: masked flow@version in both flows and left_out fails without leaking name" 1 \
+  'appears in both flows and left_out' \
+  "$(row saas-cell-1 saas "$image" "$digest" "$overlap_masked_manifest")" saas-cell-1=saas
+if grep -qF 'private-overlap' <<<"$LAST_OUT"; then fail "Must 5: private overlap name leaked"; fi
+
+multi_reason_left_out="$(python3 -I -c '
+import json, sys
+d = json.loads(sys.argv[1])
+d["flow_store"]["left_out"] = [
+  {"flow_id": "research", "version": "2.0.0", "reason": "invalid_sub_flow"},
+  {"flow_id": "research", "version": "2.0.0", "reason": "needs_engine_above_caller"},
+]
+print(json.dumps(d))
+' "$saas_manifest_1")"
+expect_parser "Must 5: multiple reasons for one left_out version pass" 0 \
+  'left_out research 2\.0\.0 reason=needs_engine_above_caller' \
+  "$(row saas-cell-1 saas "$image" "$digest" "$multi_reason_left_out")" saas-cell-1=saas
+
+# Small: malformed duplicate flow entry must NOT crash with Python traceback
+malformed_dup_manifest="$(python3 -I -c '
+import json, sys
+d = json.loads(sys.argv[1])
+d["flows"].append(dict(d["flows"][0], pools=None))
+print(json.dumps(d))
+' "$saas_manifest_1")"
+expect_parser "malformed duplicate flow entry does not raise Python traceback" 1 \
+  'flows\[1\]\.pools is invalid \(<null>\)' \
+  "$(row saas-cell-1 saas "$image" "$digest" "$malformed_dup_manifest")" saas-cell-1=saas
+if grep -qF 'Traceback' <<<"$LAST_OUT"; then fail "malformed duplicate raised Python traceback"; fi
+
+# Must 1: unexpected cell & wrong pool errors must NOT print the unexpected cell or pool name
 expect_parser "missing cell" 1 'saas-cell-2: no answer was collected' \
   "$(head -n 3 <<<"$healthy4")" "${all[@]}"
 grep -q '^cell=desktop-cell-1 ' <<<"$LAST_OUT" || fail "missing cell: did not print collected cells"
@@ -707,11 +970,14 @@ grep -q '^cell=desktop-cell-1 ' <<<"$LAST_OUT" || fail "missing cell: did not pr
 expect_parser "duplicate cell" 1 'desktop-cell-1: reported more than once' \
   "$healthy4
 $(head -n 1 <<<"$healthy4")" "${all[@]}"
-expect_parser "unexpected cell" 1 'not an expected cell' \
+expect_parser "Must 1: unexpected cell name not echoed in error" 1 'an unexpected cell \(row 5\)' \
   "$healthy4
-$(row desktop-cell-9 desktop "$image" "$digest" "$desktop_manifest_1")" "${all[@]}"
-expect_parser "wrong pool" 1 'collected as pool desktop, expected saas' \
-  "$(row saas-cell-1 desktop "$image" "$digest" "$saas_manifest_1")" saas-cell-1=saas
+$(row secret-unlisted-cell desktop "$image" "$digest" "$desktop_manifest_1")" "${all[@]}"
+if grep -qF 'secret-unlisted-cell' <<<"$LAST_OUT"; then fail "Must 1: unexpected cell name echoed"; fi
+
+expect_parser "Must 1: wrong pool name not echoed in error" 1 'saas-cell-1: collected pool does not match expected pool saas' \
+  "$(row saas-cell-1 fixture-bad-pool "$image" "$digest" "$saas_manifest_1")" saas-cell-1=saas
+if grep -qF 'fixture-bad-pool' <<<"$LAST_OUT"; then fail "Must 1: unexpected pool name echoed"; fi
 
 diff_flow_manifest="$(python3 -I -c '
 import json, sys
@@ -752,16 +1018,16 @@ $(row saas-cell-2 saas "$image" "$digest" "$extra_manifest")" \
 expect_parser "empty manifest (-)" 1 'saas-cell-1: manifest could not be read' \
   "$(row saas-cell-1 saas "$image" "$digest" "")" saas-cell-1=saas
 expect_parser "invalid base64" 1 'saas-cell-1: manifest could not be read' \
-  "$(row_raw_b64 saas-cell-1 saas "$image" "$digest" 'not!valid!b64!SECRET_RAW')" saas-cell-1=saas
-if grep -qF 'SECRET_RAW' <<<"$LAST_OUT"; then fail "invalid base64 leaked raw text"; fi
+  "$(row_raw_b64 saas-cell-1 saas "$image" "$digest" 'not!valid!b64!RAW_MARKER')" saas-cell-1=saas
+if grep -qF 'RAW_MARKER' <<<"$LAST_OUT"; then fail "invalid base64 leaked raw text"; fi
 
 expect_parser "half / truncated JSON body" 1 'saas-cell-1: manifest could not be read' \
-  "$(row saas-cell-1 saas "$image" "$digest" '{"engine_version":27,"raw":"HALF_BODY_SECRET')" saas-cell-1=saas
-if grep -qF 'HALF_BODY_SECRET' <<<"$LAST_OUT"; then fail "half JSON leaked raw body"; fi
+  "$(row saas-cell-1 saas "$image" "$digest" '{"engine_version":27,"raw":"HALF_BODY_MARKER')" saas-cell-1=saas
+if grep -qF 'HALF_BODY_MARKER' <<<"$LAST_OUT"; then fail "half JSON leaked raw body"; fi
 
 expect_parser "non-object JSON body" 1 'saas-cell-1: manifest could not be read' \
-  "$(row saas-cell-1 saas "$image" "$digest" '["RAW_ARRAY_SECRET"]')" saas-cell-1=saas
-if grep -qF 'RAW_ARRAY_SECRET' <<<"$LAST_OUT"; then fail "non-object JSON leaked raw body"; fi
+  "$(row saas-cell-1 saas "$image" "$digest" '["RAW_ARRAY_MARKER"]')" saas-cell-1=saas
+if grep -qF 'RAW_ARRAY_MARKER' <<<"$LAST_OUT"; then fail "non-object JSON leaked raw body"; fi
 
 expect_parser "malformed TSV row (4 of 7 fields)" 1 'collected row is malformed' \
   "$(printf 'saas-cell-1\tsaas\tok\t%s' "$image")" saas-cell-1=saas
@@ -851,7 +1117,75 @@ grep -q '  store <array>' <<<"$LAST_OUT" || fail "wrong flow_store type not prin
 grep -q '  flows <object>' <<<"$LAST_OUT" || fail "wrong flows type not printed as <object>"
 
 # ============================================================================
-# Part 3: Workflow structural checks (strict YAML permission & secret checks)
+# Part 3: Allowlist completeness + strict PUBLIC_DEFINITION_IDS parser checks
+# ============================================================================
+echo "--- allowlist & PUBLIC_DEFINITION_IDS checks"
+python3 -I - "$parser" "$TMP_ROOT" <<'PY' || fail "allowlist or PUBLIC_DEFINITION_IDS checks failed"
+import runpy, shutil, sys
+from pathlib import Path
+
+parser_path = Path(sys.argv[1])
+tmp_dir = Path(sys.argv[2]) / "id_check"
+tmp_dir.mkdir(exist_ok=True)
+mod = runpy.run_path(str(parser_path))
+
+# Mutation killer: noreason (exact expected allowlists from engine 7b9904a13)
+expected_pools = frozenset({"desktop", "saas"})
+expected_channels = frozenset({"production", "staging"})
+expected_failures = frozenset({
+    "store_unreachable", "store_access_denied", "store_empty", "store_not_configured",
+    "index_malformed", "bad_signature", "wrong_store", "index_went_back",
+    "index_changed_without_new_number", "definition_missing", "wrong_hash",
+    "cell_error", "store_not_checked_yet", "not_in_store", "no_valid_version",
+})
+expected_reasons = frozenset({
+    "unreadable", "schema", "unknown_activity", "loosened_floor",
+    "requires_engine_too_low", "needs_newer_engine", "requires_engine_mismatch",
+    "invalid_catalog_spec", "invalid_refusal_routes", "invalid_until_answered",
+    "invalid_sub_flow", "sub_flow_needs_higher_engine", "needs_engine_above_caller",
+    "does_not_load",
+})
+assert mod.get("KNOWN_POOLS") == expected_pools, f"KNOWN_POOLS mismatch: {mod.get('KNOWN_POOLS')}"
+assert mod["KNOWN_CHANNELS"] == expected_channels, f"KNOWN_CHANNELS mismatch: {mod['KNOWN_CHANNELS']}"
+assert mod["KNOWN_FAILURE_CODES"] == expected_failures, f"KNOWN_FAILURE_CODES mismatch: {mod['KNOWN_FAILURE_CODES'] ^ expected_failures}"
+assert mod["KNOWN_LEFT_OUT_REASONS"] == expected_reasons, f"KNOWN_LEFT_OUT_REASONS mismatch: {mod['KNOWN_LEFT_OUT_REASONS'] ^ expected_reasons}"
+
+# Small: strict PUBLIC_DEFINITION_IDS block checks (exactly one block, target name, no kwargs)
+shutil.copy(parser_path, tmp_dir / "cell-flow-lists.py")
+unexp_src = Path("deploy/hetzner/unexpected-runs.sh").read_text(encoding="utf-8")
+unexp_dst = tmp_dir / "unexpected-runs.sh"
+loader = runpy.run_path(str(tmp_dir / "cell-flow-lists.py"))["load_public_definition_ids"]
+
+begin = "# BEGIN PUBLIC_DEFINITION_IDS\n"
+end = "# END PUBLIC_DEFINITION_IDS\n"
+
+unexp_dst.write_text(unexp_src, encoding="utf-8")
+loaded = loader()
+assert "research" in loaded and len(loaded) >= 100
+
+bad_cases = [
+    ("missing block", unexp_src.replace(begin, "")),
+    ("missing end", unexp_src.replace(end, "")),
+    ("wrong target", unexp_src.replace("PUBLIC_DEFINITION_IDS = frozenset", "OTHER_NAMES = frozenset")),
+    ("duplicate block", begin + 'PUBLIC_DEFINITION_IDS = frozenset({"fixture-unlisted"})\n' + end + unexp_src),
+    ("extra statement", unexp_src.replace(end, "x = 2\n" + end)),
+    ("nonliteral", unexp_src.replace('"research",', '"research".upper(),')),
+    ("extra keyword", unexp_src.replace("})\n" + end, "}, invalid=True)\n" + end)),
+]
+for label, content in bad_cases:
+    unexp_dst.write_text(content, encoding="utf-8")
+    try:
+        loader()
+    except Exception:
+        pass
+    else:
+        raise AssertionError(f"PUBLIC_DEFINITION_IDS loader wrongly accepted: {label}")
+
+print("allowlist and PUBLIC_DEFINITION_IDS checks passed")
+PY
+
+# ============================================================================
+# Part 4: Workflow structural checks (strict YAML permission & secret checks)
 # ============================================================================
 echo "--- workflow structural checks"
 python3 -I - "$workflow" <<'PY' || fail "workflow structural checks failed"
@@ -860,13 +1194,11 @@ import re, sys
 path = sys.argv[1]
 text = open(path, encoding="utf-8").read()
 
-# 1. Trigger must be workflow_dispatch only, with no inputs.
 on_match = re.search(r"(?ms)^on:\n(.*?)(?=^\S|\Z)", text)
 assert on_match, "missing on: block"
 on_lines = [l for l in on_match.group(1).splitlines() if l.strip() and not l.strip().startswith("#")]
 assert on_lines == ["  workflow_dispatch:"], f"unexpected on: block: {on_lines!r}"
 
-# 2. Strict permissions check: top-level permissions: {}, job permissions ONLY contents: read, NO write anywhere.
 assert re.search(r"(?m)^permissions:\s*\{\}\s*$", text), "missing top-level permissions: {}"
 perm_blocks = re.findall(r"(?ms)^([ ]*)permissions:(.*?)(?=^\1\S|\Z)", text)
 assert len(perm_blocks) == 2, f"expected exactly 2 permissions blocks (workflow + job), got {len(perm_blocks)}"
@@ -876,18 +1208,12 @@ job_p_lines = [l.strip() for l in perm_blocks[1][1].splitlines() if l.strip() an
 assert job_p_lines == ["contents: read"], f"job permissions must be ONLY contents: read, got {job_p_lines!r}"
 assert not re.search(r"(?i):\s*write\b", text), "write permission is forbidden anywhere in workflow"
 
-# 3. Concurrency group of its own, environment: production, timeout-minutes.
 assert re.search(r"(?ms)^concurrency:\n  group:\s*cell-flow-lists\n  cancel-in-progress:\s*false\s*$", text), "missing concurrency block"
 assert re.search(r"(?m)^    environment:\s*production\s*$", text), "missing environment: production"
 assert re.search(r"(?m)^    timeout-minutes:\s*[0-9]+\s*$", text), "missing timeout-minutes"
-
-# 4. Job guard if: github.ref == 'refs/heads/main'.
 assert re.search(r"(?m)^    if:\s*github\.ref == 'refs/heads/main'\s*$", text), "missing job ref guard"
-
-# 5. No job-wide env: block (4-space indented env:).
 assert not re.search(r"(?m)^    env:\s*$", text), "job-wide env: is not allowed"
 
-# 6. First step checks refs/heads/main before checkout or any secret.
 steps_match = re.search(r"(?ms)^    steps:\n(.*)\Z", text)
 assert steps_match, "missing steps:"
 step_blocks = re.split(r"(?m)^      - ", steps_match.group(1))[1:]
@@ -897,18 +1223,15 @@ assert "refs/heads/main" in first_step and "GITHUB_REF" in first_step, "first st
 assert "secrets." not in first_step, "first step must not reference any secret"
 assert "actions/checkout" not in first_step, "first step must run before checkout"
 
-# 7. Checkout pinned by full 40-hex commit SHA with persist-credentials: false.
 checkout_steps = [b for b in step_blocks if "actions/checkout@" in b]
 assert len(checkout_steps) == 1, f"expected 1 checkout step, got {len(checkout_steps)}"
 assert re.search(r"actions/checkout@[0-9a-f]{40}\b", checkout_steps[0]), "actions/checkout must be pinned by full 40-hex SHA"
 assert re.search(r"persist-credentials:\s*false\b", checkout_steps[0]), "checkout must set persist-credentials: false"
 
-# 8. Every action uses: must be pinned by full 40-hex SHA.
 for m in re.finditer(r"uses:\s*([^\s#]+)", text):
     ref = m.group(1)
     assert re.search(r"@[0-9a-f]{40}\Z", ref), f"unpinned action: {ref}"
 
-# 9. Exactly the expected SSH secrets, and only in one step.
 expected_secrets = {
     "HETZNER_HOST",
     "HETZNER_SSH_USER",
@@ -921,12 +1244,12 @@ assert found_secrets == expected_secrets, f"secrets mismatch: got {sorted(found_
 steps_with_secrets = [i for i, b in enumerate(step_blocks) if "secrets." in b]
 assert len(steps_with_secrets) == 1, f"secrets must appear in only one step, found in steps {steps_with_secrets}"
 
-# 10. Remote host script is strictly read-only and caps answer size with head -c before base64.
 assert "select(.value.environment.CELL_ID != null)" in text, "workflow must discover all cells via CELL_ID inventory expression"
+assert re.search(r"\btimeout\s+-k\s+[0-9]+\b", text), "workflow must wrap ssh in timeout with kill grace"
 remote_match = re.search(r"<<'REMOTE'[^\n]*\n(.*?)\n\s*REMOTE", text, re.S)
 assert remote_match, "missing REMOTE heredoc"
 remote = remote_match.group(1)
-assert re.search(r"\bhead\s+-c\s+[0-9]+\b", remote), "REMOTE script must cap manifest size with head -c before base64"
+assert re.search(r"\bhead\s+-c\s+1048577\b", remote), "REMOTE script must cap manifest size at 1048577 bytes with head -c before base64"
 for forbidden in [
     r"\bcompose\b.*\b(up|down|restart|stop|start|pull|rm|build)\b",
     r"\bflock\b",
@@ -939,7 +1262,6 @@ for forbidden in [
 print("workflow structural checks passed")
 PY
 
-# Compose file cell list check (uses real yq in CI).
 if command -v yq >/dev/null 2>&1; then
   listed="$(yq -r '.services | to_entries | .[] | select(.value.environment.CELL_ID != null) | .key + "=" + .value.environment.CELL_POOL' \
     deploy/docker-compose.cells.yml | tr '\n' ' ')"

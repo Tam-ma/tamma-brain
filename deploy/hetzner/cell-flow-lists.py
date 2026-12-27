@@ -5,7 +5,7 @@ Usage:
     python3 -I deploy/hetzner/cell-flow-lists.py [--pending-ok] <service>=<pool>... < rows.tsv
 
 Each non-empty stdin line has 7 tab-separated fields ("-" stands for empty):
-    <service> <pool> <status> <image> <image_id> <digest> <base64-encoded manifest JSON>
+    <service> <pool> <status> <image> <image_id> <digest_or_b64_repodigests> <base64_manifest>
 
 Prints only the allowed fields per cell (cell, pool, image, digest,
 engine_version, flow_store channel/seq/commit/checked_at/last_failure,
@@ -13,10 +13,10 @@ loaded flows flow_id/version/sha256/pools/calls, and left_out
 flow_id/version/reason). Flow ids, call targets, and left_out flow ids not in
 PUBLIC_DEFINITION_IDS (read from deploy/hetzner/unexpected-runs.sh) are printed
 as "<other>" while still compared by their original values across cells in the
-same pool. Channels, failure codes, and left_out reasons are restricted to the
-known engine allowlists; anything else prints as "<unknown code>" (or its JSON
-type name) and fails. Unknown fields, left_out.detail, and raw bodies are never
-printed.
+same pool. Pools, channels, failure codes, and left_out reasons are restricted
+to known engine allowlists; anything else prints as "<unknown code>" (or its
+JSON type name) and fails. Unknown fields, left_out.detail, and raw bodies are
+never printed.
 """
 
 from __future__ import annotations
@@ -31,7 +31,6 @@ from pathlib import Path
 from typing import Any
 
 CELL_RE = re.compile(r"\A[a-z0-9][a-z0-9-]{0,62}\Z")
-POOL_RE = re.compile(r"\A[a-z][a-z0-9_-]{0,31}\Z")
 IMAGE_RE = re.compile(
     r"\A[a-z0-9][a-z0-9._-]{0,63}(?:/[a-z0-9][a-z0-9._-]{0,63}){0,6}"
     r"(?::[A-Za-z0-9][A-Za-z0-9._-]{0,127})?"
@@ -52,6 +51,7 @@ B64_RE = re.compile(r"\A[A-Za-z0-9+/=]{1,2097152}\Z")
 
 MAX_IMAGE_LEN = 256
 MAX_MANIFEST_BYTES = 1024 * 1024
+MAX_DIGESTS_BYTES = 8192
 INT64_MAX = (1 << 63) - 1
 MISSING = object()
 
@@ -60,6 +60,12 @@ VALID_STATUSES = frozenset({
     "no_container",
     "multiple_containers",
     "container_changed",
+    "read_failed",
+})
+
+KNOWN_POOLS = frozenset({
+    "desktop",
+    "saas",
 })
 
 # Known channels from BrainFlowStoreOptions.cs (Tam-ma/tamma 7b9904a13).
@@ -110,23 +116,31 @@ def load_public_definition_ids() -> frozenset[str]:
     """Read PUBLIC_DEFINITION_IDS directly from deploy/hetzner/unexpected-runs.sh."""
     src = Path(__file__).resolve().parent / "unexpected-runs.sh"
     text = src.read_text(encoding="utf-8")
-    m = re.search(
+    matches = re.findall(
         r"(?ms)^# BEGIN PUBLIC_DEFINITION_IDS\n(.*?)^# END PUBLIC_DEFINITION_IDS\s*$",
         text,
     )
-    if not m:
-        raise RuntimeError("PUBLIC_DEFINITION_IDS markers not found in unexpected-runs.sh")
-    tree = ast.parse(m.group(1), mode="exec")
+    if len(matches) != 1:
+        raise RuntimeError("expected exactly one PUBLIC_DEFINITION_IDS block")
+    tree = ast.parse(matches[0], mode="exec")
     if len(tree.body) != 1 or not isinstance(tree.body[0], ast.Assign):
-        raise RuntimeError("unexpected PUBLIC_DEFINITION_IDS assignment")
-    val = tree.body[0].value
+        raise RuntimeError("expected a single assignment in PUBLIC_DEFINITION_IDS block")
+    assign = tree.body[0]
+    if (
+        len(assign.targets) != 1
+        or not isinstance(assign.targets[0], ast.Name)
+        or assign.targets[0].id != "PUBLIC_DEFINITION_IDS"
+    ):
+        raise RuntimeError("assignment target must be PUBLIC_DEFINITION_IDS")
+    val = assign.value
     if (
         not isinstance(val, ast.Call)
         or not isinstance(val.func, ast.Name)
         or val.func.id != "frozenset"
         or len(val.args) != 1
+        or val.keywords
     ):
-        raise RuntimeError("expected frozenset({...}) for PUBLIC_DEFINITION_IDS")
+        raise RuntimeError("expected frozenset({...}) with no keywords")
     items = ast.literal_eval(val.args[0])
     if not isinstance(items, set) or not items or not all(isinstance(x, str) for x in items):
         raise RuntimeError("invalid PUBLIC_DEFINITION_IDS set literal")
@@ -174,13 +188,77 @@ def strict_code(val: Any, allowed: frozenset[str]) -> tuple[str, bool]:
     return "<string>", False
 
 
-def flow_id_display(val: Any, public_ids: frozenset[str]) -> tuple[str, str, bool]:
+def flow_id_display(val: Any, public_ids: frozenset[str], masked_names: set[str]) -> tuple[str, str, bool]:
     """Return (display_value, raw_value_for_compare, is_valid_syntax)."""
     raw, ok = strict_str(val, FLOW_ID_RE)
     if not ok:
         return raw, raw, False
-    display = raw if raw in public_ids else "<other>"
-    return display, raw, True
+    if raw in public_ids:
+        return raw, raw, True
+    masked_names.add(raw)
+    return "<other>", raw, True
+
+
+def split_image_ref(image: str) -> tuple[str, str | None]:
+    """Split a validated image reference into (repository, pinned_digest_or_None)."""
+    if "@" in image:
+        head, pinned = image.split("@", 1)
+    else:
+        head, pinned = image, None
+    last_seg = head.rsplit("/", 1)[-1]
+    if ":" in last_seg:
+        repo = head.rsplit(":", 1)[0]
+    else:
+        repo = head
+    return repo, pinned
+
+
+def resolve_digest(image_out: str, image_ok: bool, digest_raw: str) -> tuple[str, bool, str | None]:
+    """Resolve the printed digest from raw field ('-', 'none', 'b64:<lines>', or 'sha256:...')."""
+    repo, pinned = split_image_ref(image_out) if image_ok else ("", None)
+
+    if digest_raw == "-":
+        return "<null>", False, "digest inspect failed"
+
+    if digest_raw == "none":
+        if pinned is not None:
+            return "<unknown>", False, "pinned digest does not match image RepoDigests"
+        return "<unknown>", True, None
+
+    if digest_raw.startswith("b64:"):
+        b64_part = digest_raw[4:]
+        if not B64_RE.fullmatch(b64_part):
+            return "<string>", False, "digest is invalid (<string>)"
+        try:
+            raw = base64.b64decode(b64_part, validate=True)
+            if len(raw) > MAX_DIGESTS_BYTES:
+                return "<string>", False, "digest is invalid (<string>)"
+            lines = [ln.strip() for ln in raw.decode("utf-8").splitlines() if ln.strip()]
+        except (binascii.Error, UnicodeDecodeError, ValueError):
+            return "<string>", False, "digest is invalid (<string>)"
+
+        matching: set[str] = set()
+        for entry in lines:
+            if "@" not in entry:
+                continue
+            r, d = entry.rsplit("@", 1)
+            if image_ok and r == repo and DIGEST_RE.fullmatch(d):
+                matching.add(d)
+
+        if pinned is not None:
+            if pinned in matching:
+                return pinned, True, None
+            return "<unknown>", False, "pinned digest does not match image RepoDigests"
+        if len(matching) == 1:
+            return next(iter(matching)), True, None
+        return "<unknown>", True, None
+
+    d_out, d_ok = strict_str(digest_raw, DIGEST_RE)
+    if not d_ok:
+        return d_out, False, f"digest is invalid ({d_out})"
+    if pinned is not None and pinned != d_out:
+        return "<unknown>", False, "pinned digest does not match image RepoDigests"
+    return d_out, True, None
 
 
 def decode_manifest(b64_text: str) -> dict[str, Any] | None:
@@ -250,7 +328,7 @@ def main(argv: list[str]) -> int:
             print("::error title=Elsa cell flow lists::invalid expected cell argument")
             return 1
         cell, pool = entry.split("=", 1)
-        if not CELL_RE.fullmatch(cell) or not POOL_RE.fullmatch(pool):
+        if not CELL_RE.fullmatch(cell) or pool not in KNOWN_POOLS:
             print("::error title=Elsa cell flow lists::invalid expected cell argument")
             return 1
         expected[cell] = pool
@@ -269,41 +347,39 @@ def main(argv: list[str]) -> int:
             continue
 
         cell_raw, pool_raw, status_raw, image_raw, img_id_raw, digest_raw, manifest_b64 = fields
-        if not CELL_RE.fullmatch(cell_raw) or not POOL_RE.fullmatch(pool_raw):
-            err(f"a collected row has an invalid cell or pool name (row {row_num})", errors)
+        if not CELL_RE.fullmatch(cell_raw):
+            err(f"a collected row has an invalid cell name (row {row_num})", errors)
             continue
-        cell, pool = cell_raw, pool_raw
+        cell = cell_raw
 
         want_pool = expected.get(cell)
         if want_pool is None:
-            err(f"a collected row is for {cell}, not an expected cell", errors)
+            err(f"a collected row is for an unexpected cell (row {row_num})", errors)
             continue
         if cell in seen:
             err(f"{cell}: reported more than once", errors)
             continue
         seen.add(cell)
-        if pool != want_pool:
-            err(f"{cell}: collected as pool {pool}, expected {want_pool}", errors)
+        if pool_raw != want_pool:
+            err(f"{cell}: collected pool does not match expected pool {want_pool} (row {row_num})", errors)
             continue
+        pool = want_pool
 
         if status_raw not in VALID_STATUSES:
             err(f"{cell}: collection status is invalid", errors)
             continue
 
-        if status_raw == "no_container":
+        if status_raw != "ok":
+            status_msgs = {
+                "no_container": ("container not running", "container is not running"),
+                "multiple_containers": ("multiple running containers", "multiple running containers"),
+                "container_changed": ("container changed while reading", "container changed while reading"),
+                "read_failed": ("container state could not be read", "container state could not be read"),
+            }
+            detail_line, err_text = status_msgs[status_raw]
             print(f"cell={cell} pool={pool} image=<null> digest=<null> engine_version=<missing>")
-            print("  container not running")
-            err(f"{cell}: container is not running", errors)
-            continue
-        if status_raw == "multiple_containers":
-            print(f"cell={cell} pool={pool} image=<null> digest=<null> engine_version=<missing>")
-            print("  multiple running containers")
-            err(f"{cell}: multiple running containers", errors)
-            continue
-        if status_raw == "container_changed":
-            print(f"cell={cell} pool={pool} image=<null> digest=<null> engine_version=<missing>")
-            print("  container changed while reading")
-            err(f"{cell}: container changed while reading", errors)
+            print(f"  {detail_line}")
+            err(f"{cell}: {err_text}", errors)
             continue
 
         cell_problems: list[str] = []
@@ -324,15 +400,9 @@ def main(argv: list[str]) -> int:
             if not img_id_ok:
                 cell_problems.append(f"image_id is invalid ({img_id_fp})")
 
-        if digest_raw == "none":
-            digest_out, digest_ok = "<unknown>", True
-        elif digest_raw == "-":
-            digest_out, digest_ok = "<null>", False
-            cell_problems.append("digest inspect failed")
-        else:
-            digest_out, digest_ok = strict_str(digest_raw, DIGEST_RE)
-            if not digest_ok:
-                cell_problems.append(f"digest is invalid ({digest_out})")
+        digest_out, digest_ok, digest_err = resolve_digest(image_out, image_ok, digest_raw)
+        if not digest_ok and digest_err:
+            cell_problems.append(digest_err)
 
         manifest = decode_manifest(manifest_b64)
         if manifest is None:
@@ -348,10 +418,13 @@ def main(argv: list[str]) -> int:
 
         print(f"cell={cell} pool={pool} image={image_out} digest={digest_out} engine_version={engine_out}")
 
+        masked_names: set[str] = set()
+
         # flow_store
         store_raw = manifest.get("flow_store", MISSING)
         store_fp: Any = None
-        left_out_entries: list[tuple[tuple[Any, ...], str, tuple[str, str, str]]] = []
+        left_out_entries: list[tuple[tuple[Any, ...], str, tuple[Any, ...]]] = []
+        left_out_keys: set[tuple[str, str]] = set()
         left_out_valid_container = False
         left_out_tag: str | None = None
 
@@ -409,9 +482,11 @@ def main(argv: list[str]) -> int:
                     if not isinstance(item, dict):
                         tag = type_tag(item)
                         cell_problems.append(f"flow_store.left_out[{idx}] is invalid ({tag})")
-                        left_out_entries.append(((1, idx, tag), f"  left_out {tag}", (tag, "", "")))
+                        left_out_entries.append(((1, idx, tag), f"  left_out {tag}", (1, tag)))
                         continue
-                    fid_disp, fid_raw, fid_ok = flow_id_display(item.get("flow_id", MISSING), public_ids)
+                    fid_disp, fid_raw, fid_ok = flow_id_display(
+                        item.get("flow_id", MISSING), public_ids, masked_names
+                    )
                     ver_out, ver_ok = strict_str(item.get("version", MISSING), VERSION_RE)
                     rsn_val = item.get("reason", MISSING)
                     rsn_out, rsn_ok = strict_code(rsn_val, KNOWN_LEFT_OUT_REASONS)
@@ -421,9 +496,11 @@ def main(argv: list[str]) -> int:
                         cell_problems.append(f"flow_store.left_out[{idx}].version is invalid ({ver_out})")
                     if not rsn_ok:
                         cell_problems.append(f"flow_store.left_out[{idx}].reason is invalid ({rsn_out})")
+                    if fid_ok and ver_ok:
+                        left_out_keys.add((fid_raw, ver_out))
                     line_txt = f"  left_out {fid_disp} {ver_out} reason={rsn_out}"
                     sort_k = (0, fid_disp, semver_key(ver_out, ver_ok), rsn_out)
-                    fp_item = (fid_raw, ver_out, rsn_val if isinstance(rsn_val, str) else rsn_out)
+                    fp_item = (0, fid_raw, ver_out, rsn_val if isinstance(rsn_val, str) else rsn_out)
                     left_out_entries.append((sort_k, line_txt, fp_item))
             else:
                 left_out_tag = type_tag(lo_raw)
@@ -437,6 +514,7 @@ def main(argv: list[str]) -> int:
         # flows
         flows_raw = manifest.get("flows", MISSING)
         flow_entries: list[tuple[tuple[Any, ...], str, tuple[Any, ...]]] = []
+        loaded_keys: set[tuple[str, str]] = set()
         flows_fp: Any = None
         if isinstance(flows_raw, list):
             if len(flows_raw) == 0:
@@ -445,9 +523,11 @@ def main(argv: list[str]) -> int:
                 if not isinstance(item, dict):
                     tag = type_tag(item)
                     cell_problems.append(f"flows[{idx}] is invalid ({tag})")
-                    flow_entries.append(((1, idx, tag), f"  flow {tag}", (tag,)))
+                    flow_entries.append(((1, idx, tag), f"  flow {tag}", (1, tag)))
                     continue
-                fid_disp, fid_raw, fid_ok = flow_id_display(item.get("flow_id", MISSING), public_ids)
+                fid_disp, fid_raw, fid_ok = flow_id_display(
+                    item.get("flow_id", MISSING), public_ids, masked_names
+                )
                 ver_out, ver_ok = strict_str(item.get("version", MISSING), VERSION_RE)
                 sha_out, sha_ok = strict_str(item.get("sha256", MISSING), SHA256_RE)
                 if not fid_ok:
@@ -456,21 +536,30 @@ def main(argv: list[str]) -> int:
                     cell_problems.append(f"flows[{idx}].version is invalid ({ver_out})")
                 if not sha_ok:
                     cell_problems.append(f"flows[{idx}].sha256 is invalid ({sha_out})")
+                if fid_ok and ver_ok:
+                    key = (fid_raw, ver_out)
+                    if key in loaded_keys:
+                        cell_problems.append(f"flows[{idx}] duplicates a loaded flow version")
+                    else:
+                        loaded_keys.add(key)
 
                 pools_raw = item.get("pools", MISSING)
                 if isinstance(pools_raw, list):
                     rendered_pools: list[str] = []
+                    raw_pools: list[str] = []
                     valid_pools: set[str] = set()
                     for pidx, p in enumerate(pools_raw):
-                        p_out, p_ok = strict_str(p, POOL_RE)
+                        p_out, p_ok = strict_code(p, KNOWN_POOLS)
                         if not p_ok:
                             cell_problems.append(f"flows[{idx}].pools[{pidx}] is invalid ({p_out})")
                         else:
                             valid_pools.add(p_out)
                         rendered_pools.append(p_out)
+                        raw_pools.append(p if isinstance(p, str) else p_out)
                     rendered_pools.sort()
+                    raw_pools.sort()
                     pools_txt = "[" + ",".join(rendered_pools) + "]"
-                    pools_fp: Any = tuple(rendered_pools)
+                    pools_fp: tuple[int, tuple[str, ...]] = (0, tuple(raw_pools))
                     if not rendered_pools:
                         cell_problems.append(f"flows[{idx}].pools is empty")
                     elif pool not in valid_pools:
@@ -479,14 +568,14 @@ def main(argv: list[str]) -> int:
                     p_tag = type_tag(pools_raw)
                     cell_problems.append(f"flows[{idx}].pools is invalid ({p_tag})")
                     pools_txt = p_tag
-                    pools_fp = p_tag
+                    pools_fp = (1, (p_tag,))
 
                 calls_raw = item.get("calls", MISSING)
                 if isinstance(calls_raw, dict):
                     rendered_calls_disp: list[tuple[str, str]] = []
                     rendered_calls_fp: list[tuple[str, str]] = []
                     for k, v in calls_raw.items():
-                        k_disp, k_raw, k_ok = flow_id_display(k, public_ids)
+                        k_disp, k_raw, k_ok = flow_id_display(k, public_ids, masked_names)
                         v_out, v_ok = strict_str(v, CALL_RANGE_RE)
                         if not k_ok:
                             cell_problems.append(f"flows[{idx}].calls key is invalid ({k_disp})")
@@ -497,20 +586,23 @@ def main(argv: list[str]) -> int:
                     rendered_calls_disp.sort()
                     rendered_calls_fp.sort()
                     calls_txt = "{" + ",".join(f"{k}:{v}" for k, v in rendered_calls_disp) + "}"
-                    calls_fp: Any = tuple(rendered_calls_fp)
+                    calls_fp: tuple[int, tuple[tuple[str, str], ...]] = (0, tuple(rendered_calls_fp))
                 else:
                     c_tag = type_tag(calls_raw)
                     cell_problems.append(f"flows[{idx}].calls is invalid ({c_tag})")
                     calls_txt = c_tag
-                    calls_fp = c_tag
+                    calls_fp = (1, ((c_tag, ""),))
 
                 line_txt = (
                     f"  flow {fid_disp} {ver_out} sha256={sha_out} "
                     f"pools={pools_txt} calls={calls_txt}"
                 )
                 sort_k = (0, fid_disp, semver_key(ver_out, ver_ok), sha_out)
-                fp = (fid_raw, ver_out, sha_out, pools_fp, calls_fp)
+                fp = (0, fid_raw, ver_out, sha_out, pools_fp, calls_fp)
                 flow_entries.append((sort_k, line_txt, fp))
+
+            if loaded_keys & left_out_keys:
+                cell_problems.append("a flow version appears in both flows and left_out")
 
             flow_entries.sort(key=lambda e: e[0])
             if flow_entries:
@@ -540,6 +632,9 @@ def main(argv: list[str]) -> int:
             else:
                 print(f"  left_out {left_out_tag}")
                 left_out_fp = left_out_tag
+
+        if len(masked_names) > 1:
+            print("  note: multiple distinct non-public flow ids were masked as <other> on this cell")
 
         if cell_problems:
             err(f"{cell}: {'; '.join(cell_problems)}", errors)
@@ -582,7 +677,7 @@ def main(argv: list[str]) -> int:
                 )
 
     print(
-        "note: output covers only what each cell's manifest reports "
+        "note: cells are read one after the other; output covers only what each cell's manifest reports "
         "(flows skipped before loading, such as needing a newer engine, are not listed in left_out)."
     )
 
