@@ -1191,6 +1191,7 @@ relay_desk_cid_before="$(dc ps -q flow-relay-desktop | head -n1)"
 : > "${CELL_CONTRACT_STORE_DIR}/.block-desktop"
 relay_probe() {
   local svc="$1" path="$2"
+  # shellcheck disable=SC2016 # expanded by the shell in the container
   dc exec -T "$svc" bash -c 'exec 3<>/dev/tcp/127.0.0.1/8080 && printf "GET %s HTTP/1.0\r\nHost: localhost\r\n\r\n" "$1" >&3 && head -n1 <&3' _ "$path" 2>/dev/null || true
 }
 h_before="$(relay_probe flow-relay-desktop /health)"

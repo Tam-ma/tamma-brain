@@ -2261,7 +2261,7 @@ PY
   echo "active" > "$stub/u/status.desktop-cell-1"; echo "active" > "$stub/u/status.desktop-cell-2"
 
   # P0: Pin exactly the three CI jobs that need GNU timeout to ubuntu-24.04.
-  for job_id in flow-store-env pool-move-script cell-pool-move-rehearsal; do
+  for job_id in flow-store-env pool-move-script cell-pool-move-rehearsal-part; do
     job_runs_on="$(awk -v j="$job_id" '
       $0 ~ "^  " j ":" { on=1; next }
       on && /^  [a-zA-Z0-9_-]+:/ { exit }
