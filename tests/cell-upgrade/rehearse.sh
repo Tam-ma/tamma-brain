@@ -1399,9 +1399,10 @@ st, _, act = d.request("POST", "/v1/workflows/active", {}, caps=driver.CAP_BY_RU
 if st != 200 or not any(r.get("run_id") == rid for r in (act.get("runs") or [])):
     raise SystemExit(f"3e: pre-move run {rid} not visible in /active after restore: HTTP {st} {act}")
 st2, _, cont = d.request("POST", "/v1/workflows/continue", {"run_id": rid}, caps=driver.CAP_BY_RUN_ID, retries=5)
-if st2 != 200 or not cont.get("run_token"):
-    raise SystemExit(f"3e: pre-move run {rid} not answerable via /continue after restore: HTTP {st2} {cont}")
-st3, _, can = d.request("POST", "/v1/workflows/cancel", {"run_token": cont["run_token"]}, caps=driver.CAP_BY_RUN_ID, retries=5)
+token = (cont.get("next") or {}).get("run_token")
+if st2 != 200 or not token:
+    raise SystemExit(f"3e: pre-move run {rid} not answerable via /continue after restore: HTTP {st2} {cont.get('code')} {cont.get('outcome')}")
+st3, _, can = d.request("POST", "/v1/workflows/cancel", {"run_token": token}, caps=driver.CAP_BY_RUN_ID, retries=5)
 if st3 != 200:
     raise SystemExit(f"3e: pre-move run {rid} cancel cleanup failed: HTTP {st3} {can}")
 print(f">>> [3e-unread-manifest] restore from printed step succeeded; pre-move run {rid[:12]} visible, answerable, and cleaned up")
