@@ -433,11 +433,12 @@ report_final_state() {
 NEXT_BY_STATE=0 SUMMARY_PRINTED=0 CLOSE_TRIED=0
 fail_stop() {
   LAST_NEXT_ACTION="$2"
-  # These say what went wrong; what to do next depends on how far the move came.
+  # The message says what went wrong; once a move has closed the pool, what to do next depends on how
+  # far it came. Only these name their own next step.
   case "$1" in
-    close_pool|stop_cells|verify_stopped|still_running|stop_inspect|db_sessions_active|backup|backup_space|backup_verify|db_drop|db_create|db_verify|restore_load \
-    |target_config|target_image_changed|update_env|write_move_file|start_cells|health_check|restore_flows_stale|write_pin|pre_reopen_health \
-    |reopen|post_reopen_health|finish_move) NEXT_BY_STATE=1 ;;
+    unclean_stop|unexpected_runs|legacy_move_file|older_move_file|move_file_unreadable|done_file_unreadable|other_pool_*|restore_flows_missing \
+    |preflight_restore_image_mismatch|post_move_*) ;;
+    *) NEXT_BY_STATE=1 ;;
   esac
   echo "::error title=Pool ${POOL} ${ACTION} failed ($1)::$2" >&2
   if [ "$CAN_GO_BACK" = "1" ] && try_go_back; then
@@ -492,30 +493,32 @@ confirm_pool_stopped() { inspect_pool_stopped; }
 # at all, the list they had when the pool closed is enough: they would have kept it without this move too.
 # FLOW_SEQ in the move file rises with every newer list that is seen, so a later attempt still knows it.
 old_cells_hold_current_list() {
-  local deadline=$(( SECONDS + GO_BACK_LIST_WAIT )) f1="" f2="" want="" s1="" s2=""
+  local deadline=$(( SECONDS + GO_BACK_LIST_WAIT )) f1="" f2="" want="" s1="" s2="" n=""
   if [ -z "${FLOW_CHANNEL:-}" ] || [[ ! "${FLOW_SEQ:-}" =~ ^[0-9]+$ ]]; then return 0; fi
   if [ -z "${DB_CID:-}" ]; then DB_CID="$(single_running_cid "$DB_SVC" || true)"; fi
   while :; do
     f1="$(read_cell_flows "$CELL1" || true)"; f2="$(read_cell_flows "$CELL2" || true)"
     want=""
     if fetch_flow_index "$FLOW_CHANNEL" "post" >/dev/null; then want="$(flow_index_seq || true)"; fi
-    if [ -n "$want" ] && [ "$want" -gt "$FLOW_SEQ" ]; then
-      FLOW_SEQ="$want"
-      write_move_file_raw || return 1
-    fi
-    if [ -n "$want" ] && [ "$want" -ge "$FLOW_SEQ" ]; then
-      if [ "$f1" = "${FLOW_CHANNEL} ${want}" ] && [ "$f2" = "${FLOW_CHANNEL} ${want}" ]; then return 0; fi
-    fi
+    s1="${f1#"${FLOW_CHANNEL} "}"; s2="${f2#"${FLOW_CHANNEL} "}"
+    for n in "$want" "$s1" "$s2"; do raise_flow_seq "$n" || return 1; done
+    if [ -n "$want" ] && [ "$want" -ge "$FLOW_SEQ" ] && [ "$f1" = "${FLOW_CHANNEL} ${want}" ] && [ "$f2" = "$f1" ]; then return 0; fi
     if [ "$SECONDS" -ge "$deadline" ]; then break; fi
     sleep 2
   done
-  s1="${f1#"${FLOW_CHANNEL} "}"; s2="${f2#"${FLOW_CHANNEL} "}"
-  if [ -z "$want" ] && [[ "$s1" =~ ^[0-9]+$ ]] && [[ "$s2" =~ ^[0-9]+$ ]] && [ "$s1" -ge "$FLOW_SEQ" ] && [ "$s2" -ge "$FLOW_SEQ" ]; then
-    echo "::warning title=Flow list not checked::The flow store could not be read; ${POOL} opens again with the list it had before the move (seq ${s1}/${s2})." >&2 || true
+  if [ -z "$want" ] && [ "$f1" = "$f2" ] && [ "$f1" = "${FLOW_CHANNEL} ${FLOW_SEQ}" ]; then
+    echo "::warning title=Flow list not checked::The flow store could not be read; ${POOL} opens again with the newest list this move has seen (seq ${FLOW_SEQ})." >&2 || true
     return 0
   fi
   echo "The old ${POOL} cells do not hold the current flow list (${CELL1}: ${f1:-unreadable}, ${CELL2}: ${f2:-unreadable}, store: ${want:-unreadable}, needed: ${FLOW_SEQ}); not opening." >&2 || true
   return 1
+}
+
+# Keeps the highest list number this move has seen, from the store or from a cell.
+raise_flow_seq() {
+  if [[ ! "$1" =~ ^[0-9]+$ ]] || [[ ! "${FLOW_SEQ:-}" =~ ^[0-9]+$ ]] || [ "$1" -le "$FLOW_SEQ" ]; then return 0; fi
+  FLOW_SEQ="$1"
+  if [ -f "$MOVE_FILE" ]; then write_move_file_raw || return 1; fi
 }
 
 go_back() {
@@ -597,12 +600,15 @@ report_stuck_runs() {
 check_unexpected_runs() {
   nb_v="unknown" db_v="unknown" unexp_out="" unexp_reason="" nb_defs="" db_defs="" unexp_rc=0
   if [ -f "$UNEXPECTED_RUNS_SCRIPT" ]; then
-    unexp_err="${STATE_DIR}/.unexp-err.$$"; : > "$unexp_err"
+    unexp_err="${STATE_DIR}/.unexp-err.$$"; : > "$unexp_err"; : > "${unexp_err}.seq"
+    export FLOW_SEQ_OUT="${unexp_err}.seq"
     if [ -n "${COMPOSE_PROJECT:-}" ]; then unexp_out="$(run_bounded "$((CMD_TIMEOUT * 2))" env COMPOSE_PROJECT_NAME="$COMPOSE_PROJECT" bash "$UNEXPECTED_RUNS_SCRIPT" "$COMPOSE_FILE" "$POOL" 2>"$unexp_err")" || unexp_rc=$?
     else unexp_out="$(run_bounded "$((CMD_TIMEOUT * 2))" bash "$UNEXPECTED_RUNS_SCRIPT" "$COMPOSE_FILE" "$POOL" 2>"$unexp_err")" || unexp_rc=$?; fi
     cat "$unexp_err" >> "$DETAIL_LOG" 2>/dev/null || true
     unexp_reason="$(grep -m1 -E '^unexpected runs reason: (relay|database|flow list missing|flow list unreadable|runs query)$' "$unexp_err" || true)"
-    rm -f "$unexp_err"
+    # The list it read counts as seen, too.
+    raise_flow_seq "$(head -c 20 "${unexp_err}.seq" 2>/dev/null || true)" || fail_stop "write_move_file" "Could not write the pool move file on disk."
+    rm -f "$unexp_err" "${unexp_err}.seq"
     nb_v="$(sed -nE "s/^unexpected runs \(non-brain\): ${POOL} (none|some|unknown)$/\1/p" <<<"$unexp_out" | head -n1)"; [ -n "$nb_v" ] || nb_v="unknown"
     db_v="$(sed -nE "s/^unexpected runs \(disabled-brain\): ${POOL} (none|some|unknown)$/\1/p" <<<"$unexp_out" | head -n1)"; [ -n "$db_v" ] || db_v="unknown"
     nb_defs="$(sed -nE "s/^unexpected runs \(non-brain\) definitions: ${POOL} ([a-z0-9._,<>-]+)$/\1/p" <<<"$unexp_out" | head -n1)"
@@ -1651,7 +1657,7 @@ fail_post_move_flows_changed() {
   snap_seq="$(run_bounded "$CMD_TIMEOUT" python3 -c 'import json,sys; print(json.load(open(sys.argv[1],encoding="utf-8"))["seq"])' "$1" 2>/dev/null || true)"
   now_seq="$(flow_index_seq || true)"
   if [ -z "$snap_seq" ] || [ "$snap_seq" != "$now_seq" ]; then
-    NEXT_STEP="Next step: publish a flow list with a higher number and the same flows switched on as before the move (list ${snap_seq:-unknown}), then ${NEXT_STEP#Next step: }"
+    NEXT_STEP="Next step: publish a flow list with a higher number that has the same active versions, files and switched-on flows as list ${snap_seq:-unknown}, then ${NEXT_STEP#Next step: }"
   fi
   fail_post_move "post_move_flows_changed" "Loaded flows on ${POOL} after ${MOVE_ACTION} differ from the pre-move snapshot ($2)."
 }
@@ -1748,8 +1754,10 @@ a_s = ",".join(added) if added else "none"
 c_s = ",".join(changed) if changed else "none"
 m_s = ",".join(missing) if missing else "none"
 e_s = ",".join(newly_en) if newly_en else "none"
+off = [clean(fid) for fid, was_en in sorted(pre_en.items()) if was_en and not idx_enabled.get(fid, False)]
+o_s = ",".join(off) if off else "none"
 d_s = ",".join(disabled_added) if disabled_added else "none"
-print(f"Post-move loaded flows ({action}): {len(l1)} loaded, added={a_s} changed={c_s} missing={m_s} newly_enabled={e_s} disabled_added={d_s}")
+print(f"Post-move loaded flows ({action}): {len(l1)} loaded, added={a_s} changed={c_s} missing={m_s} newly_enabled={e_s} disabled_added={d_s} switched_off={o_s}")
 if added or changed or missing or newly_en:
     sys.exit(10)
 ' 2>>"$DETAIL_LOG")" || rc=$?
@@ -1796,13 +1804,16 @@ verify_post_move_flows() {
       if [ -n "$behind" ] && [ "$SECONDS" -ge "$deadline" ]; then fail_post_move_flows_behind "$behind"; fi
       fail_post_move_index_unreadable
     fi
+    seq="$(flow_index_seq || true)"
+    raise_flow_seq "$seq" || fail_stop "write_move_file" "Could not write the pool move file on disk."
     rc=0
     compare_post_move_flows "$snap_file" "$m1_raw" "$m2_raw" "$eff_ch" || rc=$?
     out="$POST_FLOWS_OUT"
     if [ "$rc" -eq 0 ]; then
-      seq="$(flow_index_seq || true)"
       if [ -z "$seq" ] || [ "$h1" != "${eff_ch} ${seq}" ] || [ "$h2" != "${eff_ch} ${seq}" ]; then
         rc=13; out="cell-1 health=${h1:-unreadable}, cell-2 health=${h2:-unreadable}, current list seq=${seq:-unreadable}"
+      elif [ "$seq" -lt "${FLOW_SEQ:-0}" ]; then
+        rc=13; out="the store has list ${seq}, but list ${FLOW_SEQ} was seen before"
       fi
     fi
     if [ -n "$out" ]; then echo ">>> [${POOL}] ${out}"; fi
@@ -1810,13 +1821,13 @@ verify_post_move_flows() {
     behind="$out"
     if [ $((deadline - SECONDS)) -le "$MANIFEST_RETRY_INTERVAL" ]; then fail_post_move_flows_behind "$behind"; fi
     # The cells' short health answer shows when they have the list; only then the long manifests again.
-    seq="$(flow_index_seq || true)"
+    seq="${FLOW_SEQ:-${seq:-0}}"
     while :; do
       sleep "$MANIFEST_RETRY_INTERVAL"
       if [ $((deadline - SECONDS)) -le "$MANIFEST_RETRY_INTERVAL" ]; then fail_post_move_flows_behind "$behind"; fi
       h1="$(within_deadline "$deadline" read_cell_flows "$CELL1" || true)"
       h2="$(within_deadline "$deadline" read_cell_flows "$CELL2" || true)"
-      if [ -n "$h1" ] && [ "$h1" = "$h2" ] && [[ "${h1##* }" =~ ^[0-9]+$ ]] && [ "${h1##* }" -ge "${seq:-0}" ]; then break; fi
+      if [ -n "$h1" ] && [ "$h1" = "$h2" ] && [[ "${h1##* }" =~ ^[0-9]+$ ]] && [ "${h1##* }" -ge "$seq" ]; then break; fi
     done
   done
   VERIFIED_LIST="${eff_ch} ${seq}"

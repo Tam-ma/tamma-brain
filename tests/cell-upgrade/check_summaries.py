@@ -31,6 +31,15 @@ CASES: dict[str, tuple[str, str, str]] = {
     "5_blocked_store": ("part1", "restore_flows_stale", "closed"),
     "other_unfinished": ("part2", "other_pool_unfinished", "yes"),
     "other_closed": ("part3", "preflight_gateway", "yes"),
+    "db_unfinished": ("part1", "db_unfinished", "yes"),
+    "low_disk": ("part1", "preflight_disk", "yes"),
+    "5_after_low_disk": ("part1", "restore_no_unfinished_move", "yes"),
+    "5_after_new_runs": ("part2", "restore_no_unfinished_move", "yes"),
+    "stopped_cell": ("part3", "preflight_old_image", "yes"),
+    "unexpected_desktop": ("part3", "unexpected_runs", "yes"),
+    "unexpected_saas": ("part3", "unexpected_runs", "yes"),
+    "prior_engine": ("part3", "downgrade_engine_refused", "yes"),
+    "stale_retry": ("part3", "retry_refused", "yes"),
     "start_list": ("part1", "newly_startable_flows", "yes"),
 }
 SECTIONS = (

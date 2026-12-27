@@ -210,6 +210,11 @@ run_case "some of (b): switched-off child under enabled parent" 1 none some "" "
 run_case "both (a) and (b)" 1 some some "" "triage-item-cycle" "research" \
   STUB_KV="$GOOD_INDEX" STUB_RUNS="D|triage-item-cycle\nD|research\nEND|OK\n"
 
+# 6b. A caller can ask for the number of the list that was read.
+env PATH="$stub/bin:$PATH" STUB_DIR="$stub" STUB_KV="$GOOD_INDEX" STUB_RUNS="END|OK\n" FLOW_SEQ_OUT="$stub/seq" \
+  bash "$script" "$stub/docker-compose.cells.yml" desktop >/dev/null 2>&1 || true
+[[ "$(cat "$stub/seq" 2>/dev/null)" =~ ^[0-9]+$ ]] || fail "the list number was not written for the caller"
+
 # 7. Unreadable database / runs query cases -> unknown + exact fixed-word reason on stderr.
 run_case "unreadable DB (runs query docker exec fails)" 1 unknown unknown "runs query" "" "" \
   STUB_KV="$GOOD_INDEX" STUB_RUNS="fail"

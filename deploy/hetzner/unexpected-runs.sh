@@ -317,6 +317,10 @@ try:
         brain_flows.add(fid)
         if not enabled:
             disabled_flows.add(fid)
+    # A pool move asks for the number of the list that was read here.
+    if os.environ.get("FLOW_SEQ_OUT") and type(doc.get("seq")) is int:
+        with open(os.environ["FLOW_SEQ_OUT"], "w", encoding="ascii") as fh:
+            fh.write(str(doc["seq"]))
 except Exception:
     print("unknown|unknown|flow list unreadable||")
     sys.exit(0)

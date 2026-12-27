@@ -60,7 +60,7 @@ on:
           - desktop
           - saas
       pool_upgrade_image_tag:
-        description: "Pinned tamma-elsa tag (sha-<commit> or semver) for upgrade or reset_empty (leave empty for restore)"
+        description: "Approved tamma-elsa tag (sha-<commit>, listed in deploy/hetzner/paused-runs.sh) for upgrade or reset_empty (leave empty for restore)"
         required: false
         default: ""
         type: string

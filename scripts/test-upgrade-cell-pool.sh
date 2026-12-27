@@ -400,6 +400,7 @@ if [ "$nb" = "some" ] && [ -n "${STUB_UNEXP_NB_DEFS:-}" ]; then echo "unexpected
 echo "unexpected runs (disabled-brain): $2 ${db}"
 if [ "$db" = "some" ] && [ -n "${STUB_UNEXP_DB_DEFS:-}" ]; then echo "unexpected runs (disabled-brain) definitions: $2 ${STUB_UNEXP_DB_DEFS}"; fi
 if [ -n "${STUB_UNEXP_EXTRA:-}" ]; then echo "$STUB_UNEXP_EXTRA"; fi
+if [ -n "${STUB_UNEXP_SEQ:-}" ] && [ -f "$(dirname "$1")/state/move-$2.env" ]; then echo "$STUB_UNEXP_SEQ" > "$FLOW_SEQ_OUT"; fi
 if [ -n "${STUB_UNEXP_RC:-}" ]; then exit "$STUB_UNEXP_RC"; fi
 [ "$nb" = "none" ] && [ "$db" = "none" ] && exit 0
 exit 1
@@ -770,7 +771,7 @@ case "$cmd" in
             fi
             # With STUB_POST_INDEX_SLOW every answer after the first takes longer than the time that is left.
             if [ "${STUB_POST_INDEX_SLOW:-0}" = "1" ]; then
-              if [ -f "$STUB_DIR/post_index_read" ]; then sleep 9; fi
+              if [ -f "$STUB_DIR/post_index_read" ]; then : > "$STUB_DIR/post_index_slow"; sleep 9; fi
               : > "$STUB_DIR/post_index_read"
             fi
             printf '%s\n' "$STUB_POST_INDEX_JSON"; exit 0
@@ -2337,7 +2338,7 @@ PY
       fail "P3 (${p3_case}): upgrade to OLD_IMAGE was not refused before stop! rc=$rc out=$out_p3"
     fi
     if [ "$p3_case" = "after_one_registered" ]; then
-      if grep -qi 'restore' <<<"$out_p3"; then fail "P3 (${p3_case}): message named restore even though reopening already started: $out_p3"; fi
+      if grep -q 'pool_upgrade_action=restore\|[Rr]un restore\|[Uu]se restore' <<<"$out_p3" || ! grep -q '^- Next step: .*pool_upgrade_action=upgrade' <<<"$out_p3"; then fail "P3 (${p3_case}): message named restore even though reopening already started: $out_p3"; fi
     else
       if ! grep -q "restore" <<<"$out_p3"; then fail "P3 (${p3_case}): message omitted restore where restore is allowed: $out_p3"; fi
     fi
@@ -2353,7 +2354,8 @@ PY
   sed -i.bak 's/^PHASE=.*/PHASE=fix_forward/' "$stub/u/state/move-desktop.env" && rm -f "$stub/u/state/move-desktop.env.bak"
   : > "$stub/u/log"
   rc=0; out_p3ff="$(run_u op-p3-ff upgrade TARGET_IMAGE="ghcr.io/tam-ma/tamma-elsa:sha-c9dc5e4" 2>&1)" || rc=$?
-  if [ "$rc" -eq 0 ] || ! grep -q "upgrade_to_old_image" <<<"$out_p3ff" || grep -q '^compose stop ' "$stub/u/log" || grep -qi 'restore' <<<"$out_p3ff"; then
+  if [ "$rc" -eq 0 ] || ! grep -q "upgrade_to_old_image" <<<"$out_p3ff" || grep -q '^compose stop ' "$stub/u/log" \
+     || grep -q 'pool_upgrade_action=restore\|[Rr]un restore\|[Uu]se restore' <<<"$out_p3ff" || ! grep -q '^- Next step: .*pool_upgrade_action=upgrade' <<<"$out_p3ff"; then
     fail "P3 (fix_forward): wrong refusal or named restore! rc=$rc out=$out_p3ff"
   fi
   rm -f "$stub/u/state/move-desktop.env" "$stub/u/running_img."*
@@ -4254,7 +4256,7 @@ STUB
   rm -f "$stub/u/mf_http.count" "$stub/u/mf_trace" "$stub/u/mf_fail.count"
   echo "PASS group: Manifest retries (M-retry-1..9)"
 
-  # F1-F18: the cells must hold the list the store has now; the printed next step fits the phase and works.
+  # F1-F22: the cells must hold the list the store has now; the printed next step fits the phase and works.
   f_reset() {
     rm -f "$stub/u/state/move-desktop.env" "$stub/u/state/done-desktop.env" "$stub/u/state/pin-desktop.env" "$stub/u/state/flows-desktop-"* \
       "$stub/u/mf_fail.count" "$stub/u/mf_behind.count" "$stub/u/cell_state."* "$stub/u/running_img."*
@@ -4282,9 +4284,9 @@ print(json.dumps({"schema":"tamma.signed-flow-index.v1","payload":base64.urlsafe
   out_f1b="$(run_u op-f1b upgrade TARGET_IMAGE="$F_NEW" STUB_FLOW_SEQ=6 STUB_POST_INDEX_JSON="$f_idx6" 2>&1)" || fail "F1 (repeat with the current list) failed: $out_f1b"
   grep -q '^POOL_MOVE_DONE action=upgrade pool=desktop tag=sha-e290001$' <<<"$out_f1b" || fail "F1 repeat missing POOL_MOVE_DONE: $out_f1b"
   #     Time that runs out while the store is read again does not hide that the cells are behind.
-  f_reset; rm -f "$stub/u/post_index_read"
-  rc=0; out_f1c="$(run_u op-f1c upgrade TARGET_IMAGE="$F_NEW" MANIFEST_TIMEOUT=6 STUB_POST_INDEX_JSON="$f_idx6" STUB_POST_INDEX_SLOW=1 2>&1)" || rc=$?
-  if [ "$rc" -eq 0 ] || ! grep -q "post_move_flows_behind" <<<"$out_f1c" || grep -q "post_move_index_unreadable" <<<"$out_f1c" || ! f_closed; then
+  f_reset; rm -f "$stub/u/post_index_read" "$stub/u/post_index_slow"
+  rc=0; out_f1c="$(run_u op-f1c upgrade TARGET_IMAGE="$F_NEW" MANIFEST_TIMEOUT=6 STUB_FLOW_SEQ=6 STUB_MANIFEST_BEHIND_N=1 STUB_POST_INDEX_JSON="$f_idx6" STUB_POST_INDEX_SLOW=1 2>&1)" || rc=$?
+  if [ "$rc" -eq 0 ] || ! grep -q "post_move_flows_behind" <<<"$out_f1c" || grep -q "post_move_index_unreadable" <<<"$out_f1c" || ! f_closed || [ ! -f "$stub/u/post_index_slow" ]; then
     fail "F1 (time runs out in the second round): expected post_move_flows_behind with pool closed! rc=$rc out=$out_f1c"
   fi
   # F18: a flow switched on during the move: correct the list first, then the printed restore finishes.
@@ -4298,11 +4300,44 @@ print(json.dumps({"schema":"tamma.signed-flow-index.v1","payload":base64.urlsafe
   f18_post="$(printf '{"manifest_version":1,"flow_store":{"channel":"production","seq":6},"flows":[{"flow_id":"hold-notes","version":"1.0.0","pools":["desktop"],"sha256":"%s"},{"flow_id":"local-notes","version":"1.0.0","pools":["desktop"],"sha256":"%s"}]}' "$(printf 'a%.0s' {1..64})" "$(printf 'b%.0s' {1..64})")"
   rc=0; out_f18="$(run_u op-f18 upgrade TARGET_IMAGE="$F_NEW" STUB_POST_INDEX_JSON="$f18_idx" STUB_POST_MANIFEST_JSON="$f18_post" 2>&1)" || rc=$?
   if [ "$rc" -eq 0 ] || ! grep -q "post_move_flows_changed" <<<"$out_f18" || ! f_closed \
-     || ! grep -q '^- Next step: publish a flow list with a higher number .*(list 5), then .*pool_upgrade_action=restore, .*pool_upgrade_restore_move_id=op-f18$' <<<"$out_f18"; then
+     || ! grep -q '^- Next step: publish a flow list with a higher number .*as list 5, then .*pool_upgrade_action=restore, .*pool_upgrade_restore_move_id=op-f18$' <<<"$out_f18"; then
     fail "F18 (flow switched on during the move): expected the corrected list and the restore as next step! rc=$rc out=$out_f18"
   fi
   out_f18b="$(run_u op-f18b restore RESTORE_MOVE_ID=op-f18 STUB_FLOW_SEQ=7 2>&1)" || fail "F18 (printed step) failed: $out_f18b"
   grep -q '^POOL_MOVE_DONE action=restore ' <<<"$out_f18b" || fail "F18 printed step missing POOL_MOVE_DONE: $out_f18b"
+  # F19: once a move has closed the pool, any later failure names the dispatch its state allows.
+  f_reset
+  rc=0; run_u op-f19 upgrade TARGET_IMAGE="$F_NEW" STUB_MANIFEST_FAIL_N=99 >/dev/null 2>&1 || rc=$?
+  { [ "$rc" -ne 0 ] && grep -q '^CELLS_STARTED=yes$' "$stub/u/state/move-desktop.env"; } || fail "F19 setup: expected new cells started"
+  rm -f "$stub/u/mf_fail.count"
+  rc=0; out_f19="$(run_u op-f19b upgrade TARGET_IMAGE="$F_NEW" PULL_TARGET=1 STUB_REGISTRY_DOWN=1 2>&1)" || rc=$?
+  if [ "$rc" -eq 0 ] || ! grep -q "(pull_image)" <<<"$out_f19" || ! grep -q '^- Next step: .*pool_upgrade_action=restore, .*pool_upgrade_restore_move_id=op-f19$' <<<"$out_f19"; then
+    fail "F19 (image not pulled while closed): expected the restore as next step! rc=$rc out=$out_f19"
+  fi
+  out_f19c="$(run_u op-f19c restore RESTORE_MOVE_ID=op-f19 2>&1)" || fail "F19 (printed step) failed: $out_f19c"
+  # F20: which list numbers let the old cells open again; every number seen counts (cell 1, cell 2, store, wanted).
+  f20="$(bash -c '
+    eval "$(sed -n "/^old_cells_hold_current_list()/,/^}/p;/^raise_flow_seq()/,/^}/p" "$1")"
+    GO_BACK_LIST_WAIT=0 FLOW_CHANNEL=production DB_CID=x POOL=desktop CELL1=c1 CELL2=c2 MOVE_FILE=/nonexistent
+    read_cell_flows() { if [ "$1" = c1 ]; then echo "production $C1"; else echo "production $C2"; fi; }
+    fetch_flow_index() { [ "$STORE" != none ]; }
+    flow_index_seq() { echo "$STORE"; }
+    for t in "5 5 none" "6 6 none" "6 5 none" "5 5 6" "6 6 6" "6 6 5"; do
+      read -r C1 C2 STORE <<<"$t"; FLOW_SEQ=5
+      if old_cells_hold_current_list 2>/dev/null; then echo "$t open"; else echo "$t closed $FLOW_SEQ"; fi
+    done' _ "$upgrade" 2>&1)"
+  [ "$f20" = "$(printf '5 5 none open\n6 6 none open\n6 5 none closed 6\n5 5 6 closed 6\n6 6 6 open\n6 6 5 closed 6')" ] || fail "F20 (list numbers): got: $f20"
+  # F21: a newer list that only the check of the unfinished runs has read counts as well.
+  f_reset
+  rc=0; out_f21="$(run_u op-f21 upgrade TARGET_IMAGE="$F_NEW" STUB_UNEXP_LATE=1 STUB_UNEXP_NB=some STUB_UNEXP_SEQ=6 STUB_POST_INDEX_FAIL=1 GO_BACK_LIST_WAIT=1 2>&1)" || rc=$?
+  if [ "$rc" -eq 0 ] || ! grep -q "needed: 6); not opening" <<<"$out_f21" || ! f_closed; then
+    fail "F21 (list seen by the check of unfinished runs): expected the pool to stay closed! rc=$rc out=$out_f21"
+  fi
+  # F22: a store that answers with an older list than one seen before does not open the pool.
+  rc=0; out_f22="$(run_u op-f22 upgrade TARGET_IMAGE="$F_NEW" 2>&1)" || rc=$?
+  if [ "$rc" -eq 0 ] || ! grep -q "post_move_flows_behind" <<<"$out_f22" || ! grep -q "list 6 was seen before" <<<"$out_f22" || ! f_closed; then
+    fail "F22 (store went back to an older list): expected post_move_flows_behind with pool closed! rc=$rc out=$out_f22"
+  fi
   # F2: a cell that takes the current list over within the time does not stop the move.
   f_reset
   out_f2="$(run_u op-f2 upgrade TARGET_IMAGE="$F_NEW" MANIFEST_TIMEOUT=12 STUB_MANIFEST_BEHIND_N=1 2>&1)" || fail "F2 (list taken over in time) failed: $out_f2"
@@ -4472,7 +4507,7 @@ print(json.dumps({"schema":"tamma.signed-flow-index.v1","payload":base64.urlsafe
   fi
   # F17: a repeated comparison keeps the first one's limit; further compose files are refused in production only.
   f17="$(bash -c '
-    eval "$(sed -n "/^within_deadline()/,/^}/p;/^verify_post_move_flows()/,/^}/p;/^refuse_extra_compose_files()/,/^}/p" "$1")"
+    eval "$(sed -n "/^within_deadline()/,/^}/p;/^verify_post_move_flows()/,/^}/p;/^raise_flow_seq()/,/^}/p;/^refuse_extra_compose_files()/,/^}/p" "$1")"
     CMD_TIMEOUT=30 MANIFEST_TIMEOUT=50 MANIFEST_RETRY_INTERVAL=1 MOVE_ACTION=upgrade PHASE="" POOL=desktop MOVE_ID=m CELL1=a CELL2=b FLOW_CHANNEL=production LIST_END="" POST_FLOWS_OUT="" STATE_DIR="$2"
     : > "$2/flows-desktop-m.json"
     read_cell_flows() { echo "production 5"; }; fetch_flow_index() { :; }; flow_index_seq() { echo 5; }; compare_post_move_flows() { :; }
@@ -4485,7 +4520,7 @@ print(json.dumps({"schema":"tamma.signed-flow-index.v1","payload":base64.urlsafe
   rm -f "$stub/u/state/f17.ends" "$stub/u/state/flows-desktop-m.json"
   [ "$f17" = "$(printf '1\nrehearsal-ok\nproduction-refused')" ] || fail "F17: got: $f17"
   rm -f "$stub/u/mf_fail.count" "$stub/u/mf_behind.count" "$stub/u/f10.out" "$stub/u/f16.keep" "$stub/u/post_index_read" "$stub/u/state/move-desktop.env"
-  echo "PASS group: current list and next steps (F1-F18)"
+  echo "PASS group: current list and next steps (F1-F22)"
   rm -f "$stub/u/state/flows-desktop-"* "$stub/u/state/elsa-desktop-"*
 
   rm -f "$stub/u/state/move-desktop.env" "$stub/u/state/done-desktop.env" "$stub/u/state/pin-desktop.env" "$stub/u/cell_state."* "$stub/u/running_img."*

@@ -956,6 +956,7 @@ kill_cell_unclean() {
 
 # Captures a pool's full observable state (containers & image IDs, .env, pin/move/done state files, gateway registrations,
 # and DB table row counts + content digest) so refusal checks prove nothing changed.
+# claims=outline (only while the database is half loaded): its id and its number of tables, not the rows.
 # claims=stored (only where the cells themselves were restarted): the claims digest leaves out the
 # lock counter and its time. The lock counter goes to <out>.locks, because a starting cell
 # takes the lock of runs it looks at, and that counts up.
@@ -985,6 +986,9 @@ snapshot_pool_state() {
     printf 'header = "Authorization: Bearer %s"\n' "$ADMIN_TOK" | curl -fsS -K - "${GATEWAY_URL}/v1/admin/cells" \
       | python3 -c 'import json,sys; keep=("cell_id","pool","status","base_url","region","weight","max_tenants"); [print(json.dumps({k: c.get(k) for k in keep})) for c in sorted(json.load(sys.stdin)["cells"], key=lambda c: c["cell_id"]) if c["pool"]==sys.argv[1]]' "$pool"
     echo "=== DB ==="
+    if [ "$claims" = "outline" ]; then
+      run_rehearsal_psql "$db_svc" -t -A <<<"SELECT (SELECT oid FROM pg_database WHERE datname = current_database()) || '|' || (SELECT COUNT(*) FROM pg_class);"
+    else
     run_rehearsal_psql "$db_svc" -t -A -v claim_row="$claim_row" <<'SQL'
 SELECT k || '|' || cnt || '|' || dig FROM (
   SELECT 1 AS ord, 'wi' AS k, COUNT(*) AS cnt,
@@ -1008,6 +1012,7 @@ SELECT k || '|' || cnt || '|' || dig FROM (
   FROM "Elsa"."WorkflowExecutionLogRecords"
 ) s ORDER BY ord;
 SQL
+    fi
   } > "$out"
 }
 
@@ -1041,6 +1046,21 @@ assert_claim_locks_only_rose() {
     REFUSAL_FAILURES=$((REFUSAL_FAILURES + 1))
     LAST_STATE_UNCHANGED=no
   fi
+}
+
+# One refused move: the exact code, and the pool as it was. Prints nothing of its own; the output is in REFUSED_OUT.
+# refused <case> <code> <pool> <claims> <run_wrapper arguments...>
+REFUSED_OUT=""
+refused() {
+  local case_id="$1" code="$2" pool="$3" claims="$4" rc=0; shift 4
+  snapshot_pool_state "$pool" "${WORK_DIR}/ref-${case_id}.before" "$claims"
+  REFUSED_OUT="$(run_wrapper "$@" 2>&1)" || rc=$?
+  if [ "$rc" -eq 0 ] || ! grep -qF "(${code})" <<<"$REFUSED_OUT"; then
+    echo "::error::refusal ${case_id}: expected (${code}), got rc=${rc}" >&2; tail -n 30 <<<"$REFUSED_OUT" >&2; exit 1
+  fi
+  snapshot_pool_state "$pool" "${WORK_DIR}/ref-${case_id}.after" "$claims"
+  assert_pool_state_unchanged "refusal ${case_id}" "${WORK_DIR}/ref-${case_id}.before" "${WORK_DIR}/ref-${case_id}.after"
+  record_refusal "$case_id" "$code"
 }
 
 assert_pool_state_unchanged() {
@@ -1254,10 +1274,7 @@ kill_pg_at "between_drop_and_create" "$OP_REST" restore "" RESTORE_MOVE_ID="$OP_
 section_done "3a. restore kill #1 between_drop_and_create (named move_id=${OP_PRE_REST}): PGID & lock gone, SaaS OK"
 
 kill_pg_at "during_load" "$OP_REST" restore "" RESTORE_MOVE_ID="$OP_PRE_REST"
-rc=0; bad_upg="$(run_wrapper "rehearsal-upg-mid-restore" upgrade "$NEW_TAG" 0 2>&1)" || rc=$?
-if [ "$rc" -eq 0 ] || ! grep -q "db_unfinished" <<<"$bad_upg"; then
-  echo "::error::upgrade was allowed after interrupted pg_restore!" >&2; exit 1
-fi
+refused db_unfinished db_unfinished desktop outline "rehearsal-upg-mid-restore" upgrade "$NEW_TAG" 0
 section_done "3b. restore kill #2 during_load: PGID & lock gone, upgrade refused, SaaS OK"
 
 kill_pg_at "after_one_started" "$OP_REST" restore "" RESTORE_MOVE_ID="$OP_PRE_REST"
@@ -1361,12 +1378,8 @@ fi
 snapshot_pool_state desktop "${WORK_DIR}/ref-5-fin.after"
 assert_pool_state_unchanged "refusal-5 (restore after pool opened)" "${WORK_DIR}/ref-5-fin.before" "${WORK_DIR}/ref-5-fin.after"
 record_refusal "5_post_open" "restore_no_unfinished_move"
-rc=0; run_wrapper "rehearsal-preflight-fail" upgrade "$NEW_TAG" 0 MIN_FREE_MIB=999999999 >/dev/null 2>&1 || rc=$?
-[ "$rc" -ne 0 ] || { echo "::error::preflight low-disk upgrade unexpectedly succeeded!" >&2; exit 1; }
-rc=0; pf_rest="$(RESTORE_MOVE_ID="$OP_PRE_REST" run_wrapper "rehearsal-rest-after-pf" restore "" 0 2>&1)" || rc=$?
-if [ "$rc" -eq 0 ] || ! grep -q "restore_no_unfinished_move" <<<"$pf_rest"; then
-  echo "::error::restore after preflight failure was not refused!" >&2; exit 1
-fi
+refused low_disk preflight_disk desktop full "rehearsal-preflight-fail" upgrade "$NEW_TAG" 0 MIN_FREE_MIB=999999999
+RESTORE_MOVE_ID="$OP_PRE_REST" refused 5_after_low_disk restore_no_unfinished_move desktop full "rehearsal-rest-after-pf" restore "" 0
 section_done "3d. restore finished on real backup (${OLD_TAG}), saved runs advanced, finished & preflight-fail restores refused"
 
 # 3e. Real-cell unreadable post-move manifest: block ONLY /internal/brain/v1/manifest on desktop-cell-1
@@ -1796,10 +1809,7 @@ sample_db_conns desktop "on-${NEW_TAG}-after-cancel-wide"
 echo ">>> [db-conns] PEAK client_connections desktop=${DB_PEAK_DESKTOP} saas=${DB_PEAK_SAAS}"
 
 # Addition 3: after runs started/advanced on target following reopening, restore MUST be refused!
-rc=0; post_reop_rest="$(RESTORE_MOVE_ID="$OP_UPG" run_wrapper "rehearsal-rest-post-reopen" restore "" 0 2>&1)" || rc=$?
-if [ "$rc" -eq 0 ] || ! grep -q "restore_no_unfinished_move" <<<"$post_reop_rest"; then
-  echo "::error::restore after post-reopen ${NEW_TAG} runs was not refused!" >&2; exit 1
-fi
+RESTORE_MOVE_ID="$OP_UPG" refused 5_after_new_runs restore_no_unfinished_move desktop full "rehearsal-rest-post-reopen" restore "" 0
 echo ">>> [after-move] restore after post-reopen ${NEW_TAG} runs refused (restore_no_unfinished_move)"
 
 # Point 8: prove finished_run read actually hits the upgraded 7b9904a cell (not Redis alone!),
@@ -2133,10 +2143,8 @@ record_refusal "other_closed" "preflight_gateway"
 
 # Point 4: fresh move with a stopped cell MUST be refused at preflight before closing anything.
 dc stop -t 10 desktop-cell-1 >/dev/null
-rc=0; fresh_stop_out="$(run_wrapper "rehearsal-fresh-stopped" upgrade "$NEW_TAG" 0 2>&1)" || rc=$?
-if [ "$rc" -eq 0 ] || ! grep -q "preflight_old_image" <<<"$fresh_stop_out" || [ -f "${STATE_DIR}/move-desktop.env" ]; then
-  echo "::error::fresh move with stopped cell was not refused at preflight" >&2; exit 1
-fi
+refused stopped_cell preflight_old_image desktop stored "rehearsal-fresh-stopped" upgrade "$NEW_TAG" 0
+[ ! -f "${STATE_DIR}/move-desktop.env" ] || { echo "::error::refused fresh move left a move file" >&2; exit 1; }
 dc up -d --wait --wait-timeout 120 desktop-cell-1 >/dev/null
 # Resumed move with an uncleanly stopped cell proceeds when ACCEPT_UNCLEAN_STOP=1.
 # (The go-back path on unclean_stop runs in 3e for OLD -> NEW.)
@@ -2169,8 +2177,9 @@ CREATE TEMP TABLE _tpl AS SELECT * FROM "Elsa"."WorkflowInstances" WHERE "Status
 UPDATE _tpl SET "Id" = 'drill-nonbrain-1', "DefinitionId" = 'create-issues', "Status" = 'Running', "SubStatus" = 'Suspended', "ParentWorkflowInstanceId" = NULL;
 INSERT INTO "Elsa"."WorkflowInstances" SELECT * FROM _tpl;
 SQL
-rc=0; unexp_a="$(run_wrapper "rehearsal-unexp-a" upgrade "$NEW_TAG" 0 2>&1)" || rc=$?
-if [ "$rc" -eq 0 ] || ! grep -q '^unexpected runs (non-brain): desktop some$' <<<"$unexp_a" \
+refused unexpected_desktop unexpected_runs desktop full "rehearsal-unexp-a" upgrade "$NEW_TAG" 0
+unexp_a="$REFUSED_OUT"
+if ! grep -q '^unexpected runs (non-brain): desktop some$' <<<"$unexp_a" \
    || ! grep -q '^unexpected runs (non-brain) definitions: desktop create-issues$' <<<"$unexp_a" \
    || ! grep -q '^unexpected runs (disabled-brain): desktop none$' <<<"$unexp_a" \
    || ! grep -q 'pool_upgrade_accept_unexpected_runs=true' <<<"$unexp_a"; then
@@ -2187,10 +2196,8 @@ run_rehearsal_psql elsa-desktop-db \
 # (b) appears only once the pool is closed and its cells are stopped.
 # Desktop runs NEW_IMAGE here and moves toward NEW2_TAG (a distinct newer image; OLD_TAG is
 # refused: its engine is lower) so go-back proves NEW -> NEW2 returns to NEW_IMAGE.
-rc=0; prior_ref="$(run_wrapper "rehearsal-prior-old" upgrade "$OLD_TAG" 0 2>&1)" || rc=$?
-if [ "$rc" -eq 0 ] || ! grep -q "downgrade_engine_refused" <<<"$prior_ref" || ! grep -q "was not closed" <<<"$prior_ref"; then
-  echo "::error::upgrading back to superseded OLD_TAG was not refused at preflight (rc=${rc}): ${prior_ref}" >&2; exit 1
-fi
+refused prior_engine downgrade_engine_refused desktop full "rehearsal-prior-old" upgrade "$OLD_TAG" 0
+grep -q "was not closed" <<<"$REFUSED_OUT" || { echo "::error::upgrade back to ${OLD_TAG} was not refused at preflight" >&2; exit 1; }
 kill_pg_at "after_stop" "rehearsal-unexp-b" upgrade "$NEW2_TAG"
 run_rehearsal_psql elsa-desktop-db <<'SQL'
 CREATE TEMP TABLE _tpl AS SELECT * FROM "Elsa"."WorkflowInstances" WHERE "Status" = 'Running' AND "ParentWorkflowInstanceId" IS NULL LIMIT 1;
@@ -2230,8 +2237,9 @@ CREATE TEMP TABLE _tpl AS SELECT * FROM "Elsa"."WorkflowInstances" LIMIT 1;
 UPDATE _tpl SET "Id" = 'drill-saas-analytics-1', "DefinitionId" = 'hourly-analytics-rollup', "Status" = 'Running', "SubStatus" = 'Suspended', "ParentWorkflowInstanceId" = NULL;
 INSERT INTO "Elsa"."WorkflowInstances" SELECT * FROM _tpl;
 SQL
-rc=0; saas_unexp="$(MOVE_POOL=saas run_wrapper "rehearsal-saas-unexp" upgrade "$NEW_TAG" 0 2>&1)" || rc=$?
-if [ "$rc" -eq 0 ] || ! grep -q '^unexpected runs (non-brain): saas some$' <<<"$saas_unexp" \
+MOVE_POOL=saas refused unexpected_saas unexpected_runs saas full "rehearsal-saas-unexp" upgrade "$NEW_TAG" 0
+saas_unexp="$REFUSED_OUT"
+if ! grep -q '^unexpected runs (non-brain): saas some$' <<<"$saas_unexp" \
    || ! grep -q '^unexpected runs (non-brain) definitions: saas hourly-analytics-rollup$' <<<"$saas_unexp" \
    || ! grep -q '^unexpected runs (disabled-brain): saas none$' <<<"$saas_unexp"; then
   echo "::error::saas hourly-analytics-rollup drill did not fail closed with non-brain=some" >&2; exit 1
@@ -2259,10 +2267,7 @@ grep -q "^POOL_MOVE_DONE action=reset_empty pool=desktop tag=${NEW_TAG}$" <<<"$e
 check_resume_env desktop-cell-1 "true"
 check_resume_env desktop-cell-2 "true"
 python3 tests/cell-upgrade/driver.py verify-empty "$GATEWAY_URL" "$KEY_DIR" "$RUNS_JSON"
-rc=0; stale_out="$(RUN_ATTEMPT=2 run_wrapper "$OP_EMPTY_A" reset_empty "$NEW_TAG" 0 2>&1)" || rc=$?
-if [ "$rc" -eq 0 ] || ! grep -q "This job can't continue: start a new dispatch." <<<"$stale_out"; then
-  echo "::error::stale retry of reset_empty A was not refused!" >&2; exit 1
-fi
+RUN_ATTEMPT=2 refused stale_retry retry_refused desktop full "$OP_EMPTY_A" reset_empty "$NEW_TAG" 0
 python3 tests/cell-upgrade/driver.py verify-post-empty-survived "$GATEWAY_URL" "$KEY_DIR" "$RUNS_JSON"
 python3 tests/cell-upgrade/driver.py check-saas                 "$GATEWAY_URL" "$KEY_DIR" "$RUNS_JSON"
 section_done "8. reset_empty A killed -> B finished -> fresh run started -> stale retry A refused -> fresh run survived"
