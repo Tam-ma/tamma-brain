@@ -4256,7 +4256,7 @@ STUB
   rm -f "$stub/u/mf_http.count" "$stub/u/mf_trace" "$stub/u/mf_fail.count"
   echo "PASS group: Manifest retries (M-retry-1..9)"
 
-  # F1-F26: the cells must hold the list the store has now; the printed next step fits the phase and works.
+  # F1-F27: the cells must hold the list the store has now; the printed next step fits the phase and works.
   f_reset() {
     rm -f "$stub/u/state/move-desktop.env" "$stub/u/state/done-desktop.env" "$stub/u/state/pin-desktop.env" "$stub/u/state/flows-desktop-"* \
       "$stub/u/mf_fail.count" "$stub/u/mf_behind.count" "$stub/u/cell_state."* "$stub/u/running_img."*
@@ -4375,6 +4375,18 @@ e["payload"] = base64.urlsafe_b64encode(json.dumps(d).encode()).decode().rstrip(
   if [ "$rc" -eq 0 ] || ! grep -q '^- Next step: .*Manual recovery when move state is lost' <<<"$out_f26" || grep -q '^- Next step: .*pool_upgrade_action=' <<<"$out_f26"; then
     fail "F26 (damaged backup): expected the manual way! rc=$rc out=$out_f26"
   fi
+  # F27: a saved flow list that is there but damaged: the same, the pool stays closed.
+  for f27_bad in 'not json' '{"channel":"production","seq":5,"enabled":{},"loaded":[]}' '{"channel":"production","seq":"5","enabled":{},"loaded":[{"flow_id":"a","version":"1.0.0","sha256":"b"}]}'; do
+    f_reset
+    rc=0; run_u op-f27 upgrade TARGET_IMAGE="$F_NEW" STUB_UNHEALTHY=1 >/dev/null 2>&1 || rc=$?
+    [ -f "$stub/u/state/flows-desktop-op-f27.json" ] || fail "F27 setup: no saved flow list"
+    printf '%s\n' "$f27_bad" > "$stub/u/state/flows-desktop-op-f27.json"; : > "$stub/u/log"
+    rc=0; out_f27="$(run_u op-f27b upgrade TARGET_IMAGE="$F_NEW" 2>&1)" || rc=$?
+    if [ "$rc" -eq 0 ] || ! grep -q "(post_move_flows_missing)" <<<"$out_f27" || ! f_closed \
+       || ! grep -q '^- Next step: .*Manual recovery when move state is lost' <<<"$out_f27" || grep -q '^- Next step: .*pool_upgrade_action=' <<<"$out_f27"; then
+      fail "F27 (damaged flow list ${f27_bad}): expected the manual way with the pool closed! rc=$rc out=$out_f27"
+    fi
+  done
   # F2: a cell that takes the current list over within the time does not stop the move.
   f_reset
   out_f2="$(run_u op-f2 upgrade TARGET_IMAGE="$F_NEW" MANIFEST_TIMEOUT=12 STUB_MANIFEST_BEHIND_N=1 2>&1)" || fail "F2 (list taken over in time) failed: $out_f2"
@@ -4547,6 +4559,7 @@ e["payload"] = base64.urlsafe_b64encode(json.dumps(d).encode()).decode().rstrip(
     eval "$(sed -n "/^within_deadline()/,/^}/p;/^verify_post_move_flows()/,/^}/p;/^raise_flow_seq()/,/^}/p;/^refuse_extra_compose_files()/,/^}/p" "$1")"
     CMD_TIMEOUT=30 MANIFEST_TIMEOUT=50 MANIFEST_RETRY_INTERVAL=1 MOVE_ACTION=upgrade PHASE="" POOL=desktop MOVE_ID=m CELL1=a CELL2=b FLOW_CHANNEL=production LIST_END="" POST_FLOWS_OUT="" STATE_DIR="$2"
     : > "$2/flows-desktop-m.json"
+    flow_snapshot_ok() { :; }
     read_cell_flows() { echo "production 5"; }; fetch_flow_index() { :; }; flow_index_seq() { echo 5; }; compare_post_move_flows() { :; }
     read_cell_manifest() { echo "$2" >> "$STATE_DIR/f17.ends"; CELL_MANIFEST_RAW="{}"; }
     verify_post_move_flows; SECONDS=$((SECONDS + 20)); verify_post_move_flows
@@ -4557,7 +4570,7 @@ e["payload"] = base64.urlsafe_b64encode(json.dumps(d).encode()).decode().rstrip(
   rm -f "$stub/u/state/f17.ends" "$stub/u/state/flows-desktop-m.json"
   [ "$f17" = "$(printf '1\nrehearsal-ok\nproduction-refused')" ] || fail "F17: got: $f17"
   rm -f "$stub/u/mf_fail.count" "$stub/u/mf_behind.count" "$stub/u/f10.out" "$stub/u/f16.keep" "$stub/u/post_index_read" "$stub/u/state/move-desktop.env"
-  echo "PASS group: current list and next steps (F1-F26)"
+  echo "PASS group: current list and next steps (F1-F27)"
   rm -f "$stub/u/state/flows-desktop-"* "$stub/u/state/elsa-desktop-"*
 
   rm -f "$stub/u/state/move-desktop.env" "$stub/u/state/done-desktop.env" "$stub/u/state/pin-desktop.env" "$stub/u/cell_state."* "$stub/u/running_img."*

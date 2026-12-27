@@ -749,16 +749,25 @@ kill_pg_at() {
     exit 1
   fi
   if [ "$point" = "after_stop" ]; then
-    local lock_rc=0 dc_before dc_after
+    # Another move, with an id of its own, while this one still runs.
+    local lock_rc=0 dc_before dc_after second_id="${op_id}-second"
+    snapshot_pool_state "$pool" "${WORK_DIR}/second-move.before"
     dc_before="$(sha256sum "${WORK_DIR}/docker-compose.cells.yml" | cut -d' ' -f1)"
-    RUN_ATTEMPT=2 run_wrapper "$op_id" "$action" "$tag" 0 >"${WORK_DIR}/second-move.log" 2>&1 || lock_rc=$?
+    RUN_ATTEMPT=1 run_wrapper "$second_id" "$action" "$tag" 0 >"${WORK_DIR}/second-move.log" 2>&1 || lock_rc=$?
     { [ "$lock_rc" -ne 0 ] && grep -q '^::error title=Deploy locked::' "${WORK_DIR}/second-move.log"; } || { kill -9 -- "-${pgid}" 2>/dev/null || true; echo "::error::deploy.lock allowed 2nd move" >&2; exit 1; }
     dc_after="$(sha256sum "${WORK_DIR}/docker-compose.cells.yml" | cut -d' ' -f1)"
-    if [ "$dc_before" != "$dc_after" ] || [ -d "${WORK_DIR}/.stage-${op_id}-2" ]; then
+    if [ "$dc_before" != "$dc_after" ] || [ -d "${WORK_DIR}/.stage-${second_id}-1" ]; then
       kill -9 -- "-${pgid}" 2>/dev/null || true
       echo "::error::rejected 2nd move modified shared files or left staging dir" >&2
       exit 1
     fi
+    snapshot_pool_state "$pool" "${WORK_DIR}/second-move.after"
+    if ! diff -u "${WORK_DIR}/second-move.before" "${WORK_DIR}/second-move.after" >&2; then
+      kill -9 -- "-${pgid}" 2>/dev/null || true
+      echo "::error::rejected 2nd move changed the state of ${pool}" >&2
+      exit 1
+    fi
+    echo ">>> [refusal-unchanged] second move ${second_id} while ${op_id} runs: refused, ${pool} as it was"
 
     # Point 8: normal deploy's lock step while a move holds deploy.lock must stop cleanly
     # with the exact message and leave .env untouched!

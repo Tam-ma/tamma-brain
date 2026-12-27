@@ -1787,11 +1787,28 @@ if added or changed or missing or newly_en:
 # Both reads and the wait for the current list share MANIFEST_TIMEOUT.
 LIST_END=""  # one limit for every comparison of this run, also a repeated one
 VERIFIED_LIST=""  # "<channel> <number>" of the list that was compared
+# A saved flow list that is damaged is as good as a missing one.
+flow_snapshot_ok() {
+  run_bounded "$CMD_TIMEOUT" python3 -c '
+import json, sys
+d = json.load(open(sys.argv[1], encoding="utf-8"))
+s = d["seq"]
+assert isinstance(d["channel"], str) and d["channel"] and isinstance(s, int) and not isinstance(s, bool) and s >= 0
+assert isinstance(d["enabled"], dict) and all(isinstance(v, bool) for v in d["enabled"].values())
+assert isinstance(d["loaded"], list) and d["loaded"]
+for x in d["loaded"]:
+    assert all(isinstance(x[k], str) and x[k] for k in ("flow_id", "version", "sha256"))
+' "$1" 2>/dev/null
+}
+
 verify_post_move_flows() {
   local snap_file="${STATE_DIR}/flows-${POOL}-${MOVE_ID}.json"
   local m1_raw="" m2_raw="" out="" eff_ch="" rc=0 deadline=0 behind="" svc="" h1="" h2="" seq=""
   if [ ! -f "$snap_file" ]; then
     fail_stop "post_move_flows_missing" "Pre-move loaded flow snapshot (${snap_file}) is missing; refusing to open ${POOL} after ${MOVE_ACTION}. See \"Whole-pool cell moves and recovery\" in docs/HETZNER-DEPLOYMENT.md."
+  fi
+  if ! flow_snapshot_ok "$snap_file"; then
+    fail_stop "post_move_flows_missing" "Pre-move loaded flow snapshot (${snap_file}) is damaged; refusing to open ${POOL} after ${MOVE_ACTION}. See \"Whole-pool cell moves and recovery\" in docs/HETZNER-DEPLOYMENT.md."
   fi
   eff_ch="${FLOW_CHANNEL:-}"
   if [ -z "$eff_ch" ]; then
@@ -1843,6 +1860,7 @@ verify_post_move_flows() {
       if [ $((deadline - SECONDS)) -le "$MANIFEST_RETRY_INTERVAL" ]; then fail_post_move_flows_behind "$behind"; fi
       h1="$(within_deadline "$deadline" read_cell_flows "$CELL1" || true)"
       h2="$(within_deadline "$deadline" read_cell_flows "$CELL2" || true)"
+      { raise_flow_seq "${h1#"${eff_ch} "}" && raise_flow_seq "${h2#"${eff_ch} "}"; } || fail_stop "write_move_file" "Could not write the pool move file on disk."
       if [ -n "$h1" ] && [ "$h1" = "$h2" ] && [[ "${h1##* }" =~ ^[0-9]+$ ]] && [ "${h1##* }" -ge "$seq" ]; then break; fi
     done
   done
@@ -1856,12 +1874,14 @@ verify_post_move_flows() {
 
 # Right before opening: the store still has the list that was compared, and both cells hold it.
 list_still_current() {
-  local seq=""
+  local seq="" h1="" h2="" ch="${VERIFIED_LIST% *}"
   within_deadline "$LIST_END" fetch_flow_index "${VERIFIED_LIST% *}" "post" >/dev/null || return 1
   seq="$(flow_index_seq)" || return 1
   raise_flow_seq "$seq" || return 1
-  [ "${VERIFIED_LIST##* }" = "$seq" ] && [ "$(within_deadline "$LIST_END" read_cell_flows "$CELL1" || true)" = "$VERIFIED_LIST" ] \
-    && [ "$(within_deadline "$LIST_END" read_cell_flows "$CELL2" || true)" = "$VERIFIED_LIST" ]
+  h1="$(within_deadline "$LIST_END" read_cell_flows "$CELL1" || true)"
+  h2="$(within_deadline "$LIST_END" read_cell_flows "$CELL2" || true)"
+  { raise_flow_seq "${h1#"${ch} "}" && raise_flow_seq "${h2#"${ch} "}"; } || return 1
+  [ "${VERIFIED_LIST##* }" = "$seq" ] && [ "$h1" = "$VERIFIED_LIST" ] && [ "$h2" = "$VERIFIED_LIST" ]
 }
 
 image_id() { run_bounded "$CMD_TIMEOUT" docker image inspect --format '{{.Id}}' "$1" 2>>"$DETAIL_LOG" || true; }
