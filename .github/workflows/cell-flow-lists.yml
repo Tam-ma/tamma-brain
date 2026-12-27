@@ -1,0 +1,104 @@
+name: Elsa cell flow lists
+
+# Shows which flow versions each Elsa cell has loaded on the production host.
+# Runs only on manual dispatch from refs/heads/main, executes read-only
+# commands on the host (no file writes, no compose changes, no locks), and
+# validates and prints the collected manifests on the runner.
+
+on:
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: cell-flow-lists
+  cancel-in-progress: false
+
+jobs:
+  read:
+    name: Read Elsa cell flow lists (production)
+    if: github.ref == 'refs/heads/main'
+    environment: production
+    permissions:
+      contents: read
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Require main branch
+        run: |
+          if [ "${GITHUB_REF:-}" != "refs/heads/main" ]; then
+            echo "::error::This workflow only runs on refs/heads/main."
+            exit 1
+          fi
+
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+
+      - name: Read and print loaded flow lists
+        env:
+          HETZNER_HOST: ${{ secrets.HETZNER_HOST }}
+          HETZNER_SSH_USER: ${{ secrets.HETZNER_SSH_USER }}
+          HETZNER_SSH_PORT: ${{ secrets.HETZNER_SSH_PORT }}
+          HETZNER_SSH_PRIVATE_KEY: ${{ secrets.HETZNER_SSH_PRIVATE_KEY }}
+          HETZNER_SSH_HOST_KEY: ${{ secrets.HETZNER_SSH_HOST_KEY }}
+        run: |
+          set -euo pipefail
+
+          CELLS="$(yq -r '.services | to_entries | .[] | select(.value.environment.CELL_ID != null) | .key + "=" + .value.environment.CELL_POOL' \
+            deploy/docker-compose.cells.yml | tr '\n' ' ')"
+          if [[ ! "$CELLS" =~ ^([a-z0-9-]+=[a-z0-9]+\ )+$ ]]; then
+            echo "::error::Unexpected Elsa cell services in deploy/docker-compose.cells.yml."
+            exit 1
+          fi
+          read -r -a CELL_LIST <<<"$CELLS"
+
+          SSH_DIR="$(mktemp -d)"
+          chmod 700 "$SSH_DIR"
+          trap 'rm -rf "$SSH_DIR"' EXIT
+          printf '%s\n' "$HETZNER_SSH_PRIVATE_KEY" > "$SSH_DIR/id"
+          chmod 600 "$SSH_DIR/id"
+          printf '%s\n' "$HETZNER_SSH_HOST_KEY" > "$SSH_DIR/known_hosts"
+
+          ssh_rc=0
+          rows="$(ssh -i "$SSH_DIR/id" -p "${HETZNER_SSH_PORT:-22}" \
+            -o BatchMode=yes -o StrictHostKeyChecking=yes -o ConnectTimeout=15 \
+            -o UserKnownHostsFile="$SSH_DIR/known_hosts" \
+            "${HETZNER_SSH_USER:-root}@$HETZNER_HOST" \
+            "CELLS='$CELLS' bash -s" <<'REMOTE'
+          set -euo pipefail
+          cd /opt/tamma-brain/deploy
+          for entry in $CELLS; do
+            cell="${entry%%=*}"
+            pool="${entry#*=}"
+            image="$(docker compose -f docker-compose.cells.yml ps --format '{{.Image}}' "$cell" </dev/null 2>/dev/null | head -n1 | tr -d '\t\r\n' || true)"
+            cid="$(docker compose -f docker-compose.cells.yml ps -q "$cell" </dev/null 2>/dev/null | head -n1 || true)"
+            digest=""
+            if [ -n "$cid" ]; then
+              img_id="$(docker inspect --format '{{.Image}}' "$cid" </dev/null 2>/dev/null | head -n1 || true)"
+              if [ -n "$img_id" ]; then
+                digest="$(docker image inspect --format '{{index .RepoDigests 0}}' "$img_id" </dev/null 2>/dev/null | head -n1 | tr -d '\t\r\n' || true)"
+                digest="${digest##*@}"
+              fi
+            fi
+            if manifest="$(docker compose -f docker-compose.cells.yml exec -T "$cell" \
+              curl --http2-prior-knowledge -fsS --max-time 5 http://localhost:8080/internal/brain/v1/manifest \
+              </dev/null 2>/dev/null)" && [ -n "$manifest" ]; then
+              manifest_b64="$(printf '%s' "$manifest" | base64 -w0)"
+            else
+              manifest_b64="-"
+            fi
+            printf '%s\t%s\t%s\t%s\t%s\n' \
+              "$cell" "$pool" "${image:--}" "${digest:--}" "${manifest_b64:--}"
+          done
+          REMOTE
+          )" || ssh_rc=$?
+
+          parse_rc=0
+          printf '%s\n' "$rows" | python3 -I deploy/hetzner/cell-flow-lists.py "${CELL_LIST[@]}" || parse_rc=$?
+          if [ "$ssh_rc" -ne 0 ]; then
+            echo "::error::SSH collection failed (exit $ssh_rc)."
+            exit "$ssh_rc"
+          fi
+          exit "$parse_rc"
