@@ -711,7 +711,7 @@ kill_pg_at() {
     TEST_KILL_AT="$point" \
     TEST_KILL_MARKER="$marker" \
     "$@" \
-    bash deploy/hetzner/invoke-pool-move.sh \
+    bash "${MOVE_SCRIPTS_DIR}/invoke-pool-move.sh" \
       "$op_id" "$action" "$pool" "$tag" 0 "rehearsal@local" 22 "$SSH_DIR" \
       > "${WORK_DIR}/bg-${point}.log" 2>&1 &
   local pgid=$!

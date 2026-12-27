@@ -23,7 +23,8 @@
             "grep",
             "git_read",
             "forge_read",
-            "web"
+            "web_fetch",
+            "web_search"
           ]
         }
       ]
