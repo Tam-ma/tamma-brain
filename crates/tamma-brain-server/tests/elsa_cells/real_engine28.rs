@@ -114,7 +114,12 @@ async fn cycle_to_verify(c: &Client<'_>) -> (Cursor, Value) {
         NONE,
     )
     .await;
-    assert_eq!(kind, "execute", "implement fan-in -> verify: {}", shown(&body));
+    assert_eq!(
+        kind,
+        "execute",
+        "implement fan-in -> verify: {}",
+        shown(&body)
+    );
     assert_eq!(cur.stage, "verify");
     (cur, body)
 }

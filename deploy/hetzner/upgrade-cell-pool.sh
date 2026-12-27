@@ -1323,8 +1323,8 @@ if [ "$ACTION" != "restore" ]; then
     || fail_preflight "unknown_target_engine" "Target image ${TARGET_IMAGE} is not in the approved cell engine list; refusing move before closing ${POOL}."
   cur_ref=""
   if [ "$FRESH_MOVE" = "1" ]; then
-    cur_ref="$(get_env_kv "TAMMA_ELSA_${POOL_UPPER}_IMAGE")"
-    if [ -z "$cur_ref" ]; then cur_ref="$(get_env_kv "TAMMA_ELSA_SERVER_IMAGE")"; fi
+    cur_ref="$(get_kv "$ENV_FILE" "TAMMA_ELSA_${POOL_UPPER}_IMAGE")"
+    if [ -z "$cur_ref" ]; then cur_ref="$(get_kv "$ENV_FILE" "TAMMA_ELSA_SERVER_IMAGE")"; fi
   else
     cur_ref="$OLD_IMAGE"
   fi
