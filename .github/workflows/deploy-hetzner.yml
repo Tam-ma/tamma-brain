@@ -103,21 +103,21 @@ jobs:
     #   lock wait (900s) + cloudflared pull+up (310s+130s=440s) + shared/DB/gw/flow-store pull (610s)
     #   + cells pull (610s) + flow-store up x2 (380s) + build-info inspect x2 (80s) + shared/DB/gw up (610s)
     #   + roll-cells (900s) + gateway remove-orphans up (610s) + flow-store rm x2 (140s) + /readyz (120s)
-    #   + collect_cell health/manifest polling for 4 cells (4 x [15 x (5s+5s) + 14 x 2s] = 712s)
+    #   + collect_cell health/manifest polling for 4 cells (4 x [15 x (5s+30s) + 14 x 2s] = 2212s)
     #   + post-deploy log summaries x4 (180s) + cell-health-wait (95s) + stuck-runs (95s) + unexpected-runs (50s)
-    #   = 6532s (~108.9m) + ~11m checkout/SSH/upload/relay margin -> 120m.
-    # Whole-pool move/restore/reset_empty: 190m, above the complete worst-case sum of all
+    #   = 8032s (~133.9m) + ~11m checkout/SSH/upload/relay margin -> 145m.
+    # Whole-pool move/restore/reset_empty: 195m, above the complete worst-case sum of all
     # bounded steps (including +10s timeout -k grace, two checksum passes per dump, repeated
     # space checks, history reads, foreign backup/network checks, flow-index & manifest checks,
     # second stopped check, repeated session checks, inspections, state writes, and final state
     # report) + go-back (upgrade-cell-pool.sh):
-    #   pre-close 4540s (history/backup/network-checks/stage 440s + pull 910s + preflight/space 1080s
-    #     + flow health/index reads 240s + 4 bounded manifest reads 400s + trial dump 1360s + checks 110s)
+    #   pre-close 4800s (history/backup/network-checks/stage 440s + pull 910s + preflight/space 1080s
+    #     + flow health/index reads 240s + 4 bounded manifest reads 660s + trial dump 1360s + checks 110s)
     #   + close-to-new 3508s (close/drain 454s + stop/studio/inspect 620s + backup/network/sessions 1964s
     #     + second stopped/post-stop checks 390s + settings/move writes 80s)
     #   + go-back 2604s (re-stop 130s + checks 600s + up 310s + wait_ready 400s + open/live/fallback/report 1164s)
-    #   = 10652s (~177.5m) <= RUN_DEADLINE_SECONDS=10740s (179m) + 11m checkout/SSH/upload margin -> 190m.
-    timeout-minutes: ${{ inputs.pool_upgrade_action != '' && 190 || 120 }}
+    #   = 10912s (~181.9m) <= RUN_DEADLINE_SECONDS=11040s (184m) + 11m checkout/SSH/upload margin -> 195m.
+    timeout-minutes: ${{ inputs.pool_upgrade_action != '' && 195 || 145 }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
@@ -783,7 +783,7 @@ jobs:
               store="$(grep -oE '"flows":\{[^}]*\}' <<<"$flat" || true)"
               if [ "$reads_store" = 1 ] && [ -z "$store" ]; then
                 manifest="$(docker compose -f docker-compose.cells.yml exec -T "$cell" \
-                  curl --http2-prior-knowledge -fsS --max-time 5 http://localhost:8080/internal/brain/v1/manifest \
+                  curl --http2-prior-knowledge -fsS --max-time 30 http://localhost:8080/internal/brain/v1/manifest \
                   </dev/null 2>/dev/null || true)"
                 store="$(tr -d ' \t\r\n' <<<"$manifest" | grep -oE '"flow_store":\{[^}]*\}' || true)"
               fi

@@ -919,6 +919,32 @@ print(json.dumps({"schema": "tamma.signed-flow-index.v1", "payload": b64, "signa
           if [[ "$a" =~ ^(desktop|saas)-cell-[12]$ ]]; then svc="$a"; break; fi
         done
         if [[ "$*" == *"/internal/brain/v1/manifest"* ]]; then
+          mt_arg="" prev_a=""
+          for a in "$@"; do
+            if [ "$prev_a" = "--max-time" ]; then mt_arg="$a"; break; fi
+            prev_a="$a"
+          done
+          if [ -n "${STUB_MANIFEST_REQUIRE_MAX_TIME:-}" ] && [ "$mt_arg" != "$STUB_MANIFEST_REQUIRE_MAX_TIME" ]; then
+            echo "manifest --max-time=${mt_arg} != ${STUB_MANIFEST_REQUIRE_MAX_TIME}" >&2; exit 2
+          fi
+          if [ "${STUB_MANIFEST_CHECK_SERIAL:-0}" = "1" ]; then
+            mf_lock="$STUB_DIR/mf_inflight"
+            if ! mkdir "$mf_lock" 2>/dev/null; then
+              echo "concurrent manifest read detected" >&2; exit 99
+            fi
+            trap 'rmdir "$mf_lock" 2>/dev/null || true' EXIT
+            if [ -n "${STUB_MANIFEST_TRACE:-}" ]; then
+              printf '%s %s %s\n' "$svc" "$mt_arg" "$(date +%s)" >> "$STUB_MANIFEST_TRACE"
+            fi
+          fi
+          if [ -n "${STUB_MANIFEST_DELAY_SECS:-}" ] && [ "$svc" = "${STUB_MANIFEST_DELAY_SVC:-desktop-cell-1}" ] && \
+             { [ "${STUB_MANIFEST_DELAY_PHASE:-post}" != "post" ] || grep -q '^compose up ' "$STUB_LOG" 2>/dev/null; }; then
+            if [ -n "$mt_arg" ] && [ "$STUB_MANIFEST_DELAY_SECS" -gt "$mt_arg" ]; then
+              sleep "$mt_arg"
+              exit 28
+            fi
+            sleep "$STUB_MANIFEST_DELAY_SECS"
+          fi
           if [[ "$svc" == saas-* ]]; then
             if [ "${STUB_OTHER_MANIFEST_FAIL:-0}" = "1" ]; then exit 1; fi
             if [ -n "${STUB_OTHER_MANIFEST_JSON:-}" ]; then
@@ -1076,7 +1102,7 @@ run_u() {
   printf '%s' "test-admin-secret" | env PATH="$stub/u/bin:$PATH" \
     OP_ID="$op_id" RUN_ATTEMPT="$attempt" STUB_DIR="$stub/u" STUB_LOG="$stub/u/log" STATE_DIR="$stub/u/state" \
     STUCK_RUNS_SCRIPT="$stub/u/stuck-runs.sh" UNEXPECTED_RUNS_SCRIPT="$stub/u/unexpected-runs.sh" \
-    MIN_FREE_MIB=1 DRAIN_WAIT=0 WAIT_TIMEOUT=2 MANIFEST_TIMEOUT=2 CLOSE_RETRY_WAIT=0 \
+    MIN_FREE_MIB=1 DRAIN_WAIT=0 WAIT_TIMEOUT=2 MANIFEST_TIMEOUT=2 MANIFEST_TRY_TIMEOUT=2 MANIFEST_RETRY_INTERVAL=1 CLOSE_RETRY_WAIT=0 \
     "$@" bash "$stub/u/scripts/upgrade-cell-pool.sh" "$action" "$stub/u/docker-compose.cells.yml" -- "$pool"
 }
 
@@ -2315,7 +2341,7 @@ p.stdin.write(b"test-admin-secret"); p.stdin.close()
 print(p.pid)
 ' env PATH="$stub/u/bin:$PATH" OP_ID=op-p4-adm RUN_ATTEMPT=1 STUB_DIR="$stub/u" STUB_LOG="$stub/u/log" STATE_DIR="$stub/u/state" \
     STUCK_RUNS_SCRIPT="$stub/u/stuck-runs.sh" UNEXPECTED_RUNS_SCRIPT="$stub/u/unexpected-runs.sh" \
-    MIN_FREE_MIB=1 DRAIN_WAIT=0 WAIT_TIMEOUT=2 MANIFEST_TIMEOUT=2 CLOSE_RETRY_WAIT=0 \
+    MIN_FREE_MIB=1 DRAIN_WAIT=0 WAIT_TIMEOUT=2 MANIFEST_TIMEOUT=2 MANIFEST_TRY_TIMEOUT=2 MANIFEST_RETRY_INTERVAL=1 CLOSE_RETRY_WAIT=0 \
     TARGET_IMAGE="ghcr.io/tam-ma/tamma-elsa:sha-p4test" \
     STUB_OFFLINE_STARTED_MARKER="$stub/u/p4.off" STUB_OFFLINE_SLEEP=2 \
     bash "$stub/u/scripts/upgrade-cell-pool.sh" upgrade "$stub/u/docker-compose.cells.yml" -- desktop)"
@@ -2375,9 +2401,14 @@ print(p.pid)
   grep -q 'TOTAL_WORST_CASE_BUDGET=' "$upgrade" || fail "P7: upgrade-cell-pool.sh missing TOTAL_WORST_CASE_BUDGET calculation"
   job_move_min="$(sed -nE 's/^    timeout-minutes: \$\{\{ inputs\.pool_upgrade_action != '\'''\'' && ([0-9]+) \|\| [0-9]+ \}\}$/\1/p' "$wf" | head -n1)"
   job_norm_min="$(sed -nE 's/^    timeout-minutes: \$\{\{ inputs\.pool_upgrade_action != '\'''\'' && [0-9]+ \|\| ([0-9]+) \}\}$/\1/p' "$wf" | head -n1)"
-  [ -n "$job_norm_min" ] && [ "$job_norm_min" -ge 120 ] || fail "Q5/M6: normal deploy job timeout (${job_norm_min:-unset}m) must be >= 120m to cover 15m lock wait + 712s cell health/manifest polling + bounded steps"
+  [ -n "$job_norm_min" ] && [ "$job_norm_min" -ge 145 ] || fail "Q5/M6: normal deploy job timeout (${job_norm_min:-unset}m) must be >= 145m to cover 15m lock wait + 30s manifest polling + bounded steps"
+  grep -qE '^MANIFEST_TRY_TIMEOUT="\$\{MANIFEST_TRY_TIMEOUT:-30\}"$' "$upgrade" || fail "P7: MANIFEST_TRY_TIMEOUT default must be 30"
+  grep -qE '^MANIFEST_TIMEOUT="\$\{MANIFEST_TIMEOUT:-120\}"$' "$upgrade" || fail "P7: MANIFEST_TIMEOUT default must be 120"
+  grep -qE '^MANIFEST_RETRY_INTERVAL="\$\{MANIFEST_RETRY_INTERVAL:-3\}"$' "$upgrade" || fail "P7: MANIFEST_RETRY_INTERVAL default must be 3"
+  grep -q 'curl --http2-prior-knowledge -fsS --max-time 30 http://localhost:8080/internal/brain/v1/manifest' "$wf" \
+    || fail "P7: deploy-hetzner.yml collect_cell manifest read must use --max-time 30"
   p7_calc="$(bash -c '
-    CMD_TIMEOUT=30 MANIFEST_TIMEOUT=60 STOP_TIMEOUT=60 WAIT_TIMEOUT=240 DRAIN_WAIT=10 DUMP_TIMEOUT=300 PULL_TIMEOUT=900
+    CMD_TIMEOUT=30 MANIFEST_TIMEOUT=120 MANIFEST_TRY_TIMEOUT=30 STOP_TIMEOUT=60 WAIT_TIMEOUT=240 DRAIN_WAIT=10 DUMP_TIMEOUT=300 PULL_TIMEOUT=900
     STOP_LIMIT=$((STOP_TIMEOUT + 60)) UP_LIMIT=$((WAIT_TIMEOUT + 60)) DUMP_LIMIT=$((DUMP_TIMEOUT + 30)) PULL_LIMIT="$PULL_TIMEOUT"
     eval "$(awk "/^KILL_GRACE=/,/^TOTAL_WORST_CASE_BUDGET=/ { print }" "$1")"
     printf "%s %s %s %s\n" "${GO_BACK_BUDGET:-0}" "${CLOSE_TO_END_BUDGET:-0}" "${TOTAL_WORST_CASE_BUDGET:-0}" "${RUN_DEADLINE_SECONDS:-0}"
@@ -2462,7 +2493,7 @@ p.stdin.write(b"test-admin-secret"); p.stdin.close()
 print(p.pid)
 ' env PATH="$stub/u/bin:$PATH" OP_ID=op-q1 RUN_ATTEMPT=1 STUB_DIR="$stub/u" STUB_LOG="$stub/u/log" STATE_DIR="$stub/u/state" \
     STUCK_RUNS_SCRIPT="$stub/u/stuck-runs.sh" UNEXPECTED_RUNS_SCRIPT="$stub/u/unexpected-runs.sh" \
-    MIN_FREE_MIB=1 DRAIN_WAIT=0 WAIT_TIMEOUT=2 MANIFEST_TIMEOUT=2 CLOSE_RETRY_WAIT=0 \
+    MIN_FREE_MIB=1 DRAIN_WAIT=0 WAIT_TIMEOUT=2 MANIFEST_TIMEOUT=2 MANIFEST_TRY_TIMEOUT=2 MANIFEST_RETRY_INTERVAL=1 CLOSE_RETRY_WAIT=0 \
     TARGET_IMAGE="ghcr.io/tam-ma/tamma-elsa:sha-q1new" \
     STUB_ATOMIC_WRITE_MARKER="$stub/u/q1.aw" STUB_ATOMIC_WRITE_SLEEP=2 \
     bash "$stub/u/scripts/upgrade-cell-pool.sh" upgrade "$stub/u/docker-compose.cells.yml" -- desktop)"
@@ -3394,14 +3425,14 @@ assert 'refusing to fall back to an older day' in src, "missing clear failure re
 PY
 
   # M6 / Q5: deploy-hetzner.yml normal deploy waits bounded up to 15m (900s) with distinct exit code 75
-  #          for held lock vs SSH error, true backup/move message, and 120m timeout covering 712s cell polling;
+  #          for held lock vs SSH error, true backup/move message, and 145m timeout covering 2212s cell polling;
   #          upgrade-cell-pool.sh keeps non-blocking flock -n 9.
   grep -q 'flock -w 900 9 || exit 75' "$wf" || fail "Q5/M6: deploy-hetzner.yml missing distinct exit 75 for held deploy.lock"
   grep -q 'flock -w "\$DEPLOY_LOCK_REM" 9' "$wf" || fail "M6: deploy-hetzner.yml REMOTE_DEPLOY missing bounded wait"
   grep -q 'Another deploy, backup, or cell move is still running' "$wf" || fail "M6: deploy-hetzner.yml missing true backup/move lock message"
   grep -q 'title=Deploy lock SSH failed' "$wf" || fail "Q5: deploy-hetzner.yml missing distinct SSH failure message for lock check"
   grep -q 'title=Deploy SSH failed' "$wf" || fail "Q5: deploy-hetzner.yml missing distinct SSH failure message for REMOTE_DEPLOY"
-  grep -q '712s' "$wf" || fail "Q5: deploy-hetzner.yml timeout comment missing 712s cell health/manifest polling sum"
+  grep -q '2212s' "$wf" || fail "Q5: deploy-hetzner.yml timeout comment missing 2212s cell health/manifest polling sum"
   grep -q '^flock -n 9 ' "$upgrade" || fail "M6: upgrade-cell-pool.sh must keep non-blocking flock -n 9"
 
   # Q1 (M2): A->B starts & fails -> C starts & fails -> restore writes MOVE_ACTION=restore and
@@ -3702,7 +3733,7 @@ FAKE
       STUCK_RUNS_SCRIPT="$stub/u/stuck-runs.sh" UNEXPECTED_RUNS_SCRIPT="$stub/u/unexpected-runs.sh" \
       ALLOW_UNLISTED_TARGET_ENGINE=1 PAUSED_RUNS_SCRIPT="$stub/u/fake-paused-runs.sh" \
       TARGET_IMAGE="ghcr.io/tam-ma/tamma-elsa:${bad_tag}" \
-      MIN_FREE_MIB=1 DRAIN_WAIT=0 WAIT_TIMEOUT=2 MANIFEST_TIMEOUT=2 CLOSE_RETRY_WAIT=0 \
+      MIN_FREE_MIB=1 DRAIN_WAIT=0 WAIT_TIMEOUT=2 MANIFEST_TIMEOUT=2 MANIFEST_TRY_TIMEOUT=2 MANIFEST_RETRY_INTERVAL=1 CLOSE_RETRY_WAIT=0 \
       bash "$upgrade" upgrade "$stub/u/docker-compose.cells.yml" -- desktop 2>&1)" || rc=$?
     if [ "$rc" -eq 0 ] || ! grep -q "unknown_target_engine" <<<"$out_unk" || grep -q '^compose stop' "$stub/u/log"; then
       fail "M9 (${bad_tag}): expected unknown_target_engine refusal before closing (env overrides ignored)! rc=$rc out=$out_unk"
@@ -4080,7 +4111,49 @@ print(json.dumps({"schema":"tamma.signed-flow-index.v1","payload":b64,"signature
   out_mr5="$(run_u op-mr5 upgrade TARGET_IMAGE="ghcr.io/tam-ma/tamma-elsa:sha-e290001" MANIFEST_TIMEOUT=6 STUB_MANIFEST_RESTART_ONCE=1 2>&1)" || fail "M-retry-5 (restart mid-read) failed: $out_mr5"
   grep -q '^POOL_MOVE_DONE action=upgrade pool=desktop tag=sha-e290001$' <<<"$out_mr5" || fail "M-retry-5 missing POOL_MOVE_DONE: $out_mr5"
   rm -f "$stub/u/mf_fail.count" "$stub/u/mf_http.count" "$stub/u/mf_restarted"
-  echo "PASS group: Manifest retries (M-retry-1..5)"
+  # 6: slow manifest answer passes within per-try limit (scaled down from 8s/30s), prints manifest_read_secs,
+  #    and default MANIFEST_TRY_TIMEOUT passes --max-time 30.
+  rm -f "$stub/u/state/move-desktop.env" "$stub/u/state/done-desktop.env" "$stub/u/state/pin-desktop.env" "$stub/u/state/flows-desktop-"* "$stub/u/cell_state."* "$stub/u/running_img."*
+  printf 'TAMMA_ELSA_DESKTOP_IMAGE=ghcr.io/tam-ma/tamma-elsa:sha-7b9904a\n' > "$stub/u/.env"
+  echo "active" > "$stub/u/status.desktop-cell-1"; echo "active" > "$stub/u/status.desktop-cell-2"
+  : > "$stub/u/log"
+  out_mr6d="$(run_u op-mr6-def upgrade TARGET_IMAGE="ghcr.io/tam-ma/tamma-elsa:sha-e290001" \
+    MANIFEST_TRY_TIMEOUT=30 MANIFEST_TIMEOUT=120 STUB_MANIFEST_REQUIRE_MAX_TIME=30 2>&1)" || fail "M-retry-6 (default --max-time 30) failed: $out_mr6d"
+  grep -q '^POOL_MOVE_DONE action=upgrade pool=desktop tag=sha-e290001$' <<<"$out_mr6d" || fail "M-retry-6 default missing POOL_MOVE_DONE: $out_mr6d"
+  grep -qE '^manifest_read_secs cell=desktop-cell-1 secs=[0-9]+$' <<<"$out_mr6d" || fail "M-retry-6 missing manifest_read_secs output: $out_mr6d"
+  rm -f "$stub/u/state/move-desktop.env" "$stub/u/state/done-desktop.env" "$stub/u/state/pin-desktop.env" "$stub/u/state/flows-desktop-"* "$stub/u/cell_state."* "$stub/u/running_img."*
+  printf 'TAMMA_ELSA_DESKTOP_IMAGE=ghcr.io/tam-ma/tamma-elsa:sha-7b9904a\n' > "$stub/u/.env"
+  : > "$stub/u/log"
+  out_mr6="$(run_u op-mr6-slow upgrade TARGET_IMAGE="ghcr.io/tam-ma/tamma-elsa:sha-e290001" \
+    MANIFEST_TRY_TIMEOUT=4 MANIFEST_TIMEOUT=10 MANIFEST_RETRY_INTERVAL=1 \
+    STUB_MANIFEST_DELAY_SECS=2 STUB_MANIFEST_CHECK_SERIAL=1 2>&1)" || fail "M-retry-6 (slow manifest answer) failed: $out_mr6"
+  grep -q '^POOL_MOVE_DONE action=upgrade pool=desktop tag=sha-e290001$' <<<"$out_mr6" || fail "M-retry-6 slow missing POOL_MOVE_DONE: $out_mr6"
+  # 7: cell that never answers fails closed after budget, with sequential tries spaced by MANIFEST_RETRY_INTERVAL.
+  rm -f "$stub/u/state/move-desktop.env" "$stub/u/state/done-desktop.env" "$stub/u/state/pin-desktop.env" "$stub/u/state/flows-desktop-"* "$stub/u/cell_state."* "$stub/u/running_img."* "$stub/u/mf_trace"
+  printf 'TAMMA_ELSA_DESKTOP_IMAGE=ghcr.io/tam-ma/tamma-elsa:sha-7b9904a\n' > "$stub/u/.env"
+  : > "$stub/u/log"
+  rc=0; out_mr7="$(run_u op-mr7-hang upgrade TARGET_IMAGE="ghcr.io/tam-ma/tamma-elsa:sha-e290001" \
+    MANIFEST_TRY_TIMEOUT=2 MANIFEST_TIMEOUT=5 MANIFEST_RETRY_INTERVAL=1 \
+    STUB_MANIFEST_DELAY_SECS=60 STUB_MANIFEST_CHECK_SERIAL=1 STUB_MANIFEST_TRACE="$stub/u/mf_trace" 2>&1)" || rc=$?
+  if [ "$rc" -eq 0 ] || ! grep -q "post_move_flows_changed" <<<"$out_mr7" || grep -q '/v1/admin/cells/register' "$stub/u/log"; then
+    fail "M-retry-7 (never answers): expected post_move_flows_changed with pool closed! rc=$rc out=$out_mr7"
+  fi
+  mr7_tries="$(grep -c '^desktop-cell-1 ' "$stub/u/mf_trace" 2>/dev/null || echo 0)"
+  if [ "$mr7_tries" -lt 3 ]; then
+    fail "M-retry-7 (never answers): expected >= 3 desktop-cell-1 reads (1 preflight + >=2 post-move retries), got ${mr7_tries}"
+  fi
+  # 8: cell that always returns an HTTP error stays an error (fails closed, pool closed).
+  rm -f "$stub/u/state/move-desktop.env" "$stub/u/state/done-desktop.env" "$stub/u/state/pin-desktop.env" "$stub/u/state/flows-desktop-"* "$stub/u/mf_http.count" "$stub/u/cell_state."* "$stub/u/running_img."*
+  printf 'TAMMA_ELSA_DESKTOP_IMAGE=ghcr.io/tam-ma/tamma-elsa:sha-7b9904a\n' > "$stub/u/.env"
+  echo "active" > "$stub/u/status.desktop-cell-1"; echo "active" > "$stub/u/status.desktop-cell-2"
+  : > "$stub/u/log"
+  rc=0; out_mr8="$(run_u op-mr8-err upgrade TARGET_IMAGE="ghcr.io/tam-ma/tamma-elsa:sha-e290001" \
+    MANIFEST_TRY_TIMEOUT=2 MANIFEST_TIMEOUT=4 MANIFEST_RETRY_INTERVAL=1 STUB_MANIFEST_HTTP_ERR_N=99 2>&1)" || rc=$?
+  if [ "$rc" -eq 0 ] || ! grep -q "post_move_flows_changed" <<<"$out_mr8" || grep -q '/v1/admin/cells/register' "$stub/u/log"; then
+    fail "M-retry-8 (persistent HTTP error): expected post_move_flows_changed with pool closed! rc=$rc out=$out_mr8"
+  fi
+  rm -f "$stub/u/mf_http.count" "$stub/u/mf_trace"
+  echo "PASS group: Manifest retries (M-retry-1..8)"
   rm -f "$stub/u/state/flows-desktop-"* "$stub/u/state/elsa-desktop-"*
 
   rm -f "$stub/u/state/move-desktop.env" "$stub/u/state/done-desktop.env" "$stub/u/state/pin-desktop.env" "$stub/u/cell_state."* "$stub/u/running_img."*

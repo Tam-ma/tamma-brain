@@ -83,14 +83,18 @@ require_nonneg_int() {
   fi
 }
 CMD_TIMEOUT="${CMD_TIMEOUT:-30}"
-MANIFEST_TIMEOUT="${MANIFEST_TIMEOUT:-60}"
+MANIFEST_TRY_TIMEOUT="${MANIFEST_TRY_TIMEOUT:-30}"
+MANIFEST_TIMEOUT="${MANIFEST_TIMEOUT:-120}"
+MANIFEST_RETRY_INTERVAL="${MANIFEST_RETRY_INTERVAL:-3}"
 PULL_TIMEOUT="${PULL_TIMEOUT:-900}"
 require_pos_int MIN_FREE_MIB "$MIN_FREE_MIB"
 require_pos_int STOP_TIMEOUT "$STOP_TIMEOUT"
 require_pos_int WAIT_TIMEOUT "$WAIT_TIMEOUT"
 require_pos_int DUMP_TIMEOUT "$DUMP_TIMEOUT"
 require_pos_int CMD_TIMEOUT "$CMD_TIMEOUT"
+require_pos_int MANIFEST_TRY_TIMEOUT "$MANIFEST_TRY_TIMEOUT"
 require_pos_int MANIFEST_TIMEOUT "$MANIFEST_TIMEOUT"
+require_pos_int MANIFEST_RETRY_INTERVAL "$MANIFEST_RETRY_INTERVAL"
 require_pos_int PULL_TIMEOUT "$PULL_TIMEOUT"
 require_nonneg_int DRAIN_WAIT "$DRAIN_WAIT"
 require_nonneg_int CLOSE_RETRY_WAIT "$CLOSE_RETRY_WAIT"
@@ -110,19 +114,20 @@ require_pos_int PULL_LIMIT "$PULL_LIMIT"
 
 RUN_START_SECONDS=$SECONDS
 KILL_GRACE=10
-RUN_DEADLINE_SECONDS="${RUN_DEADLINE_SECONDS:-10740}"
+RUN_DEADLINE_SECONDS="${RUN_DEADLINE_SECONDS:-11040}"
 
 # Complete worst-case budget (counting +10s timeout -k grace on every bounded call,
 # two sha256sum passes per dump, repeated space checks, history reads, foreign backup/network
 # checks, flow-index & bounded manifest retries, second stopped check, repeated session checks,
 # inspections, state writes, and final report):
-# Defaults: B_CMD=40s, B_MANIFEST=100s, B_STOP=130s, B_UP=310s, B_DUMP=340s, B_PULL=910s,
+# Defaults: B_CMD=40s, B_MANIFEST=165s (120s budget + 30s per-try + 5s exec margin + 10s grace),
+#   B_STOP=130s, B_UP=310s, B_DUMP=340s, B_PULL=910s,
 #   B_SESSIONS=404s (5 tries x 2 psql + 4s), B_DUMP_OP=1360s (dump + sha + verify sha + restore -f /dev/null),
 #   B_UNEXP=70s, FINAL_REPORT_BUDGET=360s (2 pool + 6 cells + 1 move-file disk read = 9*B_CMD),
 #   GO_BACK_BUDGET=2604s (43.4m), CLOSE_TO_END_BUDGET=6112s (101.9m),
-#   TOTAL_WORST_CASE_BUDGET=10652s (177.5m) <= RUN_DEADLINE_SECONDS=10740s (179m) < 190m job timeout.
+#   TOTAL_WORST_CASE_BUDGET=10912s (181.9m) <= RUN_DEADLINE_SECONDS=11040s (184m) < 195m job timeout.
 B_CMD=$((CMD_TIMEOUT + KILL_GRACE))
-B_MANIFEST=$((MANIFEST_TIMEOUT + CMD_TIMEOUT + KILL_GRACE))
+B_MANIFEST=$((MANIFEST_TIMEOUT + MANIFEST_TRY_TIMEOUT + 5 + KILL_GRACE))
 B_STOP=$((STOP_LIMIT + KILL_GRACE))
 B_UP=$((UP_LIMIT + KILL_GRACE))
 B_DUMP=$((DUMP_LIMIT + KILL_GRACE))
@@ -1281,27 +1286,45 @@ with urllib.request.build_opener(NoRedir).open(req, timeout=10) as r:
   return 0
 }
 
-# Reads /internal/brain/v1/manifest from a running cell with retries within MANIFEST_TIMEOUT.
+# Reads /internal/brain/v1/manifest from a running cell with bounded retries within
+# MANIFEST_TIMEOUT. Each try has per-try limit MANIFEST_TRY_TIMEOUT (default 30s), tries
+# run strictly sequentially, and failed tries wait at least MANIFEST_RETRY_INTERVAL (default 3s).
 # Accepts only HTTP 200 (curl -f) with a valid JSON object containing flows and flow_store,
-# and verifies the container ID did not change mid-read. Sets CELL_MANIFEST_RAW.
+# verifies the container ID did not change mid-read, and prints elapsed seconds. Sets CELL_MANIFEST_RAW.
 CELL_MANIFEST_RAW=""
 read_cell_manifest() {
-  local svc="$1" deadline=$(( SECONDS + MANIFEST_TIMEOUT )) cid1="" cid2="" body=""
+  local svc="$1" read_start=$SECONDS deadline=$(( SECONDS + MANIFEST_TIMEOUT )) cid1="" cid2="" body="" rem=0 try_secs=0 exec_limit=0 elapsed=0
   CELL_MANIFEST_RAW=""
   while :; do
+    rem=$((deadline - SECONDS))
+    if [ "$rem" -lt 1 ]; then
+      elapsed=$((SECONDS - read_start))
+      echo "manifest_read_secs cell=${svc} secs=${elapsed}"
+      return 1
+    fi
+    try_secs="$MANIFEST_TRY_TIMEOUT"
+    if [ "$try_secs" -gt "$rem" ]; then try_secs="$rem"; fi
+    exec_limit=$((try_secs + 5))
     cid1="$(single_running_cid "$svc" || true)"
     if [ -n "$cid1" ]; then
-      body="$(run_bounded "$CMD_TIMEOUT" "${DC[@]}" exec -T "$svc" curl --http2-prior-knowledge -fsS --max-time 5 http://localhost:8080/internal/brain/v1/manifest </dev/null 2>>"$DETAIL_LOG" || true)"
+      body="$(run_bounded "$exec_limit" "${DC[@]}" exec -T "$svc" curl --http2-prior-knowledge -fsS --max-time "$try_secs" http://localhost:8080/internal/brain/v1/manifest </dev/null 2>>"$DETAIL_LOG" || true)"
       if [ -n "$body" ] && printf '%s' "$body" | run_bounded "$CMD_TIMEOUT" python3 -c 'import json,sys; d=json.load(sys.stdin); assert isinstance(d,dict) and isinstance(d.get("flows"),list) and isinstance(d.get("flow_store"),dict)' 2>/dev/null; then
         cid2="$(single_running_cid "$svc" || true)"
         if [ -n "$cid2" ] && [ "$cid2" = "$cid1" ]; then
           CELL_MANIFEST_RAW="$body"
+          elapsed=$((SECONDS - read_start))
+          echo "manifest_read_secs cell=${svc} secs=${elapsed}"
           return 0
         fi
       fi
     fi
-    if [ "$SECONDS" -ge "$deadline" ]; then return 1; fi
-    sleep 2
+    rem=$((deadline - SECONDS))
+    if [ "$rem" -le "$MANIFEST_RETRY_INTERVAL" ]; then
+      elapsed=$((SECONDS - read_start))
+      echo "manifest_read_secs cell=${svc} secs=${elapsed}"
+      return 1
+    fi
+    sleep "$MANIFEST_RETRY_INTERVAL"
   done
 }
 

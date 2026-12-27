@@ -7,8 +7,8 @@ set -euo pipefail
 
 lock_dir="${TAMMA_STATE_DIR:-/opt/tamma-brain/upgrade-state}"
 mkdir -p "$lock_dir" && chmod 700 "$lock_dir"
-# Longer than upgrade-cell-pool.sh RUN_DEADLINE_SECONDS (10200s = 170m) plus reserve.
-lock_wait="${BACKUP_LOCK_WAIT:-10800}"
+# Longer than upgrade-cell-pool.sh RUN_DEADLINE_SECONDS (11040s = 184m) plus reserve.
+lock_wait="${BACKUP_LOCK_WAIT:-11400}"
 exec 9>"${lock_dir}/deploy.lock"
 if ! flock -w "$lock_wait" 9; then
   echo "::error::Backup could not acquire deploy.lock within ${lock_wait}s; another deploy or pool move is still running." >&2
