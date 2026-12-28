@@ -100,6 +100,7 @@ require_pos_int PULL_TIMEOUT "$PULL_TIMEOUT"
 require_nonneg_int DRAIN_WAIT "$DRAIN_WAIT"
 require_nonneg_int CLOSE_RETRY_WAIT "$CLOSE_RETRY_WAIT"
 require_nonneg_int CLOSED_WARN_SECONDS "$CLOSED_WARN_SECONDS"
+require_pos_int GO_BACK_LIST_WAIT "$GO_BACK_LIST_WAIT"
 
 # Bounded call helper: ends with SIGTERM after <secs> and SIGKILL 10s later.
 # Commands that change cells, images, dumps, gateway registrations, state files or the
@@ -123,37 +124,41 @@ RUN_DEADLINE_SECONDS="${RUN_DEADLINE_SECONDS:-11040}"
 # inspections, state writes, and final report):
 # Defaults: B_CMD=40s, B_MANIFEST=165s (120s budget + 30s per-try + 5s exec margin + 10s grace),
 #   B_STOP=130s, B_UP=310s, B_DUMP=340s, B_PULL=910s,
-#   B_SESSIONS=404s (5 tries x 2 psql + 4s), B_DUMP_OP=1360s (dump + sha + verify sha + restore -f /dev/null),
+#   B_SESSIONS=564s (4 address lookups + 5 tries x 2 psql + 4s), B_DUMP_OP=1360s (dump + sha + verify sha + restore -f /dev/null),
 #   B_UNEXP=70s, FINAL_REPORT_BUDGET=360s (2 pool + 6 cells + 1 move-file disk read = 9*B_CMD),
-#   GO_BACK_BUDGET=2604s (43.4m), CLOSE_TO_END_BUDGET=6152s (102.5m),
-#   TOTAL_WORST_CASE_BUDGET=10992s (183.2m) <= RUN_DEADLINE_SECONDS=11040s (184m) < 195m job timeout.
+#   B_LIST=230s, GO_BACK_BUDGET=2914s (48.6m), CLOSE_TO_END_BUDGET=6582s (109.7m),
+#   TOTAL_WORST_CASE_BUDGET=10927s (182.1m) <= RUN_DEADLINE_SECONDS=11040s (184m) < 195m job timeout.
+# This is a fresh upgrade, the longest way. A later attempt has more image checks, but no trial backup.
 B_CMD=$((CMD_TIMEOUT + KILL_GRACE))
 B_MANIFEST=$((MANIFEST_TIMEOUT + MANIFEST_TRY_TIMEOUT + 5 + KILL_GRACE))
 B_STOP=$((STOP_LIMIT + KILL_GRACE))
 B_UP=$((UP_LIMIT + KILL_GRACE))
 B_DUMP=$((DUMP_LIMIT + KILL_GRACE))
 B_PULL=$((PULL_LIMIT + KILL_GRACE))
-B_SESSIONS=$((10 * B_CMD + 4))
+B_SESSIONS=$((14 * B_CMD + 4))
 B_DUMP_OP=$((4 * B_DUMP))
 B_UNEXP=$((2 * CMD_TIMEOUT + KILL_GRACE))
 # Final report: detect_pool_state (2*B_CMD) + detect_cells_state (6*B_CMD) + MOVE_FILE disk read (B_CMD).
 FINAL_REPORT_BUDGET=$((9 * B_CMD))
+# old_cells_hold_current_list: its reads end with GO_BACK_LIST_WAIT, but one that has begun may take the
+# same time again; + database container lookup + up to 3 move file writes.
+B_LIST=$((2 * GO_BACK_LIST_WAIT + KILL_GRACE + 4 * B_CMD))
 # Go-back worst case: re-stop (B_STOP) + confirm stopped (4*B_CMD) + container checks (4*B_CMD) +
-#   image/tag checks (4*B_CMD) + settings write (B_CMD) + up (B_UP) + parallel wait_cell_ready
-#   (WAIT_TIMEOUT + 4*B_CMD) + open_pool (5*B_CMD) + check_cell_live x2 (8*B_CMD) +
-#   fallback close_pool (8*B_CMD + 4) + FINAL_REPORT_BUDGET (9*B_CMD) + 1*B_CMD margin.
-GO_BACK_BUDGET=$(( B_STOP + B_UP + WAIT_TIMEOUT + 39 * B_CMD + FINAL_REPORT_BUDGET + 4 ))
+#   image/tag checks (4*B_CMD) + settings and move file writes (2*B_CMD) + up (B_UP) + parallel wait_cell_ready
+#   (WAIT_TIMEOUT + 4*B_CMD) + flow list (B_LIST) + open_pool (5*B_CMD) + check_cell_live x2 (8*B_CMD) +
+#   Studio start (B_CMD) + fallback close_pool (8*B_CMD + 4) + FINAL_REPORT_BUDGET (9*B_CMD) + 1*B_CMD margin.
+GO_BACK_BUDGET=$(( B_STOP + B_UP + WAIT_TIMEOUT + 41 * B_CMD + B_LIST + FINAL_REPORT_BUDGET + 4 ))
 # Close-to-end (upgrade): write_move + close_pool (8*B_CMD+4) + write_move + drain (B_CMD+DRAIN_WAIT) +
-#   stop + studio_stop (2*B_STOP+B_CMD) + first assert_stopped/unclean (8*B_CMD) + open runs (B_CMD) + check_space (3*B_CMD) +
-#   network check + clear_sessions (B_CMD + B_SESSIONS) + real dump (B_DUMP_OP) + write_move (B_CMD) +
+#   Studio lookup (B_CMD) + stop + studio_stop (2*B_STOP) + first assert_stopped/unclean (8*B_CMD) +
+#   clear_sessions (B_SESSIONS) + open runs (B_CMD) + check_space (3*B_CMD) + real dump (B_DUMP_OP) + write_move (B_CMD) +
 #   second assert_stopped (4*B_CMD) + post-stop checks (4*B_CMD + B_UNEXP) + settings/move writes (2*B_CMD) + GO_BACK_BUDGET.
-CLOSE_TO_END_BUDGET=$(( 36 * B_CMD + DRAIN_WAIT + 4 + 2 * B_STOP + B_SESSIONS + B_DUMP_OP + B_UNEXP + GO_BACK_BUDGET ))
+CLOSE_TO_END_BUDGET=$(( 35 * B_CMD + DRAIN_WAIT + 4 + 2 * B_STOP + B_SESSIONS + B_DUMP_OP + B_UNEXP + GO_BACK_BUDGET ))
 # Pre-close: history/state reads (3*B_CMD) + foreign backup & DB-network checks x2 (5*B_CMD) + stage (3*B_CMD) +
 #   pull (B_PULL) + preflight inspections/queries & repeated check_space x2 (27*B_CMD) +
-#   flow health/index reads (6*B_CMD) + 4 bounded manifest reads (4*B_MANIFEST) + trial dump (B_DUMP_OP) +
+#   flow health/index reads (6*B_CMD) + 4 manifest reads with one shared limit (B_MANIFEST) + trial dump (B_DUMP_OP) +
 #   open runs (B_CMD) + stuck/unexpected (B_CMD + B_UNEXP).
 # shellcheck disable=SC2034
-TOTAL_WORST_CASE_BUDGET=$(( 46 * B_CMD + 4 * B_MANIFEST + B_PULL + B_DUMP_OP + B_UNEXP + CLOSE_TO_END_BUDGET ))
+TOTAL_WORST_CASE_BUDGET=$(( 46 * B_CMD + B_MANIFEST + B_PULL + B_DUMP_OP + B_UNEXP + CLOSE_TO_END_BUDGET ))
 
 # Cap a step's timeout by the remaining run budget, keeping GO_BACK_BUDGET reserved while armed.
 cap_secs() {
@@ -442,14 +447,14 @@ report_final_state() {
   fi
 }
 
-NEXT_BY_STATE=0 BY_HAND=0 SUMMARY_PRINTED=0 CLOSE_TRIED=0
+NEXT_BY_STATE=0 BY_HAND=0 SUMMARY_PRINTED=0 CLOSE_TRIED=0 STOPPED_BY=""
 fail_stop() {
-  LAST_NEXT_ACTION="$2"
+  LAST_NEXT_ACTION="$2" STOPPED_BY="$1"
   # The message says what went wrong; once a move has closed the pool, what to do next depends on how
   # far it came. Only these name their own next step.
   case "$1" in
     preflight_backup|backup_verify|preflight_restore_image_mismatch|restore_flows_missing|post_move_flows_missing) BY_HAND=1 ;;
-    unclean_stop|unexpected_runs|open_runs|legacy_move_file|older_move_file|move_file_unreadable|done_file_unreadable|other_pool_*|restore_flows_stale|post_move_*) ;;
+    legacy_move_file|older_move_file|move_file_unreadable|done_file_unreadable|other_pool_*|restore_flows_stale|post_move_*) ;;
     *) NEXT_BY_STATE=1 ;;
   esac
   echo "::error title=Pool ${POOL} ${ACTION} failed ($1)::$2" >&2
@@ -463,12 +468,13 @@ fail_stop() {
 
 fail_preflight() { detect_pool_state; fail_stop "$1" "$2"; }
 
-# An upgrade changes nothing that lasts until the first new cell starts: until then the old
-# cells, their image and their database are as they were. CELLS_STARTED in the move file says
-# so for an interrupted move: "yes" is written right before starting new cells, and stays.
+# Nothing that lasts changes until the first new cell starts or a reset_empty begins its database work:
+# until then the old cells, their image and their database are as they were, whichever action the
+# interrupted move had. CELLS_STARTED in the move file says so for an interrupted move: "yes" is written
+# right before starting new cells, and stays.
 # Anything but "no" (an older move file has no such line) means: do not go back.
 arm_go_back() {
-  if [ "$CELLS_STARTED" != "no" ] || [ "$MOVE_ACTION" != "upgrade" ] || [ -n "$PHASE" ] || [ -n "$DB_STATE" ] || [ ! -f "$CELLS_FILE" ]; then return 0; fi
+  if [ "$CELLS_STARTED" != "no" ] || [ "$ACTION" = "restore" ] || [ -n "$PHASE" ] || [ -n "$DB_STATE" ] || [ ! -f "$CELLS_FILE" ]; then return 0; fi
   CAN_GO_BACK=1
   trap 'finish 129' HUP; trap 'finish 130' INT; trap 'finish 141' PIPE; trap 'finish 143' TERM
 }
@@ -509,9 +515,9 @@ old_cells_hold_current_list() {
   if [ -z "${FLOW_CHANNEL:-}" ] || [[ ! "${FLOW_SEQ:-}" =~ ^[0-9]+$ ]]; then return 0; fi
   if [ -z "${DB_CID:-}" ]; then DB_CID="$(single_running_cid "$DB_SVC" || true)"; fi
   while :; do
-    f1="$(read_cell_flows "$CELL1" || true)"; f2="$(read_cell_flows "$CELL2" || true)"
+    f1="$(within_deadline "$deadline" read_cell_flows "$CELL1" || true)"; f2="$(within_deadline "$deadline" read_cell_flows "$CELL2" || true)"
     want=""
-    if fetch_flow_index "$FLOW_CHANNEL" "post" >/dev/null; then want="$(flow_index_seq || true)"; fi
+    if within_deadline "$deadline" fetch_flow_index "$FLOW_CHANNEL" "post" >/dev/null; then want="$(within_deadline "$deadline" flow_index_seq || true)"; fi
     s1="${f1#"${FLOW_CHANNEL} "}"; s2="${f2#"${FLOW_CHANNEL} "}"
     for n in "$want" "$s1" "$s2"; do raise_flow_seq "$n" || return 1; done
     if [ -n "$want" ] && [ "$want" -ge "$FLOW_SEQ" ] && [ "$f1" = "${FLOW_CHANNEL} ${want}" ] && [ "$f2" = "$f1" ]; then return 0; fi
@@ -534,7 +540,7 @@ raise_flow_seq() {
 }
 
 go_back() {
-  local old_bak w_end gb_rc1=0 gb_rc2=0 gb_p1 gb_p2
+  local old_bak w_end gb_rc1=0 gb_rc2=0 gb_p1 gb_p2 studio_svcs=()
   echo ">>> [${POOL}] No new cell was started yet: starting the old cells and opening the pool again" || true
   # A signal can arrive while the cells are still being stopped: let that end first (bounded).
   if [ -n "${stop_pid:-}" ]; then
@@ -596,6 +602,11 @@ go_back() {
     close_pool "${failed_cell:-$CELL1}" || true
     return 1
   fi
+  if [ -n "$STUDIO_STOPPED" ]; then
+    IFS=',' read -r -a studio_svcs <<<"$STUDIO_STOPPED"
+    run_bounded --keep-lock "$CMD_TIMEOUT" "${DC[@]}" start "${studio_svcs[@]}" </dev/null >>"$DETAIL_LOG" 2>&1 \
+      || echo "::warning title=Studio not started::This move stopped the Studio of ${POOL} and could not start it again; the next normal deploy starts it." >&2 || true
+  fi
   rm -f "$MOVE_FILE"
 }
 
@@ -647,7 +658,7 @@ check_unexpected_runs() {
 # part of another run count, too. What can't be read counts as open. This never ends a run.
 # Sets open_v (none, some or unknown). Read-only: works on a running and a stopped pool.
 check_open_runs() {
-  open_v="$(run_psql "$DB_CID" elsa -t -A <<'SQL' || true
+  open_v="$(run_psql "$DB_CID" elsa -t -A <<'SQL'
 SELECT to_regclass('"Elsa"."WorkflowInstances"') IS NULL AS missing \gset
 \if :missing
 \echo missing
@@ -655,36 +666,29 @@ SELECT to_regclass('"Elsa"."WorkflowInstances"') IS NULL AS missing \gset
 SELECT CASE WHEN EXISTS (SELECT 1 FROM "Elsa"."WorkflowInstances" WHERE "Status" IS DISTINCT FROM 'Finished') THEN 'some' ELSE 'none' END;
 \endif
 SQL
-)"
-  # Only a database this move has just made new has no table yet.
-  if [ "$open_v" = "missing" ] && { [ "$PHASE" = "db_done" ] || [ "$PHASE" = "fix_forward" ]; }; then open_v="none"; fi
+)" || open_v="unknown"  # whatever it printed before it failed
+  # Only a database that this move has emptied may have no table yet.
+  if [ "$open_v" = "missing" ] && [ "$DB_EMPTIED" = "yes" ]; then open_v="none"; fi
   case "$open_v" in none|some) ;; *) open_v="unknown" ;; esac
   echo "open runs: ${POOL} ${open_v}"
 }
 
-# A restore puts back what the check has already seen. The image that started last may start again:
-# it is the engine these runs belong to, and after reopening it is the only way to open the pool. Which one
-# that is, the containers of both cells say: a restore in between may have started another than the last upgrade.
+# A restore puts back what the check has already seen, and an image whose move has begun to open the pool
+# has passed it: that one may start again, with the runs that are its own by now.
 open_runs_matter() {
   if [ "$MOVE_ACTION" = "restore" ] || [ "$PHASE" = "reopening" ] || [ -n "$DB_STATE" ]; then return 1; fi
   if [ "$MOVE_ACTION" = "reset_empty" ] && [ -n "$PHASE" ]; then return 1; fi
-  if [ "$PHASE" = "fix_forward" ] && check_pool_containers_image "$NEW_IMAGE_ID" 1; then return 1; fi
+  if [ "$PHASE" = "fix_forward" ] && recorded_image_again; then return 1; fi
 }
 
-# What can be done about them, by how far the move has come.
-open_runs_next() {
-  if [ "$PHASE" = "fix_forward" ]; then
-    echo "Repeat the last action that started cells, with the same image, to open the pool again. Then let the runs finish or have them ended by whoever they belong to, then move."
-  elif [ "$CELLS_STARTED" = "yes" ] && [ -n "$BACKUP_FILE" ]; then
-    echo "Run restore with pool_upgrade_restore_move_id=${MOVE_ID} to open the pool on its old image and the checked backup, let the runs finish or have them ended by whoever they belong to, then move."
-  else echo "Let the runs finish or have them ended by whoever they belong to, then start the move again."; fi
+# The image the move file names, and it has started here: a cell has it, or no cell is left.
+recorded_image_again() {
+  if [ "${HELD[2]:-}" != "$NEW_IMAGE_ID" ]; then return 1; fi
+  check_pool_containers_image "$NEW_IMAGE_ID" 0 || check_service_containers_image "$CELL1" "$NEW_IMAGE_ID" 1 || check_service_containers_image "$CELL2" "$NEW_IMAGE_ID" 1
 }
 
-# A reset_empty that has not touched the database can go back like an upgrade: the runs are in the old cells' database.
-arm_go_back_for_open_runs() {
-  if [ "$MOVE_ACTION" = "reset_empty" ] && [ "$CELLS_STARTED" = "no" ] && [ -z "$PHASE" ] && [ -z "$DB_STATE" ] && [ -f "$MOVE_FILE" ] && [ -f "$CELLS_FILE" ]; then
-    CAN_GO_BACK=1
-  fi
+refuse_open_runs() {
+  "$1" "open_runs" "${POOL} has open runs, or they could not be read (open=${open_v}); the engine is moved only when there is none, and this attempt started no new cell. While the pool is open, let the runs finish or have them ended by whoever they belong to, then start the move again."
 }
 
 open_runs_accepted() {
@@ -748,7 +752,7 @@ sys.exit(0 if ok else 1)
 
 load_state_file() {
   local f="$1" strict_ids=0
-  OP_ID="" MOVE_ID="" MOVE_ACTION="" OLD_IMAGE="" OLD_IMAGE_ID="" OLD_IMAGE_DIGEST="" NEW_IMAGE="" NEW_IMAGE_ID="" PRIOR_IMAGE_IDS="" STARTED_IMAGE_IDS="" LAST_UPGRADE_IMAGE_ID="" MAX_STARTED_ENGINE="" CELL_DB_ADDRS="" FLOW_CHANNEL="" FLOW_SEQ="" OLD_RESUME="" NEW_RESUME="" BACKUP_FILE="" BACKUP_SHA256="" PHASE="" DB_STATE="" CLOSED_AT="" CELLS_STARTED=""
+  OP_ID="" MOVE_ID="" MOVE_ACTION="" OLD_IMAGE="" OLD_IMAGE_ID="" OLD_IMAGE_DIGEST="" NEW_IMAGE="" NEW_IMAGE_ID="" PRIOR_IMAGE_IDS="" STARTED_IMAGE_IDS="" LAST_UPGRADE_IMAGE_ID="" MAX_STARTED_ENGINE="" CELL_DB_ADDRS="" FLOW_CHANNEL="" FLOW_SEQ="" OLD_RESUME="" NEW_RESUME="" BACKUP_FILE="" BACKUP_SHA256="" PHASE="" DB_STATE="" CLOSED_AT="" CELLS_STARTED="" DB_EMPTIED="" STUDIO_STOPPED=""
   if [ ! -f "$f" ] || [ -d "$f" ] || [ ! -r "$f" ] || ! bash -n "$f" 2>/dev/null; then return 1; fi
   if is_prod_path "${COMPOSE_DIR:-}" || is_prod_path "${STATE_DIR:-}"; then strict_ids=1; fi
   STRICT_IDS="$strict_ids" run_bounded "$CMD_TIMEOUT" python3 -c '
@@ -771,12 +775,13 @@ want = {
     "FLOW_CHANNEL": sq + r"|[a-z0-9-]+", "FLOW_SEQ": sq + "|[0-9]+",
     "OLD_RESUME": flag, "NEW_RESUME": flag, "BACKUP_FILE": word, "BACKUP_SHA256": word,
     "PHASE": sq + "|db_done|reopening|fix_forward", "DB_STATE": sq + "|restore|reset_empty", "CLOSED_AT": sq + "|[0-9]+",
-    "CELLS_STARTED": sq + "|yes|no",
+    "CELLS_STARTED": sq + "|yes|no", "DB_EMPTIED": sq + "|yes",
+    "STUDIO_STOPPED": sq + r"|(?:cloudflared-)?studio-[a-z]+(?:\\?,(?:cloudflared-)?studio-[a-z]+)*",
 }
 with open(sys.argv[1], encoding="utf-8") as fh:
     lines = [ln.partition("=") for ln in fh.read().split("\n") if ln]
 keys = [k for k, _, _ in lines]
-req = set(want) - {"CELLS_STARTED", "NEW_IMAGE_ID", "PRIOR_IMAGE_IDS", "STARTED_IMAGE_IDS", "LAST_UPGRADE_IMAGE_ID", "MAX_STARTED_ENGINE", "CELL_DB_ADDRS", "FLOW_CHANNEL", "FLOW_SEQ"}
+req = set(want) - {"CELLS_STARTED", "DB_EMPTIED", "STUDIO_STOPPED", "NEW_IMAGE_ID", "PRIOR_IMAGE_IDS", "STARTED_IMAGE_IDS", "LAST_UPGRADE_IMAGE_ID", "MAX_STARTED_ENGINE", "CELL_DB_ADDRS", "FLOW_CHANNEL", "FLOW_SEQ"}
 ok = len(keys) == len(set(keys)) and req <= set(keys) <= set(want) and all(re.fullmatch(want[k], v, re.ASCII) for k, _, v in lines)
 if ok:
     for k, _, v in lines:
@@ -847,10 +852,22 @@ load_prior_ids_from_done() {
   printf '%s' "$res"
 }
 
+# HELD: action, image, image ID, resume switch and phase as the move file has them. Once a move has started
+# cells or done its database work, repeating what the file names is what opens the pool again. So another
+# image is only a candidate until it has passed every check: the file keeps the old lines until right before
+# that image's first cell starts (or, for reset_empty, its database work begins).
+HELD=()
+hold_record() {
+  if [ -n "$PHASE" ] || [ "$CELLS_STARTED" != "no" ]; then HELD=("$MOVE_ACTION" "$NEW_IMAGE" "$NEW_IMAGE_ID" "$NEW_RESUME" "$PHASE"); fi
+}
+
 write_move_file_raw() {
   local c
-  c="$(printf 'OP_ID=%q\nMOVE_ID=%q\nMOVE_ACTION=%q\nOLD_IMAGE=%q\nOLD_IMAGE_ID=%q\nOLD_IMAGE_DIGEST=%q\nNEW_IMAGE=%q\nNEW_IMAGE_ID=%q\nPRIOR_IMAGE_IDS=%q\nSTARTED_IMAGE_IDS=%q\nLAST_UPGRADE_IMAGE_ID=%q\nMAX_STARTED_ENGINE=%q\nCELL_DB_ADDRS=%q\nFLOW_CHANNEL=%q\nFLOW_SEQ=%q\nOLD_RESUME=%q\nNEW_RESUME=%q\nBACKUP_FILE=%q\nBACKUP_SHA256=%q\nPHASE=%q\nDB_STATE=%q\nCLOSED_AT=%q\nCELLS_STARTED=%q\n' \
-    "$OP_ID" "$MOVE_ID" "$MOVE_ACTION" "$OLD_IMAGE" "$OLD_IMAGE_ID" "$OLD_IMAGE_DIGEST" "$NEW_IMAGE" "$NEW_IMAGE_ID" "$PRIOR_IMAGE_IDS" "$STARTED_IMAGE_IDS" "$LAST_UPGRADE_IMAGE_ID" "$MAX_STARTED_ENGINE" "$CELL_DB_ADDRS" "$FLOW_CHANNEL" "$FLOW_SEQ" "$OLD_RESUME" "$NEW_RESUME" "$BACKUP_FILE" "$BACKUP_SHA256" "$PHASE" "$DB_STATE" "$CLOSED_AT" "$CELLS_STARTED")"
+  if [ -n "${HELD[0]:-}" ]; then
+    local MOVE_ACTION="${HELD[0]}" NEW_IMAGE="${HELD[1]}" NEW_IMAGE_ID="${HELD[2]}" NEW_RESUME="${HELD[3]}" PHASE="${HELD[4]}"
+  fi
+  c="$(printf 'OP_ID=%q\nMOVE_ID=%q\nMOVE_ACTION=%q\nOLD_IMAGE=%q\nOLD_IMAGE_ID=%q\nOLD_IMAGE_DIGEST=%q\nNEW_IMAGE=%q\nNEW_IMAGE_ID=%q\nPRIOR_IMAGE_IDS=%q\nSTARTED_IMAGE_IDS=%q\nLAST_UPGRADE_IMAGE_ID=%q\nMAX_STARTED_ENGINE=%q\nCELL_DB_ADDRS=%q\nFLOW_CHANNEL=%q\nFLOW_SEQ=%q\nOLD_RESUME=%q\nNEW_RESUME=%q\nBACKUP_FILE=%q\nBACKUP_SHA256=%q\nPHASE=%q\nDB_STATE=%q\nCLOSED_AT=%q\nCELLS_STARTED=%q\nDB_EMPTIED=%q\nSTUDIO_STOPPED=%q\n' \
+    "$OP_ID" "$MOVE_ID" "$MOVE_ACTION" "$OLD_IMAGE" "$OLD_IMAGE_ID" "$OLD_IMAGE_DIGEST" "$NEW_IMAGE" "$NEW_IMAGE_ID" "$PRIOR_IMAGE_IDS" "$STARTED_IMAGE_IDS" "$LAST_UPGRADE_IMAGE_ID" "$MAX_STARTED_ENGINE" "$CELL_DB_ADDRS" "$FLOW_CHANNEL" "$FLOW_SEQ" "$OLD_RESUME" "$NEW_RESUME" "$BACKUP_FILE" "$BACKUP_SHA256" "$PHASE" "$DB_STATE" "$CLOSED_AT" "$CELLS_STARTED" "$DB_EMPTIED" "$STUDIO_STOPPED")"
   atomic_write "$MOVE_FILE" "$c"
 }
 
@@ -1187,10 +1204,12 @@ require_clear_elsa_sessions() {
   fi
 }
 
+# check_open with 1: for a new move, which saves both registrations and needs both cells active. Going back
+# registers both, so a cell that was offline before would come back with it.
 gateway_cells() {
   local mode="$1" save_flag="${2:-0}" raw
   raw="$(admin_req GET /v1/admin/cells)" || return 1
-  printf '%s' "$raw" | MODE="$mode" POOL="$POOL" OTHER="$OTHER_POOL" C1="$CELL1" C2="$CELL2" CELLS_FILE="$CELLS_FILE" run_bounded "$CMD_TIMEOUT" python3 -c '
+  printf '%s' "$raw" | MODE="$mode" NEW_MOVE="$save_flag" POOL="$POOL" OTHER="$OTHER_POOL" C1="$CELL1" C2="$CELL2" CELLS_FILE="$CELLS_FILE" run_bounded "$CMD_TIMEOUT" python3 -c '
 import json, os, sys
 mode, pool, other, c1, c2 = (os.environ[k] for k in ("MODE", "POOL", "OTHER", "C1", "C2"))
 all_cells = json.load(sys.stdin).get("cells", [])
@@ -1200,6 +1219,7 @@ if mode == "check_open":
     other_cells = {c["cell_id"]: c for c in all_cells if c.get("pool") == other}
     assert set(other_cells.keys()) == {f"{other}-cell-1", f"{other}-cell-2"}, "other pool incomplete"
     assert all(other_cells[cid].get("status") == "active" for cid in other_cells), "other pool not fully active"
+    assert os.environ["NEW_MOVE"] != "1" or all(c.get("status") == "active" for c in actual.values()), "pool not fully active"
     keep = ("cell_id", "pool", "base_url", "region", "weight", "max_tenants")
     json.dump([{k: actual[cid][k] for k in keep if k in actual[cid]} for cid in (c1, c2)], sys.stdout, indent=2)
 else:
@@ -1680,6 +1700,12 @@ set_next_step() {
     NEXT_STEP="Next step: ${wf} ${same_args}"
     IF_AGAIN="If it stops here again: look at the log of the named cell, then run upgrade with a fixed newer image tag (restore is refused by now)"
   fi
+  # What stopped this attempt is still there when the step comes to the same check again.
+  case "${STOPPED_BY}:${PHASE}" in
+    unclean_stop:reopening) ;;
+    unclean_stop:*) NEXT_STEP="Next step: look at the log of the named cell first, then ${NEXT_STEP#Next step: }, pool_upgrade_accept_unclean_stop=true" ;;
+    unexpected_runs:fix_forward) NEXT_STEP="${NEXT_STEP}, pool_upgrade_accept_unexpected_runs=true" ;;
+  esac
 }
 
 # Stops with the pool closed, and the same text for the run's summary page.
@@ -2037,7 +2063,7 @@ fi
 # go_back (so a backup refusal never restarts cells or reopens the pool), then arm go_back
 # BEFORE staging files or pulling the target image.
 FRESH_MOVE=0
-OP_ID="$IN_OP_ID" MOVE_ID="" MOVE_ACTION="" OLD_IMAGE="" OLD_IMAGE_ID="" OLD_IMAGE_DIGEST="" NEW_IMAGE="" NEW_IMAGE_ID="" PRIOR_IMAGE_IDS="" STARTED_IMAGE_IDS="" LAST_UPGRADE_IMAGE_ID="" MAX_STARTED_ENGINE="" CELL_DB_ADDRS="" FLOW_CHANNEL="" FLOW_SEQ="" OLD_RESUME="" NEW_RESUME="" BACKUP_FILE="" BACKUP_SHA256="" PHASE="" DB_STATE="" CLOSED_AT="" CELLS_STARTED=""
+OP_ID="$IN_OP_ID" MOVE_ID="" MOVE_ACTION="" OLD_IMAGE="" OLD_IMAGE_ID="" OLD_IMAGE_DIGEST="" NEW_IMAGE="" NEW_IMAGE_ID="" PRIOR_IMAGE_IDS="" STARTED_IMAGE_IDS="" LAST_UPGRADE_IMAGE_ID="" MAX_STARTED_ENGINE="" CELL_DB_ADDRS="" FLOW_CHANNEL="" FLOW_SEQ="" OLD_RESUME="" NEW_RESUME="" BACKUP_FILE="" BACKUP_SHA256="" PHASE="" DB_STATE="" CLOSED_AT="" CELLS_STARTED="" DB_EMPTIED="" STUDIO_STOPPED=""
 if [ -e "$MOVE_FILE" ] || [ -L "$MOVE_FILE" ]; then
   POOL_STATE="unknown"
   if ! load_state_file "$MOVE_FILE"; then
@@ -2082,9 +2108,7 @@ if [ -e "$MOVE_FILE" ] || [ -L "$MOVE_FILE" ]; then
   # Check for foreign DB sessions / backups BEFORE arming go_back so refusing does not
   # restart old cells or reopen the pool while a backup is running.
   refuse_if_foreign_session
-  if [ "$ACTION" = "upgrade" ] && [ -z "$PHASE" ] && [ -z "$DB_STATE" ]; then
-    arm_go_back
-  fi
+  arm_go_back
 else
   FRESH_MOVE=1
   if [ "$ACTION" = "restore" ]; then
@@ -2218,6 +2242,7 @@ if [ "$FRESH_MOVE" = "0" ]; then
       echo ">>> [${POOL}] Finishing ${MOVE_ACTION} from phase=reopening (move_id=${MOVE_ID})"
     elif [ "$ACTION" = "upgrade" ]; then
       echo ">>> [${POOL}] Fixing forward to ${TARGET_IMAGE##*:} after reopening (re-closing & stopping; DB untouched; move_id=${MOVE_ID})"
+      hold_record
       MOVE_ACTION="upgrade"; NEW_IMAGE="$TARGET_IMAGE"; NEW_IMAGE_ID="$RESOLVED_TARGET_ID"; NEW_RESUME="true"; PHASE="fix_forward"
     else
       fail_preflight "reopening_locked" "Pool ${POOL} already started reopening (database is locked; restore and reset_empty are refused). Re-run upgrade with the current or a fixed image tag."
@@ -2228,6 +2253,7 @@ if [ "$FRESH_MOVE" = "0" ]; then
       NEW_IMAGE_ID="$RESOLVED_TARGET_ID"
     elif [ "$ACTION" = "upgrade" ]; then
       echo ">>> [${POOL}] Fixing forward to ${TARGET_IMAGE##*:} after database step (DB untouched; move_id=${MOVE_ID})"
+      hold_record
       MOVE_ACTION="upgrade"; NEW_IMAGE="$TARGET_IMAGE"; NEW_IMAGE_ID="$RESOLVED_TARGET_ID"; NEW_RESUME="true"; PHASE="fix_forward"
     else
       fail_preflight "db_done_locked" "Database ${MOVE_ACTION} for ${POOL} already finished and cells may have started. Re-run ${MOVE_ACTION} (DB untouched) or run upgrade with a fixed image tag."
@@ -2237,6 +2263,7 @@ if [ "$FRESH_MOVE" = "0" ]; then
     MOVE_ACTION="restore"; NEW_IMAGE="$OLD_IMAGE"; NEW_IMAGE_ID="$OLD_IMAGE_ID"; NEW_RESUME="$OLD_RESUME"
   else
     echo ">>> [${POOL}] Taking over unfinished ${MOVE_ACTION} as ${ACTION} (${TARGET_IMAGE##*:}; move_id=${MOVE_ID})"
+    hold_record
     MOVE_ACTION="$ACTION"; NEW_IMAGE="$TARGET_IMAGE"; NEW_IMAGE_ID="$RESOLVED_TARGET_ID"; NEW_RESUME="true"
   fi
 fi
@@ -2346,10 +2373,7 @@ fi
 # only then can no new run start.
 if open_runs_matter; then
   check_open_runs
-  if ! open_runs_accepted; then
-    arm_go_back_for_open_runs
-    fail_preflight "open_runs" "${POOL} has open runs, or they could not be read (open=${open_v}); the engine is moved only when there is none. This attempt changed nothing. $(open_runs_next)"
-  fi
+  if ! open_runs_accepted; then refuse_open_runs fail_preflight; fi
 fi
 
 # Everything read-only that can fail later runs once now, while the pool is open and serving:
@@ -2372,7 +2396,7 @@ if [ "$MOVE_ACTION" = "upgrade" ] && [ "$FRESH_MOVE" = "1" ]; then
 fi
 
 if [ "$PHASE" != "reopening" ]; then
-  gateway_cells "check_open" "$FRESH_MOVE" || fail_preflight "preflight_gateway" "Gateway check failed: ensure both ${POOL} cells exist and ${OTHER_POOL} is open."
+  gateway_cells "check_open" "$FRESH_MOVE" || fail_preflight "preflight_gateway" "Gateway check failed: both ${POOL} cells must be registered and both ${OTHER_POOL} cells active; a new move also needs both ${POOL} cells active. Register an offline cell again first (\"Manual recovery when move state is lost\" in docs/HETZNER-DEPLOYMENT.md)."
   if [ -z "$PHASE" ]; then
     check_space "$DB_CID" || fail_preflight "preflight_disk" "Not enough free space (need >= 3x DB size and >= ${MIN_FREE_MIB} MiB at backup dir and DB volume)."
     if [ -n "$BACKUP_FILE" ]; then verify_backup "$DB_CID" "$BACKUP_FILE" "$BACKUP_SHA256" || fail_preflight "preflight_backup" "Saved backup failed verification."; fi
@@ -2393,6 +2417,10 @@ if [ "$PHASE" != "reopening" ]; then
     atomic_write "${STATE_DIR}/flows-${POOL}-${MOVE_ID}.json" "$FLOW_SNAPSHOT_JSON" \
       || fail_stop "write_move_file" "Could not write pre-move loaded flow snapshot."
   fi
+  # The optional Studio services that will be stopped with the cells: going back starts them again.
+  while IFS= read -r svc; do
+    if [[ "$svc" =~ ^(cloudflared-)?studio-${POOL}$ ]]; then STUDIO_STOPPED="$(add_prior_id "$STUDIO_STOPPED" "$svc")"; fi
+  done < <(run_bounded "$CMD_TIMEOUT" docker ps --filter "name=studio-${POOL}" --format '{{.Label "com.docker.compose.service"}}' 2>>"$DETAIL_LOG" || true)
   write_move_file
   echo ">>> [${POOL}] Move ID: ${MOVE_ID}"
 
@@ -2414,7 +2442,7 @@ if [ "$PHASE" != "reopening" ]; then
   stop_pid=$!; test_hook "during_stop"
   wait "$stop_pid" || { stop_pid=""; fail_stop "stop_cells" "Failed stopping ${POOL} cells."; }
   stop_pid=""
-  if [ -n "$(run_bounded "$CMD_TIMEOUT" docker ps -q --filter "name=studio-${POOL}" 2>>"$DETAIL_LOG" || true)" ]; then
+  if [ -n "$STUDIO_STOPPED" ]; then
     run_bounded --keep-lock "$STOP_LIMIT" "${DC[@]}" stop -t 30 "studio-${POOL}" "cloudflared-studio-${POOL}" >>"$DETAIL_LOG" 2>&1 || true
   fi
   assert_pool_stopped
@@ -2431,7 +2459,7 @@ if [ "$PHASE" != "reopening" ]; then
       read -r st ec oom <<<"$info"
       if [ "$st" = "created" ] || { [ "$st" = "exited" ] && [ "$ec" = "0" ] && [ "$oom" = "false" ]; }; then echo "${svc}: stopped cleanly"
       elif [ "$ACCEPT_UNCLEAN_STOP" = "1" ]; then echo "::warning title=Unclean cell stop accepted::${svc} exited with status=${st} exit=${ec} oom=${oom}."
-      elif [ "$PHASE" = "fix_forward" ]; then fail_stop "unclean_stop" "${svc} did not stop cleanly (status=${st}, exit=${ec}, oom=${oom}). Re-run upgrade with pool_upgrade_accept_unclean_stop=true (restore and reset_empty are refused after reopening)."
+      elif [ "$PHASE" = "fix_forward" ]; then fail_stop "unclean_stop" "${svc} did not stop cleanly (status=${st}, exit=${ec}, oom=${oom}). Look at its log, then repeat with pool_upgrade_accept_unclean_stop=true."
       elif [ "$PHASE" = "db_done" ]; then fail_stop "unclean_stop" "${svc} did not stop cleanly (status=${st}, exit=${ec}, oom=${oom}). Re-run ${MOVE_ACTION} with pool_upgrade_accept_unclean_stop=true (database will not be touched again)."
       elif [ -n "$BACKUP_FILE" ] && [ -n "$BACKUP_SHA256" ]; then fail_stop "unclean_stop" "${svc} did not stop cleanly (status=${st}, exit=${ec}, oom=${oom}). After investigating the unclean stop, start a new dispatch with pool_upgrade_accept_unclean_stop=true. You may also choose restore with an empty tag, pool_upgrade_restore_move_id=${MOVE_ID}, and the same acceptance flag if you intend to roll back to the checked backup."
       else fail_stop "unclean_stop" "${svc} did not stop cleanly (status=${st}, exit=${ec}, oom=${oom}). Start a new dispatch with pool_upgrade_accept_unclean_stop=true (no checked backup exists yet, so restore is not available)."; fi
@@ -2440,13 +2468,12 @@ if [ "$PHASE" != "reopening" ]; then
   done
   t_stop=$((SECONDS - t0))
 
-  # The gateway takes no new run and both cells are stopped: what is open now is all there is.
+  # The gateway takes no new run and both cells are stopped. Once their last database sessions have ended,
+  # too, nothing they still had to write is missing: what is open now is all there is.
   if open_runs_matter; then
+    require_clear_elsa_sessions "$DB_CID" "count the open runs"
     check_open_runs
-    if ! open_runs_accepted; then
-      arm_go_back_for_open_runs
-      fail_stop "open_runs" "${POOL} has open runs, or they could not be read (open=${open_v}); this attempt started no new cell. $(open_runs_next)"
-    fi
+    if ! open_runs_accepted; then refuse_open_runs fail_stop; fi
   fi
 else
   [ -f "$CELLS_FILE" ] || fail_stop "preflight_gateway" "Saved registrations missing during reopening."
@@ -2466,7 +2493,6 @@ if [ -z "$PHASE" ]; then
     echo ">>> [${POOL}] Backing up ${DB_SVC} and verifying full archive (move_id=${MOVE_ID})"
     dump="${STATE_DIR}/elsa-${POOL}-${MOVE_ID}.pgdump.gz"; tmp_dump="${dump}.tmp.$$"
     check_space "$DB_CID" || fail_stop "backup_space" "Not enough free space for the backup; database was not modified."
-    require_clear_elsa_sessions "$DB_CID" "start backup"
     dump_database "$tmp_dump" || fail_stop "backup" "Database backup failed or could not be verified; database was not modified."
     sha="$DUMP_SHA"
     mv "$tmp_dump" "$dump" || { rm -f "$tmp_dump"; fail_stop "backup" "Could not finalize backup file."; }
@@ -2480,7 +2506,9 @@ if [ -z "$PHASE" ]; then
   # Step 5: for restore / reset_empty: record DB_STATE before drop, clear after load/create finishes.
   if [ "$MOVE_ACTION" = "restore" ] || [ "$MOVE_ACTION" = "reset_empty" ]; then
     t0=$SECONDS
-    DB_STATE="$MOVE_ACTION"; write_move_file
+    # From here on the database changes: the old cells can't simply start again.
+    CAN_GO_BACK=0
+    DB_STATE="$MOVE_ACTION" DB_EMPTIED="" HELD=(); write_move_file
     echo ">>> [${POOL}] Recreating database 'elsa' (${MOVE_ACTION})"
     require_clear_elsa_sessions "$DB_CID" "drop database 'elsa'"
     run_psql "$DB_CID" postgres <<<"DROP DATABASE IF EXISTS elsa;" || fail_stop "db_drop" "Failed dropping database 'elsa'."
@@ -2498,7 +2526,9 @@ if [ -z "$PHASE" ]; then
         || fail_stop "restore_load" "Failed loading backup into 'elsa'."
     fi
     run_psql "$DB_CID" elsa -c 'SELECT 1' >/dev/null || fail_stop "db_verify" "Database 'elsa' did not answer SELECT 1 after ${MOVE_ACTION}."
-    DB_STATE=""; PHASE="db_done"; write_move_file
+    DB_STATE=""; PHASE="db_done"
+    if [ "$MOVE_ACTION" = "reset_empty" ]; then DB_EMPTIED="yes"; fi
+    write_move_file
     t_db=$((SECONDS - t0))
   fi
   assert_pool_stopped
@@ -2550,8 +2580,8 @@ prev_cs="$CELLS_STARTED"
 prev_started="$STARTED_IMAGE_IDS"
 prev_last_upg="$LAST_UPGRADE_IMAGE_ID"
 prev_max_eng="$MAX_STARTED_ENGINE"
-if [ "$CELLS_STARTED" != "yes" ]; then
-  CELLS_STARTED="yes"
+if [ "$CELLS_STARTED" != "yes" ] || [ -n "${HELD[0]:-}" ]; then
+  CELLS_STARTED="yes" HELD=()
   need_start_write=1
 fi
 if [ "$MOVE_ACTION" != "restore" ] && [[ "${TARGET_ENGINE:-}" =~ ^[1-9][0-9]*$ ]]; then
