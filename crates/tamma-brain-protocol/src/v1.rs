@@ -547,10 +547,12 @@ struct StartIssue {
     summary: String,
     #[serde(default)]
     labels: Vec<String>,
-    /// As [`IssueContext::language`].
+    /// Primary language of the repository, e.g. `rust`, `typescript`.
     #[serde(default)]
     language: Option<String>,
-    /// As [`IssueContext::assumptions`].
+    /// What the client chose where nobody stated a preference. Passed to the
+    /// cell as sent, whatever its shape; only its size is capped
+    /// ([`limits::MAX_CLIENT_ASSUMPTIONS_BYTES`]).
     #[serde(default)]
     assumptions: Option<serde_json::Value>,
 }

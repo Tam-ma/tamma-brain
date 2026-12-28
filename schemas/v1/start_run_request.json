@@ -175,7 +175,7 @@
       "type": "object",
       "properties": {
         "assumptions": {
-          "description": "As [`IssueContext::assumptions`].",
+          "description": "What the client chose where nobody stated a preference. Passed to the cell as sent, whatever its shape; only its size is capped ([`limits::MAX_CLIENT_ASSUMPTIONS_BYTES`]).",
           "default": null
         },
         "labels": {
@@ -186,7 +186,7 @@
           }
         },
         "language": {
-          "description": "As [`IssueContext::language`].",
+          "description": "Primary language of the repository, e.g. `rust`, `typescript`.",
           "default": null,
           "type": [
             "string",

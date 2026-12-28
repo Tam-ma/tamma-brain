@@ -124,12 +124,21 @@ async fn the_catalog_lists_what_the_cell_says_in_lites_shape_with_tier_full() {
 async fn a_start_needs_no_text_where_the_catalog_says_so() {
     let h = Harness::new();
     let c = h.client("tenant-1", "seat-1").await;
-    desktop(&h).catalog_reply(Some((200, cell_catalog())));
-    assert_eq!(c.catalog().await.body.get("start_without_text"), None);
     let mut announced = cell_catalog();
+    announced["workflows"][0]["id"] = json!("desktop-issue-cycle");
+    desktop(&h).catalog_reply(Some((200, announced.clone())));
+    let listed = c.catalog().await;
+    assert_eq!(listed.status, StatusCode::OK, "{}", listed.body);
+    assert_eq!(listed.body.get("start_without_text"), None);
     announced["start_without_text"] = json!(true);
     desktop(&h).catalog_reply(Some((200, announced.clone())));
-    assert_eq!(c.catalog().await.body["start_without_text"], json!(true));
+    let listed = c.catalog().await;
+    assert_eq!(listed.status, StatusCode::OK, "{}", listed.body);
+    assert_eq!(listed.body["start_without_text"], json!(true));
+    let offered = &listed.body["workflows"][0];
+    assert_eq!(offered["available"], json!(true));
+    let id = offered["id"].clone();
+    assert_eq!(id, "desktop-issue-cycle");
 
     let cases = [
         (None, json!([])),
@@ -140,7 +149,7 @@ async fn a_start_needs_no_text_where_the_catalog_says_so() {
         ),
     ];
     for (n, (issue, labels)) in cases.into_iter().enumerate() {
-        let mut body = json!({"workflow_id": "desktop-issue-cycle", "protocol_version": "v2"});
+        let mut body = json!({"workflow_id": id, "protocol_version": "v2"});
         if let Some(issue) = issue {
             body["issue"] = issue;
         }
