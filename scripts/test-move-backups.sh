@@ -1,12 +1,13 @@
 #!/usr/bin/env bash
-# Tests deploy/hetzner/move-backups.sh and check-move-backup.sh with real age.
+# Tests deploy/hetzner/move-backups.sh, move-backups-run.sh and check-move-backup.sh
+# with real age.
 #   test-move-backups.sh [--postgres]
-# With --postgres (CI): a real dump goes through encrypt, decrypt, compare, restore.
+# With --postgres (CI): real dumps go through the whole run, with ssh replaced by a
+# local shell.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 root="$PWD"
 script="$root/deploy/hetzner/move-backups.sh"
-check="$root/deploy/hetzner/check-move-backup.sh"
 wf="$root/.github/workflows/move-backups.yml"
 failures=0
 fail() { echo "FAIL: $1"; failures=$((failures + 1)); }
@@ -39,7 +40,8 @@ run() { "$BASH" "$script" "$@"; }
 
 fresh
 run list > "$t/out"
-[ "$(grep -c '^ENTRY ' "$t/out")" = 2 ] || fail "list shows both backups"
+[ "$(grep -c '^BACKUP ' "$t/out")" = 2 ] || fail "list shows both backups"
+if grep -qE '[0-9a-f]{64}' "$t/out"; then fail "list prints a hash"; fi
 [ ! -e "$s/$a.age" ] || fail "list changed something"
 
 run encrypt "$r1" "$r2" > "$t/files"
@@ -48,8 +50,10 @@ grep -q "^FILE $b .* no\$" "$t/files" || fail "a backup without a record is mark
 for f in "$a" "$b"; do
   for k in k1 k2; do age -d -i "$t/$k" "$s/$f.age" | cmp -s - "$s/$f" || fail "$f does not open with $k"; done
 done
-if compgen -G "$s/*.partial" >/dev/null; then fail "a partial file is left"; fi
+if compgen -G "$s/.encrypting.*" >/dev/null; then fail "a temporary file is left"; fi
 
+run send "$a" | cmp -s - "$s/$a.age" || fail "send gives the encrypted copy"
+refused "send of another file" "no such" run send ../done-desktop.env
 ca="$a:$(sha "$s/$a"):$(sha "$s/$a.age")" cb="$b:$(sha "$s/$b"):$(sha "$s/$b.age")"
 zero="$(printf '0%.0s' $(seq 64))"
 refused "another encrypted copy" "age is not the file" run remove "$ca" "$b:$(sha "$s/$b"):$zero"
@@ -59,13 +63,20 @@ refused "a path" "bad argument" run remove "../$ca"
 : > "$s/move-saas.env"
 refused "remove in an unfinished move" "unfinished" run remove "$ca" "$cb"
 refused "encrypt in an unfinished move" "unfinished" run encrypt "$r1"
-mv "$s/move-saas.env" "$t/moved"
+refused "expire in an unfinished move" "unfinished" run expire
+mv "$s/move-saas.env" "$s/move-desktop.env"
+refused "remove in the other pool's move" "unfinished" run remove "$ca" "$cb"
+mv "$s/move-desktop.env" "$t/moved"
 if [ ! -e "$t/bin/flock" ]; then
   exec 8>"$s/deploy.lock"; flock 8
   refused "remove during a deploy" "still running" run remove "$ca" "$cb" 8>&-
+  refused "encrypt during a deploy" "still running" run encrypt "$r1" 8>&-
   exec 8>&-
 fi
 mv "$s/$b.age" "$t/enc"; refused "no encrypted copy" "is missing" run remove "$ca" "$cb"; mv "$t/enc" "$s/$b.age"
+mv "$s/$b.age" "$t/enc"; age -r "$r1" -o "$s/$b.age" "$s/$b"
+refused "a copy for one key" "one key only" run remove "$ca" "$b:$(sha "$s/$b"):$(sha "$s/$b.age")"
+mv "$t/enc" "$s/$b.age"
 run remove "$ca" "$cb" > "$t/out" || fail "checked originals were not removed"
 if [ -e "$s/$a" ] || [ -e "$s/$b" ] || [ ! -e "$s/$a.age" ] || [ ! -e "$s/$b.age" ]; then fail "remove left the wrong files"; fi
 
@@ -74,12 +85,40 @@ refused "a bad recipient" "bad recipient" run encrypt 'age1x; true'
 refused "an unknown action" "usage" run delete
 echo damaged > "$s/$b"; refused "a damaged backup" "damaged" run encrypt "$r1"
 fresh; echo other | gzip > "$s/$a"; refused "not the recorded file" "recorded" run encrypt "$r1"
+fresh; echo "BACKUP_FILE=$s/$a" > "$s/done-desktop.env"; refused "half a record" "incomplete" run encrypt "$r1"
+fresh; mv "$s/done-desktop.env" "$t/record"; ln -s "$t/none" "$s/done-desktop.env"; refused "a dead link as record" "not a file" run encrypt "$r1"
+# A name in the way that is another name of an original must not be written through.
+fresh; ln "$s/$b" "$s/$a.age"; before="$(sha "$s/$b")"
+run encrypt "$r1" >/dev/null || fail "an old copy stops encrypting"
+[ "$(sha "$s/$b")" = "$before" ] || fail "an original was written over"
+
+# expire: by the dump's time, never an original.
+fresh; touch -t 202601010000 "$s/$a"; run encrypt "$r1" >/dev/null
+run expire > "$t/out"
+if [ -e "$s/$a.age" ] || [ ! -e "$s/$b.age" ] || [ ! -e "$s/$a" ] || [ ! -e "$s/$b" ]; then fail "expire removed the wrong files"; fi
+
 fresh; mv "$s/$b" "$t/real"; ln -s "$t/real" "$s/$b"; refused "a link" "unexpected entry" run encrypt "$r1"
 
-# The workflow: removal comes last, needs the recovery key, and runs on main only.
+# The runner's side, with ssh as a local shell.
+cat > "$t/bin/ssh" <<'STUB'
+#!/bin/sh
+while [ "$1" != brain ]; do shift; done
+[ -z "${SSH_FAILS:-}" ] || case "$2" in *"$SSH_FAILS"*) exit 255 ;; esac
+exec bash -c "$2"
+STUB
+chmod +x "$t/bin/ssh"
+export SSH_CONFIG=x AGE_RECIPIENT="$r1" AGE_KEY_FILE="$t/k1"
+go() { "$BASH" "$root/deploy/hetzner/move-backups-run.sh" "$@"; }
+fresh
+AGE_RECOVERY_RECIPIENT='' refused "removal without a recovery key" "needs a recovery key" go encrypt_and_remove
+AGE_RECOVERY_RECIPIENT="$r1" refused "the same key twice" "bad recovery key" go encrypt_and_remove
+AGE_RECOVERY_RECIPIENT=' ' refused "a blank recovery key" "bad recovery key" go encrypt_and_remove
+[ ! -e "$s/$a.age" ] || fail "a refused run encrypted something"
+export AGE_RECOVERY_RECIPIENT="$r2"
+SSH_FAILS=encrypt refused "a lost connection" "encrypting on the server failed" go encrypt_and_remove
+SSH_FAILS=send refused "a lost copy" "could not copy" go encrypt_and_remove
+
 grep -q "if: github.ref == 'refs/heads/main'" "$wf" || fail "the workflow runs outside main"
-order="$(sed -nE 's/^ *- name: (Removal needs|Decrypt, compare|Remove the checked).*/\1/p' "$wf" | cut -d' ' -f1 | tr '\n' ' ')"
-[ "$order" = "Removal Decrypt, Remove " ] || fail "workflow order is: $order"
 [ "$(sed -n 's/^  AGE_RECIPIENT: //p' "$wf")" = "$(sed -n 's/^  AGE_RECIPIENT: //p' "$root/.github/workflows/backup.yml")" ] || fail "not the nightly backup's key"
 
 if [ "${1:-}" = "--postgres" ]; then
@@ -89,17 +128,30 @@ if [ "${1:-}" = "--postgres" ]; then
     if grep -q 'PostgreSQL init process complete' <<<"$logs" && docker exec "$pg" pg_isready -U elsa -d elsa -q; then break; fi
     sleep 1
   done
-  docker exec "$pg" psql -q -U elsa -d elsa -v ON_ERROR_STOP=1 -c \
-    'create schema "Elsa"; create table "Elsa"."Runs" ("Id" int primary key, "Data" text); insert into "Elsa"."Runs" select g, md5(g::text) from generate_series(1, 1234) g; create table "Elsa"."DATA other" (x int)'
-  docker exec "$pg" pg_dump -U elsa -d elsa -Fc -Z0 | gzip -6 > "$t/dump.gz"
-  fresh; cp "$t/dump.gz" "$s/$b"
-  run encrypt "$r1" >/dev/null
-  good="$(sha "$s/$b")"
-  out="$("$BASH" "$check" "$s/$b.age" "$t/k1" "$good")" || fail "a good backup did not pass"
-  [ "$out" = "CHECKED tables=2 rows=1234" ] || fail "counted: $out"
-  if "$BASH" "$check" "$s/$b.age" "$t/k1" "$(sha "$s/$a")" >/dev/null 2>&1; then fail "a copy of something else passed"; fi
-  if "$BASH" "$check" "$s/$b.age" "$t/k2" "$good" >/dev/null 2>&1; then fail "the wrong key passed"; fi
-  if "$BASH" "$check" "$s/$a.age" "$t/k1" "$(sha "$s/$a")" >/dev/null 2>&1; then fail "a file that is no database passed"; fi
+  sql() { docker exec "$pg" psql -q -U elsa -d elsa -v ON_ERROR_STOP=1 -c "$1"; }
+  dump() { docker exec "$pg" pg_dump -U elsa -d elsa -Fc -Z0 | gzip -6 > "$1"; }
+  sql 'create table other (x int)'
+  dump "$t/other.gz"
+  sql 'drop table other; create schema "Elsa"; create table "Elsa"."WorkflowInstances" ("Id" int primary key, "Data" text); insert into "Elsa"."WorkflowInstances" select g, md5(g::text) from generate_series(1, 1234) g; create table "Elsa"."WorkflowDefinitions" (x int); create table "Elsa"."Bookmarks" (x int); create table "Elsa"."DATA other" (x int)'
+  dump "$t/good.gz"
+  # A row the restore can't load; the database quotes it in its message.
+  tab=$'\t'
+  gunzip -c "$t/good.gz" | LC_ALL=C sed "s/1007$tab/10x7$tab/" | gzip > "$t/breaks.gz"
+  gunzip -c "$t/breaks.gz" | LC_ALL=C grep -q "10x7$tab" || fail "the test's own bad row is missing"
+  both() { fresh; cp "$t/good.gz" "$s/$a"; cp "$1" "$s/$b"; mv "$s/done-desktop.env" "$t/record"; }
+
+  both "$t/breaks.gz"; refused "a dump that doesn't restore" "the restore failed" go encrypt_and_remove
+  if grep -q 10x7 "$t/out"; then fail "row text reached the output"; fi
+  both "$t/other.gz"; refused "another database" "not an Elsa database" go encrypt_and_remove
+  both "$t/good.gz"; AGE_KEY_FILE="$t/record" refused "a wrong private key" "could not decrypt" go encrypt_and_remove
+  go encrypt > "$t/out" 2>&1 || fail "encrypt failed: $(cat "$t/out")"
+  [ "$(grep -c 'CHECKED tables=4 rows=1234' "$t/out")" = 2 ] || fail "both copies were not checked: $(cat "$t/out")"
+  if grep -qE '[0-9a-f]{64}' "$t/out"; then fail "a hash reached the output"; fi
+  if [ ! -e "$s/$a" ] || [ ! -e "$s/$b" ]; then fail "encrypt removed an original"; fi
+  want="$(sha "$s/$b")"
+  go encrypt_and_remove > "$t/out" 2>&1 || fail "encrypt_and_remove failed: $(cat "$t/out")"
+  if [ -e "$s/$a" ] || [ -e "$s/$b" ]; then fail "a checked original stayed"; fi
+  [ "$(age -d -i "$t/k2" "$s/$b.age" | sha256sum | cut -d' ' -f1)" = "$want" ] || fail "the recovery key does not open the copy"
 fi
 
 [ "$failures" = 0 ] || { echo "$failures failed"; exit 1; }
