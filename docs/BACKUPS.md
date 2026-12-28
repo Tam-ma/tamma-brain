@@ -107,7 +107,8 @@ account deletion made since the backup is repeated before the service is used
 again.
 
 1. **Download and decrypt** on a trusted machine (not the server). Use the
-   recovery key from its owner, never a copy on disk that outlives this.
+   recovery key from its owner, never a copy on disk that outlives this. All three
+   files must open before you stop anything in step 2.
    ```sh
    for o in elsa-desktop.pgdump elsa-saas.pgdump redis.rdb; do
      wrangler r2 object get "tamma-backups/brain/<date>/$o.gz.age" --file "$o.gz.age" --jurisdiction eu --remote
@@ -116,6 +117,11 @@ again.
    wrangler r2 object get "tamma-backups/brain/<date>/manifest.json" --file manifest.json --jurisdiction eu --remote
    jq .taken_at_ms manifest.json   # the backup time for step 5
    ```
+   A backup made for the nightly key only (see "Keys") doesn't open with the recovery
+   key. The nightly key is a secret of the environment `production`, so only a job on
+   `main` in that environment can read it: add a job that decrypts the three files and
+   encrypts them again for the recovery key, and go on with its result. Never print
+   the key or upload a decrypted file.
    A backup made before `manifest.json` existed has none: use midnight UTC of its
    date (`$(( $(date -u -d <date> +%s) * 1000 ))`). That is earlier than the 02:30
    run, so the replay repeats more erasures, never fewer.

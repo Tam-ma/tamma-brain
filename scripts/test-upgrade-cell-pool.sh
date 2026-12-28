@@ -1757,7 +1757,7 @@ LEG
   mv "$stub/u/state/done-desktop.env.bak" "$stub/u/state/done-desktop.env"
   grep -q '^POOL_MOVE_DONE action=upgrade pool=saas tag=sha-next555$' <<<"$out" || fail "saas first: missing POOL_MOVE_DONE"
 
-  # 5h. Finished move CANNOT be restored by workflow dispatch (database untouched); backup retention <= 2, no .sha256.
+  # 5h. Finished move CANNOT be restored by workflow dispatch (database untouched); no .sha256.
   # shellcheck disable=SC1091
   fin_mid="$(. "$stub/u/state/done-desktop.env" && printf '%s' "$MOVE_ID")"
   : > "$stub/u/log"
@@ -1766,8 +1766,6 @@ LEG
     fail "Point 6: restore on finished move (done-desktop.env) was not refused! rc=$rc out=$out"
   fi
   if grep -q '^db_' "$stub/u/log"; then fail "Point 6: refused restore on finished move touched DB!"; fi
-  cnt="$(find "$stub/u/state" -maxdepth 1 -name 'elsa-desktop-*.pgdump.gz' | wc -l | tr -d ' ')"
-  [ "$cnt" -le 2 ] || fail "backup retention left $cnt backups (want <= 2)"
   [ "$(find "$stub/u/state" -maxdepth 1 -name '*.sha256' | wc -l | tr -d ' ')" -eq 0 ] || fail "unexpected .sha256 file created"
 
   # Retries (RUN_ATTEMPT >= 2, missing, or invalid):

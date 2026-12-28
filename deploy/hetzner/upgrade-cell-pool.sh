@@ -2580,7 +2580,7 @@ if [ "$closed_s" -gt "$CLOSED_WARN_SECONDS" ]; then echo "::warning title=Pool $
 # Step 8: record superseded prior image IDs (including any interrupted targets recorded in
 # STARTED_IMAGE_IDS across fix-forward or aborted restores), clear transient move fields once
 # the move or restore has really finished, rename move file to done file in one step,
-# prune old backups (keep 2), print final line.
+# remove saved flow lists without a backup, print final line.
 if [ "$MOVE_ACTION" = "upgrade" ]; then
   next_prior="$PRIOR_IMAGE_IDS"
   if [ -n "$OLD_IMAGE_ID" ] && [ -n "$NEW_IMAGE_ID" ] && [ "$OLD_IMAGE_ID" != "$NEW_IMAGE_ID" ]; then

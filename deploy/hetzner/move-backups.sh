@@ -22,6 +22,7 @@ action="${1:-}"
 [ "$#" -eq 0 ] || shift
 die() { echo "::error::$1" >&2; exit 1; }
 sha() { sha256sum "$1" | cut -d' ' -f1; }
+reserve_kib=$((512 * 1024))   # what a move keeps free at least
 bytes() { wc -c < "$1" | tr -d ' '; }
 # age's header has one "-> X25519" line per key, before the line "---".
 keys_in() { LC_ALL=C sed -n '/^---/q; /^-> X25519 /p' "$1" | wc -l | tr -d ' '; }
@@ -103,6 +104,9 @@ case "$action" in
       before="$(sha "$f")"
       check_record "$f" "$before"
       gzip -t "$f" || die "$f is damaged"
+      free="$(df -Pk . | awk 'NR==2 {print $4}')" || die "the free space can't be read"
+      [[ "$free" =~ ^[0-9]+$ ]] || die "the free space can't be read"
+      [ "$free" -ge $(( $(bytes "$f") / 1024 + 1 + reserve_kib )) ] || die "not enough free space to encrypt $f"
       # A new file of its own: never a path that something else may already use.
       tmp="$(mktemp ./.move-backup-encrypting.XXXXXXXX)"
       age "${to[@]}" "$f" > "$tmp"

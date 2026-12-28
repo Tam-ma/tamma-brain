@@ -117,6 +117,11 @@ fresh; ln -s "$s/$a" "$s/deploy.lock"; refused "a link as lock" "not a file" run
 fresh; refused "the same recipient twice" "same recipient" run encrypt "$r1" "$r1"
 fresh; mkfifo "$s/$a.age"; refused "a pipe in the way" "is not a file" run encrypt "$r1"
 
+# Too little space: nothing is written.
+fresh; mkdir "$t/full"; printf '#!/bin/sh\necho head\necho "disk 9 9 524288 99%% /"\n' > "$t/full/df"; chmod +x "$t/full/df"
+PATH="$t/full:$PATH" refused "a full disk" "not enough free space" run encrypt "$r1"
+[ ! -e "$s/$a.age" ] || fail "a copy was written on a full disk"
+
 # A copy for two keys is not replaced by one for a single key.
 fresh; run encrypt "$r1" "$r2" >/dev/null; before="$(sha "$s/$a.age")"
 refused "fewer keys than before" "more keys" run encrypt "$r1"

@@ -2173,6 +2173,8 @@ UPDATE _tpl SET
   "Data" = '{"id":"drill-stuck-run","bookmarks":[{"id":"bm-gone-1","name":"tamma-brain-step"}],"properties":{"Tamma:BrainCell:TenantId":"rehearsal-tenant","Tamma:BrainCell:Pool":"desktop","Tamma:BrainCell:Directive":"{\"kind\":\"execute\",\"bookmarkId\":\"bm-gone-1\"}"}}';
 INSERT INTO "Elsa"."WorkflowInstances" SELECT * FROM _tpl;
 SQL
+kept_before="$(find "$STATE_DIR" -maxdepth 1 -name 'elsa-desktop-*.pgdump.gz')"
+[ -n "$kept_before" ] || { echo "::error::no backup of an earlier move" >&2; exit 1; }
 stuck_out="$(run_wrapper "rehearsal-stuck" upgrade "$NEW_TAG" 0 2>&1)"
 grep -q '^stuck runs: desktop some$' <<<"$stuck_out" || { echo "::error::missing 'stuck runs: desktop some'" >&2; exit 1; }
 grep -q '^POOL_MOVE_DONE ' <<<"$stuck_out" || { echo "::error::stuck runs=some did not reopen" >&2; exit 1; }
@@ -2180,9 +2182,10 @@ if grep -q 'drill-stuck-run' <<<"$stuck_out"; then echo "::error::public log lea
 
 miss_out="$(run_wrapper "rehearsal-nostuck" upgrade "$NEW_TAG" 0 STUCK_RUNS_SCRIPT="${WORK_DIR}/missing.sh" 2>&1)"
 grep -q '^stuck runs: desktop unknown$' <<<"$miss_out" || { echo "::error::missing script did not report unknown" >&2; exit 1; }
-[ "$(find "$STATE_DIR" -maxdepth 1 -name 'elsa-desktop-*.pgdump.gz' | wc -l | tr -d ' ')" -le 2 ] \
-  || { echo "::error::backup retention kept >2 backups" >&2; exit 1; }
-section_done "7a. other-pool-closed refusal, unclean-stop, stuck-runs some/unknown, backup retention <=2"
+while IFS= read -r kept; do
+  [ -f "$kept" ] || { echo "::error::a move removed an earlier backup" >&2; exit 1; }
+done <<<"$kept_before"
+section_done "7a. other-pool-closed refusal, unclean-stop, stuck-runs some/unknown, earlier backups kept"
 
 # 7b. Unexpected unfinished runs on Desktop: (a) create-issues, (b) switched-off research child.
 run_rehearsal_psql elsa-desktop-db <<'SQL'
