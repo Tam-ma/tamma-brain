@@ -116,11 +116,17 @@ jobs:
           echo "SSH_CONFIG=$d/config" >> "$GITHUB_ENV"
 
       - name: Dump and encrypt on the server
+        env:
+          AGE_RECOVERY_RECIPIENT: ${{ vars.BACKUP_RECOVERY_RECIPIENT }}
         run: |
           set -euo pipefail
+          # Goes into a command line on the server.
+          [[ "$AGE_RECOVERY_RECIPIENT" =~ ^(age1[a-z0-9]{58})?$ ]] || { echo "::error::bad recovery key"; exit 1; }
+          [ "$AGE_RECOVERY_RECIPIENT" != "$AGE_RECIPIENT" ] || { echo "::error::the recovery key is the nightly key"; exit 1; }
+          echo "KEYS=$(( ${#AGE_RECOVERY_RECIPIENT} > 0 ? 2 : 1 ))" >> "$GITHUB_ENV"
           # Prints "TAKEN_AT_MS <ms>" (before any dump starts), then
           # "<name> <bytes> <sha256>" per file, then "DIR <path>".
-          ssh -F "$SSH_CONFIG" brain "AGE_RECIPIENT='$AGE_RECIPIENT' bash -s" < deploy/hetzner/backup-stores.sh > manifest.txt
+          ssh -F "$SSH_CONFIG" brain "AGE_RECIPIENT='$AGE_RECIPIENT' AGE_RECOVERY_RECIPIENT='$AGE_RECOVERY_RECIPIENT' bash -s" < deploy/hetzner/backup-stores.sh > manifest.txt
           cat manifest.txt
           [ "$(grep -c '\.age ' manifest.txt)" = 3 ] || { echo "::error::expected 3 backup files"; exit 1; }
           taken=$(sed -n 's/^TAKEN_AT_MS //p' manifest.txt)
@@ -146,6 +152,9 @@ jobs:
               || { echo "::error::$name: copy does not match the server ($got_size vs $size bytes)"; exit 1; }
             head -c 22 "out/$name" | grep -q '^age-encryption.org/v1' \
               || { echo "::error::$name is not an age file"; exit 1; }
+            # age's header has one "-> X25519" line per key, before the line "---".
+            keys=$(LC_ALL=C sed -n '/^---/q; /^-> X25519 /p' "out/$name" | sort -u | wc -l)
+            [ "$keys" -eq "$KEYS" ] || { echo "::error::$name opens with $keys keys, expected $KEYS"; exit 1; }
             # An empty dump still encrypts to ~250 bytes; real stores are far larger.
             min=1024; case "$name" in redis.*) min=300 ;; esac
             [ "$size" -ge "$min" ] || { echo "::error::$name is only $size bytes"; exit 1; }

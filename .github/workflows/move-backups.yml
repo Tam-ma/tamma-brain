@@ -78,6 +78,7 @@ jobs:
         env:
           ACTION: ${{ inputs.action }}
           AGE_RECOVERY_RECIPIENT: ${{ vars.BACKUP_RECOVERY_RECIPIENT }}
+          AGE_RECOVERY_PROVEN: ${{ vars.BACKUP_RECOVERY_PROVEN }}
           BACKUP_AGE_PRIVATE_KEY: ${{ inputs.action != 'list' && inputs.action != 'expire' && secrets.BACKUP_AGE_PRIVATE_KEY || '' }}
         run: |
           set -euo pipefail

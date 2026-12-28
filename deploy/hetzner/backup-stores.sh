@@ -5,6 +5,11 @@
 # loudly if the lock is still held.
 set -euo pipefail
 
+# Public keys: the nightly key, and the recovery key once there is one.
+# The caller checks their form.
+recipients=(-r "$AGE_RECIPIENT")
+[ -z "${AGE_RECOVERY_RECIPIENT:-}" ] || recipients+=(-r "$AGE_RECOVERY_RECIPIENT")
+
 lock_dir="${TAMMA_STATE_DIR:-/opt/tamma-brain/upgrade-state}"
 mkdir -p "$lock_dir" && chmod 700 "$lock_dir"
 # Longer than upgrade-cell-pool.sh RUN_DEADLINE_SECONDS (11040s = 184m) plus reserve.
@@ -48,7 +53,7 @@ echo "TAKEN_AT_MS $(date -u +%s%3N)"
 for cell in desktop saas; do
   c="$(ctr "elsa-$cell-db")"
   docker exec "$c" pg_dump -U elsa -d elsa -Fc -Z0 \
-    | gzip -6 | age -r "$AGE_RECIPIENT" > "$dir/elsa-$cell.pgdump.gz.age"
+    | gzip -6 | age "${recipients[@]}" > "$dir/elsa-$cell.pgdump.gz.age"
 done
 
 r="$(ctr redis)"
@@ -66,7 +71,7 @@ done
 [ "$(rcli LASTSAVE)" -gt "$before" ] || { echo "redis BGSAVE did not finish in 120s" >&2; exit 1; }
 info="$(rcli INFO persistence)"
 grep -q '^rdb_last_bgsave_status:ok' <<<"$info" || { echo "redis BGSAVE failed" >&2; exit 1; }
-docker exec "$r" cat /data/dump.rdb | gzip -6 | age -r "$AGE_RECIPIENT" > "$dir/redis.rdb.gz.age"
+docker exec "$r" cat /data/dump.rdb | gzip -6 | age "${recipients[@]}" > "$dir/redis.rdb.gz.age"
 
 cd "$dir"
 for f in *.age; do
