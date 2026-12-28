@@ -13,7 +13,8 @@ failures=0
 fail() { echo "FAIL: $1"; failures=$((failures + 1)); }
 t="$(mktemp -d)"
 pg="move-backups-test-$$"
-trap 'docker rm -f "$pg" >/dev/null 2>&1 || true; rm -rf -- "${t:?}"' EXIT
+container=""
+trap 'if [ -n "$container" ]; then docker rm -f "$container" >/dev/null 2>&1 || true; fi; rm -rf -- "${t:?}"' EXIT
 mkdir -p "$t/bin"
 # macOS has no flock; the lock itself is tested in CI only.
 if ! command -v flock >/dev/null 2>&1; then printf '#!/bin/sh\nexit 0\n' > "$t/bin/flock"; chmod +x "$t/bin/flock"; fi
@@ -50,7 +51,7 @@ grep -q "^FILE $b .* no\$" "$t/files" || fail "a backup without a record is mark
 for f in "$a" "$b"; do
   for k in k1 k2; do age -d -i "$t/$k" "$s/$f.age" | cmp -s - "$s/$f" || fail "$f does not open with $k"; done
 done
-if compgen -G "$s/.encrypting.*" >/dev/null; then fail "a temporary file is left"; fi
+if compgen -G "$s/.move-backup-encrypting.*" >/dev/null; then fail "a temporary file is left"; fi
 
 run send "$a" | cmp -s - "$s/$a.age" || fail "send gives the encrypted copy"
 refused "send of another file" "no such" run send ../done-desktop.env
@@ -97,6 +98,28 @@ fresh; touch -t 202601010000 "$s/$a"; run encrypt "$r1" >/dev/null
 run expire > "$t/out"
 if [ -e "$s/$a.age" ] || [ ! -e "$s/$b.age" ] || [ ! -e "$s/$a" ] || [ ! -e "$s/$b" ]; then fail "expire removed the wrong files"; fi
 
+# A name with a line break must not lead to another file, and nothing goes before all is checked.
+fresh; run encrypt "$r1" >/dev/null; touch -t 202601010000 "$s/$a.age"
+odd="$s/$b"$'\n'"z.pgdump.gz.age"; echo x > "$odd"; touch -t 202601010000 "$odd"
+refused "expire with a line break in a name" "unexpected entry" run expire
+[ -e "$s/$a.age" ] || fail "expire removed a copy before everything was checked"
+# Only this script's own temporary files go.
+fresh; : > "$s/.encrypting.notes"; : > "$s/.move-backup-encrypting.notes"; : > "$s/.move-backup-encrypting.abcd1234"
+run expire > "$t/out" || fail "expire failed"
+if [ ! -e "$s/.encrypting.notes" ] || [ ! -e "$s/.move-backup-encrypting.notes" ]; then fail "expire removed a file it did not make"; fi
+[ ! -e "$s/.move-backup-encrypting.abcd1234" ] || fail "a leftover temporary file stays"
+
+# The lock file is opened without emptying it.
+fresh; before="$(sha "$s/$a")"; ln "$s/$a" "$s/deploy.lock"; run expire >/dev/null || fail "expire failed"
+[ "$(sha "$s/$a")" = "$before" ] || fail "taking the lock emptied a file"
+fresh; ln -s "$s/$a" "$s/deploy.lock"; refused "a link as lock" "not a file" run encrypt "$r1"
+
+fresh; refused "the same recipient twice" "same recipient" run encrypt "$r1" "$r1"
+# A header check that breaks off must not count.
+fresh; run encrypt "$r1" "$r2" >/dev/null
+mkdir "$t/badsed"; printf '#!/bin/sh\nprintf "1\\n2\\n"\nexit 1\n' > "$t/badsed/sed"; chmod +x "$t/badsed/sed"
+PATH="$t/badsed:$PATH" refused "a broken header check" "can't be read" run remove "$a:$(sha "$s/$a"):$(sha "$s/$a.age")"
+
 fresh; mv "$s/$b" "$t/real"; ln -s "$t/real" "$s/$b"; refused "a link" "unexpected entry" run encrypt "$r1"
 
 # The runner's side, with ssh as a local shell.
@@ -122,7 +145,7 @@ grep -q "if: github.ref == 'refs/heads/main'" "$wf" || fail "the workflow runs o
 [ "$(sed -n 's/^  AGE_RECIPIENT: //p' "$wf")" = "$(sed -n 's/^  AGE_RECIPIENT: //p' "$root/.github/workflows/backup.yml")" ] || fail "not the nightly backup's key"
 
 if [ "${1:-}" = "--postgres" ]; then
-  docker run -d --name "$pg" --network none -e POSTGRES_HOST_AUTH_METHOD=trust -e POSTGRES_USER=elsa -e POSTGRES_DB=elsa postgres:16-alpine >/dev/null
+  container="$(docker run -d --name "$pg" --network none -e POSTGRES_HOST_AUTH_METHOD=trust -e POSTGRES_USER=elsa -e POSTGRES_DB=elsa postgres:16-alpine)"
   for _ in $(seq 1 90); do
     logs="$(docker logs "$pg" 2>&1)"
     if grep -q 'PostgreSQL init process complete' <<<"$logs" && docker exec "$pg" pg_isready -U elsa -d elsa -q; then break; fi

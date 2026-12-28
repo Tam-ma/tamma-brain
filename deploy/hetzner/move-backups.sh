@@ -31,7 +31,8 @@ case "$action" in list|encrypt|send|remove|expire) ;; *) die "usage: move-backup
 cd "$state_dir"
 
 if [ "$action" != list ] && [ "$action" != send ]; then
-  exec 9>deploy.lock
+  if { [ -e deploy.lock ] || [ -L deploy.lock ]; } && ! plain_file deploy.lock; then die "deploy.lock is not a file"; fi
+  exec 9>>deploy.lock   # never empties what is there
   flock -w "${LOCK_WAIT:-600}" 9 || die "a deploy, backup or move is still running"
   for pool in desktop saas; do
     if [ -e "move-$pool.env" ] || [ -L "move-$pool.env" ]; then die "a move of pool $pool is unfinished"; fi
@@ -70,14 +71,14 @@ originals() {
 case "$action" in
   list)
     other=0
-    while IFS= read -r f; do
-      f="${f#./}"
+    for f in *pgdump* .*pgdump*; do
+      [ -e "$f" ] || [ -L "$f" ] || continue
       if plain_file "$f" && name_ok "${f%.age}"; then
         echo "BACKUP $f $(bytes "$f") bytes, $(date -u -r "$f" +%FT%TZ)"
       else
         other=$((other + 1))
       fi
-    done < <(find . -maxdepth 1 -name '*pgdump*' | LC_ALL=C sort)
+    done
     echo "other entries: $other"
     ;;
   encrypt)
@@ -85,6 +86,8 @@ case "$action" in
     to=()
     for r in "$@"; do
       [[ "$r" =~ ^age1[a-z0-9]{58}$ ]] || die "bad recipient"
+      # age would write two header lines for the same key.
+      case " ${to[*]:-} " in *" $r "*) die "the same recipient twice" ;; esac
       to+=(-r "$r")
     done
     command -v age >/dev/null 2>&1 || die "age is not installed"
@@ -98,7 +101,7 @@ case "$action" in
       check_record "$f" "$before"
       gzip -t "$f" || die "$f is damaged"
       # A new file of its own: never a path that something else may already use.
-      tmp="$(mktemp ./.encrypting.XXXXXXXX)"
+      tmp="$(mktemp ./.move-backup-encrypting.XXXXXXXX)"
       age "${to[@]}" "$f" > "$tmp"
       [ "$(sha "$f")" = "$before" ] || die "$f changed while it was encrypted"
       touch -r "$f" "$tmp"   # expire counts from the dump's time
@@ -125,8 +128,9 @@ case "$action" in
       [ "$(sha "$f")" = "$want" ] || die "$f is not the file that was checked"
       [ "$(sha "$f.age")" = "$enc" ] || die "$f.age is not the file that was checked"
       # age's header has one "-> X25519" line per key, before the line "---".
-      [ "$(LC_ALL=C sed -n '/^---/q; /^-> X25519 /p' "$f.age" | sort -u | wc -l | tr -d ' ')" -ge 2 ] \
-        || die "$f.age opens with one key only"
+      # encrypt refuses the same key twice, and the hash above ties this copy to it.
+      keys="$(LC_ALL=C sed -n '/^---/q; /^-> X25519 /p' "$f.age" | wc -l | tr -d ' ')" || die "$f.age can't be read"
+      [ "$keys" -ge 2 ] || die "$f.age opens with one key only"
     done
     for line in "$@"; do
       f="${line%%:*}"
@@ -135,13 +139,23 @@ case "$action" in
     done
     ;;
   expire)
-    while IFS= read -r f; do
-      f="${f#./}"
+    # Shell patterns, not lines of text: a name may hold a line break. Everything is
+    # checked before the first removal.
+    old=()
+    for f in elsa-*.pgdump.gz.age; do
+      [ -e "$f" ] || [ -L "$f" ] || continue
       if ! plain_file "$f" || ! name_ok "${f%.age}"; then die "unexpected entry among the encrypted copies"; fi
+      hit="$(find "./$f" -maxdepth 0 -mtime +13)" || die "the date of $f can't be read"
+      [ -z "$hit" ] || old+=("$f")
+    done
+    for f in ${old[@]+"${old[@]}"}; do
+      [[ "$f" == *.pgdump.gz.age ]] || die "not an encrypted copy"
       rm -f -- "${state_dir:?}/${f:?}"
       echo "EXPIRED $f"
-    done < <(find . -maxdepth 1 -name 'elsa-*.pgdump.gz.age' -mtime +13 | LC_ALL=C sort)
-    # What a cut-off run left; this script holds the lock.
-    find . -maxdepth 1 -type f -name '.encrypting.*' -delete
+    done
+    # What a cut-off run of encrypt left; this script holds the lock.
+    for f in .move-backup-encrypting.*; do
+      if plain_file "$f" && [[ "$f" =~ ^\.move-backup-encrypting\.[A-Za-z0-9]{8}$ ]]; then rm -f -- "${state_dir:?}/${f:?}"; fi
+    done
     ;;
 esac
