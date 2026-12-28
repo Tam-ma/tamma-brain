@@ -1,0 +1,95 @@
+name: Move backups
+
+# The database backup of a whole-pool cell move stays on the server. This lists
+# those backups, encrypts them there, and proves each encrypted copy: decrypted
+# on the runner, same SHA-256 as the original, restored into a throwaway database.
+# Originals are removed only after that, in the same run, and only when asked.
+# See docs/BACKUPS.md, "Backups of a cell move".
+
+on:
+  workflow_dispatch:
+    inputs:
+      action:
+        description: "list changes nothing; encrypt keeps the originals; encrypt_and_remove removes them once every copy is checked; expire removes encrypted copies older than 14 days"
+        required: true
+        default: list
+        type: choice
+        options:
+          - list
+          - encrypt
+          - encrypt_and_remove
+          - expire
+
+permissions: {}
+
+concurrency:
+  group: move-backups
+  cancel-in-progress: false
+
+env:
+  # Public keys only. The first is the nightly backup's (backup.yml).
+  AGE_RECIPIENT: age1jkek6e7ud4kg6xw26lz778ph464ca935r3h6fxvuh5jg58wmwfusqzzp6r
+
+jobs:
+  run:
+    name: List, encrypt, check
+    if: github.ref == 'refs/heads/main'
+    environment: production
+    permissions:
+      contents: read
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+
+      - name: Set up SSH
+        env:
+          HETZNER_HOST: ${{ secrets.HETZNER_HOST }}
+          HETZNER_SSH_USER: ${{ secrets.HETZNER_SSH_USER }}
+          HETZNER_SSH_PORT: ${{ secrets.HETZNER_SSH_PORT }}
+          HETZNER_SSH_PRIVATE_KEY: ${{ secrets.HETZNER_SSH_PRIVATE_KEY }}
+          HETZNER_SSH_HOST_KEY: ${{ secrets.HETZNER_SSH_HOST_KEY }}
+        run: |
+          set -euo pipefail
+          user="${HETZNER_SSH_USER:-root}"; port="${HETZNER_SSH_PORT:-22}"
+          [[ "$user" =~ ^[A-Za-z0-9._-]+$ ]] || { echo "::error::bad HETZNER_SSH_USER"; exit 1; }
+          [[ "$port" =~ ^[0-9]{1,5}$ ]] || { echo "::error::bad HETZNER_SSH_PORT"; exit 1; }
+          umask 077
+          d="$RUNNER_TEMP/ssh"; mkdir "$d"
+          printf '%s\n' "$HETZNER_SSH_PRIVATE_KEY" > "$d/id"
+          printf '%s\n' "$HETZNER_SSH_HOST_KEY" > "$d/known_hosts"
+          cat > "$d/config" <<EOF
+          Host brain
+            HostName $HETZNER_HOST
+            User $user
+            Port $port
+            IdentityFile $d/id
+            UserKnownHostsFile $d/known_hosts
+            StrictHostKeyChecking yes
+            BatchMode yes
+            ConnectTimeout 15
+            ServerAliveInterval 30
+          EOF
+          echo "SSH_CONFIG=$d/config" >> "$GITHUB_ENV"
+
+      - name: Run
+        env:
+          ACTION: ${{ inputs.action }}
+          AGE_RECOVERY_RECIPIENT: ${{ vars.BACKUP_RECOVERY_RECIPIENT }}
+          BACKUP_AGE_PRIVATE_KEY: ${{ inputs.action != 'list' && inputs.action != 'expire' && secrets.BACKUP_AGE_PRIVATE_KEY || '' }}
+        run: |
+          set -euo pipefail
+          umask 077
+          export AGE_KEY_FILE="$RUNNER_TEMP/age.key"
+          if [ -n "$BACKUP_AGE_PRIVATE_KEY" ]; then
+            sudo apt-get update -qq >/dev/null && sudo apt-get install -y -qq age >/dev/null
+            printf '%s\n' "$BACKUP_AGE_PRIVATE_KEY" > "$AGE_KEY_FILE"
+          fi
+          unset BACKUP_AGE_PRIVATE_KEY
+          deploy/hetzner/move-backups-run.sh "$ACTION"
+
+      - name: Remove local credentials
+        if: always()
+        run: rm -rf "$RUNNER_TEMP/ssh" "$RUNNER_TEMP/age.key"
