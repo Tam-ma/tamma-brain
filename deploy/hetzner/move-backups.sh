@@ -109,7 +109,7 @@ case "$action" in
       [ "$(sha "$f")" = "$before" ] || die "$f changed while it was encrypted"
       touch -r "$f" "$tmp"   # expire counts from the dump's time
       sync
-      if [ -L "$f.age" ] || [ -d "$f.age" ]; then die "$f.age is not a file"; fi
+      if { [ -e "$f.age" ] || [ -L "$f.age" ]; } && ! plain_file "$f.age"; then die "$f.age is not a file"; fi
       if [ -e "$f.age" ]; then
         keys="$(keys_in "$f.age")" || die "$f.age can't be read"
         [ "$keys" -le "$#" ] || die "$f.age opens with more keys than the new copy would"
