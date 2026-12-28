@@ -34,9 +34,17 @@ replay seat erasures made after the backup (step 5 of "Restoring production").
 - **Where:** R2 bucket `tamma-backups` on the Tamma Cloudflare account, EU
   jurisdiction, at `brain/<YYYY-MM-DD>/<object>`. A bucket lifecycle rule deletes
   objects after **30 days**.
-- **Key:** the age private key exists only as the GitHub secret
-  `BACKUP_AGE_PRIVATE_KEY` (tamma-brain, environment `production`). Never put it
-  on the server.
+- **Keys:** a backup opens with either of two age private keys:
+  - the nightly key, GitHub secret `BACKUP_AGE_PRIVATE_KEY` (tamma-brain,
+    environment `production`), which the restore test uses;
+  - the recovery key, which its owner keeps outside GitHub. Its public half is the
+    variable `BACKUP_RECOVERY_RECIPIENT` of the same environment. While that is
+    empty, backups are made for the nightly key only.
+
+  Backups made before the recovery key was added open with the nightly key only,
+  so never delete or replace that secret while such a backup is kept. Never put a
+  private key on the server. The nightly run checks that each file has as many keys
+  as there should be.
 - **`.github/workflows/backup-restore-test.yml`** runs weekly (Sunday 04:00 UTC),
   and can also be run by hand with an optional `date`. It downloads the newest
   backup, decrypts it, and restores it into throwaway Postgres and Redis
@@ -93,7 +101,7 @@ account deletion made since the backup is repeated before the service is used
 again.
 
 1. **Download and decrypt** on a trusted machine (not the server). Use the
-   private key from the secret's owner, never a copy on disk that outlives this.
+   recovery key from its owner, never a copy on disk that outlives this.
    ```sh
    for o in elsa-desktop.pgdump elsa-saas.pgdump redis.rdb; do
      wrangler r2 object get "tamma-backups/brain/<date>/$o.gz.age" --file "$o.gz.age" --jurisdiction eu --remote
