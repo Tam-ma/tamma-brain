@@ -14,9 +14,9 @@
 
 ### Documentation
 
-- Documentation for readers of the repository (README, docs, guides) is written with OpenCode, by default with GLM 5.3. The responsible agent supplies the facts and copies the result into the change. Kimi and the responsible agent both check it against the code.
+- Documentation is written with OpenCode, by default with GLM 5.3. The responsible agent supplies the facts and copies the result into the change. Kimi and the responsible agent both check it against the code.
 
-### How OpenCode is run (for reviews and for documentation)
+### How OpenCode is run (all tasks)
 
 - OpenCode acts without asking. Run it only in a throwaway copy or worktree of the commit, without untracked files. The copy alone is no protection: for that run, also set OpenCode's permission rules to match the rules below.
 - Always start it with `--standalone`, also for helper commands such as `opencode models`, and never from the home folder.
