@@ -511,16 +511,18 @@ confirm_pool_stopped() { inspect_pool_stopped; }
 # at all, the list they had when the pool closed is enough: they would have kept it without this move too.
 # FLOW_SEQ in the move file rises with every newer list that is seen, so a later attempt still knows it.
 old_cells_hold_current_list() {
-  local deadline=$(( SECONDS + GO_BACK_LIST_WAIT )) f1="" f2="" want="" s1="" s2="" n=""
+  local deadline=$(( SECONDS + GO_BACK_LIST_WAIT )) f1="" f2="" want="" r1="" r2="" store="" n=""
   if [ -z "${FLOW_CHANNEL:-}" ] || [[ ! "${FLOW_SEQ:-}" =~ ^[0-9]+$ ]]; then return 0; fi
   if [ -z "${DB_CID:-}" ]; then DB_CID="$(single_running_cid "$DB_SVC" || true)"; fi
   while :; do
-    f1="$(within_deadline "$deadline" read_cell_flows "$CELL1" || true)"; f2="$(within_deadline "$deadline" read_cell_flows "$CELL2" || true)"
-    want=""
-    if within_deadline "$deadline" fetch_flow_index "$FLOW_CHANNEL" "post" >/dev/null; then want="$(within_deadline "$deadline" flow_index_seq || true)"; fi
-    s1="${f1#"${FLOW_CHANNEL} "}"; s2="${f2#"${FLOW_CHANNEL} "}"
-    for n in "$want" "$s1" "$s2"; do raise_flow_seq "$n" || return 1; done
-    if [ -n "$want" ] && [ "$want" -ge "$FLOW_SEQ" ] && [ "$f1" = "${FLOW_CHANNEL} ${want}" ] && [ "$f2" = "$f1" ]; then return 0; fi
+    r1="$(within_deadline "$deadline" read_cell_flows "$CELL1" || true)"; r2="$(within_deadline "$deadline" read_cell_flows "$CELL2" || true)"
+    store=""
+    if within_deadline "$deadline" fetch_flow_index "$FLOW_CHANNEL" "post" >/dev/null; then store="$(within_deadline "$deadline" flow_index_seq || true)"; fi
+    for n in "$store" "${r1#"${FLOW_CHANNEL} "}" "${r2#"${FLOW_CHANNEL} "}"; do raise_flow_seq "$n" || return 1; done
+    if [ -n "$store" ] && [ "$store" -ge "$FLOW_SEQ" ] && [ "$r1" = "${FLOW_CHANNEL} ${store}" ] && [ "$r2" = "$r1" ]; then return 0; fi
+    # The end of the wait cut this round off: what the round before it read still counts.
+    if [ "$SECONDS" -ge "$deadline" ] && [ -n "$f1" ]; then break; fi
+    f1="$r1" f2="$r2" want="$store"
     if [ "$SECONDS" -ge "$deadline" ]; then break; fi
     sleep 2
   done

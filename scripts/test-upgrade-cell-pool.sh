@@ -4402,9 +4402,11 @@ print(json.dumps({"schema":"tamma.signed-flow-index.v1","payload":base64.urlsafe
   fi
   out_f19c="$(run_u op-f19c restore RESTORE_MOVE_ID=op-f19 2>&1)" || fail "F19 (printed step) failed: $out_f19c"
   # F20: which list numbers let the old cells open again; every number seen counts (cell 1, cell 2, store, wanted).
+  #      A round of reads that the end of the wait cuts off does not count against what the round before it read.
   f20="$(bash -c '
-    eval "$(sed -n "/^old_cells_hold_current_list()/,/^}/p;/^raise_flow_seq()/,/^}/p" "$1")"
-    GO_BACK_LIST_WAIT=0 FLOW_CHANNEL=production DB_CID=x POOL=desktop CELL1=c1 CELL2=c2 MOVE_FILE=/nonexistent
+    eval "$(sed -n "/^old_cells_hold_current_list()/,/^}/p;/^raise_flow_seq()/,/^}/p;/^within_deadline()/,/^}/p" "$1")"
+    sleep() { SECONDS=$((SECONDS + $1)); }
+    CMD_TIMEOUT=30 GO_BACK_LIST_WAIT=30 FLOW_CHANNEL=production DB_CID=x POOL=desktop CELL1=c1 CELL2=c2 MOVE_FILE=/nonexistent
     read_cell_flows() { if [ "$1" = c1 ]; then echo "production $C1"; else echo "production $C2"; fi; }
     fetch_flow_index() { [ "$STORE" != none ]; }
     flow_index_seq() { echo "$STORE"; }
