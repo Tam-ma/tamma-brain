@@ -495,6 +495,90 @@ def catalog_delivers_changes(d: SeatClient, workflow_id: str, label: str) -> boo
     raise RuntimeError(f"{label} catalog missing {workflow_id}")
 
 
+# The gateway keeps the answer to a start this long (IDEMPOTENCY_TTL_MS in tamma-brain-server). Only until then
+# does the same start again give the same run.
+START_ANSWER_KEPT_S = 15 * 60
+
+
+def start_read_notes(d: SeatClient, label: str, issue: dict[str, Any], request_id: str | None = None) -> dict[str, Any]:
+    """Start read-notes on 7b9904a, which says that it delivers changes (engine 29 says it does not, #939)."""
+    if catalog_delivers_changes(d, "read-notes", label) is not True:
+        raise RuntimeError(f"{label} expected read-notes catalog delivers_changes=True on 7b9904a")
+    req: dict[str, Any] = {"workflow_id": "read-notes", "issue": issue, "protocol_version": "v2"}
+    if request_id is not None:
+        req["client_request_id"] = request_id
+    st, _, body = d.request("POST", "/v1/workflows/start", req, caps=CAP_BY_RUN_ID)
+    assert_ok(f"{label} read-notes start", st, body, workflow_id="read-notes")
+    if body.get("delivers_changes") is not True:
+        raise RuntimeError(f"{label} expected read-notes start delivers_changes=True on 7b9904a")
+    return cursor_from_start(body)
+
+
+def repeated_start_fault(same_run: bool, delivers_changes: Any, age_s: float) -> str | None:
+    """What is wrong with the answer to a start sent again age_s seconds after the first one, or None."""
+    if not same_run and age_s >= START_ANSWER_KEPT_S:
+        return (
+            f"came {age_s / 60:.1f} min after the first one, but the gateway keeps the answer to a start for "
+            f"{START_ANSWER_KEPT_S // 60} min only: the rehearsal was too slow for this check"
+        )
+    if not same_run:
+        return "returned a different run_id"
+    if delivers_changes is not True:
+        return f"delivers_changes={delivers_changes!r}, expected True"
+    return None
+
+
+def cmd_start_repeat(gateway_url: str, key_dir: Path, state_path: Path, name: str) -> None:
+    """Right before a move: a start of its own, which verify-repeat sends again once the pool is open."""
+    state = json.loads(state_path.read_text(encoding="utf-8"))
+    d = build_clients(gateway_url, key_dir)["desktop"]
+    issue = make_issue(f"Repeated start {name}", [])
+    started_at = time.time()
+    cur = start_read_notes(d, f"[{name}]", issue, f"rehearsal-repeat-{name}")
+    state.setdefault("repeat_starts", {})[name] = {**cur, "issue": issue, "started_at": started_at}
+    state_path.write_text(json.dumps(state), encoding="utf-8")
+    print(f">>> [{name}] read-notes started, to be sent again after the move")
+
+
+def cmd_verify_repeat(gateway_url: str, key_dir: Path, state_path: Path, name: str) -> None:
+    """The same start again gives the same run and the first answer, on either engine. Then the run is finished."""
+    rn = json.loads(state_path.read_text(encoding="utf-8"))["repeat_starts"][name]
+    d = build_clients(gateway_url, key_dir)["desktop"]
+    st, _, body = d.request(
+        "POST",
+        "/v1/workflows/start",
+        {
+            "workflow_id": "read-notes",
+            "issue": rn["issue"],
+            "protocol_version": "v2",
+            "client_request_id": f"rehearsal-repeat-{name}",
+        },
+        caps=CAP_BY_RUN_ID,
+        retries=5,
+    )
+    assert_ok(f"[{name}] read-notes repeated start", st, body)
+    age_s = time.time() - rn["started_at"]
+    fault = repeated_start_fault(body.get("run_id") == rn["run_id"], body.get("delivers_changes"), age_s)
+    if fault:
+        raise RuntimeError(f"[{name}] read-notes repeated start {fault}")
+    st, _, body = d.request(
+        "POST",
+        "/v1/workflows/next-step",
+        {
+            "run_token": rn["run_token"],
+            "step_seq": rn["step_seq"],
+            "stage_id": rn["stage_id"],
+            "receipt": make_receipt([], executed_role="developer"),
+        },
+        caps=CAP_BY_RUN_ID,
+        retries=5,
+    )
+    assert_ok(f"[{name}] repeated read-notes finish", st, body)
+    if body["decision"]["kind"] != "complete":
+        raise RuntimeError(f"[{name}] repeated read-notes expected complete, got {err_code(body)}")
+    print(f">>> [{name}] read-notes start sent again after {age_s / 60:.1f} min: same run, delivers_changes=True")
+
+
 def cmd_seed(gateway_url: str, key_dir: Path, state_path: Path) -> None:
     clients = build_clients(gateway_url, key_dir)
     for c in clients.values():
@@ -761,30 +845,8 @@ def cmd_seed(gateway_url: str, key_dir: Path, state_path: Path) -> None:
         raise RuntimeError(f"expected complete for tl_partial_close_run child0, got {err_code(b_pc0)}")
     state["tl_partial_close_run"] = pc_run
 
-    # Reading flow (read-notes, git_read/forge_read/web): delivers_changes is true on 7b9904a,
-    # false on engine 29 (#939). Save client_request_id to verify repeated-start replay keeps true.
-    read_notes_req_id = "rehearsal-read-notes-start-1"
-    read_notes_issue = make_issue("Reading flow delivery check", [])
-    if catalog_delivers_changes(d, "read-notes", "[seed]") is not True:
-        raise RuntimeError("[seed] expected read-notes catalog delivers_changes=True on 7b9904a")
-    st_rn, _, b_rn = d.request(
-        "POST",
-        "/v1/workflows/start",
-        {
-            "workflow_id": "read-notes",
-            "issue": read_notes_issue,
-            "protocol_version": "v2",
-            "client_request_id": read_notes_req_id,
-        },
-        caps=CAP_BY_RUN_ID,
-    )
-    assert_ok("seed read_notes_run", st_rn, b_rn, workflow_id="read-notes")
-    if b_rn.get("delivers_changes") is not True:
-        raise RuntimeError("[seed] expected read_notes_run start delivers_changes=True on 7b9904a")
-    rn_cur = cursor_from_start(b_rn)
-    rn_cur["client_request_id"] = read_notes_req_id
-    rn_cur["issue"] = read_notes_issue
-    state["read_notes_run"] = rn_cur
+    # Reading flow (read-notes, git_read/forge_read/web): stays open across the move and ends on engine 29.
+    state["read_notes_run"] = start_read_notes(d, "[seed]", make_issue("Reading flow delivery check", []))
 
     # Time-limit parity runs (all started on 7b9904a, UpdatedAt aged while stopped):
     # (a) waiting at a question, >24h old
@@ -1603,27 +1665,6 @@ def cmd_verify_reopened(
     if "read_notes_run" in state:
         rn = state["read_notes_run"]
         want_new_delivers = phase == "after-restore"
-        # Repeated start with same client_request_id: must return stored delivers_changes=True
-        # and the same run_id on BOTH engine 29 and restored 7b9904a!
-        st_rep, _, b_rep = d.request(
-            "POST",
-            "/v1/workflows/start",
-            {
-                "workflow_id": "read-notes",
-                "issue": rn["issue"],
-                "protocol_version": "v2",
-                "client_request_id": rn["client_request_id"],
-            },
-            caps=CAP_BY_RUN_ID,
-            retries=5,
-        )
-        assert_ok(f"[{phase}] read_notes repeated start", st_rep, b_rep)
-        if b_rep.get("run_id") != rn["run_id"]:
-            raise RuntimeError(f"[{phase}] read_notes repeated start returned a different run_id")
-        if b_rep.get("delivers_changes") is not True:
-            raise RuntimeError(
-                f"[{phase}] read_notes repeated start delivers_changes={b_rep.get('delivers_changes')!r}, expected True"
-            )
         # Catalog delivers_changes: false on engine 29 (after-move), true on 7b9904a (after-restore).
         cat_dc = catalog_delivers_changes(d, "read-notes", f"[{phase}]")
         if cat_dc is not want_new_delivers:
@@ -1682,8 +1723,7 @@ def cmd_verify_reopened(
             if b_fo["decision"]["kind"] != "complete":
                 raise RuntimeError(f"[{phase}] original read_notes expected complete, got {err_code(b_fo)}")
         print(
-            f">>> [{phase}] read-notes delivers_changes: repeated_start=True "
-            f"catalog={cat_dc} new_start={b_new.get('delivers_changes')}"
+            f">>> [{phase}] read-notes delivers_changes: catalog={cat_dc} new_start={b_new.get('delivers_changes')}"
         )
 
     # 6. /v1/workflows/start
@@ -2342,7 +2382,7 @@ def cmd_verify_run_expired(gateway_url: str, key_dir: Path, runs_path: Path, run
 
 def main() -> None:
     if len(sys.argv) < 3:
-        raise SystemExit("usage: driver.py <gen-keys|seed|seed-timer|seed-engine28|verify-before-move|verify-timer|verify-finished-cell|verify-run-expired|verify-engine28-after-restore|verify-engine28-on-old-cell|cancel-wide|check-saas|check-closed-pool|check-pool-offline|check-pool-open|check-hold-succeeds|verify-reopened|start-waiting|verify-empty|verify-post-empty-survived> ...")
+        raise SystemExit("usage: driver.py <gen-keys|seed|seed-timer|seed-engine28|verify-before-move|verify-timer|verify-finished-cell|verify-run-expired|verify-engine28-after-restore|verify-engine28-on-old-cell|cancel-wide|start-repeat|verify-repeat|check-saas|check-closed-pool|check-pool-offline|check-pool-open|check-hold-succeeds|verify-reopened|start-waiting|verify-empty|verify-post-empty-survived> ...")
     cmd = sys.argv[1]
     if cmd == "gen-keys":
         cmd_gen_keys(Path(sys.argv[2]))
@@ -2364,6 +2404,10 @@ def main() -> None:
         cmd_verify_engine28_after_restore(sys.argv[2], Path(sys.argv[3]), Path(sys.argv[4]))
     elif cmd == "verify-engine28-on-old-cell":
         cmd_verify_engine28_on_old_cell(sys.argv[2], Path(sys.argv[3]), Path(sys.argv[4]))
+    elif cmd == "start-repeat":
+        cmd_start_repeat(sys.argv[2], Path(sys.argv[3]), Path(sys.argv[4]), sys.argv[5])
+    elif cmd == "verify-repeat":
+        cmd_verify_repeat(sys.argv[2], Path(sys.argv[3]), Path(sys.argv[4]), sys.argv[5])
     elif cmd == "cancel-wide":
         cmd_cancel_wide(sys.argv[2], Path(sys.argv[3]), Path(sys.argv[4]))
     elif cmd == "check-saas":

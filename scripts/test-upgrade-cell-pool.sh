@@ -36,6 +36,22 @@ for path in sys.argv[1:]:
         compile(m.group(1), f"{path}:inline#{i}", "exec")
 PY
 
+# The rehearsal sends one start twice. Past the time the gateway keeps the answer, that time is the reason it gives.
+PYTHONPATH=tests/cell-upgrade python3 -B - <<'PY' || fail "the rehearsal's repeated start gives the wrong reason"
+import re
+
+import driver
+
+config = open("crates/tamma-brain-server/src/config.rs", encoding="utf-8").read()
+kept = re.search(r"const IDEMPOTENCY_TTL_MS: u64 = (\d+) \* 60_000;", config)
+assert kept and driver.START_ANSWER_KEPT_S == int(kept.group(1)) * 60
+fault = driver.repeated_start_fault
+assert fault(True, True, 60) is None and fault(True, True, 901) is None
+assert "different run_id" in fault(False, True, 899)
+assert "15 min only" in fault(False, True, 900.4) and "different run_id" not in fault(False, True, 900.4)
+assert "delivers_changes" in fault(True, False, 60)
+PY
+
 # 2. Structural wiring in compose & deploy-hetzner.yml
 grep -q 'path: ./pool-desktop.env' "$compose" || fail "compose missing optional pool-desktop.env"
 grep -q 'path: ./pool-saas.env' "$compose"    || fail "compose missing optional pool-saas.env"

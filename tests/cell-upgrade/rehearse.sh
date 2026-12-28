@@ -1418,6 +1418,9 @@ if st != 200 or not body.get("run_id"):
 print(body["run_id"])
 PY
 )"
+# The start that is sent again after a restore belongs to this short drill, not to the long one of section 3:
+# the gateway keeps the answer to a start for 15 minutes only.
+python3 tests/cell-upgrade/driver.py start-repeat "$GATEWAY_URL" "$KEY_DIR" "$RUNS_JSON" after-restore
 OP_UNREAD="rehearsal-upg-unread-manifest"
 unread_sum="${WORK_DIR}/unread-summary.md"
 unread_hits="${WORK_DIR}/unread-manifest.hits"
@@ -1472,6 +1475,7 @@ for cell in desktop-cell-1 desktop-cell-2; do
   [ "$img_now" = "${IMAGE_REPO}:${OLD_TAG}" ] \
     || { echo "::error::3e: ${cell} image after restore is ${img_now}, expected ${IMAGE_REPO}:${OLD_TAG}" >&2; exit 1; }
 done
+python3 tests/cell-upgrade/driver.py verify-repeat "$GATEWAY_URL" "$KEY_DIR" "$RUNS_JSON" after-restore
 python3 - "$GATEWAY_URL" "$KEY_DIR" "$unread_run_id" <<'PY'
 from pathlib import Path
 import sys
@@ -1619,12 +1623,14 @@ if [ "$REHEARSAL_PART" = "part2" ]; then
   # backup is still there) with the restored runs checked and finished, and SaaS on NEW with its pin.
   publish_flow_list 6
   OP_PRE_REST="rehearsal-upg-pre-rest"
+  python3 tests/cell-upgrade/driver.py start-repeat "$GATEWAY_URL" "$KEY_DIR" "$RUNS_JSON" after-restore
   kill_pg_at "after_one_started" "$OP_PRE_REST" upgrade "$NEW_TAG"
   prep_rest="$(RESTORE_MOVE_ID="$OP_PRE_REST" run_wrapper "rehearsal-rest-1" restore "" 0 2>&1)"
   grep -q "^POOL_MOVE_DONE action=restore pool=desktop tag=${OLD_TAG}$" <<<"$prep_rest" \
     || { echo "::error::preparation: Desktop restore did not finish" >&2; tail -n 25 <<<"$prep_rest" >&2; exit 1; }
   check_resume_env desktop-cell-1 ""
   check_resume_env desktop-cell-2 ""
+  python3 tests/cell-upgrade/driver.py verify-repeat "$GATEWAY_URL" "$KEY_DIR" "$RUNS_JSON" after-restore
   check_restored_desktop
   prepare_move_to_new saas "rehearsal-saas-first-upg"
   section_done "prepared part 2: earlier Desktop move restored from its real backup, SaaS on ${NEW_TAG}"
@@ -1633,6 +1639,7 @@ fi
 #    Use a generous rehearsal-only deadline (default 135s) covering 3 kill drills, 2x 10s drain,
 #    and up to a 60s container stop on a slow runner so the deadline stays strictly after stop.
 REHEARSAL_TIMER_SECONDS="${REHEARSAL_TIMER_SECONDS:-135}"
+python3 tests/cell-upgrade/driver.py start-repeat "$GATEWAY_URL" "$KEY_DIR" "$RUNS_JSON" after-move
 python3 tests/cell-upgrade/driver.py seed-timer "$GATEWAY_URL" "$KEY_DIR" "$RUNS_JSON" "$REHEARSAL_TIMER_SECONDS"
 OP_UPG="rehearsal-upg-1"
 
@@ -1809,6 +1816,7 @@ verify_time_limit_sweep "after-move-${NEW_TAG}" tl_control_move_run tl_ret_contr
 sample_db_conns desktop "on-${NEW_TAG}"
 sample_db_conns saas    "on-${NEW_TAG}"
 
+python3 tests/cell-upgrade/driver.py verify-repeat "$GATEWAY_URL" "$KEY_DIR" "$RUNS_JSON" after-move
 python3 tests/cell-upgrade/driver.py verify-reopened "$GATEWAY_URL" "$KEY_DIR" "$RUNS_JSON" after-move "$SEED_STATE_JSON"
 python3 tests/cell-upgrade/seed.py verify-3level-after-cancel "$PROJ" "$WORK_DIR" "$REPO_ROOT" "$RUNS_JSON"
 
