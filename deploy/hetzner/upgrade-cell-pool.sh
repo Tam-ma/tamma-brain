@@ -674,7 +674,7 @@ open_runs_matter() {
 # What can be done about them, by how far the move has come.
 open_runs_next() {
   if [ "$PHASE" = "fix_forward" ]; then
-    echo "Run upgrade with the image tag that started last to open the pool again, let the runs finish or have them ended by whoever they belong to, then move."
+    echo "Repeat the last action that started cells, with the same image, to open the pool again. Then let the runs finish or have them ended by whoever they belong to, then move."
   elif [ "$CELLS_STARTED" = "yes" ] && [ -n "$BACKUP_FILE" ]; then
     echo "Run restore with pool_upgrade_restore_move_id=${MOVE_ID} to open the pool on its old image and the checked backup, let the runs finish or have them ended by whoever they belong to, then move."
   else echo "Let the runs finish or have them ended by whoever they belong to, then start the move again."; fi
