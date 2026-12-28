@@ -78,7 +78,7 @@ A whole-pool cell move writes a checked dump of the pool's database to
 keeps it. While the move is unfinished it needs that file as it is. After the move,
 run **`.github/workflows/move-backups.yml`** by hand on `main`:
 
-- `list` shows names, sizes and dates and changes nothing.
+- `list` shows names, sizes, dates, owner and mode and changes nothing.
 - `encrypt` writes `<name>.age` beside each dump, for the nightly backup's public
   key and, once it is set, the recovery key (variable `BACKUP_RECOVERY_RECIPIENT` of
   the environment `production`). It never replaces a copy by one with fewer keys. It then proves each copy: decrypted on the runner, the same

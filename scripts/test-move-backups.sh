@@ -44,6 +44,11 @@ run list > "$t/out"
 [ "$(grep -c '^BACKUP ' "$t/out")" = 2 ] || fail "list shows both backups"
 if grep -qE '[0-9a-f]{64}' "$t/out"; then fail "list prints a hash"; fi
 [ ! -e "$s/$a.age" ] || fail "list changed something"
+chmod 700 "$s"; chmod 600 "$s/$a"; chmod 644 "$s/$b"
+run list > "$t/out"
+grep -q "^FOLDER owner $(id -un), mode 700\$" "$t/out" || fail "list shows who can open the folder"
+grep -q "^BACKUP $a .*, owner $(id -un), mode 600\$" "$t/out" || fail "list shows who can read a backup"
+grep -q "^BACKUP $b .*, owner $(id -un), mode 644\$" "$t/out" || fail "list shows a wider mode as it is"
 
 run encrypt "$r1" "$r2" > "$t/files"
 grep -q "^FILE $a .* yes\$" "$t/files" || fail "the recorded hash was not compared"

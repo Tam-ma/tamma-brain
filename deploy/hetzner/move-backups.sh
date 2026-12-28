@@ -23,6 +23,7 @@ action="${1:-}"
 die() { echo "::error::$1" >&2; exit 1; }
 sha() { sha256sum "$1" | cut -d' ' -f1; }
 reserve_kib=$((512 * 1024))   # what a move keeps free at least
+access() { stat -c 'owner %U, mode %a' "$1" 2>/dev/null || stat -f 'owner %Su, mode %Lp' "$1"; }   # Linux, macOS
 bytes() { wc -c < "$1" | tr -d ' '; }
 # age's header has one "-> X25519" line per key, before the line "---".
 keys_in() { LC_ALL=C sed -n '/^---/q; /^-> X25519 /p' "$1" | wc -l | tr -d ' '; }
@@ -74,11 +75,12 @@ originals() {
 
 case "$action" in
   list)
+    echo "FOLDER $(access .)"
     other=0
     for f in *pgdump* .*pgdump*; do
       [ -e "$f" ] || [ -L "$f" ] || continue
       if plain_file "$f" && name_ok "${f%.age}"; then
-        echo "BACKUP $f $(bytes "$f") bytes, $(date -u -r "$f" +%FT%TZ)"
+        echo "BACKUP $f $(bytes "$f") bytes, $(date -u -r "$f" +%FT%TZ), $(access "$f")"
       else
         other=$((other + 1))
       fi
