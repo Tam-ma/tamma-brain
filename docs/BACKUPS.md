@@ -72,13 +72,16 @@ run **`.github/workflows/move-backups.yml`** by hand on `main`:
 
 - `list` shows names, sizes and dates and changes nothing.
 - `encrypt` writes `<name>.age` beside each dump, for the nightly backup's public
-  key and the recovery key (variable `BACKUP_RECOVERY_RECIPIENT` of the environment
-  `production`). It then proves each copy: decrypted on the runner, the same
+  key and, once it is set, the recovery key (variable `BACKUP_RECOVERY_RECIPIENT` of
+  the environment `production`). It never replaces a copy by one with fewer keys. It then proves each copy: decrypted on the runner, the same
   SHA-256 as the original, and restored into a throwaway database without a
   network. The originals stay.
 - `encrypt_and_remove` does the same and then removes the originals, after hashing
   both files on the server once more. It needs the recovery key.
-- `expire` removes encrypted copies of dumps older than 14 days.
+- `expire` removes encrypted copies of dumps older than 14 days. It runs only when
+  started by hand.
+
+A later move keeps the newest dumps of its pool and removes older ones itself.
 
 No original is removed before every copy of that run has passed. Encrypting and
 removing each take the lock that deploys, nightly backups and moves use, and both

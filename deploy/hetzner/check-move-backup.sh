@@ -11,16 +11,16 @@ set -euo pipefail
 enc="$1" key="$2" want="$3"
 umask 077
 work="$(mktemp -d)"
-c="move-backup-check-$$"
-trap 'docker rm -f "$c" >/dev/null 2>&1 || true; rm -rf -- "${work:?}"' EXIT
+c=""
+trap 'if [ -n "$c" ]; then docker rm -fv "$c" >/dev/null 2>&1 || true; fi; rm -rf -- "${work:?}"' EXIT
 die() { echo "::error::$1" >&2; exit 1; }
 
 age -d -i "$key" -o "$work/dump.gz" "$enc" || die "could not decrypt"
 [ "$(sha256sum "$work/dump.gz" | cut -d' ' -f1)" = "$want" ] || die "the decrypted copy differs from the original"
 gunzip -c "$work/dump.gz" > "$work/dump" || die "the backup is damaged"
 
-docker run -d --name "$c" --network none -e POSTGRES_HOST_AUTH_METHOD=trust \
-  -e POSTGRES_USER=elsa -e POSTGRES_DB=elsa postgres:16-alpine >/dev/null
+c="$(docker run -d --network none -e POSTGRES_HOST_AUTH_METHOD=trust \
+  -e POSTGRES_USER=elsa -e POSTGRES_DB=elsa postgres:16-alpine)"
 ready=0
 # The image starts a temporary server first, then restarts; wait for the real one.
 for _ in $(seq 1 90); do
