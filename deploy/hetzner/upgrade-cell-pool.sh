@@ -663,11 +663,12 @@ SQL
 }
 
 # A restore puts back what the check has already seen. The image that started last may start again:
-# it is the engine these runs belong to, and after reopening it is the only way to open the pool.
+# it is the engine these runs belong to, and after reopening it is the only way to open the pool. Which one
+# that is, the containers of both cells say: a restore in between may have started another than the last upgrade.
 open_runs_matter() {
   if [ "$MOVE_ACTION" = "restore" ] || [ "$PHASE" = "reopening" ] || [ -n "$DB_STATE" ]; then return 1; fi
   if [ "$MOVE_ACTION" = "reset_empty" ] && [ -n "$PHASE" ]; then return 1; fi
-  if [ "$PHASE" = "fix_forward" ] && [ -n "$LAST_UPGRADE_IMAGE_ID" ] && [ "$NEW_IMAGE_ID" = "$LAST_UPGRADE_IMAGE_ID" ]; then return 1; fi
+  if [ "$PHASE" = "fix_forward" ] && check_pool_containers_image "$NEW_IMAGE_ID" 1; then return 1; fi
 }
 
 # What can be done about them, by how far the move has come.

@@ -4570,6 +4570,12 @@ e["payload"] = base64.urlsafe_b64encode(json.dumps(d).encode()).decode().rstrip(
      || ! grep -q '^- Next step: repeat the restore .*pool_upgrade_restore_move_id=op-f10$' "$stub/u/f10.out"; then
     fail "F10 (start fails while a restore reopens): expected the same restore as next step! rc=$rc out=$(cat "$stub/u/f10.out")"
   fi
+  # The old image started last here, so the open runs are its own: the image of the last upgrade does not take them along.
+  : > "$stub/u/log"
+  rc=0; out="$(run_u op-f10-open upgrade TARGET_IMAGE="$F_NEW" STUB_OPEN_RUNS=some 2>&1)" || rc=$?
+  if [ "$rc" -eq 0 ] || ! grep -q "failed (open_runs)" <<<"$out" || grep -qE '^compose (stop|up) ' "$stub/u/log" || ! grep -q '^MOVE_ACTION=restore$' "$stub/u/state/move-desktop.env"; then
+    fail "F10 (last upgrade's image after a restore began to reopen, open runs): expected open_runs and nothing changed! rc=$rc out=$out"
+  fi
   : > "$stub/u/log"
   out_f10e="$(run_u op-f10e restore RESTORE_MOVE_ID=op-f10 2>&1)" || fail "F10 (printed step) failed: $out_f10e"
   grep -q '^POOL_MOVE_DONE action=restore pool=desktop tag=sha-7b9904a$' <<<"$out_f10e" || fail "F10 printed step missing POOL_MOVE_DONE: $out_f10e"
