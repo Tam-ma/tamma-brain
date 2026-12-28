@@ -115,6 +115,8 @@ fresh; before="$(sha "$s/$a")"; ln "$s/$a" "$s/deploy.lock"; run expire >/dev/nu
 fresh; ln -s "$s/$a" "$s/deploy.lock"; refused "a link as lock" "not a file" run encrypt "$r1"
 
 fresh; refused "the same recipient twice" "same recipient" run encrypt "$r1" "$r1"
+fresh; mkfifo "$s/$a.age"; refused "a pipe in the way" "is not a file" run encrypt "$r1"
+
 # A copy for two keys is not replaced by one for a single key.
 fresh; run encrypt "$r1" "$r2" >/dev/null; before="$(sha "$s/$a.age")"
 refused "fewer keys than before" "more keys" run encrypt "$r1"
