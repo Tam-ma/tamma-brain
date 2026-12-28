@@ -2,7 +2,7 @@
 # The runner's side of .github/workflows/move-backups.yml.
 #   move-backups-run.sh list|encrypt|encrypt_and_remove|expire
 # Needs SSH_CONFIG (host "brain"), AGE_RECIPIENT, AGE_RECOVERY_RECIPIENT and
-# AGE_KEY_FILE. Prints no hashes: the log is public.
+# AGE_KEY_FILE; removal also AGE_RECOVERY_PROVEN, the recovery key its owner has tested. Prints no hashes: the log is public.
 set -euo pipefail
 here="$(cd "$(dirname "$0")" && pwd)"
 action="${1:-}"
@@ -22,6 +22,10 @@ if [ -n "${AGE_RECOVERY_RECIPIENT:-}" ]; then
   key_ok "$AGE_RECOVERY_RECIPIENT" && [ "$AGE_RECOVERY_RECIPIENT" != "$AGE_RECIPIENT" ] || die "bad recovery key"
 elif [ "$action" = encrypt_and_remove ]; then
   die "removal needs a recovery key"
+fi
+
+if [ "$action" = encrypt_and_remove ] && [ "${AGE_RECOVERY_PROVEN:-}" != "$AGE_RECOVERY_RECIPIENT" ]; then
+  die "removal needs a recovery key that its owner has tested"
 fi
 
 umask 077

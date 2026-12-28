@@ -2609,24 +2609,14 @@ elif [ "$MOVE_ACTION" = "reset_empty" ] && { [ -n "$PRIOR_IMAGE_IDS" ] || [ -n "
   write_move_file
 fi
 mv "$MOVE_FILE" "$DONE_FILE" || fail_stop "finish_move" "Could not rename move file to done file."
-kept=0
-kept_mids=" "
-while IFS= read -r f; do
-  if [ -z "$f" ]; then continue; fi
-  if [ "$f" = "$BACKUP_FILE" ] || [ "$kept" -lt 2 ]; then
-    kept=$((kept + 1))
-    bbase="$(basename "$f" .pgdump.gz)"
-    bmid="${bbase#elsa-"${POOL}"-}"
-    kept_mids+="${bmid} "
-  else
-    rm -f "$f"
-  fi
-done < <(ls -1t "${STATE_DIR}/elsa-${POOL}-"*.pgdump.gz 2>/dev/null || true)
+# Backups stay: move-backups.sh removes them once checked encrypted copies exist
+# (docs/BACKUPS.md). A saved flow list goes when its backup and the copy are gone.
 while IFS= read -r f; do
   if [ -z "$f" ]; then continue; fi
   sbase="$(basename "$f" .json)"
   smid="${sbase#flows-"${POOL}"-}"
-  if [ "$smid" != "$MOVE_ID" ] && [[ "$kept_mids" != *" ${smid} "* ]]; then
+  sdump="${STATE_DIR}/elsa-${POOL}-${smid}.pgdump.gz"
+  if [ "$smid" != "$MOVE_ID" ] && [ ! -e "$sdump" ] && [ ! -e "$sdump.age" ]; then
     rm -f "$f"
   fi
 done < <(ls -1t "${STATE_DIR}/flows-${POOL}-"*.json 2>/dev/null || true)

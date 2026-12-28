@@ -4072,7 +4072,7 @@ print(json.dumps({"schema":"tamma.signed-flow-index.v1","payload":b64,"signature
   grep -q '^POOL_MOVE_DONE action=upgrade pool=desktop tag=sha-e290001$' <<<"$out_p2c" || fail "Point 2c missing POOL_MOVE_DONE: $out_p2c"
   echo "PASS group: Point 2 (post index unreadable/corrupt + repeatable)"
 
-  # Point 3: Kept older BACKUP_FILE retains its own snapshot when newer backups exist; orphaned snapshot is pruned!
+  # Point 3: a move removes no backup, however many there are; a saved list goes only without its backup and copy.
   rm -f "$stub/u/state/move-desktop.env" "$stub/u/state/done-desktop.env" "$stub/u/state/pin-desktop.env" "$stub/u/state/flows-desktop-"* "$stub/u/state/elsa-desktop-"* "$stub/u/cell_state."* "$stub/u/running_img."*
   printf 'TAMMA_ELSA_DESKTOP_IMAGE=ghcr.io/tam-ma/tamma-elsa:sha-7b9904a\n' > "$stub/u/.env"
   echo "active" > "$stub/u/status.desktop-cell-1"; echo "active" > "$stub/u/status.desktop-cell-2"
@@ -4083,11 +4083,19 @@ print(json.dumps({"schema":"tamma.signed-flow-index.v1","payload":b64,"signature
     : > "$stub/u/state/elsa-desktop-${nm}.pgdump.gz"
     : > "$stub/u/state/flows-desktop-${nm}.json"
   done
+  for nm in op-p3-old1 op-p3-old2 op-p3-old3; do
+    : > "$stub/u/state/elsa-desktop-${nm}.pgdump.gz"; : > "$stub/u/state/flows-desktop-${nm}.json"
+    touch -t 201901010000 "$stub/u/state/elsa-desktop-${nm}.pgdump.gz"
+  done
+  mv "$stub/u/state/elsa-desktop-op-p3-old3.pgdump.gz" "$stub/u/state/elsa-desktop-op-p3-old3.pgdump.gz.age"
   : > "$stub/u/state/flows-desktop-op-p3-orphan.json"
   touch -t 202101010000 "$stub/u/state/flows-desktop-op-p3-orphan.json"
   out_p3s="$(run_u op-p3-fin upgrade TARGET_IMAGE="ghcr.io/tam-ma/tamma-elsa:sha-e290001" 2>&1)" || fail "Point 3 finish failed: $out_p3s"
   [ -f "$stub/u/state/elsa-desktop-op-p3-oldbak.pgdump.gz" ] || fail "Point 3: BACKUP_FILE was pruned"
   [ -f "$stub/u/state/flows-desktop-op-p3-oldbak.json" ] || fail "Point 3: snapshot of kept older BACKUP_FILE was pruned!"
+  for nm in elsa-desktop-op-p3-old1.pgdump.gz elsa-desktop-op-p3-old2.pgdump.gz elsa-desktop-op-p3-old3.pgdump.gz.age flows-desktop-op-p3-old1.json flows-desktop-op-p3-old2.json flows-desktop-op-p3-old3.json; do
+    [ -f "$stub/u/state/$nm" ] || fail "Point 3: a move removed $nm"
+  done
   [ ! -f "$stub/u/state/flows-desktop-op-p3-orphan.json" ] || fail "Point 3: orphaned snapshot was not pruned"
   echo "PASS group: Point 3 (kept backup retains snapshot)"
 

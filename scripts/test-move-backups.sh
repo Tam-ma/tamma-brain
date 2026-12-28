@@ -148,6 +148,10 @@ AGE_RECOVERY_RECIPIENT="$r1" refused "the same key twice" "bad recovery key" go 
 AGE_RECOVERY_RECIPIENT=' ' refused "a blank recovery key" "bad recovery key" go encrypt_and_remove
 [ ! -e "$s/$a.age" ] || fail "a refused run encrypted something"
 export AGE_RECOVERY_RECIPIENT="$r2"
+refused "removal before the key is tested" "has tested" go encrypt_and_remove
+AGE_RECOVERY_PROVEN="$r1" refused "another key was tested" "has tested" go encrypt_and_remove
+[ ! -e "$s/$a.age" ] || fail "a refused run encrypted something"
+export AGE_RECOVERY_PROVEN="$r2"
 SSH_FAILS=encrypt refused "a lost connection" "encrypting on the server failed" go encrypt_and_remove
 SSH_FAILS=send refused "a lost copy" "could not copy" go encrypt_and_remove
 
