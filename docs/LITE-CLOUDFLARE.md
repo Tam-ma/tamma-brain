@@ -126,7 +126,7 @@ and an unreadable seat binding, start count or channel `seq` as unavailable
 * Lite serves protocol v2 only. A v1 `start` gets `426 PROTOCOL.UPDATE_REQUIRED`.
 * Limits: 2 requests/s per seat (burst 20) and 2 devices. No daily cap on run starts
   (`DAILY_RUN_STARTS = 0`); a value above 0 caps starts per seat per UTC day
-  (`429 RATE_LIMITED` with `retry_after_ms` until midnight UTC). Step, loop and time
+  (`429 rate_limited` with `retry_after_ms` until midnight UTC). Step, loop and time
   limits come from the pack.
 
 ## Router rules

@@ -3232,12 +3232,16 @@ fn catalog_entries(what: &str, r: &Resp) -> Vec<Value> {
             ">>> Catalog check: {what}: {id} available={} delivers_changes={} version={}",
             w["available"], w["delivers_changes"], w["workflow_version"]
         );
-        // A catalog flow's `delivers_changes` is what its files say.
+        // A catalog flow's `delivers_changes` is what its files say:
+        // engines <= 27 use reaches_outside; engine >= 28 (#939) uses the
+        // hand-checked BrainFlowDelivery table (chosen by the job's cell engine,
+        // never by the value the cell returned).
         if store_spec_of(id).is_some() {
+            let expected = expected_catalog_delivers_changes(id);
             assert_eq!(
                 w["delivers_changes"],
-                reaches_outside(id),
-                "{what}: {id}'s delivers_changes is not what its files say: {}",
+                expected,
+                "{what}: {id}'s delivers_changes is not what its files say (expected {expected}): {}",
                 shown(w)
             );
         }
@@ -3724,6 +3728,71 @@ fn call_changes(id: &str, call: &Value) -> bool {
     }
 }
 
+/// Fixed `delivers_changes` expectations for engine 28+ (Tamma #939,
+/// `BrainFlowDelivery.cs` at `b1be75c63`: "lands code in the repository").
+/// Every catalog test flow must appear here; a missing flow fails the test.
+const ENGINE_28_DELIVERS_CHANGES: &[(&str, bool)] = &[
+    // Only reads
+    ("look-first", false),
+    ("read-notes", false),
+    // Only edits / worktree / non-landing calls
+    ("accept-findings", false),
+    ("answer-reviews", false),
+    ("contract-part", false),
+    ("drop-preview", false),
+    ("file-issues", false),
+    ("fix-and-check", false),
+    ("hold-notes", false),
+    ("hosted-notes", false),
+    ("hosted-summary", false),
+    ("local-notes", false),
+    ("requirement-question", false),
+    ("research", false),
+    ("review-changes", false),
+    ("sample-repositories", false),
+    ("sample-repository", false),
+    ("short-hold", false),
+    ("sort-out", false),
+    ("spec", false),
+    ("spike", false),
+    ("split-work", false),
+    ("tidy-branches", false),
+    ("tool-availability", false),
+    // Commits / merges / publishes release itself
+    ("commit-notes", true),
+    ("commit-plain", true),
+    ("merge-when-green", true),
+    ("plan", true),
+    ("publish-release", true),
+    ("release-part", true),
+    // Lands only through a child flow (`release-part`)
+    ("ship-release", true),
+];
+
+fn engine_28_delivers_changes(id: &str) -> bool {
+    ENGINE_28_DELIVERS_CHANGES
+        .iter()
+        .find_map(|&(fid, val)| (fid == id).then_some(val))
+        .unwrap_or_else(|| {
+            panic!(
+                "engine 28 delivers_changes table is missing test flow '{id}'; \
+                 check it against BrainFlowDelivery.cs and add it to ENGINE_28_DELIVERS_CHANGES"
+            )
+        })
+}
+
+fn expected_catalog_delivers_changes(id: &str) -> bool {
+    let engine: u32 = std::env::var("CELL_CONTRACT_CELL_ENGINE")
+        .expect("CELL_CONTRACT_CELL_ENGINE (run.sh sets it)")
+        .parse()
+        .expect("CELL_CONTRACT_CELL_ENGINE must be a number");
+    if engine >= 28 {
+        engine_28_delivers_changes(id)
+    } else {
+        reaches_outside(id)
+    }
+}
+
 /// The tools a step may have without reaching outside the run's worktree.
 const WORKTREE_TOOLS: [&str; 5] = ["read", "grep", "glob", "edit", "write"];
 
@@ -3937,7 +4006,7 @@ async fn release_publish_cases(c: &Client<'_>) {
     for id in [FLOW, PARENT] {
         let entry = catalog_entry(&listed, id)
             .unwrap_or_else(|| panic!("{id} is not listed: {}", shown(&r.body)));
-        let want = reaches_outside(id);
+        let want = expected_catalog_delivers_changes(id);
         eprintln!(
             ">>> Release check: with release_publish: {id} available={} delivers_changes={} (files: {want})",
             entry["available"], entry["delivers_changes"]
@@ -3951,15 +4020,15 @@ async fn release_publish_cases(c: &Client<'_>) {
     let parent_entry = catalog_entry(&listed, PARENT).expect("listed").clone();
     let started = start_declaring(c, PARENT, EVERY_CAPABILITY).await;
     assert_eq!(started.status, StatusCode::OK, "{}", shown(&started.body));
+    let parent_want = expected_catalog_delivers_changes(PARENT);
     eprintln!(
-        ">>> Release check: start of {PARENT}: delivers_changes={} (catalog: {}, files: {})",
+        ">>> Release check: start of {PARENT}: delivers_changes={} (catalog: {}, files: {parent_want})",
         started.body["delivers_changes"],
         parent_entry["delivers_changes"],
-        reaches_outside(PARENT)
     );
     assert_eq!(
         started.body["delivers_changes"],
-        reaches_outside(PARENT),
+        parent_want,
         "{}",
         shown(&started.body)
     );
@@ -4011,17 +4080,17 @@ async fn release_publish_cases(c: &Client<'_>) {
     );
 
     // One run of the root flow to the call for each answer the client may give.
+    let flow_want = expected_catalog_delivers_changes(FLOW);
     for outcome in ["done", "denied"] {
         let start = start_declaring(c, FLOW, EVERY_CAPABILITY).await;
         assert_eq!(start.status, StatusCode::OK, "{}", shown(&start.body));
         eprintln!(
-            ">>> Release check: start of {FLOW} ({outcome} run): delivers_changes={} (files: {})",
+            ">>> Release check: start of {FLOW} ({outcome} run): delivers_changes={} (files: {flow_want})",
             start.body["delivers_changes"],
-            reaches_outside(FLOW)
         );
         assert_eq!(
             start.body["delivers_changes"],
-            reaches_outside(FLOW),
+            flow_want,
             "{}",
             shown(&start.body)
         );
@@ -4265,7 +4334,7 @@ async fn listed_with(c: &Client<'_>, check: &str, flow: &str) {
     let entry = catalog_entry(&listed, flow)
         .unwrap_or_else(|| panic!("{flow} is not listed: {}", shown(&r.body)))
         .clone();
-    let want = reaches_outside(flow);
+    let want = expected_catalog_delivers_changes(flow);
     eprintln!(
         ">>> {check}: every capability: {flow} available={} delivers_changes={} (files: {want})",
         entry["available"], entry["delivers_changes"]
@@ -4281,14 +4350,14 @@ async fn listed_with(c: &Client<'_>, check: &str, flow: &str) {
 async fn started_in_body(c: &Client<'_>, check: &str, flow: &str) -> (Cursor, Value) {
     let start = start_declaring_in_body(c, flow, EVERY_CAPABILITY).await;
     assert_eq!(start.status, StatusCode::OK, "{}", shown(&start.body));
+    let want = expected_catalog_delivers_changes(flow);
     eprintln!(
-        ">>> {check}: start of {flow}, capabilities in the body: delivers_changes={} (files: {})",
+        ">>> {check}: start of {flow}, capabilities in the body: delivers_changes={} (files: {want})",
         start.body["delivers_changes"],
-        reaches_outside(flow)
     );
     assert_eq!(
         start.body["delivers_changes"],
-        reaches_outside(flow),
+        want,
         "{}",
         shown(&start.body)
     );
@@ -19968,6 +20037,10 @@ mod real_engine26;
 // Tamma engine 27 (`temporary_error_retry`, #912) old-client behaviour on today's gateway (real_cell_disputes).
 #[path = "elsa_cells/real_engine27.rs"]
 mod real_engine27;
+
+// Tamma engine 28 (`b1be75c6`: #933, #934, #935, #938, #939) on the real cells (real_cell_disputes).
+#[path = "elsa_cells/real_engine28.rs"]
+mod real_engine28;
 
 /// Runs by their run id on the real cells: listed, cancelled, continued.
 #[path = "elsa_cells/real_by_run_id.rs"]

@@ -34,9 +34,17 @@ replay seat erasures made after the backup (step 5 of "Restoring production").
 - **Where:** R2 bucket `tamma-backups` on the Tamma Cloudflare account, EU
   jurisdiction, at `brain/<YYYY-MM-DD>/<object>`. A bucket lifecycle rule deletes
   objects after **30 days**.
-- **Key:** the age private key exists only as the GitHub secret
-  `BACKUP_AGE_PRIVATE_KEY` (tamma-brain, environment `production`). Never put it
-  on the server.
+- **Keys:** a backup opens with either of two age private keys:
+  - the nightly key, GitHub secret `BACKUP_AGE_PRIVATE_KEY` (tamma-brain,
+    environment `production`), which the restore test uses;
+  - the recovery key, which its owner keeps outside GitHub. Its public half is the
+    variable `BACKUP_RECOVERY_RECIPIENT` of the same environment. While that is
+    empty, backups are made for the nightly key only.
+
+  Backups made before the recovery key was added open with the nightly key only,
+  so never delete or replace that secret while such a backup is kept. Never put a
+  private key on the server. The nightly run checks that each file has as many keys
+  as there should be.
 - **`.github/workflows/backup-restore-test.yml`** runs weekly (Sunday 04:00 UTC),
   and can also be run by hand with an optional `date`. It downloads the newest
   backup, decrypts it, and restores it into throwaway Postgres and Redis
@@ -63,6 +71,33 @@ replay seat erasures made after the backup (step 5 of "Restoring production").
 - **Size limit:** each backup is one R2 upload, so it is limited to about 300 MB.
   If a dump grows near that, switch to multipart uploads (`rclone` or the S3 API).
 
+## Backups of a cell move
+
+A whole-pool cell move writes a checked dump of the pool's database to
+`/opt/tamma-brain/upgrade-state/elsa-<pool>-<move id>.pgdump.gz` on the server and
+keeps it. While the move is unfinished it needs that file as it is. After the move,
+run **`.github/workflows/move-backups.yml`** by hand on `main`:
+
+- `list` shows names, sizes, dates, owner and mode and changes nothing.
+- `encrypt` writes `<name>.age` beside each dump, for the nightly backup's public
+  key and, once it is set, the recovery key (variable `BACKUP_RECOVERY_RECIPIENT` of
+  the environment `production`). It never replaces a copy by one with fewer keys. It then proves each copy: decrypted on the runner, the same
+  SHA-256 as the original, and restored into a throwaway database without a
+  network. The originals stay.
+- `encrypt_and_remove` does the same and then removes the originals, after hashing
+  both files on the server once more. It needs the recovery key, and the variable
+  `BACKUP_RECOVERY_PROVEN` with the same public key: set it once the key's owner has
+  opened a test file with the private half.
+- `expire` removes encrypted copies of dumps older than 14 days. It runs only when
+  started by hand.
+
+Moves never remove a finished move's dump. They need free space for a new one, so
+remove checked originals this way before the disk gets short.
+
+No original is removed before every copy of that run has passed. Encrypting and
+removing each take the lock that deploys, nightly backups and moves use, and both
+stop while a move is unfinished. The private key is never on the server.
+
 ## Restoring production
 
 Pick the backup date first. A restore brings back data **up to 30 days old**,
@@ -72,7 +107,8 @@ account deletion made since the backup is repeated before the service is used
 again.
 
 1. **Download and decrypt** on a trusted machine (not the server). Use the
-   private key from the secret's owner, never a copy on disk that outlives this.
+   recovery key from its owner, never a copy on disk that outlives this. All three
+   files must open before you stop anything in step 2.
    ```sh
    for o in elsa-desktop.pgdump elsa-saas.pgdump redis.rdb; do
      wrangler r2 object get "tamma-backups/brain/<date>/$o.gz.age" --file "$o.gz.age" --jurisdiction eu --remote
@@ -81,6 +117,11 @@ again.
    wrangler r2 object get "tamma-backups/brain/<date>/manifest.json" --file manifest.json --jurisdiction eu --remote
    jq .taken_at_ms manifest.json   # the backup time for step 5
    ```
+   A backup made for the nightly key only (see "Keys") doesn't open with the recovery
+   key. The nightly key is a secret of the environment `production`, so only a job on
+   `main` in that environment can read it: add a job that decrypts the three files and
+   encrypts them again for the recovery key, and go on with its result. Never print
+   the key or upload a decrypted file.
    A backup made before `manifest.json` existed has none: use midnight UTC of its
    date (`$(( $(date -u -d <date> +%s) * 1000 ))`). That is earlier than the 02:30
    run, so the replay repeats more erasures, never fewer.

@@ -46,8 +46,17 @@ else
     echo "::error::Do not provide pool_upgrade_restore_move_id except for restore." >&2
     exit 2
   fi
-  [[ "$IMAGE_TAG" =~ ^(sha-[0-9a-f]{7,40}|[0-9]+\.[0-9]+\.[0-9]+)$ ]] \
-    || { echo "::error::pool_upgrade_image_tag must be a pinned sha-<commit> or semver tag." >&2; exit 2; }
+  [[ "$IMAGE_TAG" =~ ^sha-[0-9a-f]{7,40}$ ]] \
+    || { echo "::error::pool_upgrade_image_tag must be an approved sha-<commit> tag." >&2; exit 2; }
+  SCRIPT_DIR="$(cd -P "$(dirname "$0")" && pwd -P)"
+  PAUSED_RUNS_LOCAL="${SCRIPT_DIR}/paused-runs.sh"
+  [ -r "$PAUSED_RUNS_LOCAL" ] \
+    || { echo "::error::Approved cell engine list (${PAUSED_RUNS_LOCAL}) is missing; refusing move before touching the host." >&2; exit 2; }
+  target_engine="$(bash "$PAUSED_RUNS_LOCAL" --engine-of "ghcr.io/tam-ma/tamma-elsa:${IMAGE_TAG}" 2>/dev/null || true)"
+  if [[ ! "$target_engine" =~ ^[1-9][0-9]*$ ]]; then
+    echo "::error::Target image tag '${IMAGE_TAG}' is not in ${PAUSED_RUNS_LOCAL}; refusing move before touching the host." >&2
+    exit 2
+  fi
 fi
 
 COMMON_SSH_OPTS=(
@@ -68,7 +77,8 @@ trap cleanup_invoke EXIT
 
 "$SSH_BIN" -p "$SSH_PORT" "${COMMON_SSH_OPTS[@]}" -o ConnectTimeout=15 "$TARGET" \
   "mkdir -p '${STAGE_DIR}' && chmod 700 '${STAGE_DIR}'" </dev/null
-for f in deploy/hetzner/upgrade-cell-pool.sh deploy/hetzner/run-pool-move-remote.sh deploy/docker-compose.cells.yml deploy/hetzner/stuck-runs.sh deploy/hetzner/unexpected-runs.sh; do
+SCRIPT_DIR="$(cd -P "$(dirname "$0")" && pwd -P)"
+for f in "${SCRIPT_DIR}/upgrade-cell-pool.sh" "${SCRIPT_DIR}/run-pool-move-remote.sh" deploy/docker-compose.cells.yml deploy/hetzner/stuck-runs.sh deploy/hetzner/unexpected-runs.sh "${SCRIPT_DIR}/paused-runs.sh"; do
   "$SCP_BIN" -P "$SSH_PORT" "${COMMON_SSH_OPTS[@]}" "$f" "${TARGET}:${STAGE_DIR}/$(basename "$f")"
 done
 
@@ -78,6 +88,9 @@ printf '%s' "$ADMIN_TOKEN" | "$SSH_BIN" -p "$SSH_PORT" "${COMMON_SSH_OPTS[@]}" -
   | tee "$out_file" || rc=$?
 
 if [ "$rc" -ne 0 ]; then
+  if [ -n "${GITHUB_STEP_SUMMARY:-}" ] && grep -q '^POOL_MOVE_SUMMARY_BEGIN$' "$out_file"; then
+    awk '/^POOL_MOVE_SUMMARY_BEGIN$/{p=1;next}/^POOL_MOVE_SUMMARY_END$/{p=0;exit}p' "$out_file" >> "$GITHUB_STEP_SUMMARY" || true
+  fi
   exit "$rc"
 fi
 

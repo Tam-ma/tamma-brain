@@ -10,6 +10,11 @@ x-relay: &relay
   security_opt: ["no-new-privileges:true"]
   cap_drop: [ALL]
   command: ["/relay/cell_contract_store", "serve", "--store", "/store", "--listen", "0.0.0.0:8080"]
+  healthcheck:
+    test: ["CMD", "bash", "-c", "exec 3<>/dev/tcp/127.0.0.1/8080 && printf 'GET /health HTTP/1.0\\r\\n\\r\\n' >&3 && head -n1 <&3 | grep -q 200"]
+    interval: 2s
+    timeout: 2s
+    retries: 10
 
 services:
   flow-relay-desktop:
@@ -18,6 +23,7 @@ services:
     environment:
       FLOW_RELAY_KEYS: ${FLOWS_DESKTOP_RELAY_KEY_ID:?}:${FLOWS_DESKTOP_RELAY_KEY:?}
       BRAIN_FLOW_CHANNELS: ${FLOWS_CHANNEL:-production}
+      FLOW_RELAY_BLOCK_FILE: /store/.block-desktop
     volumes:
       - ${CELL_CONTRACT_RELAY_BIN:?}:/relay/cell_contract_store:ro
       - ${CELL_CONTRACT_STORE_DIR:?}:/store:ro
@@ -27,6 +33,7 @@ services:
     environment:
       FLOW_RELAY_KEYS: ${FLOWS_SAAS_RELAY_KEY_ID:?}:${FLOWS_SAAS_RELAY_KEY:?}
       BRAIN_FLOW_CHANNELS: ${FLOWS_CHANNEL:-production}
+      FLOW_RELAY_BLOCK_FILE: /store/.block-saas
     volumes:
       - ${CELL_CONTRACT_RELAY_BIN:?}:/relay/cell_contract_store:ro
       - ${CELL_CONTRACT_STORE_DIR:?}:/store:ro

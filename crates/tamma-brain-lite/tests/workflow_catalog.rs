@@ -70,7 +70,7 @@ fn header<'a>(r: &'a tamma_brain_lite::LiteResponse, name: &str) -> Option<&'a s
         .map(|(_, v)| v.as_str())
 }
 
-fn ids(body: &Value) -> Vec<&str> {
+fn ids(body: &Body) -> Vec<&str> {
     body["workflows"]
         .as_array()
         .expect("workflows")
@@ -79,7 +79,7 @@ fn ids(body: &Value) -> Vec<&str> {
         .collect()
 }
 
-fn entry<'a>(body: &'a Value, id: &str) -> &'a Value {
+fn entry<'a>(body: &'a Body, id: &str) -> &'a Body {
     body["workflows"]
         .as_array()
         .expect("workflows")
@@ -102,7 +102,7 @@ fn the_catalog_lists_what_a_start_would_pin_and_nothing_of_the_steps() {
     let raw = t.send(s.catalog_request(Some("v2"), None));
     assert_eq!(raw.status, 200);
     let etag = header(&raw, "etag").expect("etag");
-    let body: Value = serde_json::from_slice(&raw.body).expect("json");
+    let body = Body::from(serde_json::from_slice::<Value>(&raw.body).expect("json"));
     let sum = hex::encode(tamma_brain_core::util::sha256(&[&raw.body]));
     assert_eq!(etag, format!("\"{sum}\""), "strong, over the body");
     assert_eq!(header(&raw, "cache-control"), Some("private, no-cache"));
@@ -301,7 +301,7 @@ fn a_matching_etag_gets_304() {
     assert_eq!(r.status, 200);
     let new_etag = header(&r, "etag").expect("etag").to_string();
     assert_ne!(new_etag, etag);
-    let body: Value = serde_json::from_slice(&r.body).expect("json");
+    let body = Body::from(serde_json::from_slice::<Value>(&r.body).expect("json"));
     assert_eq!(entry(&body, "sample-main")["available"], false);
     let sum = hex::encode(tamma_brain_core::util::sha256(&[&r.body]));
     assert_eq!(new_etag, format!("\"{sum}\""));

@@ -591,7 +591,7 @@ fn only_a_run_request_names_a_version_to_load() {
             b["run_token"] = t;
             b
         };
-        assert_eq!(need(&path, with(token.clone())), run, "{path}");
+        assert_eq!(need(&path, with(token.to_value())), run, "{path}");
         assert_eq!(need(&path, with(json!("v1.AAAA"))), Need::Nothing, "{path}");
         if path.ends_with("next-step") || path.ends_with("evaluate") {
             let partial = json!({"run_token": token});

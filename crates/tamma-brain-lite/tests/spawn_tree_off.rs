@@ -77,7 +77,7 @@ fn refused(r: &Resp) {
     assert_eq!(r.body["message"], NOT_AVAILABLE, "{}", r.body);
 }
 
-fn available(body: &Value, id: &str) -> bool {
+fn available(body: &Body, id: &str) -> bool {
     body["workflows"]
         .as_array()
         .expect("workflows")

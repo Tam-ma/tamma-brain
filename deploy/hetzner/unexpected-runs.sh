@@ -139,13 +139,14 @@ UNION ALL
 SELECT '\''END|OK'\'';'
 runs_raw="$(ask_db "$runs_sql")" || emit unknown unknown "runs query"
 
-# 3. Validate index + classify unfinished DefinitionIds strictly in Python.
-verdicts="$(
-  INDEX_RAW="$index_raw" RUNS_RAW="$runs_raw" CHANNEL="$channel" python3 - <<'PY' 2>/dev/null
+# 3. Validate index + classify unfinished DefinitionIds strictly in Python. The index and
+#    the runs go in on stdin with a NUL between them so size is not capped by command-line
+#    or environment limits.
+classify="$(cat <<'PY'
 import base64, json, os, sys
 
 # Fixed allowlist of definition IDs that are already public:
-# - Built-in Elsa workflow DefinitionIds in Tam-ma/tamma (apps/tamma-elsa/src/, commit 7b9904a13)
+# - Built-in Elsa workflow DefinitionIds in Tam-ma/tamma (apps/tamma-elsa/src/)
 # - Coded Brain flow IDs in Tam-ma/tamma (BrainCellBridgeService.cs RootWorkflows + ChildWorkflows)
 # - Public Brain catalog / contract-test flow IDs in Tam-ma/tamma-brain (tests/cell-contract/flows*)
 # Every definition ID not in this set is printed as "<other>" so private flow
@@ -252,6 +253,7 @@ PUBLIC_DEFINITION_IDS = frozenset({
     "commit-plain",
     "contract-part",
     "drop-preview",
+    "engine28-notes",
     "file-issues",
     "fix-and-check",
     "hold-notes",
@@ -262,6 +264,7 @@ PUBLIC_DEFINITION_IDS = frozenset({
     "merge-when-green",
     "plan",
     "publish-release",
+    "read-notes",
     "release-part",
     "requirement-question",
     "review-changes",
@@ -275,6 +278,8 @@ PUBLIC_DEFINITION_IDS = frozenset({
     "split-work",
     "tidy-branches",
     "tool-availability",
+    "tree-mid",
+    "tree-root",
 })
 # END PUBLIC_DEFINITION_IDS
 
@@ -284,8 +289,9 @@ def fmt_defs(items):
         cleaned = cleaned[:20] + ["<more>"]
     return ",".join(cleaned)
 
+index_raw, _, runs_raw = sys.stdin.buffer.read().decode("utf-8", "replace").partition("\0")
 try:
-    env = json.loads(os.environ["INDEX_RAW"])
+    env = json.loads(index_raw)
     if not isinstance(env, dict) or env.get("schema") != "tamma.signed-flow-index.v1":
         raise ValueError("bad envelope")
     b64 = env.get("payload")
@@ -311,12 +317,15 @@ try:
         brain_flows.add(fid)
         if not enabled:
             disabled_flows.add(fid)
+    # A pool move asks for the number of the list that was read here.
+    if os.environ.get("FLOW_SEQ_OUT") and type(doc.get("seq")) is int:
+        with open(os.environ["FLOW_SEQ_OUT"], "w", encoding="ascii") as fh:
+            fh.write(str(doc["seq"]))
 except Exception:
     print("unknown|unknown|flow list unreadable||")
     sys.exit(0)
 
-raw = os.environ["RUNS_RAW"]
-lines = [ln.rstrip("\r") for ln in raw.splitlines() if ln.strip() != ""]
+lines = [ln.rstrip("\r") for ln in runs_raw.splitlines() if ln.strip() != ""]
 if not lines:
     print("unknown|unknown|runs query||")
     sys.exit(0)
@@ -348,7 +357,9 @@ db = "some" if disabled_defs else ("unknown" if unreadable else "none")
 reason = "runs query" if (nb == "unknown" or db == "unknown") else ""
 print(f"{nb}|{db}|{reason}|{fmt_defs(non_brain_defs)}|{fmt_defs(disabled_defs)}")
 PY
-)" || emit unknown unknown "runs query"
+)"
+verdicts="$(printf '%s\0%s' "$index_raw" "$runs_raw" | CHANNEL="$channel" python3 -c "$classify" 2>/dev/null 9>&-)" \
+  || emit unknown unknown "runs query"
 
 IFS='|' read -r nb_v db_v reason_v nb_defs db_defs <<<"$verdicts"
 if [[ ! "$nb_v" =~ ^(none|some|unknown)$ ]] || [[ ! "$db_v" =~ ^(none|some|unknown)$ ]]; then

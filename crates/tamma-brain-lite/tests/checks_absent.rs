@@ -29,7 +29,7 @@ fn start_at_verify(s: &Seat<'_>) -> (Cursor, Value) {
     let (kind, r) = cur.step(s, receipt(&["patch"]));
     assert_eq!(kind, "execute", "{}", r.body);
     assert_eq!(cur.stage, "probe");
-    (cur, r.body["decision"]["body"].clone())
+    (cur, r.body["decision"]["body"].to_value())
 }
 
 #[test]

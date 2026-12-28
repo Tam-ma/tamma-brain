@@ -1,0 +1,310 @@
+name: Elsa cell flow lists
+
+# Shows which flow versions each Elsa cell has loaded on the production host.
+# Runs only on manual dispatch from refs/heads/main, executes read-only
+# commands on the host (no file writes, no compose changes, no locks), and
+# validates and prints the collected manifests on the runner.
+
+on:
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: cell-flow-lists
+  cancel-in-progress: false
+
+jobs:
+  read:
+    name: Read Elsa cell flow lists (production)
+    if: github.ref == 'refs/heads/main'
+    environment: production
+    permissions:
+      contents: read
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Require main branch
+        run: |
+          if [ "${GITHUB_REF:-}" != "refs/heads/main" ]; then
+            echo "::error::This workflow only runs on refs/heads/main."
+            exit 1
+          fi
+
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+
+      - name: Read and print loaded flow lists
+        env:
+          HETZNER_HOST: ${{ secrets.HETZNER_HOST }}
+          HETZNER_SSH_USER: ${{ secrets.HETZNER_SSH_USER }}
+          HETZNER_SSH_PORT: ${{ secrets.HETZNER_SSH_PORT }}
+          HETZNER_SSH_PRIVATE_KEY: ${{ secrets.HETZNER_SSH_PRIVATE_KEY }}
+          HETZNER_SSH_HOST_KEY: ${{ secrets.HETZNER_SSH_HOST_KEY }}
+        run: |
+          set -euo pipefail
+
+          step_budget="${CELL_FLOW_LISTS_STEP_BUDGET_SECS:-420}"
+          [[ "$step_budget" =~ ^[0-9]+$ ]] && [ "$step_budget" -ge 1 ] && [ "$step_budget" -le 600 ] || step_budget=420
+
+          SSH_DIR="$(mktemp -d)"
+          chmod 700 "$SSH_DIR"
+          trap 'rm -rf "$SSH_DIR"' EXIT
+          printf '%s\n' "$HETZNER_SSH_PRIVATE_KEY" > "$SSH_DIR/id"
+          chmod 600 "$SSH_DIR/id"
+          printf '%s\n' "$HETZNER_SSH_HOST_KEY" > "$SSH_DIR/known_hosts"
+          unset HETZNER_SSH_PRIVATE_KEY HETZNER_SSH_HOST_KEY
+
+          cat > "$SSH_DIR/step.sh" <<'STEP'
+          step_budget="$1"
+          quit() {
+            : > "$SSH_DIR/exited"
+            exit "$1"
+          }
+
+          CELLS="$(yq -r '.services | to_entries | .[] | select(.value.environment.CELL_ID != null) | .key + "=" + .value.environment.CELL_POOL' \
+            deploy/docker-compose.cells.yml </dev/null | tr '\n' ' ')"
+          if [[ ! "$CELLS" =~ ^([a-z0-9-]+=(desktop|saas)\ )+$ ]]; then
+            echo "::error::Unexpected Elsa cell services in deploy/docker-compose.cells.yml."
+            quit 1
+          fi
+          read -r -a CELL_LIST <<<"$CELLS"
+          sorted_cells="$(printf '%s\n' "${CELL_LIST[@]}" | LC_ALL=C sort | tr '\n' ' ')"
+          if [ "$sorted_cells" != "desktop-cell-1=desktop desktop-cell-2=desktop saas-cell-1=saas saas-cell-2=saas " ]; then
+            echo "::error::Unexpected Elsa cell services in deploy/docker-compose.cells.yml."
+            quit 1
+          fi
+
+          call_max="${CELL_FLOW_LISTS_CALL_TIMEOUT_SECS:-300}"
+          retry_secs="${CELL_FLOW_LISTS_RETRY_SECS:-60}"
+          poll_secs="${CELL_FLOW_LISTS_POLL_SECS:-5}"
+          [[ "$call_max" =~ ^[0-9]+$ ]] && [ "$call_max" -ge 1 ] && [ "$call_max" -le 600 ] || call_max=300
+          [[ "$retry_secs" =~ ^[0-9]+$ ]] && [ "$retry_secs" -le 60 ] || retry_secs=60
+          [[ "$poll_secs" =~ ^[0-9]+$ ]] && [ "$poll_secs" -le 60 ] || poll_secs=5
+          step_deadline=$((SECONDS + step_budget))
+          retry_deadline=$((SECONDS + retry_secs))
+          last_rows=""
+
+          while :; do
+            rem=$((step_deadline - SECONDS))
+            if [ "$rem" -le 0 ]; then
+              if [ -n "$last_rows" ]; then
+                parse_rc=0
+                out="$(printf '%s\n' "$last_rows" | python3 -I deploy/hetzner/cell-flow-lists.py "${CELL_LIST[@]}")" || parse_rc=$?
+                printf '%s\n' "$out"
+                quit $((parse_rc == 0 || parse_rc == 3 ? 1 : parse_rc))
+              fi
+              echo "::error::Timed out reading Elsa cell flow lists."
+              quit 1
+            fi
+            call_timeout=$((rem < call_max ? rem : call_max))
+
+            # The remote script has the same deadline, so it also ends when the
+            # connection is gone.
+            ssh_rc=0
+            rows="$(timeout -k 5 "$call_timeout" ssh -i "$SSH_DIR/id" -p "${HETZNER_SSH_PORT:-22}" \
+              -o BatchMode=yes -o StrictHostKeyChecking=yes -o ConnectTimeout=15 \
+              -o ServerAliveInterval=10 -o ServerAliveCountMax=2 \
+              -o UserKnownHostsFile="$SSH_DIR/known_hosts" \
+              "${HETZNER_SSH_USER:-root}@$HETZNER_HOST" \
+              "CELLS='$CELLS' timeout -k 5 $call_timeout bash -s" <<'REMOTE' 2>/dev/null
+          set -euo pipefail
+          cd /opt/tamma-brain/deploy
+          manifest_max_time=30
+          read_manifest() {
+            local cid="$1" out="" rc=0
+            # Bound collected bytes before base64 (1 MiB + 1 byte so truncation is detected).
+            # Keep pipefail on so a non-zero exit from docker exec / curl marks the manifest unreadable.
+            set +e
+            out="$(
+              set -o pipefail
+              docker exec "$cid" curl --http2-prior-knowledge -fsS --max-time "$manifest_max_time" \
+                http://localhost:8080/internal/brain/v1/manifest </dev/null 2>/dev/null \
+                | head -c 1048577 | base64 -w0
+            )"
+            rc=$?
+            set -e
+            if [ "$rc" -ne 0 ] || [ -z "$out" ]; then
+              printf -- '-\n'
+            else
+              printf '%s\n' "$out"
+            fi
+          }
+          row_cells=()
+          row_pools=()
+          row_cids=()
+          row_started=()
+          row_status=()
+          row_rest=()
+          row_r1_secs=()
+          for entry in $CELLS; do
+            cell="${entry%%=*}"
+            pool="${entry#*=}"
+            row_cells+=("$cell")
+            row_pools+=("$pool")
+            if ! cids_raw="$(docker compose -f docker-compose.cells.yml ps --status running -q "$cell" </dev/null 2>/dev/null)"; then
+              row_cids+=("")
+              row_started+=("")
+              row_status+=("read_failed")
+              row_rest+=("-"$'\t'"-"$'\t'"-"$'\t'"-"$'\t'"-"$'\t'"-"$'\t'"-")
+              row_r1_secs+=("-")
+              continue
+            fi
+            cids="$(printf '%s\n' "$cids_raw" | sed '/^$/d')"
+            if [ -z "$cids" ]; then
+              row_cids+=("")
+              row_started+=("")
+              row_status+=("no_container")
+              row_rest+=("-"$'\t'"-"$'\t'"-"$'\t'"-"$'\t'"-"$'\t'"-"$'\t'"-")
+              row_r1_secs+=("-")
+              continue
+            fi
+            cid_count="$(printf '%s\n' "$cids" | wc -l | tr -d ' ')"
+            if [ "$cid_count" -ne 1 ]; then
+              row_cids+=("")
+              row_started+=("")
+              row_status+=("multiple_containers")
+              row_rest+=("-"$'\t'"-"$'\t'"-"$'\t'"-"$'\t'"-"$'\t'"-"$'\t'"-")
+              row_r1_secs+=("-")
+              continue
+            fi
+            cid="$cids"
+            row_cids+=("$cid")
+            if ! image_raw="$(docker inspect --format '{{.Config.Image}}' "$cid" </dev/null 2>/dev/null)" || \
+               ! img_id_raw="$(docker inspect --format '{{.Image}}' "$cid" </dev/null 2>/dev/null)" || \
+               ! started_raw="$(docker inspect --format '{{.State.StartedAt}}' "$cid" </dev/null 2>/dev/null)"; then
+              row_started+=("")
+              row_status+=("read_failed")
+              row_rest+=("-"$'\t'"-"$'\t'"-"$'\t'"-"$'\t'"-"$'\t'"-"$'\t'"-")
+              row_r1_secs+=("-")
+              continue
+            fi
+            if [ -z "$started_raw" ] || [[ "$started_raw" == *[[:space:]]* ]] || \
+               [[ "$started_raw" == *"<"* ]] || [ "$started_raw" = "0001-01-01T00:00:00Z" ]; then
+              row_started+=("")
+              row_status+=("read_failed")
+              row_rest+=("-"$'\t'"-"$'\t'"-"$'\t'"-"$'\t'"-"$'\t'"-"$'\t'"-")
+              row_r1_secs+=("-")
+              continue
+            fi
+            row_started+=("$started_raw")
+            image="$(printf '%s\n' "$image_raw" | head -n1 | tr -d '\t\r\n')"
+            img_id="$(printf '%s\n' "$img_id_raw" | head -n1 | tr -d '\t\r\n')"
+            digest="-"
+            if [ -n "$img_id" ]; then
+              digest_b64=""
+              dig_rc=0
+              set +e
+              digest_b64="$(
+                set -o pipefail
+                docker image inspect --format '{{range .RepoDigests}}{{.}}{{"\n"}}{{end}}' "$img_id" </dev/null 2>/dev/null \
+                  | head -c 8193 | base64 -w0
+              )"
+              dig_rc=$?
+              set -e
+              if [ "$dig_rc" -ne 0 ]; then
+                digest="-"
+              elif [ -z "$digest_b64" ]; then
+                digest="none"
+              else
+                digest="b64:${digest_b64}"
+              fi
+            fi
+            t0=$SECONDS
+            manifest_b64="$(read_manifest "$cid")"
+            r1_secs=$((SECONDS - t0))
+            row_status+=("ok")
+            row_rest+=("${image:--}"$'\t'"${img_id:--}"$'\t'"${digest:--}"$'\t'"${manifest_b64:--}")
+            row_r1_secs+=("$r1_secs")
+          done
+
+          # Final pass: read each manifest a second time, then re-check container id and start time.
+          for i in "${!row_cells[@]}"; do
+            cell="${row_cells[$i]}"
+            pool="${row_pools[$i]}"
+            st="${row_status[$i]}"
+            cid="${row_cids[$i]}"
+            started="${row_started[$i]}"
+            if [ "$st" = "ok" ]; then
+              t0=$SECONDS
+              manifest2_b64="$(read_manifest "$cid")"
+              r2_secs=$((SECONDS - t0))
+              if ! after_raw="$(docker compose -f docker-compose.cells.yml ps --status running -q "$cell" </dev/null 2>/dev/null)"; then
+                printf '%s\t%s\tread_failed\t-\t-\t-\t-\t-\t-\t-\n' "$cell" "$pool"
+                continue
+              fi
+              after="$(printf '%s\n' "$after_raw" | sed '/^$/d')"
+              if [ "$after" != "$cid" ]; then
+                printf '%s\t%s\tcontainer_changed\t-\t-\t-\t-\t-\t-\t-\n' "$cell" "$pool"
+                continue
+              fi
+              if ! after_started_raw="$(docker inspect --format '{{.State.StartedAt}}' "$cid" </dev/null 2>/dev/null)"; then
+                printf '%s\t%s\tread_failed\t-\t-\t-\t-\t-\t-\t-\n' "$cell" "$pool"
+                continue
+              fi
+              if [ -z "$after_started_raw" ] || [[ "$after_started_raw" == *[[:space:]]* ]] || \
+                 [[ "$after_started_raw" == *"<"* ]] || [ "$after_started_raw" = "0001-01-01T00:00:00Z" ]; then
+                printf '%s\t%s\tread_failed\t-\t-\t-\t-\t-\t-\t-\n' "$cell" "$pool"
+                continue
+              fi
+              if [ "$after_started_raw" != "$started" ]; then
+                printf '%s\t%s\tcontainer_changed\t-\t-\t-\t-\t-\t-\t-\n' "$cell" "$pool"
+                continue
+              fi
+              printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$cell" "$pool" "$st" "${row_rest[$i]}" "$manifest2_b64" "${row_r1_secs[$i]}" "$r2_secs"
+              continue
+            fi
+            printf '%s\t%s\t%s\t%s\n' "$cell" "$pool" "$st" "${row_rest[$i]}"
+          done
+          REMOTE
+            )" || ssh_rc=$?
+
+            if [ "$ssh_rc" -ne 0 ]; then
+              echo "::error::SSH collection failed (exit $ssh_rc)."
+              quit $((ssh_rc == 3 ? 1 : ssh_rc))
+            fi
+
+            pending_flag=()
+            if [ "$SECONDS" -lt "$retry_deadline" ] && [ "$SECONDS" -lt "$step_deadline" ]; then
+              pending_flag=(--pending-ok)
+            fi
+
+            parse_rc=0
+            out="$(printf '%s\n' "$rows" | python3 -I deploy/hetzner/cell-flow-lists.py ${pending_flag[@]+"${pending_flag[@]}"} "${CELL_LIST[@]}")" || parse_rc=$?
+            if [ "$parse_rc" -eq 3 ]; then
+              last_rows="$rows"
+              if [ "$SECONDS" -lt "$retry_deadline" ] && [ "$SECONDS" -lt "$step_deadline" ]; then
+                rem_retry=$((retry_deadline - SECONDS))
+                rem_step=$((step_deadline - SECONDS))
+                rem_wait=$((rem_retry < rem_step ? rem_retry : rem_step))
+                if [ "$poll_secs" -gt 0 ] && [ "$rem_wait" -gt 0 ]; then
+                  sleep "$((poll_secs < rem_wait ? poll_secs : rem_wait))"
+                fi
+                continue
+              fi
+              parse_rc=0
+              out="$(printf '%s\n' "$rows" | python3 -I deploy/hetzner/cell-flow-lists.py "${CELL_LIST[@]}")" || parse_rc=$?
+              printf '%s\n' "$out"
+              quit $((parse_rc == 0 || parse_rc == 3 ? 1 : parse_rc))
+            fi
+
+            printf '%s\n' "$out"
+            quit "$parse_rc"
+          done
+          STEP
+
+          export SSH_DIR
+          step_rc=0
+          timeout -k 5 "$step_budget" bash -euo pipefail "$SSH_DIR/step.sh" "$step_budget" </dev/null || step_rc=$?
+
+          if [ ! -f "$SSH_DIR/exited" ]; then
+            if [ "$step_rc" -eq 124 ] || [ "$step_rc" -eq 137 ]; then
+              echo "::error::Timed out reading Elsa cell flow lists."
+            else
+              echo "::error::Elsa cell flow list step ended before completion."
+            fi
+            exit 1
+          fi
+          exit $((step_rc == 3 ? 1 : step_rc))
