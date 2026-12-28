@@ -23,12 +23,15 @@ action="${1:-}"
 die() { echo "::error::$1" >&2; exit 1; }
 sha() { sha256sum "$1" | cut -d' ' -f1; }
 bytes() { wc -c < "$1" | tr -d ' '; }
+# age's header has one "-> X25519" line per key, before the line "---".
+keys_in() { LC_ALL=C sed -n '/^---/q; /^-> X25519 /p' "$1" | wc -l | tr -d ' '; }
 name_ok() { [[ "$1" =~ ^elsa-(desktop|saas)-[A-Za-z0-9._-]+\.pgdump\.gz$ ]]; }
 plain_file() { [ -f "$1" ] && [ ! -L "$1" ]; }
 
 case "$action" in list|encrypt|send|remove|expire) ;; *) die "usage: move-backups.sh list|encrypt|send|remove|expire" ;; esac
 [ -d "$state_dir" ] || die "no state folder"
 cd "$state_dir"
+state_dir="$(pwd -P)"   # removals name the whole path, also when a relative one was given
 
 if [ "$action" != list ] && [ "$action" != send ]; then
   if { [ -e deploy.lock ] || [ -L deploy.lock ]; } && ! plain_file deploy.lock; then die "deploy.lock is not a file"; fi
@@ -107,6 +110,10 @@ case "$action" in
       touch -r "$f" "$tmp"   # expire counts from the dump's time
       sync
       if [ -L "$f.age" ] || [ -d "$f.age" ]; then die "$f.age is not a file"; fi
+      if [ -e "$f.age" ]; then
+        keys="$(keys_in "$f.age")" || die "$f.age can't be read"
+        [ "$keys" -le "$#" ] || die "$f.age opens with more keys than the new copy would"
+      fi
       mv -f -- "$tmp" "$f.age"
       tmp=""
       echo "FILE $f $before $(sha "$f.age") $recorded"
@@ -127,9 +134,8 @@ case "$action" in
       done
       [ "$(sha "$f")" = "$want" ] || die "$f is not the file that was checked"
       [ "$(sha "$f.age")" = "$enc" ] || die "$f.age is not the file that was checked"
-      # age's header has one "-> X25519" line per key, before the line "---".
       # encrypt refuses the same key twice, and the hash above ties this copy to it.
-      keys="$(LC_ALL=C sed -n '/^---/q; /^-> X25519 /p' "$f.age" | wc -l | tr -d ' ')" || die "$f.age can't be read"
+      keys="$(keys_in "$f.age")" || die "$f.age can't be read"
       [ "$keys" -ge 2 ] || die "$f.age opens with one key only"
     done
     for line in "$@"; do

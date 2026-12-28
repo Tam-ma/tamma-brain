@@ -14,7 +14,7 @@ fail() { echo "FAIL: $1"; failures=$((failures + 1)); }
 t="$(mktemp -d)"
 pg="move-backups-test-$$"
 container=""
-trap 'if [ -n "$container" ]; then docker rm -f "$container" >/dev/null 2>&1 || true; fi; rm -rf -- "${t:?}"' EXIT
+trap 'if [ -n "$container" ]; then docker rm -fv "$container" >/dev/null 2>&1 || true; fi; rm -rf -- "${t:?}"' EXIT
 mkdir -p "$t/bin"
 # macOS has no flock; the lock itself is tested in CI only.
 if ! command -v flock >/dev/null 2>&1; then printf '#!/bin/sh\nexit 0\n' > "$t/bin/flock"; chmod +x "$t/bin/flock"; fi
@@ -115,6 +115,14 @@ fresh; before="$(sha "$s/$a")"; ln "$s/$a" "$s/deploy.lock"; run expire >/dev/nu
 fresh; ln -s "$s/$a" "$s/deploy.lock"; refused "a link as lock" "not a file" run encrypt "$r1"
 
 fresh; refused "the same recipient twice" "same recipient" run encrypt "$r1" "$r1"
+# A copy for two keys is not replaced by one for a single key.
+fresh; run encrypt "$r1" "$r2" >/dev/null; before="$(sha "$s/$a.age")"
+refused "fewer keys than before" "more keys" run encrypt "$r1"
+[ "$(sha "$s/$a.age")" = "$before" ] || fail "the copy for two keys was replaced"
+# A relative state folder.
+cd "$t"; TAMMA_STATE_DIR="${s##*/}" run remove "$a:$(sha "$s/$a"):$(sha "$s/$a.age")" >/dev/null || fail "remove failed"; cd "$root"
+[ ! -e "$s/$a" ] || fail "remove with a relative folder left the original"
+
 # A header check that breaks off must not count.
 fresh; run encrypt "$r1" "$r2" >/dev/null
 mkdir "$t/badsed"; printf '#!/bin/sh\nprintf "1\\n2\\n"\nexit 1\n' > "$t/badsed/sed"; chmod +x "$t/badsed/sed"
