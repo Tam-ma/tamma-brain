@@ -243,7 +243,7 @@ jobs:
     # Pinned to ubuntu-24.04 for GNU timeout (ubuntu-26.04 ships uutils timeout).
     runs-on: ubuntu-24.04
     # Its own job: it waits for real time limits and signals, beside the store checks above.
-    timeout-minutes: 20
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
       - name: Move script & wiring (stub + structural)
