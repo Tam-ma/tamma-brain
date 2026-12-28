@@ -1124,6 +1124,7 @@ impl<S: SeatStorage> SeatService<S> {
             .into(),
             pack_version: (pinned.len() == 1).then(|| pinned.pop_first()).flatten(),
             workflows,
+            start_without_text: false,
         };
         let out = encode(&resp)?;
         let etag = format!("\"{}\"", hex::encode(sha256(&[&out])));

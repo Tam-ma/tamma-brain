@@ -16,8 +16,9 @@ use tamma_brain_core::{
     auth::AuthContext,
     cells::{CellDirectory, CellServiceKey, SignedRequest},
     engine::{
-        compact_issue, derive_step_id, finalize_directive, genesis_hash, require_current_client,
-        validate_receipt, verify_child_proofs, Advanced, DirectiveParts, Engine,
+        compact_issue, compact_issue_title_optional, derive_step_id, finalize_directive,
+        genesis_hash, require_current_client, validate_receipt, verify_child_proofs, Advanced,
+        DirectiveParts, Engine,
     },
     store::{bookmark_tag, IdemKey, IdemOutcome, IdempotencyStore, Op, PositionWrite, RunPosition},
     token::{
@@ -2341,6 +2342,8 @@ fn validate_envelope(r: &InternalCellDirectiveResponse) -> CoreResult<()> {
 struct CellCatalogWire {
     pack_version: String,
     workflows: Vec<serde_json::Value>,
+    #[serde(default)]
+    start_without_text: bool,
 }
 
 /// Why one catalog entry was left out, for the log (never its text).
@@ -2446,6 +2449,7 @@ fn public_catalog(
         protocol_version: protocol_version.into(),
         pack_version: (!workflows.is_empty()).then_some(resp.pack_version),
         workflows,
+        start_without_text: resp.start_without_text,
     })
 }
 
@@ -3698,7 +3702,12 @@ impl ElsaCellBackend {
                 ))
             }
         };
-        let issue = compact_issue(&req.issue)?;
+        // Whether this cell starts without a title is the cell's to say: an
+        // older one refuses it, and does not announce it in its catalog.
+        let issue = match ctx.pool {
+            CellPool::Desktop => compact_issue_title_optional(&req.issue)?,
+            CellPool::Saas => compact_issue(&req.issue)?,
+        };
         check_capabilities(req).map_err(|m| CoreError::BadRequest(m.into()))?;
         // The cell's own bounds (`AreWellFormedInputs`); whether the flow
         // declares them is the cell's to say (`missing_inputs`, …).
@@ -3882,6 +3891,7 @@ impl ElsaCellBackend {
                     protocol_version: negotiated.into(),
                     pack_version: None,
                     workflows: Vec::new(),
+                    start_without_text: false,
                 })
             }
             Err(e) => Err(e),

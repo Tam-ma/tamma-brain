@@ -9,9 +9,9 @@ use common::{cell::MockCell, *};
 use serde_json::{json, Value};
 use tamma_brain_core::limits::RateConfig;
 use tamma_brain_protocol::{
-    internal::PATH_WORKFLOW_CATALOG, CellPool, SeatTier, CAPABILITY_OPTIONAL_MAX_TURNS,
-    MAX_CATALOG_RESPONSE_BYTES, MAX_CATALOG_WORKFLOWS, WORKFLOW_CATALOG_PATH,
-    WORKFLOW_UNAVAILABLE_REASON,
+    internal::{PATH_START, PATH_WORKFLOW_CATALOG},
+    CellPool, SeatTier, CAPABILITY_OPTIONAL_MAX_TURNS, MAX_CATALOG_RESPONSE_BYTES,
+    MAX_CATALOG_WORKFLOWS, WORKFLOW_CATALOG_PATH, WORKFLOW_UNAVAILABLE_REASON,
 };
 
 fn desktop(h: &Harness) -> &MockCell {
@@ -115,6 +115,56 @@ async fn the_catalog_lists_what_the_cell_says_in_lites_shape_with_tier_full() {
             "capabilities": [CAPABILITY_OPTIONAL_MAX_TURNS, "for_each", "calls_and_fill"],
         })
     );
+}
+
+/// A cell that starts a run without its text says so, and the client reads
+/// it; the start then reaches the cell without a title, with or without the
+/// issue. On the SaaS pool a title stays required.
+#[tokio::test]
+async fn a_start_needs_no_text_where_the_catalog_says_so() {
+    let h = Harness::new();
+    let c = h.client("tenant-1", "seat-1").await;
+    desktop(&h).catalog_reply(Some((200, cell_catalog())));
+    assert_eq!(c.catalog().await.body.get("start_without_text"), None);
+    let mut announced = cell_catalog();
+    announced["start_without_text"] = json!(true);
+    desktop(&h).catalog_reply(Some((200, announced)));
+    assert_eq!(c.catalog().await.body["start_without_text"], json!(true));
+
+    for (issue, labels) in [
+        (None, json!([])),
+        (Some(json!({})), json!([])),
+        (
+            Some(json!({"title": "", "summary": "", "labels": ["tamma:bug"]})),
+            json!(["tamma:bug"]),
+        ),
+    ] {
+        let mut body = json!({"workflow_id": "desktop-issue-cycle", "protocol_version": "v2"});
+        if let Some(issue) = issue {
+            body["issue"] = issue;
+        }
+        let r = c.post("/v1/workflows/start", body).await;
+        assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+        let hits = desktop(&h).hits_on(PATH_START);
+        assert_eq!(
+            hits.last().expect("the cell was asked").body["issue"],
+            json!({"summary": "", "labels": labels})
+        );
+    }
+
+    let long = json!({"workflow_id": "desktop-issue-cycle", "issue": {"title": "x".repeat(257)}});
+    let r = c.post("/v1/workflows/start", long).await;
+    assert_eq!(r.status, StatusCode::BAD_REQUEST, "{}", r.body);
+
+    let s = h.client_on("tenant-2", "seat-2", CellPool::Saas).await;
+    for body in [
+        json!({"workflow_id": "desktop-issue-cycle"}),
+        json!({"workflow_id": "desktop-issue-cycle", "issue": {"title": " "}}),
+    ] {
+        let r = s.post("/v1/workflows/start", body).await;
+        assert_eq!(r.status, StatusCode::BAD_REQUEST, "{}", r.body);
+    }
+    assert!(saas(&h).hits_on(PATH_START).is_empty());
 }
 
 #[tokio::test]

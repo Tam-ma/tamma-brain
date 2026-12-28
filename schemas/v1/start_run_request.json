@@ -4,7 +4,6 @@
   "description": "Start a run of a **server-side** playbook. Only `workflow_id` selects the workflow; user-authored workflow definitions are not accepted (unknown fields are rejected).",
   "type": "object",
   "required": [
-    "issue",
     "workflow_id"
   ],
   "properties": {
@@ -36,7 +35,16 @@
       }
     },
     "issue": {
-      "$ref": "#/definitions/IssueContext"
+      "description": "Left out, or without a title, only where the catalog says [`WorkflowCatalogResponse::start_without_text`].",
+      "default": {
+        "labels": [],
+        "summary": ""
+      },
+      "allOf": [
+        {
+          "$ref": "#/definitions/IssueContext"
+        }
+      ]
     },
     "measured_failure": {
       "description": "Tamma engine 22: a start of `desktop-debug` from a `needs_debug` wait may carry the wait's measured failure. Passed to the cell within [`crate::MeasuredFailure::is_valid`]; the cell decides the rest (`400 unexpected_measured_failure`, `400 no_measured_failure`).",
@@ -76,9 +84,6 @@
     "IssueContext": {
       "description": "Compact, client-supplied description of the work item.",
       "type": "object",
-      "required": [
-        "title"
-      ],
       "properties": {
         "assumptions": {
           "description": "Tamma engine 20: what Tamma chose where nobody stated a preference, as the client sent it, whatever its shape: the cell normalises it (#862) and never refuses over it, so the gateway passes it on as raw JSON and refuses nothing over it. Only its size is capped ([`limits::MAX_CLIENT_ASSUMPTIONS_BYTES`]). Left out when absent."
@@ -102,6 +107,7 @@
           "type": "string"
         },
         "title": {
+          "description": "Required, except on a start where the catalog says [`WorkflowCatalogResponse::start_without_text`].",
           "type": "string"
         }
       }

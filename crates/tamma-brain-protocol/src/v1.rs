@@ -443,8 +443,11 @@ pub enum ModelTier {
 }
 
 /// Compact, client-supplied description of the work item.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct IssueContext {
+    /// Required, except on a start where the catalog says
+    /// [`WorkflowCatalogResponse::start_without_text`].
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub title: String,
     #[serde(default)]
     pub summary: String,
@@ -542,6 +545,9 @@ pub struct EraseSeatResponse {
 #[serde(deny_unknown_fields)]
 pub struct StartRunRequest {
     pub workflow_id: String,
+    /// Left out, or without a title, only where the catalog says
+    /// [`WorkflowCatalogResponse::start_without_text`].
+    #[serde(default)]
     pub issue: IssueContext,
     /// Optional client idempotency key; retries with the same key return the
     /// original response.
@@ -1264,6 +1270,10 @@ pub struct WorkflowCatalogResponse {
     /// as it would be without the catalog.
     #[schemars(length(max = 512))]
     pub workflows: Vec<WorkflowCatalogEntry>,
+    /// A start here needs no title, summary or original request: the client
+    /// keeps them and adds them to the steps itself. Left out when `false`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub start_without_text: bool,
 }
 
 /// One workflow in a [`WorkflowCatalogResponse`].
@@ -4701,6 +4711,10 @@ pub mod internal {
         /// At most [`super::MAX_CATALOG_WORKFLOWS`].
         #[schemars(length(max = 512))]
         pub workflows: Vec<InternalCatalogWorkflow>,
+        /// The cell starts a run without a title, summary or original
+        /// request. Left out when `false`, as by an older cell.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        pub start_without_text: bool,
     }
 
     /// One workflow in an [`InternalCellCatalogResponse`].

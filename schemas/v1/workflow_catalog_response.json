@@ -19,6 +19,10 @@
       "description": "The protocol negotiated for this request.",
       "type": "string"
     },
+    "start_without_text": {
+      "description": "A start here needs no title, summary or original request: the client keeps them and adds them to the steps itself. Left out when `false`.",
+      "type": "boolean"
+    },
     "workflows": {
       "description": "Sorted by `id`. Only workflows a start from this client would pin and could ever run: none a parent run alone starts, none above its protocol, none that needs a capability the client does not declare (such as `reads_stages`). A start of a workflow left out is refused as it would be without the catalog.",
       "type": "array",

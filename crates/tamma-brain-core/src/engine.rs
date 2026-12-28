@@ -128,11 +128,21 @@ fn tier_rank(t: ModelTier) -> i32 {
     }
 }
 
+const TITLE_BOUNDS: &str = "issue.title must be 1..=256 chars";
+
 /// Validate and compact a client issue.
 pub fn compact_issue(issue: &IssueContext) -> CoreResult<CompactIssue> {
+    if issue.title.trim().is_empty() {
+        return Err(CoreError::BadRequest(TITLE_BOUNDS.into()));
+    }
+    compact_issue_title_optional(issue)
+}
+
+/// [`compact_issue`] for a client that may keep the title to itself.
+pub fn compact_issue_title_optional(issue: &IssueContext) -> CoreResult<CompactIssue> {
     let bad = |m: &str| CoreError::BadRequest(m.to_string());
-    if issue.title.trim().is_empty() || issue.title.chars().count() > L::MAX_TITLE_CHARS {
-        return Err(bad("issue.title must be 1..=256 chars"));
+    if issue.title.chars().count() > L::MAX_TITLE_CHARS {
+        return Err(bad(TITLE_BOUNDS));
     }
     if issue.summary.chars().count() > L::MAX_SUMMARY_CHARS {
         return Err(bad("issue.summary too long"));

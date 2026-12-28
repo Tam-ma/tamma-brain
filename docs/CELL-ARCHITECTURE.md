@@ -135,6 +135,12 @@ printable ASCII characters, or a role twice. The gateway sorts the rest by id, s
 Lite. A `404` (a cell image without the route) lists nothing; any other failure maps as on a
 start (`503 {"error":"flow_unavailable"}` with no reason → `503 CELL.UNAVAILABLE`). The answer has a strong `ETag` (SHA-256 of the body) and `If-None-Match` gives `304`.
 
+**A start without text.** A cell of the Desktop pool may say `start_without_text: true` in its
+catalog answer; the gateway passes it on, and leaves it out otherwise. A start there needs no
+`issue`, or one without `title` and `summary`: the client keeps the request and adds it to the
+steps itself. Without that field (an older cell, or an older gateway) a start needs a title. On
+the SaaS pool and on Lite the title is always required.
+
 **Cancel** works on root and child runs (Tamma #633). The gateway forwards the run's own
 token: a child token is pinned to the child's cell and Elsa instance, so the cell sees the
 child's `run_id` and instance. The cell checks that the caller's tenant and seat own the
