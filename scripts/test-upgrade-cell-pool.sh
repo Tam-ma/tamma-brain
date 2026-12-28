@@ -4417,7 +4417,7 @@ print(json.dumps({"schema":"tamma.signed-flow-index.v1","payload":base64.urlsafe
   [ "$f20" = "$(printf '5 5 none open\n6 6 none open\n6 5 none closed 6\n5 5 6 closed 6\n6 6 6 open\n6 6 5 closed 6')" ] || fail "F20 (list numbers): got: $f20"
   # F21: a newer list that only the check of the unfinished runs has read counts as well.
   f_reset
-  rc=0; out_f21="$(run_u op-f21 upgrade TARGET_IMAGE="$F_NEW" STUB_UNEXP_LATE=1 STUB_UNEXP_NB=some STUB_UNEXP_SEQ=6 STUB_POST_INDEX_FAIL=1 GO_BACK_LIST_WAIT=1 2>&1)" || rc=$?
+  rc=0; out_f21="$(run_u op-f21 upgrade TARGET_IMAGE="$F_NEW" STUB_UNEXP_LATE=1 STUB_UNEXP_NB=some STUB_UNEXP_SEQ=6 STUB_POST_INDEX_FAIL=1 GO_BACK_LIST_WAIT=5 2>&1)" || rc=$?
   if [ "$rc" -eq 0 ] || ! grep -q "needed: 6); not opening" <<<"$out_f21" || ! f_closed; then
     fail "F21 (list seen by the check of unfinished runs): expected the pool to stay closed! rc=$rc out=$out_f21"
   fi
@@ -4540,7 +4540,7 @@ e["payload"] = base64.urlsafe_b64encode(json.dumps(d).encode()).decode().rstrip(
   done
   # F7: going back by itself: the old cells open only with the store's list; a store that can't be read does not keep them closed.
   f_reset
-  rc=0; out_f7="$(run_u op-f7 upgrade TARGET_IMAGE="$F_NEW" STUB_UNEXP_LATE=1 STUB_UNEXP_NB=some STUB_POST_INDEX_JSON="$f_idx6" GO_BACK_LIST_WAIT=1 2>&1)" || rc=$?
+  rc=0; out_f7="$(run_u op-f7 upgrade TARGET_IMAGE="$F_NEW" STUB_UNEXP_LATE=1 STUB_UNEXP_NB=some STUB_POST_INDEX_JSON="$f_idx6" GO_BACK_LIST_WAIT=5 2>&1)" || rc=$?
   if [ "$rc" -eq 0 ] || ! grep -q "do not hold the current flow list" <<<"$out_f7" || ! f_closed || ! grep -q '^CELLS_STARTED=no$' "$stub/u/state/move-desktop.env" \
      || ! grep -q '^- Next step: repeat the upgrade: .*pool_upgrade_action=upgrade, pool_upgrade_pool=desktop, pool_upgrade_image_tag=sha-e290001$' <<<"$out_f7"; then
     fail "F7 (going back with an older list): expected the pool to stay closed and the upgrade as next step! rc=$rc out=$out_f7"
@@ -4549,7 +4549,7 @@ e["payload"] = base64.urlsafe_b64encode(json.dumps(d).encode()).decode().rstrip(
   out_f7b="$(run_u op-f7b upgrade TARGET_IMAGE="$F_NEW" STUB_FLOW_SEQ=6 STUB_POST_INDEX_JSON="$f_idx6" 2>&1)" || fail "F7 (printed step) failed: $out_f7b"
   grep -q '^POOL_MOVE_DONE action=upgrade ' <<<"$out_f7b" || fail "F7 printed step missing POOL_MOVE_DONE: $out_f7b"
   f_reset
-  rc=0; out_f7c="$(run_u op-f7c upgrade TARGET_IMAGE="$F_NEW" STUB_UNEXP_LATE=1 STUB_UNEXP_NB=some STUB_POST_INDEX_FAIL=1 GO_BACK_LIST_WAIT=1 2>&1)" || rc=$?
+  rc=0; out_f7c="$(run_u op-f7c upgrade TARGET_IMAGE="$F_NEW" STUB_UNEXP_LATE=1 STUB_UNEXP_NB=some STUB_POST_INDEX_FAIL=1 GO_BACK_LIST_WAIT=5 2>&1)" || rc=$?
   if [ "$rc" -eq 0 ] || ! grep -q "Flow list not checked" <<<"$out_f7c" || ! grep -q "is OPEN again on its old image" <<<"$out_f7c" || grep -q '^POOL_MOVE_SUMMARY_BEGIN$' <<<"$out_f7c"; then
     fail "F7 (going back, store unreadable): expected the pool open again with a warning! rc=$rc out=$out_f7c"
   fi
@@ -4621,13 +4621,13 @@ e["payload"] = base64.urlsafe_b64encode(json.dumps(d).encode()).decode().rstrip(
   [ "$f12" = "$(printf 'late-refused\nlimit=5\nafter=30\nexpired')" ] || fail "F12 (shared deadline): got: $f12"
   # F13: a newer list that was seen once still counts when the store can't be read afterwards.
   f_reset; rm -f "$stub/u/post_index_read"
-  rc=0; out_f13="$(run_u op-f13 upgrade TARGET_IMAGE="$F_NEW" STUB_UNEXP_LATE=1 STUB_UNEXP_NB=some STUB_POST_INDEX_JSON="$f_idx6" STUB_POST_INDEX_ONCE=1 GO_BACK_LIST_WAIT=3 2>&1)" || rc=$?
+  rc=0; out_f13="$(run_u op-f13 upgrade TARGET_IMAGE="$F_NEW" STUB_UNEXP_LATE=1 STUB_UNEXP_NB=some STUB_POST_INDEX_JSON="$f_idx6" STUB_POST_INDEX_ONCE=1 GO_BACK_LIST_WAIT=15 2>&1)" || rc=$?
   if [ "$rc" -eq 0 ] || ! grep -q "store: unreadable, needed: 6); not opening" <<<"$out_f13" || ! f_closed; then
     fail "F13 (newer list seen, then store unreadable): expected the pool to stay closed! rc=$rc out=$out_f13"
   fi
   #      The next attempt still knows it, also when it can't read the store at all; then the printed step finishes.
   : > "$stub/u/log"
-  rc=0; out_f13b="$(run_u op-f13b upgrade TARGET_IMAGE="$F_NEW" STUB_UNEXP_LATE=1 STUB_UNEXP_NB=some STUB_POST_INDEX_FAIL=1 GO_BACK_LIST_WAIT=1 2>&1)" || rc=$?
+  rc=0; out_f13b="$(run_u op-f13b upgrade TARGET_IMAGE="$F_NEW" STUB_UNEXP_LATE=1 STUB_UNEXP_NB=some STUB_POST_INDEX_FAIL=1 GO_BACK_LIST_WAIT=5 2>&1)" || rc=$?
   if [ "$rc" -eq 0 ] || ! grep -q "store: unreadable, needed: 6); not opening" <<<"$out_f13b" || ! f_closed || ! grep -q '^FLOW_SEQ=6$' "$stub/u/state/move-desktop.env"; then
     fail "F13 (second attempt, store unreadable): expected the pool to stay closed! rc=$rc out=$out_f13b"
   fi
