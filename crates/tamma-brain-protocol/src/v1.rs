@@ -445,9 +445,6 @@ pub enum ModelTier {
 /// Compact, client-supplied description of the work item.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct IssueContext {
-    /// Required, except on a start where the catalog says
-    /// [`WorkflowCatalogResponse::start_without_text`].
-    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub title: String,
     #[serde(default)]
     pub summary: String,
@@ -538,6 +535,43 @@ pub struct EraseSeatResponse {
 // Runs & steps
 // ---------------------------------------------------------------------------
 
+/// The [`IssueContext`] of a start: its title may be missing. Whether a start
+/// without one is accepted is the pool's to say, and the cell's.
+#[derive(Default, Deserialize, JsonSchema)]
+struct StartIssue {
+    /// Left out only where the catalog says
+    /// [`WorkflowCatalogResponse::start_without_text`].
+    #[serde(default)]
+    title: String,
+    #[serde(default)]
+    summary: String,
+    #[serde(default)]
+    labels: Vec<String>,
+    /// As [`IssueContext::language`].
+    #[serde(default)]
+    language: Option<String>,
+    /// As [`IssueContext::assumptions`].
+    #[serde(default)]
+    assumptions: Option<serde_json::Value>,
+}
+
+fn start_issue<'de, D: serde::Deserializer<'de>>(d: D) -> Result<IssueContext, D::Error> {
+    let StartIssue {
+        title,
+        summary,
+        labels,
+        language,
+        assumptions,
+    } = StartIssue::deserialize(d)?;
+    Ok(IssueContext {
+        title,
+        summary,
+        labels,
+        language,
+        assumptions,
+    })
+}
+
 /// Start a run of a **server-side** playbook. Only `workflow_id` selects the
 /// workflow; user-authored workflow definitions are not accepted (unknown
 /// fields are rejected).
@@ -547,7 +581,8 @@ pub struct StartRunRequest {
     pub workflow_id: String,
     /// Left out, or without a title, only where the catalog says
     /// [`WorkflowCatalogResponse::start_without_text`].
-    #[serde(default)]
+    #[serde(default, deserialize_with = "start_issue")]
+    #[schemars(with = "StartIssue")]
     pub issue: IssueContext,
     /// Optional client idempotency key; retries with the same key return the
     /// original response.

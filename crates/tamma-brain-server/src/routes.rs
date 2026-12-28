@@ -23,7 +23,7 @@ use tamma_brain_core::{
 };
 use tamma_brain_protocol::{
     limits::MAX_BODY_BYTES, ActiveRunsRequest, CancelOpenRunOutcome, CancelOpenRunRequest,
-    CancelRunRequest, ContinueRunOutcome, ContinueRunRequest, Decision, EraseSeatRequest,
+    CancelRunRequest, CellPool, ContinueRunOutcome, ContinueRunRequest, Decision, EraseSeatRequest,
     EraseSeatResponse, ErrorCode, EvaluateRequest, NextStepRequest, OpenRunsRequest,
     OrcDecideRequest, RegisterDeviceRequest, RespondRequest, RevokeDeviceRequest,
     RevokeDeviceResponse, RunEventsRequest, StartRunRequest, CLIENT_CAPABILITIES_HEADER,
@@ -964,6 +964,11 @@ async fn start_run(
     negotiate(&headers, &mut req)?;
     // Before any replay, limit or count.
     tamma_brain_core::engine::require_current_client(&req)?;
+    // Only the Desktop pool starts without a title. A stored answer is kept
+    // per seat, not per pool, so this comes before it is looked up.
+    if ctx.pool != CellPool::Desktop {
+        tamma_brain_core::engine::require_title(&req.issue)?;
+    }
     let idem = match &req.client_request_id {
         Some(cid) => {
             if cid.is_empty() || cid.len() > 128 {

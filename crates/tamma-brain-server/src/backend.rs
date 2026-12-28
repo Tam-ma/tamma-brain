@@ -840,6 +840,11 @@ fn decode_body<Resp: DeserializeOwned + schemars::JsonSchema>(
     status: u16,
     buf: &[u8],
 ) -> CoreResult<Resp> {
+    // The typed decode also takes a list of a struct's fields in order.
+    if buf.trim_ascii_start().first() == Some(&b'[') {
+        tracing::warn!(cell_id = %cell.cell_id, endpoint = path, status, "elsa cell answered with a list");
+        return Err(decode_error(buf));
+    }
     let out = match serde_json::from_slice(buf) {
         Ok(out) => out,
         Err(e) => {
@@ -3884,7 +3889,12 @@ impl ElsaCellBackend {
             )
             .await
         {
-            Ok(resp) => public_catalog(resp, &cell.cell_id, negotiated),
+            Ok(resp) => {
+                let mut listed = public_catalog(resp, &cell.cell_id, negotiated)?;
+                // Elsewhere a start needs a title whatever the cell says.
+                listed.start_without_text &= ctx.pool == CellPool::Desktop;
+                Ok(listed)
+            }
             // An older cell image without the route lists nothing.
             Err(CoreError::NotFound(_) | CoreError::UnknownInstance) => {
                 Ok(WorkflowCatalogResponse {

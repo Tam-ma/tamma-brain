@@ -38,11 +38,12 @@
       "description": "Left out, or without a title, only where the catalog says [`WorkflowCatalogResponse::start_without_text`].",
       "default": {
         "labels": [],
-        "summary": ""
+        "summary": "",
+        "title": ""
       },
       "allOf": [
         {
-          "$ref": "#/definitions/IssueContext"
+          "$ref": "#/definitions/StartIssue"
         }
       ]
     },
@@ -81,37 +82,6 @@
   },
   "additionalProperties": false,
   "definitions": {
-    "IssueContext": {
-      "description": "Compact, client-supplied description of the work item.",
-      "type": "object",
-      "properties": {
-        "assumptions": {
-          "description": "Tamma engine 20: what Tamma chose where nobody stated a preference, as the client sent it, whatever its shape: the cell normalises it (#862) and never refuses over it, so the gateway passes it on as raw JSON and refuses nothing over it. Only its size is capped ([`limits::MAX_CLIENT_ASSUMPTIONS_BYTES`]). Left out when absent."
-        },
-        "labels": {
-          "default": [],
-          "type": "array",
-          "items": {
-            "type": "string"
-          }
-        },
-        "language": {
-          "description": "Primary language of the repository, e.g. `rust`, `typescript`.",
-          "type": [
-            "string",
-            "null"
-          ]
-        },
-        "summary": {
-          "default": "",
-          "type": "string"
-        },
-        "title": {
-          "description": "Required, except on a start where the catalog says [`WorkflowCatalogResponse::start_without_text`].",
-          "type": "string"
-        }
-      }
-    },
     "MeasuredFailure": {
       "description": "The measured failure behind a `needs_debug` wait, and what a start of `desktop-debug` may carry. Never made from a refusal.",
       "type": "object",
@@ -199,6 +169,40 @@
         "issue",
         "connector"
       ]
+    },
+    "StartIssue": {
+      "description": "The [`IssueContext`] of a start: its title may be missing. Whether a start without one is accepted is the pool's to say, and the cell's.",
+      "type": "object",
+      "properties": {
+        "assumptions": {
+          "description": "As [`IssueContext::assumptions`].",
+          "default": null
+        },
+        "labels": {
+          "default": [],
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "language": {
+          "description": "As [`IssueContext::language`].",
+          "default": null,
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "summary": {
+          "default": "",
+          "type": "string"
+        },
+        "title": {
+          "description": "Left out only where the catalog says [`WorkflowCatalogResponse::start_without_text`].",
+          "default": "",
+          "type": "string"
+        }
+      }
     }
   }
 }

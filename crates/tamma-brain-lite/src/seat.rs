@@ -956,6 +956,7 @@ impl<S: SeatStorage> SeatService<S> {
         let mut body: StartRunRequest = parse(&req.body)?;
         // Before any replay, limit or count.
         negotiate(req, &mut body)?;
+        tamma_brain_core::engine::require_title(&body.issue)?;
         let fp = sha256(&[&encode(&body)?]);
         let idem = match &body.client_request_id {
             Some(cid) => {

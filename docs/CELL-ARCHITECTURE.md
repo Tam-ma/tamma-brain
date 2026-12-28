@@ -139,7 +139,8 @@ start (`503 {"error":"flow_unavailable"}` with no reason → `503 CELL.UNAVAILAB
 catalog answer; the gateway passes it on, and leaves it out otherwise. A start there needs no
 `issue`, or one without `title` and `summary`: the client keeps the request and adds it to the
 steps itself. Without that field (an older cell, or an older gateway) a start needs a title. On
-the SaaS pool and on Lite the title is always required.
+the SaaS pool and on Lite the title is always required, whatever a cell says. Roll out the gateway
+on every replica before a cell that says it: an older replica refuses such a start.
 
 **Cancel** works on root and child runs (Tamma #633). The gateway forwards the run's own
 token: a child token is pinned to the child's cell and Elsa instance, so the cell sees the

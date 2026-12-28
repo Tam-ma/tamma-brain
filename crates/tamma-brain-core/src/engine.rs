@@ -132,10 +132,16 @@ const TITLE_BOUNDS: &str = "issue.title must be 1..=256 chars";
 
 /// Validate and compact a client issue.
 pub fn compact_issue(issue: &IssueContext) -> CoreResult<CompactIssue> {
+    require_title(issue)?;
+    compact_issue_title_optional(issue)
+}
+
+/// Refuse an issue without a title.
+pub fn require_title(issue: &IssueContext) -> CoreResult<()> {
     if issue.title.trim().is_empty() {
         return Err(CoreError::BadRequest(TITLE_BOUNDS.into()));
     }
-    compact_issue_title_optional(issue)
+    Ok(())
 }
 
 /// [`compact_issue`] for a client that may keep the title to itself.
