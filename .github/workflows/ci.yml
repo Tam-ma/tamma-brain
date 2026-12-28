@@ -232,6 +232,10 @@ jobs:
         run: scripts/test-stuck-runs.sh --postgres
       - name: Unexpected unfinished runs check (non-brain & disabled-brain)
         run: scripts/test-unexpected-runs.sh --postgres
+      - name: Move backups (encrypt, check, remove)
+        run: |
+          sudo apt-get update -qq >/dev/null && sudo apt-get install -y -qq age >/dev/null
+          scripts/test-move-backups.sh --postgres
 
   pool-move-script:
     name: Whole-pool cell move script

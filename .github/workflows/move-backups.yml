@@ -1,0 +1,134 @@
+name: Move backups
+
+# The database backup of a whole-pool cell move stays on the server. This lists
+# those backups, encrypts them there, and proves each encrypted copy: decrypted
+# on the runner, same SHA-256 as the original, restored into a throwaway database.
+# Originals are removed only after that, in the same run, and only when asked.
+# See docs/BACKUPS.md, "Backups of a cell move".
+
+on:
+  workflow_dispatch:
+    inputs:
+      action:
+        description: "list changes nothing; encrypt keeps the originals; encrypt_and_remove removes them once every copy is checked"
+        required: true
+        default: list
+        type: choice
+        options:
+          - list
+          - encrypt
+          - encrypt_and_remove
+
+permissions: {}
+
+concurrency:
+  group: move-backups
+  cancel-in-progress: false
+
+env:
+  # Public keys only. The first is the nightly backup's (backup.yml).
+  AGE_RECIPIENT: age1jkek6e7ud4kg6xw26lz778ph464ca935r3h6fxvuh5jg58wmwfusqzzp6r
+  # The recovery key. Originals are not removed while this is empty.
+  AGE_RECOVERY_RECIPIENT: ""
+
+jobs:
+  run:
+    name: List, encrypt, check
+    if: github.ref == 'refs/heads/main'
+    environment: production
+    permissions:
+      contents: read
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - name: Removal needs the recovery key
+        if: inputs.action == 'encrypt_and_remove'
+        run: |
+          if [ -z "$AGE_RECOVERY_RECIPIENT" ] || [ "$AGE_RECOVERY_RECIPIENT" = "$AGE_RECIPIENT" ]; then
+            echo "::error::No recovery key is set; originals are not removed."; exit 1
+          fi
+
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+
+      - name: Set up SSH
+        env:
+          HETZNER_HOST: ${{ secrets.HETZNER_HOST }}
+          HETZNER_SSH_USER: ${{ secrets.HETZNER_SSH_USER }}
+          HETZNER_SSH_PORT: ${{ secrets.HETZNER_SSH_PORT }}
+          HETZNER_SSH_PRIVATE_KEY: ${{ secrets.HETZNER_SSH_PRIVATE_KEY }}
+          HETZNER_SSH_HOST_KEY: ${{ secrets.HETZNER_SSH_HOST_KEY }}
+        run: |
+          set -euo pipefail
+          user="${HETZNER_SSH_USER:-root}"; port="${HETZNER_SSH_PORT:-22}"
+          [[ "$user" =~ ^[A-Za-z0-9._-]+$ ]] || { echo "::error::bad HETZNER_SSH_USER"; exit 1; }
+          [[ "$port" =~ ^[0-9]{1,5}$ ]] || { echo "::error::bad HETZNER_SSH_PORT"; exit 1; }
+          umask 077
+          d="$RUNNER_TEMP/ssh"; mkdir "$d"
+          printf '%s\n' "$HETZNER_SSH_PRIVATE_KEY" > "$d/id"
+          printf '%s\n' "$HETZNER_SSH_HOST_KEY" > "$d/known_hosts"
+          cat > "$d/config" <<EOF
+          Host brain
+            HostName $HETZNER_HOST
+            User $user
+            Port $port
+            IdentityFile $d/id
+            UserKnownHostsFile $d/known_hosts
+            StrictHostKeyChecking yes
+            BatchMode yes
+            ConnectTimeout 15
+            ServerAliveInterval 30
+          EOF
+          echo "SSH_CONFIG=$d/config" >> "$GITHUB_ENV"
+
+      - name: List
+        run: ssh -F "$SSH_CONFIG" brain "bash -s -- list" < deploy/hetzner/move-backups.sh
+
+      - name: Encrypt on the server
+        if: inputs.action != 'list'
+        run: |
+          set -euo pipefail
+          # shellcheck disable=SC2029 # public keys, expanded here on purpose
+          ssh -F "$SSH_CONFIG" brain "bash -s -- encrypt $AGE_RECIPIENT $AGE_RECOVERY_RECIPIENT" \
+            < deploy/hetzner/move-backups.sh | tee "$RUNNER_TEMP/files.txt"
+          grep -q '^FILE ' "$RUNNER_TEMP/files.txt"
+
+      - name: Decrypt, compare with the original, restore
+        if: inputs.action != 'list'
+        env:
+          BACKUP_AGE_PRIVATE_KEY: ${{ secrets.BACKUP_AGE_PRIVATE_KEY }}
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq >/dev/null && sudo apt-get install -y -qq age >/dev/null
+          umask 077
+          mkdir "$RUNNER_TEMP/enc"
+          printf '%s\n' "$BACKUP_AGE_PRIVATE_KEY" > "$RUNNER_TEMP/age.key"
+          unset BACKUP_AGE_PRIVATE_KEY
+          : > "$RUNNER_TEMP/checked.txt"
+          while read -r _ name _ want _ enc _ <&3; do
+            [[ "$name" =~ ^elsa-(desktop|saas)-[A-Za-z0-9_-]+\.pgdump\.gz$ ]] || { echo "::error::bad name"; exit 1; }
+            f="$RUNNER_TEMP/enc/$name.age"
+            # shellcheck disable=SC2029 # the name is checked above
+            ssh -n -F "$SSH_CONFIG" brain "cat '/opt/tamma-brain/upgrade-state/$name.age'" > "$f"
+            [ "$(sha256sum "$f" | cut -d' ' -f1)" = "$enc" ] || { echo "::error::$name: the copy does not match the server"; exit 1; }
+            result="$(deploy/hetzner/check-move-backup.sh "$f" "$RUNNER_TEMP/age.key" "$want")"
+            echo "$name: same as the original; $result"
+            echo "$name:$want:$enc" >> "$RUNNER_TEMP/checked.txt"
+          done 3< <(grep '^FILE ' "$RUNNER_TEMP/files.txt")
+          [ "$(grep -c '^FILE ' "$RUNNER_TEMP/files.txt")" = "$(wc -l < "$RUNNER_TEMP/checked.txt")" ] \
+            || { echo "::error::not every backup was checked"; exit 1; }
+
+      - name: Remove the checked originals
+        if: inputs.action == 'encrypt_and_remove'
+        run: |
+          set -euo pipefail
+          args="$(tr '\n' ' ' < "$RUNNER_TEMP/checked.txt")"
+          [[ "$args" =~ ^([A-Za-z0-9._-]+:[0-9a-f]{64}:[0-9a-f]{64}\ )+$ ]] || { echo "::error::bad list"; exit 1; }
+          # shellcheck disable=SC2029 # checked above
+          ssh -F "$SSH_CONFIG" brain "bash -s -- remove $args" < deploy/hetzner/move-backups.sh
+          ssh -F "$SSH_CONFIG" brain "bash -s -- list" < deploy/hetzner/move-backups.sh
+
+      - name: Remove local credentials and copies
+        if: always()
+        run: rm -rf "$RUNNER_TEMP/ssh" "$RUNNER_TEMP/age.key" "$RUNNER_TEMP/enc"

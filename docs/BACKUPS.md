@@ -63,6 +63,24 @@ replay seat erasures made after the backup (step 5 of "Restoring production").
 - **Size limit:** each backup is one R2 upload, so it is limited to about 300 MB.
   If a dump grows near that, switch to multipart uploads (`rclone` or the S3 API).
 
+## Backups of a cell move
+
+A whole-pool cell move writes a checked dump of the pool's database to
+`/opt/tamma-brain/upgrade-state/elsa-<pool>-<move id>.pgdump.gz` on the server and
+keeps it. While the move is unfinished it needs that file as it is. After the move,
+run **`.github/workflows/move-backups.yml`** by hand on `main`:
+
+- `list` shows names, sizes and hashes and changes nothing.
+- `encrypt` writes `<name>.age` beside each dump, for the nightly backup's public
+  key and, once set, the recovery key. It then proves each copy: decrypted on the
+  runner, the same SHA-256 as the original, and restored into a throwaway database
+  without a network. The originals stay.
+- `encrypt_and_remove` does the same and then removes the originals, after hashing
+  both files on the server once more. It is refused while no recovery key is set.
+
+Any difference stops the run and keeps every original. It never runs beside a
+deploy, a nightly backup or a move. The private key is never on the server.
+
 ## Restoring production
 
 Pick the backup date first. A restore brings back data **up to 30 days old**,
