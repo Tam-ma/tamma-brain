@@ -11,6 +11,7 @@
 #   before touching any cell in that pool on a Docker query error
 # - repairs down/unhealthy cells in a pool before touching healthy neighbours,
 #   and refuses to roll a cell if no neighbour is healthy
+# - never changes a cell's image, and stops before touching its pool if it would
 # - enforces one overall roll deadline (CELL_ROLL_BUDGET)
 # - checks deploy/docker-compose.cells.yml, .github/workflows/deploy-hetzner.yml
 #   (including preflight Compose check before modifying the host), and docs
@@ -71,6 +72,8 @@ fi
 #   compose version --short
 #   compose -f <file> [--profile ...] ps -a -q <svc>
 #   compose -f <file> [--profile ...] up --pull never -d -t <sec> --wait --wait-timeout <sec> <svc>
+#   compose -f <file> [--profile ...] config --format json
+#   image inspect --format {{.Id}} <ref>
 #   inspect --format <fmt> <cid>
 #   events --since ... --until ... --filter ... --format ...
 #
@@ -79,6 +82,8 @@ fi
 #   cid.<svc>           (current container id; empty/"missing" => none)
 #   status.<svc>        (default: "running healthy")
 #   started.<svc>       (default: "2026-12-25T20:00:00Z")
+#   image.<svc>         (image id of the container; default "sha256:stub", the id of every image)
+#   config-fail         ("1" => compose config exits 1)
 #   ps-fail.<svc>       ("1" => ps exits 1)
 #   inspect-fail.<svc>  ("daemon" => stderr daemon error + exit 1;
 #                        "missing" => stderr "Error: No such object" + exit 1)
@@ -128,6 +133,8 @@ if [ "${1:-}" = "events" ]; then
   exit 0
 fi
 
+if [ "${1:-}" = "image" ]; then echo "sha256:stub"; exit 0; fi
+
 if [ "${1:-}" = "inspect" ]; then
   fmt="" cid=""
   shift
@@ -153,6 +160,7 @@ if [ "${1:-}" = "inspect" ]; then
   sa="$(read_state "started.$svc" "2026-12-25T20:00:00Z")"
   case "$fmt" in
     *'StartedAt'*) printf '%s %s\n' "$st" "$sa" ;;
+    '{{.Image}}') printf '%s\n' "$(read_state "image.$svc" "sha256:stub")" ;;
     *) printf '%s\n' "$st" ;;
   esac
   exit 0
@@ -174,6 +182,12 @@ if [ "${1:-}" = "compose" ]; then
   done
   sub="${1:-}"; shift || true
   case "$sub" in
+    config)
+      if [ "$(read_state "config-fail" "0")" = "1" ]; then exit 1; fi
+      printf '{"services":{'
+      for p in desktop saas; do for n in 1 2; do printf '"%s-cell-%s":{"image":"stub:%s"},' "$p" "$n" "$p"; done; done
+      printf '"gateway":{}}}\n'
+      ;;
     ps)
       svc=""
       for arg in "$@"; do svc="$arg"; done
@@ -470,6 +484,16 @@ printf '1' > "$stub/state/up-change.desktop-cell-1"
 run_roll 0 "$stub/docker-compose.cells.yml" -- desktop-cell-1=desktop desktop-cell-2=desktop
 [ "$(normalize_wt_events < "$stub/events")" = "$want_repair" ] \
   || fail "No-such-object container was not repaired before healthy cell-1: [$(cat "$stub/events")]"
+
+# 8b. Another image, or one that can't be read: stops before any cell of the pool is touched.
+for bad in image.desktop-cell-2=sha256:other config-fail=1; do
+  reset_stub
+  printf '%s' "${bad#*=}" > "$stub/state/${bad%%=*}"
+  printf '1' > "$stub/state/up-change.desktop-cell-1"
+  run_roll 1 "$stub/docker-compose.cells.yml" -- desktop-cell-1=desktop desktop-cell-2=desktop
+  grep -q 'Only a pool move changes the engine' <<<"$OUT" || fail "$bad did not stop with its reason: [$OUT]"
+  [ ! -s "$stub/events" ] || fail "$bad: cells were touched: [$(cat "$stub/events")]"
+done
 
 # 9. Fresh installation (no containers yet): brings up every cell one by one with -t 60.
 reset_stub

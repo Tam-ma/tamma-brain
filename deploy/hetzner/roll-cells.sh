@@ -19,6 +19,9 @@
 #   healthy neighbour; before changing a healthy cell, at least one neighbour
 #   must be healthy. If a cell cannot be made healthy, remaining cells stay
 #   running and this exits non-zero with a clear error.
+# - Never changes a cell's image: a cell that exists and would get another one
+#   stops this before any cell of its pool is touched. Only a pool move
+#   (upgrade-cell-pool.sh) changes the engine, and only while no run is open.
 # - Enforces one overall deadline (CELL_ROLL_BUDGET, default 900s) limiting
 #   waiting for health so post-rollout checks always fit inside the job limit.
 #
@@ -174,6 +177,16 @@ cell_state() {
   [ -n "$out" ] || return 1
   CELL_STATE="$out"
   return 0
+}
+
+# The container $2 of cell $1 has the image that the compose file and .env name for it.
+keeps_image() {
+  local ref want got
+  ref="$(run_bounded "$cmd_timeout" docker compose -f "$compose_file" "${profiles[@]+"${profiles[@]}"}" config --format json </dev/null 2>/dev/null \
+    | run_bounded "$cmd_timeout" python3 -c 'import json, sys; print(json.load(sys.stdin)["services"][sys.argv[1]]["image"])' "$1" 2>/dev/null)" || return 1
+  want="$(run_bounded "$cmd_timeout" docker image inspect --format '{{.Id}}' "$ref" </dev/null 2>/dev/null)" || return 1
+  got="$(run_bounded "$cmd_timeout" docker inspect --format '{{.Image}}' "$2" </dev/null 2>/dev/null)" || return 1
+  [ -n "$want" ] && [ "$got" = "$want" ]
 }
 
 is_healthy_state() {
@@ -357,6 +370,10 @@ for pool in "${pools[@]}"; do
         exit 1
       fi
       if [ -n "$CELL_STATE" ]; then
+        if ! keeps_image "$cell" "$CELL_CID"; then
+          echo "::error title=Elsa cell rollout::$cell would get another image than it has, or its image could not be read; stopping before touching any cell in pool $pool. Only a pool move changes the engine."
+          exit 1
+        fi
         existing_count=$((existing_count + 1))
         st="" hl="" _rest=""
         read -r st hl _rest <<<"$CELL_STATE"
