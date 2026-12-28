@@ -2029,6 +2029,20 @@ def cmd_verify_reopened(
         finish_nested_split_work("restore_nested_run", state["restore_nested_run"])
 
 
+def cmd_start_waiting(gateway_url: str, key_dir: Path) -> None:
+    """Start one run on desktop that waits for its first step."""
+    d = build_clients(gateway_url, key_dir)["desktop"]
+    st, _, body = d.request(
+        "POST",
+        "/v1/workflows/start",
+        {"workflow_id": "hold-notes", "issue": make_issue("Started during a move", []), "protocol_version": "v2"},
+        caps=CAP_BY_RUN_ID,
+        retries=3,
+    )
+    assert_ok("[start-waiting] start", st, body)
+    print(">>> [start-waiting] one run waits")
+
+
 def cmd_verify_empty(gateway_url: str, key_dir: Path, state_path: Path) -> None:
     state = json.loads(state_path.read_text(encoding="utf-8"))
     d = build_clients(gateway_url, key_dir)["desktop"]
@@ -2328,7 +2342,7 @@ def cmd_verify_run_expired(gateway_url: str, key_dir: Path, runs_path: Path, run
 
 def main() -> None:
     if len(sys.argv) < 3:
-        raise SystemExit("usage: driver.py <gen-keys|seed|seed-timer|seed-engine28|verify-before-move|verify-timer|verify-finished-cell|verify-run-expired|verify-engine28-after-restore|verify-engine28-on-old-cell|cancel-wide|check-saas|check-closed-pool|check-pool-offline|check-pool-open|check-hold-succeeds|verify-reopened|verify-empty|verify-post-empty-survived> ...")
+        raise SystemExit("usage: driver.py <gen-keys|seed|seed-timer|seed-engine28|verify-before-move|verify-timer|verify-finished-cell|verify-run-expired|verify-engine28-after-restore|verify-engine28-on-old-cell|cancel-wide|check-saas|check-closed-pool|check-pool-offline|check-pool-open|check-hold-succeeds|verify-reopened|start-waiting|verify-empty|verify-post-empty-survived> ...")
     cmd = sys.argv[1]
     if cmd == "gen-keys":
         cmd_gen_keys(Path(sys.argv[2]))
@@ -2370,6 +2384,8 @@ def main() -> None:
             sys.argv[5],
             Path(sys.argv[6]) if len(sys.argv) > 6 else None,
         )
+    elif cmd == "start-waiting":
+        cmd_start_waiting(sys.argv[2], Path(sys.argv[3]))
     elif cmd == "verify-empty":
         cmd_verify_empty(sys.argv[2], Path(sys.argv[3]), Path(sys.argv[4]))
     elif cmd == "verify-post-empty-survived":

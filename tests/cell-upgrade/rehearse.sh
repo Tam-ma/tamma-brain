@@ -2191,9 +2191,11 @@ section_done "7a. other-pool-closed refusal, unclean-stop, stuck-runs some/unkno
 
 # 7a2. As in production, where nothing lets open runs go along: the seeded ones stop the move, before
 #      anything is closed and also when the pool is closed already. They are all still there afterwards.
-count_open_runs() { run_rehearsal_psql elsa-desktop-db -t -A -c "SELECT COUNT(*) FROM \"Elsa\".\"WorkflowInstances\" WHERE \"Status\" <> 'Finished';"; }
-open_before="$(count_open_runs)"
-[ "${open_before:-0}" -gt 0 ] || { echo "::error::no open run to try the refusal with" >&2; exit 1; }
+#      Compared by their ids, in private files: nothing of them is printed.
+open_run_ids() { run_rehearsal_psql elsa-desktop-db -t -A -c "SELECT \"Id\" FROM \"Elsa\".\"WorkflowInstances\" WHERE \"Status\" IS DISTINCT FROM 'Finished' ORDER BY 1;"; }
+same_open_runs() { open_run_ids > "$1.now"; [ -s "$1" ] && cmp -s "$1" "$1.now"; }
+open_run_ids > "${WORK_DIR}/open-runs.ids"
+[ -s "${WORK_DIR}/open-runs.ids" ] || { echo "::error::no open run to try the refusal with" >&2; exit 1; }
 refused open_desktop open_runs desktop full "rehearsal-open-early" upgrade "$NEW2_TAG" 0 TEST_ALLOW_OPEN_RUNS=
 if ! grep -q '^open runs: desktop some$' <<<"$REFUSED_OUT" || ! grep -q "was not closed" <<<"$REFUSED_OUT" || [ -f "${STATE_DIR}/move-desktop.env" ]; then
   echo "::error::open runs did not refuse the move before closing" >&2; exit 1
@@ -2204,7 +2206,7 @@ if [ "$rc" -eq 0 ] || ! grep -qF "(open_runs)" <<<"$open_closed"; then
   echo "::error::open runs did not stop a move that had closed the pool" >&2; exit 1
 fi
 assert_went_back "open runs with the pool closed (NEW->NEW2)" "$open_closed" "$new_img_id"
-[ "$(count_open_runs)" = "$open_before" ] || { echo "::error::the refused move changed the open runs" >&2; exit 1; }
+same_open_runs "${WORK_DIR}/open-runs.ids" || { echo "::error::the refused move changed the open runs" >&2; exit 1; }
 section_done "7a2. open runs refuse a move, before closing and after it, and stay as they are"
 
 # 7b. Unexpected unfinished runs on Desktop: (a) create-issues, (b) switched-off research child.
@@ -2304,6 +2306,31 @@ grep -q "^POOL_MOVE_DONE action=reset_empty pool=desktop tag=${NEW_TAG}$" <<<"$e
   || { echo "::error::reset_empty B did not finish after A was killed" >&2; exit 1; }
 check_resume_env desktop-cell-1 "true"
 check_resume_env desktop-cell-2 "true"
+
+# 8b. The database is empty: the first count finds no open run. One starts between it and the closing of the
+#     pool (from the report that the script reads in between), so only the second count can see it.
+[ -z "$(open_run_ids)" ] || { echo "::error::the emptied database has open runs" >&2; exit 1; }
+late_script="${WORK_DIR}/late-run.sh"; late_ids="${WORK_DIR}/late-run.ids"
+{
+  echo '#!/usr/bin/env bash'
+  declare -p PROJ WORK_DIR REPO_ROOT GATEWAY_URL KEY_DIR late_ids
+  declare -f dc run_rehearsal_psql open_run_ids
+  cat <<'LATE'
+if [ ! -f "$late_ids" ]; then
+  python3 "${REPO_ROOT}/tests/cell-upgrade/driver.py" start-waiting "$GATEWAY_URL" "$KEY_DIR" >/dev/null && open_run_ids > "$late_ids"
+fi
+exec bash "${WORK_DIR}/stuck-runs.sh" "$@"
+LATE
+} > "$late_script"
+rc=0; late_out="$(run_wrapper "rehearsal-open-late" upgrade "$NEW2_TAG" 0 TEST_ALLOW_OPEN_RUNS= STUCK_RUNS_SCRIPT="$late_script" 2>&1)" || rc=$?
+if [ "$rc" -eq 0 ] || ! grep -qF "(open_runs)" <<<"$late_out" \
+   || [ "$(grep '^open runs: desktop ' <<<"$late_out" | tr '\n' ' ')" != "open runs: desktop none open runs: desktop some " ]; then
+  echo "::error::a run that started between the two counts did not stop the move" >&2; exit 1
+fi
+assert_went_back "a run that started between the two counts (NEW->NEW2)" "$late_out" "$new_img_id"
+same_open_runs "$late_ids" || { echo "::error::the refused move changed the open run" >&2; exit 1; }
+section_done "8b. a run that starts between the two counts stops the move, and stays as it is"
+
 python3 tests/cell-upgrade/driver.py verify-empty "$GATEWAY_URL" "$KEY_DIR" "$RUNS_JSON"
 RUN_ATTEMPT=2 refused stale_retry retry_refused desktop full "$OP_EMPTY_A" reset_empty "$NEW_TAG" 0
 python3 tests/cell-upgrade/driver.py verify-post-empty-survived "$GATEWAY_URL" "$KEY_DIR" "$RUNS_JSON"

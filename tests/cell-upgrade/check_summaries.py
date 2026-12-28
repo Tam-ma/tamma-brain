@@ -45,7 +45,7 @@ CASES: dict[str, tuple[str, str, str]] = {
     "start_list": ("part1", "newly_startable_flows", "yes"),
 }
 SECTIONS = (
-    "1 2 2b 3a 3b 3c 3d 3e_unread 3d1 3d2 3e_unclean 3f 4a 4b 4c 4d 4d2 4e 4f 4g 5 5b 6 7a 7a2 7b 7c 8 9"
+    "1 2 2b 3a 3b 3c 3d 3e_unread 3d1 3d2 3e_unclean 3f 4a 4b 4c 4d 4d2 4e 4f 4g 5 5b 6 7a 7a2 7b 7c 8 8b 9"
 ).split()
 PARTS = ("part1", "part2", "part3")
 
