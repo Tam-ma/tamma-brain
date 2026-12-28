@@ -37,12 +37,13 @@ use tamma_brain_protocol::{
     limits::{MAX_BODY_BYTES, MAX_WORKFLOW_DEPTH},
     CancelRunRequest, ChildRunState, ChildState, ContinueRunOutcome, ContinueRunRequest,
     ContinueRunResponse, Decision, EraseSeatRequest, EraseSeatResponse, EvaluateRequest,
-    IssueContext, NextStepRequest, NextStepResponse, OrcDecideRequest, RegisterDeviceRequest,
-    RespondRequest, RevokeDeviceRequest, RevokeDeviceResponse, RunEventsRequest, RunEventsResponse,
-    StartRunRequest, WorkflowCatalogEntry, WorkflowCatalogResponse, WorkflowTier,
-    CLIENT_CAPABILITIES_HEADER, DPOP_AUTHORIZER_HEADER, DPOP_HEADER, LITE_CONTINUE_PATH,
-    LITE_REGISTER_DEVICE_PATH, LITE_START_PATH, LITE_WORKFLOW_CATALOG_PATH, PROTOCOL_VERSION,
-    PROTOCOL_VERSION_HEADER, PROTOCOL_VERSION_V2, PROTOCOL_VERSION_V3,
+    IssueContext, NextStepRequest, NextStepResponse, ObjectOnly, OrcDecideRequest,
+    RegisterDeviceRequest, RespondRequest, RevokeDeviceRequest, RevokeDeviceResponse,
+    RunEventsRequest, RunEventsResponse, StartRunRequest, WorkflowCatalogEntry,
+    WorkflowCatalogResponse, WorkflowTier, CLIENT_CAPABILITIES_HEADER, DPOP_AUTHORIZER_HEADER,
+    DPOP_HEADER, LITE_CONTINUE_PATH, LITE_REGISTER_DEVICE_PATH, LITE_START_PATH,
+    LITE_WORKFLOW_CATALOG_PATH, PROTOCOL_VERSION, PROTOCOL_VERSION_HEADER, PROTOCOL_VERSION_V2,
+    PROTOCOL_VERSION_V3,
 };
 
 use crate::{
@@ -96,7 +97,6 @@ enum RevokeCaller {
 /// gets the cell's code ([`tamma_brain_protocol::malformed_receipt_code`]).
 fn parse<T: DeserializeOwned>(body: &[u8]) -> CoreResult<T> {
     tamma_brain_protocol::refuse_duplicate_keys(body)
-        .and_then(|()| tamma_brain_protocol::refuse_list(body))
         .map_err(|m| CoreError::BadRequest(format!("invalid JSON body: {m}")))?;
     serde_json::from_slice(body).map_err(|e| {
         CoreError::BadRequest(match tamma_brain_protocol::malformed_receipt_code(body) {
@@ -954,7 +954,7 @@ impl<S: SeatStorage> SeatService<S> {
     fn start_run(&self, packs: &LitePacks, req: &LiteRequest, now: u64) -> Res {
         let ctx = self.authed(req, now)?;
         let seat = ctx.seat_key();
-        let mut body: StartRunRequest = parse(&req.body)?;
+        let ObjectOnly(mut body): ObjectOnly<StartRunRequest> = parse(&req.body)?;
         // Before any replay, limit or count.
         negotiate(req, &mut body)?;
         tamma_brain_core::engine::require_title(&body.issue)?;

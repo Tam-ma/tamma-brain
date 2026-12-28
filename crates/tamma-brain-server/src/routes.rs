@@ -24,7 +24,7 @@ use tamma_brain_core::{
 use tamma_brain_protocol::{
     limits::MAX_BODY_BYTES, ActiveRunsRequest, CancelOpenRunOutcome, CancelOpenRunRequest,
     CancelRunRequest, CellPool, ContinueRunOutcome, ContinueRunRequest, Decision, EraseSeatRequest,
-    EraseSeatResponse, ErrorCode, EvaluateRequest, NextStepRequest, OpenRunsRequest,
+    EraseSeatResponse, ErrorCode, EvaluateRequest, NextStepRequest, ObjectOnly, OpenRunsRequest,
     OrcDecideRequest, RegisterDeviceRequest, RespondRequest, RevokeDeviceRequest,
     RevokeDeviceResponse, RunEventsRequest, StartRunRequest, CLIENT_CAPABILITIES_HEADER,
     DPOP_AUTHORIZER_HEADER, DPOP_HEADER, GATEWAY_CAPABILITIES, GATEWAY_CAPABILITIES_HEADER,
@@ -956,7 +956,7 @@ async fn start_run(
     auth: WaitAuthed,
     deadline: Option<Extension<WaitDeadline>>,
     headers: HeaderMap,
-    WireJson(mut req): WireJson<StartRunRequest>,
+    WireJson(ObjectOnly(mut req)): WireJson<ObjectOnly<StartRunRequest>>,
 ) -> Result<Response, ApiError> {
     let ctx = &auth.ctx;
     let mut now = st.now();

@@ -142,7 +142,9 @@ steps itself. Without that field (an older cell, or an older gateway) a start ne
 the SaaS pool and on Lite the title is always required, whatever a cell says, and a start refused
 there for its title is not counted. A start the cell refuses counts toward the seat's limit on
 starts. Roll out the gateway on every replica before a cell that says it: an older replica refuses
-such a start.
+such a start. The way back is the reverse: the cells stop taking such starts first (leaving the field
+out of the catalog is not enough), then 15 minutes go by, the time a stored answer is kept, and only
+then an older gateway returns. It does not look at the pool before it looks up a stored answer.
 
 **Cancel** works on root and child runs (Tamma #633). The gateway forwards the run's own
 token: a child token is pinned to the child's cell and Elsa instance, so the cell sees the

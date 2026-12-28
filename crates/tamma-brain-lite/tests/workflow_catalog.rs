@@ -583,6 +583,8 @@ fn an_issue_without_a_title_is_refused() {
             assert_eq!(r.status, 400, "{issue:?} {n}: {}", r.body);
         }
     }
+    let r = start(Some(json!(["Fix the login"])));
+    assert_eq!(r.status, 400, "{}", r.body);
     let r = start(Some(json!({"title": "Fix the login"})));
     assert_eq!(r.status, 200, "{}", r.body);
     for kind in ["ambiguity", "plan_critique", "gate"] {

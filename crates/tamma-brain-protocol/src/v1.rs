@@ -555,30 +555,40 @@ struct StartIssue {
     assumptions: Option<serde_json::Value>,
 }
 
-/// Reads a [`StartIssue`] from an object only: the derived reader also takes a
-/// list, where every field left out is a default.
-struct StartIssueObject;
+/// Reads a `T` from an object only: a derived reader also takes a list of the
+/// fields in order, where every field left out is a default.
+#[derive(Debug)]
+pub struct ObjectOnly<T>(pub T);
 
-impl<'de> serde::de::Visitor<'de> for StartIssueObject {
-    type Value = StartIssue;
+impl<'de, T: Deserialize<'de>> Deserialize<'de> for ObjectOnly<T> {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        struct Object<T>(std::marker::PhantomData<T>);
 
-    fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
-        f.write_str("an object")
-    }
+        impl<'de, T: Deserialize<'de>> serde::de::Visitor<'de> for Object<T> {
+            type Value = T;
 
-    fn visit_map<A: serde::de::MapAccess<'de>>(self, map: A) -> Result<StartIssue, A::Error> {
-        StartIssue::deserialize(serde::de::value::MapAccessDeserializer::new(map))
+            fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                f.write_str("an object")
+            }
+
+            fn visit_map<A: serde::de::MapAccess<'de>>(self, map: A) -> Result<T, A::Error> {
+                T::deserialize(serde::de::value::MapAccessDeserializer::new(map))
+            }
+        }
+
+        d.deserialize_map(Object(std::marker::PhantomData))
+            .map(ObjectOnly)
     }
 }
 
 fn start_issue<'de, D: serde::Deserializer<'de>>(d: D) -> Result<IssueContext, D::Error> {
-    let StartIssue {
+    let ObjectOnly(StartIssue {
         title,
         summary,
         labels,
         language,
         assumptions,
-    } = d.deserialize_map(StartIssueObject)?;
+    }) = ObjectOnly::deserialize(d)?;
     Ok(IssueContext {
         title,
         summary,
