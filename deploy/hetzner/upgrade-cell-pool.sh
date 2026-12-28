@@ -125,8 +125,8 @@ RUN_DEADLINE_SECONDS="${RUN_DEADLINE_SECONDS:-11040}"
 #   B_STOP=130s, B_UP=310s, B_DUMP=340s, B_PULL=910s,
 #   B_SESSIONS=404s (5 tries x 2 psql + 4s), B_DUMP_OP=1360s (dump + sha + verify sha + restore -f /dev/null),
 #   B_UNEXP=70s, FINAL_REPORT_BUDGET=360s (2 pool + 6 cells + 1 move-file disk read = 9*B_CMD),
-#   GO_BACK_BUDGET=2604s (43.4m), CLOSE_TO_END_BUDGET=6112s (101.9m),
-#   TOTAL_WORST_CASE_BUDGET=10912s (181.9m) <= RUN_DEADLINE_SECONDS=11040s (184m) < 195m job timeout.
+#   GO_BACK_BUDGET=2604s (43.4m), CLOSE_TO_END_BUDGET=6152s (102.5m),
+#   TOTAL_WORST_CASE_BUDGET=10992s (183.2m) <= RUN_DEADLINE_SECONDS=11040s (184m) < 195m job timeout.
 B_CMD=$((CMD_TIMEOUT + KILL_GRACE))
 B_MANIFEST=$((MANIFEST_TIMEOUT + MANIFEST_TRY_TIMEOUT + 5 + KILL_GRACE))
 B_STOP=$((STOP_LIMIT + KILL_GRACE))
@@ -144,15 +144,16 @@ FINAL_REPORT_BUDGET=$((9 * B_CMD))
 #   fallback close_pool (8*B_CMD + 4) + FINAL_REPORT_BUDGET (9*B_CMD) + 1*B_CMD margin.
 GO_BACK_BUDGET=$(( B_STOP + B_UP + WAIT_TIMEOUT + 39 * B_CMD + FINAL_REPORT_BUDGET + 4 ))
 # Close-to-end (upgrade): write_move + close_pool (8*B_CMD+4) + write_move + drain (B_CMD+DRAIN_WAIT) +
-#   stop + studio_stop (2*B_STOP+B_CMD) + first assert_stopped/unclean (8*B_CMD) + check_space (3*B_CMD) +
+#   stop + studio_stop (2*B_STOP+B_CMD) + first assert_stopped/unclean (8*B_CMD) + open runs (B_CMD) + check_space (3*B_CMD) +
 #   network check + clear_sessions (B_CMD + B_SESSIONS) + real dump (B_DUMP_OP) + write_move (B_CMD) +
 #   second assert_stopped (4*B_CMD) + post-stop checks (4*B_CMD + B_UNEXP) + settings/move writes (2*B_CMD) + GO_BACK_BUDGET.
-CLOSE_TO_END_BUDGET=$(( 35 * B_CMD + DRAIN_WAIT + 4 + 2 * B_STOP + B_SESSIONS + B_DUMP_OP + B_UNEXP + GO_BACK_BUDGET ))
+CLOSE_TO_END_BUDGET=$(( 36 * B_CMD + DRAIN_WAIT + 4 + 2 * B_STOP + B_SESSIONS + B_DUMP_OP + B_UNEXP + GO_BACK_BUDGET ))
 # Pre-close: history/state reads (3*B_CMD) + foreign backup & DB-network checks x2 (5*B_CMD) + stage (3*B_CMD) +
 #   pull (B_PULL) + preflight inspections/queries & repeated check_space x2 (27*B_CMD) +
-#   flow health/index reads (6*B_CMD) + 4 bounded manifest reads (4*B_MANIFEST) + trial dump (B_DUMP_OP) + stuck/unexpected (B_CMD + B_UNEXP).
+#   flow health/index reads (6*B_CMD) + 4 bounded manifest reads (4*B_MANIFEST) + trial dump (B_DUMP_OP) +
+#   open runs (B_CMD) + stuck/unexpected (B_CMD + B_UNEXP).
 # shellcheck disable=SC2034
-TOTAL_WORST_CASE_BUDGET=$(( 45 * B_CMD + 4 * B_MANIFEST + B_PULL + B_DUMP_OP + B_UNEXP + CLOSE_TO_END_BUDGET ))
+TOTAL_WORST_CASE_BUDGET=$(( 46 * B_CMD + 4 * B_MANIFEST + B_PULL + B_DUMP_OP + B_UNEXP + CLOSE_TO_END_BUDGET ))
 
 # Cap a step's timeout by the remaining run budget, keeping GO_BACK_BUDGET reserved while armed.
 cap_secs() {
@@ -205,6 +206,12 @@ if [ -n "${TEST_KILL_AT:-}" ] || [ -n "${TEST_KILL_MARKER:-}" ]; then
     echo "::error::TEST_KILL_AT and TEST_KILL_MARKER are forbidden in the production deployment directory." >&2
     exit 2
   fi
+fi
+
+# Rehearsals prove with seeded runs that a move keeps them. In production a move with an open run never goes on.
+if [ -n "${TEST_ALLOW_OPEN_RUNS:-}" ] && { is_prod_path "$COMPOSE_DIR" || is_prod_path "$STATE_DIR"; }; then
+  echo "::error::TEST_ALLOW_OPEN_RUNS is forbidden in the production deployment directory." >&2
+  exit 2
 fi
 
 mkdir -p "$STATE_DIR" && chmod 700 "$STATE_DIR"
@@ -442,7 +449,7 @@ fail_stop() {
   # far it came. Only these name their own next step.
   case "$1" in
     preflight_backup|backup_verify|preflight_restore_image_mismatch|restore_flows_missing|post_move_flows_missing) BY_HAND=1 ;;
-    unclean_stop|unexpected_runs|legacy_move_file|older_move_file|move_file_unreadable|done_file_unreadable|other_pool_*|restore_flows_stale|post_move_*) ;;
+    unclean_stop|unexpected_runs|open_runs|legacy_move_file|older_move_file|move_file_unreadable|done_file_unreadable|other_pool_*|restore_flows_stale|post_move_*) ;;
     *) NEXT_BY_STATE=1 ;;
   esac
   echo "::error title=Pool ${POOL} ${ACTION} failed ($1)::$2" >&2
@@ -633,6 +640,56 @@ check_unexpected_runs() {
   echo "unexpected runs (disabled-brain): ${POOL} ${db_v}"
   if [ "$db_v" = "some" ] && [ -n "$db_defs" ]; then echo "unexpected runs (disabled-brain) definitions: ${POOL} ${db_defs}"; fi
   if [ -n "$unexp_reason" ] && { [ "$nb_v" = "unknown" ] || [ "$db_v" = "unknown" ]; }; then echo "$unexp_reason"; fi
+}
+
+# Moving the engine takes every run with it, and an engine does not go on with a run an earlier one
+# started. So a move goes on only when the pool has no open run at all: one that waits for a person and a
+# part of another run count, too. What can't be read counts as open. This never ends a run.
+# Sets open_v (none, some or unknown). Read-only: works on a running and a stopped pool.
+check_open_runs() {
+  open_v="$(run_psql "$DB_CID" elsa -t -A <<'SQL' || true
+SELECT to_regclass('"Elsa"."WorkflowInstances"') IS NULL AS missing \gset
+\if :missing
+\echo missing
+\else
+SELECT CASE WHEN EXISTS (SELECT 1 FROM "Elsa"."WorkflowInstances" WHERE "Status" IS DISTINCT FROM 'Finished') THEN 'some' ELSE 'none' END;
+\endif
+SQL
+)"
+  # Only a database this move has just made new has no table yet.
+  if [ "$open_v" = "missing" ] && { [ "$PHASE" = "db_done" ] || [ "$PHASE" = "fix_forward" ]; }; then open_v="none"; fi
+  case "$open_v" in none|some) ;; *) open_v="unknown" ;; esac
+  echo "open runs: ${POOL} ${open_v}"
+}
+
+# A restore puts back what the check has already seen. The image that started last may start again:
+# it is the engine these runs belong to, and after reopening it is the only way to open the pool.
+open_runs_matter() {
+  if [ "$MOVE_ACTION" = "restore" ] || [ "$PHASE" = "reopening" ] || [ -n "$DB_STATE" ]; then return 1; fi
+  if [ "$MOVE_ACTION" = "reset_empty" ] && [ -n "$PHASE" ]; then return 1; fi
+  if [ "$PHASE" = "fix_forward" ] && [ -n "$LAST_UPGRADE_IMAGE_ID" ] && [ "$NEW_IMAGE_ID" = "$LAST_UPGRADE_IMAGE_ID" ]; then return 1; fi
+}
+
+# What can be done about them, by how far the move has come.
+open_runs_next() {
+  if [ "$PHASE" = "fix_forward" ]; then
+    echo "Run upgrade with the image tag that started last to open the pool again, let the runs finish or have them ended by whoever they belong to, then move."
+  elif [ "$CELLS_STARTED" = "yes" ] && [ -n "$BACKUP_FILE" ]; then
+    echo "Run restore with pool_upgrade_restore_move_id=${MOVE_ID} to open the pool on its old image and the checked backup, let the runs finish or have them ended by whoever they belong to, then move."
+  else echo "Let the runs finish or have them ended by whoever they belong to, then start the move again."; fi
+}
+
+# A reset_empty that has not touched the database can go back like an upgrade: the runs are in the old cells' database.
+arm_go_back_for_open_runs() {
+  if [ "$MOVE_ACTION" = "reset_empty" ] && [ "$CELLS_STARTED" = "no" ] && [ -z "$PHASE" ] && [ -z "$DB_STATE" ] && [ -f "$MOVE_FILE" ] && [ -f "$CELLS_FILE" ]; then
+    CAN_GO_BACK=1
+  fi
+}
+
+open_runs_accepted() {
+  if [ "$open_v" = "none" ]; then return 0; fi
+  if [ -z "${TEST_ALLOW_OPEN_RUNS:-}" ]; then return 1; fi
+  echo "Open runs go along: this is a rehearsal."
 }
 
 test_hook() {
@@ -2284,6 +2341,16 @@ if [ "$MOVE_ACTION" != "restore" ] && [ "$FRESH_MOVE" = "1" ] && [ -n "${cur_eng
   check_startable_flows "$cur_engine" "$TARGET_ENGINE" "$FLOW_CHANNEL"
 fi
 
+# First look, while nothing has changed. The one that decides comes after the pool is closed and stopped:
+# only then can no new run start.
+if open_runs_matter; then
+  check_open_runs
+  if ! open_runs_accepted; then
+    arm_go_back_for_open_runs
+    fail_preflight "open_runs" "${POOL} has open runs, or they could not be read (open=${open_v}); the engine is moved only when there is none. This attempt changed nothing. $(open_runs_next)"
+  fi
+fi
+
 # Everything read-only that can fail later runs once now, while the pool is open and serving:
 # a failure here changes nothing. The checks run again below once the pool is stopped.
 if [ "$MOVE_ACTION" = "upgrade" ] && [ "$FRESH_MOVE" = "1" ]; then
@@ -2371,6 +2438,15 @@ if [ "$PHASE" != "reopening" ]; then
     if [ "$svc_seen" -eq 0 ]; then echo "${svc}: not present"; fi
   done
   t_stop=$((SECONDS - t0))
+
+  # The gateway takes no new run and both cells are stopped: what is open now is all there is.
+  if open_runs_matter; then
+    check_open_runs
+    if ! open_runs_accepted; then
+      arm_go_back_for_open_runs
+      fail_stop "open_runs" "${POOL} has open runs, or they could not be read (open=${open_v}); this attempt started no new cell. $(open_runs_next)"
+    fi
+  fi
 else
   [ -f "$CELLS_FILE" ] || fail_stop "preflight_gateway" "Saved registrations missing during reopening."
   # Re-check for a foreign DB session / backup right before closing the pool.

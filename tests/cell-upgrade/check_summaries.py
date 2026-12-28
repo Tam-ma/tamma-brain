@@ -36,6 +36,7 @@ CASES: dict[str, tuple[str, str, str]] = {
     "5_after_low_disk": ("part1", "restore_no_unfinished_move", "yes"),
     "5_after_new_runs": ("part2", "restore_no_unfinished_move", "yes"),
     "stopped_cell": ("part3", "preflight_old_image", "yes"),
+    "open_desktop": ("part3", "open_runs", "yes"),
     "unexpected_desktop": ("part3", "unexpected_runs", "yes"),
     "unexpected_saas": ("part3", "unexpected_runs", "yes"),
     "prior_engine": ("part3", "downgrade_engine_refused", "yes"),
@@ -44,7 +45,7 @@ CASES: dict[str, tuple[str, str, str]] = {
     "start_list": ("part1", "newly_startable_flows", "yes"),
 }
 SECTIONS = (
-    "1 2 2b 3a 3b 3c 3d 3e_unread 3d1 3d2 3e_unclean 3f 4a 4b 4c 4d 4d2 4e 4f 4g 5 5b 6 7a 7b 7c 8 9"
+    "1 2 2b 3a 3b 3c 3d 3e_unread 3d1 3d2 3e_unclean 3f 4a 4b 4c 4d 4d2 4e 4f 4g 5 5b 6 7a 7a2 7b 7c 8 9"
 ).split()
 PARTS = ("part1", "part2", "part3")
 

@@ -364,7 +364,7 @@ ln -s /opt/tamma-brain/upgrade-state "$stub/symlink-to-prod"
 stub_phys="$(cd -P "$stub" && pwd -P)"
 rel_to_prod="$(python3 -c 'import os,sys; print(os.path.relpath("/opt/tamma-brain/upgrade-state", sys.argv[1]))' "$stub_phys")"
 for sdir in "/opt/tamma-brain/upgrade-state" "$stub/symlink-to-prod" "$rel_to_prod"; do
-  for kv in "TEST_KILL_AT=during_stop" "TEST_KILL_MARKER=/tmp/m"; do
+  for kv in "TEST_KILL_AT=during_stop" "TEST_KILL_MARKER=/tmp/m" "TEST_ALLOW_OPEN_RUNS=1"; do
     rc=0
     out_prod="$(cd -P "$stub" && printf 'tok' | env PATH="$stub/pins/bin:$PATH" OP_ID=op-prod RUN_ATTEMPT=1 TARGET_IMAGE="ghcr.io/tam-ma/tamma-elsa:sha-next111" \
       STATE_DIR="$sdir" "$kv" \
@@ -759,6 +759,14 @@ case "$cmd" in
           else
             echo "0"
           fi
+        fi
+        if grep -q 'WorkflowInstances' <<<"$sql"; then
+          # STUB_OPEN_RUNS is what the database answers; with STUB_OPEN_RUNS_LATE only once the cells are stopped.
+          printf 'db_open_runs\n' >> "$STUB_LOG"
+          if [ "${STUB_OPEN_RUNS_LATE:-0}" = "1" ] && ! grep -q '^compose stop .*desktop-cell-1' "$STUB_LOG"; then echo none; exit 0; fi
+          if [ "${STUB_OPEN_RUNS:-none}" = "fails" ]; then exit 1; fi
+          printf '%s\n' "${STUB_OPEN_RUNS:-none}"
+          exit 0
         fi
         if grep -q "KeyValuePairs" <<<"$sql"; then
           if [ "${STUB_FLOW_INDEX_FAIL:-0}" = "1" ]; then exit 1; fi
@@ -1311,6 +1319,19 @@ STUB
   rc=0; out_ff_ref="$(run_u op-r-refuse2 restore RESTORE_MOVE_ID="op-half" 2>&1)" || rc=$?
   [ "$rc" -ne 0 ] || fail "Point 1: restore must remain refused in PHASE=fix_forward"
   grep -q 'restore and reset_empty are refused' <<<"$out_ff_ref" || fail "Round 6 Point 6: fix_forward refusal missing clear advice: $out_ff_ref"
+  # Another engine while runs of the one that started last are open: refused before anything is stopped.
+  : > "$stub/u/log"
+  rc=0; out="$(run_u op-ff-open upgrade TARGET_IMAGE="ghcr.io/tam-ma/tamma-elsa:sha-next446" STUB_OPEN_RUNS=some 2>&1)" || rc=$?
+  if [ "$rc" -eq 0 ] || ! grep -q "failed (open_runs)" <<<"$out" || grep -qE '^compose (stop|up) ' "$stub/u/log"; then
+    fail "fix-forward to another engine with open runs was not refused: $out"
+  fi
+  # The one that started last takes its own runs along.
+  cp -R "$stub/u/state" "$stub/u/state.ff"; cp "$stub/u/.env" "$stub/u/env.ff"
+  for f in "$stub/u"/running_img.* "$stub/u"/cell_state.* "$stub/u"/status.*; do if [ -f "$f" ]; then cp "$f" "$stub/u/keep.${f##*/}"; fi; done
+  out="$(run_u op-ff-same upgrade TARGET_IMAGE="ghcr.io/tam-ma/tamma-elsa:sha-next444" STUB_OPEN_RUNS=some 2>&1)" || fail "the engine that started last did not open the pool again with its own runs: $out"
+  grep -q '^POOL_MOVE_DONE action=upgrade pool=desktop tag=sha-next444$' <<<"$out" || fail "same engine with open runs: missing POOL_MOVE_DONE"
+  rm -rf "$stub/u/state"; mv "$stub/u/state.ff" "$stub/u/state"; mv "$stub/u/env.ff" "$stub/u/.env"
+  for f in "$stub/u"/keep.*; do mv "$f" "$stub/u/${f##*/keep.}"; done
   : > "$stub/u/log"
   out="$(run_u op-ff-reopen upgrade TARGET_IMAGE="ghcr.io/tam-ma/tamma-elsa:sha-next446" 2>&1)" || fail "Point 1: fix-forward during reopening failed: $out"
   grep -q '/v1/admin/cells/offline' "$stub/u/log" || fail "Point 1: fix-forward during reopening did NOT close pool offline!"
@@ -1357,6 +1378,38 @@ STUB
   grep -q '^unexpected runs (non-brain) definitions: desktop create-issues$' <<<"$out" || fail "missing non-brain definitions line: $out"
   went_back "unexpected runs after closing" "$out" "$img_now"
   [ "$(cat "$stub/u/pool-desktop.env" 2>/dev/null || true)" = "$resume_now" ] || fail "going back changed the resume switch"
+
+  # 5h. The engine moves only when no run is open. Before closing: refused, and nothing changed. Accepting
+  # unexpected runs does not accept open ones, and an answer that is no answer counts as open.
+  for act in upgrade reset_empty; do
+    for verdict in some fails missing "" "none none"; do
+      : > "$stub/u/log"
+      rc=0; out="$(run_u op-open-early "$act" TARGET_IMAGE="ghcr.io/tam-ma/tamma-elsa:sha-next340" ACCEPT_UNEXPECTED_RUNS=1 STUB_OPEN_RUNS="${verdict:- }" 2>&1)" || rc=$?
+      if [ "$rc" -eq 0 ] || ! grep -q "failed (open_runs)" <<<"$out" || ! grep -q "was not closed" <<<"$out"; then
+        fail "open runs ($act, '$verdict') before the move did not refuse it: $out"
+      fi
+      if grep -qE '^compose (stop|up) |/offline|^db_(drop|dump)$' "$stub/u/log" || [ -f "$stub/u/state/move-desktop.env" ]; then
+        fail "a move refused for open runs ($act, '$verdict') changed something"
+      fi
+    done
+  done
+  # One that began while the move was starting: seen after the gateway is closed and the cells are stopped.
+  for act in upgrade reset_empty; do
+    for verdict in some fails; do
+      echo "active" > "$stub/u/status.desktop-cell-1"; echo "active" > "$stub/u/status.desktop-cell-2"
+      : > "$stub/u/log"
+      rc=0; out="$(run_u "op-open-late-$act-$verdict" "$act" TARGET_IMAGE="ghcr.io/tam-ma/tamma-elsa:sha-next340" ACCEPT_UNEXPECTED_RUNS=1 STUB_OPEN_RUNS_LATE=1 STUB_OPEN_RUNS="$verdict" 2>&1)" || rc=$?
+      if [ "$rc" -eq 0 ] || ! grep -q "failed (open_runs)" <<<"$out"; then fail "open runs ($act, $verdict) after closing did not stop the move: $out"; fi
+      # Closed, stopped, counted: in this order.
+      order="$(grep -nE '/v1/admin/cells/offline|^compose stop |^db_open_runs$' "$stub/u/log" | sed -E 's/^[0-9]+:.*offline.*/closed/; s/^[0-9]+:compose stop.*/stopped/; s/^[0-9]+:db_open_runs/counted/' | uniq | head -n4 | tr '\n' ' ')"
+      [ "$order" = "counted closed stopped counted " ] || fail "open runs were not counted after closing and stopping: $order"
+      if grep -q '^db_drop$' "$stub/u/log"; then fail "open runs ($act, $verdict): the database was dropped"; fi
+      went_back "open runs ($act, $verdict) after closing" "$out" "$img_now"
+      if grep '^compose up ' "$stub/u/log" | grep -qv -- '--no-recreate'; then fail "open runs ($act, $verdict): new cells were started"; fi
+      rm -f "$stub/u/state/move-desktop.env" "$stub/u/state/elsa-desktop-op-open-late"*
+    done
+  done
+  echo "active" > "$stub/u/status.desktop-cell-1"; echo "active" > "$stub/u/status.desktop-cell-2"
 
   # The same for an unclean stop and for a signal or a lost connection while the pool is closed.
   : > "$stub/u/log"

@@ -663,6 +663,7 @@ run_wrapper() {
     TAMMA_ELSA_IMAGE_REPO="$IMAGE_REPO" \
     SKIP_DOCKER_PULL=1 \
     CLOSED_WARN_SECONDS=90 \
+    TEST_ALLOW_OPEN_RUNS=1 \
     GATEWAY_URL="$GATEWAY_URL" \
     COMPOSE_PROJECT="$PROJ" \
     EXTRA_COMPOSE_FILES="$EXTRA_FILES" \
@@ -710,6 +711,7 @@ kill_pg_at() {
     ALLOW_UNLISTED_TARGET_ENGINE="${ALLOW_UNLISTED_TARGET_ENGINE:-1}" \
     SKIP_DOCKER_PULL=1 \
     CLOSED_WARN_SECONDS=90 \
+    TEST_ALLOW_OPEN_RUNS=1 \
     GATEWAY_URL="$GATEWAY_URL" \
     COMPOSE_PROJECT="$PROJ" \
     EXTRA_COMPOSE_FILES="$EXTRA_FILES" \
@@ -2186,6 +2188,24 @@ while IFS= read -r kept; do
   [ -f "$kept" ] || { echo "::error::a move removed an earlier backup" >&2; exit 1; }
 done <<<"$kept_before"
 section_done "7a. other-pool-closed refusal, unclean-stop, stuck-runs some/unknown, earlier backups kept"
+
+# 7a2. As in production, where nothing lets open runs go along: the seeded ones stop the move, before
+#      anything is closed and also when the pool is closed already. They are all still there afterwards.
+count_open_runs() { run_rehearsal_psql elsa-desktop-db -t -A -c "SELECT COUNT(*) FROM \"Elsa\".\"WorkflowInstances\" WHERE \"Status\" <> 'Finished';"; }
+open_before="$(count_open_runs)"
+[ "${open_before:-0}" -gt 0 ] || { echo "::error::no open run to try the refusal with" >&2; exit 1; }
+refused open_desktop open_runs desktop full "rehearsal-open-early" upgrade "$NEW2_TAG" 0 TEST_ALLOW_OPEN_RUNS=
+if ! grep -q '^open runs: desktop some$' <<<"$REFUSED_OUT" || ! grep -q "was not closed" <<<"$REFUSED_OUT" || [ -f "${STATE_DIR}/move-desktop.env" ]; then
+  echo "::error::open runs did not refuse the move before closing" >&2; exit 1
+fi
+kill_pg_at "after_stop" "rehearsal-open-closed" upgrade "$NEW2_TAG"
+rc=0; open_closed="$(run_wrapper "rehearsal-open-closed-2" upgrade "$NEW2_TAG" 0 TEST_ALLOW_OPEN_RUNS= 2>&1)" || rc=$?
+if [ "$rc" -eq 0 ] || ! grep -qF "(open_runs)" <<<"$open_closed"; then
+  echo "::error::open runs did not stop a move that had closed the pool" >&2; exit 1
+fi
+assert_went_back "open runs with the pool closed (NEW->NEW2)" "$open_closed" "$new_img_id"
+[ "$(count_open_runs)" = "$open_before" ] || { echo "::error::the refused move changed the open runs" >&2; exit 1; }
+section_done "7a2. open runs refuse a move, before closing and after it, and stay as they are"
 
 # 7b. Unexpected unfinished runs on Desktop: (a) create-issues, (b) switched-off research child.
 run_rehearsal_psql elsa-desktop-db <<'SQL'

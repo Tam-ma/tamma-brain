@@ -75,7 +75,7 @@ on:
         default: false
         type: boolean
       pool_upgrade_accept_unexpected_runs:
-        description: "Only for pool upgrade: continue even if non-Brain or disabled-Brain unfinished runs (or unknown) are found, before closing or while the pool is stopped"
+        description: "Only for pool upgrade: continue even if non-Brain or disabled-Brain unfinished runs (or unknown) are found, before closing or while the pool is stopped. An open run still stops the move"
         required: false
         default: false
         type: boolean
