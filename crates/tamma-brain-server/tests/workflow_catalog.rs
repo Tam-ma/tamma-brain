@@ -157,6 +157,21 @@ async fn a_start_needs_no_text_where_the_catalog_says_so() {
     let long = json!({"workflow_id": "desktop-issue-cycle", "issue": {"title": "x".repeat(257)}});
     let r = c.post("/v1/workflows/start", long).await;
     assert_eq!(r.status, StatusCode::BAD_REQUEST, "{}", r.body);
+    assert!(
+        r.body.to_string().contains("at most 256"),
+        "none at all is fine here: {}",
+        r.body
+    );
+    // A list is not an object with everything left out.
+    for body in [
+        json!(["desktop-issue-cycle"]),
+        json!({"workflow_id": "desktop-issue-cycle", "issue": []}),
+        json!({"workflow_id": "desktop-issue-cycle", "issue": ["Fix"]}),
+    ] {
+        let r = c.post("/v1/workflows/start", body).await;
+        assert_eq!(r.status, StatusCode::BAD_REQUEST, "{}", r.body);
+    }
+    assert_eq!(desktop(&h).start_bodies().len(), 3);
 
     let s = h.client_on("tenant-2", "seat-2", CellPool::Saas).await;
     saas(&h).catalog_reply(Some((200, announced)));
@@ -179,26 +194,32 @@ async fn a_start_needs_no_text_where_the_catalog_says_so() {
 async fn a_start_without_a_title_is_replayed_on_its_own_pool_only() {
     let h = Harness::new();
     let c = h.client("tenant-1", "seat-1").await;
-    let body = json!({"workflow_id": "desktop-issue-cycle", "client_request_id": "start-1"});
-    let first = c.post("/v1/workflows/start", body.clone()).await;
-    assert_eq!(first.status, StatusCode::OK, "{}", first.body);
-    let again = c.post("/v1/workflows/start", body.clone()).await;
-    assert_eq!(again.status, StatusCode::OK, "{}", again.body);
-    assert_eq!(again.body["run_id"], first.body["run_id"]);
-    assert_eq!(desktop(&h).start_bodies().len(), 1);
+    let none = json!({"workflow_id": "desktop-issue-cycle", "client_request_id": "start-1"});
+    // Nothing is left of this one once it is cleaned up.
+    let invisible = json!({"workflow_id": "desktop-issue-cycle", "client_request_id": "start-2",
+                           "issue": {"title": "\u{200b}"}});
+    let on_saas = c.on_surface(CellPool::Saas);
+    for (n, body) in [none, invisible].into_iter().enumerate() {
+        let first = c.post("/v1/workflows/start", body.clone()).await;
+        assert_eq!(first.status, StatusCode::OK, "{}", first.body);
+        let again = c.post("/v1/workflows/start", body.clone()).await;
+        assert_eq!(again.status, StatusCode::OK, "{}", again.body);
+        assert_eq!(again.body["run_id"], first.body["run_id"]);
+        let sent = desktop(&h).start_bodies();
+        assert_eq!(sent.len(), n + 1);
+        assert_eq!(sent[n]["issue"]["title"], "");
 
-    let r = c
-        .on_surface(CellPool::Saas)
-        .post("/v1/workflows/start", body)
-        .await;
-    assert_eq!(r.status, StatusCode::BAD_REQUEST, "{}", r.body);
+        let r = on_saas.post("/v1/workflows/start", body).await;
+        assert_eq!(r.status, StatusCode::BAD_REQUEST, "{}", r.body);
+    }
     assert!(saas(&h).start_bodies().is_empty());
 }
 
-/// Starts refused for a missing title do not count toward the seat's limit
-/// on starts.
+/// On the SaaS pool a start refused for its title does not count toward the
+/// seat's limit on starts. On the Desktop pool the cell decides, so a start
+/// it refuses counts like any other that reaches it.
 #[tokio::test]
-async fn a_start_refused_for_its_title_is_not_counted() {
+async fn a_start_the_saas_pool_refuses_for_its_title_is_not_counted() {
     let h = Harness::with(Options {
         anomaly: AnomalyConfig {
             max_run_starts: 2,
@@ -207,14 +228,16 @@ async fn a_start_refused_for_its_title_is_not_counted() {
         ..Options::default()
     });
     let s = h.client_on("tenant-2", "seat-2", CellPool::Saas).await;
-    for _ in 0..4 {
-        let r = s
-            .post(
-                "/v1/workflows/start",
-                json!({"workflow_id": "desktop-issue-cycle"}),
-            )
-            .await;
-        assert_eq!(r.status, StatusCode::BAD_REQUEST, "{}", r.body);
+    for issue in [
+        json!({}),
+        json!({"title": " "}),
+        json!({"title": "x".repeat(257)}),
+    ] {
+        for _ in 0..3 {
+            let body = json!({"workflow_id": "desktop-issue-cycle", "issue": issue});
+            let r = s.post("/v1/workflows/start", body).await;
+            assert_eq!(r.status, StatusCode::BAD_REQUEST, "{}", r.body);
+        }
     }
     let titled = json!({"workflow_id": "desktop-issue-cycle", "issue": {"title": "Fix"}});
     let r = s.post("/v1/workflows/start", titled).await;

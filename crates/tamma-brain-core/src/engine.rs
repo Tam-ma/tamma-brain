@@ -136,9 +136,12 @@ pub fn compact_issue(issue: &IssueContext) -> CoreResult<CompactIssue> {
     compact_issue_title_optional(issue)
 }
 
-/// Refuse an issue without a title.
+/// Refuse an issue without a title, also one that is empty once cleaned up,
+/// or with a title that is too long.
 pub fn require_title(issue: &IssueContext) -> CoreResult<()> {
-    if issue.title.trim().is_empty() {
+    if sanitize_line(&issue.title, L::MAX_TITLE_CHARS).is_empty()
+        || issue.title.chars().count() > L::MAX_TITLE_CHARS
+    {
         return Err(CoreError::BadRequest(TITLE_BOUNDS.into()));
     }
     Ok(())
@@ -148,7 +151,7 @@ pub fn require_title(issue: &IssueContext) -> CoreResult<()> {
 pub fn compact_issue_title_optional(issue: &IssueContext) -> CoreResult<CompactIssue> {
     let bad = |m: &str| CoreError::BadRequest(m.to_string());
     if issue.title.chars().count() > L::MAX_TITLE_CHARS {
-        return Err(bad(TITLE_BOUNDS));
+        return Err(bad("issue.title must be at most 256 chars"));
     }
     if issue.summary.chars().count() > L::MAX_SUMMARY_CHARS {
         return Err(bad("issue.summary too long"));

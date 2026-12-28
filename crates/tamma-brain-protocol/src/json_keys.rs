@@ -22,6 +22,9 @@ pub const ERROR_INVALID_JSON: &str = "invalid_json";
 /// answers first; no client body comes near it.
 pub const MAX_JSON_DEPTH: usize = 64;
 
+/// Why [`refuse_list`] refuses a body.
+pub const ERROR_NOT_AN_OBJECT: &str = "the body must be a JSON object";
+
 /// `Err(`[`ERROR_DUPLICATE_KEY`]`)` when some object in `body`, at any depth,
 /// names a key twice. Keys are compared after JSON unescaping, so `"a"` and
 /// `"\u0061"` are the same key. `Err(`[`ERROR_TOO_DEEP`]`)` past
@@ -42,6 +45,16 @@ pub fn refuse_duplicate_keys(body: &[u8]) -> Result<(), &'static str> {
         (Err(_), None) => Err(ERROR_INVALID_JSON),
         (Ok(()), None) => Ok(()),
     }
+}
+
+/// `Err(`[`ERROR_NOT_AN_OBJECT`]`)` for a body that is a list. Serde's derived
+/// structs also read a list of their fields in order, with defaults for the
+/// ones left out; every body of this protocol is an object.
+pub fn refuse_list(body: &[u8]) -> Result<(), &'static str> {
+    if body.trim_ascii_start().first() == Some(&b'[') {
+        return Err(ERROR_NOT_AN_OBJECT);
+    }
+    Ok(())
 }
 
 /// The walk at one level: `depth` containers are open around it.

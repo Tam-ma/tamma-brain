@@ -26,7 +26,7 @@ use tamma_brain_core::{
     util::{ct_eq, sha256},
     CoreError,
 };
-use tamma_brain_protocol::{refuse_duplicate_keys, ErrorCode, DPOP_HEADER};
+use tamma_brain_protocol::{refuse_duplicate_keys, refuse_list, ErrorCode, DPOP_HEADER};
 
 use crate::{error::ApiError, state::AppState};
 
@@ -83,6 +83,7 @@ where
             }
         })?;
         refuse_duplicate_keys(&bytes)
+            .and_then(|()| refuse_list(&bytes))
             .map_err(|m| ApiError::new(StatusCode::BAD_REQUEST, ErrorCode::BadRequest, m))?;
         // A receipt value outside a closed set gets the cell's code, as the
         // cell's own refusal reaches the client; anything else keeps the

@@ -96,6 +96,7 @@ enum RevokeCaller {
 /// gets the cell's code ([`tamma_brain_protocol::malformed_receipt_code`]).
 fn parse<T: DeserializeOwned>(body: &[u8]) -> CoreResult<T> {
     tamma_brain_protocol::refuse_duplicate_keys(body)
+        .and_then(|()| tamma_brain_protocol::refuse_list(body))
         .map_err(|m| CoreError::BadRequest(format!("invalid JSON body: {m}")))?;
     serde_json::from_slice(body).map_err(|e| {
         CoreError::BadRequest(match tamma_brain_protocol::malformed_receipt_code(body) {

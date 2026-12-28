@@ -572,9 +572,16 @@ fn an_issue_without_a_title_is_refused() {
         }
         s.post(LITE_START_PATH, body)
     };
-    for n in 0..40 {
-        let r = start((n % 2 == 0).then(|| json!({"title": " "})));
-        assert_eq!(r.status, 400, "{n}: {}", r.body);
+    // Each form alone more often than the limit on starts (30).
+    for issue in [
+        None,
+        Some(json!({"title": " "})),
+        Some(json!({"title": "\u{200b}"})),
+    ] {
+        for n in 0..31 {
+            let r = start(issue.clone());
+            assert_eq!(r.status, 400, "{issue:?} {n}: {}", r.body);
+        }
     }
     let r = start(Some(json!({"title": "Fix the login"})));
     assert_eq!(r.status, 200, "{}", r.body);

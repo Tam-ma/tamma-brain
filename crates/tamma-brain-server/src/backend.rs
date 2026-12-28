@@ -841,7 +841,7 @@ fn decode_body<Resp: DeserializeOwned + schemars::JsonSchema>(
     buf: &[u8],
 ) -> CoreResult<Resp> {
     // The typed decode also takes a list of a struct's fields in order.
-    if buf.trim_ascii_start().first() == Some(&b'[') {
+    if tamma_brain_protocol::refuse_list(buf).is_err() {
         tracing::warn!(cell_id = %cell.cell_id, endpoint = path, status, "elsa cell answered with a list");
         return Err(decode_error(buf));
     }

@@ -555,6 +555,22 @@ struct StartIssue {
     assumptions: Option<serde_json::Value>,
 }
 
+/// Reads a [`StartIssue`] from an object only: the derived reader also takes a
+/// list, where every field left out is a default.
+struct StartIssueObject;
+
+impl<'de> serde::de::Visitor<'de> for StartIssueObject {
+    type Value = StartIssue;
+
+    fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        f.write_str("an object")
+    }
+
+    fn visit_map<A: serde::de::MapAccess<'de>>(self, map: A) -> Result<StartIssue, A::Error> {
+        StartIssue::deserialize(serde::de::value::MapAccessDeserializer::new(map))
+    }
+}
+
 fn start_issue<'de, D: serde::Deserializer<'de>>(d: D) -> Result<IssueContext, D::Error> {
     let StartIssue {
         title,
@@ -562,7 +578,7 @@ fn start_issue<'de, D: serde::Deserializer<'de>>(d: D) -> Result<IssueContext, D
         labels,
         language,
         assumptions,
-    } = StartIssue::deserialize(d)?;
+    } = d.deserialize_map(StartIssueObject)?;
     Ok(IssueContext {
         title,
         summary,
