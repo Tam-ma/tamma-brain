@@ -10,7 +10,6 @@
 - Before a merge: All three reviews exist for the exact commit being merged, and none has an open serious finding. A missing, broken-off or refused review counts as not passed. All checks are green. There is no fixed number of rounds. Other rules of the repository still apply.
 - If the repository asks for a command at the start, in a new area or before finishing, and a reviewer has no shell, the responsible agent runs it. Every reviewer gets the same output, without review findings, the author's opinion or anything that is not allowed in a prompt.
 - A free model that keeps no data may read as an extra. Its findings are only hints. The responsible agent checks them separately and keeps them out of the three reviews. It never counts as one of them.
-- If a model needed for a review or for documentation is unavailable, refuses, or its limit is used up, say which model and which task are affected. Then wait, or ask the person who asked for the work. Never replace a model silently.
 
 ### Documentation
 
@@ -19,6 +18,7 @@
 ### How OpenCode is run (all tasks)
 
 - OpenCode acts without asking. Run it only in a throwaway copy or worktree of the commit, without untracked files. The copy alone is no protection: for that run, also set OpenCode's permission rules to match the rules below.
+- If a model that is needed is unavailable, refuses the task, or its limit is used up, say which model and which task are affected. Then wait, or ask the person who asked for the work. This also applies to Astra. Never replace a model silently.
 - Always start it with `--standalone`, also for helper commands such as `opencode models`, and never from the home folder.
 - Never let it push or merge. Its tools get no access to servers and no credentials. The key for the model stays outside its reach.
 - For reviews: read-only, no edits and no shell.
