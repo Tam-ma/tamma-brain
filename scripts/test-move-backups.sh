@@ -49,6 +49,23 @@ run list > "$t/out"
 grep -q "^FOLDER owner $(id -un), mode 700\$" "$t/out" || fail "list shows who can open the folder"
 grep -q "^BACKUP $a .*, owner $(id -un), mode 600\$" "$t/out" || fail "list shows who can read a backup"
 grep -q "^BACKUP $b .*, owner $(id -un), mode 644\$" "$t/out" || fail "list shows a wider mode as it is"
+# A stat that fails, for the folder or for one file, ends the list. With both kinds of stat.
+mkdir "$t/stat"
+for kind in gnu bsd; do
+  for bad in . "$b"; do
+    cat > "$t/stat/stat" <<STUB
+#!/bin/sh
+if [ "\$1" = --version ]; then [ $kind = gnu ]; exit; fi
+if [ "\$1" = -f ] && [ $kind = gnu ]; then echo "a file system"; exit 1; fi
+for last; do :; done
+if [ "\$last" = "$bad" ]; then exit 1; fi
+echo "owner x, mode 600"
+STUB
+    chmod +x "$t/stat/stat"
+    if PATH="$t/stat:$PATH" run list > "$t/out" 2>&1; then fail "list goes on without owner and mode ($kind, $bad)"; fi
+    if grep -qE "file system|^FOLDER \$|, \$" "$t/out"; then fail "list prints something else as owner and mode ($kind, $bad)"; fi
+  done
+done
 
 run encrypt "$r1" "$r2" > "$t/files"
 grep -q "^FILE $a .* yes\$" "$t/files" || fail "the recorded hash was not compared"

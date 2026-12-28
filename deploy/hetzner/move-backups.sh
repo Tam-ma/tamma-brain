@@ -3,7 +3,7 @@
 # list them, encrypt them, and remove the originals of checked encrypted copies.
 # Runs on the server (.github/workflows/move-backups.yml).
 #
-#   list                      names, sizes and dates; changes nothing
+#   list                      names, sizes, dates, owner and mode; changes nothing
 #   encrypt <recipient>...    writes <name>.age beside each original and prints
 #                             "FILE <name> <sha256> <sha256 of the .age> <recorded>"
 #   send <name>               prints <name>.age
@@ -23,7 +23,11 @@ action="${1:-}"
 die() { echo "::error::$1" >&2; exit 1; }
 sha() { sha256sum "$1" | cut -d' ' -f1; }
 reserve_kib=$((512 * 1024))   # what a move keeps free at least
-access() { stat -c 'owner %U, mode %a' "$1" 2>/dev/null || stat -f 'owner %Su, mode %Lp' "$1"; }   # Linux, macOS
+if stat --version >/dev/null 2>&1; then   # GNU; macOS has no --version
+  access() { stat -c 'owner %U, mode %a' "$1"; }
+else
+  access() { stat -f 'owner %Su, mode %Lp' "$1"; }
+fi
 bytes() { wc -c < "$1" | tr -d ' '; }
 # age's header has one "-> X25519" line per key, before the line "---".
 keys_in() { LC_ALL=C sed -n '/^---/q; /^-> X25519 /p' "$1" | wc -l | tr -d ' '; }
@@ -75,12 +79,14 @@ originals() {
 
 case "$action" in
   list)
-    echo "FOLDER $(access .)"
+    who="$(access .)" || die "the owner of the folder can't be read"
+    echo "FOLDER $who"
     other=0
     for f in *pgdump* .*pgdump*; do
       [ -e "$f" ] || [ -L "$f" ] || continue
       if plain_file "$f" && name_ok "${f%.age}"; then
-        echo "BACKUP $f $(bytes "$f") bytes, $(date -u -r "$f" +%FT%TZ), $(access "$f")"
+        who="$(access "$f")" || die "the owner of $f can't be read"
+        echo "BACKUP $f $(bytes "$f") bytes, $(date -u -r "$f" +%FT%TZ), $who"
       else
         other=$((other + 1))
       fi
