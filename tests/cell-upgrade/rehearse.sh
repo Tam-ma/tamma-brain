@@ -575,20 +575,20 @@ only_a_late_read() {
 # Says each cell_error in this output of the deploy's check, also one that is gone at the next look.
 say_late_reads() {
   sed -n 's/^::error title=Elsa cell health::/deploy check: /p' "$2"
-  echo ">>> [stores $1] a real deploy would be red here, $((SECONDS - STORES_START))s after the stores began to start again: a cell's last read of its flows met the change of its database. A clean read has to follow."
+  echo ">>> [stores $1] a real deploy would be red here, $((SECONDS - STORES_START))s after the stores began to start again: a cell's last read of its flows failed, possibly because its database was just being replaced. A clean read has to follow."
 }
-# Did the last read of every cell in these rows end after the stores began to start again? The cells run on this host and
-# have its clock. Whole seconds are compared, so a read that ended in the very second of the start doesn't count.
-read_after_the_start() {
-  jq -Rse --argjson start "$STORES_AT" --argjson cells "${#CELL_ENTRIES[@]}" '
+# Did the last read of every cell in these rows end after the stores were up again? The cells run on this host and have
+# its clock. Whole seconds are compared, so a read that ended in the very second of STORES_AT doesn't count.
+read_after_the_stores() {
+  jq -Rse --argjson since "$STORES_AT" --argjson cells "${#CELL_ENTRIES[@]}" '
     def body: if . == "-" then {} else @base64d | fromjson end;
     [split("\n")[] | select(. != "") | split("\t") | (.[5] | body | .flows) // (.[6] | body | .flow_store) | .checked_at
       | capture("^(?<s>[0-9-]{10}T[0-9:]{8})([.][0-9]+)?([+]00:00|Z)$") | .s + "Z" | fromdateiso8601]
-    | length == $cells and all(.[]; . > $start)' "$1" >/dev/null 2>&1
+    | length == $cells and all(.[]; . > $since)' "$1" >/dev/null 2>&1
 }
 # The deploy's own check of the cells, which also fails a cell whose last read of the flow store failed. That one failure
-# makes a real deploy red too; here it is said each time, and a clean read of every cell from after the start of the stores
-# has to follow. A cell can notice only after the roll that its database went, so then all four have to get healthy and stay
+# makes a real deploy red too; here it is said each time, and a clean read of every cell from after the stores were up
+# again has to follow. A cell can notice only after the roll that its database went, so then all four have to get healthy and stay
 # as they are for 30s.
 all_cells_as_before() {
   local label="$1" before="" since=0 healthy left asked status=0 out="${WORK_DIR}/cell-check.txt" deadline=$((SECONDS + 180))
@@ -610,7 +610,7 @@ all_cells_as_before() {
     left=$((deadline - SECONDS))
     if [ "$left" -le 0 ]; then
       printf '%s' "$CELL_STATES"; cat "$out"
-      echo "::error::${label}: the cells did not get healthy and stay so, each with a clean read of its flows from after the start of the stores" >&2; exit 1
+      echo "::error::${label}: the cells did not get healthy and stay so, each with a clean read of its flows from after the stores were up again" >&2; exit 1
     fi
     if [ "$healthy" -ne 0 ]; then before=""
     elif [ "$CELL_STATES" != "$before" ]; then before="$CELL_STATES"; since=$SECONDS
@@ -623,7 +623,7 @@ all_cells_as_before() {
         [ "$asked" -eq 0 ] || { echo "::error::${label}: could not ask the cells again" >&2; exit 1; }
         status=0; bash deploy/hetzner/cell-health-check.sh "${CELL_ENTRIES[@]}" < "${WORK_DIR}/cell-rows.tsv" > "$out" 2>&1 || status=$?
         if [ "$status" -eq 0 ]; then
-          if read_after_the_start "${WORK_DIR}/cell-rows.tsv" && [ "$SECONDS" -lt "$deadline" ]; then break; fi
+          if read_after_the_stores "${WORK_DIR}/cell-rows.tsv" && [ "$SECONDS" -lt "$deadline" ]; then break; fi
         elif only_a_late_read "$out" "$status"; then say_late_reads "$label" "$out"
         else cat "$out"; echo "::error::${label}: a cell is not all right after all were healthy for 30s" >&2; exit 1
         fi
@@ -641,7 +641,7 @@ all_cells_as_before() {
   if [ "$SECONDS" -ge "$deadline" ]; then
     echo "::error::${label}: the cells did not get healthy and stay so within three minutes, with the last questions" >&2; exit 1
   fi
-  echo ">>> [stores ${label}] healthy together for 30s from second $((since - STORES_START)), all with a clean read from after the start at second $((SECONDS - STORES_START)) after the stores began to start again"
+  echo ">>> [stores ${label}] healthy together for 30s from second $((since - STORES_START)), all with a clean read from after the stores were up again at second $((SECONDS - STORES_START)) after they began to start"
 }
 # Our own check before a deploy, on the real containers: it must let the deploy through with every cell. Without its
 # database a cell starts again and again and answers for a moment each time, so then it is asked up to ten times, must let
@@ -718,8 +718,9 @@ deploy_changed_stores() {
   stores_before="$(store_containers)" || { echo "::error::${label}: could not read the stores' containers" >&2; exit 1; }
   wanted="$(store_images)"
   if [ -z "$wanted" ] || [ "$(wc -l <<<"$wanted")" -ne 3 ]; then echo "::error::${label}: could not read the stores' images" >&2; exit 1; fi
-  STORES_START=$SECONDS STORES_AT="$(date +%s)"
+  STORES_START=$SECONDS
   as_deployed timeout -k 10 600 "${compose[@]}" up --pull never -d --wait --wait-timeout 60 redis elsa-desktop-db elsa-saas-db gateway >/dev/null
+  STORES_AT="$(date +%s)" # until here a cell can have read its flows from the database before
   gateway_after="$(dc ps -a -q gateway)"
   if [ -z "$gateway_before" ] || [ -z "$gateway_after" ] || [ "$gateway_after" = "$gateway_before" ]; then
     echo "::error::the gateway was not replaced together with the stores: ${label}" >&2; exit 1

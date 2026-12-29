@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Every public image of the production compose file is pinned by digest, one digest
 # per image, and the check of a move's backup uses the PostgreSQL of both databases.
-# Reads the services as Docker Compose does, with every profile. Needs no daemon.
+# Reads the services as Docker Compose does, with every profile, and the image of the check as docker gets it.
+# Needs no daemon.
 #
 #   test-image-pins.sh [<compose file> <check-move-backup.sh>]
 set -euo pipefail
@@ -25,8 +26,39 @@ services() {
     | jq -r '.services | to_entries[] | "\(.key) \(.value.image // "none")"'
 }
 
+# images_run <check-move-backup.sh>: the image of each container that the script starts, one on a line. The script runs to
+# its end here, with stand-ins for docker and age; the image has to be the last word of the command, as it is there.
+images_run() {
+  local dir rc=0
+  dir="$(mktemp -d)"
+  mkdir "$dir/bin"
+  cat > "$dir/bin/docker" <<'STUB'
+#!/usr/bin/env bash
+case "$1 $*" in
+  "run "*) printf '%s\n' "${!#}" >> "$RUN_LOG"; echo made-up ;;
+  "logs "*) echo "PostgreSQL init process complete" ;;
+  "exec "*"pg_restore -l"*) echo "1; 2 3 TABLE Elsa made-up" ;;
+  "exec "*"count(distinct"*) echo 3 ;;
+  "exec "*"select count"*) echo "1|1" ;;
+  "exec "*pg_isready* | "exec "*pg_restore* | "rm "*) ;;
+  *) echo "unexpected: docker $*" >&2; exit 2 ;;
+esac
+STUB
+  # shellcheck disable=SC2016 # the stand-in's own text
+  printf '#!/usr/bin/env bash\nout=""; while [ "$#" -gt 1 ]; do if [ "$1" = -o ]; then out="$2"; fi; shift; done\ncp "$1" "$out"\n' > "$dir/bin/age"
+  # shellcheck disable=SC2016 # the stand-in's own text
+  printf '#!/usr/bin/env bash\necho "made-up  $1"\n' > "$dir/bin/sha256sum"
+  chmod +x "$dir/bin/docker" "$dir/bin/age" "$dir/bin/sha256sum"
+  echo dump | gzip > "$dir/copy"
+  : > "$dir/run"
+  env -i PATH="$dir/bin:$PATH" TMPDIR="$dir" RUN_LOG="$dir/run" bash "$1" "$dir/copy" key made-up >"$dir/out" 2>&1 || rc=$?
+  if [ "$rc" -eq 0 ]; then cat "$dir/run"; else cat "$dir/out" >&2; fi
+  rm -rf -- "${dir:?}"
+  return "$rc"
+}
+
 check() {
-  local services lines other names service image bad=0 pg db
+  local services lines other names service image bad=0 pg run db
   # Each image stands on a line of its own, written out in full: a pinned public one, or
   # one of our own. So no other setting, and no other way to write it, can change one.
   lines="$(grep -vE '^[[:space:]]*#' "$1" | grep -iE "image[\"']?[[:space:]]*:" || true)"
@@ -43,8 +75,9 @@ check() {
   fi
   pg="$(grep -vE '^[[:space:]]*#' "$2" | grep -oE "[a-z0-9./-]*postgres[:@][^ )\"']+" || true)"
   if [ "$(grep -c . <<<"$pg")" -ne 1 ]; then echo "the check of a backup needs exactly one PostgreSQL, not: $pg"; bad=1; fi
+  run="$(images_run "$2" 2>&1)" || { echo "the check of a backup does not run to its end with stand-ins: $run"; return 1; }
   for db in elsa-desktop-db elsa-saas-db; do
-    if [ -z "$pg" ] || ! grep -qxF "$db $pg" <<<"$services"; then
+    if [ -z "$run" ] || [ "$(sort -u <<<"$run" | wc -l)" -ne 1 ] || ! grep -qxF "$db $(head -n1 <<<"$run")" <<<"$services"; then
       echo "the check of a backup uses another PostgreSQL than $db"; bad=1
     fi
   done
@@ -107,8 +140,14 @@ awk '/^c="/ { print "docker run -d docker.io/library/postgres:17-alpine" } { pri
 refused "a second PostgreSQL for the backup" "the check of a backup needs exactly one PostgreSQL"
 sed '/postgres:/s/^/# /' "$backup" > "$work/backup.sh"
 refused "only a commented-out PostgreSQL for the backup" "the check of a backup needs exactly one PostgreSQL"
+# The image is what docker is told to run, not what a comment beside it says.
+sed -E 's/ (postgres:[^ )]+)\)"$/ postgres)" # \1/' "$backup" > "$work/backup.sh"
+refused "a pinned PostgreSQL only in a comment beside the command" "the check of a backup uses another PostgreSQL"
+# shellcheck disable=SC2016 # the text as the file has it
+sed -E 's/ (postgres:[^ )]+)\)"$/ "${PG_IMAGE:-postgres}")" # \1/' "$backup" > "$work/backup.sh"
+refused "a PostgreSQL behind a setting" "the check of a backup uses another PostgreSQL"
 # A command that is commented out doesn't count.
-awk '/postgres:/ { print "  # -e POSTGRES_DB=elsa postgres:15-alpine)\"" } { print }' "$backup" > "$work/backup.sh"
+awk '/^c="/ { print "# docker run -d postgres:15-alpine" } { print }' "$backup" > "$work/backup.sh"
 if cmp -s "$backup" "$work/backup.sh" || ! check "$work/compose.yml" "$work/backup.sh" >"$work/out"; then
   echo "FAIL: a commented-out PostgreSQL counts: $(cat "$work/out")"; exit 1
 fi
