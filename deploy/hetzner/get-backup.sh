@@ -29,10 +29,10 @@ attempt() {
   for obj in elsa-desktop.pgdump.gz.age elsa-saas.pgdump.gz.age redis.rdb.gz.age; do
     rm -f "$dir/$obj"
     want="$(jq -er --arg n "$obj" '.objects[] | select(.name == $n) | .sha256' "$dir/manifest.json" 2>/dev/null || true)"
-    [[ "$want" =~ ^[0-9a-f]{64}$ ]] || { echo "::warning::the manifest has no hash for $obj"; return 1; }
-    get "$obj" || { echo "::warning::$obj could not be downloaded"; return 1; }
+    [[ "$want" =~ ^[0-9a-f]{64}$ ]] || { echo "::warning::the manifest has no hash for a file"; return 1; }
+    get "$obj" || { echo "::warning::a file could not be downloaded"; return 1; }
     [ "$(sha256sum "$dir/$obj" | cut -d' ' -f1)" = "$want" ] \
-      || { echo "::warning::$obj does not match the manifest"; return 1; }
+      || { echo "::warning::a file does not match the manifest"; return 1; }
   done
 }
 

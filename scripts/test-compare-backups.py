@@ -20,6 +20,9 @@ import io
 import json
 import os
 import re
+import shutil
+import signal
+import subprocess
 import sys
 import tempfile
 import time
@@ -431,7 +434,6 @@ class Compare(Base):
         self.assertIn("| table saas Elsa.Bookmarks | 1 | 8 | +7 |", self.report)
 
     def test_a_failure_shows_nothing(self):
-        import subprocess
         r = subprocess.run([sys.executable, "-I", str(CODE), "/madeup/x", "/madeup/y"], capture_output=True, text=True)
         self.assertEqual((r.returncode, r.stdout, r.stderr), (1, "::error::The comparison could not be made.\n", ""))
 
@@ -856,8 +858,165 @@ class Stories(Base):
 
 
 
+class Edge(unittest.TestCase):
+    """The steps of the workflow as the runner starts them, each stopped while it is at work.
+    Every program they call writes a madeup word to both outputs and then hangs."""
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.dir = Path(tmp.name)
+        self.bin = self.dir / "bin"
+        self.bin.mkdir()
+        self.work = self.dir / "compare/work"
+        for side in ("from", "to"):
+            (self.work / side / "enc").mkdir(parents=True)
+            (self.work / side / "manifest.json").write_text("{}")
+            (self.work / side / "enc/redis.rdb.gz.age").write_text("x")
+        self.program("timeout", None)
+        for name in ("wrangler", "age", "docker", "ssh"):
+            self.program(name, f"echo madeup-out 12345; echo madeup-err 12345 >&2; : > {self.dir}/started; sleep 60")
+        self.env = os.environ | {
+            "PATH": f"{self.bin}:{os.environ['PATH']}", "RUNNER_TEMP": str(self.dir), "COMPARE_DIR": str(self.dir / "compare"),
+            "FROM_DATE": "2026-01-01", "TO_DATE": "2026-01-02", "REPORT_KEY": "age1" + "q" * 58, "BUCKET": "b", "WRANGLER": "wrangler",
+            "BACKUP_AGE_PRIVATE_KEY": "x", "HETZNER_HOST": "madeup-host", "HETZNER_SSH_PRIVATE_KEY": "x", "HETZNER_SSH_HOST_KEY": "x"}
+
+    def program(self, name, script):
+        if script is None:
+            if shutil.which(name):
+                return
+            # A Mac has no timeout: as much of it as is used here.
+            script = f"exec {sys.executable} -B {Path(__file__).resolve()} timeout \"$@\""
+        path = self.bin / name
+        path.write_text(f"#!/bin/sh\n{script}\n")
+        path.chmod(0o755)
+
+    @staticmethod
+    def steps():
+        """name -> its command, as it is in the workflow."""
+        text = (ROOT / ".github/workflows/compare-backups.yml").read_text()
+        return {m[2]: m[1].replace('"$RUNNER_TEMP/compare"', '"$COMPARE_DIR"')
+                for m in re.finditer(r"^ +(?:run: )?(\S.*compare-backups\.sh (\w+))$", text, re.M)}
+
+    def stop(self, step, how, command=None, started=None):
+        """The public output of a step that is stopped at work."""
+        (self.dir / "started").unlink(missing_ok=True)
+        script = self.dir / "step.sh"
+        script.write_text(command or self.steps()[step])
+        p = subprocess.Popen(["bash", "-e", str(script)], cwd=ROOT, env=self.env, start_new_session=True,
+                             stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
+                             # Started in the background, these tests would hand on "ignore INT".
+                             preexec_fn=lambda: signal.signal(signal.SIGINT, signal.SIG_DFL))
+        try:
+            wait = time.monotonic() + 20
+            while not (started() if started else (self.dir / "started").exists()):
+                self.assertLess(time.monotonic(), wait, "it did not start")
+                time.sleep(0.05)
+            if how in ("INT", "TERM"):  # the runner signals the step's process
+                p.send_signal(getattr(signal, "SIG" + how))
+            elif how:  # a terminal, or the end of the job, signals all of them
+                os.killpg(p.pid, getattr(signal, "SIG" + how.split()[0]))
+            out, _ = p.communicate(timeout=20)
+        finally:
+            try:
+                os.killpg(p.pid, signal.SIGKILL)
+            except (ProcessLookupError, PermissionError):
+                pass
+        self.assertNotEqual(p.returncode, 0)
+        return out
+
+    def quiet(self, out, last):
+        allowed = set(re.findall(r'^  "(.+)"$', (ROOT / "deploy/hetzner/quietly.sh").read_text(), re.M))
+        lines = out.splitlines()
+        self.assertEqual(lines[-1:], [last], out)
+        self.assertLessEqual(set(lines[:-1]), allowed, out)
+        self.assertNotRegex(out, "madeup|12345|Traceback|line [0-9]|Killed|Terminated")
+        self.assertEqual([f.name for f in self.dir.glob("step.*")], ["step.sh"], "a log is left")
+
+    def test_6_a_signal(self):
+        for step in ("download", "read", "live", "clean"):
+            for how in ("INT", "TERM", "INT to all", "TERM to all"):
+                with self.subTest(f"{step} {how}"):
+                    self.quiet(self.stop(step, how), "::error::The step was stopped.")
+
+    def test_6_a_signal_while_the_report_is_made(self):
+        """The real program, waiting for a file: its traceback shows paths and lines."""
+        pipe = self.work / "from/counts"
+        os.mkfifo(pipe)
+
+        def reads():
+            try:
+                self.addCleanup(os.close, os.open(pipe, os.O_WRONLY | os.O_NONBLOCK))
+                return True
+            except OSError:
+                return False
+        for how in ("INT to all", "TERM to all", "INT"):
+            with self.subTest(how):
+                out = self.stop("report", how, started=reads)
+                pipe.unlink()  # a new one: this still has a writer
+                os.mkfifo(pipe)
+                self.quiet(out, "::error::The step was stopped.")
+
+    def test_6_the_time_limit(self):
+        for step in ("download", "read", "live", "clean"):
+            with self.subTest(step):
+                command, n = re.subn(r"quietly\.sh [0-9]+ ", "quietly.sh 0.01 ", self.steps()[step])
+                self.assertEqual(n, 1, "no time limit")
+                self.quiet(self.stop(step, None, command), "::error::The step took too long.")
+
+    def test_6_a_step_that_fails_or_not(self):
+        quietly = "deploy/hetzner/quietly.sh 1 "
+        run = lambda c: subprocess.run(["bash", "-ec", "exec " + quietly + c], cwd=ROOT, env=self.env, capture_output=True, text=True)
+        r = run("sh -c 'echo madeup; echo madeup >&2; echo Download finished.; exit 7'")
+        self.assertEqual((r.returncode, r.stdout, r.stderr), (1, "Download finished.\n::error::The step failed.\n", ""))
+        r = run("sh -c 'echo madeup; echo madeup Download finished.; echo Download finished. madeup >&2'")
+        self.assertEqual((r.returncode, r.stdout, r.stderr), (0, "", ""))
+        r = run("sh -c 'kill -SEGV $$'")
+        self.assertEqual((r.returncode, r.stdout, r.stderr), (1, "::error::The step failed.\n", ""))
+
+    def test_6_every_step_goes_through_it(self):
+        self.assertEqual(set(self.steps()), {"check", "download", "read", "live", "report", "clean"})
+        for step, command in self.steps().items():
+            self.assertRegex(command, r"^(COMPARE_DIR=\S+ )?exec deploy/hetzner/quietly\.sh [0-9]+ deploy/hetzner/compare-backups\.sh \w+$", step)
+
+    def test_6_it_knows_every_sentence(self):
+        known = (ROOT / "deploy/hetzner/quietly.sh").read_text()
+        found = 0
+        for name in ("compare-backups.sh", "get-backup.sh", "compare-backups.py"):
+            text = (ROOT / "deploy/hetzner" / name).read_text()
+            for sentence in re.findall(r'(?:echo|print\()\s*"([^"]+)"(?!>&2| >&2| >>)', text) + ["::warning::" + m for m in re.findall(r'missing "([^"]+)"', text)]:
+                if sentence in ("::warning::$1", "end"):
+                    continue
+                self.assertIn(f'\n  "{sentence}"\n', known, name)
+                self.assertNotIn("$", sentence)
+                found += 1
+        self.assertGreaterEqual(found, 28)
+
+
+def timeout(args):
+    """timeout -k <seconds> <time> <command...> for a Mac: its own group, TERM, then KILL."""
+    unit = {"m": 60}.get(args[2][-1], 1)
+    p = subprocess.Popen(args[3:], start_new_session=True)
+    stopped = []
+    for s in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
+        signal.signal(s, lambda *_: stopped.append(1))
+    end = time.monotonic() + float(args[2].rstrip("ms")) * unit
+    while p.poll() is None and not stopped and time.monotonic() < end:
+        time.sleep(0.02)
+    if p.poll() is not None:
+        return p.returncode
+    os.killpg(p.pid, signal.SIGTERM)
+    try:
+        p.wait(float(args[1]))
+    except subprocess.TimeoutExpired:
+        os.killpg(p.pid, signal.SIGKILL)
+    return 143 if stopped else 124
+
+
 if __name__ == "__main__":
     args = sys.argv[1:]
+    if args and args[0] == "timeout":
+        sys.exit(timeout(args[1:]) % 256)
     if not args or args[0][0].isupper():
         unittest.main()
     data = scenario(args[-1] == "explained")

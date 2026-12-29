@@ -6,7 +6,8 @@ name: Compare two backups
 #
 # The log says only which steps finished. Answers and counts are in the artifact, encrypted
 # with age to the public key given as report_key; it is kept for one day.
-# See deploy/hetzner/compare-backups.sh.
+# See deploy/hetzner/compare-backups.sh. quietly.sh keeps everything else out of the log;
+# "exec" puts it in the place of the step's shell, so a signal gets to it.
 
 on:
   workflow_dispatch:
@@ -52,7 +53,7 @@ jobs:
           set -euo pipefail
           echo "COMPARE_DIR=$RUNNER_TEMP/compare" >> "$GITHUB_ENV"
           sudo apt-get update -qq >/dev/null && sudo apt-get install -y -qq age >/dev/null
-          COMPARE_DIR="$RUNNER_TEMP/compare" deploy/hetzner/compare-backups.sh check
+          COMPARE_DIR="$RUNNER_TEMP/compare" exec deploy/hetzner/quietly.sh 1 deploy/hetzner/compare-backups.sh check
 
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
@@ -62,12 +63,12 @@ jobs:
         env:
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
           CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
-        run: deploy/hetzner/compare-backups.sh download
+        run: exec deploy/hetzner/quietly.sh 10 deploy/hetzner/compare-backups.sh download
 
       - name: Restore and read both backups
         env:
           BACKUP_AGE_PRIVATE_KEY: ${{ secrets.BACKUP_AGE_PRIVATE_KEY }}
-        run: deploy/hetzner/compare-backups.sh read
+        run: exec deploy/hetzner/quietly.sh 20 deploy/hetzner/compare-backups.sh read
 
       - name: Count the live stores
         env:
@@ -76,14 +77,14 @@ jobs:
           HETZNER_SSH_PORT: ${{ secrets.HETZNER_SSH_PORT }}
           HETZNER_SSH_PRIVATE_KEY: ${{ secrets.HETZNER_SSH_PRIVATE_KEY }}
           HETZNER_SSH_HOST_KEY: ${{ secrets.HETZNER_SSH_HOST_KEY }}
-        run: deploy/hetzner/compare-backups.sh live
+        run: exec deploy/hetzner/quietly.sh 5 deploy/hetzner/compare-backups.sh live
 
       - name: Compare
-        run: deploy/hetzner/compare-backups.sh report
+        run: exec deploy/hetzner/quietly.sh 3 deploy/hetzner/compare-backups.sh report
 
       - name: Remove everything but the encrypted report
         if: always()
-        run: COMPARE_DIR="$RUNNER_TEMP/compare" deploy/hetzner/compare-backups.sh clean
+        run: COMPARE_DIR="$RUNNER_TEMP/compare" exec deploy/hetzner/quietly.sh 3 deploy/hetzner/compare-backups.sh clean
 
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
