@@ -237,6 +237,8 @@ jobs:
           sudo apt-get update -qq >/dev/null && sudo apt-get install -y -qq age >/dev/null
           scripts/test-move-backups.sh --postgres
           scripts/test-backup-keys.sh
+      - name: Backup names, and what counts as the nightly backup
+        run: scripts/test-backup-names.sh
 
   pool-move-script:
     name: Whole-pool cell move script

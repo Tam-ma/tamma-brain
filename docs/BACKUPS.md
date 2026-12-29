@@ -32,8 +32,19 @@ replay seat erasures made after the backup (step 5 of "Restoring production").
   file that is too small, or a server clock more than 10 minutes off the runner's
   fails the run.
 - **Where:** R2 bucket `tamma-backups` on the Tamma Cloudflare account, EU
-  jurisdiction, at `brain/<YYYY-MM-DD>/<object>`. A bucket lifecycle rule deletes
+  jurisdiction, at `brain/<name>/<object>`. A bucket lifecycle rule deletes
   objects after **30 days**.
+- **Names:** both are the UTC time the dumps started.
+  - `<YYYY-MM-DD>`: the nightly run.
+  - `<YYYY-MM-DDTHHMMZ>`, for example `2026-12-29T0230Z`: every other run (by hand,
+    after a merge that changes the workflow, or a re-run of a nightly run).
+
+  A run never writes to a name that already has a manifest, or when it can't tell:
+  it fails before the upload. Then start a new one by hand. Each run ends with the
+  name of its set, in the log and in the summary.
+- **`.github/workflows/backup-watch.yml`** opens an issue when the nightly backup
+  failed or is missing. Only the nightly run itself counts, not a run by hand or a
+  re-run, so the issue closes after the next good night.
 - **Keys:** a backup opens with either of two age private keys:
   - the nightly key, GitHub secret `BACKUP_AGE_PRIVATE_KEY` (tamma-brain,
     environment `production`), which the restore test uses;
@@ -46,9 +57,10 @@ replay seat erasures made after the backup (step 5 of "Restoring production").
   private key on the server. The nightly run checks that each file has as many keys
   as there should be.
 - **`.github/workflows/backup-restore-test.yml`** runs weekly (Sunday 04:00 UTC),
-  and can also be run by hand with an optional `date`. It downloads the newest
-  backup, decrypts it, and restores it into throwaway Postgres and Redis
-  containers on the runner, with no network route out. It then checks that:
+  and can also be run by hand with the name of any set as `date`. Without one it
+  takes the newest nightly set of the last 4 days. It downloads the set, decrypts
+  it, and restores it into throwaway Postgres and Redis containers on the runner,
+  with no network route out. It then checks that:
   - the Elsa tables exist;
   - Redis loaded the RDB;
   - an erased seat stays erased: it seeds two synthetic seats into the restored
@@ -100,8 +112,8 @@ stop while a move is unfinished. The private key is never on the server.
 
 ## Restoring production
 
-Pick the backup date first. A restore brings back data **up to 30 days old**,
-so see "After a restore" below. **Do not let the gateway take traffic until step
+Pick the backup first, by its name (see "Names"). A restore brings back data **up
+to 30 days old**, so see "After a restore" below. **Do not let the gateway take traffic until step
 5 (replay seat erasures) has succeeded.** The privacy policy promises that every
 account deletion made since the backup is repeated before the service is used
 again.
@@ -111,10 +123,10 @@ again.
    files must open before you stop anything in step 2.
    ```sh
    for o in elsa-desktop.pgdump elsa-saas.pgdump redis.rdb; do
-     wrangler r2 object get "tamma-backups/brain/<date>/$o.gz.age" --file "$o.gz.age" --jurisdiction eu --remote
+     wrangler r2 object get "tamma-backups/brain/<name>/$o.gz.age" --file "$o.gz.age" --jurisdiction eu --remote
      age -d -i <key-file> "$o.gz.age" | gunzip > "$o"
    done
-   wrangler r2 object get "tamma-backups/brain/<date>/manifest.json" --file manifest.json --jurisdiction eu --remote
+   wrangler r2 object get "tamma-backups/brain/<name>/manifest.json" --file manifest.json --jurisdiction eu --remote
    jq .taken_at_ms manifest.json   # the backup time for step 5
    ```
    A backup made for the nightly key only (see "Keys") doesn't open with the recovery

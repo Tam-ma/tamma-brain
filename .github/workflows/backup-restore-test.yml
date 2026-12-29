@@ -12,7 +12,7 @@ on:
   workflow_dispatch:
     inputs:
       date:
-        description: "Backup date (YYYY-MM-DD). Empty: the newest of the last 4 days."
+        description: "Name of the backup (YYYY-MM-DD or YYYY-MM-DDTHHMMZ). Empty: the newest nightly one of the last 4 days."
         required: false
         default: ""
 
@@ -53,9 +53,10 @@ jobs:
               </dev/null >"$RUNNER_TEMP/get.log" 2>&1 || { tail -3 "$RUNNER_TEMP/get.log"; return 1; }
           }
           if [ -n "$INPUT_DATE" ]; then
-            [[ "$INPUT_DATE" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}$ ]] || { echo "::error::date must be YYYY-MM-DD"; exit 1; }
+            deploy/hetzner/backup-name.sh check "$INPUT_DATE"
             days=("$INPUT_DATE")
           else
+            # Only nightly backups have a name without a time.
             days=(); for i in 0 1 2 3; do days+=("$(date -u -d "-$i day" +%F)"); done
           fi
           day=""
@@ -67,7 +68,7 @@ jobs:
             if get "$d" manifest.json && taken="$(jq -er '.taken_at_ms' enc/manifest.json 2>/dev/null)" && [[ "$taken" =~ ^[0-9]{13}$ ]]; then
               day="$d"
               has_manifest=1
-            elif get "$d" elsa-desktop.pgdump.gz.age; then
+            elif [[ "$d" != *T* ]] && get "$d" elsa-desktop.pgdump.gz.age; then
               echo "::warning::brain/$d has no manifest.json; using midnight UTC"
               taken=$(( $(date -u -d "$d" +%s) * 1000 ))
               day="$d"

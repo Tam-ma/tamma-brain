@@ -11,15 +11,17 @@ name: Backup Hetzner stores
 # dumps started, and each object's size and hash). After a restore, every seat
 # erasure logged since that time is replayed (docs/BACKUPS.md).
 #
+# The nightly run writes to brain/<YYYY-MM-DD>/, every other run to
+# brain/<YYYY-MM-DDTHHMMZ>/, and none to a name that already has a manifest
+# (deploy/hetzner/backup-name.sh).
+#
 # Restore: docs/BACKUPS.md. Weekly restore test: backup-restore-test.yml.
 
 on:
   schedule:
     - cron: "30 2 * * *"
   # A change to this workflow runs it once right after it merges, so a
-  # broken step shows up at once (and Backup watch opens an issue). Skipped
-  # when today's backup already succeeded: a second run would write over a
-  # good set under the same date.
+  # broken step shows up at once.
   push:
     branches: [main]
     paths: [".github/workflows/backup.yml"]
@@ -39,38 +41,9 @@ env:
   WRANGLER: npx --yes wrangler@4.169.1
 
 jobs:
-  gate:
-    name: Run now?
-    if: github.ref == 'refs/heads/main'
-    runs-on: ubuntu-latest
-    permissions:
-      actions: read
-    outputs:
-      run: ${{ steps.gate.outputs.run }}
-    steps:
-      - id: gate
-        env:
-          GH_TOKEN: ${{ github.token }}
-          GH_REPO: ${{ github.repository }}
-          EVENT: ${{ github.event_name }}
-        run: |
-          set -euo pipefail
-          run=true
-          if [ "$EVENT" = "push" ]; then
-            today="$(date -u +%F)"
-            done_today="$(gh run list --workflow backup.yml --branch main --status success --limit 10 \
-              --json createdAt -q "[.[] | select(.createdAt | startswith(\"$today\"))] | length")"
-            if [ "$done_today" -gt 0 ]; then
-              echo "::notice::Today's backup already succeeded; the change runs tonight."
-              run=false
-            fi
-          fi
-          echo "run=$run" >> "$GITHUB_OUTPUT"
-
   backup:
     name: Dump, encrypt, upload
-    needs: gate
-    if: needs.gate.outputs.run == 'true'
+    if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     environment: production
     # 190m bounded deploy.lock wait (above upgrade-cell-pool.sh 184m deadline + reserve) + 40m dump/upload.
@@ -166,14 +139,17 @@ jobs:
           CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
         run: |
           set -euo pipefail
-          day=$(date -u +%F)
+          # The runner sets the event and the attempt. Runs of this workflow never
+          # overlap (concurrency), so a free name stays free until the upload ends.
+          set_name=$(deploy/hetzner/backup-name.sh name "$GITHUB_EVENT_NAME" "$GITHUB_RUN_ATTEMPT" "$TAKEN_AT_MS")
+          deploy/hetzner/backup-name.sh free "$set_name"
           {
-            echo "### Backups for $day (r2://$BUCKET/brain/$day/, EU)"
+            echo "### Backups for $set_name (r2://$BUCKET/brain/$set_name/, EU)"
             echo "| object | bytes | sha256 |"
             echo "|---|---|---|"
           } >> "$GITHUB_STEP_SUMMARY"
           for f in out/*.age; do
-            name=$(basename "$f"); key="$BUCKET/brain/$day/$name"
+            name=$(basename "$f"); key="$BUCKET/brain/$set_name/$name"
             $WRANGLER r2 object put "$key" --file "$f" --content-type application/octet-stream \
               --jurisdiction eu --remote </dev/null
             $WRANGLER r2 object get "$key" --file "$RUNNER_TEMP/check.age" --jurisdiction eu --remote </dev/null >/dev/null
@@ -188,12 +164,15 @@ jobs:
               taken_at: ($ms / 1000 | floor | todate),
               objects: [$ARGS.positional as $a | range(0; $a | length; 3) | $a[.:. + 3] | {name: .[0], bytes: (.[1] | tonumber), sha256: .[2]}]
             }' --args $(grep '\.age ' manifest.txt) > out/manifest.json
-          key="$BUCKET/brain/$day/manifest.json"
+          key="$BUCKET/brain/$set_name/manifest.json"
           $WRANGLER r2 object put "$key" --file out/manifest.json --content-type application/json \
             --jurisdiction eu --remote </dev/null
           $WRANGLER r2 object get "$key" --file "$RUNNER_TEMP/check.json" --jurisdiction eu --remote </dev/null >/dev/null
           cmp -s out/manifest.json "$RUNNER_TEMP/check.json" || { echo "::error::$key read back differs"; exit 1; }
           echo "Taken at $(jq -r .taken_at out/manifest.json) (taken_at_ms $TAKEN_AT_MS)." >> "$GITHUB_STEP_SUMMARY"
+          # The name to give to the restore test.
+          { echo; echo "Backup set: \`$set_name\`"; } >> "$GITHUB_STEP_SUMMARY"
+          echo "::notice::Backup set: $set_name"
 
       - name: Remove the server's temporary copies
         if: always() && env.REMOTE_DIR != ''

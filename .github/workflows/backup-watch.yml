@@ -3,7 +3,9 @@ name: Backup watch
 # Opens an issue when the nightly backup or the weekly restore test failed,
 # or has not succeeded for too long, and closes it once a later run
 # succeeds. Runs after each of them, and on its own every morning so a
-# backup that never started is noticed too. Reads run results only.
+# backup that never started is noticed too. Reads run results only. For the
+# backup only the nightly run's first attempt counts: a backup made by hand,
+# by a merge or by a re-run says nothing about the nightly one.
 
 on:
   workflow_run:
@@ -36,12 +38,23 @@ jobs:
           set -euo pipefail
           now=$(date -u +%s)
 
-          # check <workflow file> <max hours since a success> <issue title>
+          # check <workflow file> <max hours since a success> <issue title> [nightly]
           check() {
-            local file="$1" max_hours="$2" title="$3"
-            local runs last_ok last last_conclusion last_url age_h problem="" key=""
-            runs="$(gh run list --workflow "$file" --branch main --limit 20 \
-              --json conclusion,status,createdAt,url)"
+            local file="$1" max_hours="$2" title="$3" nightly="${4:-}"
+            local runs id first waiting=0 last_ok last last_conclusion last_url age_h problem="" key=""
+            runs="$(gh run list --workflow "$file" --branch main ${nightly:+--event schedule} --limit 20 \
+              --json attempt,conclusion,createdAt,databaseId,status,url)"
+            if [ -n "$nightly" ]; then
+              for id in $(jq -r '.[] | select(.attempt > 1) | .databaseId' <<<"$runs"); do
+                first="$(gh api "repos/$GH_REPO/actions/runs/$id/attempts/1" --jq .conclusion)"
+                runs="$(jq -c --argjson id "$id" --arg c "$first" \
+                  'map(if .databaseId == $id then .status = "completed" | .conclusion = $c else . end)' <<<"$runs")"
+              done
+              # A recent nightly run that is not done yet is late, not missing.
+              # The watch runs again when it ends.
+              waiting="$(jq --argjson from $((now - max_hours * 3600)) \
+                '[.[] | select(.status != "completed" and (.createdAt | fromdate) >= $from)] | length' <<<"$runs")"
+            fi
             last_ok="$(jq -r '[.[] | select(.conclusion == "success")][0].createdAt // empty' <<<"$runs")"
             last="$(jq -c '[.[] | select(.status == "completed")][0] // {}' <<<"$runs")"
             last_conclusion="$(jq -r '.conclusion // empty' <<<"$last")"
@@ -54,7 +67,7 @@ jobs:
               if [ "$last_conclusion" != "success" ]; then
                 problem="The last run ended \`$last_conclusion\`: $last_url (last success ${age_h}h ago)."
                 key="$last_url"
-              elif [ "$age_h" -gt "$max_hours" ]; then
+              elif [ "$age_h" -gt "$max_hours" ] && [ "$waiting" = 0 ]; then
                 key="as of $(date -u +%F)"
                 problem="No success for ${age_h}h (expected within ${max_hours}h), $key."
               fi
@@ -72,7 +85,7 @@ jobs:
               if [ -z "$open" ]; then
                 gh issue create --title "$title" --body "$problem
 
-          Opened by the Backup watch workflow; it closes this issue once a later run succeeds. Restore steps: docs/BACKUPS.md."
+          Opened by the Backup watch workflow; it closes this issue once a later ${nightly:+nightly }run succeeds. Restore steps: docs/BACKUPS.md."
               else
                 # One comment per failing run (or day without one), not per watch run.
                 if ! gh issue view "$open" --json body,comments -q '.body, .comments[].body' | grep -qF "$key"; then
@@ -87,6 +100,6 @@ jobs:
           }
 
           # Nightly at 02:30 UTC: a day and a few hours of slack.
-          check backup.yml 27 "Nightly backup is failing"
+          check backup.yml 27 "Nightly backup is failing" nightly
           # Weekly on Sunday: a week and a day.
           check backup-restore-test.yml 192 "Backup restore test is failing"
