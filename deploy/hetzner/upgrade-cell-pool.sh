@@ -617,7 +617,7 @@ go_back() {
   if [ -n "$STUDIO_STOPPED" ]; then
     IFS=',' read -r -a studio_svcs <<<"$STUDIO_STOPPED"
     run_bounded --keep-lock "$CMD_TIMEOUT" "${DC[@]}" start "${studio_svcs[@]}" </dev/null >>"$DETAIL_LOG" 2>&1 \
-      || echo "::warning title=Studio not started::This move stopped the Studio of ${POOL} and could not start it again; the next normal deploy starts it." >&2 || true
+      || echo "::warning title=Studio not started::This move stopped the Studio of ${POOL} and could not start it again, and no deploy does. Start it on the host: docker compose -f docker-compose.cells.yml --profile studio --profile studio-tunnel start ${studio_svcs[*]}" >&2 || true
   fi
   rm -f "$MOVE_FILE"
 }
@@ -2428,9 +2428,11 @@ if [ "$PHASE" != "reopening" ]; then
       || fail_stop "write_move_file" "Could not write pre-move loaded flow snapshot."
   fi
   # The optional Studio services that will be stopped with the cells: going back starts them again.
+  studio_out="$(run_bounded "$CMD_TIMEOUT" docker ps --filter "label=com.docker.compose.project=${COMPOSE_PROJECT:-tamma-cells}" --filter "name=studio-${POOL}" --format '{{.Label "com.docker.compose.service"}}' 2>>"$DETAIL_LOG")" \
+    || fail_preflight "preflight_studio" "Could not list the running Studio services of ${POOL}; no cell was touched by this attempt."
   while IFS= read -r svc; do
     if [[ "$svc" =~ ^(cloudflared-)?studio-${POOL}$ ]]; then STUDIO_STOPPED="$(add_prior_id "$STUDIO_STOPPED" "$svc")"; fi
-  done < <(run_bounded "$CMD_TIMEOUT" docker ps --filter "name=studio-${POOL}" --format '{{.Label "com.docker.compose.service"}}' 2>>"$DETAIL_LOG" || true)
+  done <<<"$studio_out"
   write_move_file
   echo ">>> [${POOL}] Move ID: ${MOVE_ID}"
 
@@ -2453,7 +2455,8 @@ if [ "$PHASE" != "reopening" ]; then
   wait "$stop_pid" || { stop_pid=""; fail_stop "stop_cells" "Failed stopping ${POOL} cells."; }
   stop_pid=""
   if [ -n "$STUDIO_STOPPED" ]; then
-    run_bounded --keep-lock "$STOP_LIMIT" "${DC[@]}" stop -t 30 "studio-${POOL}" "cloudflared-studio-${POOL}" >>"$DETAIL_LOG" 2>&1 || true
+    IFS=',' read -r -a studio_svcs <<<"$STUDIO_STOPPED"
+    run_bounded --keep-lock "$STOP_LIMIT" "${DC[@]}" stop -t 30 "${studio_svcs[@]}" >>"$DETAIL_LOG" 2>&1 || true
   fi
   assert_pool_stopped
   STOP_STARTED=0

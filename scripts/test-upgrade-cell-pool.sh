@@ -576,7 +576,10 @@ id_for_ref() {
 }
 cmd="${1:-}"; shift || true
 case "$cmd" in
-  ps) printf '%s\n' "${STUB_STUDIO:-}"; exit 0 ;;
+  ps)
+    printf '%s\n' "${STUB_STUDIO:-}"
+    if [[ "$*" != *"label=com.docker.compose.project=tamma-cells "* ]]; then printf '%s\n' "${STUB_STUDIO_ELSEWHERE:-}"; fi
+    exit "${STUB_STUDIO_RC:-0}" ;;
   pull)
     printf 'docker_pull %s\n' "$*" >> "$STUB_LOG"
     if [ "${STUB_REGISTRY_DOWN:-0}" = "1" ]; then echo "registry unreachable" >&2; exit 1; fi
@@ -915,6 +918,7 @@ print(json.dumps({"schema": "tamma.signed-flow-index.v1", "payload": b64, "signa
           fi
         done
         exit 0 ;;
+      start) exit "${STUB_STUDIO_START_RC:-0}" ;;
       config)
         printf 'config_image %s\n' "${TAMMA_ELSA_DESKTOP_IMAGE:-none}" >> "$STUB_LOG"
         if [ "${STUB_CONFIG_LATE_FAILS:-0}" = "1" ] && [ -f "$STUB_DIR/state/move-desktop.env" ]; then exit 1; fi
@@ -4854,6 +4858,21 @@ e["payload"] = base64.urlsafe_b64encode(json.dumps(d).encode()).decode().rstrip(
     rc=0; out="$(o_u op-o-st upgrade TARGET_IMAGE="$F_NEW" STUB_STUDIO=studio-desktop STUB_UNCLEAN=1 2>&1)" || rc=$?
     went_back "O7 (Studio)" "$out" "ghcr.io/tam-ma/tamma-elsa:sha-7b9904a"
     grep -q '^compose start studio-desktop$' "$stub/u/log" || fail "O7: the Studio this move stopped was not started again: $(grep '^compose ' "$stub/u/log")"
+    grep -q '^compose stop -t 30 studio-desktop$' "$stub/u/log" || fail "O7: more was stopped than what was running: $(grep '^compose ' "$stub/u/log")"
+    # It can't be started: the log has the command for it.
+    f_reset
+    rc=0; out="$(o_u op-o-st5 upgrade TARGET_IMAGE="$F_NEW" STUB_STUDIO=studio-desktop STUB_STUDIO_START_RC=1 STUB_UNCLEAN=1 2>&1)" || rc=$?
+    went_back "O7 (Studio does not start)" "$out" "ghcr.io/tam-ma/tamma-elsa:sha-7b9904a"
+    grep -q 'title=Studio not started::.*docker compose -f docker-compose.cells.yml --profile studio --profile studio-tunnel start studio-desktop$' <<<"$out" || fail "O7: no command to start the Studio by hand: $out"
+    # A list that broke off is no list, and another project's Studio is not this pool's.
+    f_reset
+    rc=0; out="$(o_u op-o-st6 upgrade TARGET_IMAGE="$F_NEW" STUB_STUDIO=studio-desktop STUB_STUDIO_RC=1 2>&1)" || rc=$?
+    if [ "$rc" -eq 0 ] || ! grep -q "(preflight_studio)" <<<"$out" || grep -qE '/offline|^compose (stop|up) ' "$stub/u/log" || [ -f "$stub/u/state/move-desktop.env" ]; then
+      fail "O7: an incomplete list of Studio services did not end the move with nothing changed: $out"
+    fi
+    f_reset
+    rc=0; out="$(o_u op-o-st7 upgrade TARGET_IMAGE="$F_NEW" STUB_STUDIO_ELSEWHERE=studio-desktop STUB_UNCLEAN=1 2>&1)" || rc=$?
+    if grep -qE '^compose (stop|start) .*studio-' "$stub/u/log"; then fail "O7: the Studio of another project was taken for this pool's"; fi
     # Also by a later attempt, which finds it stopped.
     f_reset
     rc=0; o_u op-o-st2 upgrade TARGET_IMAGE="$F_NEW" STUB_STUDIO=$'studio-desktop\ncloudflared-studio-desktop' STUB_UNCLEAN=1 STUB_GOBACK_UP_FAILS=1 >/dev/null 2>&1 || rc=$?
