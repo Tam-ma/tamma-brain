@@ -58,6 +58,7 @@ x-tamma-gateway-capabilities: refusal_tool_hash,requirements_settled_by,open_run
 | `open_runs` | the calls `/v1/workflows/open` and `/v1/workflows/open/cancel` (see "Every open run") |
 | `continue_run` | the call `/v1/workflows/continue` (see "Going on after a lost answer") |
 | `approval_changes` | `changed` on the receipt of a step with `rework` (see "Change something first") |
+| `blocks_v1` | the calls `/v1/runs/*`, and `blocks_v1` with `computer` on `/v1/workflows/active` (see "Runs of `blocks.v1`"). Listed only where they are switched on; in production they are off |
 
 **If a receipt is refused all the same.** The gateway can change between two requests. When a
 receipt with `tool_sha256` gets `400` with `code: "bad_request"` and a `message` that contains
@@ -263,6 +264,41 @@ All are `POST` with a JSON body.
   `policy_violation`, `wait_expired` or `cancelled`.
 - `spawn_sub_workflows`.
 - `await_human`, with body `{wait_id, step_seq, stage_id, kind: question|plan_decision|action_approval|escalation, reason_code?, question, options:[{id, label, orchestrator?: true, approves?: true, action_key?}], purpose?: approval|technical_stop|question, questions?:[{id?, text, options:[string]}], action_key?, assumptions?, expires_at_ms}`. `assumptions` (Elsa engine 20) sits on the wait, never inside a question object. An option with `orchestrator: true` (Elsa engine 15) may be picked automatically with `answered_by: auto`; one without it is the person's, and the cell refuses an `auto` answer to it with `400 approval_requires_user`. An option with `approves: true` (Tamma #892) approves what the wait asks about when it is picked; one without it is not an approval, whatever its id. A cell from before the field never sends it. A missing `approves` alone is no reason to refuse a later step: the run may go on after a refusal. An option's `action_key` is the action of Desktop's matrix that picking it stands for, such as `git.push` on "Approve push" and `git.merge.local` on "Skip push and merge locally"; it can differ from the wait's own `action_key`. `purpose` says what the wait is for, beside its `kind`. It never lowers what an option's key requires: a `technical_stop` can offer to accept something, and that option is judged by its own key; one that accepts something and has no key is the person's. Without either of the two, or with a value Desktop does not know, the person answers. An older cell and Lite send neither. Lite sends `approves` on `approve` of an action approval and of a `review_approval_unknown` wait, and on nothing else. Lite's waits never flag `orchestrator`. On Lite, an explicit `answered_by: auto` answer is judged by what it does: it may not approve, decline, fall back, end a run, or reset or go past a limit the run has spent. It may not pick `abort` on any wait, nor answer an action approval (`kind: action_approval`) either way (`approve` or `deny`), nor pick `use_fallback`, nor a review escalation's `approve` (`reason_code: review_approval_unknown`). Nor may it pick `retry` on a `retries_exhausted` wait (it resets the retry count) or a `loop_budget_exhausted` one (it lowers the loop count), `repair` on a `done_checks_failed` wait or `reverify` on a `change_unverified` one (each a round past `max_loops`). Lite refuses each with the same `400` (`{"code": "bad_request", "message": "bad request: approval_requires_user"}`), leaving the run at the wait. This is a safety floor for every Lite run and pack, whatever the engine. Nor may it send the run round past `max_loops` or try a stage again past `max_retries`. Lite reads the choice's route as it would take it, through a retry's `on_exhausted` fallback and a fan-out's `on_depth_limit`. Once the run has used the loops its flow allows, any choice whose route goes back to the same or an earlier stage is refused the same way, whatever its id. That covers a review escalation's `request_changes`, and a question's `answer`, `skip` or `needs-human` where the flow sends them back. A choice whose route tries the stage again (such as `request_changes` on a review whose `on_fail` is `retry`) adds to the stage's retry count, and once that count has reached `max_retries` it is refused too. Nor may `auto` end the run by a choice's route, as it may not `abort`: a route that halts, or an escalation that ends the run (on Lite an answer's escalation is always a new wait, which `auto` may give). Nor may it finish the work with known open findings: a route to `complete` from a `review_approval_unknown`, `done_checks_failed` or `change_unverified` wait. A route to `complete` from any other wait stays automatic. `auto` may pick any other option of any wait: `retry` and `resume` on a wait not raised because a limit is spent (such as `blocked`), and, within those budgets, a review escalation's `request_changes` and a question's `answer`, `skip` or `needs-human`. A refused answer changes nothing: no decision is recorded, no count moves, and the run stays at the wait. The same answers with `answered_by: user`, or with `answered_by` left out, are taken, as the cells take them. An automatic `retry` or `resume` at a `blocked`, `review_approval_unknown` or other escalation adds to the stage's retry count, as a failed attempt does, and gets an attempt only while the count is below the stage's `max_retries`. Otherwise Lite answers with the person's `retries_exhausted` wait instead of the attempt (on a deliver stage with a fallback it also offers `use_fallback`). The run waits there and does not end. The count can already be past `max_retries` when a stage with no non-terminal fallback has retried failed attempts, and then `auto` gets no attempt at all. A failure after `auto` spent the budget follows the stage's `on_exhausted`: its `goto` fallback if it has one, else the same wait. An automatic attempt counts like any other: the brief's attempt number goes up and `orc_decide` moves the model one tier up. A fan-out stage allows no retries, so an automatic `retry` there always goes to the person. The same answer from a person (`answered_by: user`, or left out) gives a fresh attempt and resets the count.
+
+## Runs of `blocks.v1`
+
+In this form a run stays on the client's computer; the server knows a run's flow and version,
+the open block with its number, and a few plain values. It is switched off
+(`TAMMA_BRAIN_BLOCKS_V1`) unless `blocks_v1` is in the gateway's capabilities. Full Brain,
+Tamma Desktop only.
+
+| Path | Body |
+|---|---|
+| `/v1/runs/start` | `{run_id, computer, flow, inputs}` |
+| `/v1/runs/report` | `{run_id, computer, flow, version, block, number, result, state}` |
+| `/v1/runs/where`, `/v1/runs/end` | `{run_id}` |
+| `/v1/runs/copy` | `{flow}`; answers `409 not_built_yet` for now |
+
+- Every field is needed, once, and no other is taken. The ids are UUIDs in small letters.
+- A refusal of the message is its status and `{"code": "…"}`, nothing else. What is refused for
+  every call (`401`, `426`, `429`, `503`) has the usual error body.
+- **`503`, `408` or no answer: send the same message again.** It isn't known whether it was
+  done. A repeated message never moves a run twice.
+- **`500` with `{}`:** the server can't read what it keeps of the run, and guesses nothing. If
+  `where` says so again and again, the run can only be ended: `end` still works.
+- `end` answers `{run_id, ended}`, nothing else.
+- `where` and `end` also answer after the subscription has ended; `start` and `report` then get
+  `403` with `ENTITLEMENT.TAMMA_AI_REQUIRED`.
+- While it is switched off, `start` of a run that isn't there gets `404 no_block_version`;
+  a run that is there still answers every message.
+- **The list of flows.** With `blocks_v1` in the request's `x-tamma-client-capabilities`, an
+  entry of `/v1/workflows/catalog` whose flow has a version in this form also has `flow`,
+  `version`, `form_version` and `piece`, and `available` says whether that version can start. A
+  flow with only this form has no `workflow_version`. `withdrawn_versions` lists every
+  withdrawn version. Without the name in the header the list is as before.
+- **The open runs.** `/v1/workflows/active` with `{"blocks_v1": true, "computer": "…"}`, both or
+  neither, adds `blocks_v1_runs`: `{run_id, flow, version, block, on_this_computer}`, or
+  `{run_id}` alone for one that can't be read whole. `more` stands for both lists.
 
 ## Pause and resume (protocol v2)
 
