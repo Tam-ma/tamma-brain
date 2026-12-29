@@ -1237,6 +1237,7 @@ if [ "$REHEARSAL_PART" = "by_hand" ]; then
 #    run on a pool whose move was killed. What is different from a server: the folders, the gateway's port, the project
 #    and the two extra Compose files; ssh and scp are the stand-ins from above, so no real connection is part of this.
 publish_flow_list 6
+python3 tests/cell-upgrade/driver.py register-devices "$GATEWAY_URL" "$KEY_DIR"
 python3 tests/cell-upgrade/driver.py start-waiting "$GATEWAY_URL" "$KEY_DIR"
 [ -n "$(open_run_ids)" ] || { echo "::error::no open run to look after" >&2; exit 1; }
 echo "TAMMA_BRAIN_IMAGE=ubuntu:24.04" >> "${WORK_DIR}/.env"  # what tests/cell-upgrade/compose.yml runs the gateway on
@@ -1290,7 +1291,11 @@ assert_by_hand_done() {
 move_file="${STATE_DIR}/move-desktop.env"
 kept="${WORK_DIR}/move-file.kept"
 
-pool_as_it_is "$before" same_containers
+#    The run has just started: what its cell still writes down has to be there before this is compared with later.
+for _ in $(seq 1 15); do
+  pool_as_it_is "$before" same_containers; sleep 2; pool_as_it_is "$now" same_containers
+  if cmp -s "$before" "$now"; then break; fi
+done
 kill_pg_at "after_stop" "rehearsal-by-hand-closed" upgrade "$NEW_TAG"
 #    The same move file, but saying that reopening had begun: the steps stop where they first look, and change nothing.
 #    Going on all the same stops, too, before the gateway is touched.
