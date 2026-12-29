@@ -625,6 +625,9 @@ all_cells_as_before() {
   if ! read_cells "$label" || [ "$CELL_STATES" != "$before" ]; then
     echo "::error::${label}: a cell started again during the last check" >&2; exit 1
   fi
+  if [ "$SECONDS" -ge "$deadline" ]; then
+    echo "::error::${label}: the cells did not get healthy and stay so within three minutes, with the last questions" >&2; exit 1
+  fi
   echo ">>> [stores ${label}] healthy together for 30s from second $((since - STORES_START)), all with a clean read from after the start at second $((SECONDS - STORES_START)) after the stores began to start again"
 }
 # Our own check before a deploy, on the real containers: it must let the deploy through with every cell. Without its

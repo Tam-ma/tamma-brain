@@ -20,8 +20,10 @@
 #   must be healthy. If a cell cannot be made healthy, remaining cells stay
 #   running and this exits non-zero with a clear error.
 # - When a pool's database started after its cells (the deploy has just replaced it), those cells
-#   end some seconds later and Docker starts them again. Waits for that before it looks at the
-#   pool, at most a minute, and then goes on by the rules above.
+#   end some seconds later and Docker starts them again. Waits for the running ones before it
+#   looks at the pool, at most a minute, and then goes on by the rules above.
+# - Looks at all cells of a pool once more when the last one is done, and waits for one that isn't
+#   healthy any more.
 # - Enforces one overall deadline (CELL_ROLL_BUDGET, default 900s) limiting
 #   waiting for health so post-rollout checks always fit inside the job limit.
 #
@@ -195,36 +197,95 @@ check_cell_healthy() {
   is_healthy_state "$st" "$hl"
 }
 
-# Sets STARTED_AT to a service's start time, to the second; empty if it has no container or Docker
-# doesn't say (the checks of the pool report that).
-started_at() {
-  STARTED_AT=""
-  if cell_cid "$1" && [ -n "$CELL_CID" ] && cell_state "$CELL_CID" && [ -n "$CELL_STATE" ]; then
-    STARTED_AT="${CELL_STATE##* }"
-    STARTED_AT="${STARTED_AT:0:19}"
-  fi
+# Limits a question to Docker to the time that is left until $until, at most $asked_for; fails if none is left.
+# For functions that have $until, $asked_for and $cmd_timeout as local variables.
+limit_question() {
+  local left=$((until - SECONDS))
+  [ "$left" -gt 0 ] || return 1
+  cmd_timeout="$asked_for"
+  [ "$cmd_timeout" -le "$left" ] || cmd_timeout="$left"
 }
 
-# Returns when every cell of the pool that has a container started after the pool's database, or
-# after 30 looks: a cell may also go on without a new start.
+# Sets RUNNING_SINCE to the start time of a service's container, with nine digits after the second; empty if none is
+# running. Asks a second time if there is no clear answer, then fails.
+running_since() {
+  local status _health at frac
+  for _ in 1 2; do
+    RUNNING_SINCE=""
+    if ! limit_question || ! cell_cid "$1"; then continue; fi
+    [ -n "$CELL_CID" ] || return 0
+    if ! limit_question || ! cell_state "$CELL_CID"; then continue; fi
+    [ -n "$CELL_STATE" ] || return 0
+    read -r status _health at <<<"$CELL_STATE"
+    [ "$status" = "running" ] || return 0
+    # Docker leaves out zeros at the end of the fraction.
+    if [[ "$at" =~ ^([0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2})(\.([0-9]{1,9}))?Z$ ]]; then
+      frac="${BASH_REMATCH[3]:-}000000000"
+      RUNNING_SINCE="${BASH_REMATCH[1]}.${frac:0:9}"
+      return 0
+    fi
+  done
+  return 1
+}
+
+earlier() {
+  local LC_ALL=C
+  [[ "$1" < "$2" ]]
+}
+
+# Returns when no cell of the pool still runs from before its database's start, or after a minute: a cell may also go on
+# without a new start. Ends early enough to leave a cell its whole time to get healthy. If Docker doesn't say when
+# something started, there is no wait, and the checks of the pool decide.
 wait_after_new_database() {
-  local pool="$1" db_started cell older look
+  local pool="$1" db_started cell older left waited=0
+  local until=$((SECONDS + 60)) latest=$((roll_deadline - wait_timeout)) asked_for="$cmd_timeout" cmd_timeout="$cmd_timeout"
   shift
-  started_at "elsa-${pool}-db"
-  db_started="$STARTED_AT"
-  [ -n "$db_started" ] || return 0
-  for ((look = 0; look <= 30; look++)); do
+  [ "$until" -le "$latest" ] || until="$latest"
+  if ! running_since "elsa-${pool}-db" || [ -z "$RUNNING_SINCE" ]; then return 0; fi
+  db_started="$RUNNING_SINCE"
+  while :; do
     older=""
     for cell in "$@"; do
-      started_at "$cell"
-      if [ -n "$STARTED_AT" ] && [[ "$STARTED_AT" < "$db_started" ]]; then older="$cell"; break; fi
+      running_since "$cell" || break 2
+      if [ -n "$RUNNING_SINCE" ] && earlier "$RUNNING_SINCE" "$db_started"; then older="$cell"; break; fi
     done
     [ -n "$older" ] || return 0
-    [ "$look" -lt 30 ] || break
-    [ "$look" -gt 0 ] || echo "pool $pool: its database started after $older; waiting for the cells to start again"
-    sleep 2
+    left=$((until - SECONDS))
+    [ "$left" -gt 0 ] || break
+    if [ "$waited" -eq 0 ]; then echo "pool $pool: its database started after $older; waiting for the cells to start again"; fi
+    waited=1
+    sleep "$((left < 2 ? left : 2))"
   done
-  echo "pool $pool: $older did not start again; going on"
+  if [ "$waited" -eq 1 ]; then echo "pool $pool: not every cell is known to have started again; going on"; fi
+}
+
+# The last look at a pool: a cell can start once more while another one is rolled. Waits until all are healthy, as long as
+# for one cell and within the rollout's budget, and touches none.
+check_pool_again() {
+  local cell bad rc left waited=0
+  local until=$((SECONDS + wait_timeout)) asked_for="$cmd_timeout" cmd_timeout="$cmd_timeout"
+  [ "$until" -le "$roll_deadline" ] || until="$roll_deadline"
+  while :; do
+    bad="" rc=0
+    for cell in "$@"; do
+      # The first look also comes when the last cell has used up the budget.
+      limit_question || cmd_timeout=$((asked_for < 5 ? asked_for : 5))
+      check_cell_healthy "$cell" || rc=$?
+      if [ "$rc" -ne 0 ]; then bad="$cell"; break; fi
+    done
+    [ -n "$bad" ] || return 0
+    left=$((until - SECONDS))
+    [ "$left" -gt 0 ] || break
+    if [ "$waited" -eq 0 ]; then echo "$bad: not healthy any more after the rollout of its pool; waiting for it"; fi
+    waited=1
+    sleep "$((left < 2 ? left : 2))"
+  done
+  if [ "$rc" -eq 2 ]; then
+    echo "::error title=Elsa cell rollout::$bad could not be checked after its start (Docker didn't answer); remaining cells were left running."
+  else
+    echo "::error title=Elsa cell rollout::$bad did not become healthy; remaining cells were left running. To go back while a move is still closed, run pool_upgrade_action=restore with its named backup; otherwise fix forward."
+  fi
+  exit 1
 }
 
 stop_event_format='{{.Action}} {{index .Actor.Attributes "exitCode"}} {{index .Actor.Attributes "signal"}}'
@@ -415,6 +476,7 @@ for pool in "${pools[@]}"; do
     for cell in "${pool_cells[@]}"; do
       roll_one_cell "$cell" "$pool"
     done
+    check_pool_again "${pool_cells[@]}"
     continue
   fi
 
@@ -446,4 +508,5 @@ for pool in "${pools[@]}"; do
     fi
     roll_one_cell "$cell" "$pool"
   done
+  check_pool_again "${pool_cells[@]}"
 done

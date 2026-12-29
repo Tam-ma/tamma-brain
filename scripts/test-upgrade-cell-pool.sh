@@ -4793,15 +4793,16 @@ b3_rows() {
 # run_b3 <pass, or the reason of the refusal> <what>: b3_answer <n> prints the rows of the n-th collection. Leaves the log in $out_b3.
 run_b3() {
   local rc=0
-  mkdir -p "$stub/b3"; : > "$stub/b3/left"
+  mkdir -p "$stub/b3"; : > "$stub/b3/left"; rm -f "$stub/b3/last"
   out_b3="$(
     set -euo pipefail
     eval "$b3_code"
     WORK_DIR="$stub/b3" GATEWAY_URL=http://gateway STORES_AT="$b3_start" n=0
     CELL_ENTRIES=(desktop-cell-1=desktop desktop-cell-2=desktop saas-cell-1=saas saas-cell-2=saas)
     sleep() { SECONDS=$((SECONDS + $1)); }
-    curl() { printf '{"status":"ready"}\n'; }
-    read_cells() { CELL_STATES="the same"; }
+    curl() { : > "$stub/b3/last"; printf '{"status":"ready"}\n'; }
+    # b3_slow_end: the look at the cells after the gateway takes this long.
+    read_cells() { CELL_STATES="the same"; if [ -f "$stub/b3/last" ]; then SECONDS=$((SECONDS + ${b3_slow_end:-0})); fi; }
     # b3_ends: a check that finds something ends with this status, as if it had been stopped.
     bash() { local status=0; command bash "$@" || status=$?; [ "$status" -eq 0 ] || status="${b3_ends:-$status}"; return "$status"; }
     as_deployed() {
@@ -4862,6 +4863,8 @@ b3_answer() { if [ "$1" -gt 1 ]; then SECONDS=$((SECONDS + 160)); fi; b3_rows nu
 run_b3 "$b3_not_in_time" "the last collection ends too late"
 b3_answer() { if [ "$1" -gt 1 ]; then SECONDS=180; return 124; fi; b3_rows null 5 5 5 5; }
 run_b3 "$b3_not_in_time" "the last collection runs out of time"
+b3_answer() { b3_rows null 5 5 5 5; }
+b3_slow_end=160 run_b3 "$b3_not_in_time" "the very last look ends too late"
 }
 
 failures="$(($(wc -l < "$failed")))"

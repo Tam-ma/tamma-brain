@@ -106,8 +106,8 @@ pool_image_ids() {
 # A cell that gives no answer (stopped, or starting again because its database is gone) counts with the channel
 # its container was made with. A container's settings never change, so that is what it runs once it is up again.
 # Without this a deploy could never repair a cell that is down. An answer without a channel is refused as before.
-# One that breaks off is asked for once more, and the second try counts: half an answer again is refused, and none at all
-# means that the cell is down. With codes 125 to 128 the command usually could not be run and the text is docker's (or
+# One that breaks off is asked for once more, and only the second answer counts: a whole one is taken, one that breaks off
+# again is refused, and if there is none then, the container's setting counts as above. With codes 125 to 128 the command usually could not be run and the text is docker's (or
 # timeout's) message, so it isn't taken for an answer. That is no proof: `docker exec` also passes on the command's own code.
 pool_cell_channels() {
   local service cid body ch env rc
