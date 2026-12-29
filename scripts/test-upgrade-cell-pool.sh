@@ -5182,7 +5182,8 @@ e["payload"] = base64.urlsafe_b64encode(json.dumps(d).encode()).decode().rstrip(
   # A stop before the pool was touched says that it is closed, or what the gateway has, and names the workflow run that opens it.
   o_says_step() {
     local what="$1" code="$2" act="$3" out="$4" line state="not opened by this attempt (the gateway has it as "
-    if [ "$(cat "$stub/u/status.desktop-cell-"[12] | sort -u)" = "offline" ]; then state="still CLOSED"; fi
+    if [ "${5:-}" = "unread" ]; then state="${state}unknown)"
+    elif [ "$(cat "$stub/u/status.desktop-cell-"[12] | sort -u)" = "offline" ]; then state="still CLOSED"; fi
     grep -q "^::error title=Pool desktop $act failed ($code)::.* Pool desktop is $state.*\. Next step: .*run workflow " <<<"$out" || fail "$what: does not say how pool desktop is, or how to open it: $out"
     line="$(sed -n '/^POOL_MOVE_SUMMARY_BEGIN$/,/^POOL_MOVE_SUMMARY_END$/p' <<<"$out")"
     if ! grep -qF -- "- Status: pool \`desktop\` is $state" <<<"$line" || ! grep -q "^- Next step: .*pool_upgrade_action=$act, pool_upgrade_pool=desktop" <<<"$line" || ! grep -q 'tell the coordinator' <<<"$line"; then
@@ -5359,6 +5360,8 @@ e["payload"] = base64.urlsafe_b64encode(json.dumps(d).encode()).decode().rstrip(
     o_cells_stay "$what"
     order="$(o_order)"
     case "$from/$how" in
+      # start_again always names the database to Compose first, which leaves one that runs as it is.
+      again/back|again/runs) want="db closed stopped cells opened " ;;
       */other-*|*/back*|*/runs) want="closed stopped cells opened " ;;
       reopening/*) want="closed stopped db closed cells opened " ;;
       back/*) want="closed stopped db cells opened " ;;
@@ -5400,12 +5403,12 @@ e["payload"] = base64.urlsafe_b64encode(json.dumps(d).encode()).decode().rstrip(
       o_db_is "$how"
       cells="$(cat "$stub/u/cell_state."*)"; rc=0
       out="$(o_u op-o-un "${O17[@]}" "$bad" 2>&1)" || rc=$?
-      if [ "$rc" -eq 0 ] || grep -qE '^compose (stop|up|start|rm) |/register' "$stub/u/log" || [ "$(cat "$stub/u/cell_state."*)" != "$cells" ]; then
+      if [ "$rc" -eq 0 ] || grep -E '^compose (stop|up|start|rm) |/register' "$stub/u/log" | grep -qv "$([ "$from/$how" = again/back ] && echo '^compose up .*--no-recreate .*elsa-desktop-db$' || echo '^$')" || [ "$(cat "$stub/u/cell_state."*)" != "$cells" ]; then
         fail "O17 ($from, database $how, $bad): a cell or the database was touched: $(o_order): $out"
       fi
       if [ "$how" = "removed" ]; then
         if ! grep -q '(close_before_database)::.*could not be confirmed in the gateway that both cells are offline' <<<"$out"; then fail "O17 ($from, $bad): does not say why it stopped: $out"; fi
-        o_says_step "O17 ($from, $bad)" close_before_database "${O17[0]}" "$out"
+        o_says_step "O17 ($from, $bad)" close_before_database "${O17[0]}" "$out" "$([ "$bad" != STUB_READBACK_FAIL=1 ] || echo unread)"
       else grep -qE '\(close_pool\)::Could not confirm both desktop cells are offline|^Could not confirm in the gateway that both desktop cells are offline; no cell was stopped' <<<"$out" || fail "O17 ($from, database $how, $bad): does not say why it stopped: $out"; fi
       if [ "$from" = "back" ]; then out="$(o_step "$out" PULL_TARGET=1 STUB_REGISTRY_DOWN=1)" || true; else out="$(o_step "$out" "${O17[@]:$([ "$how" = removed ] && echo 99 || echo 2)}")" || true; fi
       o_open || fail "O17 ($from, database $how, $bad): the printed step did not open the pool: $out"
@@ -5704,7 +5707,7 @@ TABLE
     grep -qE "^${state} +(open|back|kept) " <<<"$o_table" || fail "O8: the script wrote the state ${state}, which has no line of its own or counts as never written"
   done < <(sort -u "$stub/o.states")
   unset STUB_STATES
-  echo "PASS group: open runs and the step that opens the pool (O1-O16)"
+  echo "PASS group: open runs and the step that opens the pool (O1-O17)"
 
   rm -f "$stub/u/state/move-desktop.env" "$stub/u/state/done-desktop.env" "$stub/u/state/pin-desktop.env" "$stub/u/cell_state."* "$stub/u/running_img."*
   printf 'TAMMA_ELSA_DESKTOP_IMAGE=ghcr.io/tam-ma/tamma-elsa:sha-c9dc5e4\n' > "$stub/u/.env"
