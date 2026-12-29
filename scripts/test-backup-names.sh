@@ -80,7 +80,7 @@ shift 3
 exec perl -e 'alarm 1; exec @ARGV' "$@"
 STUB
 # Runs from RUNS; what happens to issues goes to ISSUES. HANG: a pattern of calls that
-# answer too late, the first HANG_TIMES times.
+# answer too late, the first HANG_TIMES times. SAID: the text of the open issue.
 cat > "$t/bin/gh" <<'STUB'
 #!/usr/bin/env bash
 set -eu
@@ -106,7 +106,7 @@ case "$1 $2" in
     if [ "$(grep -c . "$ASKED")" -le "${NO_ANSWER:-0}" ]; then echo "HTTP 502" >&2; exit 1; fi
     jq -r --arg id "$id" '.[] | select(.databaseId == ($id | tonumber)) | .first' "$RUNS" ;;
   "issue list") echo "${OPEN:-[]}" ;;
-  "issue view") echo ;;
+  "issue view") echo "${SAID:-}" ;;
   "issue "*) echo "$2" >> "$ISSUES" ;;
   *) echo "unexpected: gh $*" >&2; exit 1 ;;
 esac
@@ -514,6 +514,38 @@ export HANG HANG_TIMES=1
 for HANG in 'issue list *Nightly*' 'issue create *Nightly*'; do watch "" "create" "$night failure"; done
 HANG='issue comment *'; watch "$opened" "comment" "$night failure"
 HANG='issue close *'; watch "$opened" "close" "$night success"
-unset HANG HANG_TIMES
+# What the issue says already is not said again, also when it is read too late once.
+# shellcheck disable=SC2016 # the backquotes are text
+export SAID='The last run ended `failure`: run/1.'
+for HANG in none 'issue view *'; do watch "$opened" "" "$night failure"; done
+SAID="another run"
+for HANG in none 'issue view *'; do watch "$opened" "comment" "$night failure"; done
+# If it can't be read at all, the issue is open and the watch fails; the other check still runs.
+HANG_TIMES=99 RESTORE=failure ENDS=failed watch "$opened" "create" "$night failure"
+[ "$(grep -c . "$HUNG")" = 2 ] || fail "the issue was not read twice"
+grep -q '^::warning::Nightly backup is failing: ' "$t/log" || fail "a problem is not in the log when the issue can't be read"
+unset HANG HANG_TIMES SAID
+
+# --- The guide ---------------------------------------------------------------
+# The job for the recovery key looks at that key before it downloads anything.
+awk '/^   ```sh$/ { text = ""; on = 1; next } /^   ```$/ { if (text ~ /object\(\) \{/) printf "%s", text; on = 0 }
+  on { sub(/^   /, ""); text = text $0 "\n" }' docs/BACKUPS.md > "$t/again.sh"
+[ -s "$t/again.sh" ] || fail "the job for the recovery key is not where expected"
+printf '#!/bin/sh\nshift 2\nexec wrangler "$@"\n' > "$t/bin/npx"; chmod +x "$t/bin/npx"
+again() { # again <recovery key>: it always fails here, for the bucket is empty
+  clean
+  if (cd "$t/work" && RECOVERY="$1" SET=2026-12-29-nightly BACKUP_AGE_PRIVATE_KEY=none bash "$t/again.sh") >"$t/log" 2>&1; then
+    fail "the job for the recovery key ended well without a backup"
+  fi
+}
+public="age1$(printf 'q%.0s' {1..58})"
+again "$public"
+grep -q '^get ' "$CALLS" || fail "a good recovery key was refused"
+for bad in "" age1short "${public}q" "$public $public" "AGE-SECRET-KEY-1${public#age1}"; do
+  again "$bad"
+  [ ! -s "$CALLS" ] || fail "the recovery key '$bad' was accepted"
+  grep -q '^::error::' "$t/log" || fail "the recovery key '$bad': no clear error"
+  if [ -n "$bad" ] && grep -qF -- "$bad" "$t/log"; then fail "the job repeats the key it was given"; fi
+done
 
 echo "backup names: all checks passed"

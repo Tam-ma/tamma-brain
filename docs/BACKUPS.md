@@ -175,15 +175,22 @@ again.
 
    **A backup made for the nightly key only** (see "Keys") doesn't open with the recovery
    key. The nightly key is a secret of the environment `production`, so only a job on
-   `main` in that environment can read it. Add a job that encrypts the three files again
-   for the recovery key. It starts like the restore test (checkout, Node 22, `age`) and has
+   `main` in that environment can read it.
+
+   First look at the variable `BACKUP_RECOVERY_RECIPIENT`. If it is empty, ask the owner of
+   the recovery key for its public half (`age-keygen -y <key-file>` prints it), compare it
+   with them over a second channel, and set the variable.
+
+   Then add a job that encrypts the three files again for the recovery key. It
+   starts like the restore test (checkout, Node 22, `age`) and has
    `CLOUDFLARE_API_TOKEN`, `CLOUDFLARE_ACCOUNT_ID` and `BACKUP_AGE_PRIVATE_KEY` from the
    secrets, `RECOVERY` from the variable `BACKUP_RECOVERY_RECIPIENT` and `SET`, the name
-   of the backup. It checks the originals against the manifest first, and prints the
-   hashes of its own copies, which are other files. It never prints the key and writes
+   of the backup. It stops before any download if `RECOVERY` is not a public key. It
+   checks the originals against the manifest first, and prints the hashes of its own copies, which are other files. It never prints the key and writes
    no decrypted file:
    ```sh
    set -euo pipefail
+   [[ "$RECOVERY" =~ ^age1[a-z0-9]{58}$ ]] || { echo "::error::set BACKUP_RECOVERY_RECIPIENT first"; exit 1; }
    object() { npx --yes wrangler@4.169.1 r2 object "$@" --jurisdiction eu --remote </dev/null >/dev/null; }
    files="elsa-desktop.pgdump.gz.age elsa-saas.pgdump.gz.age redis.rdb.gz.age"
    mkdir old new

@@ -60,7 +60,7 @@ jobs:
           # new issue yet, there can be a second one; later good runs close both.
           tell() {
             # Only issues this workflow opened.
-            local open opened_at
+            local open opened_at said
             open="$(gh issue list --state open --author app/github-actions \
               --search "in:title \"$title\"" --json number,title,createdAt \
               | jq -c --arg t "$title" '[.[] | select(.title == $t)][0] // {}')" || return 1
@@ -71,9 +71,10 @@ jobs:
                 gh issue create --title "$title" --body "$problem
 
           Opened by the Backup watch workflow; it closes this issue once a later ${event:+nightly }run succeeds. Restore steps: docs/BACKUPS.md."
-              # One comment per failing run (or day without one), not per watch run.
-              elif ! gh issue view "$open" --json body,comments -q '.body, .comments[].body' | grep -F "$key" >/dev/null; then
-                gh issue comment "$open" --body "$problem"
+              else
+                # One comment per failing run (or day without one), not per watch run.
+                said="$(gh issue view "$open" --json body,comments -q '.body, .comments[].body')" || return 1
+                grep -F "$key" <<<"$said" >/dev/null || gh issue comment "$open" --body "$problem"
               fi
             elif [ -n "$open" ] && [[ "$last_ok" > "$opened_at" ]]; then
               # Only a success that started after the issue was opened, so a
