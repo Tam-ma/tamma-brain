@@ -1864,10 +1864,10 @@ async fn evaluate(
     Ok(Json(resp).into_response())
 }
 
-/// Without the subscription there are only the open runs of
-/// [`crate::blocks`], and only for an app that asks for them: `where` and
-/// `end` answer for those. The answer then has no `runs`, since an empty list
-/// would say that there are none.
+/// Without the subscription, and for an app below the minimum version, there
+/// are only the open runs of [`crate::blocks`], and only for an app that asks
+/// for them: `where` and `end` answer for those. The answer then has no
+/// `runs`, since an empty list would say that there are none.
 async fn active_runs(
     State(st): State<AppState>,
     deadline: Option<Extension<WaitDeadline>>,
@@ -1876,8 +1876,10 @@ async fn active_runs(
 ) -> Result<Response, ApiError> {
     let (parts, body) = req.into_parts();
     let req = Request::from_parts(parts.clone(), body);
-    // Whether today's rule holds is in the body, for a lapsed seat alone.
-    let read = if st.blocks_v1 && WaitAuthed::lapsed(&st, &parts) {
+    let too_old = parts.extensions.get::<client_version::TooOld>().copied();
+    // For these alone, whether today's rule holds is in the body.
+    let paid = st.blocks_v1.then(|| WaitAuthed::desktop_paid(&st, &parts));
+    let read = if matches!(paid.flatten(), Some(paid) if !paid || too_old.is_some()) {
         Ok(wire_bytes(req, &st).await)
     } else {
         Err(req)
@@ -1886,6 +1888,9 @@ async fn active_runs(
         Ok(Ok(body)) => !matches!(blocks::split_active(body.clone()), Ok((_, None))),
         _ => false,
     };
+    if let (false, Some(too_old)) = (alone, too_old) {
+        return Ok(too_old.refuse(&st));
+    }
     let auth = WaitAuthed::check(&st, &parts, !alone)?;
     let ctx = &auth.ctx;
     let mut body = match read {

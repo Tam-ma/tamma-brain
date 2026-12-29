@@ -947,7 +947,8 @@ pub(crate) fn split_active(body: Bytes) -> Result<(Bytes, Option<String>), &'sta
 #[derive(Clone, Copy)]
 pub(crate) struct NewList<'a> {
     pub computer: &'a str,
-    /// Without the subscription only these are listed, not today's runs.
+    /// Only these are listed, not today's runs: no subscription, or an app
+    /// below the minimum version.
     pub alone: bool,
 }
 

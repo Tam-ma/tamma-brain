@@ -200,12 +200,14 @@ impl WaitAuthed {
         Self::with(st, parts, &SeatGate::run(st, parts)?)
     }
 
-    /// Whether the seat is a Desktop one that is signed in, but without the
-    /// entitlement. It proves nothing else and counts nothing.
-    pub(crate) fn lapsed(st: &AppState, parts: &Parts) -> bool {
+    /// For a Desktop seat that is signed in: whether it has the entitlement.
+    /// It proves nothing else and counts nothing.
+    pub(crate) fn desktop_paid(st: &AppState, parts: &Parts) -> Option<bool> {
         bearer_from_header(header_str(parts, AUTHORIZATION.as_str()))
             .and_then(|bearer| st.auth.verify_seat(bearer, st.now()))
-            .is_ok_and(|c| c.surface == CellPool::Desktop && !c.has_tamma_ai())
+            .ok()
+            .filter(|c| c.surface == CellPool::Desktop)
+            .map(|c| c.has_tamma_ai())
     }
 
     /// `paid_only`: as every [`WaitAuthed`]. Without it a seat passes that

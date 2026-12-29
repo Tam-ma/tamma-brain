@@ -5,11 +5,14 @@
 
 mod common;
 
+use std::time::Duration;
+
 use axum::{
-    body::Body,
+    body::{Body, Bytes},
     http::{Method, Request, StatusCode},
 };
 use common::{blocks::shared, cell::MockCell, *};
+use futures_util::stream;
 use serde_json::{json, Value};
 use tamma_brain_core::limits::RateConfig;
 use tamma_brain_protocol::{
@@ -1106,6 +1109,113 @@ async fn an_app_that_is_too_old_is_told_so_as_today() {
         let r = c.post_with_headers(&path(message), m, &old).await;
         assert_eq!(r.status, StatusCode::OK, "{message}: {}", r.body);
     }
+}
+
+/// What a person may end they can also find, whatever the app's version.
+#[tokio::test]
+async fn an_app_that_is_too_old_gets_only_the_new_list_of_open_runs() {
+    let active = "/v1/workflows/active";
+    let floor = |blocks_v1| {
+        Harness::with(Options {
+            min_desktop_version: Some(PlainVersion::new(0, 1, 87)),
+            blocks_v1,
+            ..Options::default()
+        })
+    };
+    let file = shared("open-runs");
+    let good = file["send"].clone();
+    let h = floor(true);
+    cell(&h).knows_blocks(3);
+    let c = h.client("tenant-1", "seat-p").await;
+    open(&c).await;
+    // From before its code for this, and from after it.
+    for agent in ["tamma-desktop/0.1.69", "tamma-desktop/0.1.86"] {
+        let old = [("user-agent", agent)];
+        // Without `runs`, which would say something about today's runs.
+        let want = json!({"protocol_version": "v2", "more": false,
+                          "blocks_v1_runs": [file["answer"]["blocks_v1_runs"][0]]});
+        for who in [&c, &lapsed(&c)] {
+            let r = who.post_with_headers(active, good.clone(), &old).await;
+            assert_eq!((r.status, &r.body), (StatusCode::OK, &want), "{agent}");
+        }
+        let one = json!({"blocks_v1": true});
+        let r = c.post_with_headers(active, one, &old).await;
+        let wrong = json!({"status": 400, "code": "invalid_state"});
+        right("one field alone", &r, &wrong);
+
+        // Everything else is told to update as today, before anything is
+        // looked at: another body, no sign-in, another product, switched off.
+        let asked = cell(&h).hit_count();
+        let before = floor(false);
+        let b = before.client("tenant-1", "seat-p").await;
+        let today = b.post_with_headers(active, json!({}), &old).await;
+        assert_eq!(today.status, StatusCode::UPGRADE_REQUIRED, "{agent}");
+        let as_today = |what: &str, r: &Resp| {
+            let (got, want) = ((r.status, &r.raw), (today.status, &today.raw));
+            assert_eq!(got, want, "{agent}, {what}: {}", r.body);
+        };
+        for body in [json!({}), json!([]), json!({"thread_id": 7})] {
+            for who in [&c, &lapsed(&c)] {
+                let r = who.post_with_headers(active, body.clone(), &old).await;
+                as_today("an old request", &r);
+            }
+        }
+        let nobody = Client {
+            bearer: "none".into(),
+            ..lapsed(&c)
+        };
+        let r = nobody.post_with_headers(active, good.clone(), &old).await;
+        as_today("no sign-in", &r);
+        let web = Client {
+            bearer: h.bearer_on("tenant-1", "seat-p", SeatTier::Pro, true, CellPool::Saas),
+            ..lapsed(&c)
+        };
+        let r = web.post_with_headers(active, good.clone(), &old).await;
+        as_today("another product", &r);
+        let r = b.post_with_headers(active, good.clone(), &old).await;
+        as_today("switched off", &r);
+        assert_eq!(cell(&h).hit_count(), asked, "{agent}");
+    }
+    // The computer's key is checked for the list too.
+    let unknown = Client {
+        device: second_device(&c, "dev-other").await.device,
+        ..lapsed(&c)
+    };
+    let old = [("user-agent", "tamma-desktop/0.1.86")];
+    let r = unknown.post_with_headers(active, good.clone(), &old).await;
+    assert_eq!(r.status, StatusCode::UNAUTHORIZED, "{}", r.body);
+    // Who isn't too old has both lists.
+    let new = [("user-agent", "tamma-desktop/0.1.87")];
+    let r = c.post_with_headers(active, good, &new).await;
+    assert_eq!((r.status, &r.body["runs"]), (StatusCode::OK, &json!([])));
+}
+
+/// A message whose body never comes is cut off by the gateway itself, and no
+/// cell hears of it.
+#[tokio::test]
+async fn a_message_that_is_too_slow_is_408() {
+    let h = harness();
+    let c = h.client("tenant-1", "seat-p").await;
+    for (message, _) in messages() {
+        let p = path(message);
+        let never = Body::from_stream(stream::pending::<Result<Bytes, std::io::Error>>());
+        let req = Request::builder()
+            .method(Method::POST)
+            .uri(&p)
+            .header("authorization", format!("Bearer {}", c.bearer))
+            .header("content-type", "application/json")
+            .header(DPOP_HEADER, c.proof("POST", &p))
+            .body(never)
+            .expect("request");
+        tokio::time::pause();
+        let r = tokio::time::timeout(Duration::from_secs(60), h.send(req))
+            .await
+            .expect("the gateway's own limit");
+        tokio::time::resume();
+        assert_eq!(r.status, StatusCode::REQUEST_TIMEOUT, "{message}");
+        assert!(r.raw.is_empty(), "{message}: {}", r.body);
+    }
+    assert_eq!(cell(&h).hit_count(), 0);
 }
 
 /// As in production: nothing can start, whatever the cell could do.
