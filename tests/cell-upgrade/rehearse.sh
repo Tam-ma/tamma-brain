@@ -1750,6 +1750,16 @@ again_out="$(run_wrapper "rehearsal-again-old-db-3" start_again "" 0 2>&1)"
 again_opened "database gone while both cells run" "$again_out"
 again_newer_cells "database gone"
 
+# The database goes away and comes back without the script.
+again_begin
+again_take_away removed
+kill_pg_at "after_one_registered" "rehearsal-again-old-db-6" start_again ""
+again_both_run "database came back"
+dc stop -t 60 elsa-desktop-db >/dev/null; dc start elsa-desktop-db >/dev/null
+again_out="$(run_wrapper "rehearsal-again-old-db-7" start_again "" 0 2>&1)"
+again_opened "database came back while both cells run" "$again_out"
+again_newer_cells "database came back"
+
 again_begin
 AGAIN_RUNS="$(again_runs)"
 grep -q '^run ' <<<"$AGAIN_RUNS" || again_fail "database replaced" "no run is open"
@@ -1765,7 +1775,7 @@ again_newer_cells "database replaced"
 [ "$(again_runs)" = "$AGAIN_RUNS" ] || again_fail "database replaced" "the database does not have the same open runs"
 python3 tests/cell-upgrade/driver.py check-pool-open "$GATEWAY_URL" "$KEY_DIR"
 python3 tests/cell-upgrade/driver.py answer-question "$GATEWAY_URL" "$KEY_DIR" "${WORK_DIR}/question.json"
-section_done "A7. both cells run and their database is gone or gets another image: they are stopped first, also after one more kill, and the waiting run is answered"
+section_done "A7. both cells run and their database is gone, came back or gets another image: none runs on that is older than it, also after one more kill, and the waiting run is answered"
 exit 0  # the refusal summary below is for the other parts
 fi
 
