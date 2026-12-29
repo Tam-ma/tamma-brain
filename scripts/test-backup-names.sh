@@ -66,7 +66,8 @@ case "$1" in
   *) echo "unexpected: date $*" >&2; exit 1 ;;
 esac
 STUB
-printf '#!/bin/sh\nexit 0\n' > "$t/bin/sleep"
+# shellcheck disable=SC2016 # for the stand-in
+printf '#!/bin/sh\necho "$1" >> "$SLEPT"\n' > "$t/bin/sleep"
 if ! stat -c %s "$0" >/dev/null 2>&1; then
   # shellcheck disable=SC2016 # for the stand-in
   printf '#!/bin/sh\nexec /usr/bin/stat -f %%z "$3"\n' > "$t/bin/stat"
@@ -79,18 +80,33 @@ shift 3
 [ -n "${HANG:-}" ] || exec "$@"
 exec perl -e 'alarm 1; exec @ARGV' "$@"
 STUB
-# Runs from RUNS; what happens to issues goes to ISSUES. HANG: a pattern of calls that
-# answer too late, the first HANG_TIMES times, or those whose numbers are in HANG_AT. COMMENTS: the pages of comments of the open
-# issue. What the watch writes goes to SENT.
+# Runs from RUNS, issues from STATE, where they also change. What happens to issues goes to
+# ISSUES, with the number to NUMBERS, and what the watch writes to SENT. HANG: a pattern of
+# calls that answer too late. FAILS: calls about issues that fail, as "<kind><how many-th>"
+# (find, read, write, close); "write1+" arrives and fails only then. ORDER: of the list of issues.
 cat > "$t/bin/gh" <<'STUB'
 #!/usr/bin/env bash
 set -eu
 # shellcheck disable=SC2254 # a pattern, by design
-case "$*" in ${HANG:-none})
-  echo hung >> "$HUNG"
-  n="$(grep -c . "$HUNG")"
-  case " ${HANG_AT:-$n} " in *" $n "*) [ "$n" -gt "${HANG_TIMES:-99}" ] || /bin/sleep 2 >/dev/null 2>&1 ;; esac ;;
-esac
+case "$*" in ${HANG:-none}) /bin/sleep 2 >/dev/null 2>&1 ;; esac
+end=0
+call() { # call <kind>: does this one fail, before or after it arrives?
+  echo "$1" >> "$DONE"
+  local n; n="$(grep -c "^$1$" "$DONE")"
+  case " ${FAILS:-} " in
+    *" $1$n+ "*) end=1 ;;
+    *" $1$n "*) end=1; case "$1" in write | close) echo "HTTP 502" >&2; exit 1 ;; esac ;;
+  esac
+}
+change() { jq -c "$@" "$STATE" > "$STATE.new"; mv "$STATE.new" "$STATE"; }
+pages() { # pages <pages> <arguments of gh api>: what gh prints of them; without --paginate only the first
+  local pages="$1" all='.[0] // []'
+  [ "$3" != --paginate ] || { all='.[]'; shift; }
+  [ "$4" = --jq ] || { echo "unexpected: gh $*" >&2; exit 1; }
+  jq -rc "$all | $5" <<<"$pages"
+}
+option() { while [ $# -gt 2 ]; do if [ "$2" = "$1" ]; then printf '%s\n' "$3"; return; fi; local o="$1"; shift 2; set -- "$o" "$@"; done; }
+bot="github-actions[bot]"
 case "$1 $2" in
   "run list")
     file="" event=""
@@ -107,24 +123,44 @@ case "$1 $2" in
     echo "$id" >> "$ASKED"
     if [ "$(grep -c . "$ASKED")" -le "${NO_ANSWER:-0}" ]; then echo "HTTP 502" >&2; exit 1; fi
     jq -r --arg id "$id" '.[] | select(.databaseId == ($id | tonumber)) | .first' "$RUNS" ;;
-  "issue list")
-    # Only the open issues that the watch itself opened, and only the fields asked for.
-    case " $* " in *" --state open --author app/github-actions "*) ;; *) echo "unexpected: gh $*" >&2; exit 1 ;; esac
-    while [ "$1" != --json ]; do shift; done
-    jq -c --arg f "$2" '[.[] | with_entries(select(.key as $k | $f | split(",") | index($k)))]' <<<"${OPEN:-[]}" ;;
-  "api --paginate"|"api repos/$GH_REPO/issues/"*)
-    all='.[0] // []'; [ "$2" != --paginate ] || { all='.[]'; shift; }
-    [ "$2 $3" = "repos/$GH_REPO/issues/7/comments?per_page=100 --jq" ] || { echo "unexpected: gh $*" >&2; exit 1; }
-    jq -r "$all | $4" <<<"${COMMENTS:-[]}" ;;
-  "issue "*)
-    echo "$2" >> "$ISSUES"
-    while [ $# -gt 0 ]; do case "$1" in --body) printf '%s\n' "$2" >> "$SENT" ;; esac; shift; done ;;
+  "api "*"issues?"* | "api --paginate")
+    path="$2"; [ "$path" != --paginate ] || path="$3"
+    case "$path" in
+      "repos/$GH_REPO/issues?state=open&creator=github-actions%5Bbot%5D&per_page=100")
+        call find
+        # Pages of one. A pull request and another issue of the same account are in between.
+        pages "$(jq -c --arg o "${ORDER:-}" '[{number: 2, title: "Another", created_at: "2026-12-01T00:00:00Z", body: ""},
+            {number: 3, title: "Nightly backup is failing", created_at: "2026-12-01T00:00:00Z", body: "", pull_request: {}}] + .
+          | map(del(.pages) + {user: {login: "github-actions[bot]"}}) | if $o == "newest" then sort_by(-.number) else . end | map([.])' "$STATE")" "$@" ;;
+      "repos/$GH_REPO/issues/"*"/comments?per_page=100")
+        call read
+        n="${path#*/issues/}"
+        pages "$(jq -c --argjson n "${n%%/*}" '.[] | select(.number == $n) | .pages' "$STATE")" "$@" ;;
+      *) echo "unexpected: gh $*" >&2; exit 1 ;;
+    esac ;;
+  "issue comment" | "issue create")
+    call write
+    body="$(option --body "$@")"
+    if [ "$2" = comment ]; then
+      n="$3"
+      change --argjson n "$n" --arg b "$body" --arg w "$bot" '(.[] | select(.number == $n) | .pages) += [[{user: {login: $w}, body: $b}]]'
+    else
+      n="$(jq '([.[].number] | max // 0) + 1 | if . < 100 then . + 100 else . end' "$STATE")"
+      change --argjson n "$n" --arg b "$body" --arg t "$(option --title "$@")" '. + [{number: $n, title: $t, created_at: "2026-12-29T07:15:00Z", body: $b, pages: []}]'
+    fi
+    echo "$2" >> "$ISSUES"; echo "$2 $n" >> "$NUMBERS"; printf '%s\n' "$body" >> "$SENT" ;;
+  "issue close")
+    call close
+    change --argjson n "$3" 'map(select(.number != $n))'
+    echo close >> "$ISSUES"; echo "close $3" >> "$NUMBERS" ;;
   *) echo "unexpected: gh $*" >&2; exit 1 ;;
 esac
+exit "$end"
 STUB
 chmod +x "$t/bin/"*
-export PATH="$t/bin:$PATH" STORE="$t/store" CALLS="$t/calls" RUNS="$t/runs" ISSUES="$t/issues" ASKED="$t/asked" LISTED="$t/listed" LEAKS="$t/leaks" HUNG="$t/hung" SENT="$t/sent" TMPDIR="$t/tmpdir"
+export PATH="$t/bin:$PATH" STORE="$t/store" CALLS="$t/calls" RUNS="$t/runs" ISSUES="$t/issues" ASKED="$t/asked" LISTED="$t/listed" LEAKS="$t/leaks" STATE="$t/state" DONE="$t/done" NUMBERS="$t/numbers" SLEPT="$t/slept" SENT="$t/sent" TMPDIR="$t/tmpdir"
 mkdir "$TMPDIR"
+touch "$SLEPT"
 export CLOUDFLARE_API_TOKEN=a-token CLOUDFLARE_ACCOUNT_ID=an-account
 export BUCKET=a-bucket WRANGLER=wrangler RUNNER_TEMP="$t/tmp" GH_REPO=an/example NOW
 export GITHUB_STEP_SUMMARY="$t/summary" GITHUB_ENV="$t/env"
@@ -420,7 +456,8 @@ done
 # --- Watching ---------------------------------------------------------------
 NOW=1798528500 # 2026-12-29T07:15:00Z
 opened='[{"number":7,"title":"Nightly backup is failing","createdAt":"2026-12-28T07:15:00Z"}]'
-# watch <issue open before or ""> <expected> <run>...
+# watch <issues open before, "", or "same" for those the last watch left> <expected> <run>...
+# COMMENTS: the pages of comments of issue 7.
 # run: <event> <created> <status> <conclusion> [<attempt> <conclusion of the first>]
 watch() {
   local open="$1" want="$2" got runs="" r id=0; shift 2
@@ -433,9 +470,11 @@ watch() {
   done
   # Any run of the restore test counts, also one started by hand.
   jq -s . > "$RUNS" <<<"$runs"'{"file":"backup-restore-test.yml","event":"workflow_dispatch","createdAt":"'"${RESTORED:-2026-12-27T04:00:00Z}"'","status":"completed","conclusion":"'"${RESTORE:-success}"'","attempt":1,"databaseId":99,"url":"run/99"}'
-  : > "$ISSUES"; : > "$ASKED"; : > "$LISTED"; : > "$HUNG"; : > "$SENT"
+  : > "$ISSUES"; : > "$ASKED"; : > "$LISTED"; : > "$SENT"; : > "$DONE"; : > "$NUMBERS"; : > "$SLEPT"
+  [ "$open" = same ] || jq -c --argjson c "${COMMENTS:-[]}" 'map({number, title, created_at: .createdAt, body: (.body // "")} + {pages: (if .number == 7 then $c else [] end)})' \
+    <<<"${open:-[]}" > "$STATE"
   ended=ok
-  OPEN="$open" bash -e "$t/watch.sh" >"$t/log" 2>&1 || ended=failed
+  bash -e "$t/watch.sh" >"$t/log" 2>&1 || ended=failed
   [ "$ended" = "${ENDS:-ok}" ] || fail "the watch ended '$ended' for: $runs"
   got="$(cat "$ISSUES")"
   [ "$got" = "$want" ] || fail "watch: expected '$want', got '$got' for: $runs"
@@ -516,39 +555,24 @@ grep -q "^    timeout-minutes: 10$" .github/workflows/backup-watch.yml || fail "
 export HANG='run list --workflow backup.yml *'
 RESTORE=failure ENDS=failed watch "" $'create\ncreate' "$night success"
 grep -q 'The list of runs .* could not be read' "$t/log" || fail "a list that hangs is not reported"
-# So is a search for the issue: after the second one it is opened without knowing.
-repeat="could not check whether it said this before, so this may be a repeat"
-HANG='issue list *Nightly*'
-RESTORE=failure ENDS=failed watch "" $'create\ncreate' "$night failure"
-[ "$(grep -c "$repeat" "$SENT")" = 1 ] || fail "not one message says that it may be a repeat"
-# shellcheck disable=SC2016 # the backquotes are text
-grep -q '^::warning::Nightly backup is failing: The last run ended `failure`: run/1' "$t/log" || fail "a problem is not in the log when the issues can't be read"
-# Without a problem there is nothing to say; a failed search is still a failure.
-ENDS=failed watch "" "" "$night success"
-# One late answer hides nothing: everything about the issue is done once more, after a new look.
-export HANG HANG_TIMES=1
-for HANG in 'issue list *Nightly*' 'issue create *Nightly*'; do
-  watch "" "create" "$night failure"
-  if grep -q "$repeat" "$SENT"; then fail "one late answer makes a message that may be a repeat"; fi
-done
-HANG='issue comment *'; watch "$opened" "comment" "$night failure"
-HANG='issue close *'; watch "$opened" "close" "$night success"
+HANG='issue comment *'; ENDS=failed watch "$opened" "" "$night failure"
+HANG='api --paginate *'; RESTORE=failure ENDS=failed watch "$opened" $'create\ncreate' "$night failure"
+unset HANG
 # What the watch has said about a run is not said again, also when it is read too late once.
 # It may stand in the issue itself, in a comment, or in a comment on a later page.
-unset HANG HANG_TIMES
 with_body() { jq -c --arg b "$1" '.[0].body = $b' <<<"$opened"; }
 by() { jq -nc --arg w "$1" --arg b "$2" '[{user: {login: $w}, body: $b}]'; } # one page with one comment
 bot="github-actions[bot]"
 watch "" "create" "$night failure"; failed="$(cat "$SENT")"
 grep -q 'run/1' <<<"$failed" || fail "the message does not name the run"
-export COMMENTS HANG="" HANG_TIMES=1
-for HANG in none 'api --paginate *'; do
+export COMMENTS FAILS
+for FAILS in "" read1; do
   COMMENTS='[]'; watch "$(with_body "$failed")" "" "$night failure"
   COMMENTS="[$(by "$bot" "$failed")]"; watch "$(with_body other)" "" "$night failure"
   COMMENTS="[$(by someone other),$(by "$bot" "$failed")]"; watch "$(with_body other)" "" "$night failure"
   COMMENTS="[$(by "$bot" "another run")]"; watch "$(with_body other)" "comment" "$night failure"
 done
-unset HANG HANG_TIMES
+unset FAILS
 # The comment carries the mark itself: the next look finds it.
 COMMENTS="[$(by "$bot" "$(cat "$SENT")")]"; watch "$(with_body other)" "" "$night failure"
 # What a person writes does not count, not even a copy of the message.
@@ -581,32 +605,83 @@ watch "$(with_body "$unreadable")" "comment" "$before"; missing="$(cat "$SENT")"
 watch "$(with_body "$missing")" "" "$before"
 watch "$(with_body "$missing")" "comment" "$queued"
 watch "$(with_body "$(cat "$SENT")")" "" "$queued"
-export HANG='api --paginate *'
-# If it can't be read twice, the problem is said once and may be a repeat; the watch fails and
-# the other check still runs.
-RESTORE=failure ENDS=failed watch "$opened" $'comment\ncreate' "$night failure"
-[ "$(grep -c . "$HUNG")" = 2 ] || fail "the issue was not read twice"
-grep -q '^::warning::Nightly backup is failing: ' "$t/log" || fail "a problem is not in the log when the issue can't be read"
-[ "$(grep -c "$repeat" "$SENT")" = 1 ] || fail "not one message says that it may be a repeat"
-ENDS=failed watch "$opened" "comment" "$night failure"; said="$(cat "$SENT")"
-unset HANG
-# The next look finds that message too, and the next good night closes the issue it stands in.
-COMMENTS="[$(by "$bot" "$said")]"
-watch "$opened" "" "$night failure"
-watch "$opened" "close" "schedule 2026-12-29T03:30:00Z completed success" "$night failure"
-# The issue found at first is still known when the second search fails, or when only the
-# comment itself failed before.
-COMMENTS='[]'
-for at in "2 3" "3 4"; do
-  export HANG='*issue*' HANG_AT="$at"
-  ENDS=failed watch "$opened" "comment" "$night failure"
-  grep -q "$repeat" "$SENT" || fail "the message does not say that it may be a repeat"
+unset COMMENTS
+
+# Each step has its own two tries: find the issue, read what was said, write. With every mix
+# of first tries that fail, the message arrives once; if the watch can't see whether its first
+# try to write arrived, once more, with a note.
+repeat="could not check whether it said this before, so this may be a repeat"
+count() { grep -c "$1" "$SENT" || true; }
+export FAILS
+for find in "" find1; do for read in "" read1; do for write in "" write1 write1+; do
+  # The look after the first try to write is the next call that reads: the second or third.
+  look=read2; [ -z "$read" ] || look=read3
+  FAILS="$find $read $write"
+  watch "$opened" "comment" "$night failure"
+  [ "$(cat "$NUMBERS") $(count "$repeat")" = "comment 7 0" ] || fail "'$FAILS': not one message without a note"
+  [ -n "$write" ] || continue
+  FAILS="$FAILS $look"
+  want=comment; [ "$write" = write1 ] || want=$'comment\ncomment'
+  ENDS=failed watch "$opened" "$want" "$night failure"
+  [ "$(count "$repeat")" = 1 ] || fail "'$FAILS': the last message has no note"
+done; done; done
+# The same without an open issue; there is nothing to read then.
+for find in "" find1; do for write in "" write1 write1+; do
+  look=find2; [ -z "$find" ] || look=find3
+  FAILS="$find $write"
+  watch "" "create" "$night failure"
+  [ "$(count "$repeat")" = 0 ] || fail "'$FAILS': a note without need"
+  [ -n "$write" ] || continue
+  FAILS="$FAILS $look"
+  want=create; [ "$write" = write1 ] || want=$'create\ncreate'
+  ENDS=failed watch "" "$want" "$night failure"
+  [ "$(count "$repeat")" = 1 ] || fail "'$FAILS': the last message has no note"
+done; done
+
+# A step that fails twice. The other check still runs.
+FAILS="read1 read2" RESTORE=failure ENDS=failed watch "$opened" $'comment\ncreate' "$night failure"
+[ "$(count "$repeat")" = 1 ] || fail "read twice in vain: no note"
+FAILS="read1 read2 write1" ENDS=failed watch "$opened" "comment" "$night failure"
+FAILS="write1 write2" RESTORE=failure ENDS=failed watch "$opened" "create" "$night failure"
+# shellcheck disable=SC2016 # the backquotes are text
+grep -q '^::warning::Nightly backup is failing: The last run ended `failure`: run/1' "$t/log" || fail "a problem that can't be written is not in the log"
+FAILS="" watch same "comment" "$night failure"
+# Two in vain for the list: a new issue. If the list is there again after a failed write, the
+# message goes to the issue that was open all the time.
+FAILS="find1 find2 write1" ENDS=failed watch "$opened" "comment" "$night failure"
+[ "$(cat "$NUMBERS") $(count "$repeat")" = "comment 7 1" ] || fail "not on the open issue, with a note"
+for ORDER in oldest newest; do
+  export ORDER
+  FAILS="find1 find2" ENDS=failed watch "$opened" "create" "$night failure"
+  [ "$(count "$repeat")" = 1 ] || fail "two searches in vain: no note"
+  # From then on everything goes to the oldest one again, and a success closes both.
+  FAILS="" watch same "comment" "$night failure"
+  [ "$(cat "$NUMBERS")" = "comment 7" ] || fail "$ORDER first: not on the oldest issue"
+  FAILS="" watch same "" "$night failure"
+  FAILS="" watch same $'close\nclose' "schedule 2026-12-29T07:30:00Z completed success" "$night failure"
 done
-# One failed read, then a good one: no repeat.
-HANG_AT=2
-COMMENTS="[$(by "$bot" "$failed")]"; watch "$opened" "" "$night failure"
-COMMENTS='[]'; watch "$opened" "comment" "$night failure"
-if grep -q "$repeat" "$SENT"; then fail "one failed read makes a message that may be a repeat"; fi
-unset HANG HANG_AT COMMENTS
+
+# A success closes every open issue that is older, and only those.
+many='[{"number":9,"createdAt":"2026-12-28T09:15:00Z"},{"number":7,"createdAt":"2026-12-27T07:15:00Z"},{"number":8,"createdAt":"2026-12-28T07:15:00Z"},{"number":11,"createdAt":"2026-12-29T06:15:00Z"}]'
+many="$(jq -c 'map(. + {title: "Nightly backup is failing"})' <<<"$many")"
+for FAILS in "" close1 "find1 close2"; do
+  watch "$many" $'close\nclose\nclose' "$night success"
+  [ "$(sort "$NUMBERS")" = $'close 7\nclose 8\nclose 9' ] || fail "'$FAILS': not the three older issues"
+done
+# One that can't be closed doesn't keep the others open, and is closed next time.
+FAILS="close1 close2" RESTORE=failure ENDS=failed watch "$many" $'close\nclose\ncreate' "$night success"
+FAILS="" watch same "close" "$night success"
+[ "$(cat "$NUMBERS")" = "close 7" ] || fail "the issue that was left is not closed next time"
+FAILS="find1 find2" ENDS=failed watch "$many" "" "$night success"
+FAILS=""
+# Closing stops in time.
+grep -q 'SECONDS + 50' "$t/watch.sh" || fail "closing has no end"
+cp "$t/watch.sh" "$t/kept.sh"; sed 's/SECONDS + 50/SECONDS + 0/' "$t/kept.sh" > "$t/watch.sh"
+ENDS=failed watch "$many" "" "$night success"
+mv "$t/kept.sh" "$t/watch.sh"
+# The most calls about issues that one check can make: 7, and 3 pauses. The other check makes 1.
+FAILS="find1 read1 read2 write1 read3 write2" ENDS=failed watch "$opened" "" "$night failure"
+[ "$(grep -c . "$DONE") $(grep -c . "$SLEPT")" = "8 3" ] || fail "not the calls that the time was counted for"
+unset FAILS ORDER
 
 echo "backup names: all checks passed"
