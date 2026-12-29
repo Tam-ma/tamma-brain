@@ -50,8 +50,9 @@ on:
           - upgrade
           - restore
           - reset_empty
+          - start_again
       pool_upgrade_pool:
-        description: "Pool to move, restore, or reset empty (either may go first; the other must be healthy)"
+        description: "Pool to move, restore, reset empty or start again (either may go first; the other must be healthy, except for start_again)"
         required: false
         default: ""
         type: choice
@@ -60,12 +61,12 @@ on:
           - desktop
           - saas
       pool_upgrade_image_tag:
-        description: "Approved tamma-elsa tag (sha-<commit>, listed in deploy/hetzner/paused-runs.sh) for upgrade or reset_empty (leave empty for restore)"
+        description: "Approved tamma-elsa tag (sha-<commit>, listed in deploy/hetzner/paused-runs.sh) for upgrade or reset_empty (leave empty for restore and start_again)"
         required: false
         default: ""
         type: string
       pool_upgrade_restore_move_id:
-        description: "Move ID to restore (required for restore; must match the current unfinished move's backup; leave empty for upgrade/reset_empty)"
+        description: "Move ID to restore (required for restore; must match the current unfinished move's backup; leave empty for every other action)"
         required: false
         default: ""
         type: string
@@ -110,13 +111,13 @@ jobs:
     # more than what is left of, except to its final report, which gets up to 400s of its own after it. What a fresh
     # upgrade that goes back at the last moment needs at most is added up there,
     # with the +10s timeout -k grace of every limited call and one shared limit for calls that belong together:
-    #   pre-close 4135s (done file/sessions/stage 300s + pull 910s + image/settings/gateway checks and space 1010s
+    #   pre-close 4205s (done file/sessions/stage 300s + pull 910s + image/settings/gateway checks and space 1080s
     #     + flow health/index reads 240s + 4 manifest reads with one shared limit 165s + trial dump 1360s + run checks 150s)
     #   + close-to-new 3628s (sessions/close/drain 604s + stop/studio/inspect 530s + sessions/open runs 604s + backup/space 1470s
     #     + second stopped/post-stop checks 340s + settings/move writes 80s)
     #   + go-back 2544s (re-stop 130s + checks 300s + up 310s + wait_ready 310s + flow list 230s
     #     + move file/studio 120s + open/live/fallback/report 1144s)
-    #   = 10307s (~171.8m) <= RUN_DEADLINE_SECONDS=11040s (184m); with the final report after the deadline at most
+    #   = 10377s (~173.0m) <= RUN_DEADLINE_SECONDS=11040s (184m); with the final report after the deadline at most
     #   = 11440s (~190.7m), which leaves 4m for checkout/SSH/upload even then -> 195m.
     timeout-minutes: ${{ inputs.pool_upgrade_action != '' && 195 || 145 }}
     steps:
@@ -324,7 +325,7 @@ jobs:
             if [ "$EVENT_NAME" != "workflow_dispatch" ]; then
               echo "::error::pool_upgrade_action is allowed only on manual workflow_dispatch runs."; exit 1
             fi
-            if [[ ! "$POOL_UPGRADE_ACTION" =~ ^(upgrade|restore|reset_empty)$ ]]; then
+            if [[ ! "$POOL_UPGRADE_ACTION" =~ ^(upgrade|restore|reset_empty|start_again)$ ]]; then
               echo "::error::Invalid pool_upgrade_action."; exit 1
             fi
             if [[ ! "$POOL_UPGRADE_POOL" =~ ^(desktop|saas)$ ]]; then
@@ -336,6 +337,10 @@ jobs:
               fi
               if [[ ! "$POOL_UPGRADE_RESTORE_MOVE_ID" =~ ^[A-Za-z0-9._-]+$ ]]; then
                 echo "::error::pool_upgrade_restore_move_id is required for restore and must match the unfinished move's id."; exit 1
+              fi
+            elif [ "$POOL_UPGRADE_ACTION" = "start_again" ]; then
+              if [ -n "$POOL_UPGRADE_IMAGE_TAG$POOL_UPGRADE_RESTORE_MOVE_ID" ]; then
+                echo "::error::Set only pool_upgrade_pool for start_again: it uses the image the pool last ran."; exit 1
               fi
             else
               if [ -n "$POOL_UPGRADE_RESTORE_MOVE_ID" ]; then
@@ -419,15 +424,15 @@ jobs:
           REMOTE_PREFLIGHT
 
           # Optional GHCR auth for private images (e.g. tamma-elsa) over stdin.
-          # A restore goes on without it: its image is normally on the host already, and
+          # A restore or start_again goes on without it: its image is normally on the host already, and
           # run-pool-move-remote.sh stops before touching the pool if it is not.
           if [ -n "$GHCR_PULL_TOKEN" ]; then
             if ! printf '%s' "$GHCR_PULL_TOKEN" | ssh "${SSH_OPTS[@]}" "$TARGET" "docker login ghcr.io -u '$GHCR_PULL_USER' --password-stdin >/dev/null"; then
-              if [ "$POOL_UPGRADE_ACTION" != "restore" ]; then
+              if [[ ! "$POOL_UPGRADE_ACTION" =~ ^(restore|start_again)$ ]]; then
                 echo "::error title=Registry login::Could not log in to ghcr.io on the host."
                 exit 1
               fi
-              echo "::warning title=Registry login::Could not log in to ghcr.io on the host; the restore goes on with the image on the host."
+              echo "::warning title=Registry login::Could not log in to ghcr.io on the host; ${POOL_UPGRADE_ACTION} goes on with the image on the host."
             fi
           fi
 
@@ -653,6 +658,10 @@ jobs:
             exit 75
           fi
 
+          # First of all: a deploy that is refused here has installed nothing and left .env as it was.
+          CELLS="$(SAVED_ELSA_TAG_DESKTOP="$SAVED_ELSA_TAG_DESKTOP" SAVED_ELSA_TAG_SAAS="$SAVED_ELSA_TAG_SAAS" \
+            bash "${STAGE_DIR}/apply-pool-pins.sh" \
+              /opt/tamma-brain/deploy/.env "${STAGE_DIR}/.env.incoming" "$STATE_DIR" "$CELLS")"
           # Install staged files into shared /opt/tamma-brain/deploy only while holding deploy.lock.
           for sf in docker-compose.cells.yml roll-cells.sh apply-pool-pins.sh paused-runs.sh stuck-runs.sh; do
             if [ -f "${STAGE_DIR}/${sf}" ]; then
@@ -676,9 +685,6 @@ jobs:
           fi
 
           rm -f cell-health.tsv cell-collect.sh deploy-cells.txt
-          CELLS="$(SAVED_ELSA_TAG_DESKTOP="$SAVED_ELSA_TAG_DESKTOP" SAVED_ELSA_TAG_SAAS="$SAVED_ELSA_TAG_SAAS" \
-            bash /opt/tamma-brain/deploy/apply-pool-pins.sh \
-              /opt/tamma-brain/deploy/.env "${STAGE_DIR}/.env.incoming" "$STATE_DIR" "$CELLS")"
           mv "${STAGE_DIR}/.env.incoming" /opt/tamma-brain/deploy/.env
           rm -rf "$STAGE_DIR"
           if [ -n "${CELLS// /}" ]; then

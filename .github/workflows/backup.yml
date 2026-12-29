@@ -73,8 +73,8 @@ jobs:
     if: needs.gate.outputs.run == 'true'
     runs-on: ubuntu-latest
     environment: production
-    # 190m bounded deploy.lock wait (above upgrade-cell-pool.sh 184m deadline + reserve) + 40m dump/upload.
-    timeout-minutes: 230
+    # 195m bounded deploy.lock wait (BACKUP_LOCK_WAIT=11700s, above the longest pool move and its report) + 40m dump/upload.
+    timeout-minutes: 235
     steps:
       - uses: actions/checkout@v4
         with:

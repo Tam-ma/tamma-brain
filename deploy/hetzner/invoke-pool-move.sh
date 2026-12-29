@@ -30,7 +30,7 @@ REMOTE_DEPLOY_DIR="${REMOTE_DEPLOY_DIR:-/opt/tamma-brain/deploy}"
 [[ "$OP_ID" =~ ^[A-Za-z0-9._-]+$ ]] || { echo "::error::Invalid operation id." >&2; exit 2; }
 STAGE_ATTEMPT="$RUN_ATTEMPT"
 if ! [[ "$STAGE_ATTEMPT" =~ ^[A-Za-z0-9._-]+$ ]]; then STAGE_ATTEMPT="retry"; RUN_ATTEMPT="invalid"; fi
-[[ "$ACTION" =~ ^(upgrade|restore|reset_empty)$ ]] || { echo "::error::Invalid pool_upgrade_action." >&2; exit 2; }
+[[ "$ACTION" =~ ^(upgrade|restore|reset_empty|start_again)$ ]] || { echo "::error::Invalid pool_upgrade_action." >&2; exit 2; }
 [[ "$POOL" =~ ^(desktop|saas)$ ]] || { echo "::error::Invalid pool_upgrade_pool." >&2; exit 2; }
 [[ "$ACCEPT_UNCLEAN" =~ ^(0|1)$ ]] || { echo "::error::Invalid accept_unclean_stop." >&2; exit 2; }
 [[ "$ACCEPT_UNEXPECTED_RUNS" =~ ^(0|1)$ ]] || { echo "::error::Invalid accept_unexpected_runs." >&2; exit 2; }
@@ -41,6 +41,11 @@ if [ "$ACTION" = "restore" ]; then
   fi
   [[ "$RESTORE_MOVE_ID" =~ ^[A-Za-z0-9._-]+$ ]] \
     || { echo "::error::pool_upgrade_restore_move_id is required for restore." >&2; exit 2; }
+elif [ "$ACTION" = "start_again" ]; then
+  if [ -n "$IMAGE_TAG$RESTORE_MOVE_ID" ]; then
+    echo "::error::start_again takes only the pool: it uses the image the pool last ran." >&2
+    exit 2
+  fi
 else
   if [ -n "$RESTORE_MOVE_ID" ]; then
     echo "::error::Do not provide pool_upgrade_restore_move_id except for restore." >&2
@@ -107,9 +112,10 @@ if [ "$got_action" != "$ACTION" ] || [ "$got_pool" != "$POOL" ]; then
   echo "::error::Whole-pool move finished line mismatch (got action=${got_action} pool=${got_pool}, expected action=${ACTION} pool=${POOL})." >&2
   exit 1
 fi
-if [ "$ACTION" != "restore" ] && [ "$got_tag" != "$IMAGE_TAG" ]; then
+if [[ ! "$ACTION" =~ ^(restore|start_again)$ ]] && [ "$got_tag" != "$IMAGE_TAG" ]; then
   echo "::error::Whole-pool move finished tag mismatch (got ${got_tag}, expected ${IMAGE_TAG})." >&2
   exit 1
 fi
 
+if [ "$ACTION" = "start_again" ]; then echo "::notice::Pool ${POOL} runs again (tag ${got_tag})."; exit 0; fi
 echo "::notice::Pool ${POOL} ${ACTION} succeeded (tag ${got_tag}). Update GitHub Environment variable TAMMA_ELSA_TAG_${POOL^^}=${got_tag} when ready."

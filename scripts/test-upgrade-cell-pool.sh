@@ -183,7 +183,7 @@ run_p6 "quote in GHCR_PULL_USER rejected" 1 "::error::GHCR_PULL_USER" GHCR_PULL_
 run_p6 "quote in GITHUB_RUN_ID rejected" 1 "::error::GITHUB_RUN_ID" GITHUB_RUN_ID="123';id"
 run_p6 "quote in GITHUB_RUN_ATTEMPT rejected" 1 "::error::GITHUB_RUN_ATTEMPT" GITHUB_RUN_ATTEMPT="1';id"
 
-# Registry login: a restore goes on without it, everything else stops.
+# Registry login: a restore and start_again go on without it, everything else stops.
 login_block="$(awk '
   /^          if \[ -n "\$GHCR_PULL_TOKEN" \]; then$/ { on = 1 }
   on { print substr($0, 11) }
@@ -201,28 +201,25 @@ echo reached-the-move' 2>&1)" || rc=$?
 }
 run_login 0 reached-the-move 0 upgrade
 run_login 0 reached-the-move 1 restore
+run_login 0 reached-the-move 1 start_again
 run_login 1 '::error title=Registry login::' 1 upgrade
 run_login 1 '::error title=Registry login::' 1 reset_empty
 run_login 1 '::error title=Registry login::' 1 ''
 
 # 3. apply-pool-pins.sh: unfinished move, one-off tag keeps pin, saved var clears pin
 mkdir -p "$stub/pins/state" "$stub/pins/bin"
-# Volumes of the project: PINS_VOLUMES="<name> ...". PINS_PROJECT is the only project there is.
-# Containers: PINS_CELLS="<service>=<image id> ...". Local images: PINS_IMAGES="<tag>=<image id> ...".
+# PINS_PROJECT is the only project there is. It has no database or volume to ask about: such a question is noted.
+# Containers: PINS_CELLS="<service>=<image id> ...", stopped ones: PINS_STOPPED="<service> ...". Local images: PINS_IMAGES="<tag>=<image id> ...".
 cat > "$stub/pins/bin/docker" <<'STUB'
 #!/usr/bin/env bash
-if [[ "${1:-}" =~ ^(ps|volume)$ ]]; then
+if [ "${1:-}" = "ps" ]; then
   if [ "${PINS_DOCKER_DOWN:-0}" = "1" ]; then exit 1; fi
   if [[ "$*" != *"label=com.docker.compose.project=${PINS_PROJECT:-tamma-cells} "* ]]; then exit 0; fi
 fi
 case "${1:-}" in
-  volume)
-    [ "${PINS_VOLUMES_DOWN:-0}" = "0" ] || exit 1
-    for v in ${PINS_VOLUMES:-}; do
-      if [[ "$*" == *"label=com.docker.compose.volume=${v}" ]]; then echo "$v"; fi
-    done ;;
   ps)
     for c in ${PINS_CELLS:-}; do
+      if [ "$2" = "-q" ] && [[ " ${PINS_STOPPED:-} " == *" ${c%%=*} "* ]]; then continue; fi
       if [[ "$*" == *"label=com.docker.compose.service=${c%%=*}"* ]]; then echo "cid-${c%%=*}"; fi
     done ;;
   inspect)
@@ -234,14 +231,14 @@ case "${1:-}" in
       if [[ "${!#}" == *":${i%%=*}" ]]; then echo "${i#*=}"; exit 0; fi
     done; exit 1 ;;
   exec)
-    if [[ "$*" == *psql* ]]; then cat >/dev/null; if [ "${PINS_TABLE:-present}" = "fail" ]; then exit 1; fi; echo "${PINS_TABLE:-present}"; exit "${PINS_TABLE_RC:-0}"; fi
     if [ "${PINS_HEALTH_BAD:-0}" = "1" ]; then exit 1; fi
     if [ "${PINS_HEALTH_NO_FLOWS:-0}" = "1" ]; then printf '{"ready":true}\n'; exit 0; fi
     printf '{"ready":true,"flows":{"channel":"%s","seq":1,"checked_at":"2026-01-01T00:00:00Z","last_failure":null}}\n' "${PINS_FLOW_CHANNEL:-production}" ;;
-  *) exit 1 ;;
+  *) echo "$*" >> "$PINS_ASKED"; exit 1 ;;
 esac
 STUB
 chmod +x "$stub/pins/bin/docker"
+export PINS_ASKED="$stub/pins/asked"
 if ! command -v timeout >/dev/null 2>&1; then
   cat > "$stub/pins/bin/timeout" <<'STUB'
 #!/usr/bin/env bash
@@ -272,6 +269,8 @@ TAMMA_ELSA_DESKTOP_IMAGE=ghcr.io/tam-ma/tamma-elsa:sha-bbbbbbb
 TAMMA_ELSA_SAAS_IMAGE=ghcr.io/tam-ma/tamma-elsa:sha-aaaaaaa
 ENV
 
+# The cells of these pools, unless a check names others.
+export PINS_CELLS="desktop-cell-1=sha256:c saas-cell-1=sha256:a" PINS_IMAGES="sha-ccccccc=sha256:c sha-aaaaaaa=sha256:a"
 printf 'MOVE_ACTION=upgrade\n' > "$stub/pins/state/move-desktop.env"
 cells_out="$(bash "$pins" "$stub/pins/old.env" "$stub/pins/new.env" "$stub/pins/state" \
   "desktop-cell-1=desktop desktop-cell-2=desktop saas-cell-1=saas saas-cell-2=saas" 2>"$stub/pins/err")"
@@ -299,7 +298,7 @@ SAVED_ELSA_TAG_DESKTOP="sha-ccccccc" SAVED_ELSA_TAG_SAAS="sha-aaaaaaa" \
 [ ! -f "$stub/pins/state/pin-desktop.env" ] || fail "pin not cleared when saved variable matched"
 
 # 3b. A normal deploy never changes a pool's engine image, whichever pool, tag or input it comes
-#     from; the refusal leaves pins and the running .env alone. A host without images takes any.
+#     from; the refusal leaves pins and the running .env alone.
 printf 'PIN_IMAGE=ghcr.io/tam-ma/tamma-elsa:sha-ccccccc\nPIN_TAG=sha-ccccccc\n' > "$stub/pins/state/pin-desktop.env"
 sha_old="$(sha256sum < "$stub/pins/old.env")"
 for imgs in "ddddddd aaaaaaa" "ccccccc ddddddd"; do
@@ -314,58 +313,61 @@ for imgs in "ddddddd aaaaaaa" "ccccccc ddddddd"; do
   [ "$(sha256sum < "$stub/pins/old.env")" = "$sha_old" ] || fail "a refused deploy changed the running .env"
 done
 rm -f "$stub/pins/state/pin-desktop.env"
-bash "$pins" "$stub/pins/none.env" "$stub/pins/new.env" "$stub/pins/state" "desktop-cell-1=desktop" >/dev/null 2>&1 \
-  || fail "a new host was refused"
+unset PINS_CELLS PINS_IMAGES
 
 # 3c. The same tag is not enough: what counts is the image the pool's containers run. A tag that
 #     points to another image here, cells that differ, or an unreadable answer refuse the deploy,
-#     also when .env is missing or names no image. Only a host without cells and images is new.
+#     also when .env is missing or names no image. A pool without cells is always refused, a new one, too.
 printf 'TAMMA_ELSA_DESKTOP_IMAGE=ghcr.io/tam-ma/tamma-elsa:sha-ccccccc\nTAMMA_ELSA_SAAS_IMAGE=ghcr.io/tam-ma/tamma-elsa:sha-aaaaaaa\n' > "$stub/pins/new.env"
 run_pins() {
   local want_rc="$1" what="$2" old_env="$3"; shift 3
-  local rc=0 out=""
+  local rc=0
   out="$(env "$@" bash "$pins" "$old_env" "$stub/pins/new.env" "$stub/pins/state" "desktop-cell-1=desktop desktop-cell-2=desktop saas-cell-1=saas saas-cell-2=saas" 2>&1)" || rc=$?
   [ "$rc" -eq "$want_rc" ] || fail "engine check ($what): rc=$rc, want $want_rc ($out)"
-  if [ "$want_rc" -ne 0 ] && ! grep -q 'Engine change refused' <<<"$out"; then fail "engine check ($what): no clear refusal ($out)"; fi
+  if [ "$want_rc" -ne 0 ] && ! grep -qE 'Engine change refused|Pool without cells' <<<"$out"; then fail "engine check ($what): no clear refusal ($out)"; fi
 }
 same="desktop-cell-1=sha256:c desktop-cell-2=sha256:c saas-cell-1=sha256:a saas-cell-2=sha256:a"
 local_imgs="sha-ccccccc=sha256:c sha-aaaaaaa=sha256:a"
 run_pins 0 "same image" "$stub/pins/old.env" PINS_CELLS="$same" PINS_IMAGES="$local_imgs"
 run_pins 0 "same image, no recorded .env" "$stub/pins/none.env" PINS_CELLS="$same" PINS_IMAGES="$local_imgs"
-run_pins 0 "recorded image, neither containers nor a database" "$stub/pins/old.env" PINS_CELLS="" PINS_IMAGES=""
-# A database without cells: nothing shows which engine wrote it.
+# Without a cell nothing shows which engine wrote the database. Whatever else there is, nobody asks about it, and the
+# message names the one way there is.
+no_cells() {
+  grep -q 'pool_upgrade_action=start_again, pool_upgrade_pool='"$1" <<<"$out" || fail "engine check: a pool without $2 cells: the way back is not named ($out)"
+  grep -q 'No container, setting or pin was changed' <<<"$out" || fail "engine check: a pool without $2 cells: does not say that nothing changed ($out)"
+}
 for e in old none; do
-  run_pins 3 "a database but no containers ($e.env)" "$stub/pins/$e.env" PINS_VOLUMES="elsa-saas-pg" PINS_IMAGES="$local_imgs"
+  run_pins 3 "no cells at all ($e.env)" "$stub/pins/$e.env" PINS_IMAGES="$local_imgs"; no_cells desktop any
+  run_pins 3 "no cells in one pool ($e.env)" "$stub/pins/$e.env" PINS_CELLS="desktop-cell-1=sha256:c desktop-cell-2=sha256:c saas-db=sha256:a" PINS_IMAGES="$local_imgs"; no_cells saas any
 done
-# Only one that answers that it has no table of runs is new. Any other answer, or none, is not.
-for t in present fail other; do
-  run_pins 3 "a database without cells, table: $t" "$stub/pins/none.env" PINS_VOLUMES="elsa-saas-pg" PINS_CELLS="elsa-saas-db=sha256:db" PINS_TABLE="$t"
-done
-for t in 1 124; do
-  run_pins 3 "an empty database whose answer ended with $t" "$stub/pins/none.env" PINS_VOLUMES="elsa-saas-pg" PINS_CELLS="elsa-saas-db=sha256:db" PINS_TABLE=missing PINS_TABLE_RC="$t"
-done
-run_pins 0 "an empty database without cells" "$stub/pins/none.env" PINS_VOLUMES="elsa-saas-pg" PINS_CELLS="elsa-saas-db=sha256:db" PINS_TABLE=missing
-run_pins 3 "volumes can't be read" "$stub/pins/none.env" PINS_VOLUMES_DOWN=1
+# No setting makes an exception.
+run_pins 3 "no cells, whatever is set" "$stub/pins/none.env" PINS_IMAGES="$local_imgs" FORCE=1 NEW_POOL=1 ACCEPT_NEW_POOL=1; no_cells desktop any
+# One stopped cell is started by the deploy. With both stopped nothing says which flow channel they use.
+run_pins 0 "one cell is stopped" "$stub/pins/old.env" PINS_CELLS="$same" PINS_STOPPED="desktop-cell-2" PINS_IMAGES="$local_imgs"
+run_pins 3 "both cells are stopped" "$stub/pins/old.env" PINS_CELLS="$same" PINS_STOPPED="desktop-cell-1 desktop-cell-2" PINS_IMAGES="$local_imgs"; no_cells desktop running
 # Another Compose project on this host does not count, and the project can be named.
-run_pins 0 "cells and database of another project" "$stub/pins/old.env" PINS_PROJECT=other PINS_CELLS="${same//sha256:c/sha256:x}" PINS_VOLUMES="elsa-saas-pg" PINS_IMAGES="$local_imgs"
-run_pins 3 "a project of another name" "$stub/pins/old.env" PINS_PROJECT=other COMPOSE_PROJECT=other PINS_CELLS="${same//sha256:c/sha256:x}" PINS_IMAGES="$local_imgs"
+run_pins 3 "only cells of another project" "$stub/pins/old.env" PINS_PROJECT=other PINS_CELLS="$same" PINS_IMAGES="$local_imgs"; no_cells desktop any
+run_pins 0 "a project of another name" "$stub/pins/old.env" PINS_PROJECT=other COMPOSE_PROJECT=other PINS_CELLS="$same" PINS_IMAGES="$local_imgs"
+run_pins 3 "another image in a project of another name" "$stub/pins/old.env" PINS_PROJECT=other COMPOSE_PROJECT=other PINS_CELLS="${same//sha256:c/sha256:x}" PINS_IMAGES="$local_imgs"
 run_pins 3 "tag points to another image" "$stub/pins/old.env" PINS_CELLS="$same" PINS_IMAGES="sha-ccccccc=sha256:new sha-aaaaaaa=sha256:a"
 run_pins 3 "other image, no recorded .env" "$stub/pins/none.env" PINS_CELLS="$same" PINS_IMAGES="sha-ccccccc=sha256:new sha-aaaaaaa=sha256:a"
 run_pins 3 "image not on the host" "$stub/pins/none.env" PINS_CELLS="$same" PINS_IMAGES="sha-aaaaaaa=sha256:a"
 run_pins 3 "cells of one pool differ" "$stub/pins/old.env" PINS_CELLS="${same/saas-cell-2=sha256:a/saas-cell-2=sha256:b}" PINS_IMAGES="$local_imgs"
 run_pins 3 "docker does not answer" "$stub/pins/none.env" PINS_DOCKER_DOWN=1
+[ ! -e "$PINS_ASKED" ] || fail "the engine check asked about something else than cells and images: $(sort -u "$PINS_ASKED")"
 PATH="$PINS_PATH_BEFORE"
 # Such a pool's image is never pulled again, so the checked one is the one that starts.
 grep -q 'pull --policy missing "${CELL_SVCS\[@\]}"' "$wf" || fail "deploy-hetzner.yml may pull a cell image that is already here"
 if grep -q 'PULL_SVCS+=("${entry%%=\*}")' "$wf"; then fail "deploy-hetzner.yml pulls the cells with the other images"; fi
-# The workflow's own lines: a refusal ends the script before .env is replaced.
+# The workflow's own lines: a refusal ends the script before .env is replaced or any file is installed.
 apply_block="$(awk '/^          CELLS="\$\(SAVED_ELSA_TAG_DESKTOP=/{on=1} on{print substr($0, 11)} on && /\.env\.incoming" \/opt\/tamma-brain\/deploy\/\.env$/{exit}' "$wf" | sed "s#/opt/tamma-brain/deploy#$stub/pins/deploy#g")"
 mkdir -p "$stub/pins/deploy" "$stub/pins/stage"; echo OLD > "$stub/pins/deploy/.env"; echo NEW > "$stub/pins/stage/.env.incoming"
-printf 'exit 3\n' > "$stub/pins/deploy/apply-pool-pins.sh"
+printf 'exit 3\n' > "$stub/pins/stage/apply-pool-pins.sh"; echo NEW > "$stub/pins/stage/docker-compose.cells.yml"
 rc=0; STAGE_DIR="$stub/pins/stage" STATE_DIR="$stub/pins/state" CELLS=x SAVED_ELSA_TAG_DESKTOP="" SAVED_ELSA_TAG_SAAS="" bash -euo pipefail -c "$apply_block" >/dev/null 2>&1 || rc=$?
 if [ "$rc" -ne 3 ] || [ "$(cat "$stub/pins/deploy/.env")" != "OLD" ]; then fail "a refused deploy replaced .env or went on (rc=$rc)"; fi
+[ "$(ls -A "$stub/pins/deploy")" = ".env" ] || fail "a refused deploy installed files: $(ls -A "$stub/pins/deploy")"
 # The workflow takes the script's answer in a plain assignment under set -e, before it replaces .env.
-awk '/apply-pool-pins.sh \\$/{a=NR} /mv "\$\{STAGE_DIR\}\/.env.incoming"/{m=NR} /bash roll-cells.sh/{r=NR} END{exit !(a && m && r && a<m && m<r)}' "$wf" \
+awk '/apply-pool-pins.sh" \\$/{a=NR} /mv "\$\{STAGE_DIR\}\/.env.incoming"/{m=NR} /bash roll-cells.sh/{r=NR} END{exit !(a && m && r && a<m && m<r)}' "$wf" \
   || fail "deploy-hetzner.yml must run apply-pool-pins.sh before it replaces .env and rolls cells"
 
 # 4. Input guards in invoke-pool-move.sh (restore rejects typed tag, requires RESTORE_MOVE_ID; upgrade rejects RESTORE_MOVE_ID)
@@ -583,6 +585,8 @@ id_for_ref() {
 cmd="${1:-}"; shift || true
 case "$cmd" in
   ps)
+    # With STUB_STUDIO_RENAMED=1 only the labels say what the containers are.
+    if [ "${STUB_STUDIO_RENAMED:-0}" = "1" ] && [[ "$*" == *"name="* ]]; then exit 0; fi
     if [ ! -f "$STUB_DIR/studio_off" ]; then printf '%s\n' "${STUB_STUDIO:-}"; fi
     if [[ "$*" != *"label=com.docker.compose.project=tamma-cells "* ]]; then printf '%s\n' "${STUB_STUDIO_ELSEWHERE:-}"; fi
     exit "${STUB_STUDIO_RC:-0}" ;;
@@ -603,6 +607,10 @@ case "$cmd" in
   image)
     if [ "${STUB_MISSING_IMAGE:-0}" = "1" ]; then exit 1; fi
     img_arg="${*: -1}"
+    if [[ "$img_arg" == postgres:* ]]; then
+      if [ -z "${STUB_DB_IMAGE_ID-sha256:stub-db}" ]; then exit 1; fi
+      echo "${STUB_DB_IMAGE_ID:-sha256:stub-db}"; exit 0
+    fi
     if [[ "$*" == *"{{.Id}}"* ]]; then
       tag_key="$(printf '%s' "$img_arg" | tr '/:@' '___')"
       if [ -n "${STUB_TARGET_LATE:-}" ] && [ "$img_arg" = "${TARGET_IMAGE:-}" ] && [ -f "$STUB_DIR/state/move-desktop.env" ]; then
@@ -679,6 +687,7 @@ case "$cmd" in
         printf '%s %s\n' "$ref" "$img_id" ;;
       "{{.Image}}")
         svc_name="${target#cid-}"
+        if [[ "$svc_name" == elsa-*-db ]]; then echo "${STUB_DB_RUNS-sha256:stub-db}"; exit "${STUB_DB_INSPECT_RC:-0}"; fi
         if [ -n "${STUB_WRONG_IMAGE_CELL:-}" ] && [ "$target" = "cid-${STUB_WRONG_IMAGE_CELL}" ] && [ -f "$STUB_DIR/state/move-desktop.env" ]; then
           echo "sha256:wrong-old-image"
         elif [ -n "${STUB_SECOND_CID_WRONG_IMG:-}" ] && [ "$target" = "cid-extra-${STUB_SECOND_CID_WRONG_IMG}" ]; then
@@ -741,7 +750,7 @@ case "$cmd" in
     case "${1:-}" in
       pg_isready) printf 'db_isready\n' >> "$STUB_LOG"; exit 0 ;;
       pg_dump) printf 'db_dump\n' >> "$STUB_LOG"; if [ "${STUB_DUMP_FAILS:-0}" = "1" ]; then exit 1; fi; printf 'PGDMP-stub\n'; exit 0 ;;
-      pg_restore) printf 'db_restore_verify\n' >> "$STUB_LOG"; cat >/dev/null; exit 0 ;;
+      pg_restore) printf 'db_restore_verify\n' >> "$STUB_LOG"; cat >/dev/null; exit "${STUB_VERIFY_RC:-0}" ;;
       df) printf 'Filesystem 1024-blocks Used Available Capacity Mounted on\n/dev/vda 9999999 1000 9998999 1%% /var/lib/postgresql/data\n'; exit 0 ;;
       sh)
         printf 'db_sh\n' >> "$STUB_LOG"
@@ -909,7 +918,7 @@ print(json.dumps({"schema": "tamma.signed-flow-index.v1", "payload": b64, "signa
         printf 'up_env %s\n' "${TAMMA_ELSA_DESKTOP_IMAGE-none}${TAMMA_ELSA_SAAS_IMAGE-none}${TAMMA_ELSA_SERVER_IMAGE-none}" >> "$STUB_LOG"
         if [ "${STUB_LIMIT_HIT:-}" = "up" ]; then exec sleep 60 9>&-; fi
         if [ "${STUB_UP_FAILS:-0}" = "1" ]; then exit 1; fi
-        if [[ "$*" == *--no-recreate* ]]; then
+        if [[ "$*" == *--no-recreate* ]] && [[ "$*" == *-cell-* ]]; then
           if [ "${STUB_GOBACK_UP_FAILS:-0}" = "1" ]; then
             echo "exited false" > "$STUB_DIR/cell_state.desktop-cell-1"
             echo "exited false" > "$STUB_DIR/cell_state.desktop-cell-2"
@@ -931,11 +940,16 @@ print(json.dumps({"schema": "tamma.signed-flow-index.v1", "payload": b64, "signa
             eimg="$(grep -m1 "^TAMMA_ELSA_${pk}_IMAGE=" "$STUB_DIR/.env" 2>/dev/null | cut -d= -f2- || true)"
             if [ -n "$eimg" ]; then id_for_ref "$eimg" > "$STUB_DIR/running_img.${a}"; fi
             echo "running true" > "$STUB_DIR/cell_state.${a}"
+            rm -f "$STUB_DIR/removed.${a}"
           fi
         done
         exit 0 ;;
       start) if [ "${STUB_STUDIO_START_RC:-0}" = "0" ]; then rm -f "$STUB_DIR/studio_off"; fi; exit "${STUB_STUDIO_START_RC:-0}" ;;
       config)
+        if [[ "$*" == *"--format json"* ]]; then
+          printf '{"services":{"elsa-desktop-db":{"image":"postgres:16-alpine"},"elsa-saas-db":{"image":"postgres:16-alpine"}}}\n'
+          exit "${STUB_CONFIG_JSON_RC:-0}"
+        fi
         printf 'config_image %s\n' "${TAMMA_ELSA_DESKTOP_IMAGE:-none}" >> "$STUB_LOG"
         if [ "${STUB_CONFIG_LATE_FAILS:-0}" = "1" ] && [ -f "$STUB_DIR/state/move-desktop.env" ]; then exit 1; fi
         exit 0 ;;
@@ -953,6 +967,7 @@ print(json.dumps({"schema": "tamma.signed-flow-index.v1", "payload": b64, "signa
         if [ -f "$STUB_DIR/no_containers" ] && [[ "$ps_svc" == desktop-* ]]; then
           exit 0
         fi
+        if [ -f "$STUB_DIR/removed.$ps_svc" ]; then exit 0; fi
         if [ -n "${STUB_MISSING_CONTAINER:-}" ] && [ "$ps_svc" = "$STUB_MISSING_CONTAINER" ] && [ -f "$STUB_DIR/state/move-desktop.env" ]; then
           if ! grep -q '^compose up --pull never -d --no-recreate' "$STUB_LOG" 2>/dev/null; then
             exit 0
@@ -1318,7 +1333,7 @@ STUB
     # shellcheck disable=SC1091
     dirty_mid="$(. "$stub/u/state/move-desktop.env" && printf '%s' "$MOVE_ID")"
     rc=0; out="$(run_u "op-dirty-upg-${dirty}" upgrade TARGET_IMAGE="ghcr.io/tam-ma/tamma-elsa:sha-bad9999" 2>&1)" || rc=$?
-    if [ "$rc" -eq 0 ] || ! grep -q "db_unfinished" <<<"$out"; then
+    if [ "$rc" -eq 0 ] || ! grep -q "failed (other_action)" <<<"$out"; then
       fail "Point 2: upgrade was allowed while DB_STATE=${dirty} was unfinished! out=$out"
     fi
     if [ "$dirty" = "restore" ]; then
@@ -1371,7 +1386,7 @@ STUB
   fi
   rc=0; out_ff_ref="$(run_u op-r-refuse2 restore RESTORE_MOVE_ID="op-half" 2>&1)" || rc=$?
   [ "$rc" -ne 0 ] || fail "Point 1: restore must remain refused after a stopped fix-forward"
-  grep -q 'restore and reset_empty are refused' <<<"$out_ff_ref" || fail "Round 6 Point 6: fix_forward refusal missing clear advice: $out_ff_ref"
+  grep -q 'restore is not possible\. Nothing was changed by this attempt\. Next step: .*pool_upgrade_action=upgrade' <<<"$out_ff_ref" || fail "Round 6 Point 6: fix_forward refusal missing clear advice: $out_ff_ref"
   # Another engine while runs of the one that started last are open: refused before anything is stopped.
   : > "$stub/u/log"
   rc=0; out="$(run_u op-ff-open upgrade TARGET_IMAGE="ghcr.io/tam-ma/tamma-elsa:sha-next446" STUB_OPEN_RUNS=some 2>&1)" || rc=$?
@@ -1771,9 +1786,11 @@ STUB
   pr_eng="$(bash -c 'eval "$(sed -n "/^engine_of()/,/^}/p;/^engine_of_ref()/,/^}/p;/^image_engine()/,/^}/p" deploy/hetzner/paused-runs.sh)"; compose_file="$1"; image_engine desktop' _ "$stub/u/docker-compose.cells.yml")"
   [ "$pr_eng" = "25" ] || fail "Point 2: paused-runs.sh could not determine engine after restore (got '$pr_eng')"
   # Normal deploy via apply-pool-pins.sh: stale var keeps pin, matching saved var clears pin!
-  cp "$stub/u/.env" "$stub/u/nd-new.env"
-  SAVED_ELSA_TAG_DESKTOP="sha-6ddd6c0" SAVED_ELSA_TAG_SAAS="sha-6ddd6c0" \
-    PATH="$stub/pins/bin:$PATH" bash "$pins" "$stub/u/.env" "$stub/u/nd-new.env" "$stub/u/state" "desktop-cell-1=desktop saas-cell-1=saas" >/dev/null 2>&1
+  { grep -v '^TAMMA_ELSA_SAAS_IMAGE=' "$stub/u/.env"; echo "TAMMA_ELSA_SAAS_IMAGE=ghcr.io/tam-ma/tamma-elsa:sha-aaaaaaa"; } > "$stub/u/nd-new.env"
+  cp "$stub/u/nd-new.env" "$stub/u/nd-old.env"
+  SAVED_ELSA_TAG_DESKTOP="sha-6ddd6c0" SAVED_ELSA_TAG_SAAS="sha-aaaaaaa" \
+    PINS_CELLS="desktop-cell-1=sha256:d saas-cell-1=sha256:a" PINS_IMAGES="sha-6ddd6c0=sha256:d sha-aaaaaaa=sha256:a" \
+    PATH="$stub/pins/bin:$PATH" bash "$pins" "$stub/u/nd-old.env" "$stub/u/nd-new.env" "$stub/u/state" "desktop-cell-1=desktop saas-cell-1=saas" >/dev/null || fail "Point 2: normal deploy after restore was refused"
   [ ! -f "$stub/u/state/pin-desktop.env" ] || fail "Point 2: normal deploy did not clear pin after restore"
   # Next move cleanly upgrades sha-6ddd6c0 -> sha-7b9904a!
   out_next="$(run_u op-r6-p3-next upgrade TARGET_IMAGE="ghcr.io/tam-ma/tamma-elsa:sha-7b9904a" 2>&1)" \
@@ -2567,6 +2584,19 @@ print(p.pid)
     fail "P7: insufficient time left did not stop before closing pool! rc=$rc out=$out_p7"
   fi
 
+  # P7c: the final report ends within its limit however many containers there are and however slow Docker is.
+  mkdir -p "$stub/p7c"
+  printf '#!/usr/bin/env bash\nif [ "$1" = compose ]; then seq 1 10; else sleep 1; echo "running true"; fi\n' > "$stub/p7c/docker"; chmod +x "$stub/p7c/docker"
+  out="$(PATH="$stub/p7c:$stub/u/bin:$PATH" bash -c '
+    eval "$(sed -n "/^cap_secs()/,/^}/p;/^run_bounded()/,/^}/p;/^service_cids()/,/^}/p;/^detect_cells_state()/,/^}/p;/^report_final_state()/,/^}/p" "$1")"
+    LOCK_TAKEN=1 RUN_DEADLINE_SECONDS=1000 RUN_START_SECONDS=0 KILL_GRACE=1 FINAL_REPORT_BUDGET=5 CMD_TIMEOUT=30 GROUP_END="" STATE_REPORTED=0 WENT_BACK_OK=0 GO_BACK_FAILED=0
+    POOL=desktop POOL_STATE=closed CELL1=a CELL2=b OLD_IMAGE_ID="running true" MOVE_FILE=/nonexistent DETAIL_LOG=/dev/null SUMMARY_PRINTED=0 BY_HAND=0 NEXT_BY_STATE=0 DC=(docker compose)
+    report_final_state "the next step"; echo "took $SECONDS"' _ "$upgrade" 2>&1)"
+  p7c_secs="$(sed -n 's/^took //p' <<<"$out")"
+  if [ -z "$p7c_secs" ] || [ "$p7c_secs" -gt 7 ] || ! grep -q '^State: pool=closed cells=unknown ' <<<"$out" || ! grep -q '^Next action: the next step$' <<<"$out"; then
+    fail "P7c: the final report does not keep its limit of 5s, or does not say what it could not read: $out"
+  fi
+
   # P7b: the time budget counts what really runs. An upgrade that fails right before its first new cell starts and
   #      goes back writes down every limited call; each part of the way must cost no more than the budget has for it.
   rm -f "$stub/u/state/"*-desktop.env "$stub/u/state/flows-desktop-"* "$stub/u/state/elsa-desktop-"* "$stub/u/tag."* "$stub/u/running_img."* "$stub/u/cell_state."*
@@ -2928,8 +2958,8 @@ DONEOLD
     if [ -z "$bk_wait_s" ] || [ -z "$mv_dl_s" ] || [ "$bk_wait_s" -le "$mv_dl_s" ]; then
       fail "R3b: backup lock wait (${bk_wait_s:-unset}s) must exceed move RUN_DEADLINE_SECONDS (${mv_dl_s:-unset}s)"
     fi
-    if [ -z "$bk_job_min" ] || [ $((bk_job_min * 60)) -le "$bk_wait_s" ]; then
-      fail "R3b: backup.yml timeout-minutes (${bk_job_min:-unset}m) must exceed BACKUP_LOCK_WAIT (${bk_wait_s:-unset}s)"
+    if [ -z "$bk_job_min" ] || [ $((bk_job_min * 60)) -lt $((bk_wait_s + 2400)) ]; then
+      fail "R3b: backup.yml timeout-minutes (${bk_job_min:-unset}m) must leave 40m after BACKUP_LOCK_WAIT (${bk_wait_s:-unset}s)"
     fi
   fi
   # R3a: Foreign pg_dump (no deploy.lock) refuses upgrade & restore BEFORE pull/close, and again right before close!
@@ -3472,37 +3502,39 @@ DISKMV
   rm -f "$stub/u/state/move-desktop.env" "$stub/u/cell_state."* "$stub/u/running_img."*
   echo "active" > "$stub/u/status.desktop-cell-1"; echo "active" > "$stub/u/status.desktop-cell-2"
 
-  # M2: A->B starts B and fails -> restore writes A over NEW_IMAGE_ID and aborts BEFORE load ->
-  #     upgrade to C finishes on B's database -> B and an alias of B MUST BOTH be refused!
-  #     Also verify a COMPLETED restore clears STARTED_IMAGE_IDS so clean A->B succeeds afterwards.
+  # M2: A->B starts B and fails -> upgrade to C finishes on B's database -> B and an alias of B MUST BOTH be refused!
+  #     An aborted restore goes on only as a restore, and once COMPLETED it clears STARTED_IMAGE_IDS, so a clean
+  #     A->B succeeds afterwards.
   rm -f "$stub/u/tag."* "$stub/u/running_img."* "$stub/u/cell_state."* "$stub/u/state/move-desktop.env" "$stub/u/state/done-desktop.env"
   printf 'TAMMA_ELSA_DESKTOP_IMAGE=ghcr.io/tam-ma/tamma-elsa:sha-m2a0001\n' > "$stub/u/.env"
   rc=0; run_u op-m2-ab upgrade TARGET_IMAGE="ghcr.io/tam-ma/tamma-elsa:sha-m2b0002" STUB_UNHEALTHY=1 >/dev/null 2>&1 || rc=$?
   [ "$rc" -ne 0 ] || fail "M2 setup: A->B should fail unhealthy"
-  # Start restore and abort BEFORE load (unclean stop after write_move_file has written NEW_IMAGE=A, before DB_STATE=restore).
-  rc=0; run_u op-m2-rest-abort restore RESTORE_MOVE_ID="op-m2-ab" STUB_UNCLEAN=1 >/dev/null 2>&1 || rc=$?
-  [ "$rc" -ne 0 ] || fail "M2 setup: aborted restore should exit non-zero"
-  grep -q '^MOVE_ACTION=restore$' "$stub/u/state/move-desktop.env" || fail "M2 setup: restore did not write MOVE_ACTION=restore"
-  grep -q '^NEW_IMAGE_ID=sha256:stub-sha-m2a0001$' "$stub/u/state/move-desktop.env" || fail "M2 setup: restore did not write A into NEW_IMAGE_ID"
   # Now upgrade to C finishes on B's database!
-  out_m2c="$(run_u op-m2-c upgrade TARGET_IMAGE="ghcr.io/tam-ma/tamma-elsa:sha-m2c0003" 2>&1)" || fail "M2: upgrade C after aborted restore failed: $out_m2c"
+  out_m2c="$(run_u op-m2-c upgrade TARGET_IMAGE="ghcr.io/tam-ma/tamma-elsa:sha-m2c0003" 2>&1)" || fail "M2: upgrade C after B failed: $out_m2c"
   grep -q '^POOL_MOVE_DONE action=upgrade pool=desktop tag=sha-m2c0003$' <<<"$out_m2c" || fail "M2: missing POOL_MOVE_DONE for C"
   # Both B and alias of B MUST be refused!
   : > "$stub/u/log"
   rc=0; out_m2b="$(run_u op-m2-back-b upgrade TARGET_IMAGE="ghcr.io/tam-ma/tamma-elsa:sha-m2b0002" 2>&1)" || rc=$?
   if [ "$rc" -eq 0 ] || ! grep -q "upgrade_to_prior_image" <<<"$out_m2b" || grep -qE '/offline|^compose stop ' "$stub/u/log"; then
-    fail "M2: interrupted B was forgotten after aborted restore + upgrade C! rc=$rc out=$out_m2b"
+    fail "M2: interrupted B was forgotten after upgrade C! rc=$rc out=$out_m2b"
   fi
   : > "$stub/u/log"
   rc=0; out_m2ba="$(run_u op-m2-back-ba upgrade TARGET_IMAGE="ghcr.io/tam-ma/tamma-elsa:sha-m2b-alias" \
     STUB_ALIAS_TAG="sha-m2b-alias" STUB_ALIAS_TARGET_ID="sha256:stub-sha-m2b0002" 2>&1)" || rc=$?
   if [ "$rc" -eq 0 ] || ! grep -q "upgrade_to_prior_image" <<<"$out_m2ba" || grep -qE '/offline|^compose stop ' "$stub/u/log"; then
-    fail "M2: alias of interrupted B was forgotten after aborted restore + upgrade C! rc=$rc out=$out_m2ba"
+    fail "M2: alias of interrupted B was forgotten after upgrade C! rc=$rc out=$out_m2ba"
   fi
   # Completed restore clears STARTED_IMAGE_IDS so retrying the same target after a real restore still works.
   rm -f "$stub/u/state/move-desktop.env" "$stub/u/state/done-desktop.env" "$stub/u/running_img."* "$stub/u/cell_state."*
   printf 'TAMMA_ELSA_DESKTOP_IMAGE=ghcr.io/tam-ma/tamma-elsa:sha-m2a0001\n' > "$stub/u/.env"
   rc=0; run_u op-m2-r1 upgrade TARGET_IMAGE="ghcr.io/tam-ma/tamma-elsa:sha-m2b0002" STUB_UNHEALTHY=1 >/dev/null 2>&1 || rc=$?
+  # Start restore and abort BEFORE load (unclean stop after write_move_file has written NEW_IMAGE=A, before DB_STATE=restore).
+  rc=0; run_u op-m2-rest-abort restore RESTORE_MOVE_ID="op-m2-r1" STUB_UNCLEAN=1 >/dev/null 2>&1 || rc=$?
+  [ "$rc" -ne 0 ] || fail "M2 setup: aborted restore should exit non-zero"
+  grep -q '^MOVE_ACTION=restore$' "$stub/u/state/move-desktop.env" || fail "M2 setup: restore did not write MOVE_ACTION=restore"
+  grep -q '^NEW_IMAGE_ID=sha256:stub-sha-m2a0001$' "$stub/u/state/move-desktop.env" || fail "M2 setup: restore did not write A into NEW_IMAGE_ID"
+  rc=0; out_m2c="$(run_u op-m2-c2 upgrade TARGET_IMAGE="ghcr.io/tam-ma/tamma-elsa:sha-m2c0003" 2>&1)" || rc=$?
+  if [ "$rc" -eq 0 ] || ! grep -q "failed (other_action)" <<<"$out_m2c"; then fail "M2: upgrade C was let through after an aborted restore: $out_m2c"; fi
   out_m2rf="$(run_u op-m2-rfin restore RESTORE_MOVE_ID="op-m2-r1" 2>&1)" || fail "M2: completed restore failed: $out_m2rf"
   out_m2b2="$(run_u op-m2-b2 upgrade TARGET_IMAGE="ghcr.io/tam-ma/tamma-elsa:sha-m2b0002" 2>&1)" || fail "M2: clean A->B after completed restore failed: $out_m2b2"
   grep -q '^POOL_MOVE_DONE action=upgrade pool=desktop tag=sha-m2b0002$' <<<"$out_m2b2" || fail "M2: missing POOL_MOVE_DONE after completed restore"
@@ -3624,9 +3656,9 @@ PY
   grep -q '2212s' "$wf" || fail "Q5: deploy-hetzner.yml timeout comment missing 2212s cell health/manifest polling sum"
   grep -q '^flock -n 9 ' "$upgrade" || fail "M6: upgrade-cell-pool.sh must keep non-blocking flock -n 9"
 
-  # Q1 (M2): A->B starts & fails -> C starts & fails -> restore writes MOVE_ACTION=restore and
-  #          aborts BEFORE DB reload -> upgrade B (and alias of B) MUST be refused, while retry C
-  #          and repeat restore remain allowed; after COMPLETED restore, A->B is allowed again!
+  # Q1 (M2): A->B starts & fails -> C starts & fails -> upgrade B (and alias of B) MUST be refused, while retry C
+  #          remains allowed -> restore aborts BEFORE DB reload -> only the restore goes on; after COMPLETED restore,
+  #          A->B is allowed again!
   rm -f "$stub/u/tag."* "$stub/u/running_img."* "$stub/u/cell_state."* "$stub/u/state/move-desktop.env" "$stub/u/state/done-desktop.env"
   printf 'TAMMA_ELSA_DESKTOP_IMAGE=ghcr.io/tam-ma/tamma-elsa:sha-q1a0001\n' > "$stub/u/.env"
   echo "active" > "$stub/u/status.desktop-cell-1"; echo "active" > "$stub/u/status.desktop-cell-2"
@@ -3634,29 +3666,34 @@ PY
   [ "$rc" -ne 0 ] || fail "Q1 setup: A->B should fail unhealthy"
   rc=0; run_u op-q1-c upgrade TARGET_IMAGE="ghcr.io/tam-ma/tamma-elsa:sha-q1c0003" STUB_UNHEALTHY=1 >/dev/null 2>&1 || rc=$?
   [ "$rc" -ne 0 ] || fail "Q1 setup: ->C should fail unhealthy"
-  # Restore starts, writes MOVE_ACTION=restore + NEW_IMAGE_ID=A, and aborts BEFORE DB reload (unclean_stop).
-  rc=0; run_u op-q1-rest-abort restore RESTORE_MOVE_ID="op-q1-ab" STUB_UNCLEAN=1 >/dev/null 2>&1 || rc=$?
-  [ "$rc" -ne 0 ] || fail "Q1 setup: aborted restore should exit non-zero"
-  grep -q '^MOVE_ACTION=restore$' "$stub/u/state/move-desktop.env" || fail "Q1 setup: expected MOVE_ACTION=restore"
-  grep -q '^LAST_UPGRADE_IMAGE_ID=sha256:stub-sha-q1c0003$' "$stub/u/state/move-desktop.env" || fail "Q1: LAST_UPGRADE_IMAGE_ID not preserved across aborted restore"
   # Upgrade back to B MUST be refused before stop!
   : > "$stub/u/log"
   rc=0; out_q1b="$(run_u op-q1-try-b upgrade TARGET_IMAGE="ghcr.io/tam-ma/tamma-elsa:sha-q1b0002" 2>&1)" || rc=$?
   if [ "$rc" -eq 0 ] || ! grep -q "upgrade_to_prior_image" <<<"$out_q1b" || grep -q '^compose stop ' "$stub/u/log"; then
-    fail "Q1: B was allowed on C's DB after aborted restore! rc=$rc out=$out_q1b"
+    fail "Q1: B was allowed on C's DB! rc=$rc out=$out_q1b"
   fi
   # Alias of B MUST also be refused before stop!
   : > "$stub/u/log"
   rc=0; out_q1ba="$(run_u op-q1-try-ba upgrade TARGET_IMAGE="ghcr.io/tam-ma/tamma-elsa:sha-q1b-alias" \
     STUB_ALIAS_TAG="sha-q1b-alias" STUB_ALIAS_TARGET_ID="sha256:stub-sha-q1b0002" 2>&1)" || rc=$?
   if [ "$rc" -eq 0 ] || ! grep -q "upgrade_to_prior_image" <<<"$out_q1ba" || grep -q '^compose stop ' "$stub/u/log"; then
-    fail "Q1: alias of B was allowed on C's DB after aborted restore! rc=$rc out=$out_q1ba"
+    fail "Q1: alias of B was allowed on C's DB! rc=$rc out=$out_q1ba"
   fi
   # Retry of last started upgrade C MUST still be allowed (fails only on STUB_UNHEALTHY=1, NOT refused)!
   : > "$stub/u/log"
   rc=0; out_q1c="$(run_u op-q1-retry-c upgrade TARGET_IMAGE="ghcr.io/tam-ma/tamma-elsa:sha-q1c0003" STUB_UNHEALTHY=1 2>&1)" || rc=$?
   if grep -q "upgrade_to_prior_image" <<<"$out_q1c" || ! grep -q '^compose up ' "$stub/u/log"; then
-    fail "Q1: retry of last started upgrade C was wrongly refused after aborted restore! rc=$rc out=$out_q1c"
+    fail "Q1: retry of last started upgrade C was wrongly refused! rc=$rc out=$out_q1c"
+  fi
+  # Restore starts, writes MOVE_ACTION=restore + NEW_IMAGE_ID=A, and aborts BEFORE DB reload (unclean_stop).
+  rc=0; run_u op-q1-rest-abort restore RESTORE_MOVE_ID="op-q1-ab" STUB_UNCLEAN=1 >/dev/null 2>&1 || rc=$?
+  [ "$rc" -ne 0 ] || fail "Q1 setup: aborted restore should exit non-zero"
+  grep -q '^MOVE_ACTION=restore$' "$stub/u/state/move-desktop.env" || fail "Q1 setup: expected MOVE_ACTION=restore"
+  grep -q '^LAST_UPGRADE_IMAGE_ID=sha256:stub-sha-q1c0003$' "$stub/u/state/move-desktop.env" || fail "Q1: LAST_UPGRADE_IMAGE_ID not preserved across aborted restore"
+  : > "$stub/u/log"
+  rc=0; out_q1b="$(run_u op-q1-try-b2 upgrade TARGET_IMAGE="ghcr.io/tam-ma/tamma-elsa:sha-q1b0002" 2>&1)" || rc=$?
+  if [ "$rc" -eq 0 ] || ! grep -q "failed (other_action)" <<<"$out_q1b" || grep -q '^compose stop ' "$stub/u/log"; then
+    fail "Q1: an upgrade was allowed after an aborted restore! rc=$rc out=$out_q1b"
   fi
   # Repeat restore MUST still be allowed and complete cleanly; afterwards fresh A->B MUST succeed!
   out_q1rf="$(run_u op-q1-rest-fin restore RESTORE_MOVE_ID="op-q1-ab" 2>&1)" || fail "Q1: repeat restore failed: $out_q1rf"
@@ -4430,7 +4467,8 @@ STUB
   # F1-F27: the cells must hold the list the store has now; the printed next step fits the phase and works.
   f_reset() {
     rm -f "$stub/u/state/move-desktop.env" "$stub/u/state/done-desktop.env" "$stub/u/state/pin-desktop.env" "$stub/u/state/flows-desktop-"* \
-      "$stub/u/mf_fail.count" "$stub/u/mf_behind.count" "$stub/u/cell_state."* "$stub/u/running_img."* "$stub/u/studio_off"
+      "$stub/u/mf_fail.count" "$stub/u/mf_behind.count" "$stub/u/cell_state."* "$stub/u/running_img."* "$stub/u/studio_off" \
+      "$stub/u/removed."* "$stub/u/tag."*
     printf 'TAMMA_ELSA_DESKTOP_IMAGE=ghcr.io/tam-ma/tamma-elsa:sha-7b9904a\n' > "$stub/u/.env"
     echo "active" > "$stub/u/status.desktop-cell-1"; echo "active" > "$stub/u/status.desktop-cell-2"
     : > "$stub/u/log"
@@ -4528,6 +4566,14 @@ print(json.dumps({"schema":"tamma.signed-flow-index.v1","payload":base64.urlsafe
   if [ "$rc" -eq 0 ] || ! grep -q "failed (open_runs)" <<<"$out_f21b" || ! grep -q "needed: 6); not opening" <<<"$out_f21b" || ! f_closed; then
     fail "F21b (list seen by the comparison before closing): expected the pool to stay closed! rc=$rc out=$out_f21b"
   fi
+  # F28: a newer list that only the manifests name still counts at the next attempt, when all five readings are older.
+  f_reset
+  rc=0; out_f28="$(run_u op-f28 upgrade TARGET_IMAGE="$F_NEW" STUB_POST_MANIFEST_JSON="$f_man6" 2>&1)" || rc=$?
+  if [ "$rc" -eq 0 ] || ! grep -q '^FLOW_SEQ=6$' "$stub/u/state/move-desktop.env" || ! f_closed; then
+    fail "F28 (list 6 only in the manifests): expected the number kept and the pool closed! rc=$rc out=$out_f28"
+  fi
+  rc=0; out_f28="$(run_u op-f28b upgrade TARGET_IMAGE="$F_NEW" 2>&1)" || rc=$?
+  if [ "$rc" -eq 0 ] || ! grep -q "list 6 was seen before" <<<"$out_f28" || ! f_closed; then fail "F28 (everything reads 5 again): expected the pool to stay closed! rc=$rc out=$out_f28"; fi
   # F23: the number of a list for another channel does not count.
   f_reset
   f23_idx="$(F_IDX="$f_idx6" python3 -c '
@@ -4597,12 +4643,12 @@ e["payload"] = base64.urlsafe_b64encode(json.dumps(d).encode()).decode().rstrip(
   if [ "$rc" -eq 0 ] || ! grep -q "post_move_manifest_unreadable" <<<"$out_f3" || ! f_closed; then
     fail "F3 (read ended with an error): expected post_move_manifest_unreadable with pool closed! rc=$rc out=$out_f3"
   fi
-  # F4: the restore of that move can't read the old cells either: repeat once (database not loaded again), then forward.
+  # F4: the restore of that move can't read the old cells either: repeat once (database not loaded again), then tell the coordinator.
   rm -f "$stub/u/mf_fail.count"; : > "$stub/u/log"
   rc=0; out_f4="$(run_u op-f4 restore RESTORE_MOVE_ID=op-f3 STUB_MANIFEST_FAIL_N=99 2>&1)" || rc=$?
   if [ "$rc" -eq 0 ] || ! grep -q "post_move_manifest_unreadable" <<<"$out_f4" || ! grep -q '^PHASE=db_done$' "$stub/u/state/move-desktop.env" \
      || ! grep -q '^- Next step: repeat the restore .*pool_upgrade_restore_move_id=op-f3$' <<<"$out_f4" \
-     || ! grep -q '^- If it stops here again: do not repeat it a third time.*pool_upgrade_action=upgrade' <<<"$out_f4" || ! f_closed; then
+     || ! grep -q '^- If it stops here again: do not repeat it a third time, and tell the coordinator\..*: restore, phase db_done, database work none, image sha256:stub-sha-7b9904a (sha-7b9904a)$' <<<"$out_f4" || ! f_closed; then
     fail "F4 (restore, manifest unreadable): expected the restore's own next step with pool closed! rc=$rc out=$out_f4"
   fi
   rm -f "$stub/u/mf_fail.count"; : > "$stub/u/log"
@@ -4611,8 +4657,10 @@ e["payload"] = base64.urlsafe_b64encode(json.dumps(d).encode()).decode().rstrip(
     fail "F4 (repeated restore): expected it to stop again without touching the database: $(cat "$stub/u/log")"
   fi
   rm -f "$stub/u/mf_fail.count"
-  out_f4c="$(run_u op-f4c upgrade TARGET_IMAGE="$F_NEW" 2>&1)" || fail "F4 (go forward after the restore) failed: $out_f4c"
-  grep -q '^POOL_MOVE_DONE action=upgrade pool=desktop tag=sha-e290001$' <<<"$out_f4c" || fail "F4 forward missing POOL_MOVE_DONE: $out_f4c"
+  rc=0; out_f4c="$(run_u op-f4c upgrade TARGET_IMAGE="$F_NEW" 2>&1)" || rc=$?
+  if [ "$rc" -eq 0 ] || ! grep -q "(other_action)" <<<"$out_f4c" || ! f_closed; then fail "F4 (an upgrade after the restore): expected a refusal with the pool closed! rc=$rc out=$out_f4c"; fi
+  out_f4d="$(run_u op-f4d restore RESTORE_MOVE_ID=op-f3 2>&1)" || fail "F4 (the restore once more, with a good answer) failed: $out_f4d"
+  grep -q '^POOL_MOVE_DONE action=restore pool=desktop tag=sha-7b9904a$' <<<"$out_f4d" || fail "F4 missing POOL_MOVE_DONE: $out_f4d"
   # F5: once reopening has begun, the next step is never restore.
   f_reset
   rc=0; run_u op-f5 upgrade TARGET_IMAGE="$F_NEW" STUB_HALF_REOPEN=1 >/dev/null 2>&1 || rc=$?
@@ -4625,20 +4673,19 @@ e["payload"] = base64.urlsafe_b64encode(json.dumps(d).encode()).decode().rstrip(
   rm -f "$stub/u/mf_fail.count"
   out_f5c="$(run_u op-f5c upgrade TARGET_IMAGE="$F_NEW" 2>&1)" || fail "F5 (printed step) failed: $out_f5c"
   grep -q '^POOL_MOVE_DONE action=upgrade ' <<<"$out_f5c" || fail "F5 printed step missing POOL_MOVE_DONE: $out_f5c"
-  # F6: a reset_empty interrupted while reopening finishes by itself (same tag, database untouched),
-  #     and an upgrade can go forward from it. Another tag is refused.
-  for f6_way in same forward; do
-    f_reset
-    rc=0; run_u "op-f6-${f6_way}" reset_empty TARGET_IMAGE="$F_NEW" STUB_HALF_REOPEN=1 >/dev/null 2>&1 || rc=$?
-    { [ "$rc" -ne 0 ] && grep -q '^PHASE=reopening$' "$stub/u/state/move-desktop.env"; } || fail "F6 setup: expected PHASE=reopening"
-    : > "$stub/u/log"
-    rc=0; out_f6r="$(run_u op-f6-other reset_empty TARGET_IMAGE="ghcr.io/tam-ma/tamma-elsa:sha-e290002" 2>&1)" || rc=$?
-    { [ "$rc" -ne 0 ] && grep -q "reopening_locked" <<<"$out_f6r"; } || fail "F6 (reset with another tag): expected reopening_locked! rc=$rc out=$out_f6r"
-    if [ "$f6_way" = same ]; then f6_act=reset_empty f6_tag=sha-e290001; else f6_act=upgrade f6_tag=sha-e290002; fi
-    out_f6="$(run_u "op-f6-${f6_way}-2" "$f6_act" TARGET_IMAGE="ghcr.io/tam-ma/tamma-elsa:${f6_tag}" 2>&1)" || fail "F6 (${f6_way}) failed: $out_f6"
-    grep -q "^POOL_MOVE_DONE action=${f6_act} pool=desktop tag=${f6_tag}\$" <<<"$out_f6" || fail "F6 (${f6_way}) missing POOL_MOVE_DONE: $out_f6"
-    if grep -q 'DROP DATABASE\|^db_drop\|^db_load' "$stub/u/log"; then fail "F6 (${f6_way}): the database was touched again"; fi
+  # F6: a reset_empty interrupted while reopening finishes by itself (same tag, database untouched).
+  #     Another tag and another action are refused.
+  f_reset
+  rc=0; run_u op-f6 reset_empty TARGET_IMAGE="$F_NEW" STUB_HALF_REOPEN=1 >/dev/null 2>&1 || rc=$?
+  { [ "$rc" -ne 0 ] && grep -q '^PHASE=reopening$' "$stub/u/state/move-desktop.env"; } || fail "F6 setup: expected PHASE=reopening"
+  : > "$stub/u/log"
+  for f6_bad in reset_empty:other_image upgrade:other_action; do
+    rc=0; out_f6r="$(run_u op-f6-other "${f6_bad%%:*}" TARGET_IMAGE="ghcr.io/tam-ma/tamma-elsa:sha-e290002" 2>&1)" || rc=$?
+    { [ "$rc" -ne 0 ] && grep -q "(${f6_bad#*:})" <<<"$out_f6r"; } || fail "F6 (${f6_bad%%:*} with another tag): expected ${f6_bad#*:}! rc=$rc out=$out_f6r"
   done
+  out_f6="$(run_u op-f6-2 reset_empty TARGET_IMAGE="$F_NEW" 2>&1)" || fail "F6 failed: $out_f6"
+  grep -q '^POOL_MOVE_DONE action=reset_empty pool=desktop tag=sha-e290001$' <<<"$out_f6" || fail "F6 missing POOL_MOVE_DONE: $out_f6"
+  if grep -q 'DROP DATABASE\|^db_drop\|^db_load' "$stub/u/log"; then fail "F6: the database was touched again"; fi
   # F7: going back by itself: the old cells open only with the store's list; a store that can't be read does not keep them closed.
   f_reset
   rc=0; out_f7="$(run_u op-f7 upgrade TARGET_IMAGE="$F_NEW" STUB_UNEXP_LATE=1 STUB_UNEXP_NB=some STUB_POST_INDEX_JSON="$f_idx6" GO_BACK_LIST_WAIT=5 2>&1)" || rc=$?
@@ -4693,11 +4740,11 @@ e["payload"] = base64.urlsafe_b64encode(json.dumps(d).encode()).decode().rstrip(
      || ! grep -q '^- Next step: repeat the restore .*pool_upgrade_restore_move_id=op-f10$' "$stub/u/f10.out"; then
     fail "F10 (start fails while a restore reopens): expected the same restore as next step! rc=$rc out=$(cat "$stub/u/f10.out")"
   fi
-  # The old image started last here, so the open runs are its own: the image of the last upgrade does not take them along.
+  # The old image started last here, so the open runs are its own: an upgrade does not take them along.
   : > "$stub/u/log"
   rc=0; out="$(run_u op-f10-open upgrade TARGET_IMAGE="$F_NEW" STUB_OPEN_RUNS=some 2>&1)" || rc=$?
-  if [ "$rc" -eq 0 ] || ! grep -q "failed (open_runs)" <<<"$out" || grep -qE '^compose (stop|up) ' "$stub/u/log" || ! grep -q '^MOVE_ACTION=restore$' "$stub/u/state/move-desktop.env"; then
-    fail "F10 (last upgrade's image after a restore began to reopen, open runs): expected open_runs and nothing changed! rc=$rc out=$out"
+  if [ "$rc" -eq 0 ] || ! grep -q "failed (other_action)" <<<"$out" || grep -qE '^compose (stop|up) ' "$stub/u/log" || ! grep -q '^MOVE_ACTION=restore$' "$stub/u/state/move-desktop.env"; then
+    fail "F10 (last upgrade's image after a restore began to reopen, open runs): expected other_action and nothing changed! rc=$rc out=$out"
   fi
   : > "$stub/u/log"
   out_f10e="$(run_u op-f10e restore RESTORE_MOVE_ID=op-f10 2>&1)" || fail "F10 (printed step) failed: $out_f10e"
@@ -4737,8 +4784,8 @@ e["payload"] = base64.urlsafe_b64encode(json.dumps(d).encode()).decode().rstrip(
   # F14: a reset whose closing can't be confirmed names its next step, on the server as well.
   f_reset
   rc=0; out_f14="$(run_u op-f14 reset_empty TARGET_IMAGE="$F_NEW" STUB_READBACK_FAIL=1 2>&1)" || rc=$?
-  if [ "$rc" -eq 0 ] || ! grep -q "(close_pool)" <<<"$out_f14" || ! grep -q '^- Next step: repeat the reset_empty: .*pool_upgrade_action=reset_empty, pool_upgrade_pool=desktop, pool_upgrade_image_tag=sha-e290001$' <<<"$out_f14" \
-     || ! tail -n 3 "$stub/u/state/detail-desktop.log" | grep -q 'next action: Next step: repeat the reset_empty'; then
+  if [ "$rc" -eq 0 ] || ! grep -q "(close_pool)" <<<"$out_f14" || ! grep -q '^- Next step: open the pool again on its old image, with its database as it was: .*pool_upgrade_action=start_again, pool_upgrade_pool=desktop$' <<<"$out_f14" \
+     || ! tail -n 3 "$stub/u/state/detail-desktop.log" | grep -q 'next action: Next step: open the pool again on its old image'; then
     fail "F14 (reset, closing not confirmed): expected its next step! rc=$rc out=$out_f14"
   fi
   # F15: a reset that was reopening finishes with the same tag even if its containers are gone.
@@ -4760,7 +4807,7 @@ e["payload"] = base64.urlsafe_b64encode(json.dumps(d).encode()).decode().rstrip(
   fi
   # F17: a repeated comparison keeps the first one's limit; further compose files are refused in production only.
   f17="$(bash -c '
-    eval "$(sed -n "/^within_deadline()/,/^}/p;/^verify_post_move_flows()/,/^}/p;/^raise_flow_seq()/,/^}/p;/^refuse_extra_compose_files()/,/^}/p" "$1")"
+    eval "$(sed -n "/^within_deadline()/,/^}/p;/^verify_post_move_flows()/,/^}/p;/^raise_flow_seq()/,/^}/p;/^manifest_seq()/,/^}/p;/^refuse_extra_compose_files()/,/^}/p" "$1")"
     CMD_TIMEOUT=30 MANIFEST_TIMEOUT=50 MANIFEST_RETRY_INTERVAL=1 MOVE_ACTION=upgrade PHASE="" POOL=desktop MOVE_ID=m CELL1=a CELL2=b FLOW_CHANNEL=production LIST_END="" POST_FLOWS_OUT="" STATE_DIR="$2"
     : > "$2/flows-desktop-m.json"
     flow_snapshot_ok() { :; }
@@ -4782,7 +4829,7 @@ e["payload"] = base64.urlsafe_b64encode(json.dumps(d).encode()).decode().rstrip(
   O_NEXT="ghcr.io/tam-ma/tamma-elsa:sha-e300001"
   o_kept() { grep -E '^(MOVE_ACTION|NEW_IMAGE|NEW_IMAGE_ID|NEW_RESUME|PHASE|DB_STATE|CELLS_STARTED)=' "$stub/u/state/move-desktop.env" 2>/dev/null || echo "no move file"; }
   o_open() { [ "$(cat "$stub/u/status.desktop-cell-1" "$stub/u/status.desktop-cell-2" | sort -u)" = "active" ] && [ ! -f "$stub/u/state/move-desktop.env" ]; }
-  # Limits that a busy host keeps, too. The setups below keep run_u's short ones: they wait for cells that never get healthy.
+  # Limits that a busy host keeps, too. Cells that never get healthy are waited for only WAIT_TIMEOUT=2.
   o_u() { run_u "$1" "$2" MANIFEST_TIMEOUT=30 WAIT_TIMEOUT=20 "${@:3}"; }
   # Dispatches exactly what the last "Next step" line of $1 names; further arguments go to run_u.
   o_step() {
@@ -4792,6 +4839,7 @@ e["payload"] = base64.urlsafe_b64encode(json.dumps(d).encode()).decode().rstrip(
     tag="$(sed -n 's/.*pool_upgrade_image_tag=\(sha-[0-9a-f]*\).*/\1/p' <<<"$line")"
     mid="$(sed -n 's/.*pool_upgrade_restore_move_id=\([A-Za-z0-9._-]*\).*/\1/p' <<<"$line")"
     if [ "$act" = "restore" ] && [ -n "$mid" ]; then args=(RESTORE_MOVE_ID="$mid")
+    elif [ "$act" = "start_again" ]; then args=()
     elif [ -n "$act" ] && [ -n "$tag" ]; then args=(TARGET_IMAGE="ghcr.io/tam-ma/tamma-elsa:$tag")
     else echo "no next step was printed"; return 98; fi
     if [[ "$line" == *pool_upgrade_accept_unclean_stop=true* ]]; then args+=(ACCEPT_UNCLEAN_STOP=1); fi
@@ -4799,28 +4847,37 @@ e["payload"] = base64.urlsafe_b64encode(json.dumps(d).encode()).decode().rstrip(
     : > "$stub/u/log"
     o_u op-o-step "$act" "${args[@]}" "$@" 2>&1
   }
+  # A finished move to $F_NEW, as every pool has one behind it. s_gone removes cells of it, s_stop stops them.
+  s_done() {
+    f_reset
+    local out
+    out="$(o_u op-s upgrade TARGET_IMAGE="$F_NEW" 2>&1)" || { fail "start_again setup: the move before it failed: $out"; return 0; }
+    : > "$stub/u/log"
+  }
+  s_gone() { local c; for c in "$@"; do touch "$stub/u/removed.$c"; rm -f "$stub/u/running_img.$c" "$stub/u/cell_state.$c"; done; }
+  s_stop() { local c; for c in "$@"; do echo "exited false" > "$stub/u/cell_state.$c"; done; }
   # A move that stops in the state $1 (action/phase/database work/cells started) names; its last output is in o_out.
   o_arrive() {
     local want="$1" got file="$stub/o.out.${#FUNCNAME[@]}"
     f_reset
     case "$want" in
-      upgrade///no)          run_u op-o upgrade TARGET_IMAGE="$F_NEW" STUB_UNEXP_LATE=1 STUB_UNEXP_NB=some STUB_GOBACK_UP_FAILS=1 ;;
-      upgrade///yes)         run_u op-o upgrade TARGET_IMAGE="$F_NEW" STUB_UNHEALTHY=1 ;;
-      restore///no)          run_u op-o upgrade TARGET_IMAGE="$F_NEW" STUB_OLD_IMAGE_LATE_GONE=1; run_u op-o2 restore RESTORE_MOVE_ID=op-o STUB_UNCLEAN=1 ;;
-      restore///yes)         o_arrive upgrade///yes; run_u op-o2 restore RESTORE_MOVE_ID=op-o STUB_UNCLEAN=1 ;;
-      reset_empty///no)      run_u op-o reset_empty TARGET_IMAGE="$F_NEW" STUB_DUMP_FAILS=1 STUB_GOBACK_UP_FAILS=1 ;;
-      restore//restore/no)   o_arrive restore///no; run_u op-o3 restore RESTORE_MOVE_ID=op-o STUB_DB_CREATE_FAILS=1 ;;
-      restore//restore/yes)  o_arrive upgrade///yes; run_u op-o2 restore RESTORE_MOVE_ID=op-o STUB_DB_CREATE_FAILS=1 ;;
-      reset_empty//reset_empty/no) run_u op-o reset_empty TARGET_IMAGE="$F_NEW" STUB_DB_CREATE_FAILS=1 ;;
-      reset_empty//reset_empty/yes) o_arrive upgrade///yes; run_u op-o2 reset_empty TARGET_IMAGE="$F_NEW" STUB_DB_CREATE_FAILS=1 ;;
-      restore/db_done//no)   o_arrive restore///no; run_u op-o3 restore RESTORE_MOVE_ID=op-o STUB_FAIL_CELLS_STARTED_WRITE=1 ;;
-      reset_empty/db_done//no) run_u op-o reset_empty TARGET_IMAGE="$F_NEW" STUB_FAIL_CELLS_STARTED_WRITE=1 ;;
-      restore/db_done//yes)  o_arrive upgrade///yes; run_u op-o2 restore RESTORE_MOVE_ID=op-o STUB_UNHEALTHY=1 ;;
-      reset_empty/db_done//yes) run_u op-o reset_empty TARGET_IMAGE="$F_NEW" STUB_UNHEALTHY=1 ;;
-      upgrade/reopening//yes) run_u op-o upgrade TARGET_IMAGE="$F_NEW" STUB_HALF_REOPEN=1 ;;
-      restore/reopening//yes) o_arrive upgrade///yes; run_u op-o2 restore RESTORE_MOVE_ID=op-o STUB_HALF_REOPEN=1 ;;
-      reset_empty/reopening//yes) run_u op-o reset_empty TARGET_IMAGE="$F_NEW" STUB_HALF_REOPEN=1 ;;
-      upgrade/fix_forward//yes) o_arrive upgrade/reopening//yes; run_u op-o2 upgrade TARGET_IMAGE="ghcr.io/tam-ma/tamma-elsa:sha-e290002" STUB_UNHEALTHY=1 ;;
+      upgrade///no)          o_u op-o upgrade TARGET_IMAGE="$F_NEW" STUB_UNEXP_LATE=1 STUB_UNEXP_NB=some STUB_GOBACK_UP_FAILS=1 ;;
+      upgrade///yes)         o_u op-o upgrade TARGET_IMAGE="$F_NEW" STUB_UNHEALTHY=1 WAIT_TIMEOUT=2 ;;
+      restore///no)          o_u op-o upgrade TARGET_IMAGE="$F_NEW" STUB_OLD_IMAGE_LATE_GONE=1; o_u op-o2 restore RESTORE_MOVE_ID=op-o STUB_UNCLEAN=1 ;;
+      restore///yes)         o_arrive upgrade///yes; o_u op-o2 restore RESTORE_MOVE_ID=op-o STUB_UNCLEAN=1 ;;
+      reset_empty///no)      o_u op-o reset_empty TARGET_IMAGE="$F_NEW" STUB_DUMP_FAILS=1 STUB_GOBACK_UP_FAILS=1 ;;
+      restore//restore/no)   o_arrive restore///no; o_u op-o3 restore RESTORE_MOVE_ID=op-o STUB_DB_CREATE_FAILS=1 ;;
+      restore//restore/yes)  o_arrive upgrade///yes; o_u op-o2 restore RESTORE_MOVE_ID=op-o STUB_DB_CREATE_FAILS=1 ;;
+      reset_empty//reset_empty/no) o_u op-o reset_empty TARGET_IMAGE="$F_NEW" STUB_DB_CREATE_FAILS=1 ;;
+      restore/db_done//no)   o_arrive restore///no; o_u op-o3 restore RESTORE_MOVE_ID=op-o STUB_FAIL_CELLS_STARTED_WRITE=1 ;;
+      reset_empty/db_done//no) o_u op-o reset_empty TARGET_IMAGE="$F_NEW" STUB_FAIL_CELLS_STARTED_WRITE=1 ;;
+      restore/db_done//yes)  o_arrive upgrade///yes; o_u op-o2 restore RESTORE_MOVE_ID=op-o STUB_UNHEALTHY=1 WAIT_TIMEOUT=2 ;;
+      reset_empty/db_done//yes) o_u op-o reset_empty TARGET_IMAGE="$F_NEW" STUB_UNHEALTHY=1 WAIT_TIMEOUT=2 ;;
+      upgrade/reopening//yes) o_u op-o upgrade TARGET_IMAGE="$F_NEW" STUB_HALF_REOPEN=1 ;;
+      restore/reopening//yes) o_arrive upgrade///yes; o_u op-o2 restore RESTORE_MOVE_ID=op-o STUB_HALF_REOPEN=1 ;;
+      reset_empty/reopening//yes) o_u op-o reset_empty TARGET_IMAGE="$F_NEW" STUB_HALF_REOPEN=1 ;;
+      upgrade/fix_forward//yes) o_arrive upgrade/reopening//yes; o_u op-o2 upgrade TARGET_IMAGE="ghcr.io/tam-ma/tamma-elsa:sha-e290002" STUB_UNHEALTHY=1 WAIT_TIMEOUT=2 ;;
+      start_again///no)      s_done; s_gone desktop-cell-1 desktop-cell-2; o_u op-o start_again STUB_GOBACK_UP_FAILS=1 ;;
       *) fail "no way to arrive at $want"; return 0 ;;
     esac > "$file" 2>&1 || true
     o_out="$(cat "$file")"
@@ -4830,10 +4887,21 @@ e["payload"] = base64.urlsafe_b64encode(json.dumps(d).encode()).decode().rstrip(
     : > "$stub/u/log"
   }
 
+  # Kills the $1 that waits at its TEST_KILL_AT, with the sleep it waits in, which has the lock, too. $2 is its job.
+  o_kill() {
+    local pid
+    for _ in $(seq 1 600); do [ -f "$stub/o.marker" ] && break; sleep 0.1; done
+    if [ ! -f "$stub/o.marker" ]; then fail "the $1 never came to where it is to be killed"; wait "$2" || true; return 0; fi
+    pid="$(pgrep -f "upgrade-cell-pool.sh $1 $stub/u/docker-compose.cells.yml" | head -n1)"
+    # -9: while a pool opens, the script and what it starts ignore TERM.
+    kill -STOP "$pid"; pkill -9 -P "$pid" sleep || true; kill -9 "$pid"; wait "$2" || true
+    flock -w 20 "$stub/u/state/deploy.lock" true || fail "the killed $1 left the lock behind"
+  }
+
   # O1: another image is only a candidate until it has passed the deciding check: refused there, or killed
   # before it, the move file still names what opens the pool.
   o_takeover() {
-    local from="$1" keep out rc pid job
+    local from="$1" keep out rc job
     o_arrive "$from"; keep="$(o_kept)"
     rc=0; out="$(o_u op-o-late upgrade TARGET_IMAGE="$O_NEXT" STUB_OPEN_RUNS=some STUB_OPEN_RUNS_LATE=1 2>&1)" || rc=$?
     if [ "$rc" -eq 0 ] || ! grep -q "failed (open_runs)" <<<"$out" || ! grep -q '^compose stop ' "$stub/u/log"; then fail "O1 ($from): a run seen after closing did not stop the other image: $out"; fi
@@ -4843,10 +4911,21 @@ e["payload"] = base64.urlsafe_b64encode(json.dumps(d).encode()).decode().rstrip(
     o_arrive "$from"
     rm -f "$stub/o.marker"
     ( o_u op-o-kill upgrade TARGET_IMAGE="$O_NEXT" TEST_KILL_AT=after_stop TEST_KILL_MARKER="$stub/o.marker" >/dev/null 2>&1 ) & job=$!
-    for _ in $(seq 1 600); do [ -f "$stub/o.marker" ] && break; sleep 0.1; done
-    pid="$(pgrep -f "upgrade-cell-pool.sh upgrade $stub/u/docker-compose.cells.yml" | head -n1)"
-    kill -9 "$pid"; pkill -P "$pid" sleep || true; wait "$job" || true
+    o_kill upgrade "$job"
     [ "$(o_kept)" = "$keep" ] || fail "O1 ($from): a kill before the deciding check left another image in the move file: $(o_kept)"
+  }
+
+  # O1b: the same for a restore that takes over a reset_empty before anything has reopened: killed before its
+  # database work, the move file still names the reset, and the restore goes on from there.
+  o_restore_over() {
+    local keep out job
+    o_arrive reset_empty/db_done//yes; keep="$(o_kept)"
+    rm -f "$stub/o.marker"
+    ( o_u op-o-kill restore RESTORE_MOVE_ID=op-o TEST_KILL_AT=after_stop TEST_KILL_MARKER="$stub/o.marker" >/dev/null 2>&1 ) & job=$!
+    o_kill restore "$job"
+    [ "$(o_kept)" = "$keep" ] || fail "O1b: a kill before the database work left the restore in the move file: $(o_kept)"
+    out="$(o_u op-o-again restore RESTORE_MOVE_ID=op-o 2>&1)" || fail "O1b: the restore did not go on: $out"
+    if ! o_open || ! grep -q '^db_restore$' "$stub/u/log"; then fail "O1b: the backup was not loaded, or the pool is not open: $out"; fi
   }
 
   # O2: what the stopped cells still had to write counts, too: their database sessions end before the count.
@@ -4859,30 +4938,46 @@ e["payload"] = base64.urlsafe_b64encode(json.dumps(d).encode()).decode().rstrip(
     if grep '^compose up ' "$stub/u/log" | grep -qv -- '--no-recreate'; then fail "O2 ($from): new cells were started"; fi
   }
 
-  # O3: a missing table is "no run" only in a database this move itself has emptied.
+  # O3: a missing table is never "no run".
   o_missing() {
-    local out rc
-    o_arrive upgrade/reopening//yes
-    rc=0; out="$(o_u op-o-miss upgrade TARGET_IMAGE="$O_NEXT" ACCEPT_UNEXPECTED_RUNS=1 STUB_OPEN_RUNS=missing 2>&1)" || rc=$?
-    if [ "$rc" -eq 0 ] || ! grep -q "failed (open_runs)" <<<"$out" || grep -qE '^compose (stop|up) ' "$stub/u/log"; then fail "O3 (upgrade): a missing table counted as no run: $out"; fi
-    o_arrive reset_empty/reopening//yes
-    rc=0; out="$(o_u op-o-miss2 upgrade TARGET_IMAGE="ghcr.io/tam-ma/tamma-elsa:sha-e290002" STUB_OPEN_RUNS=missing STUB_UNHEALTHY=1 WAIT_TIMEOUT=2 2>&1)" || rc=$?
-    if [ "$rc" -eq 0 ] || ! grep -q "(health_check)" <<<"$out"; then fail "O3 (reset_empty): the emptied database did not count as no run: $out"; fi
-    out="$(o_u op-o-miss3 upgrade TARGET_IMAGE="$O_NEXT" STUB_OPEN_RUNS=missing 2>&1)" || fail "O3 (reset_empty): the next image did not pass: $out"
+    local from out rc
+    for from in fresh upgrade/reopening//yes; do
+      if [ "$from" = "fresh" ]; then f_reset; else o_arrive "$from"; fi
+      rc=0; out="$(o_u op-o-miss upgrade TARGET_IMAGE="$O_NEXT" ACCEPT_UNEXPECTED_RUNS=1 STUB_OPEN_RUNS=missing 2>&1)" || rc=$?
+      if [ "$rc" -eq 0 ] || ! grep -q "failed (open_runs)" <<<"$out" || grep -qE '^compose (stop|up) ' "$stub/u/log"; then fail "O3 ($from): a missing table counted as no run: $out"; fi
+    done
   }
 
-  # O4: a reset_empty that has not touched the database goes back like an upgrade, also when the next dispatch is one.
+  # O4: a reset_empty deletes only after a backup was made and read back in this very move, and nothing it prints
+  # before that leads to a deletion.
   o_reset_back() {
     local out rc
-    o_arrive reset_empty///no
-    rc=0; out="$(o_u op-o-rb upgrade TARGET_IMAGE="$F_NEW" STUB_OPEN_RUNS=some 2>&1)" || rc=$?
-    [ "$rc" -ne 0 ] || fail "O4: open runs did not stop the upgrade"
-    went_back "O4 (upgrade after a reset_empty)" "$out" "ghcr.io/tam-ma/tamma-elsa:sha-7b9904a"
     f_reset
-    rc=0; out="$(o_u op-o-rb2 reset_empty TARGET_IMAGE="$F_NEW" STUB_DUMP_FAILS=1 2>&1)" || rc=$?
-    [ "$rc" -ne 0 ] || fail "O4: a failed backup did not stop the reset_empty"
-    went_back "O4 (reset_empty without a backup)" "$out" "ghcr.io/tam-ma/tamma-elsa:sha-7b9904a"
-    if grep -q '^db_drop$' "$stub/u/log"; then fail "O4: the database was dropped"; fi
+    out="$(o_u op-o-rb reset_empty TARGET_IMAGE="$F_NEW" 2>&1)" || fail "O4: the reset failed: $out"
+    [ "$(grep -oE '^db_(dump|restore_verify|drop)$' "$stub/u/log" | uniq | tail -n3 | tr '\n' ' ')" = "db_dump db_restore_verify db_drop " ] || fail "O4: the database was not emptied right after its backup was read back: $(grep '^db_' "$stub/u/log" | uniq | tr '\n' ' ')"
+    for bad in STUB_DUMP_FAILS=1 STUB_VERIFY_RC=1; do
+      f_reset
+      rc=0; out="$(o_u op-o-rb2 reset_empty TARGET_IMAGE="$F_NEW" "$bad" 2>&1)" || rc=$?
+      [ "$rc" -ne 0 ] || fail "O4: a failed backup ($bad) did not stop the reset_empty"
+      went_back "O4 (reset_empty without a backup, $bad)" "$out" "ghcr.io/tam-ma/tamma-elsa:sha-7b9904a"
+      if grep -q '^db_drop$' "$stub/u/log"; then fail "O4: the database was dropped ($bad)"; fi
+    done
+    # Interrupted after stopping, then an upgrade that would fail, then the printed step: nothing is deleted.
+    o_arrive reset_empty///no
+    rc=0; out="$(o_u op-o-m4 upgrade TARGET_IMAGE="$F_NEW" PULL_TARGET=1 STUB_REGISTRY_DOWN=1 STUB_GOBACK_UP_FAILS=1 2>&1)" || rc=$?
+    if [ "$rc" -eq 0 ] || ! grep -q "failed (other_action)" <<<"$out" || grep -qE '^(compose (stop|up)|docker_pull|db_drop)' "$stub/u/log"; then fail "O4: another action was not refused with nothing touched: $out"; fi
+    cp "$stub/u/log" "$stub/o4.log"
+    out="$(o_step "$out")" || fail "O4: the printed step failed: $out"
+    o_open || fail "O4: the printed step did not open the pool: $out"
+    if cat "$stub/o4.log" "$stub/u/log" | grep -qE '^db_(drop|restore)$'; then fail "O4: the database was emptied or loaded"; fi
+    [ "$(cat "$stub/u/running_img.desktop-cell-"[12] | sort -u)" = "sha256:stub-sha-7b9904a" ] || fail "O4: the cells do not have the old image"
+    # Database work that is noted without a backup of this move: nothing is deleted, and no reset is named.
+    o_arrive reset_empty//reset_empty/no
+    sed -i.bak "s/^BACKUP_FILE=.*/BACKUP_FILE=''/;s/^BACKUP_SHA256=.*/BACKUP_SHA256=''/" "$stub/u/state/move-desktop.env"; rm -f "$stub/u/state/move-desktop.env.bak"
+    rc=0; out="$(o_u op-o-nb reset_empty TARGET_IMAGE="$F_NEW" 2>&1)" || rc=$?
+    if [ "$rc" -eq 0 ] || ! grep -q "failed (backup_verify)" <<<"$out" || grep -qE '^db_(drop|dump)$' "$stub/u/log" || grep -q 'pool_upgrade_action=reset_empty' <<<"$out"; then
+      fail "O4: database work without a backup of this move went on: $out"
+    fi
   }
 
   # O5: a command that failed has no answer, whatever it printed.
@@ -4916,7 +5011,7 @@ e["payload"] = base64.urlsafe_b64encode(json.dumps(d).encode()).decode().rstrip(
     # Moved already, and another image was refused in between.
     rm -rf "$stub/u"; cp -pR "$stub/u.keep" "$stub/u"; echo "sha256:stub-moved" > "$stub/u/tag.$key"
     rc=0; out="$(o_u op-o-late upgrade TARGET_IMAGE="$O_NEXT" PULL_TARGET=1 STUB_OPEN_RUNS=some STUB_OPEN_RUNS_LATE=1 2>&1)" || rc=$?
-    if [ "$rc" -eq 0 ] || ! grep -q "failed (open_runs)" <<<"$out"; then fail "O6 ($from): a run seen after closing did not stop the other image: $out"; fi
+    if [ "$rc" -eq 0 ] || ! grep -q "failed ($([ "$act" = upgrade ] && echo open_runs || echo other_action))" <<<"$out"; then fail "O6 ($from): a run seen after closing did not stop the other image: $out"; fi
     out="$(o_step "$out" PULL_TARGET=1 STUB_PULL_REPUBLISH_ID=sha256:stub-moved STUB_OPEN_RUNS=some)" || true
     o_on_recorded "printed step" "$out"
     if [ "$act" = "upgrade" ]; then
@@ -4944,6 +5039,17 @@ e["payload"] = base64.urlsafe_b64encode(json.dumps(d).encode()).decode().rstrip(
     rc=0; out="$(o_u op-o-st8 upgrade TARGET_IMAGE="$F_NEW" STUB_STUDIO=cloudflared-studio-desktop STUB_UNCLEAN=1 2>&1)" || rc=$?
     went_back "O7 (tunnel)" "$out" "ghcr.io/tam-ma/tamma-elsa:sha-7b9904a"
     if [ -f "$stub/u/studio_off" ] || ! grep -q '^compose stop -t 30 cloudflared-studio-desktop$' "$stub/u/log" || grep -q 'Studio not started' <<<"$out"; then fail "O7: the tunnel was not stopped and started again: $out"; fi
+    # Its labels say what it is, not its name: a renamed container is stopped as well.
+    f_reset
+    rc=0; out="$(o_u op-o-st10 upgrade TARGET_IMAGE="$F_NEW" STUB_STUDIO=cloudflared-studio-desktop STUB_STUDIO_RENAMED=1 STUB_UNCLEAN=1 2>&1)" || rc=$?
+    grep -q '^compose stop -t 30 cloudflared-studio-desktop$' "$stub/u/log" || fail "O7: a renamed tunnel was not stopped: $out"
+    # It runs again when a reopening is finished: it is stopped before that, or the reopening does not go on.
+    o_arrive upgrade/reopening//yes
+    out="$(o_u op-o-st11 upgrade TARGET_IMAGE="$F_NEW" STUB_STUDIO=studio-desktop 2>&1)" || fail "O7: finishing the reopening failed: $out"
+    [ "$(grep -nE '^compose stop .*studio-desktop$|/v1/admin/cells/register' "$stub/u/log" | head -n1 | grep -c studio)" = "1" ] || fail "O7: a Studio that runs again was not stopped before reopening: $out"
+    o_arrive upgrade/reopening//yes
+    rc=0; out="$(o_u op-o-st12 upgrade TARGET_IMAGE="$F_NEW" STUB_STUDIO=studio-desktop STUB_STUDIO_STAYS=0 2>&1)" || rc=$?
+    if [ "$rc" -eq 0 ] || ! grep -q "failed (stop_studio)" <<<"$out" || grep -q '/v1/admin/cells/register' "$stub/u/log"; then fail "O7: reopened with a Studio that still runs: $out"; fi
     # It does not stop, whatever the command says: the move does not go on, and no new cell starts.
     for want in 1 0; do
       f_reset
@@ -4977,38 +5083,67 @@ e["payload"] = base64.urlsafe_b64encode(json.dumps(d).encode()).decode().rstrip(
     if grep -q '^compose start ' "$stub/u/log"; then fail "O7: a Studio that was not running was started"; fi
   }
 
+  # O13: a new move goes on only if the cells can start with the database that runs: Compose would start another image
+  # for it together with them. Refused before closing; a move that has begun is not held up by it.
+  o_db_image() {
+    local act bad out rc
+    for act in upgrade reset_empty; do
+      f_reset
+      out="$(o_u op-o-db "$act" TARGET_IMAGE="$F_NEW" 2>&1)" || fail "O13: the same database image did not let the $act go on: $out"
+      grep -q "^POOL_MOVE_DONE action=$act " <<<"$out" || fail "O13: the $act is not done: $out"
+      # Another image; not on the host; Compose fails, also after a full answer; the container can't be read, or says nothing.
+      for bad in STUB_DB_IMAGE_ID=sha256:stub-db-other STUB_DB_IMAGE_ID= STUB_CONFIG_JSON_RC=1 STUB_DB_INSPECT_RC=1 STUB_DB_RUNS=; do
+        f_reset
+        rc=0; out="$(o_u op-o-db "$act" TARGET_IMAGE="$F_NEW" "$bad" 2>&1)" || rc=$?
+        if [ "$rc" -eq 0 ] || ! grep -q "failed (preflight_db_image).*Finish one normal deploy first" <<<"$out"; then fail "O13 ($act, $bad): not refused, or not with what to do: $out"; fi
+        if grep -qE '/offline|/register|^compose (stop|up|start) |^db_(dump|drop)$' "$stub/u/log" || [ -f "$stub/u/state/move-desktop.env" ] \
+          || [ "$(cat "$stub/u/status.desktop-cell-1" "$stub/u/status.desktop-cell-2" | sort -u)" != "active" ]; then fail "O13 ($act, $bad): the pool did not simply stay open: $(cat "$stub/u/log")"; fi
+      done
+    done
+    o_arrive upgrade///yes
+    out="$(o_u op-o-db2 restore RESTORE_MOVE_ID=op-o STUB_DB_IMAGE_ID=sha256:stub-db-other 2>&1)" || fail "O13: a restore was held up: $out"
+    o_open || fail "O13: the restore did not open the pool: $out"
+  }
+
   # O8: every state a stopped move can leave, and every next dispatch, while a run is open.
   #   open = finishes and opens the pool; back = refused, and the pool is open again on its old image;
   #   kept = refused, nothing changed, and the step it prints opens the pool.
   # same = the recorded image (after a restore: the last upgrade's), newer = another one, old = the image from before the move.
   # late = newer, and the run is seen only by the deciding check. free = newer, with no open run.
   # never = the script does not write this state.
+  # again = start_again.
   o_table="$(cat <<'TABLE'
-#state                        same newer old  restore reset-same reset-newer late free
-upgrade///no                  back back  back kept    back       back        back open
-upgrade///yes                 kept kept  kept open    kept       kept        kept open
-restore///no                  back back  back open    back       back        back open
-restore///yes                 kept kept  kept open    kept       kept        kept open
-reset_empty///no              back back  back kept    back       back        back open
-restore//restore/no           kept kept  kept open    open       open        kept kept
-restore//restore/yes          kept kept  kept open    open       open        kept kept
-reset_empty//reset_empty/no   kept kept  kept open    open       open        kept kept
-reset_empty//reset_empty/yes  kept kept  kept open    open       open        kept kept
-restore/db_done//no           kept kept  open open    kept       kept        kept open
-reset_empty/db_done//no       kept kept  kept kept    open       kept        kept open
-restore/db_done//yes          kept kept  kept open    kept       kept        kept open
-reset_empty/db_done//yes      open kept  kept kept    open       kept        kept open
-upgrade/reopening//yes        open kept  kept kept    kept       kept        kept open
-restore/reopening//yes        kept kept  kept open    kept       kept        kept open
-reset_empty/reopening//yes    open kept  kept kept    open       kept        kept open
-upgrade/fix_forward//yes      open kept  kept kept    kept       kept        kept open
+#state                        same newer old  restore reset-same reset-newer again late free
+upgrade///no                  back back  back kept    kept       kept        open  back open
+upgrade///yes                 kept kept  kept open    kept       kept        kept  kept open
+restore///no                  kept kept  kept open    kept       kept        open  kept kept
+restore///yes                 kept kept  kept open    kept       kept        kept  kept kept
+reset_empty///no              kept kept  kept kept    back       back        open  kept kept
+start_again///no              kept kept  kept kept    kept       kept        open  kept kept
+restore//restore/no           kept kept  kept open    kept       kept        kept  kept kept
+restore//restore/yes          kept kept  kept open    kept       kept        kept  kept kept
+reset_empty//reset_empty/no   kept kept  kept open    open       open        kept  kept kept
+restore/db_done//no           kept kept  kept open    kept       kept        kept  kept kept
+reset_empty/db_done//no       kept kept  kept open    open       kept        kept  kept kept
+restore/db_done//yes          kept kept  kept open    kept       kept        kept  kept kept
+reset_empty/db_done//yes      kept kept  kept open    open       kept        kept  kept kept
+upgrade/reopening//yes        open kept  kept kept    kept       kept        kept  kept open
+restore/reopening//yes        kept kept  kept open    kept       kept        kept  kept kept
+reset_empty/reopening//yes    kept kept  kept kept    open       kept        kept  kept kept
+upgrade/fix_forward//yes      open kept  kept kept    kept       kept        kept  kept open
+reset_empty//reset_empty/yes  never
 upgrade/db_done/              never
 restore/fix_forward/          never
 reset_empty/fix_forward/      never
+start_again/db_done/          never
+start_again/reopening/        never
+start_again/fix_forward/      never
 upgrade//restore              never
 upgrade//reset_empty          never
 restore//reset_empty          never
 reset_empty//restore          never
+start_again//restore          never
+start_again//reset_empty      never
 TABLE
 )"
   o_state() {
@@ -5016,7 +5151,7 @@ TABLE
     if [ "$from" = "upgrade/fix_forward//yes" ]; then same="ghcr.io/tam-ma/tamma-elsa:sha-e290002"; fi
     o_arrive "$from"; keep="$(o_kept)"
     cp -pR "$stub/u" "$stub/u.keep"
-    for col in same newer old restore reset-same reset-newer late free; do
+    for col in same newer old restore reset-same reset-newer again late free; do
       i=$((i + 1)); want="${!i}"; act=upgrade; args=(STUB_OPEN_RUNS=some)
       case "$col" in
         same) args+=(TARGET_IMAGE="$same") ;;
@@ -5025,6 +5160,7 @@ TABLE
         restore) act=restore; args+=(RESTORE_MOVE_ID=op-o) ;;
         reset-same) act=reset_empty; args+=(TARGET_IMAGE="$same") ;;
         reset-newer) act=reset_empty; args+=(TARGET_IMAGE="$O_NEXT") ;;
+        again) act=start_again ;;
         late) args+=(TARGET_IMAGE="$O_NEXT" STUB_OPEN_RUNS_LATE=1) ;;
         free) args=(TARGET_IMAGE="$O_NEXT") ;;
       esac
@@ -5053,13 +5189,108 @@ TABLE
     local out runs
     for runs in some none; do
       o_arrive restore///no
-      out="$(o_u op-o-pull upgrade TARGET_IMAGE="$F_NEW" PULL_TARGET=1 STUB_REGISTRY_DOWN=1 STUB_GOBACK_UP_FAILS=1 2>&1)" || true
-      if ! grep -q "failed (pull_image)" <<<"$out" || ! grep -q "^BACKUP_FILE=''$" "$stub/u/state/move-desktop.env"; then fail "O8b setup: the backup was not given up: $out"; fi
+      out="$(o_u op-o-again start_again STUB_GOBACK_UP_FAILS=1 2>&1)" || true
+      if ! grep -q "failed (start_again)" <<<"$out" || ! grep -q "^BACKUP_FILE=''$" "$stub/u/state/move-desktop.env"; then fail "O8b setup: the backup was not given up: $out"; fi
       out="$(o_step "$out" STUB_OPEN_RUNS="$runs")" || true
       o_open || fail "O8b (open runs: $runs): the printed step did not open the pool: $out"
       [ "$(cat "$stub/u/running_img.desktop-cell-"[12] | sort -u)" = "sha256:stub-sha-7b9904a" ] || fail "O8b (open runs: $runs): the cells do not have the old image"
     done
   }
+  # O10: two states have no way out by a dispatch if their saved image does not start. The pool stays closed, and the
+  # script says so with the state it found and the image's ID.
+  o_no_way_out() {
+    local from act id out rc
+    for from in "restore/db_done//yes sha-7b9904a" "reset_empty/reopening//yes sha-e290001"; do
+      read -r from id <<<"$from"; act="${from%%/*}"
+      o_arrive "$from"
+      if [ "$act" = "restore" ]; then set -- RESTORE_MOVE_ID=op-o; else set -- TARGET_IMAGE="$F_NEW"; s_gone desktop-cell-1 desktop-cell-2; fi
+      rc=0; out="$(o_u op-o-stay "$act" "$@" STUB_UNHEALTHY=1 WAIT_TIMEOUT=2 2>&1)" || rc=$?
+      if [ "$rc" -eq 0 ] || o_open || ! grep -q "tell the coordinator\. The pool stays closed and nothing is lost: ${act}, phase $(cut -d/ -f2 <<<"$from"), database work none, image sha256:stub-${id} (${id})$" <<<"$out"; then
+        fail "O10 ($from): the message for the coordinator is missing or incomplete (rc=$rc): $out"
+      fi
+      if grep -q '^db_drop$' "$stub/u/log"; then fail "O10 ($from): the database was touched"; fi
+      rc=0; out="$(o_u op-o-other upgrade TARGET_IMAGE="$O_NEXT" 2>&1)" || rc=$?
+      if [ "$rc" -eq 0 ] || ! grep -q "failed (other_action)" <<<"$out"; then fail "O10 ($from): an upgrade was let through: $out"; fi
+    done
+  }
+  # O11: the printed step finishes a reopening of which one cell is missing, whatever the other one's stop or the
+  # check of the unfinished runs says each time.
+  o_cell_missing() {
+    local bad out
+    for bad in STUB_UNCLEAN=1 STUB_UNEXP_NB=unknown; do
+      o_arrive upgrade/reopening//yes; s_gone desktop-cell-1
+      out="$(o_step "$o_out" "$bad")" || true
+      if ! o_open; then out="$(o_step "$out" "$bad")" || true; fi
+      o_open || fail "O11 ($bad): the printed steps did not open the pool: $out"
+    done
+  }
+
+  # O12: start_again. The pool has no running cell, no move is open, and the database has a run that waits.
+  s_state() { cat "$stub/u/.env" "$stub/u/state/done-desktop.env" "$stub/u/pool-desktop.env"; ls "$stub/u/state"; }
+  s_opens() {
+    local what="$1" out; shift
+    out="$(o_u op-s-again start_again STUB_OPEN_RUNS=some "$@" 2>&1)" || fail "O12 ($what): failed: $out"
+    grep -q '^POOL_MOVE_DONE action=start_again pool=desktop tag=sha-e290001$' <<<"$out" || fail "O12 ($what): no POOL_MOVE_DONE: $out"
+    o_open || fail "O12 ($what): the pool is not open"
+    [ "$(cat "$stub/u/running_img.desktop-cell-"[12] | sort -u)" = "sha256:stub-sha-e290001" ] || fail "O12 ($what): the cells do not have the recorded image"
+    if grep -qE '^db_(drop|restore|dump)$' "$stub/u/log"; then fail "O12 ($what): the database was emptied, loaded or dumped"; fi
+    if grep '^compose up ' "$stub/u/log" | grep -qv -- '--no-recreate'; then fail "O12 ($what): a container could have been replaced"; fi
+  }
+  s_refuses() {
+    local what="$1" code="$2" keep out rc=0; shift 2
+    keep="$(s_state)"
+    out="$(o_u op-s-no start_again STUB_OPEN_RUNS=some "$@" 2>&1)" || rc=$?
+    if [ "$rc" -eq 0 ] || ! grep -q "failed ($code)" <<<"$out" || ! grep -q 'Do nothing by hand and tell the coordinator' <<<"$out"; then fail "O12 ($what): not refused with $code: $out"; fi
+    if grep -qE '/offline|/register|^docker_tag |^db_(drop|restore)$|^compose (stop|up) .*-cell-' "$stub/u/log" || [ "$(s_state)" != "$keep" ]; then fail "O12 ($what): something was touched: $(cat "$stub/u/log")"; fi
+  }
+  o_again_opens() {
+    local keep
+    s_done; keep="$(s_state)"; s_gone desktop-cell-1 desktop-cell-2; s_opens "both removed"
+    [ "$(s_state | grep -v '^cells-\|^flows-\|^detail-')" = "$(grep -v '^cells-\|^flows-\|^detail-' <<<"$keep")" ] || fail "O12: the settings or the record changed"
+    s_done; s_stop desktop-cell-1 desktop-cell-2; s_opens "both stopped"
+    s_done; s_gone desktop-cell-1; s_stop desktop-cell-2; s_opens "one removed, one stopped"
+    # It does not need the other pool.
+    s_done; s_gone desktop-cell-1 desktop-cell-2; s_opens "the other pool is closed" STUB_SAAS_STATUS=offline
+    # The tag names another image by now: the recorded one is on the host and is the one that starts.
+    s_done; s_gone desktop-cell-1 desktop-cell-2; echo "sha256:stub-moved" > "$stub/u/tag.$(tr '/:@' '___' <<<"$F_NEW")"; s_opens "the tag was moved"
+    # The way to the flow store is started with the database, if the pool has one.
+    s_done; s_gone desktop-cell-1 desktop-cell-2; echo 'FLOWS_DESKTOP_RELAY_HOST=relay.example' >> "$stub/u/.env"; s_opens "with a relay"
+    grep -q '^compose up .*--no-recreate .*elsa-desktop-db flow-store-desktop$' "$stub/u/log" || fail "O12: the database or the way to the flow store was not started: $(grep '^compose up' "$stub/u/log")"
+  }
+  o_again_refuses() {
+    local env="$stub/u/.env" c
+    for c in 1 2; do s_done; s_gone "desktop-cell-$c"; s_refuses "cell $((3 - c)) runs" start_again_cell_runs; done
+    s_done; s_refuses "both run" start_again_cell_runs
+    s_done; s_gone desktop-cell-1 desktop-cell-2; sed -i.bak 's/sha-e290001/sha-e290002/' "$env"; rm -f "$env.bak"; s_refuses "another tag in .env" start_again_other_tag
+    s_done; s_gone desktop-cell-1 desktop-cell-2; sed -i.bak '/^TAMMA_ELSA_/d' "$env"; rm -f "$env.bak"; s_refuses "no tag in .env" start_again_other_tag
+    s_done; s_gone desktop-cell-1; s_stop desktop-cell-2; echo "sha256:stub-moved" > "$stub/u/running_img.desktop-cell-2"; s_refuses "a stopped cell has another image" start_again_other_image
+    s_done; s_gone desktop-cell-1 desktop-cell-2; : > "$stub/u/tag.sha256_stub-sha-e290001"
+    s_refuses "the tag has another image, the recorded one is gone" start_again_image_gone PULL_TARGET=1 STUB_PULL_REPUBLISH_ID=sha256:stub-moved
+    s_done; s_gone desktop-cell-1 desktop-cell-2; rm "$stub/u/state/done-desktop.env"; touch "$stub/u/state/done-desktop.env.gone"
+    s_state() { cat "$stub/u/.env" "$stub/u/pool-desktop.env"; ls "$stub/u/state"; }
+    s_refuses "no record" start_again_no_record
+    s_state() { cat "$stub/u/.env" "$stub/u/state/done-desktop.env" "$stub/u/pool-desktop.env"; ls "$stub/u/state"; }
+    s_done; s_gone desktop-cell-1 desktop-cell-2; echo 'FLOWS_CHANNEL=staging' >> "$env"; s_refuses "another flow channel" flow_channel_changed
+    s_done; s_gone desktop-cell-1 desktop-cell-2; s_refuses "the gateway does not answer" preflight_gateway STUB_GATEWAY_DOWN=1
+    for c in missing fails; do s_done; s_gone desktop-cell-1 desktop-cell-2; s_refuses "the database's answer: $c" start_again_database STUB_OPEN_RUNS="$c"; done
+    # It takes nothing but the pool.
+    local rc=0 out
+    out="$(o_u op-s-tag start_again TARGET_IMAGE="$F_NEW" 2>&1)" || rc=$?
+    [ "$rc" -eq 2 ] || fail "O12: took an image tag (rc=$rc): $out"
+  }
+  # Killed before the first cell starts and with both of them running: the next dispatch finishes, no other one goes on.
+  o_again_killed() {
+    local at job out rc
+    for at in after_stop after_one_registered; do
+      s_done; s_gone desktop-cell-1; s_stop desktop-cell-2; rm -f "$stub/o.marker"
+      ( o_u op-s-kill start_again STUB_OPEN_RUNS=some TEST_KILL_AT="$at" TEST_KILL_MARKER="$stub/o.marker" >/dev/null 2>&1 ) & job=$!
+      o_kill start_again "$job"
+      rc=0; out="$(o_u op-s-other upgrade TARGET_IMAGE="$O_NEXT" 2>&1)" || rc=$?
+      if [ "$rc" -eq 0 ] || ! grep -q "failed (other_action)" <<<"$out"; then fail "O12 (killed at $at): another action was let through: $out"; fi
+      : > "$stub/u/log"; s_opens "repeated after a kill at $at"
+    done
+  }
+
   # O9: two things that stop the same step. The step printed at the second one keeps what the first one needed, and
   # still sends the person to the log first.
   o_two_refusals() {
@@ -5092,12 +5323,13 @@ TABLE
     ( mkdir "$stub/$name"; cp -pR "$stub/u" "$stub/$name/u"; stub="$stub/$name"; failures=0; "$@"; echo "$failures" > "$stub/failures" ) > "$stub/$name.out" 2>&1 &
     o_jobs+=("$name")
   }
-  for from in upgrade/reopening//yes restore/reopening//yes reset_empty/reopening//yes upgrade/fix_forward//yes restore/db_done//yes; do o_run "o1-${from//\//-}" o_takeover "$from"; done
+  for from in upgrade/reopening//yes upgrade/fix_forward//yes; do o_run "o1-${from//\//-}" o_takeover "$from"; done
   o_run o2-fresh o_sessions fresh sha-e290001
   o_run o2-backup o_sessions upgrade///yes sha-e300001
   o_run o2-forward o_sessions upgrade/reopening//yes sha-e300001
   for from in upgrade/reopening//yes reset_empty/reopening//yes upgrade/fix_forward//yes reset_empty/db_done//yes; do o_run "o6-${from//\//-}" o_moved_tag "$from"; done
-  o_run o9 o_two_refusals; o_run o8b o_no_backup
+  o_run o1b o_restore_over; o_run o9 o_two_refusals; o_run o8b o_no_backup; o_run o10 o_no_way_out; o_run o11 o_cell_missing; o_run o13 o_db_image
+  o_run o12-opens o_again_opens; o_run o12-refuses o_again_refuses; o_run o12-killed o_again_killed
   o_run o3 o_missing; o_run o4 o_reset_back; o_run o5 o_failed_read; o_run o7 o_before
   while read -r from cols; do
     # shellcheck disable=SC2086
@@ -5114,7 +5346,7 @@ TABLE
     grep -qE "^${state} +(open|back|kept) " <<<"$o_table" || fail "O8: the script wrote the state ${state}, which has no line of its own or counts as never written"
   done < <(sort -u "$stub/o.states")
   unset STUB_STATES
-  echo "PASS group: open runs and the step that opens the pool (O1-O9)"
+  echo "PASS group: open runs and the step that opens the pool (O1-O13)"
 
   rm -f "$stub/u/state/move-desktop.env" "$stub/u/state/done-desktop.env" "$stub/u/state/pin-desktop.env" "$stub/u/cell_state."* "$stub/u/running_img."*
   printf 'TAMMA_ELSA_DESKTOP_IMAGE=ghcr.io/tam-ma/tamma-elsa:sha-c9dc5e4\n' > "$stub/u/.env"
@@ -5169,7 +5401,6 @@ case "${1:-}" in
   exec)
     if [ "${M11_HEALTH_BAD:-0}" = "1" ]; then exit 1; fi
     printf '{"ready":true,"flows":{"channel":"%s","seq":1,"checked_at":"2026-01-01T00:00:00Z","last_failure":null}}\n' "${M11_FLOW_CHANNEL:-production}" ;;
-  volume) echo "vol-elsa-desktop-pg" ;;
 esac
 STUB
 chmod +x "$stub/m11/bin/timeout" "$stub/m11/bin/docker"
@@ -5199,7 +5430,7 @@ out_d="$(run_pins_m11 sha-e290000 sha-e290000 sha-e290000 2>&1)" || fail "M11d (
 # (e) after real restore back to 7b9904a -> subsequent normal deploy with 7b9904a works
 out_e="$(run_pins_m11 sha-7b9904a sha-7b9904a sha-7b9904a 2>&1)" || fail "M11e (after restore to 7b9904a) failed: $out_e"
 
-# B1: apply-pool-pins.sh flow channel guard (same, changed, first install, unreadable).
+# B1: apply-pool-pins.sh flow channel guard (same, changed, no cells, unreadable).
 mkdir -p "$stub/b1/state"
 run_pins_b1() {
   local want_rc="$1" what="$2" ch_in="$3"; shift 3
@@ -5222,7 +5453,7 @@ if ! grep -q "production" <<<"$out_b1_chg" || ! grep -q "staging" <<<"$out_b1_ch
   fail "B1 (changed channel): must name both channels and keep pin untouched: $out_b1_chg"
 fi
 rm -f "$stub/b1/state/pin-desktop.env"
-run_pins_b1 0 "first installation (no cells)" "staging" PINS_CELLS="" PINS_IMAGES="" PINS_VOLUMES="" >/dev/null
+run_pins_b1 3 "no cells" "staging" PINS_CELLS="" PINS_IMAGES="" | grep -q 'pool_upgrade_action=start_again' || fail "B1 (no cells): the way back is not named"
 run_pins_b1 3 "unreadable health" "production" PINS_CELLS="$b1_cells" PINS_IMAGES="$b1_imgs" PINS_HEALTH_BAD=1 >/dev/null
 run_pins_b1 3 "missing flows.channel" "production" PINS_CELLS="$b1_cells" PINS_IMAGES="$b1_imgs" PINS_HEALTH_NO_FLOWS=1 >/dev/null
 

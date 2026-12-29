@@ -57,10 +57,14 @@ dc() {
 
 LAST_SECTION="init"
 REHEARSAL_PART="${REHEARSAL_PART:-all}"
+STUDIO_IMAGE=""
+unset TAMMA_STUDIO_IMAGE  # .env has it, as on the host
 case "$REHEARSAL_PART" in
   all|part1|part2|part3) ;;
-  studio) STUDIO_IMAGE="ghcr.io/tam-ma/tamma-studio:main" ;;  # not in "all": it has a machine of its own
-  *) echo "::error::Invalid REHEARSAL_PART='${REHEARSAL_PART}' (expected all, part1, part2, part3, or studio)" >&2; exit 2 ;;
+  # Not in "all": each has a machine of its own.
+  studio) STUDIO_IMAGE="tamma-studio-rehearsal:${PROJ}" ;;  # a name only this run has, so it can remove it afterwards
+  again) ;;
+  *) echo "::error::Invalid REHEARSAL_PART='${REHEARSAL_PART}' (expected all, part1, part2, part3, studio, or again)" >&2; exit 2 ;;
 esac
 REHEARSAL_SUMMARY_DIR="${REHEARSAL_SUMMARY_DIR:-}"
 if [ -n "$REHEARSAL_SUMMARY_DIR" ]; then
@@ -367,7 +371,7 @@ docker build -q -t "$OLD_IMAGE" \
   -f "${ELSA_LIVE_DIR}/apps/tamma-elsa/src/Tamma.ElsaServer/Dockerfile" \
   "${ELSA_LIVE_DIR}/apps/tamma-elsa"
 if [ "$REHEARSAL_PART" = "studio" ]; then
-  # The Studio of the released commit, built as its own workflow does, under the name the compose file has for it.
+  # The Studio of the released commit, built as its own workflow does.
   # No new cell starts in this part, so the image to move to only has to be another one.
   docker build -q -t "$STUDIO_IMAGE" -f "${ELSA_LIVE_DIR}/apps/tamma-elsa/src/Tamma.Studio/Dockerfile" "${ELSA_LIVE_DIR}/apps/tamma-elsa/src"
   printf 'FROM %s\nLABEL rehearsal.step=next\n' "$OLD_IMAGE" | docker build -q -t "$NEW_IMAGE" - >/dev/null
@@ -437,6 +441,7 @@ FLOWS_SAAS_RELAY_KEY=$(openssl rand -base64 32 | tr '/+' '_-' | tr -d =)
 TAMMA_ELSA_DESKTOP_IMAGE=${OLD_IMAGE}
 TAMMA_ELSA_SAAS_IMAGE=${OLD_IMAGE}
 STUDIO_DESKTOP_SERVER_URL=http://desktop-cell-1:8080/elsa/api
+TAMMA_STUDIO_IMAGE=${STUDIO_IMAGE}
 ENV
 chmod 600 "${WORK_DIR}/.env"
 
@@ -592,7 +597,7 @@ echo ">>> [proof] Elsa.KeyValuePairs columns=${kv_cols} flow_index_row=${kv_has}
 [ "$kv_has" = "yes" ] || { echo "::error::flow index row missing in Elsa.KeyValuePairs" >&2; exit 1; }
 section_done "1. booted on main compose, applied new compose: all 4 container IDs unchanged, switch unset"
 
-if [ "$REHEARSAL_PART" != "studio" ]; then
+if [[ ! "$REHEARSAL_PART" =~ ^(studio|again)$ ]]; then
 # 2. Seed Desktop runs (step, question, an interrupted resume, fan-out issue cycle,
 #    nested sub-flow, read-notes, cancel parent/wide, time-limit parity, plus restore set) & SaaS live probe.
 python3 tests/cell-upgrade/driver.py seed       "$GATEWAY_URL" "$KEY_DIR" "$RUNS_JSON"
@@ -1229,6 +1234,114 @@ section_done "S. a real Studio through three moves that went back: runs again, s
 exit 0  # the refusal summary below is for the other parts
 fi
 
+if [ "$REHEARSAL_PART" = "again" ]; then
+# A. A pool without running cells: the normal deploy refuses it, start_again brings it back on the image it last ran. In
+#    each case one run waits for a person: it is still there afterwards, takes its answer and goes to its end.
+publish_flow_list 6
+python3 tests/cell-upgrade/driver.py register-devices "$GATEWAY_URL" "$KEY_DIR"
+prepare_move_to_new desktop "rehearsal-again-prepare"
+again_done="${STATE_DIR}/done-desktop.env"
+again_fail() { echo "::error::start_again ($1): $2" >&2; exit 1; }
+# What must stay as it is: settings, pin, the record of the last finished move.
+again_files() { sha256sum "${WORK_DIR}/.env" "${STATE_DIR}/pin-desktop.env" "${WORK_DIR}/pool-desktop.env" "$again_done"; }
+# The database itself and its unfinished runs, by id.
+again_runs() { run_rehearsal_psql elsa-desktop-db -t -A -c "SELECT 'db ' || oid FROM pg_database WHERE datname = current_database() UNION ALL SELECT 'run ' || \"Id\" FROM \"Elsa\".\"WorkflowInstances\" WHERE \"Status\" IS DISTINCT FROM 'Finished' ORDER BY 1;"; }
+AGAIN_FILES="" AGAIN_RUNS=""
+again_begin() {
+  python3 tests/cell-upgrade/driver.py start-question "$GATEWAY_URL" "$KEY_DIR" "${WORK_DIR}/question.json"
+  AGAIN_FILES="$(again_files)"
+}
+again_take_away() {
+  case "$1" in
+    removed) dc rm -sf desktop-cell-1 desktop-cell-2 >/dev/null ;;
+    stopped) dc stop -t 60 desktop-cell-1 desktop-cell-2 >/dev/null ;;
+    mixed) dc stop -t 60 desktop-cell-1 desktop-cell-2 >/dev/null; dc rm -f desktop-cell-2 >/dev/null ;;
+  esac
+  [ -z "$(dc ps -q desktop-cell-1 desktop-cell-2)" ] || again_fail "$1" "a cell still runs"
+  AGAIN_RUNS="$(again_runs)"
+  grep -q '^run ' <<<"$AGAIN_RUNS" || again_fail "$1" "no run is open"
+}
+# The pool is open on the recorded image with nothing lost, and the waiting run goes on to its end.
+again_opened() {
+  local what="$1" out="$2" c cid
+  grep -q "^POOL_MOVE_DONE action=start_again pool=desktop tag=${NEW_TAG}$" <<<"$out" || again_fail "$what" "did not finish"
+  [ ! -e "${STATE_DIR}/move-desktop.env" ] || again_fail "$what" "left a move file"
+  for c in desktop-cell-1 desktop-cell-2; do
+    cid="$(dc ps -q "$c")"
+    [ -n "$cid" ] || again_fail "$what" "${c} does not run"
+    [ "$(docker inspect --format '{{.Image}} {{.State.Health.Status}}' "$cid")" = "${new_img_id} healthy" ] || again_fail "$what" "${c} is not healthy on the recorded image"
+  done
+  [ "$(again_files)" = "$AGAIN_FILES" ] || again_fail "$what" "changed a setting, the pin or the record"
+  [ "$(again_runs)" = "$AGAIN_RUNS" ] || again_fail "$what" "the database does not have the same open runs"
+  python3 tests/cell-upgrade/driver.py check-pool-open "$GATEWAY_URL" "$KEY_DIR"
+  python3 tests/cell-upgrade/driver.py answer-question "$GATEWAY_URL" "$KEY_DIR" "${WORK_DIR}/question.json"
+  python3 tests/cell-upgrade/driver.py check-saas "$GATEWAY_URL" "$KEY_DIR" "$RUNS_JSON"
+  echo ">>> [start-again] ${what}: open on the recorded image, the waiting run was answered and ended"
+}
+# The normal deploy's own check, with the settings the pool has.
+again_deploy_refuses() {
+  local what="$1" rc=0 out
+  cp "${WORK_DIR}/.env" "${WORK_DIR}/again-new.env"
+  snapshot_pool_state desktop "${WORK_DIR}/again.before"
+  out="$(COMPOSE_PROJECT="$PROJ" SAVED_ELSA_TAG_DESKTOP="$NEW_TAG" SAVED_ELSA_TAG_SAAS="$OLD_TAG" \
+    bash deploy/hetzner/apply-pool-pins.sh "${WORK_DIR}/.env" "${WORK_DIR}/again-new.env" "$STATE_DIR" \
+    "desktop-cell-1=desktop desktop-cell-2=desktop saas-cell-1=saas saas-cell-2=saas" 2>&1)" || rc=$?
+  if [ "$rc" -ne 3 ] || ! grep -q "Pool without cells.*pool_upgrade_action=start_again, pool_upgrade_pool=desktop" <<<"$out"; then again_fail "$what" "the normal deploy did not refuse (rc=${rc}): ${out}"; fi
+  snapshot_pool_state desktop "${WORK_DIR}/again.after"
+  diff -u "${WORK_DIR}/again.before" "${WORK_DIR}/again.after" >&2 || again_fail "$what" "the refused deploy changed something"
+}
+again_refused() {
+  local what="$1" code="$2" rc=0 out
+  snapshot_pool_state desktop "${WORK_DIR}/again.before"
+  out="$(run_wrapper "rehearsal-again-refused" start_again "" 0 2>&1)" || rc=$?
+  if [ "$rc" -eq 0 ] || ! grep -qF "(${code})" <<<"$out"; then again_fail "$what" "expected (${code}), got rc=${rc}"; fi
+  snapshot_pool_state desktop "${WORK_DIR}/again.after"
+  diff -u "${WORK_DIR}/again.before" "${WORK_DIR}/again.after" >&2 || again_fail "$what" "the refused start_again changed something"
+  echo ">>> [start-again] ${what}: refused (${code}), nothing touched"
+}
+
+for again_case in removed stopped mixed; do
+  again_begin
+  again_take_away "$again_case"
+  again_deploy_refuses "$again_case"
+  again_out="$(run_wrapper "rehearsal-again-${again_case}" start_again "" 0 2>&1)"
+  again_opened "$again_case" "$again_out"
+done
+section_done "A1. both cells removed, both stopped, one of each: the deploy refuses, start_again opens the pool with its open run"
+
+again_begin
+again_take_away removed
+kill_pg_at "after_stop" "rehearsal-again-kill-1" start_again ""
+kill_pg_at "after_one_registered" "rehearsal-again-kill-2" start_again ""
+again_out="$(run_wrapper "rehearsal-again-kill-3" start_again "" 0 2>&1)"
+again_opened "killed twice" "$again_out"
+section_done "A2. start_again killed before the first cell starts and between the two registrations, then repeated"
+
+again_refused "the cells run" start_again_cell_runs
+again_begin
+again_take_away removed
+cp "${WORK_DIR}/.env" "${WORK_DIR}/again.env.keep"; cp "$again_done" "${WORK_DIR}/again.done.keep"
+sed -i "s|^TAMMA_ELSA_DESKTOP_IMAGE=.*|TAMMA_ELSA_DESKTOP_IMAGE=${OLD_IMAGE}|" "${WORK_DIR}/.env"
+again_refused "another tag in .env" start_again_other_tag
+cp "${WORK_DIR}/again.env.keep" "${WORK_DIR}/.env"
+rm "$again_done"
+again_refused "no record" start_again_no_record
+sed "s|${new_img_id}|sha256:$(printf '0%.0s' $(seq 1 64))|" "${WORK_DIR}/again.done.keep" > "$again_done"
+again_refused "the recorded image is not on the host" start_again_image_gone
+cp "${WORK_DIR}/again.done.keep" "$again_done"
+# The same tag, published again: a container that was made from the other build, but never started.
+docker tag "$NEW2_IMAGE" "$NEW_IMAGE"
+dc create --pull never --no-recreate desktop-cell-1 >/dev/null
+docker tag "$new_img_id" "$NEW_IMAGE"
+[ "$(docker inspect --format '{{.Image}}' "$(dc ps -aq desktop-cell-1)")" = "$new2_img_id" ] || again_fail "other build" "the container was not made from the other build"
+again_refused "a cell has another image under the same tag" start_again_other_image
+dc rm -f desktop-cell-1 >/dev/null
+again_out="$(run_wrapper "rehearsal-again-after" start_again "" 0 2>&1)"
+again_opened "after the refusals" "$again_out"
+section_done "A3. start_again refuses: cells run, another tag, no record, image gone, other build; then opens the pool"
+exit 0  # the refusal summary below is for the other parts
+fi
+
 if [ "$REHEARSAL_PART" = "all" ] || [ "$REHEARSAL_PART" = "part1" ]; then
 # 2b. Real-cell pre-move refusal checks (while desktop is open on OLD_TAG=27, no pin):
 #   - Refusal 1a: normal deploy (apply-pool-pins.sh) with newer engine image (29)
@@ -1373,7 +1486,7 @@ kill_pg_at "between_drop_and_create" "$OP_REST" restore "" RESTORE_MOVE_ID="$OP_
 section_done "3a. restore kill #1 between_drop_and_create (named move_id=${OP_PRE_REST}): PGID & lock gone, SaaS OK"
 
 kill_pg_at "during_load" "$OP_REST" restore "" RESTORE_MOVE_ID="$OP_PRE_REST"
-refused db_unfinished db_unfinished desktop outline "rehearsal-upg-mid-restore" upgrade "$NEW_TAG" 0
+refused db_unfinished other_action desktop outline "rehearsal-upg-mid-restore" upgrade "$NEW_TAG" 0
 section_done "3b. restore kill #2 during_load: PGID & lock gone, upgrade refused, SaaS OK"
 
 kill_pg_at "after_one_started" "$OP_REST" restore "" RESTORE_MOVE_ID="$OP_PRE_REST"
@@ -1430,12 +1543,12 @@ record_refusal "5_blocked_store" "restore_flows_stale" "closed"
 kill_pg_at "after_one_registered" "$OP_REST" restore "" RESTORE_MOVE_ID="$OP_PRE_REST"
 snapshot_pool_state desktop "${WORK_DIR}/ref-5-reop.before"
 rc=0; reopen_out="$(run_wrapper "rehearsal-reopen-refuse" reset_empty "$NEW_TAG" 0 2>&1)" || rc=$?
-if [ "$rc" -eq 0 ] || ! grep -q "reopening_locked" <<<"$reopen_out"; then
-  echo "::error::reset_empty was not refused with reopening_locked once phase=reopening was set (rc=${rc}): ${reopen_out}" >&2; exit 1
+if [ "$rc" -eq 0 ] || ! grep -qF "(other_action)" <<<"$reopen_out"; then
+  echo "::error::reset_empty was not refused with other_action once phase=reopening was set (rc=${rc}): ${reopen_out}" >&2; exit 1
 fi
 snapshot_pool_state desktop "${WORK_DIR}/ref-5-reop.after"
 assert_pool_state_unchanged "refusal-5 (reset while a restore reopens)" "${WORK_DIR}/ref-5-reop.before" "${WORK_DIR}/ref-5-reop.after"
-record_refusal "5_reopening" "reopening_locked"
+record_refusal "5_reopening" "other_action"
 dc stop -t 10 desktop-cell-2 >/dev/null
 rest_out="$(RUN_ATTEMPT=2 RESTORE_MOVE_ID="$OP_PRE_REST" run_wrapper "$OP_REST" restore "" 0 2>&1)"
 grep -q "^POOL_MOVE_DONE action=restore pool=desktop tag=${OLD_TAG}$" <<<"$rest_out" \
@@ -1477,6 +1590,12 @@ fi
 snapshot_pool_state desktop "${WORK_DIR}/ref-5-fin.after"
 assert_pool_state_unchanged "refusal-5 (restore after pool opened)" "${WORK_DIR}/ref-5-fin.before" "${WORK_DIR}/ref-5-fin.after"
 record_refusal "5_post_open" "restore_no_unfinished_move"
+# The Compose file names another image for the database than the one it runs, or one that is not on the host.
+for db_image in "$OLD_IMAGE" "postgres:not-on-this-host"; do
+  db_case="db_image"; if [ "$db_image" != "$OLD_IMAGE" ]; then db_case="db_image_missing"; fi
+  printf 'services:\n  elsa-desktop-db:\n    image: %s\n' "$db_image" > "${WORK_DIR}/db-image.yml"
+  refused "$db_case" preflight_db_image desktop full "rehearsal-${db_case}" upgrade "$NEW_TAG" 0 EXTRA_COMPOSE_FILES="${EXTRA_FILES}:${WORK_DIR}/db-image.yml"
+done
 refused low_disk preflight_disk desktop full "rehearsal-preflight-fail" upgrade "$NEW_TAG" 0 MIN_FREE_MIB=999999999
 RESTORE_MOVE_ID="$OP_PRE_REST" refused 5_after_low_disk restore_no_unfinished_move desktop full "rehearsal-rest-after-pf" restore "" 0
 section_done "3d. restore finished on real backup (${OLD_TAG}), saved runs advanced, finished & preflight-fail restores refused"

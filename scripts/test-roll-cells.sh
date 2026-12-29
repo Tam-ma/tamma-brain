@@ -12,14 +12,14 @@
 # - repairs down/unhealthy cells in a pool before touching healthy neighbours,
 #   and refuses to roll a cell if no neighbour is healthy
 # - never changes a cell's image, and stops before touching its pool if it would
-# - runs only with the deploy's lock on FD 9, never for a pool with an unfinished move, and takes the pools and their
-#   database from the compose file
+# - runs only with the deploy's lock on FD 9, never for a pool with an unfinished move, and takes the pools from the
+#   compose file
+# - never starts a pool without cells
 # - enforces one overall roll deadline (CELL_ROLL_BUDGET)
 # - checks deploy/docker-compose.cells.yml, .github/workflows/deploy-hetzner.yml
 #   (including preflight Compose check before modifying the host), and docs
 #
-#   test-roll-cells.sh [--docker [--no-database]]   (--no-database leaves out part F, which has nothing to do with
-#                                                    the Compose version)
+#   test-roll-cells.sh [--docker]
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
@@ -40,11 +40,20 @@ state_line='state_dir=/opt/tamma-brain/upgrade-state'
 grep -qxF "$state_line" "$script" || fail "$script does not name the deploy's state folder"
 grep -qxE ' +STATE_DIR=/opt/tamma-brain/upgrade-state' "$wf" || fail "$wf has another state folder than $script"
 sed "s|^${state_line}\$|state_dir='$stub/upgrade-state'|" "$script" > "$stub/deploy/roll-cells.sh"
+# Only Linux says which locks an open file holds. Elsewhere fd_locks writes down what it would say.
+fd_line='fd_info=/proc/self/fdinfo/9'
+grep -qxF "$fd_line" "$script" || fail "$script does not read the locks of FD 9 from the kernel"
+if [ ! -e /proc/self/fdinfo ]; then
+  sed "s|^${fd_line}\$|fd_info='$stub/fdinfo'|" "$stub/deploy/roll-cells.sh" > "$stub/deploy/r" && mv "$stub/deploy/r" "$stub/deploy/roll-cells.sh"
+fi
+fd_locks() { printf 'pos:\t0\nflags:\t0100001\nmnt_id:\t29\n%s' "${1:+lock:	1: FLOCK  ADVISORY  $1 4242 00:19:1234 0 EOF
+}" > "$stub/fdinfo"; }
 cp deploy/hetzner/apply-pool-pins.sh "$stub/deploy/"
 script_repo="$script" script="$stub/deploy/roll-cells.sh"
 lock="$stub/upgrade-state/deploy.lock"
 exec 9>"$lock"
 flock -n 9
+fd_locks WRITE
 
 cat > "$stub/bin/sleep" <<'STUB'
 #!/usr/bin/env bash
@@ -102,12 +111,8 @@ fi
 #   ps-fail.<svc>       ("1" => ps exits 1)
 #   inspect-fail.<svc>  ("daemon" => stderr daemon error + exit 1;
 #                        "missing" => stderr "Error: No such object" + exit 1)
-#   db-volume           (default: "vol"; empty => the pool has no database volume)
-#   db-table.<db>       (what database <db> answers about its table of runs; default "present"; "fail" => exit 1)
-#   db-exit             (exit code after that answer; default 0)
-#   postgres-db         (POSTGRES_DB of the database container; default "elsa")
 #   pool.<svc>          (CELL_POOL of the cell in the compose file; default: the pool in its name)
-#   database.<pool>     (the database in the cells' connection string; default "elsa")
+#   configured.<svc>    (image of the cell in the compose file; default "stub:<pool>")
 #   up-change.<svc>     ("0" => unchanged [default], "1" => replace with new cid/start)
 #   up-after.<svc>      (status after an `up` that exits 0; default "running healthy")
 #   up-breaks.<svc>     ("ps" or "inspect" => Docker stops answering after `up`)
@@ -163,23 +168,6 @@ if [ "${1:-}" = "ps" ]; then
   exit 0
 fi
 
-if [ "${1:-}" = "exec" ]; then
-  cat >/dev/null
-  db="$*"; db="${db##* -d }"; db="${db%% *}"
-  case "$db" in *POSTGRES_DB*) db="$(read_state "postgres-db" "elsa")" ;; esac
-  v="$(read_state "db-table.$db" "present")"
-  if [ "$v" = "fail" ]; then exit 1; fi
-  printf '%s\n' "$v"
-  exit "$(read_state "db-exit" "0")"
-fi
-
-if [ "${1:-}" = "volume" ]; then
-  v="$(read_state "db-volume" "vol")"
-  if [ "$v" = "fail" ]; then exit 1; fi
-  [ -z "$v" ] || printf '%s\n' "$v"
-  exit 0
-fi
-
 if [ "${1:-}" = "image" ]; then echo "sha256:stub"; exit 0; fi
 
 if [ "${1:-}" = "inspect" ]; then
@@ -207,7 +195,7 @@ if [ "${1:-}" = "inspect" ]; then
   sa="$(read_state "started.$svc" "2026-12-25T20:00:00Z")"
   case "$fmt" in
     *'StartedAt'*) printf '%s %s\n' "$st" "$sa" ;;
-    '{{.Image}}') printf '%s\n' "$(read_state "image.$svc" "sha256:stub")" ;;
+    '{{.Image}}') echo "$svc" >> "$STUB_DIR/image-asked"; printf '%s\n' "$(read_state "image.$svc" "sha256:stub")" ;;
     *) printf '%s\n' "$st" ;;
   esac
   exit 0
@@ -234,10 +222,9 @@ if [ "${1:-}" = "compose" ]; then
       printf '{"name":"tamma-cells","services":{'
       for p in desktop saas; do
         for n in 1 2; do
-          printf '"%s-cell-%s":{"image":"stub:%s","environment":{"CELL_POOL":"%s","ConnectionStrings__DefaultConnection":"Host=elsa-%s-db;Database=%s;Username=elsa"}},' \
-            "$p" "$n" "$p" "$(read_state "pool.$p-cell-$n" "$p")" "$p" "$(read_state "database.$p" "elsa")"
+          printf '"%s-cell-%s":{"image":"%s","environment":{"CELL_POOL":"%s"}},' \
+            "$p" "$n" "$(read_state "configured.$p-cell-$n" "stub:$p")" "$(read_state "pool.$p-cell-$n" "$p")"
         done
-        printf '"elsa-%s-db":{"volumes":[{"type":"volume","source":"elsa-%s-pg"}]},' "$p" "$p"
       done
       printf '"gateway":{}}}\n'
       ;;
@@ -313,7 +300,7 @@ STUB
 chmod +x "$stub/bin/docker" "$stub/bin/sleep"
 
 reset_stub() {
-  rm -rf "$stub/state" "$stub/events"
+  rm -rf "$stub/state" "$stub/events" "$stub/image-asked"
   mkdir -p "$stub/state"
   : > "$stub/events"
 }
@@ -335,11 +322,29 @@ no_lock() {
 roll_both=("$stub/docker-compose.cells.yml" -- desktop-cell-1=desktop desktop-cell-2=desktop)
 reset_stub; run_roll 1 "${roll_both[@]}" 9>&-; no_lock "FD 9 is closed"
 reset_stub; run_roll 1 "${roll_both[@]}" 9>"$stub/other-file"; no_lock "FD 9 is another file"
+fd_locks ""
 reset_stub; run_roll 1 "${roll_both[@]}" 9>"$lock"; no_lock "somebody else holds the lock"
+# The other holder lets go while the rollout looks: a lock that it could take now is not the deploy's.
+mkdir "$stub/handover"
+cat > "$stub/handover/flock" <<'STUB'
+#!/usr/bin/env bash
+if [ -e "$STUB_DIR/state/asked" ]; then exit 0; fi
+touch "$STUB_DIR/state/asked"
+exit 1
+STUB
+chmod +x "$stub/handover/flock"
+reset_stub; PATH="$stub/handover:$PATH" run_roll 1 "${roll_both[@]}" 9>"$lock"; no_lock "the lock comes free meanwhile"
 exec 9>&-
 reset_stub; run_roll 1 "${roll_both[@]}" 9>"$lock"; no_lock "FD 9 is the lock file, but nobody holds the lock"
 exec 9>"$lock"
+flock -s -n 9
+fd_locks READ
+reset_stub; run_roll 1 "${roll_both[@]}"; no_lock "FD 9 holds only a shared lock"
 flock -n 9
+fd_locks WRITE
+# Where the kernel doesn't say it, nothing is taken for granted.
+sed "s|^fd_info=.*|fd_info='$stub/none'|" "$script" > "$stub/deploy/no-info.sh"
+reset_stub; script="$stub/deploy/no-info.sh" run_roll 1 "${roll_both[@]}"; no_lock "the kernel does not list the locks"
 reset_stub; run_roll 0 "${roll_both[@]}"
 
 # 0b. What is named must be what the compose file has, and no named pool may have an unfinished move. All of it is
@@ -362,19 +367,21 @@ early "unfinished move" "unfinished move"
 run_roll 0 "$stub/docker-compose.cells.yml" -- saas-cell-1=saas
 rm "$stub/upgrade-state/move-desktop.env"
 reset_stub
-printf 'other' > "$stub/state/database.desktop"
-run_roll 1 "$stub/docker-compose.cells.yml" -- saas-cell-1=saas desktop-cell-1=desktop
-early "another database" "which database"
-reset_stub
 printf '1' > "$stub/state/config-fail"
 run_roll 1 "${roll_both[@]}"
 early "unreadable compose file" "Could not read"
 # The other cells of the pool are those with its CELL_POOL, whatever their names are.
-reset_stub
-printf 'desktop' > "$stub/state/pool.saas-cell-1"
-printf 'sha256:other' > "$stub/state/image.saas-cell-1"
-run_roll 1 "$stub/docker-compose.cells.yml" -- desktop-cell-1=desktop
-[ ! -s "$stub/events" ] || fail "0b: a cell of the pool with another name was not looked at: [$(cat "$stub/events")]"
+for id in sha256:other sha256:stub; do
+  reset_stub
+  printf 'desktop' > "$stub/state/pool.saas-cell-1"
+  printf 'stub:desktop' > "$stub/state/configured.saas-cell-1"
+  printf '%s' "$id" > "$stub/state/image.saas-cell-1"
+  want=1 ups=0
+  if [ "$id" = sha256:stub ]; then want=0 ups=1; fi
+  run_roll "$want" "$stub/docker-compose.cells.yml" -- desktop-cell-1=desktop
+  grep -qx 'saas-cell-1' "$stub/image-asked" || fail "0b ($id): the image of a cell of the pool with another name was not asked for: [$OUT]"
+  [ "$(grep -c '^up ' "$stub/events")" -eq "$ups" ] || fail "0b ($id): want $ups cells rolled: [$(cat "$stub/events")]"
+done
 
 # 1. Compose version checks: fails clearly when old, unparseable, or missing.
 for bad_v in "__FAIL__" "2.23.9" "2.19.1" "1.29.2" "unknown"; do
@@ -514,14 +521,13 @@ fi
 
 # 5b. `up --wait` exits 0 although the cell isn't healthy (Compose 2.29.2 does this on
 #     one timeout path), or Docker stops answering after it: never go on to the next cell.
-#     Checked on a replaced cell, a fresh install and a repair.
+#     Checked on a replaced cell and a repair.
 for after in "running starting" "running unhealthy" "exited none" "ps" "inspect"; do
-  for start in replace fresh repair; do
+  for start in replace repair; do
     reset_stub
     first=desktop-cell-1 second=desktop-cell-2
     case "$start" in
       replace) printf '1' > "$stub/state/up-change.$first" ;;
-      fresh) printf 'missing' > "$stub/state/cid.$first"; printf 'missing' > "$stub/state/cid.$second"; printf 'missing' > "$stub/state/db-table.elsa" ;;
       repair) first=desktop-cell-2 second=desktop-cell-1; printf 'exited none' > "$stub/state/status.$first" ;;
     esac
     case "$after" in
@@ -615,56 +621,21 @@ printf 'missing' > "$stub/state/cid.desktop-cell-1"
 run_roll 0 "$stub/docker-compose.cells.yml" -- desktop-cell-1=desktop
 [ "$(grep -c '^up .* desktop-cell-1$' "$stub/events")" -eq 1 ] || fail "8c: the missing cell was not started: [$(cat "$stub/events")]"
 
-# 8d. A database but no cell to compare with: nothing is started, also when the database can't be asked.
-for bad in db-table.elsa=present db-table.elsa=fail db-table.elsa=other db-volume=fail cid.elsa-desktop-db=missing; do
-  reset_stub
-  printf 'missing' > "$stub/state/cid.desktop-cell-1"
-  printf 'missing' > "$stub/state/cid.desktop-cell-2"
-  printf '%s' "${bad#*=}" > "$stub/state/${bad%%=*}"
-  run_roll 1 "$stub/docker-compose.cells.yml" -- desktop-cell-1=desktop desktop-cell-2=desktop
-  grep -qE "has a database but no cells|could not be asked whether it has a database" <<<"$OUT" || fail "8d ($bad): did not stop with its reason: [$OUT]"
-  [ ! -s "$stub/events" ] || fail "8d ($bad): cells were touched: [$(cat "$stub/events")]"
-done
-
-# An answer counts only if the command that gave it ended well.
-for rc_db in 1 124; do
-  reset_stub
-  printf 'missing' > "$stub/state/cid.desktop-cell-1"
-  printf 'missing' > "$stub/state/cid.desktop-cell-2"
-  printf 'missing' > "$stub/state/db-table.elsa"
-  printf '%s' "$rc_db" > "$stub/state/db-exit"
-  run_roll 1 "$stub/docker-compose.cells.yml" -- desktop-cell-1=desktop desktop-cell-2=desktop
-  [ ! -s "$stub/events" ] || fail "8d: an answer that ended with $rc_db was taken: [$(cat "$stub/events")]"
-done
-# The database that is asked is the one the cells use, also when its container was made with another default one.
+# 8d. A pool without cells is never started, and the message names the way that is there for it. Docker is asked
+#     nothing about a database or a volume: the stub fails for that.
 reset_stub
 printf 'missing' > "$stub/state/cid.desktop-cell-1"
 printf 'missing' > "$stub/state/cid.desktop-cell-2"
-printf 'postgres' > "$stub/state/postgres-db"
-printf 'missing' > "$stub/state/db-table.postgres"
-run_roll 1 "$stub/docker-compose.cells.yml" -- desktop-cell-1=desktop desktop-cell-2=desktop
-[ ! -s "$stub/events" ] || fail "8d: another database than the cells' was asked: [$(cat "$stub/events")]"
-printf 'present' > "$stub/state/db-table.postgres"
-printf 'missing' > "$stub/state/db-table.elsa"
-run_roll 0 "$stub/docker-compose.cells.yml" -- desktop-cell-1=desktop desktop-cell-2=desktop
+run_roll 1 "$stub/docker-compose.cells.yml" -- desktop-cell-1=desktop desktop-cell-2=desktop saas-cell-1=saas
+grep -q 'pool_upgrade_action=start_again, pool_upgrade_pool=desktop' <<<"$OUT" || fail "8d: did not name the way back: [$OUT]"
+if grep -q 'unexpected docker command' <<<"$OUT"; then fail "8d: asked Docker for something else: [$OUT]"; fi
+[ ! -s "$stub/events" ] || fail "8d: cells were touched: [$(cat "$stub/events")]"
 
 # 8e. The comparison is the normal deploy's own: without that script nothing is started.
 mkdir -p "$stub/alone"; cp "$script" "$stub/alone/"
 reset_stub
 ( script="$stub/alone/roll-cells.sh"; failures=0; run_roll 1 "$stub/docker-compose.cells.yml" -- desktop-cell-1=desktop desktop-cell-2=desktop; [ "$failures" -eq 0 ] ) || fail "8e: rolled without apply-pool-pins.sh"
 [ ! -s "$stub/events" ] || fail "8e: cells were touched: [$(cat "$stub/events")]"
-
-# 9. Fresh installation (no containers yet): brings up every cell one by one with -t 60. The deploy has started the
-#    databases by then, so there may be one already, still without the table of runs.
-for new in db-volume= db-table.elsa=missing; do
-  reset_stub
-  printf 'missing' > "$stub/state/cid.desktop-cell-1"
-  printf 'missing' > "$stub/state/cid.desktop-cell-2"
-  printf '%s' "${new#*=}" > "$stub/state/${new%%=*}"
-  run_roll 0 "$stub/docker-compose.cells.yml" -- desktop-cell-1=desktop desktop-cell-2=desktop
-  [ "$(normalize_wt_events < "$stub/events" | grep -c '^up d=1 no_deps=0 t=60 wait=1 wt=230\.\.240 ')" -eq 2 ] \
-    || fail "fresh install ($new) did not bring up both cells: [$(cat "$stub/events")]"
-done
 
 # 10. Overall deadline (CELL_ROLL_BUDGET) clamps --wait-timeout.
 reset_stub
@@ -748,7 +719,8 @@ grep -qi 'Elsa upgrade' "$wf" || fail "$wf missing comment about the later Elsa 
 grep -qi 'Elsa upgrade' "$script_repo" || fail "$script_repo missing comment about the later Elsa upgrade"
 
 # Deploy README notes.
-grep -qi 'Start a stopped cell again' "$doc" || fail "$doc missing note that a stopped cell must be started again before the next deploy"
+grep -qF 'A pool without running cells.' "$doc" || fail "$doc does not say how a pool without running cells starts again"
+grep -qF 'A brand-new pool is not possible with the normal deploy, by design.' "$doc" || fail "$doc does not say that the normal deploy never starts a new pool"
 grep -qi 'waiting for health' "$doc" || fail "$doc missing note that the rollout budget limits waiting for health"
 grep -qi 'locked at both' "$doc" || fail "$doc missing note that a run locked at both samples can be missed"
 
@@ -1039,55 +1011,6 @@ else:
     || fail "real docker: desktop-cell-2 did not roll cleanly after cell-1 repair: [$OUT]"
   [ "$(cid_of elsa-desktop-db)" = "$db_d_id" ] && [ "$(started_of elsa-desktop-db)" = "$db_d_st" ] \
     || fail "real docker: elsa-desktop-db changed during recovery"
-
-  # F. A pool without cells is new only if its database answers that it has no table of runs. The question goes to the
-  #    PostgreSQL of deploy/docker-compose.cells.yml itself, so the image, the labels and the volume are those of a
-  #    deploy; only the project name and the values in .env are made up. No cell and no gateway is started.
-  dcells() { docker compose -p "${proj}-cells" -f "$dc_dir/cells/docker-compose.cells.yml" "$@"; }
-  db_sql() { dcells exec -T elsa-desktop-db psql -X -q -v ON_ERROR_STOP=1 -U elsa -d elsa -c "$1" >/dev/null; }
-  ask_image() {
-    local want="$1" what="$2" rc=0 t0=$SECONDS
-    OUT="$(COMPOSE_PROJECT="${proj}-cells" PIN_CMD_TIMEOUT=5 bash deploy/hetzner/apply-pool-pins.sh \
-      --check-image desktop stub:none "desktop-cell-1=desktop desktop-cell-2=desktop" 2>&1)" || rc=$?
-    echo "--- real database, $what: exit $rc after $((SECONDS - t0))s"
-    [ "$rc" -eq "$want" ] || fail "real database, $what: exit $rc, want $want: [$OUT]"
-    if [ "$want" -ne 0 ] && ! grep -q 'has a database but no cells' <<<"$OUT"; then fail "real database, $what: refused for another reason: [$OUT]"; fi
-  }
-  if [ "${2:-}" != "--no-database" ]; then
-    mkdir "$dc_dir/cells"
-    cp "$compose_repo" "$dc_dir/cells/"
-    grep -oE '\$\{[A-Z0-9_]+:\?' "$compose_repo" | tr -d '${:?' | sort -u | sed 's/$/=made-up/' > "$dc_dir/cells/.env"
-    dcells up -d --wait --wait-timeout 120 elsa-desktop-db >/dev/null
-    db_cid="$(dcells ps -q elsa-desktop-db)"
-    ask_image 0 "new and empty"
-    # Still empty, but it takes the connection and does not answer. Then it does not run at all.
-    docker kill -s STOP "$db_cid" >/dev/null
-    ask_image 3 "empty, does not answer"
-    docker kill -s CONT "$db_cid" >/dev/null
-    dcells stop elsa-desktop-db >/dev/null 2>&1
-    ask_image 3 "empty, stopped"
-    # Once it runs again the answer is as before: only the missing answer was refused.
-    dcells up -d --wait --wait-timeout 120 elsa-desktop-db >/dev/null
-    ask_image 0 "empty, started again"
-    db_sql 'CREATE SCHEMA "Elsa"; CREATE TABLE "Elsa"."WorkflowInstances" ("Id" text PRIMARY KEY);'
-    ask_image 3 "table of runs without a row"
-    # The rollout gets the same answer through its own way of asking, and starts nothing.
-    rc=0; OUT="$(COMPOSE_PROJECT_NAME="${proj}-cells" bash "$script" "$dc_dir/cells/docker-compose.cells.yml" -- desktop-cell-1=desktop desktop-cell-2=desktop 2>&1)" || rc=$?
-    if [ "$rc" -ne 1 ] || ! grep -q 'has a database but no cells' <<<"$OUT" || [ -n "$(dcells ps -aq desktop-cell-1 desktop-cell-2)" ]; then
-      fail "real database: the rollout did not stop before the first cell (exit $rc): [$OUT]"
-    fi
-    db_sql "INSERT INTO \"Elsa\".\"WorkflowInstances\" VALUES ('run');"
-    ask_image 3 "table of runs with a row"
-    # The same volume behind a container whose default database is another, empty one: the cells' own one counts.
-    python3 - "$dc_dir/cells/docker-compose.cells.yml" <<'PY'
-import sys
-text = open(sys.argv[1]).read()
-assert "POSTGRES_DB: elsa\n" in text
-open(sys.argv[1], "w").write(text.replace("POSTGRES_DB: elsa\n", "POSTGRES_DB: postgres\n"))
-PY
-    dcells up -d --wait --wait-timeout 120 elsa-desktop-db >/dev/null
-    ask_image 3 "another default database"
-  fi
 fi
 
 if [ "$failures" -ne 0 ]; then echo "$failures check(s) failed"; exit 1; fi

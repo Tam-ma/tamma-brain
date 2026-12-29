@@ -19,11 +19,10 @@
 #    deploy is refused before any container is touched; the whole-pool move is the only way.
 #    A tag can be published again, and .env can be missing, so what decides is the image ID of
 #    the pool's containers: the new image must be on this host already and be that very image.
-#    A pool without cell containers can't be checked: it is refused if its database volume
-#    exists, unless that database answers that it has no table of runs yet, and new otherwise.
+#    A pool without cell containers can't be checked, so it is always refused, a brand-new one, too.
 #    roll-cells.sh asks here, too (--check-image), so this is decided in one place.
-#    Containers and volumes are those of this Compose project (COMPOSE_PROJECT, by default
-#    the name in docker-compose.cells.yml).
+#    Containers are those of this Compose project (COMPOSE_PROJECT, by default the name in
+#    docker-compose.cells.yml).
 # (The TAMMA_BRAIN_CELL_RESUME_UNCLAIMED switch lives in optional ./pool-<pool>.env,
 # which normal deploys never touch.)
 #
@@ -78,6 +77,11 @@ refuse_engine() {
 }
 UNCHANGED=" No container, setting or pin was changed."
 
+refuse_no_cells() {
+  echo "::error title=Pool without cells::Pool ${pool} has no $1, so nothing shows which engine image belongs to its database. A normal deploy never starts such a pool; a brand-new pool is not possible with the normal deploy, by design. To start it on the image it last ran, with its database as it is: run workflow \"Deploy Hetzner Docker Compose\" with pool_upgrade_action=start_again, pool_upgrade_pool=${pool}.${UNCHANGED}" >&2
+  exit 3
+}
+
 refuse_channel() {
   echo "::error title=Flow channel change refused::Pool ${pool} $1. A deploy does not change a pool's flow channel. No container, setting or pin was changed." >&2
   exit 3
@@ -99,12 +103,12 @@ pool_image_ids() {
   done
 }
 
-# Prints the flow channel reported by each cell container of this pool via /internal/brain/v1/health.
+# Prints the flow channel reported by each running cell container of this pool via /internal/brain/v1/health.
 pool_cell_channels() {
   local entry cids cid body ch
   for entry in $CELLS_IN; do
     if [ "${entry#*=}" != "$1" ]; then continue; fi
-    cids="$(run_bounded "$PIN_CMD_TIMEOUT" docker ps -aq --no-trunc --filter "$PROJECT_LABEL" --filter "label=com.docker.compose.service=${entry%%=*}" --filter "label=com.docker.compose.oneoff=False" </dev/null)" || return 1
+    cids="$(run_bounded "$PIN_CMD_TIMEOUT" docker ps -q --no-trunc --filter "$PROJECT_LABEL" --filter "label=com.docker.compose.service=${entry%%=*}" --filter "label=com.docker.compose.oneoff=False" </dev/null)" || return 1
     for cid in $cids; do
       body="$(run_bounded "$PIN_CMD_TIMEOUT" docker exec "$cid" curl --http2-prior-knowledge -sS --max-time 5 http://localhost:8080/internal/brain/v1/health </dev/null 2>/dev/null)" || return 1
       ch="$(printf '%s' "$body" | run_bounded "$PIN_CMD_TIMEOUT" python3 -c 'import json,sys; d=json.load(sys.stdin); c=(d.get("flows") or {}).get("channel"); assert isinstance(c,str) and c; print(c)' 2>/dev/null)" || return 1
@@ -113,33 +117,15 @@ pool_cell_channels() {
   done
 }
 
-# The database of pool $1 that the cells use ("elsa", by name) answers that it has no table of runs: a new installation, whose databases start first.
-pool_db_is_empty() {
-  local cid table
-  cid="$(run_bounded "$PIN_CMD_TIMEOUT" docker ps -q --no-trunc --filter "$PROJECT_LABEL" --filter "label=com.docker.compose.service=elsa-$1-db" --filter "label=com.docker.compose.oneoff=False" </dev/null)" || return 1
-  [ -n "$cid" ] || return 1
-  table="$(run_bounded "$PIN_CMD_TIMEOUT" docker exec -i "$cid" psql -X -q -v ON_ERROR_STOP=1 -t -A -U elsa -d elsa 2>/dev/null \
-    <<<"SELECT CASE WHEN to_regclass('\"Elsa\".\"WorkflowInstances\"') IS NULL THEN 'missing' ELSE 'present' END;")" || return 1  # whatever it printed before it failed
-  [ "$table" = "missing" ]
-}
-
-# Refuses unless every cell container of $pool has the image that $1 names on this host. Without any, only a
-# pool without a database, or with an empty one, is new. Sets run_ids (empty: a new pool).
+# Refuses unless pool $pool has cell containers and every one has the image that $1 names on this host.
 check_pool_image() {
-  local new_img="$1" new_id db_vol
+  local new_img="$1" new_id run_ids
   run_ids="$(pool_image_ids "$pool")" || refuse_engine "could not be asked which image its cells run"
   run_ids="$(sort -u <<<"$run_ids")"
-  if [ -n "$run_ids" ]; then
-    new_id="$(run_bounded "$PIN_CMD_TIMEOUT" docker image inspect --format '{{.Id}}' "$new_img" </dev/null 2>/dev/null || true)"
-    if [ "$run_ids" != "$new_id" ]; then
-      refuse_engine "has cells that do not all run the image that ${new_img##*:} names on this host"
-    fi
-    return 0
-  fi
-  db_vol="$(run_bounded "$PIN_CMD_TIMEOUT" docker volume ls -q --filter "$PROJECT_LABEL" --filter "label=com.docker.compose.volume=elsa-${pool}-pg" </dev/null)" \
-    || refuse_engine "could not be asked whether it has a database"
-  if [ -n "$db_vol" ] && ! pool_db_is_empty "$pool"; then
-    refuse_engine "has a database but no cells, so its engine image can't be checked; start its cells on their old image first"
+  [ -n "$run_ids" ] || refuse_no_cells "cell container"
+  new_id="$(run_bounded "$PIN_CMD_TIMEOUT" docker image inspect --format '{{.Id}}' "$new_img" </dev/null 2>/dev/null || true)"
+  if [ "$run_ids" != "$new_id" ]; then
+    refuse_engine "has cells that do not all run the image that ${new_img##*:} names on this host"
   fi
 }
 
@@ -195,13 +181,12 @@ for pool in desktop saas; do
     refuse_engine "runs ${old_img##*:}, this deploy has ${new_img##*:}" ", or set TAMMA_ELSA_TAG_${POOL_UPPER} back to ${old_img##*:}"
   fi
   check_pool_image "$new_img"
-  if [ -n "$run_ids" ]; then
-    new_ch="$(get_kv "$NEW_ENV" FLOWS_CHANNEL)"; [ -n "$new_ch" ] || new_ch="production"
-    run_chs="$(pool_cell_channels "$pool")" || refuse_channel "could not read the flow channel of its running cells"
-    run_chs="$(sort -u <<<"$run_chs")"
-    if [ -z "$run_chs" ] || [ "$run_chs" != "$new_ch" ]; then
-      refuse_channel "runs flow channel '${run_chs//$'\n'/,}', this deploy has '${new_ch}'"
-    fi
+  new_ch="$(get_kv "$NEW_ENV" FLOWS_CHANNEL)"; [ -n "$new_ch" ] || new_ch="production"
+  run_chs="$(pool_cell_channels "$pool")" || refuse_channel "could not read the flow channel of its running cells"
+  run_chs="$(sort -u <<<"$run_chs")"
+  [ -n "$run_chs" ] || refuse_no_cells "running cell"
+  if [ "$run_chs" != "$new_ch" ]; then
+    refuse_channel "runs flow channel '${run_chs//$'\n'/,}', this deploy has '${new_ch}'"
   fi
 done
 for f in "${CLEAR_PINS[@]+"${CLEAR_PINS[@]}"}"; do

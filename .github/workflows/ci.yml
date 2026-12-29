@@ -227,7 +227,7 @@ jobs:
           chmod +x "$dir/cli-plugins/docker-compose"
           ver="$(DOCKER_CONFIG="$dir" docker compose version --short)"
           test "$ver" = "2.29.2" || { echo "::error::Expected Compose 2.29.2, got $ver"; exit 1; }
-          DOCKER_CONFIG="$dir" scripts/test-roll-cells.sh --docker --no-database
+          DOCKER_CONFIG="$dir" scripts/test-roll-cells.sh --docker
       - name: Stuck-run check after new cells are healthy
         run: scripts/test-stuck-runs.sh --postgres
       - name: Unexpected unfinished runs check (non-brain & disabled-brain)
@@ -496,8 +496,9 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # studio: a real Studio through moves that go back; it has no section or refusal in the summary below.
-        part: [part1, part2, part3, studio]
+        # studio: a real Studio through moves that go back; again: a pool without running cells.
+        # Both check their own cases and have no section or refusal in the summary below.
+        part: [part1, part2, part3, studio, again]
     env:
       # Single place to pin the release/engine-29 commit for the rehearsal.
       ELSA_NEXT_REF: "a9aad36f6abba0a01efd943c667fa50d15798d24"

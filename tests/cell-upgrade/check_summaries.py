@@ -27,13 +27,15 @@ CASES: dict[str, tuple[str, str, str]] = {
     "5_empty": ("part1", "restore_move_id_required", "yes"),
     "5_wrong": ("part1", "restore_move_id_mismatch", "yes"),
     "5_other_move": ("part2", "restore_move_id_mismatch", "yes"),
-    "5_reopening": ("part1", "reopening_locked", "yes"),
+    "5_reopening": ("part1", "other_action", "yes"),
     "5_upgrade_reopening": ("part2", "reopening_locked", "yes"),
     "5_post_open": ("part1", "restore_no_unfinished_move", "yes"),
     "5_blocked_store": ("part1", "restore_flows_stale", "closed"),
     "other_unfinished": ("part2", "other_pool_unfinished", "yes"),
     "other_closed": ("part3", "preflight_gateway", "yes"),
-    "db_unfinished": ("part1", "db_unfinished", "yes"),
+    "db_unfinished": ("part1", "other_action", "yes"),
+    "db_image": ("part1", "preflight_db_image", "yes"),
+    "db_image_missing": ("part1", "preflight_db_image", "yes"),
     "low_disk": ("part1", "preflight_disk", "yes"),
     "5_after_low_disk": ("part1", "restore_no_unfinished_move", "yes"),
     "5_after_new_runs": ("part2", "restore_no_unfinished_move", "yes"),
@@ -96,7 +98,7 @@ def check_all(root: Path) -> list[str]:
 
 
 # A case name that rehearse.sh puts together, and what it can be.
-BUILT_NAMES = {"$mixed_case": ("4b_cell_2", "4b_cell_1")}
+BUILT_NAMES = {"$mixed_case": ("4b_cell_2", "4b_cell_1"), "$db_case": ("db_image", "db_image_missing")}
 
 
 def check_producer(script: str) -> list[str]:

@@ -21,9 +21,9 @@
 #   running and this exits non-zero with a clear error.
 # - Runs only as a part of the deploy (.github/workflows/deploy-hetzner.yml): it needs the deploy's lock,
 #   held and passed on as FD 9, from its first check to its last start. Without it nothing is touched.
-# - The pool of a cell, the other cells of that pool and their database are what the resolved compose file
-#   says. An argument that says something else, a pool with an unfinished move, or a database that can't be
-#   told stops the rollout before the first cell of any pool is touched.
+# - The pool of a cell and the other cells of that pool are what the resolved compose file says. An argument
+#   that says something else, or a pool with an unfinished move, stops the rollout before the first cell of any
+#   pool is touched. A pool without cell containers is refused (apply-pool-pins.sh says how it starts again).
 # - Never changes a cell's image: asks apply-pool-pins.sh (next to this script),
 #   as the normal deploy does, for every cell of the pool, named here or not, and
 #   stops before any cell of the pool is touched if one would get another image
@@ -56,12 +56,16 @@ unset TAMMA_ELSA_DESKTOP_IMAGE TAMMA_ELSA_SAAS_IMAGE TAMMA_ELSA_SERVER_IMAGE COM
 compose_file="$1"
 shift
 
-# True only if FD 9 is the lock file and this very FD holds the lock: another one can't get it, FD 9 has it.
+# True only if FD 9 is the lock file and this very FD holds the lock already. The kernel lists the locks of an open
+# file with it, so nothing is taken here, and a lock that comes free meanwhile proves nothing.
 state_dir=/opt/tamma-brain/upgrade-state
+fd_info=/proc/self/fdinfo/9
 holds_deploy_lock() {
-  python3 -c 'import os, sys; sys.exit(not os.path.samestat(os.fstat(9), os.stat(sys.argv[1])))' "$state_dir/deploy.lock" || return 1
-  if flock -n 8 8<"$state_dir/deploy.lock"; then return 1; fi
-  flock -n 9
+  python3 -c '
+import os, re, sys
+same = os.path.samestat(os.fstat(9), os.stat(sys.argv[1]))
+held = re.search(r"^lock:\s+\d+:\s+FLOCK\s+\S+\s+WRITE\s", open(sys.argv[2]).read(), re.M)
+sys.exit(not (same and held))' "$state_dir/deploy.lock" "$fd_info"
 }
 if ! holds_deploy_lock 2>/dev/null; then
   echo '::error title=Elsa cell rollout::Cells are rolled only by a deploy, which holds the deploy lock; use the workflow "Deploy Hetzner Docker Compose". No cell was touched.'
@@ -141,23 +145,16 @@ check_compose_version() {
 
 check_compose_version
 
-# The project's name, then a line "<service> <pool> <image> <known or unknown>" for each cell. The database is known
-# if the cells use database "elsa" of elsa-<pool>-db on volume elsa-<pool>-pg: that is where apply-pool-pins.sh looks.
+# The project's name, then a line "<service> <pool> <image>" for each cell.
 compose_cells="$(run_bounded "$cmd_timeout" docker compose -f "$compose_file" "${profiles[@]+"${profiles[@]}"}" config --format json </dev/null 2>/dev/null \
   | run_bounded "$cmd_timeout" python3 -c '
 import json, sys
 conf = json.load(sys.stdin)
-services = conf["services"]
 print(conf["name"])
-for name, service in services.items():
-    env = service.get("environment") or {}
-    pool = env.get("CELL_POOL")
-    if pool is None:
-        continue
-    used = [part.strip() for part in (env.get("ConnectionStrings__DefaultConnection") or "").split(";")]
-    volumes = [v.get("source") for v in services.get(f"elsa-{pool}-db", {}).get("volumes", [])]
-    known = f"Host=elsa-{pool}-db" in used and "Database=elsa" in used and f"elsa-{pool}-pg" in volumes
-    print(name, pool, service["image"], "known" if known else "unknown")' 2>/dev/null)" || compose_cells=""
+for name, service in conf["services"].items():
+    pool = (service.get("environment") or {}).get("CELL_POOL")
+    if pool is not None:
+        print(name, pool, service["image"])' 2>/dev/null)" || compose_cells=""
 if [ -z "$compose_cells" ]; then
   echo "::error title=Elsa cell rollout::Could not read the cells and their pools from the compose file; no cell was touched."
   exit 1
@@ -168,10 +165,6 @@ for entry in "${entries[@]}"; do
   cell="${entry%%=*}" pool="${entry#*=}"
   if ! grep -q "^${cell} ${pool} " <<<"$compose_cells"; then
     echo "::error title=Elsa cell rollout::${cell} is not a cell of pool ${pool} in the compose file; no cell was touched."
-    exit 1
-  fi
-  if grep -q "^[^ ]* ${pool} .* unknown\$" <<<"$compose_cells"; then
-    echo "::error title=Elsa cell rollout::The compose file does not say which database the cells of pool ${pool} use, or it is not the pool's own; no cell was touched."
     exit 1
   fi
   if [ -e "$state_dir/move-${pool}.env" ] || [ -L "$state_dir/move-${pool}.env" ]; then
@@ -335,7 +328,7 @@ roll_one_cell() {
 
   rem=$((roll_deadline - SECONDS))
   if [ "$rem" -le 0 ]; then
-    echo "::error title=Elsa cell rollout::Overall rollout budget (${roll_budget}s) exhausted before $cell; remaining cells were left running. To go back while a move is still closed, run pool_upgrade_action=restore with its named backup; otherwise fix forward."
+    echo "::error title=Elsa cell rollout::Overall rollout budget (${roll_budget}s) exhausted before $cell; remaining cells were left running."
     exit 1
   fi
 
@@ -398,7 +391,7 @@ roll_one_cell() {
     exit 1
   fi
   if [ "$healthy" -ne 1 ]; then
-    echo "::error title=Elsa cell rollout::$cell did not become healthy; remaining cells were left running. To go back while a move is still closed, run pool_upgrade_action=restore with its named backup; otherwise fix forward."
+    echo "::error title=Elsa cell rollout::$cell did not become healthy; remaining cells were left running."
     exit 1
   fi
 }
@@ -415,7 +408,6 @@ for pool in "${pools[@]}"; do
   # stops immediately instead of misclassifying a cell as down.
   down_cells=()
   healthy_cells=()
-  existing_count=0
   for cell in "${pool_cells[@]}"; do
     if ! cell_cid "$cell"; then
       echo "::error title=Elsa cell rollout::Could not query Docker for $cell in pool $pool; stopping before touching any cell in this pool."
@@ -427,7 +419,6 @@ for pool in "${pools[@]}"; do
         exit 1
       fi
       if [ -n "$CELL_STATE" ]; then
-        existing_count=$((existing_count + 1))
         st="" hl="" _rest=""
         read -r st hl _rest <<<"$CELL_STATE"
         if is_healthy_state "$st" "$hl"; then
@@ -447,13 +438,6 @@ for pool in "${pools[@]}"; do
   if ! pool_keeps_image "$pool"; then
     echo "::error title=Elsa cell rollout::The cells of pool $pool would get another image than they have, or that can't be told; stopping before touching any cell in this pool. Only a pool move changes the engine."
     exit 1
-  fi
-
-  if [ "$existing_count" -eq 0 ]; then
-    for cell in "${pool_cells[@]}"; do
-      roll_one_cell "$cell" "$pool"
-    done
-    continue
   fi
 
   # Phase A: repair any down/unhealthy cell FIRST, before touching a healthy neighbour.
@@ -478,7 +462,7 @@ for pool in "${pools[@]}"; do
         fi
       done
       if [ "$neighbour_ok" -ne 1 ]; then
-        echo "::error title=Elsa cell rollout::Refusing to roll $cell because no neighbour in pool $pool is healthy. To go back while a move is still closed, run pool_upgrade_action=restore with its named backup; otherwise fix forward."
+        echo "::error title=Elsa cell rollout::Refusing to roll $cell because no neighbour in pool $pool is healthy."
         exit 1
       fi
     fi
