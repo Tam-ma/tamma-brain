@@ -92,6 +92,8 @@ fi
 #   on-curl             (run before every such question)
 #   restart-fail.<svc>  ("1" => docker restart exits 1)
 #   restart-slow        (seconds a restart takes)
+#   restart-late        ("1" => a restart that exits 1 starts the container all the same)
+#   on-db-inspect       (run before the answer about a database)
 #   restart-heals       (`up` works after a restart)
 #   on-sleep            (run by every stubbed sleep: what happens while the script waits)
 #   die-events.<cid>    (event history read afterwards; events output; "__FAIL__" => exit 1; "__EMPTY__" => empty)
@@ -146,6 +148,7 @@ if [ "${1:-}" = "inspect" ]; then
   done
   svc="${cid#cid-}"
   svc="${svc%-v*}"
+  if [[ "$svc" == *-db ]] && [ -f "$STUB_DIR/state/on-db-inspect" ]; then . "$STUB_DIR/state/on-db-inspect"; fi
   ifail="$(read_state "inspect-fail.$svc" "0")"
   if [ "$ifail" = "hang" ]; then
     exec /bin/sleep 6
@@ -177,11 +180,11 @@ if [ "${1:-}" = "restart" ]; then
   svc="${4#cid-}"; svc="${svc%-v*}"
   printf '%s\n' "$*" >> "$STUB_DIR/events"
   if [ -f "$STUB_DIR/state/restart-slow" ]; then /bin/sleep "$(cat "$STUB_DIR/state/restart-slow")"; fi
-  [ "$(read_state "restart-fail.$svc" "0")" = 0 ] || exit 1
+  [ "$(read_state "restart-fail.$svc" "0")" = 0 ] || [ "$(read_state restart-late 0)" = 1 ] || exit 1
   printf 'running starting' > "$STUB_DIR/state/status.$svc"
   printf '2026-12-25T22:00:00Z' > "$STUB_DIR/state/started.$svc"
   if [ -f "$STUB_DIR/state/restart-heals" ]; then printf '0' > "$STUB_DIR/state/up-fail.$svc"; fi
-  exit 0
+  exit "$(read_state "restart-fail.$svc" "0")"
 fi
 
 if [ "${1:-}" = "compose" ]; then
@@ -677,13 +680,51 @@ printf '1' > "$stub/state/restart-heals"
 CELL_STUCK_AFTER=1 run_roll 0 "${desktop[@]}"
 [ "$(steps | grep '^restart ')" = $'restart -t 60 cid-desktop-cell-1-v1\nrestart -t 60 cid-desktop-cell-2-v1' ] || fail "two stuck cells: wrong steps: $(steps)"
 # Only once: still not healthy, then it stops with the error, and the healthy cell stays as it is.
-for failing in 0 1; do
+stuck_case
+CELL_STUCK_AFTER=1 run_roll 1 "${desktop[@]}"
+[ "$(grep -c '^restart ' "$stub/events")" = 1 ] || fail "stuck cell: started again $(grep -c '^restart ' "$stub/events") times"
+grep -q 'desktop-cell-2$' "$stub/events" && fail "stuck cell: the healthy cell was touched"
+grep -q 'desktop-cell-1 did not become healthy' <<<"$OUT" || fail "stuck cell: no error: $OUT"
+# The command fails. Without a new start nothing is known, so it stops and says so; with one it goes on.
+stuck_case
+printf '1' > "$stub/state/restart-fail.desktop-cell-1"
+CELL_STUCK_AFTER=1 run_roll 1 "${desktop[@]}"
+[ "$(steps)" = $'up desktop-cell-1\nrestart -t 60 cid-desktop-cell-1-v1' ] || fail "restart fails: wrong steps: $(steps)"
+grep -q 'desktop-cell-1 was told to start again, but Docker does not show that it did' <<<"$OUT" || fail "restart fails: not said: $OUT"
+stuck_case
+printf '1' > "$stub/state/restart-fail.desktop-cell-1"; printf '1' > "$stub/state/restart-late"; printf '1' > "$stub/state/restart-heals"
+CELL_STUCK_AFTER=1 run_roll 0 "${desktop[@]}"
+[ "$(grep -c '^restart ' "$stub/events")" = 1 ] || fail "restart that came late: wrong steps: $(steps)"
+# The question about the database is slow, and the cell recovers meanwhile: the answer from before it doesn't count.
+stuck_case
+printf 'running starting' > "$stub/state/status.desktop-cell-2"
+cat > "$stub/state/on-db-inspect" <<'ONDB'
+if [ -f "$STUB_DIR/asked" ] && [ "$(wc -l < "$STUB_DIR/asked")" -ge 2 ] && [ ! -f "$STUB_DIR/state/curl.desktop-cell-1" ]; then
+  /bin/sleep 4
+  printf '0' > "$STUB_DIR/state/curl.desktop-cell-1"
+fi
+ONDB
+cat >> "$stub/state/on-sleep" <<'ONSLEEP'
+[ "$(wc -l < "$STUB_DIR/asked")" -lt 6 ] || printf '0' > "$STUB_DIR/state/up-fail.desktop-cell-1"
+ONSLEEP
+CELL_STUCK_AFTER=4 run_roll 0 "${desktop[@]}"
+no_restart "recovered during a slow question"
+# Docker doesn't answer once in between: the time begins anew.
+for gap in ps-fail inspect-fail; do
   stuck_case
-  printf '%s' "$failing" > "$stub/state/restart-fail.desktop-cell-1"
-  CELL_STUCK_AFTER=1 run_roll 1 "${desktop[@]}"
-  [ "$(grep -c '^restart ' "$stub/events")" = 1 ] || fail "stuck cell (restart fails: $failing): started again $(grep -c '^restart ' "$stub/events") times"
-  grep -q 'desktop-cell-2$' "$stub/events" && fail "stuck cell (restart fails: $failing): the healthy cell was touched"
-  grep -q 'desktop-cell-1 did not become healthy' <<<"$OUT" || fail "stuck cell (restart fails: $failing): no error: $OUT"
+  cat >> "$stub/state/on-sleep" <<ONSLEEP
+n="\$(wc -l < "\$STUB_DIR/asked")"
+[ "\$n" -lt 2 ] || printf '0' > "\$STUB_DIR/state/$gap.desktop-cell-1"
+if [ "\$n" -eq 1 ] && [ ! -f "\$STUB_DIR/state/$gap.desktop-cell-1" ]; then
+  [ $gap = ps-fail ] && printf 1 > "\$STUB_DIR/state/$gap.desktop-cell-1" || printf daemon > "\$STUB_DIR/state/$gap.desktop-cell-1"
+  /bin/sleep 3
+elif [ -f "\$STUB_DIR/state/$gap.desktop-cell-1" ]; then
+  printf 0 > "\$STUB_DIR/state/$gap.desktop-cell-1"
+  [ "\$n" -lt 2 ] || printf 0 > "\$STUB_DIR/state/up-fail.desktop-cell-1"
+fi
+ONSLEEP
+  CELL_FLOWS_ON=desktop CELL_STUCK_AFTER=3 run_roll 0 "${desktop[@]}"
+  no_restart "a gap ($gap)"
 done
 # The cell answers again and Docker still has its old word, while the neighbour is only starting: it
 # is the only one that works, so it stays as it is until Docker has seen it.
