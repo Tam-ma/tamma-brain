@@ -41,7 +41,8 @@ check() {
   if [ "$(grep -E "^$pinned$" <<<"$names" | sort -u | sed -E 's/@.*//; s/:[^:]*$//; s#^(index\.)?docker\.io/##; s#^library/##' | sort | uniq -d)" != "" ]; then
     echo "two versions of one image"; bad=1
   fi
-  pg="$(sed -nE 's/.* (postgres:[^ )]+)\)"$/\1/p' "$2")"
+  pg="$(grep -vE '^[[:space:]]*#' "$2" | grep -oE "[a-z0-9./-]*postgres[:@][^ )\"']+" || true)"
+  if [ "$(grep -c . <<<"$pg")" -ne 1 ]; then echo "the check of a backup needs exactly one PostgreSQL, not: $pg"; bad=1; fi
   for db in elsa-desktop-db elsa-saas-db; do
     if [ -z "$pg" ] || ! grep -qxF "$db $pg" <<<"$services"; then
       echo "the check of a backup uses another PostgreSQL than $db"; bad=1
@@ -101,4 +102,14 @@ refused "two builds, one under its long name" "two versions of one image"
 cp "$file" "$work/compose.yml"
 sed -E 's/(postgres:[^@]+)@[^)]*/\1/' "$backup" > "$work/backup.sh"
 refused "another PostgreSQL for the backup" "the check of a backup uses another PostgreSQL"
+cp "$file" "$work/compose.yml"
+awk '/^c="/ { print "docker run -d docker.io/library/postgres:17-alpine" } { print }' "$backup" > "$work/backup.sh"
+refused "a second PostgreSQL for the backup" "the check of a backup needs exactly one PostgreSQL"
+sed '/postgres:/s/^/# /' "$backup" > "$work/backup.sh"
+refused "only a commented-out PostgreSQL for the backup" "the check of a backup needs exactly one PostgreSQL"
+# A command that is commented out doesn't count.
+awk '/postgres:/ { print "  # -e POSTGRES_DB=elsa postgres:15-alpine)\"" } { print }' "$backup" > "$work/backup.sh"
+if cmp -s "$backup" "$work/backup.sh" || ! check "$work/compose.yml" "$work/backup.sh" >"$work/out"; then
+  echo "FAIL: a commented-out PostgreSQL counts: $(cat "$work/out")"; exit 1
+fi
 echo "image pins: ok"
