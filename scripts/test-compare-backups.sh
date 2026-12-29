@@ -1,0 +1,331 @@
+#!/usr/bin/env bash
+# Tests the comparison of two backups: deploy/hetzner/compare-backups.sh, .py,
+# count-stores.sh and get-backup.sh, and compare-backups.yml.
+#
+#   test-compare-backups.sh [--docker]
+#
+# Without --docker: the classes, the inputs, the download and the counting, with
+# stand-ins for wrangler and Docker. With it (CI): made-up stores in real containers,
+# backed up with real age, go through the whole run; ssh is a local shell.
+# No secret and no server is used.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+root="$PWD"
+script="$root/deploy/hetzner/compare-backups.sh"
+fixture=(python3 -B "$root/scripts/test-compare-backups.py")
+wf=.github/workflows/compare-backups.yml
+failures=0
+fail() { echo "FAIL: $1"; failures=$((failures + 1)); }
+
+t="$(mktemp -d)"
+made=""
+cleanup() {
+  if [ -n "$made" ]; then
+    # shellcheck disable=SC2086 # one word per container
+    docker rm -fv $made >/dev/null 2>&1 || true
+  fi
+  rm -rf -- "${t:?}"
+}
+trap cleanup EXIT
+mkdir "$t/bin"
+
+echo "--- the classes"
+"${fixture[@]}" 2>&1 | tail -n 4
+[ "${PIPESTATUS[0]}" -eq 0 ] || fail "the unit tests"
+
+echo "--- the inputs"
+age-keygen -o "$t/report.key" 2>/dev/null
+report_key="$(age-keygen -y "$t/report.key")"
+check() { FROM_DATE="$1" TO_DATE="$2" REPORT_KEY="$3" COMPARE_DIR="$t/c" "$script" check; }
+check 2026-01-01 2026-01-03 "$report_key" >/dev/null || fail "good inputs are refused"
+last="${report_key: -1}"
+other=q; [ "$last" != q ] || other=p
+while IFS='|' read -r what from to key; do
+  if out="$(check "$from" "$to" "$key" 2>&1)"; then fail "$what: not refused"; fi
+  [[ "$out" == "::error::"* ]] || fail "$what: no reason given"
+done <<CASES
+no key|2026-01-01|2026-01-03|
+a key of another form|2026-01-01|2026-01-03|age1abc
+a private key|2026-01-01|2026-01-03|AGE-SECRET-KEY-1ABC
+a mistyped key|2026-01-01|2026-01-03|${report_key%?}$other
+a bad date|2026-1-1|2026-01-03|$report_key
+a command as a date|2026-01-01|\$(id)|$report_key
+the wrong order|2026-01-03|2026-01-01|$report_key
+the same day|2026-01-01|2026-01-01|$report_key
+CASES
+[ ! -e "$t/c" ] || fail "the check wrote something"
+
+echo "--- the download"
+# A bucket in a folder. "wrangler" logs an id, as an error of a store could.
+cat > "$t/bin/wrangler" <<'STUB'
+#!/usr/bin/env bash
+echo "madeup-id 12345" >&2
+case "$1 $2" in
+  "r2 object") cp "$BUCKET_DIR/${4#*/brain/}" "$6" ;;
+  "kv key") cat "$BUCKET_DIR/log.json" ;;
+esac
+STUB
+chmod +x "$t/bin/wrangler"
+export WRANGLER="$t/bin/wrangler" BUCKET=b BUCKET_DIR="$t/bucket" GET_BACKUP_WAIT=0
+manifest() { # manifest <folder> <taken_at_ms>
+  (
+    cd "$1"
+    # shellcheck disable=SC2046 # two words per file
+    jq -n --argjson ms "$2" '{taken_at_ms: $ms, objects: [$ARGS.positional as $a | range(0; $a | length; 2) | {name: $a[. + 1], sha256: $a[.]}]}' \
+      --args $(sha256sum -- *.age | tr -d '*') > manifest.json
+  )
+}
+mkdir -p "$BUCKET_DIR/2026-01-01"
+for f in elsa-desktop.pgdump elsa-saas.pgdump redis.rdb; do echo "$f" > "$BUCKET_DIR/2026-01-01/$f.gz.age"; done
+manifest "$BUCKET_DIR/2026-01-01" 1767229200000
+get() { "$root/deploy/hetzner/get-backup.sh" 2026-01-01 "$t/got" "$t/get.log" > "$t/out" 2>&1; }
+get || fail "a good backup is refused: $(cat "$t/out")"
+[ ! -s "$t/out" ] || fail "a good download prints something"
+cmp -s "$BUCKET_DIR/2026-01-01/redis.rdb.gz.age" "$t/got/redis.rdb.gz.age" || fail "the download differs"
+echo changed >> "$BUCKET_DIR/2026-01-01/redis.rdb.gz.age"
+if get; then fail "a file that does not match its hash is taken"; fi
+if grep -qE 'madeup|[0-9]{3}' <(sed 's/r2//' "$t/out"); then fail "the download shows the output of wrangler"; fi
+manifest "$BUCKET_DIR/2026-01-01" 5
+if get; then fail "a manifest without a valid time is taken"; fi
+
+echo "--- the counting, with a stand-in for Docker"
+cat > "$t/bin/docker" <<'STUB'
+#!/usr/bin/env python3
+import json, os, re, sys
+args = sys.argv[1:]
+with open(os.environ["CALLS"], "a") as f: f.write(json.dumps(args) + "\n")
+keys = json.load(open(os.environ["KEYS"]))
+if args[0] == "ps":
+    print("abc123")
+elif any("psql" in a for a in args):
+    sql = sys.stdin.read()
+    with open(os.environ["CALLS"], "a") as f: f.write(json.dumps(sql) + "\n")
+    if os.environ.get("BAD") == "sql": print("ERROR: madeup-id 1"); sys.exit(3)
+    print("Elsa.Bookmarks|4\nElsa.WorkflowInstances|2")
+else:
+    rest = args[args.index("rcli") + 1:]
+    if rest == ["PING"]: print("PONG")
+    elif rest == ["--scan"]: print("\n".join([*keys, *list(keys)[:2]]))  # SCAN may repeat a key
+    elif not rest:
+        for line in sys.stdin.read().splitlines():
+            with open(os.environ["CALLS"], "a") as f: f.write(json.dumps(line) + "\n")
+            command, key = line.split(" ")
+            if os.environ.get("BAD") == "redis": print("ERR madeup-id")
+            elif command == "PTTL": print(keys[key]["ttl"])
+            elif command == "HLEN": print(keys[key]["len"])
+            else: sys.exit(1)
+STUB
+chmod +x "$t/bin/docker"
+export CALLS="$t/calls" KEYS="$t/keys.json"
+# The made-up keys, and what compare-backups.py makes of them.
+"${fixture[@]}" counts "$KEYS" > "$t/want" || fail "no expected counts"
+count() { : > "$CALLS"; PATH="$t/bin:$PATH" "$root/deploy/hetzner/count-stores.sh" 2>&1; }
+count | sed '1d' | LC_ALL=C sort > "$t/got-counts"
+LC_ALL=C sort "$t/want" | diff - "$t/got-counts" || fail "the two programs count differently"
+if grep -q madeup "$t/got-counts"; then fail "the counts have an id"; fi
+grep -q 'READ ONLY' "$CALLS" || fail "the transaction is not read-only"
+if grep -oE '"(PTTL|HLEN|[A-Z]{3,}) ' "$CALLS" | sort -u | grep -vE 'PTTL|HLEN|BEGIN'; then fail "another command was sent to Redis"; fi
+if grep -qE '"KEYS"|EVAL' "$CALLS"; then fail "KEYS or EVAL was sent"; fi
+out="$(BAD=sql count)"
+[[ "$out" == *"failed desktop"*"failed saas"*"ok redis"*end ]] || fail "a database that fails: $out"
+out="$out$(BAD=redis count)"
+[[ "$out" == *"failed redis"*end ]] || fail "a Redis that fails: $out"
+if grep -q 'madeup' <<<"$out"; then fail "an error of a store is shown"; fi
+
+echo "--- the workflows"
+grep -q "if: github.ref == 'refs/heads/main'" "$wf" || fail "runs on other branches"
+grep -q 'environment: production' "$wf" || fail "no environment"
+grep -q 'retention-days: 1$' "$wf" || fail "the report is kept longer"
+[ "$(grep -c 'upload-artifact' "$wf")" = 1 ] || fail "more than one artifact"
+# shellcheck disable=SC2016 # literal
+grep -q 'path: ${{ runner.temp }}/compare/out/report.md.age$' "$wf" || fail "something else is uploaded"
+if grep -E '^ +(run|-)?.*\$\{\{ *inputs\.' "$wf" | grep -vE '^      (FROM_DATE|TO_DATE|REPORT_KEY): '; then fail "an input is used in a command"; fi
+grep -A1 'Remove everything' "$wf" | grep -q 'if: always()' || fail "the clean-up does not always run"
+if grep -nE 'set -[a-z]*x|xtrace' "$wf" deploy/hetzner/*backup*.sh deploy/hetzner/count-stores.sh; then fail "commands are shown"; fi
+# The job of these tests: no environment, no secret.
+job="$(sed -n '/^  compare-backups:/,/^  [a-z-]*:$/p' .github/workflows/ci.yml)"
+[ -n "$job" ] || fail "no CI job"
+if grep -nE 'secrets|environment:|vars\.' <<<"$job"; then fail "the CI job sees a secret"; fi
+
+if [ "${1:-}" = --docker ]; then
+  echo "--- the whole run, with real stores"
+  unset CALLS KEYS
+  mkdir "$t/real"
+  ln -s "$t/bin/wrangler" "$t/real/wrangler"
+  # ssh as a local shell; the live stores are containers with this project's label.
+  cat > "$t/real/ssh" <<'STUB'
+#!/usr/bin/env bash
+echo "madeup-host 12345" >&2
+COUNT_PROJECT=compare-test-live exec bash -c "${@: -1}"
+STUB
+  chmod +x "$t/real/ssh"
+  export PATH="$t/real:$PATH"
+  read -r t0 t1 < <("${fixture[@]}" times)
+  export COMPARE_TEST_T0="$t0"
+  age-keygen -o "$t/nightly.key" 2>/dev/null
+  nightly="$(age-keygen -y "$t/nightly.key")"
+  "${fixture[@]}" ids > "$t/ids"
+
+  image=compare-backups-test-redis
+  printf '%s\n' 'FROM redis:7.4' \
+    'RUN apt-get update -qq && apt-get install -y -qq faketime && ln -s /usr/lib/*/faketime/libfaketime.so.1 /usr/local/lib/faketime.so' \
+    | docker build -q -t "$image" - >/dev/null
+
+  wait_pg() {
+    for _ in $(seq 1 90); do
+      if grep -q 'init process complete' <<<"$(docker logs "$1" 2>&1)" && docker exec "$1" pg_isready -U elsa -d elsa -q; then return 0; fi
+      sleep 1
+    done
+    fail "PostgreSQL did not start"; exit 1
+  }
+  wait_redis() {
+    for _ in $(seq 1 60); do
+      if [ "$(docker exec "$1" redis-cli PING 2>/dev/null)" = PONG ]; then return 0; fi
+      sleep 1
+    done
+    fail "Redis did not start"; exit 1
+  }
+  pg() { # pg <name> <side> <cell> <all|explained> [docker arguments]
+    local name="$1" side="$2" cell="$3" what="$4"; shift 4
+    made+=" $name"
+    docker run -d --name "$name" --network none "$@" -e POSTGRES_HOST_AUTH_METHOD=trust -e POSTGRES_USER=elsa -e POSTGRES_DB=elsa \
+      postgres:16-alpine >/dev/null
+    wait_pg "$name"
+    "${fixture[@]}" sql "$side" "$cell" "$what" | docker exec -i "$name" psql -X -q -v ON_ERROR_STOP=1 -U elsa -d elsa
+  }
+  # backup <side> <seconds> <date> <all|explained>: made as backup-stores.sh makes it, at that time.
+  backup() {
+    local side="$1" at="$2" d="$BUCKET_DIR/$3" what="$4" cell
+    rm -rf -- "${d:?}"; mkdir -p "$d"
+    for cell in desktop saas; do
+      pg "compare-test-$side-$cell" "$side" "$cell" "$what"
+      docker exec "compare-test-$side-$cell" pg_dump -U elsa -d elsa -Fc -Z0 | gzip | age -r "$nightly" > "$d/elsa-$cell.pgdump.gz.age"
+      docker rm -fv "compare-test-$side-$cell" >/dev/null
+    done
+    made+=" compare-test-$side-redis"
+    docker run -d --name "compare-test-$side-redis" --network none --entrypoint env "$image" TZ=UTC LD_PRELOAD=/usr/local/lib/faketime.so \
+      FAKETIME="@$(date -u -d "@$at" '+%Y-%m-%d %H:%M:%S')" FAKETIME_DONT_FAKE_MONOTONIC=1 redis-server --dir /tmp --save '' >/dev/null
+    wait_redis "compare-test-$side-redis"
+    "${fixture[@]}" redis "$side" "$what" | docker exec -i "compare-test-$side-redis" redis-cli > "$t/redis.out"
+    if grep -qi err "$t/redis.out"; then fail "the made-up keys"; fi
+    docker exec "compare-test-$side-redis" redis-cli SAVE >/dev/null
+    docker exec "compare-test-$side-redis" cat /tmp/dump.rdb > "$t/$side.rdb"
+    gzip -c "$t/$side.rdb" | age -r "$nightly" > "$d/redis.rdb.gz.age"
+    docker rm -fv "compare-test-$side-redis" >/dev/null
+    manifest "$d" "$(((at - 60) * 1000))"
+  }
+  # run <name> <what must be in the public output, a line each>
+  run() {
+    local name="$1" want="$2" dir="$t/run" step rc=0
+    rm -rf -- "${dir:?}"
+    export FROM_DATE=2026-01-01 TO_DATE=2026-01-02 REPORT_KEY="$report_key" COMPARE_DIR="$dir"
+    export HETZNER_HOST=madeup-host HETZNER_SSH_USER=root HETZNER_SSH_PORT=22 HETZNER_SSH_PRIVATE_KEY=x HETZNER_SSH_HOST_KEY=x
+    : > "$t/public"
+    for step in check download read live report clean; do
+      BACKUP_AGE_PRIVATE_KEY="$(cat "$t/nightly.key")" "$script" "$step" >> "$t/public" 2>&1 || { rc=$?; fail "$name: $step ended with $rc"; }
+    done
+    echo "$name:"; sed 's/^/  /' "$t/public"
+    while IFS= read -r line; do grep -qxF -- "$line" "$t/public" || fail "$name: no line \"$line\""; done <<<"$want"
+    if grep -nFf "$t/ids" "$t/public"; then fail "$name: an id is public"; fi
+    if grep -n '[0-9]' "$t/public"; then fail "$name: a number is public"; fi
+    [ "$(cd "$dir" && find . -type f)" = ./out/report.md.age ] || fail "$name: files are left: $(cd "$dir" && find . -type f)"
+    if docker ps -a --format '{{.Names}}' | grep -E '^compare-(from|to)-'; then fail "$name: containers are left"; fi
+    age -d -i "$t/report.key" "$dir/out/report.md.age" > "$t/report.md" || fail "$name: the report does not open"
+    if grep -nFf "$t/ids" "$t/report.md"; then fail "$name: an id is in the report"; fi
+  }
+  reported() { grep -qxF -- "$1" "$t/report.md" || fail "the report has no line: $1"; }
+
+  # The live stores: the second backup's content, and one row more.
+  for cell in desktop saas; do
+    pg "compare-test-live-$cell" to "$cell" all --label com.docker.compose.project=compare-test-live --label "com.docker.compose.service=elsa-$cell-db"
+  done
+  docker exec compare-test-live-saas psql -q -U elsa -d elsa -c "insert into \"Elsa\".\"Bookmarks\" values ('madeup-new', null)"
+  made+=" compare-test-live-redis"
+  docker run -d --name compare-test-live-redis --network none --label com.docker.compose.project=compare-test-live \
+    --label com.docker.compose.service=redis --tmpfs /run/redis --entrypoint sh redis:7.4-alpine \
+    -c 'echo "requirepass madeup-pass" > /run/redis/auth.conf; exec redis-server --include /run/redis/auth.conf --save ""' >/dev/null
+  live_redis() { docker exec -i -e REDISCLI_AUTH=madeup-pass compare-test-live-redis redis-cli --no-auth-warning "$@"; }
+  for _ in $(seq 1 60); do if [ "$(live_redis PING </dev/null 2>/dev/null)" = PONG ]; then break; fi; sleep 1; done
+  "${fixture[@]}" redis to all | grep -v PEXPIREAT | live_redis >/dev/null
+  state() { # everything in the live stores, as a hash
+    {
+      for cell in desktop saas; do docker exec "compare-test-live-$cell" pg_dump -U elsa -d elsa --data-only | grep -vE '^\\(un)?restrict'; done
+      live_redis --scan </dev/null | sort
+      live_redis INFO commandstats </dev/null | grep -oE '^cmdstat_[a-z|]+' | grep -vE 'info|scan|ping|auth|pttl|hlen|hello|command'
+    } | sha256sum
+  }
+
+  backup from "$t0" 2026-01-01 all
+  backup to "$t1" 2026-01-02 all
+  "${fixture[@]}" log all > "$BUCKET_DIR/log.json"
+
+  # Why the clock matters: without it, the same file has fewer keys.
+  chmod 755 "$t"; chmod 644 "$t/from.rdb"
+  made+=" compare-test-plain"
+  docker run -d --name compare-test-plain --network none -v "$t/from.rdb:/data/dump.rdb:ro" --entrypoint redis-server "$image" \
+    --dir /data --save '' >/dev/null
+  wait_redis compare-test-plain
+  dropped="$(docker exec compare-test-plain redis-cli INFO persistence | tr -d '\r' | sed -n 's/^rdb_last_load_keys_expired://p')"
+  [ "${dropped:-0}" -gt 0 ] || fail "a normal load dropped no key: the test proves nothing"
+  docker rm -fv compare-test-plain >/dev/null
+
+  before="$(state)"
+  sums="$(cat "$BUCKET_DIR"/2026-01-0[12]/* | sha256sum)"
+  run "every class" "runs, desktop: not covered
+other rows, desktop: not covered
+runs, saas: not covered
+keys: not covered
+seats: not covered
+devices: not covered
+tenants: not covered
+live counts: finished"
+  for line in "idle past the limit" "older than the hard age" "in the deletion log" "waits without a deadline" "none"; do
+    reported "| $line | 1 |"
+  done
+  reported "| dpop | expired | 1 |"
+  reported "| dev-active | in the deletion log | 1 |"
+  reported "| dev-active | none | 1 |"
+  reported "| devices | 6 | 2 | 4 | 1 |"
+  reported "| pos | its run ended | 1 |"
+  reported "| Elsa.tamma_brain_run_claims | old claim record | 1 |"
+  reported "| table desktop Elsa.Empty | 0 | 0 | +0 |"
+  reported "| table saas Elsa.Bookmarks | 1 | 2 | +1 |"
+  [ "$(state)" = "$before" ] || fail "the live stores changed"
+  [ "$(cat "$BUCKET_DIR"/2026-01-0[12]/* | sha256sum)" = "$sums" ] || fail "the backups changed"
+
+  # A broken file: the hash is right, its content is not.
+  d="$BUCKET_DIR/2026-01-02"
+  head -c 300 "$t/to.rdb" | gzip | age -r "$nightly" > "$d/redis.rdb.gz.age"
+  manifest "$d" "$(((t1 - 60) * 1000))"
+  run "a broken Redis file" "runs, desktop: not covered
+keys: could not tell
+seats: could not tell
+devices: could not tell
+tenants: could not tell"
+  gzip -c "$t/to.rdb" | age -r "$nightly" > "$d/redis.rdb.gz.age"
+  echo "no dump" | gzip | age -r "$nightly" > "$d/elsa-desktop.pgdump.gz.age"
+  manifest "$d" "$(((t1 - 60) * 1000))"
+  run "a broken database file" "runs, desktop: could not tell
+other rows, desktop: could not tell
+runs, saas: not covered
+seats: not covered"
+
+  backup from "$t0" 2026-01-01 explained
+  backup to "$t1" 2026-01-02 explained
+  run "all explained" "runs, desktop: covered
+other rows, desktop: covered
+runs, saas: covered
+other rows, saas: covered
+keys: covered
+seats: covered
+devices: covered
+tenants: covered"
+  echo "madeup" > "$BUCKET_DIR/log.json"
+  run "a broken deletion log" "runs, desktop: could not tell
+runs, saas: could not tell
+seats: could not tell"
+  docker image rm "$image" >/dev/null 2>&1 || true
+fi
+
+if [ "$failures" -gt 0 ]; then echo "$failures failure(s)"; exit 1; fi
+echo "compare-backups: all checks passed"
