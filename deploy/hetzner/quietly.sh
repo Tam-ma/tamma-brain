@@ -15,10 +15,8 @@ say() { printf '%s\n' "$1" >&3; }
 SENTENCES=(
   "The inputs are valid."
   "::error::report_key must be an age public key"
-  "::error::report_key is not a valid age public key"
   "::error::from and to must be YYYY-MM-DD"
   "::error::from must be before to"
-  "::error::COUNT_PREFIX is not valid"
   "::error::date must be YYYY-MM-DD"
   "::warning::the manifest could not be downloaded"
   "::warning::the manifest has no valid time"
@@ -35,9 +33,6 @@ SENTENCES=(
   "::warning::A database backup could not be read."
   "::warning::A Redis backup could not be read."
   "Reading the backups finished."
-  "::error::the settings for ssh are not valid"
-  "Counting the live stores finished."
-  "::warning::The live stores could not be counted."
   "::error::The comparison could not be made."
   "The answers are in the report."
   "::error::The report could not be encrypted."
@@ -76,6 +71,8 @@ fi
 for sentence in "${SENTENCES[@]}"; do
   if grep -aqxF -e "$sentence" "$log"; then say "$sentence"; fi
 done
+rm -f -- "${log:?}"
+[ ! -e "$log" ] || { say "::error::The output of the step could not be removed."; rc=1; }
 if [ -n "$stopped" ]; then
   say "::error::The step was stopped."
 elif [ "$rc" = 124 ] || [ "$rc" = 137 ]; then
