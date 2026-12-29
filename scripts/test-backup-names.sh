@@ -272,8 +272,10 @@ download 2026-12-29 || fail "a plain date without a manifest was not read"
 took 2026-12-29 "another set than the plain date"
 grep -qx TAKEN_AT_MS=1798502400000 "$GITHUB_ENV" || fail "a plain date without a manifest: not midnight"
 unread 2026-12-29T0230Z-77-1 "a longer name without a manifest" "no complete backup"
+if grep -q midnight "$t/log"; then fail "midnight is only for a plain date"; fi
 mv "$sets/2026-12-29" "$sets/2026-12-29-nightly"
 unread 2026-12-29-nightly "a nightly name without a manifest" "no complete backup"
+if grep -q midnight "$t/log"; then fail "midnight is only for a plain date"; fi
 
 # --- Watching ---------------------------------------------------------------
 NOW=1798528500 # 2026-12-29T07:15:00Z
