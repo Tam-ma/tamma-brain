@@ -1399,6 +1399,28 @@ fi
 python3 tests/cell-upgrade/driver.py check-pool-open "$GATEWAY_URL" "$KEY_DIR"
 python3 tests/cell-upgrade/driver.py answer-question "$GATEWAY_URL" "$KEY_DIR" "${WORK_DIR}/question.json"
 section_done "A5. a stopped upgrade pulls the missing image of its database: refused unchanged while it can't, killed after the database was replaced, then finished with its data"
+
+# The same kill, then restore. The database runs the image of A5; the Compose file goes back to its own in the middle of the move.
+again_begin
+db_cid="$(dc ps -q elsa-desktop-db)"
+kill_pg_at "after_stop" "rehearsal-again-db-back" upgrade "$NEW_TAG" EXTRA_COMPOSE_FILES="${EXTRA_FILES}:${WORK_DIR}/again-db.yml"
+AGAIN_RUNS="$(again_runs)"
+grep -q '^run ' <<<"$AGAIN_RUNS" || again_fail "database image, restore" "no run is open"
+kill_pg_at "after_one_started" "rehearsal-again-db-back-kill" upgrade "$NEW_TAG"
+db_new_cid="$(dc ps -q elsa-desktop-db)"
+if [ -z "$db_new_cid" ] || [ "$db_new_cid" = "$db_cid" ]; then again_fail "database image, restore" "the database was not replaced before the kill"; fi
+rc=0; again_out="$(RESTORE_MOVE_ID="rehearsal-again-db-back" run_wrapper "rehearsal-again-db-restore" restore "" 0 2>&1)" || rc=$?
+if [ "$rc" -ne 0 ] || ! grep -q "^POOL_MOVE_DONE action=restore pool=desktop tag=${NEW_TAG}$" <<<"$again_out"; then
+  tail -n 30 <<<"$again_out" >&2; again_fail "database image, restore" "the restore did not finish (rc=${rc})"
+fi
+[ "$(docker inspect --format '{{.Image}}' "$(dc ps -q elsa-desktop-db)")" != "$(docker image inspect --format '{{.Id}}' "$db_image")" ] || again_fail "database image, restore" "the database still runs the other image"
+# The backup is loaded into a new database (another number), with the same open runs.
+again_after="$(again_runs)"
+[ "$(grep '^db ' <<<"$again_after")" != "$(grep '^db ' <<<"$AGAIN_RUNS")" ] || again_fail "database image, restore" "the backup was not loaded"
+[ "$(grep '^run ' <<<"$again_after")" = "$(grep '^run ' <<<"$AGAIN_RUNS")" ] || again_fail "database image, restore" "the database does not have the same open runs"
+python3 tests/cell-upgrade/driver.py check-pool-open "$GATEWAY_URL" "$KEY_DIR"
+python3 tests/cell-upgrade/driver.py answer-question "$GATEWAY_URL" "$KEY_DIR" "${WORK_DIR}/question.json"
+section_done "A6. killed after the database was replaced with another image, then restored from the backup: the waiting run is there and is answered"
 exit 0  # the refusal summary below is for the other parts
 fi
 
