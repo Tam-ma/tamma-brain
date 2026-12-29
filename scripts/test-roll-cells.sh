@@ -97,8 +97,11 @@ fi
 #   fail-once.<svc>     (the next `ps` for it fails)
 #   live-events.<cid>   (output of the event stream opened before `up`; default none)
 #   curl.<svc>          (what the cell's own health question ends with; default 22, an error status)
+#   on-exec.<svc>       (run before a command starts inside its container)
 #   on-curl             (run before every such question)
+#   ticks.<svc>         (the start of process 1 as /proc shows it; default: follows started.<svc>; "none" => unreadable)
 #   restart-fail.<svc>  ("1" => docker restart exits 1)
+#   on-restart          (run before a restart)
 #   restart-slow        (seconds a restart takes)
 #   restart-late        ("1" => a restart that exits 1 starts the container all the same)
 #   on-db-inspect       (run before the answer about a database)
@@ -163,7 +166,7 @@ if [ "${1:-}" = "inspect" ]; then
   if [ "$ifail" = "hang" ]; then
     exec /bin/sleep 6
   elif [ "$ifail" = "hang-long" ]; then
-    exec /bin/sleep 20
+    exec /bin/sleep 40
   elif [ "$ifail" = "daemon" ]; then
     echo "Cannot connect to the Docker daemon" >&2
     exit 1
@@ -182,15 +185,17 @@ fi
 
 if [ "${1:-}" = "exec" ]; then
   svc="${2#cid-}"; svc="${svc%-v*}"
-  [ "${3:-}" = curl ] && [ "${!#}" = http://localhost:8080/internal/brain/v1/health ] || { echo "unexpected exec: $*" >&2; exit 2; }
-  printf 'ask %s\n' "$svc" >> "$STUB_DIR/asked"
-  if [ -f "$STUB_DIR/state/on-curl" ]; then . "$STUB_DIR/state/on-curl"; fi
-  exit "$(read_state "curl.$svc" 22)"
+  if [ -f "$STUB_DIR/state/on-exec.$svc" ]; then . "$STUB_DIR/state/on-exec.$svc"; fi
+  # Runs the command as it is, with the container's own cat and curl.
+  shift 2
+  export CELL="$svc" PATH="$STUB_DIR/inside:$PATH"
+  exec "$@"
 fi
 
 if [ "${1:-}" = "restart" ]; then
   svc="${4#cid-}"; svc="${svc%-v*}"
   printf '%s\n' "$*" >> "$STUB_DIR/events"
+  if [ -f "$STUB_DIR/state/on-restart" ]; then . "$STUB_DIR/state/on-restart"; fi
   if [ -f "$STUB_DIR/state/restart-slow" ]; then /bin/sleep "$(cat "$STUB_DIR/state/restart-slow")"; fi
   [ "$(read_state "restart-fail.$svc" "0")" = 0 ] || [ "$(read_state restart-late 0)" = 1 ] || exit 1
   printf 'running starting' > "$STUB_DIR/state/status.$svc"
@@ -286,10 +291,29 @@ fi
 echo "unexpected docker command: $*" >&2
 exit 2
 STUB
-chmod +x "$stub/bin/docker" "$stub/bin/sleep"
+mkdir -p "$stub/inside"
+cat > "$stub/inside/cat" <<'STUB'
+#!/usr/bin/env bash
+[ "$*" = /proc/1/stat ] || { echo "unexpected cat: $*" >&2; exit 2; }
+ticks="$(/bin/cat "$STUB_DIR/state/ticks.$CELL" 2>/dev/null)" \
+  || ticks="$( { /bin/cat "$STUB_DIR/state/started.$CELL" 2>/dev/null || echo 2026-12-25T20:00:00Z; } | tr -dc 0-9)"
+[ "$ticks" != none ] || { echo "cat: /proc/1/stat: Permission denied" >&2; exit 1; }
+# Only the start stays the same from one look to the next; the name of the process can hold spaces and brackets.
+used="$(wc -l 2>/dev/null < "$STUB_DIR/asked" || echo 0)"
+printf '1 (a cell) 1) S 0 1 1 0 -1 4194560 %d 0 0 0 %d 5 0 0 20 0 %d 0 %s 274877906 5000\n' "$((used + 100))" "$((used + 7))" "$((used + 30))" "$ticks"
+STUB
+cat > "$stub/inside/curl" <<'STUB'
+#!/usr/bin/env bash
+[ "${!#}" = http://localhost:8080/internal/brain/v1/health ] || { echo "unexpected curl: $*" >&2; exit 2; }
+printf 'ask %s\n' "$CELL" >> "$STUB_DIR/asked"
+if [ -f "$STUB_DIR/state/on-curl" ]; then . "$STUB_DIR/state/on-curl"; fi
+/bin/cat "$STUB_DIR/state/curl.$CELL" >/dev/null 2>&1 || exit 22
+exit "$(/bin/cat "$STUB_DIR/state/curl.$CELL")"
+STUB
+chmod +x "$stub/bin/docker" "$stub/bin/sleep" "$stub/inside/cat" "$stub/inside/curl"
 
 reset_stub() {
-  rm -rf "$stub/state" "$stub/events" "$stub/asked"
+  rm -rf "$stub/state" "$stub/events" "$stub/asked" "$stub/new-start"
   mkdir -p "$stub/state"
   : > "$stub/events"
   roll_clock=""
@@ -769,8 +793,24 @@ printf '2026-12-25T21:00:%02dZ' "$(wc -l < "$STUB_DIR/asked")" > "$STUB_DIR/stat
 ONSLEEP
 CELL_STUCK_AFTER=3 CELL_WAIT_TIMEOUT=8 run_roll 1 "${desktop[@]}"
 no_restart "a cell that starts by itself"
-# Nothing is known for sure: its database isn't healthy, the question didn't work, or it has two containers.
-for state in "status.elsa-desktop-db running starting" "cid.elsa-desktop-db missing" "curl.desktop-cell-1 1" "curl.desktop-cell-1 124" "curl.desktop-cell-1 126" \
+# And so does one that comes after Docker's word about it and before the question: the new process doesn't listen yet.
+stuck_case
+printf 'running starting' > "$stub/state/status.desktop-cell-2"
+printf '/bin/sleep 3\n' > "$stub/state/on-sleep"
+cat > "$stub/state/on-exec.desktop-cell-1" <<'ONEXEC'
+if [ -f "$STUB_DIR/asked" ] && [ "$(wc -l < "$STUB_DIR/asked")" -eq 1 ]; then
+  : > "$STUB_DIR/new-start"
+  printf 'running starting' > "$STUB_DIR/state/status.desktop-cell-1"
+  printf '2026-12-25T21:00:01Z' > "$STUB_DIR/state/started.desktop-cell-1"
+  printf 7 > "$STUB_DIR/state/curl.desktop-cell-1"
+  printf 0 > "$STUB_DIR/state/up-fail.desktop-cell-1"
+fi
+ONEXEC
+CELL_FLOWS_ON=desktop CELL_STUCK_AFTER=2 run_roll 0 "${desktop[@]}"
+[ -f "$stub/new-start" ] || fail "a start right before the question: never came"
+no_restart "a start right before the question"
+# Nothing is known for sure: its database isn't healthy, the question didn't work, the start can't be read, or it has two containers.
+for state in "ticks.desktop-cell-1 none" "ticks.desktop-cell-1 soon" "status.elsa-desktop-db running starting" "cid.elsa-desktop-db missing" "curl.desktop-cell-1 1" "curl.desktop-cell-1 124" "curl.desktop-cell-1 126" \
   $'cid.desktop-cell-1 cid-desktop-cell-1-v1\ncid-desktop-cell-1-v2'; do
   stuck_case
   printf '%s' "${state#* }" > "$stub/state/${state%% *}"
@@ -792,6 +832,26 @@ printf '40' > "$stub/state/restart-slow"
 slow_start=$SECONDS
 CELL_STUCK_AFTER=1 CELL_STOP_TIMEOUT=1 CELL_START_RESERVE=3 CELL_ROLL_BUDGET=60 run_roll 1 "${desktop[@]}"
 [ "$(grep -c '^restart ' "$stub/events")" = 1 ] && [ $((SECONDS - slow_start)) -lt 35 ] || fail "slow stop: not cut off after $((SECONDS - slow_start))s: $(steps)"
+# Without a clean end, the looks for a new start stay within the time of the rollout, and it says if that is over: with
+# pauses that are longer than what is left, and with a Docker that hangs (15 seconds are left then, one question may take 30).
+over='desktop-cell-1 was told to start again, but the time of the rollout is over before Docker showed a new start; it is not known whether it started again.'
+stuck_case
+roll_clock="$stub/clock"
+printf '1' > "$stub/state/restart-fail.desktop-cell-1"
+CELL_STUCK_AFTER=1 CELL_STOP_TIMEOUT=1 CELL_START_RESERVE=1 CELL_WAIT_RETRY_SLEEP=20 CELL_ROLL_BUDGET=60 run_roll 1 "${desktop[@]}"
+[ "$(grep -c '^restart ' "$stub/events")" = 1 ] || fail "looks after a failed restart: wrong steps: $(steps)"
+[ "$(sed -n 's/^sleep //p' "$stub/events" | awk '{ s += $1 } END { print s }')" -le 60 ] || fail "looks after a failed restart: paused beyond the budget: $(cat "$stub/events")"
+grep -qF "$over" <<<"$OUT" || fail "looks after a failed restart: not said that the time is over: $OUT"
+stuck_case
+roll_clock="$stub/clock"
+printf '40' > "$stub/state/restart-slow"
+# shellcheck disable=SC2016 # expanded by the stub
+printf 'printf hang-long > "$STUB_DIR/state/inspect-fail.desktop-cell-1"\n' > "$stub/state/on-restart"
+hang_start=$SECONDS
+CELL_STUCK_AFTER=1 CELL_STOP_TIMEOUT=1 CELL_START_RESERVE=1 CELL_WAIT_RETRY_SLEEP=35 CELL_ROLL_BUDGET=63 run_roll 1 "${desktop[@]}"
+[ $((SECONDS - hang_start)) -lt 38 ] || fail "looks after a failed restart: a question took longer than the time that was left: $((SECONDS - hang_start))s"
+[ "$(grep -c '^restart ' "$stub/events")" = 1 ] || fail "a Docker that hangs after the restart: wrong steps: $(steps)"
+grep -qF "$over" <<<"$OUT" || fail "a Docker that hangs after the restart: not said that the time is over: $OUT"
 # Not for a cell this rollout has just replaced, and not for one that is still starting.
 reset_stub
 printf 'always' > "$stub/state/up-fail.desktop-cell-1"; printf '1' > "$stub/state/up-change.desktop-cell-1"
@@ -1158,6 +1218,26 @@ else:
     || fail "real docker: desktop-cell-2 did not roll cleanly after cell-1 repair: [$OUT]"
   [ "$(cid_of elsa-desktop-db)" = "$db_d_id" ] && [ "$(started_of elsa-desktop-db)" = "$db_d_st" ] \
     || fail "real docker: elsa-desktop-db changed during recovery"
+
+  # F. A cell that runs on without a good answer (its curl gets an error status): started again once, in its own
+  #    container. The start of process 1 is read from the real /proc here, and stays the same between the looks.
+  d1_id="$(cid_of desktop-cell-1)"; d1_st="$(started_of desktop-cell-1)"
+  d2_id="$(cid_of desktop-cell-2)"; d2_st="$(started_of desktop-cell-2)"
+  docker exec "$d1_id" sh -c 'printf "#!/bin/sh\nexit 22\n" > /usr/bin/curl; chmod +x /usr/bin/curl; rm /tmp/healthy'
+  for _ in $(seq 1 90); do
+    [ "$(docker inspect --format '{{.State.Health.Status}}' "$d1_id")" != unhealthy ] || break
+    sleep 1
+  done
+  stuck_rc=0
+  OUT="$(CELL_STOP_TIMEOUT=5 CELL_STUCK_AFTER=3 CELL_WAIT_RETRY_SLEEP=1 CELL_START_RESERVE=5 roll_real 2>&1)" || stuck_rc=$?
+  printf -- '--- real docker: a cell without a good answer (exit %s)\n%s\n' "$stuck_rc" "$OUT"
+  [ "$stuck_rc" -eq 0 ] || fail "real docker: the cell without a good answer did not get healthy"
+  [ "$(grep -c 'desktop-cell-1 runs but does not answer; starting it again once' <<<"$OUT")" = 1 ] \
+    || fail "real docker: the cell without a good answer was not started again once"
+  [ "$(cid_of desktop-cell-1)" = "$d1_id" ] && [ "$(started_of desktop-cell-1)" != "$d1_st" ] \
+    || fail "real docker: the cell without a good answer has no new start in its own container"
+  [ "$(cid_of desktop-cell-2)" = "$d2_id" ] && [ "$(started_of desktop-cell-2)" = "$d2_st" ] \
+    || fail "real docker: the healthy cell was touched"
 fi
 
 if [ "$failures" -ne 0 ]; then echo "$failures check(s) failed"; exit 1; fi
