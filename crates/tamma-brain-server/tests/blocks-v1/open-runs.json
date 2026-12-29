@@ -1,0 +1,225 @@
+{
+ "about": "The list of open runs in the new way. The fields of the old list stay as they are and are left out here.",
+ "send": {
+  "blocks_v1": true,
+  "computer": "7d1e4c90-52ab-4f6e-8a37-0c9b1f2d3e44"
+ },
+ "answer": {
+  "blocks_v1_runs": [
+   {
+    "run_id": "3f0c8a52-1b7e-4a53-9f0e-2f6f5d0a7c11",
+    "flow": "sample-flow",
+    "version": "2.0.0",
+    "block": "file_issue",
+    "on_this_computer": true
+   },
+   {
+    "run_id": "9b2d7f10-6c3e-4f58-8a41-1e5a7c0d2b33",
+    "flow": "sample-flow",
+    "version": "2.0.0",
+    "block": "look",
+    "on_this_computer": false
+   }
+  ],
+  "more": false
+ },
+ "server_cases": [
+  {
+   "name": "an older app sends neither field",
+   "piece": 1,
+   "expect": "no blocks_v1_runs in the answer, and no count that hints at them"
+  },
+  {
+   "name": "blocks_v1 without computer",
+   "piece": 1,
+   "expect": "400 invalid_state"
+  },
+  {
+   "name": "a field sent as null",
+   "piece": 1,
+   "expect": "400 invalid_state; only a field that isn't there is an older app"
+  },
+  {
+   "name": "a run of another person",
+   "piece": 1,
+   "expect": "not in the list"
+  },
+  {
+   "name": "an ended run",
+   "piece": 1,
+   "expect": "not in the list"
+  },
+  {
+   "name": "more runs than fit",
+   "piece": 1,
+   "expect": "more is true"
+  },
+  {
+   "name": "a run whose flow, version, block or computer can't be read",
+   "piece": 1,
+   "expect": "in the list with run_id only; never left out. Empty, or a flow, version or block the server doesn't have, counts as not readable"
+  },
+  {
+   "name": "a run where nobody can read whose it is",
+   "piece": 1,
+   "expect": "the whole answer fails, 500; nobody could say whether it belongs in the list. Not readable is also an empty person"
+  },
+  {
+   "name": "a run whose end can't be read",
+   "piece": 1,
+   "expect": "in the list with run_id only, also if it was over before the damage; the rest of the list comes as usual"
+  },
+  {
+   "name": "an end of another person's run that can't be read",
+   "piece": 1,
+   "expect": "not looked at; the list comes as usual"
+  },
+  {
+   "name": "`where`, `start` or `report` for a run whose record can't be read",
+   "piece": 1,
+   "expect": "500 without a code; nothing changed, nothing guessed"
+  },
+  {
+   "name": "`end` for a run whose record can't be read",
+   "piece": 1,
+   "expect": "200 with run_id and `ended: cancelled`. An end that can't be read becomes `cancelled` too"
+  },
+  {
+   "name": "`end` for a run where nobody can read whose it is",
+   "piece": 1,
+   "expect": "500 without a code; nothing changed"
+  },
+  {
+   "name": "a damaged run of another person",
+   "piece": 1,
+   "expect": "404 unknown_run, as for every run of somebody else"
+  },
+  {
+   "name": "`end` for a run that is over",
+   "piece": 1,
+   "expect": "200 with run_id and the end it has; nothing else is in the answer"
+  },
+  {
+   "name": "a run whose record holds another run id, or none",
+   "piece": 1,
+   "expect": "`where`, `start` and `report` 500 without a code, never the other id and never without an answer; `end` 200 with the id that was asked for, and the end the run has, or `cancelled`. An open one is in the list with the id it is kept under, and nothing else"
+  },
+  {
+   "name": "an end that contradicts the saved reports",
+   "piece": 1,
+   "expect": "stopped and now completed, completed without a report, or an end that is gone: in the list with run_id only, `where`, `start` and `report` 500, `end` gives `cancelled`"
+  },
+  {
+   "name": "a number, block, counter or state that contradicts the saved reports",
+   "piece": 1,
+   "expect": "in the list with run_id only; `where`, `start` and `report` 500, `end` gives `cancelled`"
+  },
+  {
+   "name": "`cancelled` on any run",
+   "piece": 1,
+   "expect": "it is trusted, whatever the reports say: it is the server's own word"
+  },
+  {
+   "name": "control: the same runs, undamaged",
+   "piece": 1,
+   "expect": "open, stopped and completed ones: every message answers as usual"
+  },
+  {
+   "name": "a run whose flow or version isn't there",
+   "piece": 1,
+   "expect": "`cancelled`: over. Open, or any other end: in the list with run_id only, and `end` gives `cancelled`"
+  },
+  {
+   "name": "a run of an older flow that has no `stages` or no `outcomes`",
+   "piece": 1,
+   "expect": "nothing raises: `other_form_version` for an open one, and it can be ended. Without `outcomes` only `cancelled` can be read as an end"
+  },
+  {
+   "name": "an end of an older flow that the saved reports do not show",
+   "piece": 1,
+   "expect": "completed without a report or after a last report `stopped`, any end without a report, or open with a report for its number: as with every damaged record. `stopped` may follow any last report, because a result can lead there by a test"
+  },
+  {
+   "name": "control: the same older runs, undamaged",
+   "piece": 1,
+   "expect": "open: `other_form_version`, and it can be ended. Over: the end it has"
+  },
+  {
+   "name": "a counter or a field whose name isn't a text",
+   "piece": 1,
+   "expect": "damaged, though JSON writes it like the right one"
+  },
+  {
+   "name": "a saved report that isn't in the server's own writing",
+   "piece": 1,
+   "expect": "with other spaces, in another order, or with a name twice: damaged. Control: undamaged, the same report again is answered, whatever order its fields come in"
+  },
+  {
+   "name": "a flow, a run or a report that stands under the key of another one",
+   "piece": 1,
+   "expect": "in this form and in an older one: nothing foreign is handed out in any message, no message raises, and the run can be ended"
+  },
+  {
+   "name": "a new start when the newest version is damaged, or nobody can read which one is the newest",
+   "piece": 1,
+   "expect": "500 without a code, never an older version instead; other flows and open runs are as usual. A withdrawn version isn't looked at"
+  },
+  {
+   "name": "a flow that was published under an older rule of the checker",
+   "piece": 1,
+   "expect": "it runs on, and a new start is possible: only name, version and hash count. Published anew it would be refused"
+  },
+  {
+   "name": "an older form: a name that is none, a report after `stopped`, an end that is no word",
+   "piece": 1,
+   "expect": "damaged; `end` gives `cancelled`"
+  },
+  {
+   "name": "every field of a record and of its flow, taken away or spoiled",
+   "piece": 1,
+   "expect": "in this form and in an older one: no message raises, a refusal changes nothing, and `end` works as long as it can be read whose the run is"
+  },
+  {
+   "name": "a state value that names a run nobody can read",
+   "piece": 2,
+   "expect": "400 invalid_state"
+  }
+ ],
+ "app_cases": [
+  {
+   "name": "own run, in the list",
+   "piece": 1,
+   "expect": "goes_on"
+  },
+  {
+   "name": "own run, not in the list",
+   "piece": 1,
+   "expect": "asks_where; not ended"
+  },
+  {
+   "name": "own run, not in the list, no connection",
+   "piece": 1,
+   "expect": "goes_on inside the block; not ended"
+  },
+  {
+   "name": "run of another computer",
+   "piece": 1,
+   "expect": "shows it, offers only end"
+  },
+  {
+   "name": "on_this_computer is true, but the app has no record of it",
+   "piece": 1,
+   "expect": "says so, offers only end"
+  },
+  {
+   "name": "an entry with run_id only",
+   "piece": 1,
+   "expect": "asks_where; if that fails too, shows it and offers only end"
+  },
+  {
+   "name": "`where` answers 500 again and again for one run",
+   "piece": 1,
+   "expect": "says that the run can't be read, offers only end; not ended by itself"
+  }
+ ]
+}

@@ -353,6 +353,9 @@ pub struct BrainSettings {
     pub min_desktop_version_start: Option<PlainVersion>,
     /// First Tamma Desktop version that can pause a run for an update (`None` = off).
     pub desktop_pause_version: Option<PlainVersion>,
+    /// New runs of `blocks.v1` may start ([`crate::blocks`]); off in
+    /// production.
+    pub blocks_v1: bool,
     /// Hold requests when their pool is intentionally closed (cell move).
     pub closed_pool_wait: ClosedPoolWaitConfig,
 }
@@ -377,6 +380,9 @@ pub struct Inner {
     pub min_desktop_version: Option<PlainVersion>,
     pub min_desktop_version_start: Option<PlainVersion>,
     pub desktop_pause_version: Option<PlainVersion>,
+    /// New runs of `blocks.v1` may start ([`crate::blocks`]); off in
+    /// production.
+    pub blocks_v1: bool,
     pub closed_pool_wait: ClosedPoolWait,
     pub inflight: InFlightLocks,
     shutdown: watch::Sender<bool>,
@@ -440,6 +446,7 @@ impl AppState {
             min_desktop_version: s.min_desktop_version,
             min_desktop_version_start: s.min_desktop_version_start,
             desktop_pause_version: s.desktop_pause_version,
+            blocks_v1: s.blocks_v1,
             closed_pool_wait: ClosedPoolWait::new(s.closed_pool_wait),
             inflight: InFlightLocks::default(),
             shutdown: watch::channel(false).0,

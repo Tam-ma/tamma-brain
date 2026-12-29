@@ -43,9 +43,11 @@ use tower_http::{
 use tamma_brain_protocol::github as gh;
 
 use crate::{
-    admin, client_version,
+    admin, blocks, client_version,
     error::ApiError,
-    extract::{Admin, Authed, RevokeCaller, SeatGate, WaitAuthed, WireJson},
+    extract::{
+        decode_wire, wire_bytes, Admin, Authed, RevokeCaller, SeatGate, WaitAuthed, WireJson,
+    },
     github, metrics,
     state::{AppState, WaitDeadline, ROUTE_EXEC_TIMEOUT},
 };
@@ -65,6 +67,11 @@ pub fn build_router(state: AppState) -> Router {
         .route("/v1/workflows/open/cancel", post(cancel_open_run))
         .route("/v1/workflows/continue", post(continue_run))
         .route("/v1/workflows/cancel", post(cancel_run))
+        .route("/v1/runs/start", post(blocks::start))
+        .route("/v1/runs/report", post(blocks::report))
+        .route("/v1/runs/where", post(blocks::where_is))
+        .route("/v1/runs/end", post(blocks::end))
+        .route("/v1/runs/copy", post(blocks::copy))
         .layer(DefaultBodyLimit::max(MAX_BODY_BYTES))
         .layer(middleware::from_fn_with_state(
             state.clone(),
@@ -140,7 +147,11 @@ pub fn build_router(state: AppState) -> Router {
         HeaderName::from_static(DPOP_HEADER),
         HeaderName::from_static(DPOP_AUTHORIZER_HEADER),
     ]);
-    let takes = HeaderValue::from_str(&GATEWAY_CAPABILITIES.join(","))
+    let mut takes = GATEWAY_CAPABILITIES.to_vec();
+    if state.blocks_v1 {
+        takes.push(blocks::CAPABILITY);
+    }
+    let takes = HeaderValue::from_str(&takes.join(","))
         .expect("the gateway's capabilities are plain ASCII names");
     Router::new()
         .merge(seat_api)
@@ -231,7 +242,7 @@ where
 }
 
 /// Run-token expiry check paired with [`check_after_wait`].
-enum WaitTokenCheck<'a> {
+pub(crate) enum WaitTokenCheck<'a> {
     None,
     Step(&'a tamma_brain_core::token::RunClaims),
     Resume(&'a tamma_brain_core::token::RunClaims),
@@ -243,7 +254,7 @@ enum WaitTokenCheck<'a> {
 ///
 /// For [`WaitTokenCheck::Step`], returns `Ok(Some(ended))` when the token
 /// expired during the wait and the run already has a recorded ending.
-fn check_after_wait(
+pub(crate) fn check_after_wait(
     st: &AppState,
     auth: &WaitAuthed,
     token: WaitTokenCheck<'_>,
@@ -283,7 +294,7 @@ fn check_after_wait(
     Ok(None)
 }
 
-async fn wait_pool(
+pub(crate) async fn wait_pool(
     st: &AppState,
     pool: tamma_brain_protocol::CellPool,
     need: PoolNeed<'_>,
@@ -478,7 +489,7 @@ async fn metrics_text(State(st): State<AppState>) -> Response {
     ([(header::CONTENT_TYPE, "text/plain; version=0.0.4")], body).into_response()
 }
 
-fn json_bytes(body: Arc<[u8]>, replay: bool) -> Response {
+pub(crate) fn json_bytes(body: Arc<[u8]>, replay: bool) -> Response {
     let mut resp = (
         [(
             header::CONTENT_TYPE,
@@ -516,7 +527,7 @@ fn event(kind: AuditKind, tenant: &str, seat: &str, now: u64, detail: &'static s
 }
 
 /// Record an anomaly signal; converts a resulting block into a 429.
-fn signal(st: &AppState, seat: &str, s: Signal, now: u64) -> Result<(), ApiError> {
+pub(crate) fn signal(st: &AppState, seat: &str, s: Signal, now: u64) -> Result<(), ApiError> {
     st.anomaly.record(seat, s, now).map_err(|ms| {
         st.metrics.anomaly_blocked();
         ApiError::rate_limited(ms)
@@ -570,7 +581,7 @@ async fn register_device(
     Ok((StatusCode::CREATED, Json(resp)).into_response())
 }
 
-fn cell_failure(st: &AppState, e: &CoreError) {
+pub(crate) fn cell_failure(st: &AppState, e: &CoreError) {
     if matches!(
         e,
         CoreError::CellUnavailable { .. }
@@ -922,12 +933,16 @@ async fn workflow_catalog(
     };
     negotiate(&headers, &mut probe)?;
     tamma_brain_core::engine::require_current_client(&probe)?;
-    let resp = st
+    let new_too = st.blocks_v1 && ctx.pool == CellPool::Desktop && blocks::app_knows(&headers);
+    let (resp, new) = st
         .backend
-        .catalog(&ctx, &probe, now)
+        .catalog(&ctx, &probe, new_too, now)
         .await
         .inspect_err(|e| cell_failure(&st, e))?;
-    let body = encode(&resp)?;
+    let body = match new {
+        Some(new) => encode(&new.join(&resp)?)?,
+        None => encode(&resp)?,
+    };
     let etag = format!("\"{}\"", hex::encode(sha256(&[&body])));
     let fresh = headers
         .get_all(header::IF_NONE_MATCH)
@@ -1849,9 +1864,18 @@ async fn active_runs(
     auth: WaitAuthed,
     deadline: Option<Extension<WaitDeadline>>,
     headers: HeaderMap,
-    WireJson(req): WireJson<ActiveRunsRequest>,
+    req: Request,
 ) -> Result<Response, ApiError> {
     let ctx = &auth.ctx;
+    let mut body = wire_bytes(req, &st).await?;
+    let mut computer = None;
+    if st.blocks_v1 && ctx.pool == CellPool::Desktop {
+        (body, computer) = match blocks::split_active(body) {
+            Ok(split) => split,
+            Err(code) => return Ok(blocks::invalid(code)),
+        };
+    }
+    let req: ActiveRunsRequest = decode_wire(&body)?;
     let declared = declared_capabilities(&headers)?;
     let seat = ctx.seat_key();
     let waited = wait_pool(
@@ -1866,12 +1890,17 @@ async fn active_runs(
     if waited {
         check_after_wait(&st, &auth, WaitTokenCheck::None, now)?;
     }
-    let resp = st
+    let (resp, new) = st
         .backend
-        .active(ctx, &req, &declared, now, &st.metrics)
+        .active(ctx, &req, computer.as_deref(), &declared, now, &st.metrics)
         .await
         .inspect_err(|e| cell_failure(&st, e))?;
-    Ok(Json(resp).into_response())
+    let Some(new) = new else {
+        return Ok(Json(resp).into_response());
+    };
+    let mut answer = serde_json::to_value(&resp).map_err(|e| CoreError::Internal(e.to_string()))?;
+    new.put_into(&mut answer);
+    Ok(Json(answer).into_response())
 }
 
 async fn open_runs(

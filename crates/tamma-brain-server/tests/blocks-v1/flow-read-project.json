@@ -1,0 +1,112 @@
+{
+ "form": "blocks.v1",
+ "about": "Made up. A shared step: started alone it is this file as it is.",
+ "settings": {
+  "tries": {
+   "default": 2
+  }
+ },
+ "outcomes": [
+  "done",
+  "stopped"
+ ],
+ "says_done": [
+  "done"
+ ],
+ "on_message": "beside",
+ "loops": {},
+ "stages": [
+  {
+   "stage_id": "read",
+   "title": "Read the project",
+   "options": [
+    "done",
+    "stopped"
+   ],
+   "routes": {
+    "done": {
+     "end": "done"
+    },
+    "stopped": {
+     "end": "stopped"
+    }
+   },
+   "state": {},
+   "inside": {
+    "loops": {
+     "tries": {
+      "max": {
+       "setting": "tries"
+      }
+     }
+    },
+    "stages": [
+     {
+      "stage_id": "work",
+      "kind": "task",
+      "brief": "Read the project. Look at: {focus}",
+      "allowed_tools": [
+       "read",
+       "grep"
+      ],
+      "options": [
+       "done",
+       "failed",
+       "not_allowed"
+      ],
+      "routes": {
+       "done": {
+        "end": "done"
+       },
+       "failed": {
+        "goto": "work",
+        "loop": "tries",
+        "else": {
+         "goto": "ask_person"
+        }
+       },
+       "not_allowed": {
+        "end": "stopped",
+        "because": "work_not_allowed"
+       }
+      },
+      "work": "read_project"
+     },
+     {
+      "stage_id": "ask_person",
+      "kind": "ask",
+      "who": "person",
+      "question": "step_failed",
+      "no": "stop",
+      "options": [
+       "try_again",
+       "stop"
+      ],
+      "routes": {
+       "try_again": {
+        "goto": "work",
+        "reset": [
+         "tries"
+        ]
+       },
+       "stop": {
+        "end": "stopped",
+        "because": "stopped_by_person"
+       }
+      }
+     }
+    ]
+   }
+  }
+ ],
+ "texts": {
+  "step_failed": {
+   "text": "(it did not work)",
+   "options": {
+    "try_again": "Try again",
+    "stop": "Stop"
+   }
+  }
+ },
+ "form_version": "4.0"
+}

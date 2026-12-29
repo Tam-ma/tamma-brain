@@ -25,6 +25,7 @@
 //! | `TAMMA_BRAIN_MIN_DESKTOP_VERSION` | Hard minimum Tamma Desktop version `x.y.z` (empty or unset = off; raising it cuts off running runs and needs an explicit decision) |
 //! | `TAMMA_BRAIN_MIN_DESKTOP_VERSION_START` | Lowest Tamma Desktop version `x.y.z` allowed to start new runs (empty or unset = off; existing runs finish) |
 //! | `TAMMA_BRAIN_DESKTOP_PAUSE_VERSION` | First Tamma Desktop version `x.y.z` that can pause a run for an update (empty or unset = nobody refused mid-run) |
+//! | `TAMMA_BRAIN_BLOCKS_V1` | `1`: runs of `blocks.v1` may start ([`crate::blocks`]). Empty, unset or `0` = off: nothing starts, and an app sees no sign of them. Not before every Desktop cell has the routes |
 //! | `TAMMA_BRAIN_CLOSED_POOL_WAIT_SECS` | Hold requests while a pool or pinned cell is intentionally offline/closed (default 45, 0 = off, clamped to at most 45) |
 //! | `TAMMA_BRAIN_CLOSED_POOL_MAX_WAITERS` | Max concurrent requests waiting for a closed pool (default 256; above it, 503 at once) |
 //! | `GH_APP_*` | The Tamma Desktop GitHub App; see [`crate::github`] (each endpoint answers 503 until its secrets are set) |
@@ -437,6 +438,7 @@ impl ServerConfig {
         let min_desktop_version_start =
             parse_plain_version("TAMMA_BRAIN_MIN_DESKTOP_VERSION_START")?;
         let desktop_pause_version = parse_plain_version("TAMMA_BRAIN_DESKTOP_PAUSE_VERSION")?;
+        let blocks_v1 = parse_blocks_v1(var("TAMMA_BRAIN_BLOCKS_V1").as_deref())?;
 
         Ok(Self {
             addr,
@@ -462,6 +464,7 @@ impl ServerConfig {
                 min_desktop_version,
                 min_desktop_version_start,
                 desktop_pause_version,
+                blocks_v1,
                 closed_pool_wait,
             },
             shared_stores,
@@ -470,9 +473,28 @@ impl ServerConfig {
     }
 }
 
+/// Off unless it is said plainly.
+fn parse_blocks_v1(raw: Option<&str>) -> Result<bool, String> {
+    match raw {
+        None | Some("0") => Ok(false),
+        Some("1") => Ok(true),
+        Some(_) => Err("TAMMA_BRAIN_BLOCKS_V1 can only be `1` or `0`".into()),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn blocks_v1_is_off_unless_said_plainly() {
+        assert_eq!(parse_blocks_v1(None), Ok(false));
+        assert_eq!(parse_blocks_v1(Some("0")), Ok(false));
+        assert_eq!(parse_blocks_v1(Some("1")), Ok(true));
+        for bad in ["true", "2", " 1", "on"] {
+            assert!(parse_blocks_v1(Some(bad)).is_err(), "{bad}");
+        }
+    }
 
     #[test]
     fn closed_pool_wait_secs_bounds() {

@@ -1,0 +1,159 @@
+{
+  "about": "What `state` may hold when it arrives. The same for `inputs`. `state` is the raw text, because a doubled name or 1.0 is lost once it is parsed.",
+  "fields": {
+    "filed": {
+      "type": "bool"
+    },
+    "tracker": {
+      "type": "word",
+      "values": [
+        "not_known",
+        "there",
+        "none"
+      ]
+    },
+    "tries": {
+      "type": "number",
+      "min": 0,
+      "max": 9
+    },
+    "child": {
+      "type": "id",
+      "of": "run"
+    }
+  },
+  "cases": [
+    {
+      "name": "right",
+      "piece": 1,
+      "state": "{\"filed\":true,\"tracker\":\"there\",\"tries\":1,\"child\":null}",
+      "refused": null
+    },
+    {
+      "name": "right, other order",
+      "piece": 1,
+      "state": "{\"tries\":1,\"child\":null,\"tracker\":\"there\",\"filed\":true}",
+      "refused": null
+    },
+    {
+      "name": "right, with an id",
+      "piece": 1,
+      "state": "{\"filed\":true,\"tracker\":\"there\",\"tries\":1,\"child\":\"3f0c8a52-1b7e-4a53-9f0e-2f6f5d0a7c11\"}",
+      "refused": null
+    },
+    {
+      "name": "a field that is not declared",
+      "piece": 1,
+      "state": "{\"filed\":true,\"tracker\":\"there\",\"tries\":1,\"child\":null,\"branch\":\"none\"}",
+      "refused": "unknown_field"
+    },
+    {
+      "name": "a field is missing",
+      "piece": 1,
+      "state": "{\"filed\":true,\"tracker\":\"there\",\"tries\":1}",
+      "refused": "invalid_state"
+    },
+    {
+      "name": "a word that is not on the list",
+      "piece": 1,
+      "state": "{\"filed\":true,\"tracker\":\"origin\",\"tries\":1,\"child\":null}",
+      "refused": "invalid_state"
+    },
+    {
+      "name": "a word in capitals",
+      "piece": 1,
+      "state": "{\"filed\":true,\"tracker\":\"There\",\"tries\":1,\"child\":null}",
+      "refused": "invalid_state"
+    },
+    {
+      "name": "above the limit",
+      "piece": 1,
+      "state": "{\"filed\":true,\"tracker\":\"there\",\"tries\":10,\"child\":null}",
+      "refused": "invalid_state"
+    },
+    {
+      "name": "below the limit",
+      "piece": 1,
+      "state": "{\"filed\":true,\"tracker\":\"there\",\"tries\":-1,\"child\":null}",
+      "refused": "invalid_state"
+    },
+    {
+      "name": "1.0 is not a whole number",
+      "piece": 1,
+      "state": "{\"filed\":true,\"tracker\":\"there\",\"tries\":1.0,\"child\":null}",
+      "refused": "invalid_state"
+    },
+    {
+      "name": "true is not a number",
+      "piece": 1,
+      "state": "{\"filed\":true,\"tracker\":\"there\",\"tries\":true,\"child\":null}",
+      "refused": "invalid_state"
+    },
+    {
+      "name": "1 is not true",
+      "piece": 1,
+      "state": "{\"filed\":1,\"tracker\":\"there\",\"tries\":1,\"child\":null}",
+      "refused": "invalid_state"
+    },
+    {
+      "name": "a number as text",
+      "piece": 1,
+      "state": "{\"filed\":true,\"tracker\":\"there\",\"tries\":\"1\",\"child\":null}",
+      "refused": "invalid_state"
+    },
+    {
+      "name": "null where nothing allows it",
+      "piece": 1,
+      "state": "{\"filed\":null,\"tracker\":\"there\",\"tries\":1,\"child\":null}",
+      "refused": "invalid_state"
+    },
+    {
+      "name": "text in an id",
+      "piece": 1,
+      "state": "{\"filed\":true,\"tracker\":\"there\",\"tries\":1,\"child\":\"my secret project\"}",
+      "refused": "invalid_state"
+    },
+    {
+      "name": "a number in an id",
+      "piece": 1,
+      "state": "{\"filed\":true,\"tracker\":\"there\",\"tries\":1,\"child\":7}",
+      "refused": "invalid_state"
+    },
+    {
+      "name": "a fingerprint in an id",
+      "piece": 1,
+      "state": "{\"filed\":true,\"tracker\":\"there\",\"tries\":1,\"child\":\"b0ccc633b57ddce29a3697245735e3c99394f951\"}",
+      "refused": "invalid_state"
+    },
+    {
+      "name": "a list",
+      "piece": 1,
+      "state": "{\"filed\":true,\"tracker\":[\"there\"],\"tries\":1,\"child\":null}",
+      "refused": "invalid_state"
+    },
+    {
+      "name": "an object inside",
+      "piece": 1,
+      "state": "{\"filed\":true,\"tracker\":{\"value\":\"there\"},\"tries\":1,\"child\":null}",
+      "refused": "invalid_state"
+    },
+    {
+      "name": "the same name twice",
+      "piece": 1,
+      "state": "{\"filed\":true,\"filed\":false,\"tracker\":\"there\",\"tries\":1,\"child\":null}",
+      "refused": "invalid_state"
+    },
+    {
+      "name": "no object",
+      "piece": 1,
+      "state": "\"there\"",
+      "refused": "invalid_state"
+    },
+    {
+      "name": "nothing",
+      "piece": 1,
+      "state": "null",
+      "refused": "invalid_state"
+    }
+  ]
+}

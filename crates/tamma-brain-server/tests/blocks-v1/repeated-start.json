@@ -1,0 +1,165 @@
+{
+ "about": "The cases follow each other. The same start again only asks where the run is; it never begins anything, also not when the run has ended.",
+ "cases": [
+  {
+   "name": "first start",
+   "piece": 1,
+   "send": {
+    "run_id": "3f0c8a52-1b7e-4a53-9f0e-2f6f5d0a7c11",
+    "computer": "7d1e4c90-52ab-4f6e-8a37-0c9b1f2d3e44",
+    "flow": "sample-flow",
+    "inputs": {
+     "mode": "file_and_link"
+    }
+   },
+   "expect": {
+    "status": 200,
+    "new_run": true,
+    "number": 1,
+    "block": "look"
+   }
+  },
+  {
+   "name": "the same again",
+   "piece": 1,
+   "send": {
+    "run_id": "3f0c8a52-1b7e-4a53-9f0e-2f6f5d0a7c11",
+    "computer": "7d1e4c90-52ab-4f6e-8a37-0c9b1f2d3e44",
+    "flow": "sample-flow",
+    "inputs": {
+     "mode": "file_and_link"
+    }
+   },
+   "expect": {
+    "status": 200,
+    "new_run": false,
+    "number": 1,
+    "block": "look"
+   }
+  },
+  {
+   "name": "other inputs",
+   "piece": 1,
+   "send": {
+    "run_id": "3f0c8a52-1b7e-4a53-9f0e-2f6f5d0a7c11",
+    "computer": "7d1e4c90-52ab-4f6e-8a37-0c9b1f2d3e44",
+    "flow": "sample-flow",
+    "inputs": {
+     "mode": "file_only"
+    }
+   },
+   "expect": {
+    "status": 409,
+    "code": "run_id_taken",
+    "new_run": false
+   }
+  },
+  {
+   "name": "another flow",
+   "piece": 1,
+   "send": {
+    "run_id": "3f0c8a52-1b7e-4a53-9f0e-2f6f5d0a7c11",
+    "computer": "7d1e4c90-52ab-4f6e-8a37-0c9b1f2d3e44",
+    "flow": "other-flow",
+    "inputs": {}
+   },
+   "expect": {
+    "status": 409,
+    "code": "run_id_taken",
+    "new_run": false
+   }
+  },
+  {
+   "name": "the same again, after the run went on to block file_issue",
+   "piece": 1,
+   "send": {
+    "run_id": "3f0c8a52-1b7e-4a53-9f0e-2f6f5d0a7c11",
+    "computer": "7d1e4c90-52ab-4f6e-8a37-0c9b1f2d3e44",
+    "flow": "sample-flow",
+    "inputs": {
+     "mode": "file_and_link"
+    }
+   },
+   "expect": {
+    "status": 200,
+    "new_run": false,
+    "number": 2,
+    "block": "file_issue"
+   },
+   "given": "number 1 was reported"
+  },
+  {
+   "name": "the same again, after a newer version of the flow came out",
+   "piece": 1,
+   "send": {
+    "run_id": "3f0c8a52-1b7e-4a53-9f0e-2f6f5d0a7c11",
+    "computer": "7d1e4c90-52ab-4f6e-8a37-0c9b1f2d3e44",
+    "flow": "sample-flow",
+    "inputs": {
+     "mode": "file_and_link"
+    }
+   },
+   "expect": {
+    "status": 200,
+    "new_run": false,
+    "number": 2,
+    "block": "file_issue",
+    "version": "2.0.0"
+   },
+   "given": "2.1.0 is now the newest version"
+  },
+  {
+   "name": "the same again, after the run was cancelled",
+   "piece": 1,
+   "send": {
+    "run_id": "3f0c8a52-1b7e-4a53-9f0e-2f6f5d0a7c11",
+    "computer": "7d1e4c90-52ab-4f6e-8a37-0c9b1f2d3e44",
+    "flow": "sample-flow",
+    "inputs": {
+     "mode": "file_and_link"
+    }
+   },
+   "expect": {
+    "status": 200,
+    "new_run": false,
+    "ended": "cancelled"
+   },
+   "given": "the run was ended"
+  },
+  {
+   "name": "text in an input",
+   "piece": 1,
+   "send": {
+    "run_id": "00000000-0000-4000-8000-000000000002",
+    "computer": "7d1e4c90-52ab-4f6e-8a37-0c9b1f2d3e44",
+    "flow": "sample-flow",
+    "inputs": {
+     "mode": "please file my report"
+    }
+   },
+   "expect": {
+    "status": 400,
+    "code": "invalid_state",
+    "new_run": false
+   }
+  },
+  {
+   "name": "an input that is not declared",
+   "piece": 1,
+   "send": {
+    "run_id": "00000000-0000-4000-8000-000000000002",
+    "computer": "7d1e4c90-52ab-4f6e-8a37-0c9b1f2d3e44",
+    "flow": "sample-flow",
+    "inputs": {
+     "mode": "file_only",
+     "title": "x"
+    }
+   },
+   "expect": {
+    "status": 400,
+    "code": "unknown_field",
+    "new_run": false
+   }
+  }
+ ]
+}

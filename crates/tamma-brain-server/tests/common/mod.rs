@@ -1,6 +1,7 @@
 //! In-process test harness. All key material is generated at runtime.
 #![allow(dead_code)]
 
+pub mod blocks;
 pub mod cell;
 pub mod github;
 
@@ -77,6 +78,9 @@ pub struct Options {
     pub min_desktop_version_start: Option<PlainVersion>,
     /// First Tamma Desktop version that can pause a run for an update (`None` = off).
     pub desktop_pause_version: Option<PlainVersion>,
+    /// The runs of `blocks.v1` are switched on (off by default, as in
+    /// production).
+    pub blocks_v1: bool,
     /// Closed-pool wait policy (off by default in the test harness so existing
     /// offline-cell tests return `503` immediately).
     pub closed_pool_wait: ClosedPoolWaitConfig,
@@ -128,6 +132,7 @@ impl Default for Options {
             min_desktop_version: None,
             min_desktop_version_start: None,
             desktop_pause_version: None,
+            blocks_v1: false,
             closed_pool_wait: ClosedPoolWaitConfig {
                 max_wait: std::time::Duration::ZERO,
                 ..ClosedPoolWaitConfig::default()
@@ -253,6 +258,7 @@ impl Harness {
             min_desktop_version: opts.min_desktop_version,
             min_desktop_version_start: opts.min_desktop_version_start,
             desktop_pause_version: opts.desktop_pause_version,
+            blocks_v1: opts.blocks_v1,
             closed_pool_wait: opts.closed_pool_wait,
         });
         let h = Self {
@@ -358,9 +364,14 @@ impl Harness {
             .iter()
             .collect();
         if path.starts_with("/v1/workflows/") {
+            let on = if self.state.blocks_v1 {
+                ",blocks_v1"
+            } else {
+                ""
+            };
             assert_eq!(
                 lists,
-                ["refusal_tool_hash,requirements_settled_by,open_runs,step_waits_for_person,continue_run,approval_changes"],
+                [&format!("refusal_tool_hash,requirements_settled_by,open_runs,step_waits_for_person,continue_run,approval_changes{on}")],
                 "{path}: HTTP {status}"
             );
         } else {

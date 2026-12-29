@@ -1,0 +1,296 @@
+{
+ "form": "blocks.v1",
+ "about": "Made up. A flow with ways of its own for a step that says it didn't work: the Orchestrator first, then the person, who can also have a report written about the failure. The app's own help does more: it tries again by itself first, and the person can give a direction there. The way with the report still meets the card of the points, because the draft is missing.",
+ "settings": {
+  "draft_tries": {
+   "default": 2
+  }
+ },
+ "outcomes": [
+  "completed",
+  "stopped"
+ ],
+ "says_done": [
+  "completed"
+ ],
+ "on_message": "beside",
+ "loops": {},
+ "stages": [
+  {
+   "stage_id": "draft",
+   "options": [
+    "done",
+    "stopped"
+   ],
+   "routes": {
+    "done": "next",
+    "stopped": {
+     "end": "stopped"
+    }
+   },
+   "inside": {
+    "loops": {
+     "draft_tries": {
+      "max": {
+       "setting": "draft_tries"
+      }
+     }
+    },
+    "stages": [
+     {
+      "stage_id": "work",
+      "kind": "task",
+      "title": "Write the draft",
+      "work": "write_text",
+      "allowed_tools": [
+       "read",
+       "grep",
+       "glob"
+      ],
+      "brief": "Write the draft. If it can't be written, say `failed` and why.",
+      "partly": [],
+      "done_when": "document",
+      "routes": {
+       "done": {
+        "end": "done",
+        "because": "drafted"
+       },
+       "failed": {
+        "goto": "ask_orchestrator"
+       },
+       "not_allowed": {
+        "goto": "ask_not_allowed"
+       }
+      },
+      "options": [
+       "done",
+       "failed",
+       "not_allowed"
+      ]
+     },
+     {
+      "stage_id": "ask_orchestrator",
+      "kind": "ask",
+      "title": "What now?",
+      "who": "orchestrator",
+      "question": "step_failed",
+      "handover": "ask_person",
+      "means": {
+       "retry": "goes_back"
+      },
+      "routes": {
+       "retry": {
+        "goto": "work",
+        "loop": "draft_tries",
+        "else": {
+         "goto": "ask_person"
+        }
+       },
+       "ask_person": {
+        "goto": "ask_person"
+       }
+      },
+      "options": [
+       "retry",
+       "ask_person"
+      ]
+     },
+     {
+      "stage_id": "ask_person",
+      "kind": "ask",
+      "title": "What now?",
+      "who": "person",
+      "question": "step_failed",
+      "no": "abort",
+      "routes": {
+       "retry": {
+        "goto": "work",
+        "reset": [
+         "draft_tries"
+        ]
+       },
+       "report": {
+        "goto": "write_report"
+       },
+       "abort": {
+        "end": "stopped",
+        "because": "stopped_by_person"
+       }
+      },
+      "options": [
+       "retry",
+       "report",
+       "abort"
+      ]
+     },
+     {
+      "stage_id": "ask_not_allowed",
+      "kind": "ask",
+      "title": "The draft wasn't allowed",
+      "who": "person",
+      "question": "work_not_allowed",
+      "no": "abort",
+      "routes": {
+       "retry": {
+        "goto": "work",
+        "reset": [
+         "draft_tries"
+        ]
+       },
+       "report": {
+        "goto": "write_report"
+       },
+       "abort": {
+        "end": "stopped",
+        "because": "stopped_by_person"
+       }
+      },
+      "options": [
+       "retry",
+       "report",
+       "abort"
+      ]
+     },
+     {
+      "stage_id": "write_report",
+      "kind": "task",
+      "title": "Write a report about the failure",
+      "work": "write_text",
+      "allowed_tools": [
+       "read"
+      ],
+      "reads": [
+       "work"
+      ],
+      "brief": "Write down what was tried and what is missing.",
+      "partly": [],
+      "routes": {
+       "done": {
+        "end": "done",
+        "because": "reported"
+       },
+       "failed": {
+        "goto": "ask_report"
+       },
+       "not_allowed": {
+        "end": "stopped",
+        "because": "report_not_allowed"
+       }
+      },
+      "options": [
+       "done",
+       "failed",
+       "not_allowed"
+      ]
+     },
+     {
+      "stage_id": "ask_report",
+      "kind": "ask",
+      "title": "The report didn't work either",
+      "who": "person",
+      "question": "report_failed",
+      "no": "abort",
+      "routes": {
+       "report": {
+        "goto": "write_report"
+       },
+       "retry": {
+        "goto": "work",
+        "reset": [
+         "draft_tries"
+        ]
+       },
+       "abort": {
+        "end": "stopped",
+        "because": "stopped_by_person"
+       }
+      },
+      "options": [
+       "report",
+       "retry",
+       "abort"
+      ]
+     }
+    ]
+   },
+   "state": {},
+   "title": "Write the draft"
+  },
+  {
+   "stage_id": "tell",
+   "options": [
+    "done",
+    "stopped"
+   ],
+   "routes": {
+    "done": {
+     "end": "completed"
+    },
+    "stopped": {
+     "end": "stopped"
+    }
+   },
+   "inside": {
+    "stages": [
+     {
+      "stage_id": "work",
+      "kind": "task",
+      "brief": "Say in one line what came out: the draft, or the report about what is missing.",
+      "options": [
+       "done",
+       "not_allowed"
+      ],
+      "routes": {
+       "done": {
+        "end": "done"
+       },
+       "not_allowed": {
+        "end": "stopped",
+        "because": "work_not_allowed"
+       }
+      },
+      "work": "write_text",
+      "allowed_tools": [],
+      "partly": [],
+      "title": "Say what came out",
+      "reads": [
+       "draft/work",
+       "draft/write_report"
+      ]
+     }
+    ]
+   },
+   "state": {},
+   "title": "Say what came out"
+  }
+ ],
+ "texts": {
+  "step_failed": {
+   "text": "The draft didn't work: {what_happened}. What now?",
+   "options": {
+    "retry": "Try the draft again",
+    "ask_person": "Ask the person",
+    "report": "Write a report about the failure and go on",
+    "abort": "End the run"
+   }
+  },
+  "work_not_allowed": {
+   "text": "The AI wasn't allowed to do this step: {what_was_denied}. What now?",
+   "options": {
+    "retry": "Try the draft again",
+    "report": "Write down what is missing and go on",
+    "abort": "End the run"
+   }
+  },
+  "report_failed": {
+   "text": "The report didn't work either: {what_happened}. What now?",
+   "options": {
+    "report": "Write the report again",
+    "retry": "Try the draft again",
+    "abort": "End the run"
+   }
+  }
+ },
+ "form_version": "4.0",
+ "workflow_id": "step-failed"
+}

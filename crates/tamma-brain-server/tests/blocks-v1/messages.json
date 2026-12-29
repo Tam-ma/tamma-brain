@@ -1,0 +1,592 @@
+{
+ "about": "The messages of a run, with the flow valid/state.json. No other field is taken. Wrong messages: wrong-messages.json.",
+ "start": {
+  "path": "/v1/runs/start",
+  "send": {
+   "run_id": "3f0c8a52-1b7e-4a53-9f0e-2f6f5d0a7c11",
+   "computer": "7d1e4c90-52ab-4f6e-8a37-0c9b1f2d3e44",
+   "flow": "sample-flow",
+   "inputs": {
+    "mode": "file_and_link"
+   }
+  },
+  "answer": {
+   "run_id": "3f0c8a52-1b7e-4a53-9f0e-2f6f5d0a7c11",
+   "flow": "sample-flow",
+   "version": "2.0.0",
+   "number": 1,
+   "block": "look",
+   "about_the_rest": "`form_version` is the version of the form; `piece` is the one the whole flow of this version needs; `definition` is the block exactly as in the flow file; `app_parts` says which of the parts the app itself opens; `ends_as_done` names every result of this block that can end the run with something other than `stopped`; then the parts, settings and texts, those of `app_parts` always among them",
+   "form_version": "4.0",
+   "piece": 2,
+   "definition": {
+    "stage_id": "look",
+    "options": [
+     "ready",
+     "stopped"
+    ],
+    "routes": {
+     "ready": "next",
+     "stopped": {
+      "end": "stopped"
+     }
+    },
+    "state": {
+     "tracker": {
+      "type": "word",
+      "values": [
+       "not_known",
+       "there",
+       "none"
+      ],
+      "default": "not_known",
+      "used_by": [
+       "file_issue",
+       "link"
+      ],
+      "why": "without a tracker nothing is linked"
+     }
+    },
+    "inside": {
+     "on_message": {
+      "it_changes_the_work": {
+       "goto": "read_target"
+      }
+     },
+     "stages": [
+      {
+       "stage_id": "read_target",
+       "kind": "look",
+       "allowed_tools": [
+        "read",
+        "tracker_read"
+       ],
+       "options": [
+        "there",
+        "none"
+       ],
+       "routes": {
+        "there": {
+         "end": "ready",
+         "because": "tracker_there",
+         "set": {
+          "tracker": "there"
+         }
+        },
+        "none": {
+         "end": "ready",
+         "because": "no_tracker",
+         "set": {
+          "tracker": "none"
+         }
+        }
+       }
+      }
+     ]
+    }
+   },
+   "app_parts": {
+    "on_message": "your_message"
+   },
+   "ends_as_done": [],
+   "parts": {
+    "your_message": {
+     "about": "Reads what the person wrote. Never does anything itself.",
+     "loops": {},
+     "stages": [
+      {
+       "stage_id": "read_it",
+       "kind": "task",
+       "brief": "What does the person want? A question is answered.",
+       "allowed_tools": [
+        "read"
+       ],
+       "options": [
+        "nothing_changes",
+        "something_changes",
+        "stop_the_run",
+        "not_allowed"
+       ],
+       "routes": {
+        "nothing_changes": {
+         "end": "go_on",
+         "because": "read_it_said_so"
+        },
+        "something_changes": {
+         "end": "it_changes_the_work",
+         "because": "read_it_said_so"
+        },
+        "stop_the_run": {
+         "end": "stop",
+         "because": "read_it_said_so"
+        },
+        "not_allowed": {
+         "goto": "not_read"
+        }
+       },
+       "work": "read_message"
+      },
+      {
+       "stage_id": "not_read",
+       "kind": "ask",
+       "who": "person",
+       "question": "not_read",
+       "no": "stop_the_run",
+       "options": [
+        "try_again",
+        "it_changes_nothing",
+        "it_changes_the_work",
+        "stop_the_run"
+       ],
+       "routes": {
+        "try_again": {
+         "goto": "read_it"
+        },
+        "it_changes_nothing": {
+         "end": "go_on",
+         "because": "the_person_said_so"
+        },
+        "it_changes_the_work": {
+         "end": "it_changes_the_work",
+         "because": "the_person_said_so"
+        },
+        "stop_the_run": {
+         "end": "stop",
+         "because": "the_person_said_so"
+        }
+       }
+      }
+     ]
+    }
+   },
+   "settings": {},
+   "texts": {
+    "not_read": {
+     "text": "No AI may read what you wrote. What does it mean for this work?",
+     "options": {
+      "try_again": "Let an AI read it after all",
+      "it_changes_nothing": "It changes nothing",
+      "it_changes_the_work": "It changes the work",
+      "stop_the_run": "End the run"
+     }
+    }
+   },
+   "state": {
+    "tracker": "not_known",
+    "filed": false,
+    "file_tries": 0
+   },
+   "at_limit": []
+  }
+ },
+ "report": {
+  "path": "/v1/runs/report",
+  "send": {
+   "computer": "7d1e4c90-52ab-4f6e-8a37-0c9b1f2d3e44",
+   "run_id": "3f0c8a52-1b7e-4a53-9f0e-2f6f5d0a7c11",
+   "flow": "sample-flow",
+   "version": "2.0.0",
+   "block": "file_issue",
+   "number": 2,
+   "result": "filed",
+   "state": {
+    "filed": true,
+    "file_tries": 1
+   }
+  },
+  "answer": {
+   "run_id": "3f0c8a52-1b7e-4a53-9f0e-2f6f5d0a7c11",
+   "flow": "sample-flow",
+   "version": "2.0.0",
+   "number": 3,
+   "block": "link",
+   "about_the_rest": "`form_version` is the version of the form; `piece` is the one the whole flow of this version needs; `definition` is the block exactly as in the flow file; `app_parts` says which of the parts the app itself opens; `ends_as_done` names every result of this block that can end the run with something other than `stopped`; then the parts, settings and texts, those of `app_parts` always among them",
+   "form_version": "4.0",
+   "piece": 2,
+   "definition": {
+    "stage_id": "link",
+    "options": [
+     "done",
+     "stopped"
+    ],
+    "routes": {
+     "done": {
+      "end": "completed"
+     },
+     "stopped": {
+      "end": "stopped"
+     }
+    },
+    "state": {},
+    "inside": {
+     "on_message": {
+      "it_changes_the_work": {
+       "goto": "compare"
+      }
+     },
+     "stages": [
+      {
+       "stage_id": "compare",
+       "kind": "look",
+       "reads_state": [
+        "tracker"
+       ],
+       "options": [
+        "same",
+        "behind"
+       ],
+       "routes": {
+        "same": {
+         "end": "done",
+         "because": "it_is_the_same"
+        },
+        "behind": {
+         "goto": "write_it"
+        }
+       }
+      },
+      {
+       "stage_id": "write_it",
+       "kind": "record",
+       "brief": "Writes the link down on this computer.",
+       "options": [
+        "saved"
+       ],
+       "routes": {
+        "saved": {
+         "end": "done",
+         "because": "written_down"
+        }
+       }
+      }
+     ]
+    }
+   },
+   "app_parts": {
+    "on_message": "your_message"
+   },
+   "ends_as_done": [
+    "done"
+   ],
+   "parts": {
+    "your_message": {
+     "about": "Reads what the person wrote. Never does anything itself.",
+     "loops": {},
+     "stages": [
+      {
+       "stage_id": "read_it",
+       "kind": "task",
+       "brief": "What does the person want? A question is answered.",
+       "allowed_tools": [
+        "read"
+       ],
+       "options": [
+        "nothing_changes",
+        "something_changes",
+        "stop_the_run",
+        "not_allowed"
+       ],
+       "routes": {
+        "nothing_changes": {
+         "end": "go_on",
+         "because": "read_it_said_so"
+        },
+        "something_changes": {
+         "end": "it_changes_the_work",
+         "because": "read_it_said_so"
+        },
+        "stop_the_run": {
+         "end": "stop",
+         "because": "read_it_said_so"
+        },
+        "not_allowed": {
+         "goto": "not_read"
+        }
+       },
+       "work": "read_message"
+      },
+      {
+       "stage_id": "not_read",
+       "kind": "ask",
+       "who": "person",
+       "question": "not_read",
+       "no": "stop_the_run",
+       "options": [
+        "try_again",
+        "it_changes_nothing",
+        "it_changes_the_work",
+        "stop_the_run"
+       ],
+       "routes": {
+        "try_again": {
+         "goto": "read_it"
+        },
+        "it_changes_nothing": {
+         "end": "go_on",
+         "because": "the_person_said_so"
+        },
+        "it_changes_the_work": {
+         "end": "it_changes_the_work",
+         "because": "the_person_said_so"
+        },
+        "stop_the_run": {
+         "end": "stop",
+         "because": "the_person_said_so"
+        }
+       }
+      }
+     ]
+    }
+   },
+   "settings": {},
+   "texts": {
+    "not_read": {
+     "text": "No AI may read what you wrote. What does it mean for this work?",
+     "options": {
+      "try_again": "Let an AI read it after all",
+      "it_changes_nothing": "It changes nothing",
+      "it_changes_the_work": "It changes the work",
+      "stop_the_run": "End the run"
+     }
+    }
+   },
+   "state": {
+    "tracker": "there",
+    "filed": true,
+    "file_tries": 1
+   },
+   "at_limit": []
+  }
+ },
+ "report_last": {
+  "path": "/v1/runs/report",
+  "send": {
+   "computer": "7d1e4c90-52ab-4f6e-8a37-0c9b1f2d3e44",
+   "run_id": "3f0c8a52-1b7e-4a53-9f0e-2f6f5d0a7c11",
+   "flow": "sample-flow",
+   "version": "2.0.0",
+   "block": "link",
+   "number": 3,
+   "result": "done",
+   "state": {}
+  },
+  "answer": {
+   "run_id": "3f0c8a52-1b7e-4a53-9f0e-2f6f5d0a7c11",
+   "flow": "sample-flow",
+   "version": "2.0.0",
+   "number": 3,
+   "ended": "completed",
+   "state": {
+    "tracker": "there",
+    "filed": true,
+    "file_tries": 1
+   }
+  }
+ },
+ "where": {
+  "path": "/v1/runs/where",
+  "send": {
+   "run_id": "3f0c8a52-1b7e-4a53-9f0e-2f6f5d0a7c11"
+  },
+  "answer": {
+   "run_id": "3f0c8a52-1b7e-4a53-9f0e-2f6f5d0a7c11",
+   "flow": "sample-flow",
+   "version": "2.0.0",
+   "number": 3,
+   "block": "link",
+   "about_the_rest": "`form_version` is the version of the form; `piece` is the one the whole flow of this version needs; `definition` is the block exactly as in the flow file; `app_parts` says which of the parts the app itself opens; `ends_as_done` names every result of this block that can end the run with something other than `stopped`; then the parts, settings and texts, those of `app_parts` always among them",
+   "form_version": "4.0",
+   "piece": 2,
+   "definition": {
+    "stage_id": "link",
+    "options": [
+     "done",
+     "stopped"
+    ],
+    "routes": {
+     "done": {
+      "end": "completed"
+     },
+     "stopped": {
+      "end": "stopped"
+     }
+    },
+    "state": {},
+    "inside": {
+     "on_message": {
+      "it_changes_the_work": {
+       "goto": "compare"
+      }
+     },
+     "stages": [
+      {
+       "stage_id": "compare",
+       "kind": "look",
+       "reads_state": [
+        "tracker"
+       ],
+       "options": [
+        "same",
+        "behind"
+       ],
+       "routes": {
+        "same": {
+         "end": "done",
+         "because": "it_is_the_same"
+        },
+        "behind": {
+         "goto": "write_it"
+        }
+       }
+      },
+      {
+       "stage_id": "write_it",
+       "kind": "record",
+       "brief": "Writes the link down on this computer.",
+       "options": [
+        "saved"
+       ],
+       "routes": {
+        "saved": {
+         "end": "done",
+         "because": "written_down"
+        }
+       }
+      }
+     ]
+    }
+   },
+   "app_parts": {
+    "on_message": "your_message"
+   },
+   "ends_as_done": [
+    "done"
+   ],
+   "parts": {
+    "your_message": {
+     "about": "Reads what the person wrote. Never does anything itself.",
+     "loops": {},
+     "stages": [
+      {
+       "stage_id": "read_it",
+       "kind": "task",
+       "brief": "What does the person want? A question is answered.",
+       "allowed_tools": [
+        "read"
+       ],
+       "options": [
+        "nothing_changes",
+        "something_changes",
+        "stop_the_run",
+        "not_allowed"
+       ],
+       "routes": {
+        "nothing_changes": {
+         "end": "go_on",
+         "because": "read_it_said_so"
+        },
+        "something_changes": {
+         "end": "it_changes_the_work",
+         "because": "read_it_said_so"
+        },
+        "stop_the_run": {
+         "end": "stop",
+         "because": "read_it_said_so"
+        },
+        "not_allowed": {
+         "goto": "not_read"
+        }
+       },
+       "work": "read_message"
+      },
+      {
+       "stage_id": "not_read",
+       "kind": "ask",
+       "who": "person",
+       "question": "not_read",
+       "no": "stop_the_run",
+       "options": [
+        "try_again",
+        "it_changes_nothing",
+        "it_changes_the_work",
+        "stop_the_run"
+       ],
+       "routes": {
+        "try_again": {
+         "goto": "read_it"
+        },
+        "it_changes_nothing": {
+         "end": "go_on",
+         "because": "the_person_said_so"
+        },
+        "it_changes_the_work": {
+         "end": "it_changes_the_work",
+         "because": "the_person_said_so"
+        },
+        "stop_the_run": {
+         "end": "stop",
+         "because": "the_person_said_so"
+        }
+       }
+      }
+     ]
+    }
+   },
+   "settings": {},
+   "texts": {
+    "not_read": {
+     "text": "No AI may read what you wrote. What does it mean for this work?",
+     "options": {
+      "try_again": "Let an AI read it after all",
+      "it_changes_nothing": "It changes nothing",
+      "it_changes_the_work": "It changes the work",
+      "stop_the_run": "End the run"
+     }
+    }
+   },
+   "state": {
+    "tracker": "there",
+    "filed": true,
+    "file_tries": 1
+   },
+   "at_limit": []
+  }
+ },
+ "end": {
+  "path": "/v1/runs/end",
+  "send": {
+   "run_id": "3f0c8a52-1b7e-4a53-9f0e-2f6f5d0a7c11"
+  },
+  "answer": {
+   "run_id": "3f0c8a52-1b7e-4a53-9f0e-2f6f5d0a7c11",
+   "ended": "cancelled"
+  }
+ },
+ "an_error": {
+  "status": 409,
+  "answer": {
+   "code": "not_this_step"
+  },
+  "about": "every refusal looks like this: the status and one word; nothing else"
+ },
+ "list_of_flows": {
+  "path": "/v1/workflows/catalog",
+  "answer": {
+   "workflows": [
+    {
+     "flow": "sample-flow",
+     "version": "2.0.0",
+     "form_version": "4.0",
+     "piece": 2
+    }
+   ],
+   "withdrawn_versions": [
+    {
+     "flow": "sample-flow",
+     "version": "1.0.0"
+    }
+   ]
+  },
+  "about": "only the new fields; what an entry has today stays"
+ }
+}

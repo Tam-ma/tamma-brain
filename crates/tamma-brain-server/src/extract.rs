@@ -4,7 +4,8 @@
 //! Seat authentication order is deliberate and cheapest-first:
 //! 1. bearer signature (cached after first sight),
 //! 2. **entitlement gate** — Free / non-Tamma-AI seats are rejected here,
-//!    before any rate-limit, anomaly or engine work,
+//!    before any rate-limit, anomaly or engine work (only the messages of
+//!    [`crate::blocks`] refuse them later, see [`RunAuthed`]),
 //! 3. anomaly block + token-bucket rate limit (plus the stricter test-seat
 //!    bucket for an owner-made test seat),
 //! 4. device-bound DPoP proof (one Ed25519 verify + replay cache insert).
@@ -36,7 +37,7 @@ use crate::{error::ApiError, state::AppState};
 pub struct WireJson<T>(pub T);
 
 /// `Content-Type: application/json` or `application/*+json`, as `Json` takes.
-fn is_json(req: &Request) -> bool {
+pub(crate) fn is_json(req: &Request) -> bool {
     let Some(ct) = req
         .headers()
         .get(CONTENT_TYPE)
@@ -60,48 +61,59 @@ where
     type Rejection = ApiError;
 
     async fn from_request(req: Request, state: &S) -> Result<Self, Self::Rejection> {
-        if !is_json(&req) {
-            return Err(ApiError::new(
+        let bytes = wire_bytes(req, state).await?;
+        decode_wire(&bytes).map(WireJson)
+    }
+}
+
+/// The body of a [`WireJson`], unread.
+pub(crate) async fn wire_bytes<S: Send + Sync>(req: Request, state: &S) -> Result<Bytes, ApiError> {
+    if !is_json(&req) {
+        return Err(ApiError::new(
+            StatusCode::BAD_REQUEST,
+            ErrorCode::BadRequest,
+            "Expected request with `Content-Type: application/json`",
+        ));
+    }
+    Bytes::from_request(req, state).await.map_err(|r| {
+        if r.status() == StatusCode::PAYLOAD_TOO_LARGE {
+            ApiError::new(
+                StatusCode::PAYLOAD_TOO_LARGE,
+                ErrorCode::PayloadTooLarge,
+                "request body too large",
+            )
+        } else {
+            ApiError::new(
                 StatusCode::BAD_REQUEST,
                 ErrorCode::BadRequest,
-                "Expected request with `Content-Type: application/json`",
-            ));
+                r.body_text(),
+            )
         }
-        let bytes = Bytes::from_request(req, state).await.map_err(|r| {
-            if r.status() == StatusCode::PAYLOAD_TOO_LARGE {
-                ApiError::new(
-                    StatusCode::PAYLOAD_TOO_LARGE,
-                    ErrorCode::PayloadTooLarge,
-                    "request body too large",
-                )
-            } else {
-                ApiError::new(
-                    StatusCode::BAD_REQUEST,
-                    ErrorCode::BadRequest,
-                    r.body_text(),
-                )
-            }
-        })?;
-        refuse_duplicate_keys(&bytes)
-            .map_err(|m| ApiError::new(StatusCode::BAD_REQUEST, ErrorCode::BadRequest, m))?;
-        // A receipt value outside a closed set gets the cell's code, as the
-        // cell's own refusal reaches the client; anything else keeps the
-        // parser's message.
-        let Json(v) = Json::<T>::from_bytes(&bytes).map_err(|r| {
-            match tamma_brain_protocol::malformed_receipt_code(&bytes) {
+    })
+}
+
+/// A body as a [`WireJson`] reads it.
+pub(crate) fn decode_wire<T: DeserializeOwned>(bytes: &[u8]) -> Result<T, ApiError> {
+    refuse_duplicate_keys(bytes)
+        .map_err(|m| ApiError::new(StatusCode::BAD_REQUEST, ErrorCode::BadRequest, m))?;
+    // A receipt value outside a closed set gets the cell's code, as the
+    // cell's own refusal reaches the client; anything else keeps the
+    // parser's message.
+    let Json(v) =
+        Json::<T>::from_bytes(bytes).map_err(
+            |r| match tamma_brain_protocol::malformed_receipt_code(bytes) {
                 Some(code) => ApiError::from(CoreError::BadRequest(code.into())),
                 None => ApiError::from(r),
-            }
-        })?;
-        let unread = tamma_brain_protocol::unread_receipt_fields(&bytes);
-        if !unread.is_empty() {
-            tracing::warn!(
-                fields = unread.join(","),
-                "receipt contains unrecognized fields"
-            );
-        }
-        Ok(WireJson(v))
+            },
+        )?;
+    let unread = tamma_brain_protocol::unread_receipt_fields(bytes);
+    if !unread.is_empty() {
+        tracing::warn!(
+            fields = unread.join(","),
+            "receipt contains unrecognized fields"
+        );
     }
+    Ok(v)
 }
 
 fn header_str<'a>(parts: &'a Parts, name: &str) -> Option<&'a str> {
@@ -116,6 +128,11 @@ pub struct SeatGate {
 
 impl SeatGate {
     fn run(st: &AppState, parts: &Parts) -> Result<Self, ApiError> {
+        Self::check(st, parts, true)
+    }
+
+    /// `paid_only`: a seat without the entitlement is refused here.
+    fn check(st: &AppState, parts: &Parts, paid_only: bool) -> Result<Self, ApiError> {
         let now = st.now();
         let bearer = bearer_from_header(header_str(parts, AUTHORIZATION.as_str()))
             .inspect_err(|_| st.metrics.auth_failure())?;
@@ -124,9 +141,11 @@ impl SeatGate {
             .verify_seat(bearer, now)
             .inspect_err(|_| st.metrics.auth_failure())?;
         // Entitlement before any further compute.
-        claims
-            .require_tamma_ai()
-            .inspect_err(|_| st.metrics.entitlement_denied())?;
+        if paid_only {
+            claims
+                .require_tamma_ai()
+                .inspect_err(|_| st.metrics.entitlement_denied())?;
+        }
         let key = seat_key(&claims.tid, &claims.sub);
         if let Err(ms) = st.anomaly.check(&key, now) {
             st.metrics.anomaly_blocked();
@@ -178,7 +197,10 @@ impl FromRequestParts<AppState> for WaitAuthed {
 
 impl WaitAuthed {
     fn run(st: &AppState, parts: &Parts) -> Result<Self, ApiError> {
-        let gate = SeatGate::run(st, parts)?;
+        Self::with(st, parts, &SeatGate::run(st, parts)?)
+    }
+
+    fn with(st: &AppState, parts: &Parts, gate: &SeatGate) -> Result<Self, ApiError> {
         let now = st.now();
         let proof = header_str(parts, DPOP_HEADER);
         match st.auth.verify_device(
@@ -203,6 +225,26 @@ impl WaitAuthed {
                 Err(e.into())
             }
         }
+    }
+}
+
+/// A [`WaitAuthed`] for the messages of [`crate::blocks`], also without the
+/// entitlement: a run can be looked at and ended after the subscription has
+/// ended. `paid` says whether there is one; the handler refuses what needs it.
+pub struct RunAuthed {
+    pub auth: WaitAuthed,
+    pub paid: bool,
+}
+
+impl FromRequestParts<AppState> for RunAuthed {
+    type Rejection = ApiError;
+
+    async fn from_request_parts(parts: &mut Parts, st: &AppState) -> Result<Self, Self::Rejection> {
+        let gate = SeatGate::check(st, parts, false)?;
+        Ok(Self {
+            auth: WaitAuthed::with(st, parts, &gate)?,
+            paid: gate.claims.has_tamma_ai(),
+        })
     }
 }
 

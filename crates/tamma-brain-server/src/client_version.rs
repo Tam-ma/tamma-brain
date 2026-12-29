@@ -146,6 +146,11 @@ pub fn policy(method: &Method, path: &str) -> RoutePolicy {
         | (&Method::POST, "/v1/workflows/open")
         | (&Method::POST, "/v1/workflows/continue")
         | (&Method::POST, "/v1/orc/decide")
+        | (
+            &Method::POST,
+            "/v1/runs/start" | "/v1/runs/report" | "/v1/runs/where" | "/v1/runs/end"
+            | "/v1/runs/copy",
+        )
         | (&Method::GET | &Method::HEAD, gh::PATH_INSTALL)
         | (&Method::GET | &Method::HEAD | &Method::POST, gh::PATH_INSTALLATIONS)
         | (&Method::POST, gh::PATH_BINDINGS)
@@ -246,8 +251,8 @@ pub async fn enforce(State(st): State<AppState>, req: Request, next: Next) -> Re
     }
 }
 
-/// Enforces `TAMMA_BRAIN_MIN_DESKTOP_VERSION_START` on a new
-/// `POST /v1/workflows/start` (called after the idempotency cache check so a
+/// Enforces `TAMMA_BRAIN_MIN_DESKTOP_VERSION_START` on a new run
+/// ([`crate::blocks`] too), on `POST /v1/workflows/start` (called after the idempotency cache check so a
 /// retry of an already-started `client_request_id` still replays, and before
 /// any pool wait or cell work).
 pub fn check_start(st: &AppState, headers: &HeaderMap) -> Result<(), ApiError> {

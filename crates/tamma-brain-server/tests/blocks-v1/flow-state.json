@@ -1,0 +1,443 @@
+{
+ "form": "blocks.v1",
+ "about": "Made up. State that a later block and a route use, a counter that goes on when the block is opened again, and one input. Every opening of `file_issue` counts as a try, so the way back from `link` needs no counter of its own, and the person is asked in the block that is stuck.",
+ "settings": {
+  "file_tries": {
+   "default": 3,
+   "max": 9
+  }
+ },
+ "inputs": {
+  "mode": {
+   "type": "word",
+   "values": [
+    "file_only",
+    "file_and_link"
+   ],
+   "used_by": [
+    "file_issue"
+   ],
+   "why": "after the issue is filed the run ends or goes on to the link"
+  }
+ },
+ "outcomes": [
+  "completed",
+  "stopped"
+ ],
+ "says_done": [
+  "completed"
+ ],
+ "on_message": "your_message",
+ "parts": {
+  "your_message": {
+   "about": "Reads what the person wrote. Never does anything itself.",
+   "loops": {},
+   "stages": [
+    {
+     "stage_id": "read_it",
+     "kind": "task",
+     "brief": "What does the person want? A question is answered.",
+     "allowed_tools": [
+      "read"
+     ],
+     "options": [
+      "nothing_changes",
+      "something_changes",
+      "stop_the_run",
+      "not_allowed"
+     ],
+     "routes": {
+      "nothing_changes": {
+       "end": "go_on",
+       "because": "read_it_said_so"
+      },
+      "something_changes": {
+       "end": "it_changes_the_work",
+       "because": "read_it_said_so"
+      },
+      "stop_the_run": {
+       "end": "stop",
+       "because": "read_it_said_so"
+      },
+      "not_allowed": {
+       "goto": "not_read"
+      }
+     },
+     "work": "read_message"
+    },
+    {
+     "stage_id": "not_read",
+     "kind": "ask",
+     "who": "person",
+     "question": "not_read",
+     "no": "stop_the_run",
+     "options": [
+      "try_again",
+      "it_changes_nothing",
+      "it_changes_the_work",
+      "stop_the_run"
+     ],
+     "routes": {
+      "try_again": {
+       "goto": "read_it"
+      },
+      "it_changes_nothing": {
+       "end": "go_on",
+       "because": "the_person_said_so"
+      },
+      "it_changes_the_work": {
+       "end": "it_changes_the_work",
+       "because": "the_person_said_so"
+      },
+      "stop_the_run": {
+       "end": "stop",
+       "because": "the_person_said_so"
+      }
+     }
+    }
+   ]
+  }
+ },
+ "stages": [
+  {
+   "stage_id": "look",
+   "options": [
+    "ready",
+    "stopped"
+   ],
+   "routes": {
+    "ready": "next",
+    "stopped": {
+     "end": "stopped"
+    }
+   },
+   "state": {
+    "tracker": {
+     "type": "word",
+     "values": [
+      "not_known",
+      "there",
+      "none"
+     ],
+     "default": "not_known",
+     "used_by": [
+      "file_issue",
+      "link"
+     ],
+     "why": "without a tracker nothing is linked"
+    }
+   },
+   "inside": {
+    "on_message": {
+     "it_changes_the_work": {
+      "goto": "read_target"
+     }
+    },
+    "stages": [
+     {
+      "stage_id": "read_target",
+      "kind": "look",
+      "allowed_tools": [
+       "read",
+       "tracker_read"
+      ],
+      "options": [
+       "there",
+       "none"
+      ],
+      "routes": {
+       "there": {
+        "end": "ready",
+        "because": "tracker_there",
+        "set": {
+         "tracker": "there"
+        }
+       },
+       "none": {
+        "end": "ready",
+        "because": "no_tracker",
+        "set": {
+         "tracker": "none"
+        }
+       }
+      }
+     }
+    ]
+   }
+  },
+  {
+   "stage_id": "file_issue",
+   "options": [
+    "filed",
+    "stopped"
+   ],
+   "routes": {
+    "filed": {
+     "if": {
+      "field": "mode",
+      "is": "file_only"
+     },
+     "then": {
+      "end": "completed"
+     },
+     "else": {
+      "if": {
+       "field": "tracker",
+       "is": "there"
+      },
+      "then": {
+       "goto": "link"
+      },
+      "else": {
+       "end": "completed"
+      }
+     }
+    },
+    "stopped": {
+     "end": "stopped"
+    }
+   },
+   "state": {
+    "filed": {
+     "type": "bool",
+     "default": false,
+     "used_by": [
+      "file_issue"
+     ],
+     "why": "opened again, the issue is not filed twice"
+    },
+    "file_tries": {
+     "type": "number",
+     "min": 0,
+     "max": 9,
+     "default": 0,
+     "used_by": [
+      "file_issue"
+     ],
+     "why": "opened again, the limit of tries goes on counting"
+    }
+   },
+   "inside": {
+    "on_message": {
+     "it_changes_the_work": "stopped"
+    },
+    "loops": {
+     "tries": {
+      "max": {
+       "setting": "file_tries"
+      },
+      "state": "file_tries"
+     }
+    },
+    "stages": [
+     {
+      "stage_id": "made_before",
+      "kind": "look",
+      "options": [
+       "read"
+      ],
+      "routes": {
+       "read": {
+        "if": {
+         "field": "filed",
+         "is": true
+        },
+        "then": {
+         "goto": "read_back"
+        },
+        "else": {
+         "goto": "allow",
+         "loop": "tries",
+         "else": {
+          "goto": "ask_person"
+         }
+        }
+       }
+      }
+     },
+     {
+      "stage_id": "allow",
+      "kind": "ask",
+      "who": "by_level",
+      "action_key": "tracker.issue.create",
+      "question": "file_this_issue",
+      "no": "deny",
+      "options": [
+       "approve",
+       "deny"
+      ],
+      "routes": {
+       "approve": "next",
+       "deny": {
+        "end": "stopped",
+        "because": "declined"
+       }
+      }
+     },
+     {
+      "stage_id": "make",
+      "kind": "action",
+      "action_key": "tracker.issue.create",
+      "options": [
+       "ended",
+       "not_as_allowed",
+       "unknown"
+      ],
+      "routes": {
+       "ended": {
+        "goto": "read_back"
+       },
+       "unknown": {
+        "goto": "read_back"
+       },
+       "not_as_allowed": {
+        "goto": "allow",
+        "loop": "tries",
+        "else": {
+         "goto": "ask_person"
+        }
+       }
+      },
+      "changed": "not_as_allowed"
+     },
+     {
+      "stage_id": "read_back",
+      "kind": "look",
+      "options": [
+       "arrived",
+       "not_there",
+       "cannot_tell"
+      ],
+      "routes": {
+       "arrived": {
+        "end": "filed",
+        "set": {
+         "filed": true
+        }
+       },
+       "not_there": {
+        "goto": "allow",
+        "loop": "tries",
+        "else": {
+         "goto": "ask_person"
+        },
+        "set": {
+         "filed": false
+        }
+       },
+       "cannot_tell": {
+        "goto": "ask_person"
+       }
+      }
+     },
+     {
+      "stage_id": "ask_person",
+      "kind": "ask",
+      "who": "person",
+      "question": "issue_not_confirmed",
+      "no": "stop",
+      "options": [
+       "look_again",
+       "stop"
+      ],
+      "routes": {
+       "look_again": {
+        "goto": "read_back"
+       },
+       "stop": {
+        "end": "stopped",
+        "because": "stopped_by_person"
+       }
+      }
+     }
+    ]
+   }
+  },
+  {
+   "stage_id": "link",
+   "options": [
+    "done",
+    "stopped"
+   ],
+   "routes": {
+    "done": {
+     "end": "completed"
+    },
+    "stopped": {
+     "end": "stopped"
+    }
+   },
+   "state": {},
+   "inside": {
+    "on_message": {
+     "it_changes_the_work": {
+      "goto": "compare"
+     }
+    },
+    "stages": [
+     {
+      "stage_id": "compare",
+      "kind": "look",
+      "reads_state": [
+       "tracker"
+      ],
+      "options": [
+       "same",
+       "behind"
+      ],
+      "routes": {
+       "same": {
+        "end": "done",
+        "because": "it_is_the_same"
+       },
+       "behind": {
+        "goto": "write_it"
+       }
+      }
+     },
+     {
+      "stage_id": "write_it",
+      "kind": "record",
+      "brief": "Writes the link down on this computer.",
+      "options": [
+       "saved"
+      ],
+      "routes": {
+       "saved": {
+        "end": "done",
+        "because": "written_down"
+       }
+      }
+     }
+    ]
+   }
+  }
+ ],
+ "texts": {
+  "file_this_issue": {
+   "text": "(file this issue?)",
+   "options": {
+    "approve": "Approve",
+    "deny": "Deny"
+   }
+  },
+  "issue_not_confirmed": {
+   "text": "(issue not confirmed?)",
+   "options": {
+    "look_again": "Take another look",
+    "stop": "Stop"
+   }
+  },
+  "not_read": {
+   "text": "No AI may read what you wrote. What does it mean for this work?",
+   "options": {
+    "try_again": "Let an AI read it after all",
+    "it_changes_nothing": "It changes nothing",
+    "it_changes_the_work": "It changes the work",
+    "stop_the_run": "End the run"
+   }
+  }
+ },
+ "form_version": "4.0",
+ "workflow_id": "state"
+}

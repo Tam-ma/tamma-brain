@@ -1,0 +1,176 @@
+{
+ "form": "blocks.v1",
+ "form_version": "4.0",
+ "workflow_id": "outer-limit",
+ "about": "Made up. A limit of the outer map, counted by the server. The app counts the words, not a person, so this block may have two results and come up again. A look isn't the check by a second AI: before the end the app tries to have the text read by another AI, and if none is free, the work comes to the person. Nobody counts the 300 words of the short text; that check sees what it was made for. Used up, the limit leads to another block with other work, never straight to an end. The app asks about the limit before that report, and \"Go on: the flow now does something else\" settles it. The card of the points comes later, before the end, for the count that never passed.",
+ "settings": {
+  "rounds": {
+   "default": 3
+  }
+ },
+ "outcomes": [
+  "completed",
+  "stopped"
+ ],
+ "says_done": [
+  "completed"
+ ],
+ "on_message": "beside",
+ "loops": {
+  "rounds": {
+   "max": {
+    "setting": "rounds"
+   }
+  }
+ },
+ "stages": [
+  {
+   "stage_id": "write",
+   "options": [
+    "written",
+    "stopped"
+   ],
+   "routes": {
+    "written": "next",
+    "stopped": {
+     "end": "stopped"
+    }
+   },
+   "state": {},
+   "inside": {
+    "stages": [
+     {
+      "stage_id": "write",
+      "kind": "task",
+      "work": "write_text",
+      "allowed_tools": [
+       "read"
+      ],
+      "partly": [],
+      "brief": "Write the text with 900 to 1,100 words. If it was counted before, change its length by what the count says.",
+      "options": [
+       "done",
+       "not_allowed"
+      ],
+      "routes": {
+       "done": {
+        "end": "written"
+       },
+       "not_allowed": {
+        "end": "stopped",
+        "because": "write_not_allowed"
+       }
+      },
+      "title": "Write the long text",
+      "reads": [
+       "check/check"
+      ]
+     }
+    ]
+   },
+   "title": "Write the long text"
+  },
+  {
+   "stage_id": "check",
+   "options": [
+    "good",
+    "not_good",
+    "stopped"
+   ],
+   "routes": {
+    "good": {
+     "end": "completed"
+    },
+    "not_good": {
+     "goto": "write",
+     "loop": "rounds",
+     "else": {
+      "goto": "short"
+     }
+    },
+    "stopped": {
+     "end": "stopped"
+    }
+   },
+   "state": {},
+   "inside": {
+    "stages": [
+     {
+      "stage_id": "check",
+      "kind": "look",
+      "allowed_tools": [
+       "read"
+      ],
+      "check": {
+       "good": "good",
+       "not_good": "not_good"
+      },
+      "options": [
+       "good",
+       "not_good"
+      ],
+      "routes": {
+       "good": {
+        "end": "good"
+       },
+       "not_good": {
+        "end": "not_good"
+       }
+      },
+      "title": "Count the words",
+      "brief": "Count the words. `good` from 900 to 1,100, else `not_good`, with the number.",
+      "reads": [
+       "write/write"
+      ]
+     }
+    ]
+   },
+   "title": "Count the words"
+  },
+  {
+   "stage_id": "short",
+   "options": [
+    "written",
+    "stopped"
+   ],
+   "routes": {
+    "written": {
+     "end": "completed"
+    },
+    "stopped": {
+     "end": "stopped"
+    }
+   },
+   "state": {},
+   "inside": {
+    "stages": [
+     {
+      "stage_id": "short",
+      "kind": "task",
+      "work": "write_text",
+      "allowed_tools": [
+       "read"
+      ],
+      "partly": [],
+      "brief": "Write the text with at most 300 words instead.",
+      "options": [
+       "done",
+       "not_allowed"
+      ],
+      "routes": {
+       "done": {
+        "end": "written"
+       },
+       "not_allowed": {
+        "end": "stopped",
+        "because": "short_not_allowed"
+       }
+      },
+      "title": "Write the short text"
+     }
+    ]
+   },
+   "title": "Write the short text"
+  }
+ ]
+}
