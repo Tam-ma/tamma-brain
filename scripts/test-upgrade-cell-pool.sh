@@ -2533,6 +2533,51 @@ print(p.pid)
     fail "P7: insufficient time left did not stop before closing pool! rc=$rc out=$out_p7"
   fi
 
+  # P7b: the time budget counts what really runs. An upgrade that fails right before its first new cell starts and
+  #      goes back writes down every limited call; each part of the way must cost no more than the budget has for it.
+  rm -f "$stub/u/state/"*-desktop.env "$stub/u/state/flows-desktop-"* "$stub/u/state/elsa-desktop-"* "$stub/u/tag."* "$stub/u/running_img."* "$stub/u/cell_state."*
+  printf 'TAMMA_ELSA_DESKTOP_IMAGE=ghcr.io/tam-ma/tamma-elsa:sha-c9dc5e4\n' > "$stub/u/.env"
+  run_u op-p7b-done upgrade TARGET_IMAGE="ghcr.io/tam-ma/tamma-elsa:sha-p7bdone" >/dev/null 2>&1 || fail "P7b setup: the first move failed"
+  : > "$stub/u/log"
+  mkdir -p "$stub/u/.stage-p7b"
+  cp "$stub/u/docker-compose.cells.yml" "$stub/u/stuck-runs.sh" "$stub/u/unexpected-runs.sh" "$stub/u/scripts/paused-runs.sh" "$stub/u/.stage-p7b/"
+  python3 - "$stub/u/scripts/upgrade-cell-pool.sh" <<'PY'
+import re, sys
+src = open(sys.argv[1]).read()
+call = '''  if [ "${LOCK_TAKEN:-0}" = "1" ]; then
+    part=close; if [ "${IN_GO_BACK:-0}" = "1" ]; then part=back; elif [ -z "${rem_budget:-}" ]; then part=before; fi
+    printf '%s %s %s %s %s\\n' "$part" "$eff" "${GROUP_END:--}" "$1" "${FUNCNAME[*]}" >> "$STUB_DIR/calls"
+  fi
+'''
+src, n = re.subn(r"(?m)^(  if ! \[\[ \"\$eff\" =~ )", lambda m: call + m.group(1), src, count=1)
+assert n == 1
+open(sys.argv[1], "w").write(src)
+PY
+  : > "$stub/u/calls"
+  rc=0; out_p7b="$(run_u op-p7b upgrade TARGET_IMAGE="ghcr.io/tam-ma/tamma-elsa:sha-p7bnext" STAGE_DIR="$stub/u/.stage-p7b" PULL_TARGET=1 \
+    STUB_STUDIO=studio-desktop STUB_FAIL_CELLS_STARTED_WRITE=1 MANIFEST_TIMEOUT=30 2>&1)" || rc=$?
+  cp "$upgrade" "$stub/u/scripts/"
+  went_back "P7b" "$out_p7b" "ghcr.io/tam-ma/tamma-elsa:sha-p7bdone"
+  p7b="$(python3 - "$stub/u/calls" "$((p7_total - p7_close))" "$((p7_close - p7_goback))" "$p7_goback" <<'PY'
+import sys
+budget = dict(zip(("before", "close", "back"), map(int, sys.argv[2:])))
+cost, last = dict.fromkeys(budget, 0), None
+for line in open(sys.argv[1]):
+    part, secs, group, cmd, funcs = line.split(" ", 4)
+    # Both ends of a pipe run at the same time, and all four manifest reads share one limit.
+    if cmd in ("gzip", "gunzip"): continue
+    # In production the first path check of a move file already answers, a test directory needs both.
+    if "load_state_file" in funcs and "is_prod_path" in funcs and last == "path": last = None; continue
+    key = "manifests" if "read_cell_manifest" in funcs else None if group == "-" else (group, funcs.split()[-2])
+    if key is None or key != last: cost[part] += 165 if key == "manifests" else 70 if key else int(secs) + 10
+    last = "path" if "load_state_file" in funcs and "is_prod_path" in funcs else key
+for part, secs in budget.items():
+    if not 0 < cost[part] <= secs: print(f"{part}: the calls may take {cost[part]}s, the budget has {secs}s")
+PY
+)"
+  [ -z "$p7b" ] || fail "P7b: $p7b"
+  rm -rf "$stub/u/.stage-p7b" "$stub/u/calls" "$stub/u/tag."* "$stub/u/state/flows-desktop-"* "$stub/u/state/elsa-desktop-"*
+
   # P8a: Restore image lookup/pull must happen ONLY after deploy.lock is taken (never in run-pool-move-remote.sh outside lock).
   rm -f "$stub/u/running_img."* "$stub/u/state/move-desktop.env" "$stub/u/state/done-desktop.env"
   printf 'TAMMA_ELSA_DESKTOP_IMAGE=ghcr.io/tam-ma/tamma-elsa:sha-6ddd6c0\nTAMMA_ELSA_SAAS_IMAGE=ghcr.io/tam-ma/tamma-elsa:sha-6ddd6c0\n' > "$stub/u/.env"

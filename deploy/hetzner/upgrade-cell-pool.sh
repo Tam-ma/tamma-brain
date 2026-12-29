@@ -34,6 +34,7 @@ CAN_GO_BACK=0 IN_GO_BACK=0 IN_FINAL_REPORT=0 trial_dump="" LOCK_TAKEN=0 STATE_RE
 # line has taken effect runs it as well, and ends the script itself.
 finish() {
   local rc="$1"
+  GROUP_END=""
   trap '' PIPE HUP TERM INT; trap - EXIT
   if [ "$CAN_GO_BACK" = "1" ]; then try_go_back || true; fi
   if [ "$rc" -ne 0 ] && [ "${LOCK_TAKEN:-0}" = "1" ] && [ "${STATE_REPORTED:-0}" = "0" ]; then
@@ -118,18 +119,20 @@ RUN_START_SECONDS=$SECONDS
 KILL_GRACE=10
 RUN_DEADLINE_SECONDS="${RUN_DEADLINE_SECONDS:-11040}"
 
-# Complete worst-case budget (counting +10s timeout -k grace on every bounded call,
-# two sha256sum passes per dump, repeated space checks, history reads, foreign backup/network
-# checks, flow-index & bounded manifest retries, second stopped check, repeated session checks,
-# inspections, state writes, and final report):
-# Defaults: B_CMD=40s, B_MANIFEST=165s (120s budget + 30s per-try + 5s exec margin + 10s grace),
+# Time budget of a fresh upgrade that goes back right before its first new cell starts, with every call
+# running into its limit (+10s timeout -k grace). Calls that follow each other for one purpose share one
+# limit (GROUP_TIMEOUT). Counted are the calls that go through run_bounded, not local ones like grep or mv:
+# they and the rounding to whole seconds have what is left below RUN_DEADLINE_SECONDS. Other ways through
+# the script are not added up here; on every way run_bounded gives a call no more than what is left.
+# Defaults: B_CMD=40s, B_GROUP=70s, B_MANIFEST=165s (120s budget + 30s per-try + 5s exec margin + 10s grace),
 #   B_STOP=130s, B_UP=310s, B_DUMP=340s, B_PULL=910s,
 #   B_SESSIONS=564s (4 address lookups + 5 tries x 2 psql + 4s), B_DUMP_OP=1360s (dump + sha + verify sha + restore -f /dev/null),
-#   B_UNEXP=70s, FINAL_REPORT_BUDGET=360s (2 pool + 6 cells + 1 move-file disk read = 9*B_CMD),
-#   B_LIST=230s, GO_BACK_BUDGET=2914s (48.6m), CLOSE_TO_END_BUDGET=6582s (109.7m),
-#   TOTAL_WORST_CASE_BUDGET=10927s (182.1m) <= RUN_DEADLINE_SECONDS=11040s (184m) < 195m job timeout.
-# This is a fresh upgrade, the longest way. A later attempt has more image checks, but no trial backup.
+#   B_UNEXP=70s, FINAL_REPORT_BUDGET=400s (2 pool + 6 cells + 2 move file = 10*B_CMD),
+#   B_LIST=230s, GO_BACK_BUDGET=2544s (42.4m), CLOSE_TO_END_BUDGET=6132s (102.2m),
+#   TOTAL_WORST_CASE_BUDGET=10267s (171.1m) <= RUN_DEADLINE_SECONDS=11040s (184m) < 195m job timeout.
 B_CMD=$((CMD_TIMEOUT + KILL_GRACE))
+GROUP_TIMEOUT="${GROUP_TIMEOUT:-60}"
+B_GROUP=$((GROUP_TIMEOUT + KILL_GRACE))
 B_MANIFEST=$((MANIFEST_TIMEOUT + MANIFEST_TRY_TIMEOUT + 5 + KILL_GRACE))
 B_STOP=$((STOP_LIMIT + KILL_GRACE))
 B_UP=$((UP_LIMIT + KILL_GRACE))
@@ -138,35 +141,40 @@ B_PULL=$((PULL_LIMIT + KILL_GRACE))
 B_SESSIONS=$((14 * B_CMD + 4))
 B_DUMP_OP=$((4 * B_DUMP))
 B_UNEXP=$((2 * CMD_TIMEOUT + KILL_GRACE))
-# Final report: detect_pool_state (2*B_CMD) + detect_cells_state (6*B_CMD) + MOVE_FILE disk read (B_CMD).
-FINAL_REPORT_BUDGET=$((9 * B_CMD))
+# Final report: detect_pool_state (2*B_CMD) + detect_cells_state (6*B_CMD) + MOVE_FILE disk read (2*B_CMD).
+FINAL_REPORT_BUDGET=$((10 * B_CMD))
 # old_cells_hold_current_list: its reads end with GO_BACK_LIST_WAIT, but one that has begun may take the
 # same time again; + database container lookup + up to 3 move file writes.
 B_LIST=$((2 * GO_BACK_LIST_WAIT + KILL_GRACE + 4 * B_CMD))
-# Go-back worst case: re-stop (B_STOP) + confirm stopped (4*B_CMD) + container checks (4*B_CMD) +
+# Go-back worst case: re-stop (B_STOP) + confirm stopped (B_GROUP) + container checks (B_GROUP) +
 #   image/tag checks (4*B_CMD) + settings and move file writes (2*B_CMD) + up (B_UP) + parallel wait_cell_ready
-#   (WAIT_TIMEOUT + 4*B_CMD) + flow list (B_LIST) + open_pool (5*B_CMD) + check_cell_live x2 (8*B_CMD) +
-#   Studio start (B_CMD) + fallback close_pool (8*B_CMD + 4) + FINAL_REPORT_BUDGET (9*B_CMD) + 1*B_CMD margin.
-GO_BACK_BUDGET=$(( B_STOP + B_UP + WAIT_TIMEOUT + 41 * B_CMD + B_LIST + FINAL_REPORT_BUDGET + 4 ))
-# Close-to-end (upgrade): write_move + close_pool (8*B_CMD+4) + write_move + drain (B_CMD+DRAIN_WAIT) +
-#   Studio lookup (B_CMD) + stop + studio_stop (2*B_STOP) + first assert_stopped/unclean (8*B_CMD) +
-#   clear_sessions (B_SESSIONS) + open runs (B_CMD) + check_space (3*B_CMD) + real dump (B_DUMP_OP) + write_move (B_CMD) +
-#   second assert_stopped (4*B_CMD) + post-stop checks (4*B_CMD + B_UNEXP) + settings/move writes (2*B_CMD) + GO_BACK_BUDGET.
-CLOSE_TO_END_BUDGET=$(( 35 * B_CMD + DRAIN_WAIT + 4 + 2 * B_STOP + B_SESSIONS + B_DUMP_OP + B_UNEXP + GO_BACK_BUDGET ))
-# Pre-close: history/state reads (3*B_CMD) + foreign backup & DB-network checks x2 (5*B_CMD) + stage (3*B_CMD) +
-#   pull (B_PULL) + preflight inspections/queries & repeated check_space x2 (27*B_CMD) +
-#   flow health/index reads (6*B_CMD) + 4 manifest reads with one shared limit (B_MANIFEST) + trial dump (B_DUMP_OP) +
-#   open runs (B_CMD) + stuck/unexpected (B_CMD + B_UNEXP).
+#   (WAIT_TIMEOUT + B_GROUP) + flow list (B_LIST) + open_pool (5*B_CMD) + check_cell_live x2 (2*B_GROUP) +
+#   Studio start (B_CMD) + fallback close_pool (8*B_CMD + 4) + pool state (2*B_CMD) + FINAL_REPORT_BUDGET.
+GO_BACK_BUDGET=$(( B_STOP + B_UP + WAIT_TIMEOUT + 22 * B_CMD + 5 * B_GROUP + B_LIST + FINAL_REPORT_BUDGET + 4 ))
+# Close-to-end (upgrade): foreign sessions (B_GROUP) + saved flow list, Studio lookup and write_move (3*B_CMD) +
+#   close_pool (8*B_CMD+4) + write_move (B_CMD) + drain (B_CMD+DRAIN_WAIT) + stop + studio_stop (2*B_STOP) +
+#   first assert_stopped (B_GROUP) + unclean (4*B_CMD) + clear_sessions (B_SESSIONS) + open runs (B_CMD) +
+#   check_space (B_GROUP) + real dump (B_DUMP_OP) + write_move (B_CMD) + second assert_stopped (B_GROUP) +
+#   post-stop checks (5*B_CMD + B_UNEXP) + settings/move writes (2*B_CMD) + GO_BACK_BUDGET.
+CLOSE_TO_END_BUDGET=$(( 26 * B_CMD + 4 * B_GROUP + DRAIN_WAIT + 4 + 2 * B_STOP + B_SESSIONS + B_DUMP_OP + B_UNEXP + GO_BACK_BUDGET ))
+# Pre-close: done file reads (4*B_CMD) + foreign sessions (B_GROUP) + stage (B_GROUP) + pull (B_PULL) +
+#   image, container and settings checks (13*B_CMD + B_GROUP) + flow health/index reads (6*B_CMD) +
+#   4 manifest reads with one shared limit (B_MANIFEST) + open runs (B_CMD) + way back and check_space (B_CMD + B_GROUP) +
+#   trial dump (B_DUMP_OP) + stuck/unexpected (B_CMD + B_UNEXP) + gateway and check_space (2*B_CMD + B_GROUP) +
+#   live checks of the other pool's cells (4*B_CMD).
 # shellcheck disable=SC2034
-TOTAL_WORST_CASE_BUDGET=$(( 46 * B_CMD + B_MANIFEST + B_PULL + B_DUMP_OP + B_UNEXP + CLOSE_TO_END_BUDGET ))
+TOTAL_WORST_CASE_BUDGET=$(( 32 * B_CMD + 5 * B_GROUP + B_MANIFEST + B_PULL + B_DUMP_OP + B_UNEXP + CLOSE_TO_END_BUDGET ))
 
-# Cap a step's timeout by the remaining run budget, keeping GO_BACK_BUDGET reserved while armed.
+# A function that makes several calls for one purpose sets this (local) to when all of them have to be done.
+GROUP_END=""
+# Cap a step's timeout by the remaining run budget and the limit it shares with others, keeping GO_BACK_BUDGET reserved while armed.
 cap_secs() {
   local want="$1" reserve=0 rem
   if [ "${CAN_GO_BACK:-0}" = "1" ] && [ "${IN_GO_BACK:-0}" = "0" ]; then
     reserve="$GO_BACK_BUDGET"
   fi
   rem=$(( RUN_DEADLINE_SECONDS - (SECONDS - RUN_START_SECONDS) - reserve - KILL_GRACE ))
+  if [ -n "${GROUP_END:-}" ] && [ $(( GROUP_END - SECONDS )) -lt "$rem" ]; then rem=$(( GROUP_END - SECONDS )); fi
   if [ "$rem" -lt 1 ]; then return 1; fi
   if [ "$want" -gt "$rem" ]; then echo "$rem"; else echo "$want"; fi
 }
@@ -193,6 +201,7 @@ run_bounded() {
   fi
 }
 require_pos_int RUN_DEADLINE_SECONDS "$RUN_DEADLINE_SECONDS"
+require_pos_int GROUP_TIMEOUT "$GROUP_TIMEOUT"
 
 # Test kill hooks are forbidden in the production deployment or state directories.
 # Resolve both raw and physical paths (symlinks, relative paths, ..) before checking.
@@ -272,7 +281,7 @@ single_running_cid() {
 # Check EVERY container ID of both pool cells is explicitly stopped (Running=false and
 # Status in exited/created/dead). Sets STOP_CHECK_SVC / STOP_CHECK_REASON on failure.
 inspect_pool_stopped() {
-  local svc cid_out cid info st running
+  local svc cid_out cid info st running GROUP_END=$((SECONDS + GROUP_TIMEOUT))
   STOP_CHECK_SVC="" STOP_CHECK_REASON=""
   for svc in "$CELL1" "$CELL2"; do
     cid_out="$(service_cids all "$svc")" || { STOP_CHECK_SVC="$svc"; STOP_CHECK_REASON="query"; return 1; }
@@ -309,7 +318,7 @@ check_service_containers_image() {
 }
 
 check_pool_containers_image() {
-  local want_id="$1" require_present="${2:-0}" svc
+  local want_id="$1" require_present="${2:-0}" svc GROUP_END=$((SECONDS + GROUP_TIMEOUT))
   IMG_CHECK_SVC=""
   for svc in "$CELL1" "$CELL2"; do
     if ! check_service_containers_image "$svc" "$want_id" "$require_present"; then
@@ -449,6 +458,7 @@ report_final_state() {
 
 NEXT_BY_STATE=0 BY_HAND=0 SUMMARY_PRINTED=0 CLOSE_TRIED=0 STOPPED_BY=""
 fail_stop() {
+  GROUP_END=""  # the way back and the report have their own time
   LAST_NEXT_ACTION="$2" STOPPED_BY="$1"
   # The message says what went wrong; once a move has closed the pool, what to do next depends on how
   # far it came. Only these name their own next step.
@@ -466,7 +476,7 @@ fail_stop() {
   exit 1
 }
 
-fail_preflight() { detect_pool_state; fail_stop "$1" "$2"; }
+fail_preflight() { GROUP_END=""; detect_pool_state; fail_stop "$1" "$2"; }
 
 # Nothing that lasts changes until the first new cell starts or a reset_empty begins its database work:
 # until then the old cells, their image and their database are as they were, whichever action the
@@ -1095,7 +1105,7 @@ SQL
 # Fail closed if a foreign session/backup is active OR if the database/network lookup fails.
 # Never triggers go_back (which would restart cells and reopen the pool during a backup).
 refuse_if_foreign_session() {
-  local db_cid="${1:-}" eff_addrs="" rc=0
+  local db_cid="${1:-}" eff_addrs="" rc=0 GROUP_END=$((SECONDS + GROUP_TIMEOUT))
   if [ -z "$db_cid" ]; then
     db_cid="$(single_running_cid "$DB_SVC")" || {
       CAN_GO_BACK=0
@@ -1282,7 +1292,7 @@ dump_database() {
 }
 
 check_space() {
-  local db_bytes bak_bytes=0 need_kib min_kib avail_bak avail_db
+  local db_bytes bak_bytes=0 need_kib min_kib avail_bak avail_db GROUP_END=$((SECONDS + GROUP_TIMEOUT))
   db_bytes="$(run_psql "$1" postgres -t -A <<<"SELECT COALESCE((SELECT pg_database_size('elsa') FROM pg_database WHERE datname = 'elsa'), 0);")" || return 1
   if [ -n "${BACKUP_FILE:-}" ] && [ -f "${BACKUP_FILE:-}" ]; then bak_bytes="$(wc -c < "$BACKUP_FILE" | tr -d ' ')"; fi
   [[ "$db_bytes" =~ ^[0-9]+$ && "$bak_bytes" =~ ^[0-9]+$ ]] || return 1
@@ -1976,7 +1986,7 @@ cells_run_image() { check_pool_containers_image "$1" 1; }
 target_config_ok() { run_bounded "$CMD_TIMEOUT" env "TAMMA_ELSA_${POOL_UPPER}_IMAGE=$START_IMAGE" "${DC[@]}" config -q >/dev/null 2>>"$DETAIL_LOG"; }
 
 check_cell_live() {
-  local svc="$1"
+  local svc="$1" GROUP_END=$((SECONDS + GROUP_TIMEOUT))
   single_running_cid "$svc" >/dev/null || return 1
   check_service_containers_image "$svc" "$WANT_IMG_ID" 1 && check_cell_healthy "$svc"
 }
@@ -1984,11 +1994,7 @@ check_cell_live() {
 wait_cell_ready() {
   local svc="$1" deadline=$(( SECONDS + WAIT_TIMEOUT ))
   while [ "$SECONDS" -lt "$deadline" ]; do
-    if single_running_cid "$svc" >/dev/null \
-      && check_service_containers_image "$svc" "$WANT_IMG_ID" 1 \
-      && check_cell_healthy "$svc"; then
-      echo "${svc}: healthy"; return 0
-    fi
+    if check_cell_live "$svc"; then echo "${svc}: healthy"; return 0; fi
     sleep 2
   done
   return 1
@@ -2123,6 +2129,7 @@ else
 fi
 
 if [ -n "$STAGE_DIR" ] && [ -d "$STAGE_DIR" ]; then
+  GROUP_END=$((SECONDS + GROUP_TIMEOUT))
   for sf in docker-compose.cells.yml stuck-runs.sh unexpected-runs.sh paused-runs.sh; do
     if [ -f "${STAGE_DIR}/${sf}" ]; then
       if ! run_bounded "$CMD_TIMEOUT" cp "${STAGE_DIR}/${sf}" "${COMPOSE_DIR}/${sf}.tmp.$$" 2>>"$DETAIL_LOG" \
@@ -2132,6 +2139,7 @@ if [ -n "$STAGE_DIR" ] && [ -d "$STAGE_DIR" ]; then
       fi
     fi
   done
+  GROUP_END=""
 fi
 TARGET_ENGINE=""
 if [ "$ACTION" != "restore" ]; then
