@@ -104,6 +104,7 @@ fi
 #                        "missing" => stderr "Error: No such object" + exit 1)
 #   db-volume           (default: "vol"; empty => the pool has no database volume)
 #   db-table.<db>       (what database <db> answers about its table of runs; default "present"; "fail" => exit 1)
+#   db-exit             (exit code after that answer; default 0)
 #   postgres-db         (POSTGRES_DB of the database container; default "elsa")
 #   pool.<svc>          (CELL_POOL of the cell in the compose file; default: the pool in its name)
 #   database.<pool>     (the database in the cells' connection string; default "elsa")
@@ -169,7 +170,7 @@ if [ "${1:-}" = "exec" ]; then
   v="$(read_state "db-table.$db" "present")"
   if [ "$v" = "fail" ]; then exit 1; fi
   printf '%s\n' "$v"
-  exit 0
+  exit "$(read_state "db-exit" "0")"
 fi
 
 if [ "${1:-}" = "volume" ]; then
@@ -625,6 +626,16 @@ for bad in db-table.elsa=present db-table.elsa=fail db-table.elsa=other db-volum
   [ ! -s "$stub/events" ] || fail "8d ($bad): cells were touched: [$(cat "$stub/events")]"
 done
 
+# An answer counts only if the command that gave it ended well.
+for rc_db in 1 124; do
+  reset_stub
+  printf 'missing' > "$stub/state/cid.desktop-cell-1"
+  printf 'missing' > "$stub/state/cid.desktop-cell-2"
+  printf 'missing' > "$stub/state/db-table.elsa"
+  printf '%s' "$rc_db" > "$stub/state/db-exit"
+  run_roll 1 "$stub/docker-compose.cells.yml" -- desktop-cell-1=desktop desktop-cell-2=desktop
+  [ ! -s "$stub/events" ] || fail "8d: an answer that ended with $rc_db was taken: [$(cat "$stub/events")]"
+done
 # The database that is asked is the one the cells use, also when its container was made with another default one.
 reset_stub
 printf 'missing' > "$stub/state/cid.desktop-cell-1"

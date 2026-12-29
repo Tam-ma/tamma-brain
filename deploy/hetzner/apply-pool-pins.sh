@@ -115,11 +115,12 @@ pool_cell_channels() {
 
 # The database of pool $1 that the cells use ("elsa", by name) answers that it has no table of runs: a new installation, whose databases start first.
 pool_db_is_empty() {
-  local cid
+  local cid table
   cid="$(run_bounded "$PIN_CMD_TIMEOUT" docker ps -q --no-trunc --filter "$PROJECT_LABEL" --filter "label=com.docker.compose.service=elsa-$1-db" --filter "label=com.docker.compose.oneoff=False" </dev/null)" || return 1
   [ -n "$cid" ] || return 1
-  [ "$(run_bounded "$PIN_CMD_TIMEOUT" docker exec -i "$cid" psql -X -q -v ON_ERROR_STOP=1 -t -A -U elsa -d elsa 2>/dev/null \
-    <<<"SELECT CASE WHEN to_regclass('\"Elsa\".\"WorkflowInstances\"') IS NULL THEN 'missing' ELSE 'present' END;")" = "missing" ]
+  table="$(run_bounded "$PIN_CMD_TIMEOUT" docker exec -i "$cid" psql -X -q -v ON_ERROR_STOP=1 -t -A -U elsa -d elsa 2>/dev/null \
+    <<<"SELECT CASE WHEN to_regclass('\"Elsa\".\"WorkflowInstances\"') IS NULL THEN 'missing' ELSE 'present' END;")" || return 1  # whatever it printed before it failed
+  [ "$table" = "missing" ]
 }
 
 # Refuses unless every cell container of $pool has the image that $1 names on this host. Without any, only a

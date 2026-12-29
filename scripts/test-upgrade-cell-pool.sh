@@ -231,7 +231,7 @@ case "${1:-}" in
       if [[ "${!#}" == *":${i%%=*}" ]]; then echo "${i#*=}"; exit 0; fi
     done; exit 1 ;;
   exec)
-    if [[ "$*" == *psql* ]]; then cat >/dev/null; if [ "${PINS_TABLE:-present}" = "fail" ]; then exit 1; fi; echo "${PINS_TABLE:-present}"; exit 0; fi
+    if [[ "$*" == *psql* ]]; then cat >/dev/null; if [ "${PINS_TABLE:-present}" = "fail" ]; then exit 1; fi; echo "${PINS_TABLE:-present}"; exit "${PINS_TABLE_RC:-0}"; fi
     if [ "${PINS_HEALTH_BAD:-0}" = "1" ]; then exit 1; fi
     if [ "${PINS_HEALTH_NO_FLOWS:-0}" = "1" ]; then printf '{"ready":true}\n'; exit 0; fi
     printf '{"ready":true,"flows":{"channel":"%s","seq":1,"checked_at":"2026-01-01T00:00:00Z","last_failure":null}}\n' "${PINS_FLOW_CHANNEL:-production}" ;;
@@ -337,6 +337,9 @@ done
 # Only one that answers that it has no table of runs is new. Any other answer, or none, is not.
 for t in present fail other; do
   run_pins 3 "a database without cells, table: $t" "$stub/pins/none.env" PINS_VOLUMES="elsa-saas-pg" PINS_CELLS="elsa-saas-db=sha256:db" PINS_TABLE="$t"
+done
+for t in 1 124; do
+  run_pins 3 "an empty database whose answer ended with $t" "$stub/pins/none.env" PINS_VOLUMES="elsa-saas-pg" PINS_CELLS="elsa-saas-db=sha256:db" PINS_TABLE=missing PINS_TABLE_RC="$t"
 done
 run_pins 0 "an empty database without cells" "$stub/pins/none.env" PINS_VOLUMES="elsa-saas-pg" PINS_CELLS="elsa-saas-db=sha256:db" PINS_TABLE=missing
 run_pins 3 "volumes can't be read" "$stub/pins/none.env" PINS_VOLUMES_DOWN=1
