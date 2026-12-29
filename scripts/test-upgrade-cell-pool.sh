@@ -1952,11 +1952,12 @@ LEG
   [ "$rc" -ne 0 ] || fail "B4: should fail half reopen"
   out="$(run_u op-same-reopen upgrade TARGET_IMAGE="ghcr.io/tam-ma/tamma-elsa:sha-next612" RUN_ATTEMPT=2 2>&1)" || fail "B4: attempt 2 from reopening failed: $out"
   grep -q '^POOL_MOVE_DONE action=upgrade pool=desktop tag=sha-next612$' <<<"$out" || fail "B4: missing POOL_MOVE_DONE"
-  # B4b (M10): the same tag names another image by now -> both cells are stopped before any starts,
-  #            and retrying the SAME operation (RUN_ATTEMPT=2) finishes the move!
+  # B4b (M10): the same tag names another image by now and the recorded one is gone -> both cells are
+  #            stopped before any starts, and retrying the SAME operation (RUN_ATTEMPT=2) finishes the move!
   rm -f "$stub/u/tag."* "$stub/u/running_img."* "$stub/u/cell_state."*
   rc=0; run_u op-retag upgrade TARGET_IMAGE="ghcr.io/tam-ma/tamma-elsa:sha-next615" STUB_HALF_REOPEN=1 >/dev/null 2>&1 || rc=$?
   [ "$rc" -ne 0 ] || fail "B4b: should fail half reopen"
+  : > "$stub/u/tag.sha256_stub-sha-next615"
   : > "$stub/u/log"
   rc=0; run_u op-retag upgrade TARGET_IMAGE="ghcr.io/tam-ma/tamma-elsa:sha-next615" RUN_ATTEMPT=2 PULL_TARGET=1 \
     STUB_PULL_REPUBLISH_ID="sha256:published-again" STUB_HALF_REOPEN=1 >/dev/null 2>&1 || rc=$?
@@ -2383,14 +2384,15 @@ PY
   done
 
   # P2: Reopening shortcut must pull/resolve target under lock first and decide on immutable image ID.
-  #     If pull republishes the same tag from A to B while PHASE=reopening, BOTH cells must be stopped before B starts!
+  #     If pull republishes the same tag from A to B while PHASE=reopening and A is gone, BOTH cells must be stopped
+  #     before B starts! (While A is on the host, the saved tag means A: O6.)
   rm -f "$stub/u/tag."* "$stub/u/running_img."* "$stub/u/state/move-desktop.env" "$stub/u/state/done-desktop.env"
   printf 'TAMMA_ELSA_DESKTOP_IMAGE=ghcr.io/tam-ma/tamma-elsa:sha-c9dc5e4\n' > "$stub/u/.env"
   rc=0; run_u op-p2-repub upgrade TARGET_IMAGE="ghcr.io/tam-ma/tamma-elsa:sha-p2tag1" STUB_HALF_REOPEN=1 >/dev/null 2>&1 || rc=$?
   [ "$rc" -ne 0 ] || fail "P2 setup: half reopen should fail"
   grep -q '^PHASE=reopening$' "$stub/u/state/move-desktop.env" || fail "P2 setup: PHASE=reopening not written"
   grep -q '^NEW_IMAGE_ID=sha256:stub-sha-p2tag1$' "$stub/u/state/move-desktop.env" || fail "P2: NEW_IMAGE_ID not stored in move file"
-  : > "$stub/u/log"
+  : > "$stub/u/log"; : > "$stub/u/tag.sha256_stub-sha-p2tag1"
   out_p2="$(run_u op-p2-repub2 upgrade TARGET_IMAGE="ghcr.io/tam-ma/tamma-elsa:sha-p2tag1" \
     PULL_TARGET=1 STUB_PULL_REPUBLISH_ID="sha256:stub-p2-republished-B" 2>&1)" \
     || fail "P2: republished tag during reopening failed: $out_p2"
@@ -4852,6 +4854,36 @@ e["payload"] = base64.urlsafe_b64encode(json.dumps(d).encode()).decode().rstrip(
       if [ "$rc" -eq 0 ] || ! grep -q '^open runs: desktop unknown$' <<<"$out" || ! grep -q "failed (open_runs)" <<<"$out"; then fail "O5 (late=$late): a failed read counted as an answer: $out"; fi
       o_open || fail "O5 (late=$late): the pool is not open: $out"
     done
+  }
+
+  # O6: the tag names another image by now. While the recorded one is on the host, the saved action and tag mean that
+  # one and open the pool, whatever is pulled; without it the new image has to pass the deciding check like any other.
+  o_moved_tag() {
+    local from="$1" tag="$F_NEW" act="${1%%/*}" id key keep out rc
+    if [ "$from" = "upgrade/fix_forward//yes" ]; then tag="ghcr.io/tam-ma/tamma-elsa:sha-e290002"; fi
+    key="$(tr '/:@' '___' <<<"$tag")"
+    o_arrive "$from"; keep="$(o_kept)"; id="$(sed -n 's/^NEW_IMAGE_ID=//p' <<<"$keep")"
+    cp -pR "$stub/u" "$stub/u.keep"
+    o_on_recorded() {
+      o_open || { fail "O6 ($from, $1): the pool is not open: $2"; return 0; }
+      if [ "$(cat "$stub/u/running_img.desktop-cell-"[12] | sort -u)" != "$id" ] || { [ -f "$stub/u/tag.$key" ] && [ "$(cat "$stub/u/tag.$key")" != "$id" ]; }; then
+        fail "O6 ($from, $1): the cells or the tag do not have the recorded image"
+      fi
+    }
+    out="$(o_u op-o-tag "$act" TARGET_IMAGE="$tag" PULL_TARGET=1 STUB_PULL_REPUBLISH_ID=sha256:stub-moved STUB_OPEN_RUNS=some STUB_OPEN_RUNS_LATE=1 2>&1)" || true
+    if ! o_open; then out="$(o_step "$out" PULL_TARGET=1 STUB_PULL_REPUBLISH_ID=sha256:stub-moved STUB_OPEN_RUNS=some)" || true; fi
+    o_on_recorded "same tag" "$out"
+    # Moved already, and another image was refused in between.
+    rm -rf "$stub/u"; cp -pR "$stub/u.keep" "$stub/u"; echo "sha256:stub-moved" > "$stub/u/tag.$key"
+    rc=0; out="$(o_u op-o-late upgrade TARGET_IMAGE="$O_NEXT" PULL_TARGET=1 STUB_OPEN_RUNS=some STUB_OPEN_RUNS_LATE=1 2>&1)" || rc=$?
+    if [ "$rc" -eq 0 ] || ! grep -q "failed (open_runs)" <<<"$out"; then fail "O6 ($from): a run seen after closing did not stop the other image: $out"; fi
+    out="$(o_step "$out" PULL_TARGET=1 STUB_PULL_REPUBLISH_ID=sha256:stub-moved STUB_OPEN_RUNS=some)" || true
+    o_on_recorded "printed step" "$out"
+    if [ "$act" = "upgrade" ]; then
+      rm -rf "$stub/u"; cp -pR "$stub/u.keep" "$stub/u"; : > "$stub/u/tag.$(tr ':' '_' <<<"$id")"
+      rc=0; out="$(o_u op-o-gone upgrade TARGET_IMAGE="$tag" PULL_TARGET=1 STUB_PULL_REPUBLISH_ID=sha256:stub-moved STUB_OPEN_RUNS=some STUB_OPEN_RUNS_LATE=1 2>&1)" || rc=$?
+      if [ "$rc" -eq 0 ] || ! grep -q "failed (open_runs)" <<<"$out" || [ "$(o_kept)" != "$keep" ]; then fail "O6 ($from): another image under the same tag passed with an open run: $out"; fi
+    fi
   }
 
   # O7: what was off before the move is not switched on by going back, and what the move switched off is.

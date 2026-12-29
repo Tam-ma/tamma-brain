@@ -517,8 +517,14 @@ try_go_back() {
 
 confirm_pool_stopped() { inspect_pool_stopped; }
 
-# Before the old cells open again: both hold the list the store has now. If the store can't be read
-# at all, the list they had when the pool closed is enough: they would have kept it without this move too.
+# Points the local tag $1 to the recorded image ID $2 (under the deploy lock) if it names another one by now.
+bind_tag() {
+  if [ "$(image_id "$1")" = "$2" ]; then return 0; fi
+  run_bounded --keep-lock "$CMD_TIMEOUT" docker tag "$2" "$1" >>"$DETAIL_LOG" 2>&1 && [ "$(image_id "$1")" = "$2" ]
+}
+
+# Before the old cells open again: both hold the list the store has now. If the store can't be read, the
+# newest list this move has seen is enough: they would have kept it without this move too.
 # FLOW_SEQ in the move file rises with every newer list that is seen, so a later attempt still knows it.
 old_cells_hold_current_list() {
   local deadline=$(( SECONDS + GO_BACK_LIST_WAIT )) f1="" f2="" want="" r1="" r2="" store="" n=""
@@ -588,12 +594,9 @@ go_back() {
     echo "Saved old image is gone from the host; not starting old cells." >&2 || true
     return 1
   fi
-  if [ "$(image_id "$OLD_IMAGE")" != "$OLD_IMAGE_ID" ]; then
-    if ! run_bounded --keep-lock "$CMD_TIMEOUT" docker tag "$OLD_IMAGE_ID" "$OLD_IMAGE" >>"$DETAIL_LOG" 2>&1 \
-      || [ "$(image_id "$OLD_IMAGE")" != "$OLD_IMAGE_ID" ]; then
-      echo "Could not point ${OLD_IMAGE} to the saved old image ID; not starting old cells." >&2 || true
-      return 1
-    fi
+  if ! bind_tag "$OLD_IMAGE" "$OLD_IMAGE_ID"; then
+    echo "Could not point ${OLD_IMAGE} to the saved old image ID; not starting old cells." >&2 || true
+    return 1
   fi
   write_pool_settings "$OLD_IMAGE" "$OLD_RESUME" || return 1
   # The old cells go on writing from here, so this move's backup is out of date: a later
@@ -2180,8 +2183,15 @@ if [ "$ACTION" != "restore" ]; then
     fail_preflight "downgrade_engine_refused" "Refusing ${ACTION} of ${POOL} from engine ${floor_engine} to lower engine ${TARGET_ENGINE} (${TARGET_IMAGE}); move to engine ${floor_engine} or newer."
   fi
 fi
-# Pull under the lock, so that no other deploy inspects what this tag names concurrently.
-if [ "$ACTION" != "restore" ] && [ "${PULL_TARGET:-0}" = "1" ]; then
+# Once the database work is done or reopening has begun, the saved action with the saved tag means the recorded
+# image: it is what opens the pool again, also when the tag names another one by now. While it is on the host,
+# nothing is pulled. Another image needs another tag, and passes the check for open runs like any other.
+# Else pull under the lock, so that no other deploy inspects what this tag names concurrently.
+if [ "$ACTION" != "restore" ] && [ "$FRESH_MOVE" = "0" ] && [ -n "$PHASE" ] && [ "$ACTION" = "$MOVE_ACTION" ] && [ "$TARGET_IMAGE" = "$NEW_IMAGE" ] \
+  && [ -n "$NEW_IMAGE_ID" ] && [ "$(image_id "$NEW_IMAGE_ID")" = "$NEW_IMAGE_ID" ]; then
+  bind_tag "$NEW_IMAGE" "$NEW_IMAGE_ID" \
+    || fail_preflight "preflight_image" "Local tag ${NEW_IMAGE} could not be pointed to the recorded image ID; no cell was touched by this attempt."
+elif [ "$ACTION" != "restore" ] && [ "${PULL_TARGET:-0}" = "1" ]; then
   run_bounded --keep-lock "$PULL_LIMIT" docker pull "$TARGET_IMAGE" >/dev/null 2>>"$DETAIL_LOG" \
     || fail_preflight "pull_image" "Could not pull ${TARGET_IMAGE}; nothing was changed by this attempt."
 elif [ "$ACTION" = "restore" ] && [ "${PULL_TARGET:-0}" = "1" ]; then
@@ -2573,14 +2583,8 @@ fi
 
 # Step 6: set image & switch, start both cells, check health & stuck runs (always, also during reopening).
 t0=$SECONDS
-if [ "$MOVE_ACTION" = "restore" ]; then
-  cur_tag_id="$(image_id "$START_IMAGE")"
-  if [ "$cur_tag_id" != "$OLD_IMAGE_ID" ]; then
-    if ! run_bounded --keep-lock "$CMD_TIMEOUT" docker tag "$OLD_IMAGE_ID" "$START_IMAGE" >>"$DETAIL_LOG" 2>&1 \
-      || [ "$(image_id "$START_IMAGE")" != "$OLD_IMAGE_ID" ]; then
-      fail_stop "start_cells" "Local tag ${START_IMAGE} does not point to recorded immutable image ID."
-    fi
-  fi
+if [ "$MOVE_ACTION" = "restore" ] && ! bind_tag "$START_IMAGE" "$OLD_IMAGE_ID"; then
+  fail_stop "start_cells" "Local tag ${START_IMAGE} does not point to recorded immutable image ID."
 fi
 write_pool_settings "$START_IMAGE" "$NEW_RESUME" 1 || fail_stop "update_env" "Could not write the pool's image and resume switch."
 echo ">>> [${POOL}] Starting ${CELL1} and ${CELL2} together"
