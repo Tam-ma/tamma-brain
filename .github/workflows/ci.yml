@@ -496,7 +496,8 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        part: [part1, part2, part3]
+        # studio: a real Studio through moves that go back; it has no section or refusal in the summary below.
+        part: [part1, part2, part3, studio]
     env:
       # Single place to pin the release/engine-29 commit for the rehearsal.
       ELSA_NEXT_REF: "a9aad36f6abba0a01efd943c667fa50d15798d24"

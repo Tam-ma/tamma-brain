@@ -59,7 +59,8 @@ LAST_SECTION="init"
 REHEARSAL_PART="${REHEARSAL_PART:-all}"
 case "$REHEARSAL_PART" in
   all|part1|part2|part3) ;;
-  *) echo "::error::Invalid REHEARSAL_PART='${REHEARSAL_PART}' (expected all, part1, part2, or part3)" >&2; exit 2 ;;
+  studio) STUDIO_IMAGE="ghcr.io/tam-ma/tamma-studio:main" ;;  # not in "all": it has a machine of its own
+  *) echo "::error::Invalid REHEARSAL_PART='${REHEARSAL_PART}' (expected all, part1, part2, part3, or studio)" >&2; exit 2 ;;
 esac
 REHEARSAL_SUMMARY_DIR="${REHEARSAL_SUMMARY_DIR:-}"
 if [ -n "$REHEARSAL_SUMMARY_DIR" ]; then
@@ -91,8 +92,8 @@ cleanup() {
       fi
     done
   fi
-  dc down -v --remove-orphans >/dev/null 2>&1 || true
-  docker image rm "$NEW2_IMAGE" "$NEW_IMAGE" "$OLD_IMAGE" >/dev/null 2>&1 || true
+  dc --profile studio down -v --remove-orphans >/dev/null 2>&1 || true
+  docker image rm "$NEW2_IMAGE" "$NEW_IMAGE" "$OLD_IMAGE" ${STUDIO_IMAGE:+"$STUDIO_IMAGE"} >/dev/null 2>&1 || true
   rm -rf "$WORK_DIR" "$STORE_DIR"
 }
 trap cleanup EXIT
@@ -365,10 +366,17 @@ docker build -q -t "$OLD_IMAGE" \
   --build-arg "BRAIN_FLOWS_TEST_STORE_KEY=${store_key}" \
   -f "${ELSA_LIVE_DIR}/apps/tamma-elsa/src/Tamma.ElsaServer/Dockerfile" \
   "${ELSA_LIVE_DIR}/apps/tamma-elsa"
+if [ "$REHEARSAL_PART" = "studio" ]; then
+  # The Studio of the released commit, built as its own workflow does, under the name the compose file has for it.
+  # No new cell starts in this part, so the image to move to only has to be another one.
+  docker build -q -t "$STUDIO_IMAGE" -f "${ELSA_LIVE_DIR}/apps/tamma-elsa/src/Tamma.Studio/Dockerfile" "${ELSA_LIVE_DIR}/apps/tamma-elsa/src"
+  printf 'FROM %s\nLABEL rehearsal.step=next\n' "$OLD_IMAGE" | docker build -q -t "$NEW_IMAGE" - >/dev/null
+else
 docker build -q -t "$NEW_IMAGE" \
   --build-arg "BRAIN_FLOWS_TEST_STORE_KEY=${store_key}" \
   -f "${ELSA_NEXT_DIR}/apps/tamma-elsa/src/Tamma.ElsaServer/Dockerfile" \
   "${ELSA_NEXT_DIR}/apps/tamma-elsa"
+fi
 old_img_id="$(docker image inspect --format '{{.Id}}' "$OLD_IMAGE")"
 new_img_id="$(docker image inspect --format '{{.Id}}' "$NEW_IMAGE")"
 [ "$old_img_id" != "$new_img_id" ] || { echo "::error::OLD_IMAGE and NEW_IMAGE must be distinct builds" >&2; exit 1; }
@@ -428,6 +436,7 @@ FLOWS_SAAS_RELAY_KEY_ID=rehearsal-saas
 FLOWS_SAAS_RELAY_KEY=$(openssl rand -base64 32 | tr '/+' '_-' | tr -d =)
 TAMMA_ELSA_DESKTOP_IMAGE=${OLD_IMAGE}
 TAMMA_ELSA_SAAS_IMAGE=${OLD_IMAGE}
+STUDIO_DESKTOP_SERVER_URL=http://desktop-cell-1:8080/elsa/api
 ENV
 chmod 600 "${WORK_DIR}/.env"
 
@@ -583,6 +592,7 @@ echo ">>> [proof] Elsa.KeyValuePairs columns=${kv_cols} flow_index_row=${kv_has}
 [ "$kv_has" = "yes" ] || { echo "::error::flow index row missing in Elsa.KeyValuePairs" >&2; exit 1; }
 section_done "1. booted on main compose, applied new compose: all 4 container IDs unchanged, switch unset"
 
+if [ "$REHEARSAL_PART" != "studio" ]; then
 # 2. Seed Desktop runs (step, question, an interrupted resume, fan-out issue cycle,
 #    nested sub-flow, read-notes, cancel parent/wide, time-limit parity, plus restore set) & SaaS live probe.
 python3 tests/cell-upgrade/driver.py seed       "$GATEWAY_URL" "$KEY_DIR" "$RUNS_JSON"
@@ -623,6 +633,7 @@ SQL
 python3 tests/cell-upgrade/driver.py verify-before-move "$GATEWAY_URL" "$KEY_DIR" "$RUNS_JSON"
 python3 tests/cell-upgrade/driver.py check-saas         "$GATEWAY_URL" "$KEY_DIR" "$RUNS_JSON"
 section_done "2. seeded desktop runs (incl. interrupted resume, fanout cycle, nested sub-flow), verified baseline responses & SaaS probe"
+fi
 
 # Stage a rehearsal copy of the move scripts alongside a rehearsal paused-runs.sh that lists
 # the rehearsal tags (OLD_TAG=27, NEW_TAG=29, NEW2_TAG=29) with no production off-switches.
@@ -1144,6 +1155,77 @@ prepare_move_to_new() {
   check_resume_env "${pool}-cell-1" "true"
   check_resume_env "${pool}-cell-2" "true"
 }
+
+if [ "$REHEARSAL_PART" = "studio" ]; then
+# S. A move that goes back, with a real Studio of this pool: one that ran is stopped and runs again, the command in the
+#    log starts it when the move could not, and one that was off stays off. Each move goes back for the same reason: a
+#    run is open again after the first count (from the report that the script reads in between).
+publish_flow_list 6
+python3 tests/cell-upgrade/driver.py start-waiting "$GATEWAY_URL" "$KEY_DIR"
+studio_run="$(run_rehearsal_psql elsa-desktop-db -t -A -c "SELECT \"Id\" FROM \"Elsa\".\"WorkflowInstances\" WHERE \"Status\" IS DISTINCT FROM 'Finished';")"
+[[ "$studio_run" =~ ^[A-Za-z0-9_-]+$ ]] || { echo "::error::expected exactly one open run" >&2; exit 1; }
+set_studio_run() { run_rehearsal_psql elsa-desktop-db -c "UPDATE \"Elsa\".\"WorkflowInstances\" SET \"Status\" = '$1' WHERE \"Id\" = '${studio_run}';"; }
+late_script="${WORK_DIR}/late-run.sh"
+{
+  echo '#!/usr/bin/env bash'
+  declare -p PROJ WORK_DIR REPO_ROOT studio_run
+  declare -f dc run_rehearsal_psql set_studio_run
+  echo 'set_studio_run Running; exec bash "${WORK_DIR}/stuck-runs.sh" "$@"'
+} > "$late_script"
+STUDIO_OUT=""
+studio_move() {
+  local rc=0
+  set_studio_run Finished
+  STUDIO_OUT="$(run_wrapper "$1" upgrade "$NEW_TAG" 0 TEST_ALLOW_OPEN_RUNS= DRAIN_WAIT=1 STUCK_RUNS_SCRIPT="$late_script" "${@:2}" 2>&1)" || rc=$?
+  if [ "$rc" -eq 0 ] || ! grep -qF "(open_runs)" <<<"$STUDIO_OUT"; then echo "::error::$1: the move did not stop at the open run (rc=${rc})" >&2; exit 1; fi
+  assert_went_back "$1" "$STUDIO_OUT" "$old_img_id"
+}
+# Container, whether it runs, and since when: the same container with a later start was stopped in between.
+studio_state() { docker inspect --format '{{.Id}} {{.State.Running}} {{.State.StartedAt}}' "$(dc --profile studio ps -aq studio-desktop)"; }
+studio_fail() { echo "::error::Studio $1 (before: ${studio_before}; now: $(studio_state))" >&2; exit 1; }
+# It answers with its own settings page, which its start script has filled in.
+assert_studio_answers() {
+  for _ in $(seq 1 20); do
+    if dc --profile studio exec -T studio-desktop wget -qO- http://127.0.0.1/appsettings.json 2>/dev/null | grep -qF 'http://desktop-cell-1:8080/elsa/api'; then return 0; fi
+    sleep 1
+  done
+  studio_fail "does not answer: $1"
+}
+
+dc --profile studio up -d --pull never studio-desktop
+studio_before="$(studio_state)"
+assert_studio_answers "before the first move"
+studio_move "rehearsal-studio-on"
+read -r id_0 _ since_0 <<<"$studio_before"; read -r id_1 on_1 since_1 <<<"$(studio_state)"
+if [ "$id_1" != "$id_0" ] || [ "$on_1" != "true" ] || [ "$since_1" = "$since_0" ]; then studio_fail "was not stopped by the move and started again"; fi
+if grep -q 'title=Studio not started' <<<"$STUDIO_OUT"; then studio_fail "started, but the log says it did not"; fi
+assert_studio_answers "after going back"
+echo ">>> [studio] ran before: stopped by the move, runs again"
+
+# Docker refuses to start it: the pool opens all the same, and the command is taken from the log as it stands. Only the
+# project has another name here than on the host.
+mkdir "${WORK_DIR}/studio-bin"
+printf '#!/usr/bin/env bash\nif [[ " $* " == *" compose "*" start "*studio-* ]]; then exit 1; fi\nexec "%s" "$@"\n' "$REAL_DOCKER" > "${WORK_DIR}/studio-bin/docker"
+chmod +x "${WORK_DIR}/studio-bin/docker"
+studio_before="$(studio_state)"
+studio_move "rehearsal-studio-by-hand" PATH="${WORK_DIR}/studio-bin:${PATH}"
+[[ "$(studio_state)" == *" false "* ]] || studio_fail "should be off"
+by_hand="$(sed -n 's/^::warning title=Studio not started::.*Start it on the host: //p' <<<"$STUDIO_OUT")"
+[ -n "$by_hand" ] || studio_fail "is off, but the log has no command to start it"
+( cd "$WORK_DIR" && COMPOSE_PROJECT_NAME="$PROJ" bash -c "$by_hand" ) || studio_fail "was not started by the command in the log: ${by_hand}"
+[[ "$(studio_state)" == "${studio_before%% *} true "* ]] || studio_fail "does not run after the command in the log: ${by_hand}"
+assert_studio_answers "after the command in the log"
+echo ">>> [studio] not started by the move: started by its command: ${by_hand}"
+
+dc --profile studio stop studio-desktop
+studio_before="$(studio_state)"
+[[ "$studio_before" == *" false "* ]] || studio_fail "should be off"
+studio_move "rehearsal-studio-off"
+[ "$(studio_state)" = "$studio_before" ] || studio_fail "was off, and did not stay as it was"
+echo ">>> [studio] off before: stays off"
+section_done "S. a real Studio through three moves that went back: runs again, started by the printed command, stays off"
+exit 0  # the refusal summary below is for the other parts
+fi
 
 if [ "$REHEARSAL_PART" = "all" ] || [ "$REHEARSAL_PART" = "part1" ]; then
 # 2b. Real-cell pre-move refusal checks (while desktop is open on OLD_TAG=27, no pin):
