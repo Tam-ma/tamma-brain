@@ -1170,6 +1170,7 @@ late_script="${WORK_DIR}/late-run.sh"
   echo '#!/usr/bin/env bash'
   declare -p PROJ WORK_DIR REPO_ROOT studio_run
   declare -f dc run_rehearsal_psql set_studio_run
+  # shellcheck disable=SC2016
   echo 'set_studio_run Running; exec bash "${WORK_DIR}/stuck-runs.sh" "$@"'
 } > "$late_script"
 STUDIO_OUT=""

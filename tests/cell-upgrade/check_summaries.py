@@ -3,10 +3,12 @@
 
   check_summaries.py part <all|part1|part2|part3> <refusals.tsv>   one part's own refusals
   check_summaries.py all <dir>                                     the three downloaded artifacts
-  check_summaries.py self-test                                     the checks themselves
+  check_summaries.py self-test                                     the checks themselves, and that rehearse.sh
+                                                                   and the list of cases below agree
 """
 from __future__ import annotations
 
+import re
 import sys
 import tempfile
 from pathlib import Path
@@ -37,6 +39,7 @@ CASES: dict[str, tuple[str, str, str]] = {
     "5_after_new_runs": ("part2", "restore_no_unfinished_move", "yes"),
     "stopped_cell": ("part3", "preflight_old_image", "yes"),
     "open_desktop": ("part3", "open_runs", "yes"),
+    "open_child": ("part3", "open_runs", "yes"),
     "unexpected_desktop": ("part3", "unexpected_runs", "yes"),
     "unexpected_saas": ("part3", "unexpected_runs", "yes"),
     "prior_engine": ("part3", "downgrade_engine_refused", "yes"),
@@ -92,6 +95,25 @@ def check_all(root: Path) -> list[str]:
     return faults + [f"rehearsal section '{s}' is missing" for s in SECTIONS if s not in sections]
 
 
+# A case name that rehearse.sh puts together, and what it can be.
+BUILT_NAMES = {"$mixed_case": ("4b_cell_2", "4b_cell_1")}
+
+
+def check_producer(script: str) -> list[str]:
+    """The differences between the refusals that rehearse.sh writes down and CASES: name, code and result."""
+    calls = re.findall(r"^\s*(?:\w+=\S+ )*refused (\S+) (\S+)()", script, re.M)
+    calls += re.findall(r"\brecord_refusal (\S+) ([^\s;]+)(?: ([^\s;]+))?", script)
+    found: list[tuple[str, str, str]] = []
+    for name, code, result in (tuple(word.strip('"') for word in call) for call in calls):
+        if name == "$case_id":  # inside the two helpers
+            continue
+        found += [(case, code, result or "yes") for case in BUILT_NAMES.get(name, (name,))]
+    want = [(case, code, result) for case, (_, code, result) in CASES.items()]
+    faults = [f"rehearse.sh writes down {row}, which CASES does not have" for row in found if row not in want]
+    faults += [f"CASES has {row}, which rehearse.sh does not write down" for row in want if row not in found]
+    return faults
+
+
 def self_test() -> list[str]:
     def rows(part: str) -> str:
         return "".join(f"{c}\t{v[1]}\t{v[2]}\n" for c, v in CASES.items() if v[0] == part)
@@ -133,6 +155,11 @@ def self_test() -> list[str]:
     }
     faults = [f"complete summaries were refused: {f}" for f in run()]
     faults += [f"'{name}' was accepted" for name, change in bad.items() if not run(change)]
+    script = Path(__file__).with_name("rehearse.sh").read_text(encoding="utf-8")
+    faults += check_producer(script)
+    new_case = "refused another_case open_runs desktop full op upgrade tag 0\n"
+    if len(check_producer(script + new_case)) != len(check_producer(script)) + 1:
+        faults.append("a new case in rehearse.sh was not noticed")
     return faults
 
 

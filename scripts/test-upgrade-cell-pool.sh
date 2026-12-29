@@ -80,6 +80,9 @@ grep -q '9>&-' deploy/hetzner/unexpected-runs.sh                           || fa
 [ "$(grep -c 'bash stuck-runs\.sh docker-compose\.cells\.yml desktop saas' "$wf")" -eq 1 ] \
   || fail "deploy-hetzner.yml has duplicate stuck-runs.sh block"
 
+# The rehearsal's refusal cases and the list they are checked against agree: seen here, not after the whole rehearsal.
+out="$(python3 -B tests/cell-upgrade/check_summaries.py self-test 2>&1)" || fail "check_summaries.py self-test: $(grep '^::error' <<<"$out")"
+
 # Point 3 structural check: every background launch in roll-cells.sh and upgrade-cell-pool.sh closes FD 9,
 # but a compose command that starts or stops cells keeps the lock for as long as it runs.
 grep -q '2>/dev/null 9>&- &' "$roll"    || fail "roll-cells.sh background docker events missing 9>&-"
