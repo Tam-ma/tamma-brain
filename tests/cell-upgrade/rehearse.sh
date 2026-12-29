@@ -464,15 +464,68 @@ for c in desktop-cell-1 desktop-cell-2 saas-cell-1 saas-cell-2; do
   MAIN_CIDS+=("$cid")
   MAIN_STARTS+=("$(docker inspect --format '{{.State.StartedAt}}' "$cid")")
 done
+store_images() { dc config --format json | jq -r '.services | to_entries[] | select(.key == "redis" or (.key | endswith("-db"))) | .key + " " + .value.image'; }
+db_ids() {
+  local pool
+  for pool in desktop saas; do
+    run_rehearsal_psql "elsa-${pool}-db" -A -t -c "SELECT '${pool}', (SELECT system_identifier FROM pg_control_system()),
+      (SELECT count(*) FROM information_schema.tables WHERE table_schema NOT IN ('pg_catalog', 'information_schema'))" </dev/null || return 1
+  done
+}
+MAIN_STORES="$(store_images)"
+MAIN_DBS="$(db_ids)"
 cp deploy/docker-compose.cells.yml "${WORK_DIR}/docker-compose.cells.yml"
-for c in desktop-cell-1 desktop-cell-2 saas-cell-1 saas-cell-2; do
-  dc up -d -t 60 --wait --wait-timeout 180 "$c" </dev/null >/dev/null
-done
+NEW_STORES="$(store_images)"
+[ -n "$MAIN_STORES" ] && [ -n "$NEW_STORES" ] && [ -n "$MAIN_DBS" ] || { echo "::error::could not read the stores before the first deploy" >&2; exit 1; }
+if [ "$NEW_STORES" = "$MAIN_STORES" ]; then
+  STORES_CHANGE=0
+  for c in desktop-cell-1 desktop-cell-2 saas-cell-1 saas-cell-2; do
+    dc up -d -t 60 --wait --wait-timeout 180 "$c" </dev/null >/dev/null
+  done
+else
+  # This branch names another image of a database or of Redis, so the deploy starts that
+  # store again. A cell ends when its database goes and Docker starts it again: its
+  # container has to stay the same, not its start time. So go through the deploy's own
+  # steps, in its order and with its limits: pull, stores and gateway, then roll-cells.sh.
+  STORES_CHANGE=1
+  echo ">>> [stores] this branch changes: $(diff <(echo "$MAIN_STORES") <(echo "$NEW_STORES") | sed -n 's/^> //p' | tr '\n' ' ')"
+  dc pull -q redis elsa-desktop-db elsa-saas-db </dev/null
+  stores_start=$SECONDS
+  dc up --pull never -d --wait --wait-timeout 60 redis elsa-desktop-db elsa-saas-db gateway </dev/null >/dev/null
+  echo ">>> [stores] stores and gateway healthy after $((SECONDS - stores_start))s"
+  # roll-cells.sh names one compose file; here the project has more.
+  mkdir "${WORK_DIR}/roll-bin"
+  {
+    printf '#!/usr/bin/env bash\nset -euo pipefail\n'
+    printf 'if [ "${1:-}" = compose ] && [ "${2:-}" = -f ]; then shift 3; exec %q compose -p %q -f %q -f %q -f %q "$@"; fi\n' \
+      "$(command -v docker)" "$PROJ" "${WORK_DIR}/docker-compose.cells.yml" \
+      "${REPO_ROOT}/tests/cell-upgrade/compose.yml" "${REPO_ROOT}/tests/cell-contract/flow-store.yml"
+    printf 'exec %q "$@"\n' "$(command -v docker)"
+  } > "${WORK_DIR}/roll-bin/docker"
+  chmod 700 "${WORK_DIR}/roll-bin/docker"
+  roll_rc=0
+  PATH="${WORK_DIR}/roll-bin:$PATH" CELL_FLOWS_ON="desktop saas" CELL_ROLL_BUDGET=900 \
+    bash deploy/hetzner/roll-cells.sh "${WORK_DIR}/docker-compose.cells.yml" --profile shared-stores -- \
+    desktop-cell-1=desktop desktop-cell-2=desktop saas-cell-1=saas saas-cell-2=saas </dev/null || roll_rc=$?
+  for c in desktop-cell-1 desktop-cell-2 saas-cell-1 saas-cell-2; do
+    echo ">>> [stores] ${c}: $(docker inspect --format 'restarts={{.RestartCount}} exit={{.State.ExitCode}} health={{.State.Health.Status}}' "$(dc ps -a -q "$c" | head -n1)")"
+  done
+  [ "$roll_rc" -eq 0 ] || { echo "::error::roll-cells.sh did not get every cell healthy after the stores started again (exit ${roll_rc})" >&2; exit 1; }
+  echo ">>> [stores] every cell healthy after $((SECONDS - stores_start))s"
+  # The same databases on their volumes, not new, empty ones.
+  [ "$(db_ids)" = "$MAIN_DBS" ] || { echo "::error::a database is not the one from before the deploy" >&2; exit 1; }
+  ready=0
+  for _ in $(seq 1 30); do
+    if curl -fsS --max-time 2 "${GATEWAY_URL}/readyz" 2>/dev/null | grep -q '"status":"ready"'; then ready=1; break; fi
+    sleep 2
+  done
+  [ "$ready" -eq 1 ] || { echo "::error::gateway did not become ready after the stores started again" >&2; exit 1; }
+fi
 idx=0
 for c in desktop-cell-1 desktop-cell-2 saas-cell-1 saas-cell-2; do
   cid_after="$(dc ps -q "$c" | head -n1)"
   st_after="$(docker inspect --format '{{.State.StartedAt}}' "$cid_after")"
-  if [ "$cid_after" != "${MAIN_CIDS[$idx]}" ] || [ "$st_after" != "${MAIN_STARTS[$idx]}" ]; then
+  if [ "$cid_after" != "${MAIN_CIDS[$idx]}" ] || { [ "$STORES_CHANGE" -eq 0 ] && [ "$st_after" != "${MAIN_STARTS[$idx]}" ]; }; then
     echo "::error::first normal deploy with new compose file recreated/restarted ${c}!" >&2; exit 1
   fi
   idx=$((idx + 1))
