@@ -2069,6 +2069,12 @@ def cmd_verify_reopened(
         finish_nested_split_work("restore_nested_run", state["restore_nested_run"])
 
 
+def cmd_register_devices(gateway_url: str, key_dir: Path) -> None:
+    """The seats' devices, for a part that does not seed (seed registers them itself)."""
+    for client in build_clients(gateway_url, key_dir).values():
+        client.register_device()
+
+
 def cmd_start_waiting(gateway_url: str, key_dir: Path) -> None:
     """Start one run on desktop that waits for its first step."""
     d = build_clients(gateway_url, key_dir)["desktop"]
@@ -2382,7 +2388,7 @@ def cmd_verify_run_expired(gateway_url: str, key_dir: Path, runs_path: Path, run
 
 def main() -> None:
     if len(sys.argv) < 3:
-        raise SystemExit("usage: driver.py <gen-keys|seed|seed-timer|seed-engine28|verify-before-move|verify-timer|verify-finished-cell|verify-run-expired|verify-engine28-after-restore|verify-engine28-on-old-cell|cancel-wide|start-repeat|verify-repeat|check-saas|check-closed-pool|check-pool-offline|check-pool-open|check-hold-succeeds|verify-reopened|start-waiting|verify-empty|verify-post-empty-survived> ...")
+        raise SystemExit("usage: driver.py <gen-keys|seed|seed-timer|seed-engine28|verify-before-move|verify-timer|verify-finished-cell|verify-run-expired|verify-engine28-after-restore|verify-engine28-on-old-cell|cancel-wide|start-repeat|verify-repeat|check-saas|check-closed-pool|check-pool-offline|check-pool-open|check-hold-succeeds|verify-reopened|register-devices|start-waiting|verify-empty|verify-post-empty-survived> ...")
     cmd = sys.argv[1]
     if cmd == "gen-keys":
         cmd_gen_keys(Path(sys.argv[2]))
@@ -2428,6 +2434,8 @@ def main() -> None:
             sys.argv[5],
             Path(sys.argv[6]) if len(sys.argv) > 6 else None,
         )
+    elif cmd == "register-devices":
+        cmd_register_devices(sys.argv[2], Path(sys.argv[3]))
     elif cmd == "start-waiting":
         cmd_start_waiting(sys.argv[2], Path(sys.argv[3]))
     elif cmd == "verify-empty":

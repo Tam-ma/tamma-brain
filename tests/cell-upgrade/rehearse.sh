@@ -1161,6 +1161,7 @@ if [ "$REHEARSAL_PART" = "studio" ]; then
 #    log starts it when the move could not, and one that was off stays off. Each move goes back for the same reason: a
 #    run is open again after the first count (from the report that the script reads in between).
 publish_flow_list 6
+python3 tests/cell-upgrade/driver.py register-devices "$GATEWAY_URL" "$KEY_DIR"
 python3 tests/cell-upgrade/driver.py start-waiting "$GATEWAY_URL" "$KEY_DIR"
 studio_run="$(run_rehearsal_psql elsa-desktop-db -t -A -c "SELECT \"Id\" FROM \"Elsa\".\"WorkflowInstances\" WHERE \"Status\" IS DISTINCT FROM 'Finished';")"
 [[ "$studio_run" =~ ^[A-Za-z0-9_-]+$ ]] || { echo "::error::expected exactly one open run" >&2; exit 1; }
