@@ -87,20 +87,32 @@ refuse_channel() {
   exit 3
 }
 
-# Prints the image ID of each container (running or not) of this pool's cells.
-pool_image_ids() {
-  local entry cids cid out
+refuse_cells() {
+  echo "::error title=Cell containers refused::Pool ${pool} $1.${UNCHANGED}" >&2
+  exit 3
+}
+
+# Prints "<service> <container id>" for each container (running or not) of this pool's cells.
+pool_containers() {
+  local entry cids cid
   for entry in $CELLS_IN; do
     if [ "${entry#*=}" != "$1" ]; then continue; fi
     cids="$(run_bounded "$PIN_CMD_TIMEOUT" docker ps -aq --no-trunc --filter "$PROJECT_LABEL" --filter "label=com.docker.compose.service=${entry%%=*}" --filter "label=com.docker.compose.oneoff=False" </dev/null)" || return 1
-    for cid in $cids; do
-      if ! run_bounded "$PIN_CMD_TIMEOUT" docker inspect --format '{{.Image}}' "$cid" </dev/null 2>/dev/null; then
-        # Gone meanwhile is no container; anything else is no answer.
-        out="$(run_bounded "$PIN_CMD_TIMEOUT" docker inspect --format '{{.Image}}' "$cid" </dev/null 2>&1 || true)"
-        case "$out" in *"No such object"*|*"No such container"*) ;; *) return 1 ;; esac
-      fi
-    done
+    for cid in $cids; do printf '%s %s\n' "${entry%%=*}" "$cid"; done
   done
+}
+
+# Prints the image ID of each container in this list of pool_containers.
+pool_image_ids() {
+  local service cid out
+  while read -r service cid; do
+    if [ -z "$service" ]; then continue; fi
+    if ! run_bounded "$PIN_CMD_TIMEOUT" docker inspect --format '{{.Image}}' "$cid" </dev/null 2>/dev/null; then
+      # Gone meanwhile is no container; anything else is no answer.
+      out="$(run_bounded "$PIN_CMD_TIMEOUT" docker inspect --format '{{.Image}}' "$cid" </dev/null 2>&1 || true)"
+      case "$out" in *"No such object"*|*"No such container"*) ;; *) return 1 ;; esac
+    fi
+  done <<<"$1"
 }
 
 # Whether a cell of this pool runs; an answer that can't be read counts as yes and is refused by the checks that follow.
@@ -114,17 +126,17 @@ pool_runs() {
   return 1
 }
 
-# Prints the flow channel of each running cell container of this pool: what it reports via /internal/brain/v1/health.
-# A cell that gives no answer (it starts again and again because its database is gone, for example) counts with the
-# channel its container was made with. A container's settings never change, so that is what it runs once it is up again.
-# Without this a deploy could never repair a cell that is down. An answer without a channel is refused as before, and
-# so is one that breaks off twice. Codes 125 to 128 are docker's own: the command never ran, what it prints is no answer.
+# Prints the flow channel of each container in this list of pool_containers: what it reports via /internal/brain/v1/health.
+# A cell that gives no answer (stopped, or starting again because its database is gone) counts with the channel
+# its container was made with. A container's settings never change, so that is what it runs once it is up again.
+# Without this a deploy could never repair a cell that is down. An answer without a channel is refused as before.
+# One that breaks off is asked for once more, and only the second answer counts: a whole one is taken, one that breaks off
+# again is refused, and if there is none then, the container's setting counts as above. With codes 125 to 128 the command usually could not be run and the text is docker's (or
+# timeout's) message, so it isn't taken for an answer. That is no proof: `docker exec` also passes on the command's own code.
 pool_cell_channels() {
-  local entry cids cid body ch env rc
-  for entry in $CELLS_IN; do
-    if [ "${entry#*=}" != "$1" ]; then continue; fi
-    cids="$(run_bounded "$PIN_CMD_TIMEOUT" docker ps -q --no-trunc --filter "$PROJECT_LABEL" --filter "label=com.docker.compose.service=${entry%%=*}" --filter "label=com.docker.compose.oneoff=False" </dev/null)" || return 1
-    for cid in $cids; do
+  local service cid body ch env rc
+  while read -r service cid; do
+    if [ -n "$service" ]; then
       body="$(run_bounded "$PIN_CMD_TIMEOUT" docker exec "$cid" curl --http2-prior-knowledge -sS --max-time 5 http://localhost:8080/internal/brain/v1/health </dev/null 2>/dev/null)" && rc=0 || rc=$?
       if [ "$rc" -ne 0 ] && [ -n "$body" ]; then
         body="$(run_bounded "$PIN_CMD_TIMEOUT" docker exec "$cid" curl --http2-prior-knowledge -sS --max-time 5 http://localhost:8080/internal/brain/v1/health </dev/null 2>/dev/null)" && rc=0 || rc=$?
@@ -135,20 +147,24 @@ pool_cell_channels() {
         env="$(run_bounded "$PIN_CMD_TIMEOUT" docker inspect --format '{{range .Config.Env}}{{println .}}{{end}}' "$cid" </dev/null 2>/dev/null)" || return 1
         ch="$(sed -n 's/^TAMMA_BRAIN_FLOWS_CHANNEL=//p' <<<"$env")"
         case "$ch" in production|staging) ;; *) return 1 ;; esac
-        echo "Cell ${entry%%=*} does not answer; its container is set to flow channel ${ch}." >&2
+        echo "Cell ${service} does not answer; its container is set to flow channel ${ch}." >&2
         printf '%s\n' "$ch"
         continue
       fi
       ch="$(printf '%s' "$body" | run_bounded "$PIN_CMD_TIMEOUT" python3 -c 'import json,sys; d=json.load(sys.stdin); c=(d.get("flows") or {}).get("channel"); assert isinstance(c,str) and c; print(c)' 2>/dev/null)" || return 1
       printf '%s\n' "$ch"
-    done
-  done
+    fi
+  done <<<"$1"
 }
 
-# Refuses unless pool $pool has cell containers and every one has the image that $1 names on this host.
+# Refuses unless pool $pool has cell containers, one of each cell at most, and every one has the image that $1 names on
+# this host. Sets $cells to the list of pool_containers.
 check_pool_image() {
-  local new_img="$1" new_id run_ids
-  run_ids="$(pool_image_ids "$pool")" || refuse_engine "could not be asked which image its cells run"
+  local new_img="$1" new_id run_ids twice
+  cells="$(pool_containers "$pool")" || refuse_engine "could not be asked which image its cells run"
+  twice="$(cut -d' ' -f1 <<<"$cells" | sort | uniq -d)"
+  if [ -n "$twice" ]; then refuse_cells "has more than one container of ${twice//$'\n'/, }, and a deploy looks at only one of them"; fi
+  run_ids="$(pool_image_ids "$cells")" || refuse_engine "could not be asked which image its cells run"
   run_ids="$(sort -u <<<"$run_ids")"
   [ -n "$run_ids" ] || refuse_no_cells "cell container"
   new_id="$(run_bounded "$PIN_CMD_TIMEOUT" docker image inspect --format '{{.Id}}' "$new_img" </dev/null 2>/dev/null || true)"
@@ -165,6 +181,8 @@ fi
 
 SKIP_POOLS=()
 CLEAR_PINS=()
+CHECKED_POOLS=()
+CHECKED_CELLS=()
 
 for pool in desktop saas; do
   POOL_UPPER="$(tr '[:lower:]' '[:upper:]' <<<"$pool")"
@@ -210,14 +228,21 @@ for pool in desktop saas; do
   if [ -n "$old_img" ] && [ "$new_img" != "$old_img" ]; then
     refuse_engine "runs ${old_img##*:}, this deploy has ${new_img##*:}" ", or set TAMMA_ELSA_TAG_${POOL_UPPER} back to ${old_img##*:}"
   fi
+  # One list for all checks of this pool.
   check_pool_image "$new_img"
+  CHECKED_POOLS+=("$pool") CHECKED_CELLS+=("$cells")
   new_ch="$(get_kv "$NEW_ENV" FLOWS_CHANNEL)"; [ -n "$new_ch" ] || new_ch="production"
-  run_chs="$(pool_cell_channels "$pool")" || refuse_channel "could not read the flow channel of its running cells"
+  run_chs="$(pool_cell_channels "$cells")" || refuse_channel "could not read the flow channel of its cells"
   run_chs="$(sort -u <<<"$run_chs")"
-  [ -n "$run_chs" ] || refuse_no_cells "running cell"
-  if [ "$run_chs" != "$new_ch" ]; then
+  if [ -z "$run_chs" ] || [ "$run_chs" != "$new_ch" ]; then
     refuse_channel "runs flow channel '${run_chs//$'\n'/,}', this deploy has '${new_ch}'"
   fi
+done
+# What was checked has to be what is there. A cell that only starts again keeps its container.
+for i in ${CHECKED_POOLS[@]+"${!CHECKED_POOLS[@]}"}; do
+  pool="${CHECKED_POOLS[$i]}"
+  cells="$(pool_containers "$pool")" || refuse_cells "could not be asked for its cell containers once more"
+  if [ "$cells" != "${CHECKED_CELLS[$i]}" ]; then refuse_cells "got other cell containers while it was checked; start the deploy again"; fi
 done
 for f in "${CLEAR_PINS[@]+"${CLEAR_PINS[@]}"}"; do
   rm -f "$f"
