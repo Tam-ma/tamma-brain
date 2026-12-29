@@ -2556,6 +2556,10 @@ print(p.pid)
   if [ "$p7_goback" -le 0 ] || [ "$p7_close" -le "$p7_goback" ] || [ "$p7_total" -le "$p7_close" ] || [ "$p7_total" -gt "$p7_deadline" ] || [ "$p7_deadline" -ge $((job_move_min * 60)) ]; then
     fail "P7/Q8: budget check failed (goback=${p7_goback}s close=${p7_close}s total=${p7_total}s deadline=${p7_deadline}s job=${job_move_min}m)"
   fi
+  # The final report has its own time after the deadline.
+  if [ $((p7_deadline + 400)) -ge $((job_move_min * 60)) ] || ! grep -q "^FINAL_REPORT_BUDGET=\$((10 \* B_CMD))\$" "$upgrade" || ! grep -q "= $((p7_deadline + 400))s " "$wf"; then
+    fail "P7: the deadline and the final report after it (400s) are not below the job's ${job_move_min}m, or deploy-hetzner.yml does not name their sum"
+  fi
   grep -q "^    # .*= ${p7_total}s " "$wf" || fail "P7: the time budget in deploy-hetzner.yml's comment is not the script's ${p7_total}s"
   : > "$stub/u/log"
   rc=0; out_p7="$(run_u op-p7-deadline upgrade TARGET_IMAGE="ghcr.io/tam-ma/tamma-elsa:sha-p7test" RUN_DEADLINE_SECONDS=120 2>&1)" || rc=$?

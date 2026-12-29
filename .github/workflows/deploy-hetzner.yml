@@ -107,7 +107,8 @@ jobs:
     #   + post-deploy log summaries x4 (180s) + cell-health-wait (95s) + stuck-runs (95s) + unexpected-runs (50s)
     #   = 8032s (~133.9m) + ~11m checkout/SSH/upload/relay margin -> 145m.
     # Whole-pool move/restore/reset_empty: 195m, above RUN_DEADLINE_SECONDS, which upgrade-cell-pool.sh gives no call
-    # more than what is left of. What a fresh upgrade that goes back at the last moment needs at most is added up there,
+    # more than what is left of, except to its final report, which gets up to 400s of its own after it. What a fresh
+    # upgrade that goes back at the last moment needs at most is added up there,
     # with the +10s timeout -k grace of every limited call and one shared limit for calls that belong together:
     #   pre-close 4135s (done file/sessions/stage 300s + pull 910s + image/settings/gateway checks and space 1010s
     #     + flow health/index reads 240s + 4 manifest reads with one shared limit 165s + trial dump 1360s + run checks 150s)
@@ -115,7 +116,8 @@ jobs:
     #     + second stopped/post-stop checks 340s + settings/move writes 80s)
     #   + go-back 2544s (re-stop 130s + checks 300s + up 310s + wait_ready 310s + flow list 230s
     #     + move file/studio 120s + open/live/fallback/report 1144s)
-    #   = 10307s (~171.8m) <= RUN_DEADLINE_SECONDS=11040s (184m) + 11m checkout/SSH/upload margin -> 195m.
+    #   = 10307s (~171.8m) <= RUN_DEADLINE_SECONDS=11040s (184m); with the final report after the deadline at most
+    #   = 11440s (~190.7m), which leaves 4m for checkout/SSH/upload even then -> 195m.
     timeout-minutes: ${{ inputs.pool_upgrade_action != '' && 195 || 145 }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0

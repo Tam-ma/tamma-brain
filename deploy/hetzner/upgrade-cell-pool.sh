@@ -123,13 +123,16 @@ RUN_DEADLINE_SECONDS="${RUN_DEADLINE_SECONDS:-11040}"
 # running into its limit (+10s timeout -k grace). Calls that follow each other for one purpose share one
 # limit (GROUP_TIMEOUT). Counted are the calls that go through run_bounded, not local ones like grep or mv:
 # they and the rounding to whole seconds have what is left below RUN_DEADLINE_SECONDS. Other ways through
-# the script are not added up here; on every way run_bounded gives a call no more than what is left.
+# the script are not added up here; on every way run_bounded gives a call no more than what is left, except
+# to the final report (below).
 # Defaults: B_CMD=40s, B_GROUP=70s, B_MANIFEST=165s (120s budget + 30s per-try + 5s exec margin + 10s grace),
 #   B_STOP=130s, B_UP=310s, B_DUMP=340s, B_PULL=910s,
 #   B_SESSIONS=564s (4 address lookups + 5 tries x 2 psql + 4s), B_DUMP_OP=1360s (dump + sha + verify sha + restore -f /dev/null),
 #   B_UNEXP=70s, FINAL_REPORT_BUDGET=400s (2 pool + 6 cells + 2 move file = 10*B_CMD),
 #   B_LIST=230s, GO_BACK_BUDGET=2544s (42.4m), CLOSE_TO_END_BUDGET=6172s (102.9m),
-#   TOTAL_WORST_CASE_BUDGET=10307s (171.8m) <= RUN_DEADLINE_SECONDS=11040s (184m) < 195m job timeout.
+#   TOTAL_WORST_CASE_BUDGET=10307s (171.8m) <= RUN_DEADLINE_SECONDS=11040s (184m).
+# The final report is the one exception: it always gets its own time, so that a move that ran out of time still says
+# what state it left. At most that is RUN_DEADLINE_SECONDS + FINAL_REPORT_BUDGET = 11440s (190.7m) < 195m job timeout.
 B_CMD=$((CMD_TIMEOUT + KILL_GRACE))
 GROUP_TIMEOUT="${GROUP_TIMEOUT:-60}"
 B_GROUP=$((GROUP_TIMEOUT + KILL_GRACE))
