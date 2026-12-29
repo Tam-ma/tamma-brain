@@ -600,19 +600,25 @@ all_cells_as_before() {
   fi
   echo ">>> [stores ${label}] healthy together for 30s from second $((since - STORES_START)), all with a clean read at second $((SECONDS - STORES_START)) after the stores began to start again"
 }
-# Our own check before a deploy, on the real containers: it must let the deploy through with every cell.
+# Our own check before a deploy, on the real containers: it must let the deploy through with every cell. Without its
+# database a cell starts again and again and answers for a moment each time, so then it is asked up to ten times, must let
+# the deploy through each time, and has to have met a cell without an answer at least once.
 preflight() {
-  local label="$1" out
+  local label="$1" out tries=1
   mkdir -p "${WORK_DIR}/pins-state"
-  cp "${WORK_DIR}/.env" "${WORK_DIR}/env.incoming"
-  out="$(COMPOSE_PROJECT="$PROJ" SAVED_ELSA_TAG_DESKTOP="" SAVED_ELSA_TAG_SAAS="" bash deploy/hetzner/apply-pool-pins.sh \
-    "${WORK_DIR}/.env" "${WORK_DIR}/env.incoming" "${WORK_DIR}/pins-state" "${CELL_ENTRIES[*]}" 2>"${WORK_DIR}/preflight.err")" \
-    || { cat "${WORK_DIR}/preflight.err" >&2; echo "::error::${label}: the check before a deploy refused it" >&2; exit 1; }
-  cat "${WORK_DIR}/preflight.err" >&2
-  if [ "$label" = "back without a database" ] && [ "$(grep -c '^Cell desktop-cell-[12] does not answer; ' "${WORK_DIR}/preflight.err")" -ne 2 ]; then
-    echo "::error::${label}: the check before a deploy did not meet two cells without an answer" >&2; exit 1
-  fi
-  [ "$out" = "${CELL_ENTRIES[*]}" ] || { echo "::error::${label}: the check before a deploy left out a cell" >&2; exit 1; }
+  if [ "$label" = "back without a database" ]; then tries=10; fi
+  while :; do
+    cp "${WORK_DIR}/.env" "${WORK_DIR}/env.incoming"
+    out="$(COMPOSE_PROJECT="$PROJ" SAVED_ELSA_TAG_DESKTOP="" SAVED_ELSA_TAG_SAAS="" bash deploy/hetzner/apply-pool-pins.sh \
+      "${WORK_DIR}/.env" "${WORK_DIR}/env.incoming" "${WORK_DIR}/pins-state" "${CELL_ENTRIES[*]}" 2>"${WORK_DIR}/preflight.err")" \
+      || { cat "${WORK_DIR}/preflight.err" >&2; echo "::error::${label}: the check before a deploy refused it" >&2; exit 1; }
+    cat "${WORK_DIR}/preflight.err" >&2
+    [ "$out" = "${CELL_ENTRIES[*]}" ] || { echo "::error::${label}: the check before a deploy left out a cell" >&2; exit 1; }
+    if [ "$label" != "back without a database" ] || grep -q '^Cell desktop-cell-[12] does not answer; ' "${WORK_DIR}/preflight.err"; then return 0; fi
+    tries=$((tries - 1))
+    if [ "$tries" -eq 0 ]; then echo "::error::${label}: the check before a deploy never met a cell without an answer" >&2; exit 1; fi
+    sleep 2
+  done
 }
 # The case in which the way back is needed: a database that is gone. Ends when both cells of its pool have given up.
 lose_desktop_db() {
@@ -668,7 +674,7 @@ deploy_changed_stores() {
   as_deployed timeout -k 10 600 "${compose[@]}" pull -q redis elsa-desktop-db elsa-saas-db
   stores_before="$(store_containers)" || { echo "::error::${label}: could not read the stores' containers" >&2; exit 1; }
   wanted="$(store_images)"
-  [ -n "$wanted" ] && [ "$(wc -l <<<"$wanted")" -eq 3 ] || { echo "::error::${label}: could not read the stores' images" >&2; exit 1; }
+  if [ -z "$wanted" ] || [ "$(wc -l <<<"$wanted")" -ne 3 ]; then echo "::error::${label}: could not read the stores' images" >&2; exit 1; fi
   STORES_START=$SECONDS
   as_deployed timeout -k 10 600 "${compose[@]}" up --pull never -d --wait --wait-timeout 60 redis elsa-desktop-db elsa-saas-db gateway >/dev/null
   gateway_after="$(dc ps -a -q gateway)"
