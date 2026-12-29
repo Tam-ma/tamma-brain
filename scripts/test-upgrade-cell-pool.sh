@@ -376,6 +376,8 @@ run_pins 3 "both cells are stopped" "$stub/pins/old.env" PINS_CELLS="$same" PINS
 # Another Compose project on this host does not count, and the project can be named.
 run_pins 3 "only cells of another project" "$stub/pins/old.env" PINS_PROJECT=other PINS_CELLS="$same" PINS_IMAGES="$local_imgs"; no_cells desktop any
 run_pins 0 "a project of another name" "$stub/pins/old.env" PINS_PROJECT=other COMPOSE_PROJECT=other PINS_CELLS="$same" PINS_IMAGES="$local_imgs"
+run_pins 0 "a project of another name, named as Compose does" "$stub/pins/old.env" PINS_PROJECT=other COMPOSE_PROJECT_NAME=other PINS_CELLS="$same" PINS_IMAGES="$local_imgs"
+run_pins 0 "COMPOSE_PROJECT comes first" "$stub/pins/old.env" PINS_PROJECT=other COMPOSE_PROJECT=other COMPOSE_PROJECT_NAME=third PINS_CELLS="$same" PINS_IMAGES="$local_imgs"
 run_pins 3 "another image in a project of another name" "$stub/pins/old.env" PINS_PROJECT=other COMPOSE_PROJECT=other PINS_CELLS="${same//sha256:c/sha256:x}" PINS_IMAGES="$local_imgs"
 run_pins 3 "tag points to another image" "$stub/pins/old.env" PINS_CELLS="$same" PINS_IMAGES="sha-ccccccc=sha256:new sha-aaaaaaa=sha256:a"
 run_pins 3 "other image, no recorded .env" "$stub/pins/none.env" PINS_CELLS="$same" PINS_IMAGES="sha-ccccccc=sha256:new sha-aaaaaaa=sha256:a"
@@ -394,6 +396,21 @@ printf 'exit 3\n' > "$stub/pins/stage/apply-pool-pins.sh"; echo NEW > "$stub/pin
 rc=0; STAGE_DIR="$stub/pins/stage" STATE_DIR="$stub/pins/state" CELLS=x SAVED_ELSA_TAG_DESKTOP="" SAVED_ELSA_TAG_SAAS="" bash -euo pipefail -c "$apply_block" >/dev/null 2>&1 || rc=$?
 if [ "$rc" -ne 3 ] || [ "$(cat "$stub/pins/deploy/.env")" != "OLD" ]; then fail "a refused deploy replaced .env or went on (rc=$rc)"; fi
 [ "$(ls -A "$stub/pins/deploy")" = ".env" ] || fail "a refused deploy installed files: $(ls -A "$stub/pins/deploy")"
+# The workflow finds the project's name once, for apply-pool-pins.sh and what follows. Without it nothing is changed.
+name_block="$(awk '/^          COMPOSE_PROJECT_NAME="\$\(/{on=1} on{print substr($0, 11)} on && /\.env\.incoming" \/opt\/tamma-brain\/deploy\/\.env$/{exit}' "$wf" | sed "s#/opt/tamma-brain/deploy#$stub/pins/deploy#g")"
+mkdir -p "$stub/pins/name-bin"
+# shellcheck disable=SC2016 # the stand-ins' own text
+printf '#!/usr/bin/env bash\n[ "$*" = "compose -f $STAGE_DIR/docker-compose.cells.yml --env-file $STAGE_DIR/.env.incoming --profile shared-stores config --format json" ] || exit 9\nprintf "%%s" "$NAME_ANSWER"\n[ "$NAME_ANSWER" != "{}" ]\n' > "$stub/pins/name-bin/docker"
+chmod +x "$stub/pins/name-bin/docker"
+# shellcheck disable=SC2016 # the stand-ins' own text
+printf 'echo "asked about ${COMPOSE_PROJECT_NAME:-}"\necho "asked about ${COMPOSE_PROJECT_NAME:-}" >&2; exit 3\n' > "$stub/pins/stage/apply-pool-pins.sh"
+for answer in '{"name":"other"}|3|asked about other' '{}|1|::error title=Compose project::' 'nothing|1|::error title=Compose project::'; do
+  rest="${answer#*|}"
+  rc=0; out="$(NAME_ANSWER="${answer%%|*}" STAGE_DIR="$stub/pins/stage" STATE_DIR="$stub/pins/state" CELLS=x SAVED_ELSA_TAG_DESKTOP="" SAVED_ELSA_TAG_SAAS="" PATH="$stub/pins/name-bin:$PATH:$stub/pins/bin" \
+    bash -euo pipefail -c "$name_block" 2>&1)" || rc=$?
+  if [ "$rc" -ne "${rest%%|*}" ] || ! grep -qF "${rest##*|}" <<<"$out"; then fail "the project's name in the workflow (${answer%%|*}): rc=$rc ($out)"; fi
+  if [ "$(cat "$stub/pins/deploy/.env")" != "OLD" ] || [ "$(ls -A "$stub/pins/deploy")" != ".env" ]; then fail "the project's name in the workflow (${answer%%|*}): something was installed"; fi
+done
 # The workflow takes the script's answer in a plain assignment under set -e, before it replaces .env.
 awk '/apply-pool-pins.sh" \\$/{a=NR} /mv "\$\{STAGE_DIR\}\/.env.incoming"/{m=NR} /bash roll-cells.sh/{r=NR} END{exit !(a && m && r && a<m && m<r)}' "$wf" \
   || fail "deploy-hetzner.yml must run apply-pool-pins.sh before it replaces .env and rolls cells"

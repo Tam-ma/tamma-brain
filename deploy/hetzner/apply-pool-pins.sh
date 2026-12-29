@@ -21,8 +21,8 @@
 #    the pool's containers: the new image must be on this host already and be that very image.
 #    A pool without cell containers can't be checked, so it is always refused, a brand-new one, too.
 #    roll-cells.sh asks here, too (--check-image), so this is decided in one place.
-#    Containers are those of this Compose project (COMPOSE_PROJECT, by default the name in
-#    docker-compose.cells.yml).
+#    Containers are those of this Compose project: COMPOSE_PROJECT, or else COMPOSE_PROJECT_NAME (the deploy
+#    finds it once, for all that follows), by default the name in docker-compose.cells.yml.
 # (The TAMMA_BRAIN_CELL_RESUME_UNCLAIMED switch lives in optional ./pool-<pool>.env,
 # which normal deploys never touch.)
 #
@@ -38,7 +38,7 @@ OLD_ENV="$1"
 NEW_ENV="$2"
 STATE_DIR="$3"
 CELLS_IN="$4"
-PROJECT_LABEL="label=com.docker.compose.project=${COMPOSE_PROJECT:-tamma-cells}"
+PROJECT_LABEL="label=com.docker.compose.project=${COMPOSE_PROJECT:-${COMPOSE_PROJECT_NAME:-tamma-cells}}"
 PIN_CMD_TIMEOUT="${PIN_CMD_TIMEOUT:-30}"
 
 run_bounded() {
@@ -163,7 +163,7 @@ check_pool_image() {
   local new_img="$1" new_id run_ids twice
   cells="$(pool_containers "$pool")" || refuse_engine "could not be asked which image its cells run"
   twice="$(cut -d' ' -f1 <<<"$cells" | sort | uniq -d)"
-  if [ -n "$twice" ]; then refuse_cells "has more than one container of ${twice//$'\n'/, }, and a deploy looks at only one of them"; fi
+  if [ -n "$twice" ]; then refuse_cells "has more than one container of ${twice//$'\n'/, }, and which of them counts is unknown"; fi
   run_ids="$(pool_image_ids "$cells")" || refuse_engine "could not be asked which image its cells run"
   run_ids="$(sort -u <<<"$run_ids")"
   [ -n "$run_ids" ] || refuse_no_cells "cell container"

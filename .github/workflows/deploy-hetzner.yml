@@ -101,12 +101,12 @@ jobs:
       packages: read
     runs-on: ubuntu-latest
     # Normal deploy: 120m, above the bounded lock wait (15m = 900s) plus all bounded deploy & check steps:
-    #   lock wait (900s) + cloudflared pull+up (310s+130s=440s) + shared/DB/gw/flow-store pull (610s)
+    #   lock wait (900s) + project name (40s) + cloudflared pull+up (310s+130s=440s) + shared/DB/gw/flow-store pull (610s)
     #   + cells pull (610s) + flow-store up x2 (380s) + build-info inspect x2 (80s) + shared/DB/gw up (610s)
     #   + roll-cells (900s) + gateway remove-orphans up (610s) + flow-store rm x2 (140s) + /readyz (120s)
     #   + collect_cell health/manifest polling for 4 cells (4 x [15 x (5s+30s) + 14 x 2s] = 2212s)
     #   + post-deploy log summaries x4 (180s) + cell-health-wait (95s) + stuck-runs (95s) + unexpected-runs (50s)
-    #   = 8032s (~133.9m) + ~11m checkout/SSH/upload/relay margin -> 145m.
+    #   = 8072s (~134.5m) + ~10m checkout/SSH/upload/relay margin -> 145m.
     # Whole-pool move/restore/reset_empty: 195m, above RUN_DEADLINE_SECONDS, which upgrade-cell-pool.sh gives no call
     # more than what is left of, except to its final report, which gets up to 400s of its own after it. What a fresh
     # upgrade that goes back at the last moment needs at most is added up there,
@@ -658,6 +658,13 @@ jobs:
             exit 75
           fi
 
+          # The Compose project's name, found once: for apply-pool-pins.sh, roll-cells.sh and every docker compose below.
+          COMPOSE_PROJECT_NAME="$(timeout -k 10 30 docker compose -f "${STAGE_DIR}/docker-compose.cells.yml" --env-file "${STAGE_DIR}/.env.incoming" --profile shared-stores config --format json </dev/null 2>/dev/null \
+            | python3 -c 'import json, sys; print(json.load(sys.stdin)["name"])' 2>/dev/null)" || {
+            echo "::error title=Compose project::Could not read the project's name from the compose file of this deploy; no container, setting or pin was changed." >&2
+            exit 1
+          }
+          export COMPOSE_PROJECT_NAME
           # First of all: a deploy that is refused here has installed nothing and left .env as it was.
           CELLS="$(SAVED_ELSA_TAG_DESKTOP="$SAVED_ELSA_TAG_DESKTOP" SAVED_ELSA_TAG_SAAS="$SAVED_ELSA_TAG_SAAS" \
             bash "${STAGE_DIR}/apply-pool-pins.sh" \
