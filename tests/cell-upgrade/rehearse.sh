@@ -74,6 +74,18 @@ section_done() {
   fi
 }
 
+# What Docker says of each cell, and its last lines: a cell that stays unhealthy tells nobody else.
+say_cells() {
+  local cell cid
+  for cell in desktop-cell-1 desktop-cell-2 saas-cell-1 saas-cell-2; do
+    echo "--- ${cell} ---"
+    cid="$(timeout -k 5 20 docker ps -a -q --no-trunc --filter "label=com.docker.compose.project=${PROJ}" \
+      --filter "label=com.docker.compose.service=${cell}" </dev/null 2>/dev/null | head -n1)" || true
+    [ -n "$cid" ] || continue
+    timeout -k 5 20 docker inspect --format '{{.State.Status}} {{if .State.Health}}{{.State.Health.Status}}{{end}} restarts={{.RestartCount}} started={{.State.StartedAt}} ended={{.State.FinishedAt}} exit={{.State.ExitCode}}' "$cid" </dev/null 2>&1 || true
+    timeout -k 5 20 docker logs --timestamps --tail 80 "$cid" </dev/null 2>&1 | cut -c1-400 || true
+  done
+}
 HELD_PGID=""  # process group of the move that kill_pg_at has started and not ended yet
 cleanup() {
   local rc=$?
@@ -84,6 +96,7 @@ cleanup() {
       tail -n 40 "${WORK_DIR}/last-move-output.log" >&2 || true
     fi
     echo "=== REHEARSAL FAILED after section '${LAST_SECTION}' (exit $rc) ===" >&2
+    say_cells >&2
     for dlog in "${STATE_DIR}/detail-desktop.log" "${STATE_DIR}/detail-saas.log"; do
       if [ -f "$dlog" ]; then
         echo "--- tail of $(basename "$dlog") ---" >&2
@@ -722,6 +735,7 @@ deploy_changed_stores() {
   echo ">>> [stores ${label}] the deploy's first wait is over after $((SECONDS - STORES_START))s, $(docker inspect --format 'gateway restarts={{.RestartCount}}' "$gateway_after")"
   as_deployed env CELL_FLOWS_ON="desktop saas" CELL_ROLL_BUDGET=900 \
     bash "${REPO_ROOT}/deploy/hetzner/roll-cells.sh" docker-compose.cells.yml --profile shared-stores -- "${CELL_ENTRIES[@]}" \
+    2>&1 | tee "${WORK_DIR}/roll.log" \
     || { echo "::error::roll-cells.sh did not get every cell healthy after the stores started again: ${label}" >&2; exit 1; }
   as_deployed timeout -k 10 600 "${compose[@]}" up --pull never -d --remove-orphans --wait --wait-timeout 60 gateway >/dev/null
   for _ in $(seq 1 30); do
@@ -730,6 +744,8 @@ deploy_changed_stores() {
   done
   [ "$ready" -eq 1 ] || { echo "::error::gateway did not become ready after the stores started again: ${label}" >&2; exit 1; }
   all_cells_as_before "$label"
+  # Only now: reading the logs takes time that a real deploy doesn't give the cells.
+  if grep -q 'starting it again once' "${WORK_DIR}/roll.log"; then say_cells; fi
   # The same databases on their volumes, not new, empty ones.
   [ "$(db_ids)" = "$MAIN_DBS" ] || { echo "::error::a database is not the one from before the deploy: ${label}" >&2; exit 1; }
   if [ "$REHEARSAL_PART" = "stores" ]; then
