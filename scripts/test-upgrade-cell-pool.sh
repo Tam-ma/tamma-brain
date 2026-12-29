@@ -1118,6 +1118,14 @@ if [ -n "\${STUB_ATOMIC_WRITE_MARKER:-}" ] && [[ "\$*" == *"os.replace(tmp, path
   trap '' TERM
   sleep "\${STUB_ATOMIC_WRITE_SLEEP:-2}" 9>&-
 fi
+# With STUB_STATES every state that is written to the move file is noted there.
+if [ -n "\${STUB_STATES:-}" ] && [[ "\$*" == *"/move-desktop.env OP_ID="* ]]; then
+  data="\${*: -1}" state=""
+  for k in MOVE_ACTION PHASE DB_STATE CELLS_STARTED; do
+    v="\${data#*\$'\n'"\$k"=}"; v="\${v%%\$'\n'*}"; state="\$state/\${v//\'/}"
+  done
+  printf '%s\n' "\${state#/}" >> "\$STUB_STATES"
+fi
 exec "\$REAL_PY" "\$@"
 STUB
 chmod +x "$stub/u/bin/python3"
@@ -4773,8 +4781,12 @@ e["payload"] = base64.urlsafe_b64encode(json.dumps(d).encode()).decode().rstrip(
       restore///no)          run_u op-o upgrade TARGET_IMAGE="$F_NEW" STUB_OLD_IMAGE_LATE_GONE=1; run_u op-o2 restore RESTORE_MOVE_ID=op-o STUB_UNCLEAN=1 ;;
       restore///yes)         o_arrive upgrade///yes; run_u op-o2 restore RESTORE_MOVE_ID=op-o STUB_UNCLEAN=1 ;;
       reset_empty///no)      run_u op-o reset_empty TARGET_IMAGE="$F_NEW" STUB_DUMP_FAILS=1 STUB_GOBACK_UP_FAILS=1 ;;
+      restore//restore/no)   o_arrive restore///no; run_u op-o3 restore RESTORE_MOVE_ID=op-o STUB_DB_CREATE_FAILS=1 ;;
       restore//restore/yes)  o_arrive upgrade///yes; run_u op-o2 restore RESTORE_MOVE_ID=op-o STUB_DB_CREATE_FAILS=1 ;;
       reset_empty//reset_empty/no) run_u op-o reset_empty TARGET_IMAGE="$F_NEW" STUB_DB_CREATE_FAILS=1 ;;
+      reset_empty//reset_empty/yes) o_arrive upgrade///yes; run_u op-o2 reset_empty TARGET_IMAGE="$F_NEW" STUB_DB_CREATE_FAILS=1 ;;
+      restore/db_done//no)   o_arrive restore///no; run_u op-o3 restore RESTORE_MOVE_ID=op-o STUB_FAIL_CELLS_STARTED_WRITE=1 ;;
+      reset_empty/db_done//no) run_u op-o reset_empty TARGET_IMAGE="$F_NEW" STUB_FAIL_CELLS_STARTED_WRITE=1 ;;
       restore/db_done//yes)  o_arrive upgrade///yes; run_u op-o2 restore RESTORE_MOVE_ID=op-o STUB_UNHEALTHY=1 ;;
       reset_empty/db_done//yes) run_u op-o reset_empty TARGET_IMAGE="$F_NEW" STUB_UNHEALTHY=1 ;;
       upgrade/reopening//yes) run_u op-o upgrade TARGET_IMAGE="$F_NEW" STUB_HALF_REOPEN=1 ;;
@@ -4938,8 +4950,12 @@ upgrade///yes                 kept kept  kept open    kept       kept        kep
 restore///no                  back back  back open    back       back        back open
 restore///yes                 kept kept  kept open    kept       kept        kept open
 reset_empty///no              back back  back kept    back       back        back open
+restore//restore/no           kept kept  kept open    open       open        kept kept
 restore//restore/yes          kept kept  kept open    open       open        kept kept
 reset_empty//reset_empty/no   kept kept  kept open    open       open        kept kept
+reset_empty//reset_empty/yes  kept kept  kept open    open       open        kept kept
+restore/db_done//no           kept kept  open open    kept       kept        kept open
+reset_empty/db_done//no       kept kept  kept kept    open       kept        kept open
 restore/db_done//yes          kept kept  kept open    kept       kept        kept open
 reset_empty/db_done//yes      open kept  kept kept    open       kept        kept open
 upgrade/reopening//yes        open kept  kept kept    kept       kept        kept open
@@ -5015,6 +5031,7 @@ TABLE
     for d in $o_dbs; do grep -q "^${a}//${d}" <<<"$o_table" || fail "O8: no line for action=$a with database work=$d"; done
   done
 
+  : > "$stub/o.states"; export STUB_STATES="$stub/o.states"
   o_jobs=()
   o_run() {
     local name="$1"; shift
@@ -5039,7 +5056,12 @@ TABLE
     if [ "$(cat "$stub/$name/failures" 2>/dev/null)" != "0" ]; then grep -v '^O8: ' "$stub/$name.out" >&2 || true; fail "$name failed"; fi
     rm -rf "${stub:?}/$name"
   done
-  echo "PASS group: open runs and the step that opens the pool (O1-O8)"
+  # Whatever state any of these moves has written is one that a stopped move can leave: it needs a line above.
+  while read -r state; do
+    grep -qE "^${state} +(open|back|kept) " <<<"$o_table" || fail "O8: the script wrote the state ${state}, which has no line of its own or counts as never written"
+  done < <(sort -u "$stub/o.states")
+  unset STUB_STATES
+  echo "PASS group: open runs and the step that opens the pool (O1-O9)"
 
   rm -f "$stub/u/state/move-desktop.env" "$stub/u/state/done-desktop.env" "$stub/u/state/pin-desktop.env" "$stub/u/cell_state."* "$stub/u/running_img."*
   printf 'TAMMA_ELSA_DESKTOP_IMAGE=ghcr.io/tam-ma/tamma-elsa:sha-c9dc5e4\n' > "$stub/u/.env"

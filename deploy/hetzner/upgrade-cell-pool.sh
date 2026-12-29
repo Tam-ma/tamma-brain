@@ -872,10 +872,11 @@ load_prior_ids_from_done() {
 # HELD: action, image, image ID, resume switch and phase as the move file has them. Once a move has started
 # cells or done its database work, repeating what the file names is what opens the pool again. So another
 # image is only a candidate until it has passed every check: the file keeps the old lines until right before
-# that image's first cell starts (or, for reset_empty, its database work begins).
+# that image's first cell starts (or, for restore and reset_empty, their database work begins). So unfinished
+# database work always has the action that began it next to it.
 HELD=()
 hold_record() {
-  if [ -n "$PHASE" ] || [ "$CELLS_STARTED" != "no" ]; then HELD=("$MOVE_ACTION" "$NEW_IMAGE" "$NEW_IMAGE_ID" "$NEW_RESUME" "$PHASE"); fi
+  if [ -n "$PHASE" ] || [ -n "$DB_STATE" ] || [ "$CELLS_STARTED" != "no" ]; then HELD=("$MOVE_ACTION" "$NEW_IMAGE" "$NEW_IMAGE_ID" "$NEW_RESUME" "$PHASE"); fi
 }
 
 write_move_file_raw() {
@@ -2284,6 +2285,7 @@ if [ "$FRESH_MOVE" = "0" ]; then
     fi
   elif [ "$ACTION" = "restore" ]; then
     echo ">>> [${POOL}] Restore taking over unfinished ${MOVE_ACTION} (move_id=${MOVE_ID})"
+    if [ -n "$DB_STATE" ]; then hold_record; fi
     MOVE_ACTION="restore"; NEW_IMAGE="$OLD_IMAGE"; NEW_IMAGE_ID="$OLD_IMAGE_ID"; NEW_RESUME="$OLD_RESUME"
   else
     echo ">>> [${POOL}] Taking over unfinished ${MOVE_ACTION} as ${ACTION} (${TARGET_IMAGE##*:}; move_id=${MOVE_ID})"
