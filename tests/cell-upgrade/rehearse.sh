@@ -2337,6 +2337,11 @@ if [ "$rc" -eq 0 ] || ! grep -qF "(open_runs)" <<<"$late_out" \
 fi
 assert_went_back "a run that started between the two counts (NEW->NEW2)" "$late_out" "$new_img_id"
 same_open_runs "$late_ids" || { echo "::error::the refused move changed the open run" >&2; exit 1; }
+#     The same when all that is open is a part of another run.
+run_rehearsal_psql elsa-desktop-db -c "UPDATE \"Elsa\".\"WorkflowInstances\" SET \"ParentWorkflowInstanceId\" = 'rehearsal-parent' WHERE \"Status\" IS DISTINCT FROM 'Finished';"
+refused open_child open_runs desktop full "rehearsal-open-child" upgrade "$NEW2_TAG" 0 TEST_ALLOW_OPEN_RUNS=
+grep -q '^open runs: desktop some$' <<<"$REFUSED_OUT" || { echo "::error::a single open child run was not counted" >&2; exit 1; }
+run_rehearsal_psql elsa-desktop-db -c "UPDATE \"Elsa\".\"WorkflowInstances\" SET \"ParentWorkflowInstanceId\" = NULL WHERE \"ParentWorkflowInstanceId\" = 'rehearsal-parent';"
 section_done "8b. a run that starts between the two counts stops the move, and stays as it is"
 
 python3 tests/cell-upgrade/driver.py verify-empty "$GATEWAY_URL" "$KEY_DIR" "$RUNS_JSON"
