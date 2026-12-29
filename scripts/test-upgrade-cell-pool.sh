@@ -5010,6 +5010,19 @@ TABLE
     if ! o_open; then out="$(o_step "$out" STUB_UNCLEAN=1)" || true; fi
     o_open || fail "O8 ($from, unclean stop): the printed steps did not open the pool: $out"
   }
+  # O8b: a restore was saved, its backup is given up because the old cells are to start again, and they don't start.
+  # A restore has nothing to load any more, so the printed step is another one, and it opens the pool.
+  o_no_backup() {
+    local out runs
+    for runs in some none; do
+      o_arrive restore///no
+      out="$(o_u op-o-pull upgrade TARGET_IMAGE="$F_NEW" PULL_TARGET=1 STUB_REGISTRY_DOWN=1 STUB_GOBACK_UP_FAILS=1 2>&1)" || true
+      if ! grep -q "failed (pull_image)" <<<"$out" || ! grep -q "^BACKUP_FILE=''$" "$stub/u/state/move-desktop.env"; then fail "O8b setup: the backup was not given up: $out"; fi
+      out="$(o_step "$out" STUB_OPEN_RUNS="$runs")" || true
+      o_open || fail "O8b (open runs: $runs): the printed step did not open the pool: $out"
+      [ "$(cat "$stub/u/running_img.desktop-cell-"[12] | sort -u)" = "sha256:stub-sha-7b9904a" ] || fail "O8b (open runs: $runs): the cells do not have the old image"
+    done
+  }
   # O9: two things that stop the same step. The step printed at the second one keeps what the first one needed, and
   # still sends the person to the log first.
   o_two_refusals() {
@@ -5047,7 +5060,7 @@ TABLE
   o_run o2-backup o_sessions upgrade///yes sha-e300001
   o_run o2-forward o_sessions upgrade/reopening//yes sha-e300001
   for from in upgrade/reopening//yes reset_empty/reopening//yes upgrade/fix_forward//yes reset_empty/db_done//yes; do o_run "o6-${from//\//-}" o_moved_tag "$from"; done
-  o_run o9 o_two_refusals
+  o_run o9 o_two_refusals; o_run o8b o_no_backup
   o_run o3 o_missing; o_run o4 o_reset_back; o_run o5 o_failed_read; o_run o7 o_before
   while read -r from cols; do
     # shellcheck disable=SC2086

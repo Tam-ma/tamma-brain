@@ -605,6 +605,8 @@ go_back() {
   # The old cells go on writing from here, so this move's backup is out of date: a later
   # attempt must make its own, and never restore this one.
   old_bak="$BACKUP_FILE"; BACKUP_FILE="" BACKUP_SHA256="" CLOSED_AT="" CELLS_STARTED="no"
+  # A saved restore has nothing to load any more. It named the old image already: an upgrade to that opens the pool.
+  if [ "$MOVE_ACTION" = "restore" ]; then MOVE_ACTION="upgrade"; fi
   write_move_file_raw || return 1
   if [ -n "$old_bak" ]; then rm -f "$old_bak"; fi
   run_bounded --keep-lock "$UP_LIMIT" "${DC[@]}" up --pull never -d --no-recreate --wait --wait-timeout "$WAIT_TIMEOUT" "$CELL1" "$CELL2" </dev/null >>"$DETAIL_LOG" 2>&1 || return 1
