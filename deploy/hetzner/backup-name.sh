@@ -4,15 +4,16 @@
 #   backup-name.sh name <event> <attempt> <taken_at_ms> <run id>   prints the name
 #   backup-name.sh check <name>                     has this the form of a name?
 #   backup-name.sh get <name> <object> <file>       downloads one object
-#   backup-name.sh free <name> <object>...          is none of these objects there yet?
+#   backup-name.sh free <name>                      is nothing there yet?
 #
 # The nightly run's first attempt gets <YYYY-MM-DD>-nightly. Every other run, a
 # re-run of the nightly one too, gets <YYYY-MM-DDTHHMMZ>-<run id>-<attempt>, which
 # no other run can get. Both start with the UTC time the dumps started. A plain
 # <YYYY-MM-DD> is a set from before these names; no run gets it.
 #
-# "get" ends with 3 when the object is clearly not there, and with 1 when there is
-# no clear answer. "get" and "free" need BUCKET, WRANGLER and Cloudflare's credentials.
+# "get" ends with 3 when the object is clearly not there, and with 1 when there is no
+# clear answer. "get" and "free" need BUCKET and Cloudflare's credentials, "get" also
+# WRANGLER.
 set -euo pipefail
 export LC_ALL=C
 
@@ -36,8 +37,27 @@ check() {
     || die "a backup's name is YYYY-MM-DD-nightly, YYYY-MM-DDTHHMMZ-<run id>-<attempt>, or an old YYYY-MM-DD"
 }
 
+# Does Cloudflare's list say that no key begins with this? Only a whole, empty list is
+# a yes. The token and the account go in on standard input, never on the command line.
+# https://developers.cloudflare.com/api/resources/r2/subresources/buckets/subresources/objects/methods/list/
+nothing_at() {
+  local answer code
+  : "${BUCKET:?}" "${CLOUDFLARE_ACCOUNT_ID:?}" "${CLOUDFLARE_API_TOKEN:?}"
+  answer="$(curl -q -s --max-time 60 -K - -G -H 'cf-r2-jurisdiction: eu' --data-urlencode "prefix=$1" \
+    --data per_page=1000 -w '\n%{http_code}' <<EOF
+url = "https://api.cloudflare.com/client/v4/accounts/$CLOUDFLARE_ACCOUNT_ID/r2/buckets/$BUCKET/objects"
+header = "Authorization: Bearer $CLOUDFLARE_API_TOKEN"
+EOF
+)" || { echo "no list of $1" >&2; return 1; }
+  code="${answer##*$'\n'}"
+  if [ "$code" = 200 ] && [ "$(jq '.success == true and .result == [] and .result_info.is_truncated != true' \
+      <<<"${answer%$'\n'*}" 2>/dev/null)" = true ]; then return 0; fi
+  echo "the list of $1 is not clearly empty (HTTP $code)" >&2
+  return 1
+}
+
 get() {
-  local out errors gone='^[^[]*\[ERROR\] The specified key does not exist\.$'
+  local out
   check "$1"
   : "${BUCKET:?}" "${WRANGLER:?}"
   # shellcheck disable=SC2086 # WRANGLER is a command with its arguments
@@ -45,33 +65,17 @@ get() {
     return 0
   fi
   rm -f -- "$3"
-  # wrangler says this for a 404 and for nothing else. The text of another failure
-  # can contain the same words, so they must be all of its only error line.
-  # shellcheck disable=SC2001 # a pattern, not a fixed text
-  errors="$(sed $'s/\x1b\\[[0-9;]*m//g' <<<"$out" | grep -F '[ERROR]' || true)"
-  if [[ "$errors" =~ $gone ]]; then return 3; fi
+  if nothing_at "brain/$1/$2"; then return 3; fi
   tail -n 3 <<<"$out" >&2
   return 1
 }
 
 free() {
-  local name="$1" object rc tmp; shift
-  tmp="$(mktemp -d)"
-  # shellcheck disable=SC2064 # the folder of now
-  trap "rm -rf -- '$tmp'" EXIT
-  for object in "$@"; do
-    rc=0
-    get "$name" "$object" "$tmp/object" || rc=$?
-    case "$rc" in
-      3) ;;
-      0) die "brain/$name/$object is already there; nothing was uploaded. Start a new backup by hand." ;;
-      *) die "brain/$name/$object could not be read; nothing was uploaded. Start a new backup by hand." ;;
-    esac
-  done
+  check "$1"
+  nothing_at "brain/$1/" || die "brain/$1 is not clearly empty; nothing was uploaded. Start a new backup by hand."
 }
 
 case "${1:-}/$#" in
-  name/5 | check/2 | get/4) "$@" ;;
-  free/[3-9]) "$@" ;;
+  name/5 | check/2 | get/4 | free/2) "$@" ;;
   *) die "usage: backup-name.sh name|check|get|free ... (see the top of this file)" ;;
 esac

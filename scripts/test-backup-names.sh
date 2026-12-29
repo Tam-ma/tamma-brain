@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # The names of backup sets: deploy/hetzner/backup-name.sh, and the steps of the
 # workflows that write, read and watch the sets. The steps are cut out of the
-# workflows and run with stand-ins for wrangler, gh and the clock.
+# workflows and run with stand-ins for wrangler, curl, gh and the clock.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 root="$PWD"
@@ -11,22 +11,35 @@ trap 'rm -rf -- "${t:?}"' EXIT
 fail() { echo "FAIL: $1"; [ ! -s "$t/log" ] || sed 's/^/  | /' "$t/log"; exit 1; }
 
 mkdir "$t/bin"
-# A bucket in a folder, with wrangler 4.169.1's own words. For keys that match BROKEN
-# every read fails with the text SAYS.
+# A bucket in a folder. BROKEN: a pattern of keys that can't be downloaded.
 cat > "$t/bin/wrangler" <<'STUB'
 #!/usr/bin/env bash
 set -eu
 echo "$3 ${4#*/}" >> "$CALLS"
-error() { printf '\033[31mX \033[41;31m[\033[41;97mERROR\033[41;31m]\033[0m \033[1m%b\n' "$1" >&2; exit 1; }
 case "$3" in
   put) mkdir -p "$(dirname "$STORE/$4")"; cp "$6" "$STORE/$4" ;;
   get)
     : > "$6" # wrangler makes the file first
     # shellcheck disable=SC2254 # a pattern, by design
-    case "$4" in ${BROKEN:-none}) error "$SAYS" ;; esac
-    [ -e "$STORE/$4" ] || error 'The specified key does not exist.\033[0m'
+    case "$4" in ${BROKEN:-none}) echo "[ERROR] The specified key does not exist." >&2; exit 1 ;; esac
+    [ -e "$STORE/$4" ] || exit 1
     cp "$STORE/$4" "$6" ;;
 esac
+STUB
+# Cloudflare's list of the bucket. LIST: the HTTP code and the body to answer instead.
+cat > "$t/bin/curl" <<'STUB'
+#!/usr/bin/env bash
+set -eu
+config="$(cat)" all=" $* " prefix=""
+while [ $# -gt 0 ]; do case "$1" in --data-urlencode) prefix="${2#prefix=}" ;; esac; shift; done
+echo "list $prefix" >> "$CALLS"
+case "$all" in *a-token*) echo "the token is an argument" >> "$LEAKS" ;; esac
+answer() { printf '%s\n%s' "$2" "$1"; exit "${3:-0}"; }
+[ -z "${LIST:-}" ] || answer "${LIST%% *}" "${LIST#* }" "${LIST_ENDS:-0}"
+case "$config" in *'header = "Authorization: Bearer a-token"'*) ;; *) answer 403 '{"success":false,"result":null}' ;; esac
+case "$config$all" in *"/accounts/an-account/r2/buckets/$BUCKET/objects\""*" cf-r2-jurisdiction: eu "*) ;; *) answer 404 '{"success":false,"result":null}' ;; esac
+cd "$STORE/$BUCKET" 2>/dev/null || cd "$STORE"
+answer 200 "$(find . -type f | sed 's|^\./||' | jq -Rnc --arg p "$prefix" '{success: true, errors: [], result: [inputs | select(startswith($p)) | {key: .}]}')"
 STUB
 # The clock stands at NOW (Unix seconds).
 cat > "$t/bin/date" <<'STUB'
@@ -68,7 +81,8 @@ case "$1 $2" in
   "api "*/attempts/1)
     id="${2%/attempts/1}"
     id="${id##*/}"
-    case " ${NO_ANSWER:-} " in *" $id "*) echo "HTTP 502" >&2; exit 1 ;; esac
+    echo "$id" >> "$ASKED"
+    if [ "$(grep -c . "$ASKED")" -le "${NO_ANSWER:-0}" ]; then echo "HTTP 502" >&2; exit 1; fi
     jq -r --arg id "$id" '.[] | select(.databaseId == ($id | tonumber)) | .first' "$RUNS" ;;
   "issue list") echo "${OPEN:-[]}" ;;
   "issue view") echo ;;
@@ -77,7 +91,8 @@ case "$1 $2" in
 esac
 STUB
 chmod +x "$t/bin/"*
-export PATH="$t/bin:$PATH" STORE="$t/store" CALLS="$t/calls" RUNS="$t/runs" ISSUES="$t/issues"
+export PATH="$t/bin:$PATH" STORE="$t/store" CALLS="$t/calls" RUNS="$t/runs" ISSUES="$t/issues" ASKED="$t/asked" LEAKS="$t/leaks"
+export CLOUDFLARE_API_TOKEN=a-token CLOUDFLARE_ACCOUNT_ID=an-account
 export BUCKET=a-bucket WRANGLER=wrangler RUNNER_TEMP="$t/tmp" GH_REPO=an/example NOW
 export GITHUB_STEP_SUMMARY="$t/summary" GITHUB_ENV="$t/env"
 
@@ -150,17 +165,18 @@ written() { # written <name> <text>
   done
   [ -s "$STORE/$BUCKET/brain/$1/manifest.json" ] || fail "$1 has no manifest"
 }
-refused() { # refused <what> <expected words> <upload arguments>
-  local before what="$1" words="$2"; shift 2
+refused() { # refused <what> <upload arguments>
+  local before what="$1"; shift
   before="$(stored)"; : > "$CALLS"
   if upload "$@"; then fail "$what: not refused"; fi
-  grep -q "^::error::.*$words" "$t/log" || fail "$what: no clear error"
+  grep -q "^::error::.* is not clearly empty" "$t/log" || fail "$what: no clear error"
   if grep -q '^put' "$CALLS"; then fail "$what: something was uploaded"; fi
   [ "$(stored)" = "$before" ] || fail "$what: the bucket changed"
 }
-old_run() { # what a run from before these names does: the plain date, no questions
+old_run() { # old_run <date> <objects>: a run from before these names writes to the plain date, and may be stopped early
+  local f
   mkdir -p "$STORE/$BUCKET/brain/$1"
-  for f in elsa-desktop.pgdump.gz.age elsa-saas.pgdump.gz.age redis.rdb.gz.age manifest.json; do echo old > "$STORE/$BUCKET/brain/$1/$f"; done
+  for f in $2; do echo old > "$STORE/$BUCKET/brain/$1/$f"; done
 }
 NOW=1798511700 # 2026-12-29T02:35:00Z
 clean
@@ -169,7 +185,7 @@ written 2026-12-29-nightly nightly
 : > "$CALLS"
 upload workflow_dispatch 1 $at by-hand 71 || fail "a run by hand failed"
 written 2026-12-29T0230Z-71-1 by-hand
-[[ "$(head -n 1 "$CALLS")" == put* ]] || fail "a name of its own needs no question first"
+[ "$(head -n 1 "$CALLS")" = "list brain/2026-12-29T0230Z-71-1/" ] || fail "a run by hand does not look at its name first"
 [ "$(tail -n 1 "$t/log")" = "::notice::Backup set: 2026-12-29T0230Z-71-1" ] || fail "the run does not end with the name"
 # shellcheck disable=SC2016 # the backquotes are text
 [ "$(tail -n 1 "$t/summary")" = 'Backup set: `2026-12-29T0230Z-71-1`' ] || fail "the summary does not end with the name"
@@ -177,7 +193,7 @@ upload workflow_dispatch 1 $at by-hand-too 72 || fail "a second run by hand in o
 upload workflow_dispatch 2 $at by-hand-again 71 || fail "a repeat of a run by hand in one minute failed"
 upload push 1 $at merge 73 || fail "a run after a merge failed"
 upload schedule 2 $at repeated 70 || fail "a repeat of the nightly run failed"
-old_run 2026-12-29
+old_run 2026-12-29 "elsa-desktop.pgdump.gz.age elsa-saas.pgdump.gz.age redis.rdb.gz.age manifest.json"
 # Each set is as its own run wrote it.
 written 2026-12-29-nightly nightly
 written 2026-12-29T0230Z-71-1 by-hand
@@ -185,28 +201,30 @@ written 2026-12-29T0230Z-72-1 by-hand-too
 written 2026-12-29T0230Z-71-2 by-hand-again
 written 2026-12-29T0230Z-73-1 merge
 written 2026-12-29T0230Z-70-2 repeated
-refused "a second nightly run on one day" "is already there" schedule 1 $((at + 72000000)) again 74
+refused "a second nightly run on one day" schedule 1 $((at + 72000000)) again 74
 
-# Any one object of the nightly name is enough to stop.
-for f in elsa-desktop.pgdump.gz.age elsa-saas.pgdump.gz.age redis.rdb.gz.age manifest.json; do
+# Anything at the name is enough to stop, whatever it is.
+for f in redis.rdb.gz.age manifest.json other; do
   clean
   mkdir -p "$STORE/$BUCKET/brain/2026-12-29-nightly"; echo part > "$STORE/$BUCKET/brain/2026-12-29-nightly/$f"
-  refused "only $f is there" "is already there" schedule 1 $at nightly
+  refused "only $f is there" schedule 1 $at nightly
 done
-# So is an answer that is not clearly "not there", for any one of them.
+# So is every answer that is not a clear, whole, empty list.
 clean
-missing='The specified key does not exist.'
-# shellcheck disable=SC2089 # the text of an answer
-for SAYS in "Failed to fetch /x - 403: Forbidden;" "Failed to fetch /x - 500: Internal Server Error;\n  {\"message\": \"$missing\"}" \
-    "Failed to fetch /x - 500: Internal Server Error;\n  X [ERROR] $missing" "$missing\nX [ERROR] fetch failed" \
-    "fetch failed" "$missing And more." " "; do
-  # shellcheck disable=SC2090
-  export SAYS BROKEN='*'
-  refused "unclear answer '$SAYS'" "could not be read" schedule 1 $at nightly
-  BROKEN='*/redis.rdb.gz.age'
-  refused "unclear answer for one object '$SAYS'" "could not be read" schedule 1 $at nightly
+empty='{"success":true,"result":[],"result_info":{"is_truncated":false}}'
+unclear=("403 $empty" "404 $empty" "500 $empty" "302 $empty" "000 " "200 " "200 not json" "200 $empty $empty"
+  '200 {"success":false,"result":[]}' '200 {"result":[]}' '200 {"success":"true","result":[]}' '200 {"success":true}'
+  '200 {"success":true,"result":null}' '200 {"success":true,"result":{}}' '200 {"success":true,"result":""}'
+  '200 {"success":true,"result":[],"result_info":{"is_truncated":true}}')
+for LIST in "${unclear[@]}"; do
+  export LIST
+  refused "answer '$LIST'" schedule 1 $at nightly
 done
-unset BROKEN
+refused "an unclear answer, by hand" workflow_dispatch 1 $at by-hand
+LIST="200 $empty" LIST_ENDS=28 refused "a list that broke off" schedule 1 $at nightly
+LIST="200 $empty"
+upload schedule 1 $at nightly || fail "a clear answer was refused"
+unset LIST
 
 # --- Reading ----------------------------------------------------------------
 got() { rc=0; "$script" get 2026-12-29-nightly "$1" "$t/got" >"$t/log" 2>&1 || rc=$?; [ "$rc" = "$2" ] || fail "get $1: $rc, expected $2"; }
@@ -216,7 +234,9 @@ got redis.rdb.gz.age 0
 cmp -s "$t/got" "$t/work/out/redis.rdb.gz.age" || fail "get: not the object"
 got other.age 3
 [ ! -e "$t/got" ] || fail "get leaves a file without an object"
-SAYS="fetch failed" BROKEN='*' got redis.rdb.gz.age 1
+LIST="500 " got other.age 1
+# wrangler says "does not exist", the list says otherwise.
+BROKEN='*' got redis.rdb.gz.age 1
 [ ! -e "$t/got" ] || fail "get leaves a file without an answer"
 download() { # download <input>
   rm -rf -- "${t:?}/work/enc"; : > "$GITHUB_ENV"; : > "$CALLS"
@@ -233,7 +253,7 @@ clean
 upload schedule 1 $((at - 86400000)) older || fail "setup"
 upload schedule 1 $at nightly || fail "setup"
 upload workflow_dispatch 1 $((at + 86400000)) by-hand || fail "setup"
-old_run 2026-12-31; echo '{"taken_at_ms": 1798700000000}' > "$sets/2026-12-31/manifest.json"
+old_run 2026-12-31 "elsa-desktop.pgdump.gz.age elsa-saas.pgdump.gz.age redis.rdb.gz.age"; echo '{"taken_at_ms": 1798700000000}' > "$sets/2026-12-31/manifest.json"
 NOW=1798718400 # 2026-12-31T12:00:00Z
 download "" || fail "the newest nightly set was not read"
 took 2026-12-29-nightly "an empty input does not take the newest nightly set"
@@ -246,7 +266,7 @@ for bad in 2026-12-30T0230Z ../2026-12-29 2026-12-30T9930Z-77-1; do
   unread "$bad" "'$bad'"
   [ ! -s "$CALLS" ] || fail "'$bad' reached the bucket"
 done
-for none in 2026-12-27-nightly 2026-12-30T0230Z-78-1 2026-12-29; do unread "$none" "a name without a set"; done
+for none in 2026-12-27-nightly 2026-12-30T0230Z-78-1 2026-12-29; do unread "$none" "a name without a set" "no complete backup"; done
 # A manifest that is there but not good, or no clear answer: never another set, never without it.
 for name in "" 2026-12-29-nightly 2026-12-30T0230Z-77-1; do
   f="$sets/${name:-2026-12-29-nightly}/manifest.json"; cp "$f" "$t/kept"
@@ -254,28 +274,39 @@ for name in "" 2026-12-29-nightly 2026-12-30T0230Z-77-1; do
     echo "$text" > "$f"; unread "$name" "manifest '$text' of '$name'" "the manifest of .* could not be read"
   done
   cp "$t/kept" "$f"
-  SAYS="Failed to fetch /x - 503: Service Unavailable;" BROKEN='*/manifest.json' unread "$name" "unreadable manifest of '$name'"
+  BROKEN='*/manifest.json' unread "$name" "unreadable manifest of '$name'"
 done
-# Before these names: the plain date, and without a manifest only when that is clearly not there.
+# Sets from before these names, of the days before the merge: whole, and read by their date.
 clean
 mkdir -p "$sets"
 upload workflow_dispatch 1 $at by-hand || fail "setup"
 for d in 2026-12-30 2026-12-29; do cp -R "$sets/2026-12-29T0230Z-77-1" "$sets/$d"; done
+rm -r -- "${sets:?}/2026-12-29T0230Z-77-1"
+before="$(stored)"
 download "" || fail "the newest plain date was not read"
 took 2026-12-30 "without nightly names, not the newest plain date"
+# After midnight and the merge, a run from before it is repeated and stopped after its first object ...
+old_run 2026-12-31 elsa-desktop.pgdump.gz.age
+[ "$(stored | grep -v 2026-12-31)" = "$before" ] || fail "a run from before the merge changed an earlier set"
+download "" || fail "no whole set was read beside a part of one"
+took 2026-12-30 "a part of a set was read"
+unread 2026-12-31 "a part of a set, by its date" "no complete backup"
+# ... or stopped over the whole set of another such run: a mixture.
+cp -R "$sets/2026-12-30/." "$sets/2026-12-31"
+old_run 2026-12-31 elsa-desktop.pgdump.gz.age
+unread "" "a mixture" "did not match manifest.json"
+unread 2026-12-31 "a mixture, by its date" "did not match manifest.json"
+rm -r -- "${sets:?}/2026-12-31"
 echo "not json" > "$sets/2026-12-30/manifest.json"
-unread 2026-12-30 "a broken manifest of a plain date"
-unread "" "a broken manifest of the newest plain date"
-SAYS="Failed to fetch /x - 503: Service Unavailable;" BROKEN='*/manifest.json' unread 2026-12-29 "an unreadable manifest of a plain date"
-rm -- "${sets:?}/2026-12-29/manifest.json" "${sets:?}/2026-12-29T0230Z-77-1/manifest.json"
-download 2026-12-29 || fail "a plain date without a manifest was not read"
-took 2026-12-29 "another set than the plain date"
-grep -qx TAKEN_AT_MS=1798502400000 "$GITHUB_ENV" || fail "a plain date without a manifest: not midnight"
-unread 2026-12-29T0230Z-77-1 "a longer name without a manifest" "no complete backup"
-if grep -q midnight "$t/log"; then fail "midnight is only for a plain date"; fi
-mv "$sets/2026-12-29" "$sets/2026-12-29-nightly"
-unread 2026-12-29-nightly "a nightly name without a manifest" "no complete backup"
-if grep -q midnight "$t/log"; then fail "midnight is only for a plain date"; fi
+unread 2026-12-30 "a broken manifest of a plain date" "the manifest of .* could not be read"
+unread "" "a broken manifest of the newest plain date" "the manifest of .* could not be read"
+# Without a manifest there is no set, whatever the name.
+for name in 2026-12-29 2026-12-29-nightly 2026-12-29T0230Z-77-1; do
+  [ -d "$sets/$name" ] || cp -R "$sets/2026-12-29" "$sets/$name"
+  rm -f -- "${sets:?}/$name/manifest.json"
+  unread "$name" "'$name' without a manifest" "no complete backup"
+done
+[ ! -s "$LEAKS" ] || fail "$(head -n 1 "$LEAKS")"
 
 # --- Watching ---------------------------------------------------------------
 NOW=1798528500 # 2026-12-29T07:15:00Z
@@ -292,8 +323,8 @@ watch() {
       '{file: "backup.yml", event: $e, createdAt: $c, status: $s, conclusion: $r, attempt: $a, first: $f, databaseId: $id, url: "run/\($id)"}')"
   done
   # Any run of the restore test counts, also one started by hand.
-  jq -s . > "$RUNS" <<<"$runs"'{"file":"backup-restore-test.yml","event":"workflow_dispatch","createdAt":"2026-12-27T04:00:00Z","status":"completed","conclusion":"'"${RESTORE:-success}"'","attempt":1,"databaseId":99,"url":"run/99"}'
-  : > "$ISSUES"
+  jq -s . > "$RUNS" <<<"$runs"'{"file":"backup-restore-test.yml","event":"workflow_dispatch","createdAt":"'"${RESTORED:-2026-12-27T04:00:00Z}"'","status":"completed","conclusion":"'"${RESTORE:-success}"'","attempt":1,"databaseId":99,"url":"run/99"}'
+  : > "$ISSUES"; : > "$ASKED"
   ended=ok
   OPEN="$open" bash -e "$t/watch.sh" >"$t/log" 2>&1 || ended=failed
   [ "$ended" = "${ENDS:-ok}" ] || fail "the watch ended '$ended' for: $runs"
@@ -317,25 +348,45 @@ watch "$opened" "close" "$night success" "$before"
 watch "" "" "$night failure 2 success" "$before"
 watch "" "" "schedule 2026-12-29T02:30:00Z in_progress - 2 success" "$before"
 watch "" "create" "$night success 2 failure" "$before"
-# A nightly run that waits for a run by hand is late, not missing.
-watch "" "" "schedule 2026-12-29T02:30:00Z queued -" "$before"
-watch "" "create" "schedule 2026-12-28T02:30:00Z queued -" "schedule 2026-12-27T02:30:00Z completed success"
-watch "" "create" "schedule 2026-12-29T02:30:00Z queued -" "schedule 2026-12-28T02:30:00Z completed failure"
-# ... unless an earlier night is missing too.
-watch "" "create" "schedule 2026-12-29T02:30:00Z queued -" "schedule 2026-12-27T02:30:00Z completed success"
-# The first attempt is asked for only as far as needed.
-export NO_ANSWER="3"
-old="schedule 2026-12-27T02:30:00Z completed success 2 failure"
-watch "" "" "$night success" "$before" "$old"
-watch "" "create" "$night failure" "$before" "$old"
-# No answer where it is needed: the watch says so, and still does what it can.
-ENDS=failed watch "" "create" "$night failure" "schedule 2026-12-28T02:30:00Z completed failure" "$old"
-grep -q '^::error::.*could not be read' "$t/log" || fail "a failed lookup is not reported"
-NO_ANSWER="1"
-ENDS=failed watch "" "" "$night success 2 success" "$before"
-grep -q '^::error::.*could not be read' "$t/log" || fail "a failed lookup is not reported"
-RESTORE=failure ENDS=failed watch "" "create" "$night success 2 success" "$before"
-grep -q 'Backup restore test is failing' "$t/log" || fail "a failed lookup stopped the check of the restore test"
+# A nightly run that has not ended is late, not missing, if the night before was good.
+queued="schedule 2026-12-29T02:30:00Z queued -"
+two_before="schedule 2026-12-27T02:30:00Z completed success"
+watch "" "" "$queued" "$before"
+watch "" "" "$queued" "schedule 2026-12-28T05:00:00Z completed success"
+watch "" "create" "$queued" "$two_before"
+watch "" "create" "$queued" "schedule 2026-12-28T02:30:00Z completed failure"
+watch "" "create" "$queued"
+grep -q "None of the last 20 runs has ended" "$t/log" || fail "the issue does not say that no run has ended"
+watch "" "create" "schedule 2026-12-28T23:00:00Z queued -" "$before"
+watch "" "create" "schedule 2026-12-28T05:00:00Z queued -" "$two_before"
+# The night of today is missing, however late the last good one was.
+watch "" "create" "$before"
+watch "" "create" "schedule 2026-12-28T03:16:00Z completed success"
+watch "" "create" "schedule 2026-12-28T05:00:00Z completed success"
+watch "" "create"
+# At 03:00, and up to 06:30, the night of today is not due yet.
+NOW=1798513200; watch "" "" "$before"
+watch "" "create" "schedule 2026-12-28T02:30:00Z completed failure"
+watch "" "create" "$two_before"
+NOW=1798525799; watch "" "" "$before"
+NOW=1798525800; watch "" "create" "$before"
+NOW=1798528500
+# The restore test: 192 hours, to the second.
+RESTORED=2026-12-21T07:15:00Z watch "" "" "$night success"
+RESTORED=2026-12-21T07:14:59Z watch "" "create" "$night success"
+RESTORE=failure watch "" "create" "$night success"
+# The first attempt is asked for only up to the newest run that has ended, three times at most.
+watch "" "" "$night success" "$before 2 failure"
+[ ! -s "$ASKED" ] || fail "an attempt was asked for without need"
+watch "" "" "$night failure 2 success"
+[ "$(grep -c . "$ASKED")" = 1 ] || fail "asked again after an answer"
+NO_ANSWER=2 watch "" "" "$night failure 2 success"
+export NO_ANSWER=99
+ENDS=failed watch "" "create" "$night success 2 success" "$before"
+grep -q 'The result of run/1 could not be read' "$t/log" || fail "the issue does not name the run that could not be read"
+[ "$(grep -c . "$ASKED")" = 3 ] || fail "not asked three times"
+ENDS=failed watch "$opened" "comment" "$two_before 2 success"
+RESTORE=failure ENDS=failed watch "" $'create\ncreate' "$night success 2 success" "$before"
 unset NO_ANSWER
 
 echo "backup names: all checks passed"

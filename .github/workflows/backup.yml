@@ -140,19 +140,14 @@ jobs:
           CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
         run: |
           set -euo pipefail
-          objects=(out/*.age)
           set_name=$(deploy/hetzner/backup-name.sh name "$GITHUB_EVENT_NAME" "$GITHUB_RUN_ATTEMPT" "$TAKEN_AT_MS" "$GITHUB_RUN_ID")
-          # Two nightly runs can start on one UTC day when one is very late. Every
-          # other name holds the run's own number.
-          if [[ "$set_name" == *-nightly ]]; then
-            deploy/hetzner/backup-name.sh free "$set_name" manifest.json "${objects[@]##*/}"
-          fi
+          deploy/hetzner/backup-name.sh free "$set_name"
           {
             echo "### Backups for $set_name (r2://$BUCKET/brain/$set_name/, EU)"
             echo "| object | bytes | sha256 |"
             echo "|---|---|---|"
           } >> "$GITHUB_STEP_SUMMARY"
-          for f in "${objects[@]}"; do
+          for f in out/*.age; do
             name=$(basename "$f"); key="$BUCKET/brain/$set_name/$name"
             $WRANGLER r2 object put "$key" --file "$f" --content-type application/octet-stream \
               --jurisdiction eu --remote </dev/null

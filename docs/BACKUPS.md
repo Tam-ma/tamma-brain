@@ -43,14 +43,21 @@ replay seat erasures made after the backup (step 5 of "Restoring production").
     nightly run). No two runs share such a name.
   - `<YYYY-MM-DD>`: a set from before these names.
 
-  A second nightly run on one UTC day, after a long delay, fails before the upload if
-  anything is at its name, or if it can't tell. Then start a new one by hand.
+  Before the upload, a run asks Cloudflare for the list of its name and goes on only
+  if that is clearly empty. If it fails there, start a new one by hand.
 
-  **Never re-run a backup from before these names** (its set has a plain date): it would
-  write to the plain date again. Start a new one.
-- **`.github/workflows/backup-watch.yml`** opens an issue when the nightly backup
-  failed or is missing. Only the nightly run itself counts, not a run by hand or a
-  re-run, so the issue closes after the next good night.
+- **The change to these names.** A run from before it writes to the plain date of the day
+  it runs. So merge it between 00:00 and 02:00 UTC, as early as possible, with no backup
+  running or waiting, and read right before that no set with that day's plain date exists.
+  If there is one, wait for the next night. Then every plain-date set is from an earlier
+  day, and no older run can reach it.
+
+  **Never repeat a run from before the merge.** Start a new one. If the backup after the
+  merge fails, delete and rename nothing.
+- **`.github/workflows/backup-watch.yml`** opens an issue when the nightly backup failed,
+  or when none has succeeded 4 hours after it was due. One that is still running then is
+  late, not missing, if the night before was good. Only the nightly run itself counts: a
+  backup by hand, after a merge or by a re-run is looked at by whoever starts it.
 - **Keys:** a backup opens with either of two age private keys:
   - the nightly key, GitHub secret `BACKUP_AGE_PRIVATE_KEY` (tamma-brain,
     environment `production`), which the restore test uses;
@@ -65,9 +72,9 @@ replay seat erasures made after the backup (step 5 of "Restoring production").
 - **`.github/workflows/backup-restore-test.yml`** runs weekly (Sunday 04:00 UTC),
   and can also be run by hand with the name of any set as `date`. Without one it
   takes the newest nightly set of the last 4 days, or the newest plain date if there
-  is none. A manifest that can't be read fails the test. It downloads the set, decrypts
-  it, and restores it into throwaway Postgres and Redis containers on the runner,
-  with no network route out. It then checks that:
+  is none. It never takes a set without a manifest, and it fails if a manifest can't
+  be read. It downloads the set, decrypts it, and restores it into throwaway Postgres
+  and Redis containers on the runner, with no network route out. It then checks that:
   - the Elsa tables exist;
   - Redis loaded the RDB;
   - an erased seat stays erased: it seeds two synthetic seats into the restored
@@ -91,6 +98,9 @@ replay seat erasures made after the backup (step 5 of "Restoring production").
   If a dump grows near that, switch to multipart uploads (`rclone` or the S3 API).
 
 ## Backups of a cell move
+
+Before a move, wait until a backup run is green and its named set is shown: neither a
+deploy nor a move waits for the upload.
 
 A whole-pool cell move writes a checked dump of the pool's database to
 `/opt/tamma-brain/upgrade-state/elsa-<pool>-<move id>.pgdump.gz` on the server and
@@ -141,9 +151,8 @@ again.
    `main` in that environment can read it: add a job that decrypts the three files and
    encrypts them again for the recovery key, and go on with its result. Never print
    the key or upload a decrypted file.
-   A backup made before `manifest.json` existed has none: use midnight UTC of its
-   date (`$(( $(date -u -d <date> +%s) * 1000 ))`). That is earlier than the 02:30
-   run, so the replay repeats more erasures, never fewer.
+   The one complete set from before `manifest.json` existed (1 December 2026) can only be
+   restored by hand, with midnight UTC of its date as the time for step 5.
 2. **Stop the writers.** In `/opt/tamma-brain/deploy`, stop the gateway and the
    cells, and leave the databases and Redis running:
    ```sh
