@@ -498,6 +498,8 @@ def catalog_delivers_changes(d: SeatClient, workflow_id: str, label: str) -> boo
 # The gateway keeps the answer to a start this long (IDEMPOTENCY_TTL_MS in tamma-brain-server). Only until then
 # does the same start again give the same run.
 START_ANSWER_KEPT_S = 15 * 60
+# The rehearsal has to send it again within this time, so that a slow machine is never taken for a fault.
+START_REPEAT_WITHIN_S = 14 * 60
 
 
 def start_read_notes(d: SeatClient, label: str, issue: dict[str, Any], request_id: str | None = None) -> dict[str, Any]:
@@ -516,10 +518,11 @@ def start_read_notes(d: SeatClient, label: str, issue: dict[str, Any], request_i
 
 def repeated_start_fault(same_run: bool, delivers_changes: Any, age_s: float) -> str | None:
     """What is wrong with the answer to a start sent again age_s seconds after the first one, or None."""
-    if not same_run and age_s >= START_ANSWER_KEPT_S:
+    if age_s > START_REPEAT_WITHIN_S:
         return (
             f"came {age_s / 60:.1f} min after the first one, but the gateway keeps the answer to a start for "
-            f"{START_ANSWER_KEPT_S // 60} min only: the rehearsal was too slow for this check"
+            f"{START_ANSWER_KEPT_S // 60} min only: the rehearsal was too slow for this check (it allows "
+            f"{START_REPEAT_WITHIN_S // 60} min), which says nothing about the gateway or the cells"
         )
     if not same_run:
         return "returned a different run_id"
@@ -558,6 +561,7 @@ def cmd_verify_repeat(gateway_url: str, key_dir: Path, state_path: Path, name: s
     )
     assert_ok(f"[{name}] read-notes repeated start", st, body)
     age_s = time.time() - rn["started_at"]
+    print(f">>> [{name}] read-notes start sent again after {age_s / 60:.1f} min, limit {START_REPEAT_WITHIN_S // 60} min")
     fault = repeated_start_fault(body.get("run_id") == rn["run_id"], body.get("delivers_changes"), age_s)
     if fault:
         raise RuntimeError(f"[{name}] read-notes repeated start {fault}")
@@ -576,7 +580,7 @@ def cmd_verify_repeat(gateway_url: str, key_dir: Path, state_path: Path, name: s
     assert_ok(f"[{name}] repeated read-notes finish", st, body)
     if body["decision"]["kind"] != "complete":
         raise RuntimeError(f"[{name}] repeated read-notes expected complete, got {err_code(body)}")
-    print(f">>> [{name}] read-notes start sent again after {age_s / 60:.1f} min: same run, delivers_changes=True")
+    print(f">>> [{name}] read-notes start sent again: same run, delivers_changes=True")
 
 
 def cmd_seed(gateway_url: str, key_dir: Path, state_path: Path) -> None:

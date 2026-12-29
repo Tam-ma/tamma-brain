@@ -46,9 +46,11 @@ config = open("crates/tamma-brain-server/src/config.rs", encoding="utf-8").read(
 kept = re.search(r"const IDEMPOTENCY_TTL_MS: u64 = (\d+) \* 60_000;", config)
 assert kept and driver.START_ANSWER_KEPT_S == int(kept.group(1)) * 60
 fault = driver.repeated_start_fault
-assert fault(True, True, 60) is None and fault(True, True, 901) is None
-assert "different run_id" in fault(False, True, 899)
-assert "15 min only" in fault(False, True, 900.4) and "different run_id" not in fault(False, True, 900.4)
+assert fault(True, True, 60) is None and fault(True, True, 840) is None
+assert "different run_id" in fault(False, True, 840)
+for same in (True, False):
+    late = fault(same, True, 840.4)
+    assert "14.0 min after" in late and "too slow" in late and "different run_id" not in late
 assert "delivers_changes" in fault(True, False, 60)
 PY
 
