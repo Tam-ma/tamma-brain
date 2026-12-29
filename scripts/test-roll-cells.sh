@@ -112,6 +112,7 @@ fi
 #   cid.<svc>           (current container id; empty/"missing" => none)
 #   oneoff.<svc>        (id of a one-off container of this service, left over from a `compose run`)
 #   config-fail         ("1" => compose config exits 1)
+#   project             (the project the containers belong to; default: "tamma-cells")
 #   status.<svc>        (default: "running healthy")
 #   started.<svc>       (default: "2026-12-25T20:00:00Z")
 #   image.<svc>         (image id of the container; default "sha256:stub", the id of every image)
@@ -183,7 +184,7 @@ fi
 if [ -f "$STUB_DIR/state/slow" ] && [[ " $* " =~ \ (inspect|ps)\  ]]; then /bin/sleep "$(cat "$STUB_DIR/state/slow")"; fi
 
 if [ "${1:-}" = "ps" ]; then
-  [[ "$*" == *"label=com.docker.compose.project=tamma-cells "* ]] || exit 0
+  [[ "$*" == *"label=com.docker.compose.project=$(read_state project tamma-cells) "* ]] || exit 0
   svc="$*"; svc="${svc#*com.docker.compose.service=}"; svc="${svc%% *}"
   if [ -f "$STUB_DIR/state/fail-once.$svc" ]; then rm -f "$STUB_DIR/state/fail-once.$svc"; exit 1; fi
   if [ "$(read_state "ps-fail.$svc" "0")" = "1" ]; then
@@ -271,7 +272,7 @@ if [ "${1:-}" = "compose" ]; then
   case "$sub" in
     config)
       if [ "$(read_state "config-fail" "0")" = "1" ]; then exit 1; fi
-      printf '{"name":"tamma-cells","services":{'
+      printf '{"name":"%s","services":{' "${COMPOSE_PROJECT_NAME:-tamma-cells}"
       for p in desktop saas; do
         for n in 1 2; do
           printf '"%s-cell-%s":{"image":"%s","environment":{"CELL_POOL":"%s"}},' \
@@ -1162,13 +1163,13 @@ grep -q '^sleep' "$stub/events" || fail "slow Docker: no wait at all"
 settle_case
 CELL_WAIT_TIMEOUT=100 CELL_ROLL_BUDGET=100 run_roll 0 compose.yml -- desktop-cell-1=desktop desktop-cell-2=desktop
 if grep -q '^sleep' "$stub/events"; then fail "no time to spare: waited"; fi
-# The questions between the wait and the first cell have their time set aside, too.
+# The questions between the wait and the first cell, and those after its start, have their time set aside, too.
 settle_case
 printf '0.7' > "$stub/state/slow"
-CELL_WAIT_TIMEOUT=100 CELL_ROLL_BUDGET=130 run_roll 0 compose.yml -- desktop-cell-1=desktop desktop-cell-2=desktop
+CELL_WAIT_TIMEOUT=100 CELL_ROLL_BUDGET=145 run_roll 0 compose.yml -- desktop-cell-1=desktop desktop-cell-2=desktop
 wt_used="$(sed -n 's/^up .* wt=\([0-9]*\) desktop-cell-1$/\1/p' "$stub/events")"
 [ "${wt_used:-0}" -ge 98 ] || fail "slow Docker: the first cell got only ${wt_used:-0}s of 100"
-grep -q '^sleep' "$stub/events" || fail "slow Docker, 30 seconds to spare: no wait at all"
+grep -q '^sleep' "$stub/events" || fail "slow Docker, 45 seconds to spare: no wait at all"
 # One question gets no more than is left: a Docker that hangs costs 3 seconds here, not 20.
 settle_case
 printf 'hang-long' > "$stub/state/inspect-fail.elsa-desktop-db"
@@ -1207,21 +1208,21 @@ roll_clock=""
 printf 'printf 4 > "$STUB_DIR/state/slow"\n' > "$stub/state/on-up.desktop-cell-2"
 t_slow=$SECONDS
 CELL_ROLL_BUDGET=12 run_roll 1 compose.yml -- desktop-cell-1=desktop desktop-cell-2=desktop
-grep -q 'it is not known whether they are' <<<"$OUT" || fail "a slow last look: not said that it isn't known: $OUT"
+grep -qE 'it is not known whether (it is|its cells are) healthy' <<<"$OUT" || fail "a slow last look: not said that it isn't known: $OUT"
 # The two questions before the clock starts and the ones after its end are the test's own margin.
 [ $((SECONDS - t_slow)) -lt 25 ] || fail "a slow last look: went on for $((SECONDS - t_slow))s"
-# A last question that the end of the time cuts off doesn't undo the answer just before it: that cell wasn't healthy.
+# A last question that the end of the time cuts off leaves the cell's health unknown; the answer before it is named as that.
 again_case
 # shellcheck disable=SC2016 # expanded by the stub
 printf 'printf hang > "$STUB_DIR/state/inspect-fail.desktop-cell-1"\n' > "$stub/state/on-sleep"
 CELL_WAIT_TIMEOUT=6 run_roll 1 compose.yml -- desktop-cell-1=desktop desktop-cell-2=desktop
-grep -q 'desktop-cell-1 did not become healthy' <<<"$OUT" || fail "the last question is cut off: the answer before it is lost: $OUT"
+grep -q 'it is not known whether it is healthy. desktop-cell-1 was last seen unhealthy' <<<"$OUT" || fail "the last question is cut off: not said: $OUT"
 # But a Docker that says nothing for the rest of the time leaves the cell's health unknown.
 again_case
 # shellcheck disable=SC2016 # expanded by the stub
 printf 'printf daemon > "$STUB_DIR/state/inspect-fail.desktop-cell-1"\n' > "$stub/state/on-sleep"
 CELL_WAIT_TIMEOUT=60 run_roll 1 compose.yml -- desktop-cell-1=desktop desktop-cell-2=desktop
-grep -q 'it is not known whether they are' <<<"$OUT" || fail "no answer from Docker for most of the time: not said: $OUT"
+grep -q 'it is not known whether it is healthy' <<<"$OUT" || fail "no answer from Docker for most of the time: not said: $OUT"
 # Every cell is healthy, but the time is over with that very answer.
 reset_stub
 { cat "$stub/clock"; cat <<'LATE'
@@ -1231,7 +1232,7 @@ LATE
 } > "$stub/clock-late"
 roll_clock="$stub/clock-late"
 run_roll 1 compose.yml -- desktop-cell-1=desktop
-grep -q 'it is not known whether they are' <<<"$OUT" || fail "healthy only when the time is over: not said: $OUT"
+grep -q 'it is not known whether it is healthy' <<<"$OUT" || fail "healthy only when the time is over: not said: $OUT"
 # The same after a missing cell was started, and when Docker doesn't answer the last look once.
 again_case
 printf 'missing' > "$stub/state/cid.desktop-cell-1"
@@ -1241,6 +1242,163 @@ reset_stub
 # shellcheck disable=SC2016 # expanded by the stub
 printf ': > "$STUB_DIR/state/fail-once.desktop-cell-1"\n' > "$stub/state/on-up.desktop-cell-2"
 run_roll 0 compose.yml -- desktop-cell-1=desktop desktop-cell-2=desktop
+
+# The last look names the cell it is about. What Docker said about another cell, or before it stopped answering, is no
+# answer about this one; and it never sends anyone back to a backup.
+last_look() {
+  if grep -q 'restore' <<<"$OUT"; then fail "last look ($1): names a restore: $OUT"; fi
+  grep -q "$2" <<<"$OUT" || fail "last look ($1): not said: $2: $OUT"
+  if [ -n "${3:-}" ] && grep -q "$3" <<<"$OUT"; then fail "last look ($1): wrong: $3: $OUT"; fi
+}
+again_case
+# shellcheck disable=SC2016 # expanded by the stub
+printf 'printf "running healthy" > "$STUB_DIR/state/status.desktop-cell-1"; printf daemon > "$STUB_DIR/state/inspect-fail.desktop-cell-2"\n' > "$stub/state/on-sleep"
+CELL_WAIT_TIMEOUT=20 run_roll 1 "${desktop[@]}"
+last_look "one cell recovers, no answer about the other" 'over without an answer about desktop-cell-2; it is not known whether it is healthy' 'desktop-cell-1 did not\|desktop-cell-1 was last seen'
+again_case
+# shellcheck disable=SC2016 # expanded by the stub
+printf 'printf daemon > "$STUB_DIR/state/inspect-fail.desktop-cell-1"\n' > "$stub/state/on-sleep"
+CELL_WAIT_TIMEOUT=20 run_roll 1 "${desktop[@]}"
+last_look "no answer any more" 'over without an answer about desktop-cell-1; it is not known whether it is healthy. desktop-cell-1 was last seen unhealthy' 'did not become healthy'
+again_case
+CELL_WAIT_TIMEOUT=20 run_roll 1 "${desktop[@]}"
+last_look "not healthy to the end" 'desktop-cell-1 did not become healthy' 'not known'
+reset_stub
+# shellcheck disable=SC2016 # expanded by the stub
+printf 'printf daemon > "$STUB_DIR/state/inspect-fail.desktop-cell-1"\n' > "$stub/state/on-up.desktop-cell-2"
+roll_clock="$stub/clock"
+CELL_WAIT_TIMEOUT=20 run_roll 1 "${desktop[@]}"
+last_look "never an answer" 'desktop-cell-1: no answer from Docker about it after the rollout of its pool' 'not healthy any more\|last seen'
+# "Not healthy" counts only within the time, too.
+again_case
+{ cat "$stub/clock"; cat <<'LATE'
+set -T
+trap 'if [ "${FUNCNAME[0]:-}" = check_cell_healthy ] && [ "${FUNCNAME[1]:-}" = check_pool_again ]; then SECONDS=$until; fi' RETURN
+LATE
+} > "$stub/clock-late"
+roll_clock="$stub/clock-late"
+run_roll 1 "${desktop[@]}"
+last_look "not healthy, but only when the time is over" 'not known whether it is healthy' 'did not become healthy'
+
+# Before a cell is started once more, Docker has to say that it has no second container. Two, or no answer, end it.
+again_ups() { [ "$(grep -c '^up .* desktop-cell-1$' "$stub/events")" = "$2" ] || fail "before another start ($1): want $2 starts: $(cat "$stub/events")"; }
+for how in "two|printf 'cid-desktop-cell-1-v1\\\\ncid-desktop-cell-1-v2' > \"\$STUB_DIR/state/cid.desktop-cell-1\"|desktop-cell-1 has more than one container" \
+           "silent|printf 1 > \"\$STUB_DIR/state/ps-fail.desktop-cell-1\"|Could not query Docker for desktop-cell-1"; do
+  rest="${how#*|}"
+  # After a start that failed.
+  reset_stub
+  roll_clock="$stub/clock"
+  printf '1' > "$stub/state/up-fail.desktop-cell-1"
+  printf '%b\n' "${rest%|*}" > "$stub/state/on-sleep"
+  CELL_FLOWS_ON=desktop run_roll 1 "${desktop[@]}"
+  again_ups "${how%%|*}" 1
+  grep -q "${rest##*|}; it was not started again" <<<"$OUT" || fail "before another start (${how%%|*}): not said: $OUT"
+  [ "$(grep -c '^sleep' "$stub/events")" -le 2 ] || fail "before another start (${how%%|*}): went on asking: $(cat "$stub/events")"
+  # After the one new start of a cell that doesn't answer.
+  stuck_case
+  roll_clock="$stub/clock"
+  printf '1' > "$stub/state/restart-heals"
+  printf '%b\n' "${rest%|*}" > "$stub/state/on-restart"
+  CELL_STUCK_AFTER=20 run_roll 1 "${desktop[@]}"
+  [ "$(steps | tail -n1)" = 'restart -t 60 cid-desktop-cell-1-v1' ] || fail "before another start, after a restart (${how%%|*}): started: $(steps)"
+done
+# One question without an answer is asked again, and a container that is gone can't get a second one beside it.
+reset_stub
+roll_clock="$stub/clock"
+printf '1' > "$stub/state/up-fail.desktop-cell-1"
+# shellcheck disable=SC2016 # expanded by the stub
+printf '[ "$(grep -c "^sleep" "$STUB_DIR/events")" != 1 ] || : > "$STUB_DIR/state/fail-once.desktop-cell-1"\n' > "$stub/state/on-sleep"
+CELL_FLOWS_ON=desktop run_roll 0 "${desktop[@]}"
+again_ups "no answer once" 2
+[ "$(grep -c '^sleep' "$stub/events")" = 2 ] || fail "before another start: an answer that failed once was not asked for again: $(cat "$stub/events")"
+reset_stub
+roll_clock="$stub/clock"
+printf '1' > "$stub/state/up-fail.desktop-cell-1"
+# shellcheck disable=SC2016 # expanded by the stub
+printf 'printf missing > "$STUB_DIR/state/cid.desktop-cell-1"\n' > "$stub/state/on-sleep"
+CELL_FLOWS_ON=desktop run_roll 0 "${desktop[@]}"
+again_ups "the container is gone" 2
+
+# A command that failed isn't a cell that failed.
+reset_stub
+printf 'always' > "$stub/state/up-fail.desktop-cell-1"
+run_roll 1 "${desktop[@]}"
+grep -q "::Docker Compose's last command for desktop-cell-1 failed (exit code 1), but Docker shows the cell healthy; its rollout is not confirmed" <<<"$OUT" || fail "failed command, healthy cell: not said: $OUT"
+if grep -q 'did not become healthy' <<<"$OUT"; then fail "failed command, healthy cell: called unhealthy: $OUT"; fi
+if grep -q 'desktop-cell-2$' "$stub/events"; then fail "failed command, healthy cell: went on: $(cat "$stub/events")"; fi
+reset_stub
+printf 'running starting' > "$stub/state/status.desktop-cell-1"; printf 'always' > "$stub/state/up-fail.desktop-cell-1"
+run_roll 1 "${desktop[@]}"
+grep -q "::desktop-cell-1 did not become healthy (Docker Compose's last command failed, exit code 1)" <<<"$OUT" || fail "failed command, unhealthy cell: not said: $OUT"
+reset_stub
+printf 'running starting' > "$stub/state/up-after.desktop-cell-1"
+run_roll 1 "${desktop[@]}"
+grep -q '::desktop-cell-1 did not become healthy;' <<<"$OUT" || fail "unhealthy cell after a command that worked: not said: $OUT"
+reset_stub
+printf 'running starting' > "$stub/state/up-after.desktop-cell-1"
+# shellcheck disable=SC2016 # expanded by the stub
+printf '[ ! -s "$STUB_DIR/events" ] || printf "running healthy" > "$STUB_DIR/state/status.desktop-cell-1"\n' > "$stub/state/on-db-inspect"
+run_roll 1 "${desktop[@]}"
+grep -q '::desktop-cell-1 was not healthy when its start had ended, and is now; its rollout is not confirmed' <<<"$OUT" || fail "healthy only at the last question: not said: $OUT"
+
+# The time, with a clock that moves by $read_takes for each question and by $up_takes for each `up` (0: all it may take).
+{ cat "$stub/clock"; cat <<'SIM'
+set -T
+trap 'case "${FUNCNAME[0]:-} ${FUNCNAME[1]:-}" in
+  "run_bounded roll_one_cell") SECONDS=$((SECONDS + (up_takes > 0 ? up_takes : wt))) ;;
+  "pool_keeps_image main") SECONDS=$((SECONDS + (2 * ${#pool_cells[@]} + 1) * read_takes)) ;;
+esac' RETURN
+SIM
+} > "$stub/clock-sim"
+awk '/^  read_count=/ { print "  SECONDS=$((SECONDS + read_takes))"; n++ } { print } END { exit n != 1 }' "$script" > "$stub/deploy/sim.sh" \
+  || fail "the time of the questions is not measured"
+sim() { # <rc> <seconds for a question> <seconds for an up> <arguments>...
+  local rc="$1"; export read_takes="$2" up_takes="$3"; shift 3
+  roll_clock="$stub/clock-sim"
+  script="$stub/deploy/sim.sh" run_roll "$rc" "$@"
+}
+# A cell that needs all of its time is still confirmed within the rollout's: the questions after it have theirs.
+for takes in 1 3 9; do
+  reset_stub; CELL_ROLL_BUDGET=300 CELL_WAIT_TIMEOUT=900 sim 0 "$takes" 0 compose.yml -- desktop-cell-1=desktop
+done
+# With the times of a normal deploy: 4 cells, and what is left when it doesn't fit.
+all_four=(compose.yml -- desktop-cell-1=desktop desktop-cell-2=desktop saas-cell-1=saas saas-cell-2=saas)
+reset_stub; sim 0 9 60 "${all_four[@]}"
+reset_stub; sim 1 9 150 "${all_four[@]}"
+grep -q 'The time of the rollout was over before saas-cell-1 could be checked after its start; it is not known' <<<"$OUT" || fail "too slow for four cells: not said: $OUT"
+[ "$(grep -c '^up ' "$stub/events")" = 3 ] || fail "too slow for four cells: wrong starts: $(cat "$stub/events")"
+# No start without the time for the questions after it, and none is asked for when the time is over.
+reset_stub; CELL_ROLL_BUDGET=130 sim 1 9 60 "${desktop[@]}"
+grep -q 'Overall rollout budget (130s) exhausted before desktop-cell-1; ' <<<"$OUT" || fail "no time for the questions after a start: not said: $OUT"
+[ ! -s "$stub/events" ] || fail "no time for the questions after a start: started all the same: $(cat "$stub/events")"
+reset_stub; CELL_ROLL_BUDGET=12 sim 1 9 60 "${desktop[@]}"
+grep -q 'The time of the rollout is over without an answer about desktop-cell-2 in pool desktop; stopping before touching any cell' <<<"$OUT" || fail "the time is over during the survey: not said: $OUT"
+[ ! -s "$stub/events" ] || fail "the time is over during the survey: a cell was touched: $(cat "$stub/events")"
+# `up` went on beyond the time: nobody knows how the cell is, and Docker isn't blamed.
+reset_stub; CELL_ROLL_BUDGET=100 sim 1 1 130 compose.yml -- desktop-cell-1=desktop
+grep -q 'The time of the rollout was over before desktop-cell-1 could be checked after its start; it is not known whether it is healthy' <<<"$OUT" || fail "the time is over after a start: not said: $OUT"
+
+# A date that the calendar doesn't have isn't a start time: no wait for it.
+for at in 2027-00-10T00:00:00Z 2027-13-01T00:00:00Z 2027-01-00T00:00:00Z 2027-01-32T00:00:00Z 2027-02-29T00:00:00Z 2100-02-29T00:00:00Z \
+          2027-04-31T00:00:00Z 2027-01-01T24:00:00Z 2027-01-01T00:60:00Z 2027-01-01T00:00:60Z 2028-02-29T23:59:59.5Z 2027-08-31T08:09:09Z; do
+  reset_stub
+  printf '%s' "$at" > "$stub/state/started.elsa-desktop-db"
+  # shellcheck disable=SC2016 # expanded by the stub
+  printf 'for c in 1 2; do printf 2101-01-01T00:00:00Z > "$STUB_DIR/state/started.desktop-cell-$c"; done\n' > "$stub/state/on-sleep"
+  run_roll 0 "${desktop[@]}"
+  case "$at" in 2028-*|2027-08-*) waits=1 ;; *) waits=0 ;; esac
+  [ "$(grep -c '^sleep' "$stub/events")" = "$waits" ] || fail "start time $at: want $waits waits: $(cat "$stub/events")"
+done
+
+# One project's name for the roller and for its question to apply-pool-pins.sh, whichever of the two settings names it.
+for setting in COMPOSE_PROJECT COMPOSE_PROJECT_NAME; do
+  reset_stub
+  printf 'other' > "$stub/state/project"
+  export "$setting=other"
+  run_roll 0 "${desktop[@]}"
+  unset "$setting"
+  [ "$(grep -c '^up ' "$stub/events")" = 2 ] || fail "project named by $setting: cells not rolled: $(cat "$stub/events")"
+done
 
 if [ "${1:-}" = "--docker" ]; then
   echo "--- real docker compose version: $(docker compose version --short)"

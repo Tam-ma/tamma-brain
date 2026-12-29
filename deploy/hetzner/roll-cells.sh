@@ -43,9 +43,14 @@
 #   `up` leaves an unchanged container alone. It is started again once, in its own container, but
 #   only when each look for CELL_STUCK_AFTER seconds found the same start of it without a good
 #   answer of its own and its database healthy: Docker's "unhealthy" can be older than the cell's
-#   recovery. A look that can't tell begins that time anew.
+#   recovery. A look that can't tell begins that time anew. This also happens when no other cell of
+#   the pool is healthy.
+# - Before an `up` is repeated for a cell, Docker has to say how many containers it has. With two of
+#   them, or without an answer to a second question, the rollout stops.
 # - Enforces one overall deadline (CELL_ROLL_BUDGET, default 900s) limiting
-#   waiting for health so post-rollout checks always fit inside the job limit.
+#   waiting for health so post-rollout checks always fit inside the job limit. The questions after a
+#   start and the last look at the pool have their time set aside, by what Docker's answers took so
+#   far. Compose itself is not cut off at the deadline: it can go on for the stop and a minute more.
 #
 #   roll-cells.sh <compose file> [--profile <p>]... -- <service>=<pool>...
 #
@@ -70,6 +75,8 @@ fi
 
 # Compose takes a variable from the environment before the one in .env: the image must come from .env.
 unset TAMMA_ELSA_DESKTOP_IMAGE TAMMA_ELSA_SAAS_IMAGE TAMMA_ELSA_SERVER_IMAGE COMPOSE_ENV_FILES COMPOSE_DISABLE_ENV_FILE
+# apply-pool-pins.sh takes the project's name from COMPOSE_PROJECT first. So does Compose here.
+if [ -n "${COMPOSE_PROJECT:-}" ]; then export COMPOSE_PROJECT_NAME="$COMPOSE_PROJECT"; fi
 compose_file="$1"
 shift
 
@@ -217,6 +224,8 @@ for entry in "${entries[@]}"; do
 done
 
 roll_deadline=$((SECONDS + roll_budget))
+until="$roll_deadline" # for every question to Docker, where a function doesn't have a time of its own
+read_count=0 read_time=0
 
 # Group cells by pool in order of first appearance (portable bash 3.2: no declare -A).
 pools=()
@@ -239,14 +248,43 @@ pool_reads_store() {
   return 1
 }
 
+# One more question to Docker is over, which was asked at $1. Without time left it wasn't asked, and doesn't count.
+count_read() {
+  [ "$1" -lt "$until" ] || return 0
+  read_count=$((read_count + 1)) read_time=$((read_time + SECONDS - $1))
+}
+
+# Prints the seconds that $1 questions take if Docker answers them as fast as the ones so far, rounded up.
+reads_take() {
+  local count=$((read_count > 0 ? read_count : 1))
+  echo $((($1 * (read_time + 1) + count - 1) / count))
+}
+
+# Prints the seconds to set aside for what follows an `up`: two looks at the cell, two questions each, and one at every
+# cell of the pool.
+time_after_start() { reads_take $((4 + 2 * ${#pool_cells[@]})); }
+
+# Prints until when a cell that is started now may take to get healthy.
+start_deadline() {
+  local own=$((SECONDS + wait_timeout)) all=$((roll_deadline - $(time_after_start)))
+  echo $((own < all ? own : all))
+}
+
+budget_over() {
+  echo "::error title=Elsa cell rollout::Overall rollout budget (${roll_budget}s) exhausted before $1; remaining cells were left running."
+  exit 1
+}
+
 # Sets CELL_CID to the container id (empty if no container exists), CELL_CIDS to all of them. One-off containers of a
 # `compose run` don't count, as in apply-pool-pins.sh.
 # Returns 1 if Docker didn't answer (CELL_CIDS is empty then) or named more than one.
 cell_cid() {
-  local out
+  local out rc=0 asked=$SECONDS
   CELL_CID="" CELL_CIDS=""
   out="$(ask_docker ps -aq --no-trunc --filter "label=com.docker.compose.project=$compose_project" \
-    --filter "label=com.docker.compose.service=$1" --filter "label=com.docker.compose.oneoff=False" 2>/dev/null)" || return 1
+    --filter "label=com.docker.compose.service=$1" --filter "label=com.docker.compose.oneoff=False" 2>/dev/null)" || rc=1
+  count_read "$asked"
+  [ "$rc" -eq 0 ] || return 1
   CELL_CIDS="$out"
   [ "$(wc -l <<<"$out")" -le 1 ] || return 1
   CELL_CID="$out"
@@ -254,19 +292,25 @@ cell_cid() {
 
 # Why cell_cid failed for this service.
 cid_trouble() {
-  if [ "$(wc -l <<<"$CELL_CIDS")" -gt 1 ]; then echo "$1 has more than one container"; else echo "Could not query Docker for $1"; fi
+  if [ "$(wc -l <<<"$CELL_CIDS")" -gt 1 ]; then echo "$1 has more than one container"; else no_answer "Could not query Docker for" "$1"; fi
+}
+
+# "<what failed> <service>", or that there was no time left to ask about it.
+no_answer() {
+  if [ "$SECONDS" -ge "$roll_deadline" ]; then echo "The time of the rollout is over without an answer about $2"; else echo "$1 $2"; fi
 }
 
 # Sets CELL_STATE to "<status> <health> <started_at>" (empty if container no longer exists).
 # Returns 1 if `docker inspect` failed for any reason other than "No such object/container".
 cell_state() {
-  local cid="$1" out err_file err_msg rc=0
+  local cid="$1" out err_file err_msg rc=0 asked=$SECONDS
   CELL_STATE=""
   [ -n "$cid" ] || return 0
   err_file="$(mktemp)"
   out="$(ask_docker inspect --format '{{.State.Status}} {{if .State.Health}}{{.State.Health.Status}}{{else}}none{{end}} {{.State.StartedAt}}' "$cid" 2>"$err_file")" || rc=$?
   err_msg="$(cat "$err_file" 2>/dev/null || true)"
   rm -f "$err_file"
+  count_read "$asked"
   if [ "$rc" -ne 0 ]; then
     case "$err_msg" in
       *"No such object"*|*"No such container"*) return 0 ;;
@@ -280,11 +324,13 @@ cell_state() {
 
 # Every cell the compose file has for pool $1 keeps its image. The answer is apply-pool-pins.sh's.
 pool_keeps_image() {
-  local image cells
+  local image cells left=$((roll_deadline - SECONDS)) secs="$cmd_timeout"
+  [ "$left" -gt 0 ] || return 1
+  [ "$secs" -le "$left" ] || secs="$left"
   image="$(awk -v p="$1" '$2 == p { print $3 }' <<<"$compose_cells" | sort -u)"
   cells="$(awk -v p="$1" '$2 == p { print $1 "=" $2 }' <<<"$compose_cells" | tr '\n' ' ')"
   [ -n "$image" ] && [ "$(wc -l <<<"$image")" -eq 1 ] || return 1
-  COMPOSE_PROJECT="$compose_project" PIN_CMD_TIMEOUT="$cmd_timeout" bash "$(dirname "$0")/apply-pool-pins.sh" --check-image "$1" "$image" "$cells" </dev/null
+  COMPOSE_PROJECT="$compose_project" PIN_CMD_TIMEOUT="$secs" bash "$(dirname "$0")/apply-pool-pins.sh" --check-image "$1" "$image" "$cells" </dev/null
 }
 
 is_healthy_state() {
@@ -340,15 +386,22 @@ look_at_stuck() {
   return "$rc"
 }
 
-# Sets START_TIME to this start time with nine digits after the second. Fails if it isn't one; the year 1 is
-# Docker's word for "never".
+# Sets START_TIME to this start time with nine digits after the second. Fails if it isn't one that the calendar has;
+# the year 1 is Docker's word for "never".
 start_time() {
-  local frac
+  local frac year month day last=31
   START_TIME=""
   # Docker leaves out zeros at the end of the fraction.
   [[ "$1" =~ ^([0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2})(\.([0-9]{1,9}))?Z$ ]] && [[ "$1" != 0001-* ]] || return 1
   frac="${BASH_REMATCH[3]:-}000000000"
-  START_TIME="${BASH_REMATCH[1]}.${frac:0:9}"
+  year=$((10#${1:0:4})) month=$((10#${1:5:2})) day=$((10#${1:8:2}))
+  case "$month" in
+    4|6|9|11) last=30 ;;
+    2) last=28; if [ $((year % 4)) -eq 0 ] && { [ $((year % 100)) -ne 0 ] || [ $((year % 400)) -eq 0 ]; }; then last=29; fi ;;
+  esac
+  [ "$month" -ge 1 ] && [ "$month" -le 12 ] && [ "$day" -ge 1 ] && [ "$day" -le "$last" ] || return 1
+  [ $((10#${1:11:2})) -le 23 ] && [ $((10#${1:14:2})) -le 59 ] && [ $((10#${1:17:2})) -le 59 ] || return 1
+  START_TIME="${1:0:19}.${frac:0:9}"
 }
 
 # Starts a stuck cell again. A client that was cut off proves nothing: Docker goes on by itself. So
@@ -400,7 +453,7 @@ earlier() {
 # between are given the time they need if Docker answers them as fast as the first ones here. If Docker doesn't say when
 # something started, there is no wait, and the checks of the pool decide.
 wait_after_new_database() {
-  local pool="$1" db_started cell older waited=0 began=$SECONDS
+  local pool="$1" db_started cell older waited=0
   local until=$((SECONDS + 60)) latest=$((roll_deadline - wait_timeout))
   shift
   [ "$until" -le "$latest" ] || until="$latest"
@@ -414,8 +467,9 @@ wait_after_new_database() {
     done
     [ -n "$older" ] || return 0
     if [ "$waited" -eq 0 ]; then
-      # At least four questions so far; two for each cell, two for a neighbour and two for the first cell come before it.
-      latest=$((latest - (SECONDS - began + 1) * ($# + 2) / 2))
+      # Before the first start come two for each cell, as many and one more for the images, and two each for a neighbour
+      # and the cell itself; then those that time_after_start sets aside.
+      latest=$((latest - $(reads_take $((4 * $# + 5))) - $(time_after_start)))
       [ "$until" -le "$latest" ] || until="$latest"
     fi
     [ "$SECONDS" -lt "$until" ] || break
@@ -428,34 +482,35 @@ wait_after_new_database() {
 
 # The last look at a pool: a cell can start once more while another one is rolled. Waits until all are healthy, as long as
 # for one cell and within the rollout's budget, and touches none. What Docker says after that time doesn't count. It
-# shows this moment only: a cell can still end later.
+# shows this moment only: a cell can still end later. An answer counts for the cell it is about and until the next question
+# about it; without one the cell's health is unknown, and what was seen before is said apart from that.
 check_pool_again() {
-  local pool="$1" cell bad="" last_bad="" left rc=2 waited=0 until=$((SECONDS + wait_timeout))
+  local pool="$1" cell bad="" last_bad="" rc=2 waited=0 until=$((SECONDS + wait_timeout))
   shift
   [ "$until" -le "$roll_deadline" ] || until="$roll_deadline"
   while [ "$SECONDS" -lt "$until" ]; do
-    bad="" rc=0 left=$((until - SECONDS))
+    bad="" rc=0
     for cell in "$@"; do
       check_cell_healthy "$cell" || rc=$?
+      [ "$SECONDS" -lt "$until" ] || rc=2
       if [ "$rc" -ne 0 ]; then bad="$cell"; break; fi
+      if [ "$last_bad" = "$cell" ]; then last_bad=""; fi
     done
-    # Near the end a question is cut short. If it brings nothing, the answer from just before it stands.
-    if [ "$rc" -eq 2 ] && [ -n "$last_bad" ] && [ "$left" -le "$cmd_timeout" ]; then rc=1 bad="$last_bad"; fi
-    last_bad=""
-    if [ "$rc" -eq 1 ]; then last_bad="$bad"; fi
-    if [ "$SECONDS" -ge "$until" ]; then
-      [ "$rc" -eq 1 ] || rc=2
-      break
-    fi
     [ -n "$bad" ] || return 0
-    if [ "$waited" -eq 0 ]; then echo "$bad: not healthy any more after the rollout of its pool; waiting for it"; fi
+    if [ "$rc" -eq 1 ]; then last_bad="$bad"; fi
+    if [ "$waited" -eq 0 ] && [ "$SECONDS" -lt "$until" ]; then
+      if [ "$rc" -eq 1 ]; then echo "$bad: not healthy any more after the rollout of its pool; waiting for it"
+      else echo "$bad: no answer from Docker about it after the rollout of its pool; asking again"; fi
+    fi
     waited=1
     pause 2 "$until"
   done
-  if [ "$rc" -eq 2 ]; then
-    echo "::error title=Elsa cell rollout::The time for the last look at pool $pool was over before all its cells were seen healthy; it is not known whether they are. Remaining cells were left running."
+  if [ "$rc" -eq 1 ]; then
+    echo "::error title=Elsa cell rollout::$bad did not become healthy again after the rollout of pool $pool; remaining cells were left running."
+  elif [ -n "$bad" ]; then
+    echo "::error title=Elsa cell rollout::The time for the last look at pool $pool was over without an answer about $bad; it is not known whether it is healthy.${last_bad:+ $last_bad was last seen unhealthy.} Remaining cells were left running."
   else
-    echo "::error title=Elsa cell rollout::$bad did not become healthy; remaining cells were left running. To go back while a move is still closed, run pool_upgrade_action=restore with its named backup; otherwise fix forward."
+    echo "::error title=Elsa cell rollout::The time of the rollout was over before the last look at pool $pool; it is not known whether its cells are healthy. Remaining cells were left running."
   fi
   exit 1
 }
@@ -510,9 +565,10 @@ check_stopped_cleanly() {
 roll_one_cell() {
   local cell="$1" pool="$2"
   local old_cid="" old_st="" old_sa="" was_running=0
-  local since_ts reads_store=0 cell_start cell_deadline rem wt healthy=0 health_rc=0
+  local since_ts reads_store=0 cell_deadline wt healthy=0 health_rc=0 ups=0 up_rc=0 asked_ok st="" hl=""
   local new_cid="" new_sa="" started_again=0 stuck_since="" stuck_state="" look_rc again_rc said="" seen=1
 
+  [ "$SECONDS" -lt "$roll_deadline" ] || budget_over "$cell"
   if ! cell_cid "$cell"; then
     echo "::error title=Elsa cell rollout::$(cid_trouble "$cell") in pool $pool; stopping before touching $cell."
     exit 1
@@ -520,7 +576,7 @@ roll_one_cell() {
   old_cid="$CELL_CID"
   if [ -n "$old_cid" ]; then
     if ! cell_state "$old_cid"; then
-      echo "::error title=Elsa cell rollout::Could not inspect $cell in pool $pool; stopping before touching $cell."
+      echo "::error title=Elsa cell rollout::$(no_answer "Could not inspect" "$cell") in pool $pool; stopping before touching $cell."
       exit 1
     fi
     if [ -n "$CELL_STATE" ]; then
@@ -531,19 +587,11 @@ roll_one_cell() {
     fi
   fi
 
-  rem=$((roll_deadline - SECONDS))
-  if [ "$rem" -le 0 ]; then
-    echo "::error title=Elsa cell rollout::Overall rollout budget (${roll_budget}s) exhausted before $cell; remaining cells were left running."
-    exit 1
-  fi
+  cell_deadline="$(start_deadline)"
+  [ "$SECONDS" -lt "$cell_deadline" ] || budget_over "$cell"
 
   since_ts=$(( $(date +%s) - 1 ))
   if pool_reads_store "$pool"; then reads_store=1; fi
-  cell_start=$SECONDS
-  cell_deadline=$((cell_start + wait_timeout))
-  if [ "$cell_deadline" -gt "$roll_deadline" ]; then
-    cell_deadline=$roll_deadline
-  fi
 
   WATCHED_EVENTS=""
   if [ "$was_running" -eq 1 ]; then watch_events "$old_cid" "$since_ts"; fi
@@ -551,13 +599,27 @@ roll_one_cell() {
   # Omit `--no-deps` so Compose < 2.29.3 keeps `depends_on` in the config hash
   # (matching containers created by a full-project `up`). The DBs are already
   # running and healthy from the step before `roll-cells.sh`.
-  while :; do
-    rem=$((cell_deadline - SECONDS))
-    [ "$rem" -gt 0 ] || break
-    wt="$rem"
-    [ "$wt" -le "$wait_timeout" ] || wt="$wait_timeout"
-    if run_bounded --keep-lock "$((stop_timeout + wt + 60))" docker compose -f "$compose_file" "${profiles[@]+"${profiles[@]}"}" \
-         up --pull never -d -t "$stop_timeout" --wait --wait-timeout "$wt" "$cell" </dev/null; then
+  while [ "$SECONDS" -lt "$cell_deadline" ]; do
+    # Before another `up` Docker has to name one container at most. Without an answer it is asked once more.
+    asked_ok=1
+    if [ "$ups" -gt 0 ] && ! cell_cid "$cell"; then
+      asked_ok=0 stuck_since=""
+      if [ -z "$CELL_CIDS" ]; then
+        pause "$retry_sleep" "$cell_deadline"
+        if cell_cid "$cell"; then asked_ok=1; fi
+      fi
+    fi
+    if [ "$asked_ok" -eq 0 ]; then
+      end_watch_events
+      echo "::error title=Elsa cell rollout::$(cid_trouble "$cell"); it was not started again. Remaining cells were left running. Look at $cell before the next deploy."
+      exit 1
+    fi
+    wt=$((cell_deadline - SECONDS))
+    [ "$wt" -gt 0 ] || break
+    ups=$((ups + 1)) up_rc=0
+    run_bounded --keep-lock "$((stop_timeout + wt + 60))" docker compose -f "$compose_file" "${profiles[@]+"${profiles[@]}"}" \
+         up --pull never -d -t "$stop_timeout" --wait --wait-timeout "$wt" "$cell" </dev/null || up_rc=$?
+    if [ "$up_rc" -eq 0 ]; then
       # Exit 0 isn't proof: Compose 2.29.2 also returns it on one timeout path.
       health_rc=0
       check_cell_healthy "$cell" || health_rc=$?
@@ -584,7 +646,7 @@ roll_one_cell() {
       elif [ $((LOOK_ASKED - stuck_since)) -ge "$stuck_after" ]; then
         # The stop and the start have to fit into what is left.
         if [ "$SECONDS" -lt "$cell_deadline" ] \
-           && [ $((roll_deadline - SECONDS)) -ge $((stop_timeout + 20 + start_reserve)) ]; then
+           && [ $((roll_deadline - SECONDS)) -ge $((stop_timeout + 20 + start_reserve + $(time_after_start))) ]; then
           started_again=1
           echo "::warning title=Elsa cell rollout::$cell runs but does not answer; starting it again once"
           again_rc=0
@@ -601,8 +663,7 @@ roll_one_cell() {
             exit 1
           fi
           # The new start gets the time any cell gets, inside the overall budget.
-          cell_deadline=$((SECONDS + wait_timeout))
-          if [ "$cell_deadline" -gt "$roll_deadline" ]; then cell_deadline=$roll_deadline; fi
+          cell_deadline="$(start_deadline)"
           continue
         fi
         [ "$said" = late ] || echo "$cell does not answer, but the time left is too short to start it again"
@@ -621,13 +682,14 @@ roll_one_cell() {
   done
 
   end_watch_events
+  [ "$ups" -gt 0 ] || budget_over "$cell"
 
   if cell_cid "$cell"; then
     new_cid="$CELL_CID"
     if ! cell_state "$new_cid"; then
       seen=0
     elif [ -n "$CELL_STATE" ]; then
-      read -r _ _ new_sa <<<"$CELL_STATE"
+      read -r st hl new_sa <<<"$CELL_STATE"
     fi
   else
     seen=0
@@ -644,11 +706,21 @@ roll_one_cell() {
   fi
 
   if [ "$health_rc" -eq 2 ]; then
-    echo "::error title=Elsa cell rollout::$cell could not be checked after its start (Docker didn't answer or named two containers); remaining cells were left running."
+    if [ "$SECONDS" -ge "$roll_deadline" ]; then
+      echo "::error title=Elsa cell rollout::The time of the rollout was over before $cell could be checked after its start; it is not known whether it is healthy. Remaining cells were left running."
+    else
+      echo "::error title=Elsa cell rollout::$cell could not be checked after its start (Docker didn't answer or named two containers); remaining cells were left running."
+    fi
     exit 1
   fi
   if [ "$healthy" -ne 1 ]; then
-    echo "::error title=Elsa cell rollout::$cell did not become healthy; remaining cells were left running."
+    if ! is_healthy_state "$st" "$hl"; then
+      echo "::error title=Elsa cell rollout::$cell did not become healthy$([ "$up_rc" -eq 0 ] || echo " (Docker Compose's last command failed, exit code $up_rc)"); remaining cells were left running."
+    elif [ "$up_rc" -ne 0 ]; then
+      echo "::error title=Elsa cell rollout::Docker Compose's last command for $cell failed (exit code $up_rc), but Docker shows the cell healthy; its rollout is not confirmed. Remaining cells were left running."
+    else
+      echo "::error title=Elsa cell rollout::$cell was not healthy when its start had ended, and is now; its rollout is not confirmed. Remaining cells were left running."
+    fi
     exit 1
   fi
 }
@@ -674,7 +746,7 @@ for pool in "${pools[@]}"; do
     fi
     if [ -n "$CELL_CID" ]; then
       if ! cell_state "$CELL_CID"; then
-        echo "::error title=Elsa cell rollout::Could not inspect $cell in pool $pool; stopping before touching any cell in this pool."
+        echo "::error title=Elsa cell rollout::$(no_answer "Could not inspect" "$cell") in pool $pool; stopping before touching any cell in this pool."
         exit 1
       fi
       if [ -n "$CELL_STATE" ]; then
@@ -694,6 +766,7 @@ for pool in "${pools[@]}"; do
     fi
   done
 
+  [ "$SECONDS" -lt "$roll_deadline" ] || budget_over "the cells of pool $pool"
   if ! pool_keeps_image "$pool"; then
     echo "::error title=Elsa cell rollout::The cells of pool $pool would get another image than they have, or that can't be told; stopping before touching any cell in this pool. Only a pool move changes the engine."
     exit 1
