@@ -472,8 +472,34 @@ db_ids() {
       (SELECT count(*) FROM information_schema.tables WHERE table_schema NOT IN ('pg_catalog', 'information_schema'))" </dev/null || return 1
   done
 }
+# The deploy's own steps, in its order and with its limits, when the compose file names another
+# image of a database or of Redis: pull, stores and gateway, then roll-cells.sh. A cell ends when
+# its database goes and Docker starts it again: its container has to stay the same, not its start time.
+deploy_changed_stores() {
+  local label="$1" roll_rc=0 ready=0 stores_start c
+  dc pull -q redis elsa-desktop-db elsa-saas-db </dev/null
+  stores_start=$SECONDS
+  dc up --pull never -d --wait --wait-timeout 60 redis elsa-desktop-db elsa-saas-db gateway </dev/null >/dev/null
+  echo ">>> [stores ${label}] stores and gateway healthy after $((SECONDS - stores_start))s"
+  PATH="${WORK_DIR}/roll-bin:$PATH" CELL_FLOWS_ON="desktop saas" CELL_ROLL_BUDGET=900 \
+    bash deploy/hetzner/roll-cells.sh "${WORK_DIR}/docker-compose.cells.yml" --profile shared-stores -- \
+    desktop-cell-1=desktop desktop-cell-2=desktop saas-cell-1=saas saas-cell-2=saas </dev/null || roll_rc=$?
+  for c in desktop-cell-1 desktop-cell-2 saas-cell-1 saas-cell-2; do
+    echo ">>> [stores ${label}] ${c}: $(docker inspect --format 'restarts={{.RestartCount}} exit={{.State.ExitCode}} health={{.State.Health.Status}}' "$(dc ps -a -q "$c" | head -n1)")"
+  done
+  [ "$roll_rc" -eq 0 ] || { echo "::error::roll-cells.sh did not get every cell healthy after the stores started again: ${label} (exit ${roll_rc})" >&2; exit 1; }
+  echo ">>> [stores ${label}] every cell healthy after $((SECONDS - stores_start))s"
+  # The same databases on their volumes, not new, empty ones.
+  [ "$(db_ids)" = "$MAIN_DBS" ] || { echo "::error::a database is not the one from before the deploy: ${label}" >&2; exit 1; }
+  for _ in $(seq 1 30); do
+    if curl -fsS --max-time 2 "${GATEWAY_URL}/readyz" 2>/dev/null | grep -q '"status":"ready"'; then ready=1; break; fi
+    sleep 2
+  done
+  [ "$ready" -eq 1 ] || { echo "::error::gateway did not become ready after the stores started again: ${label}" >&2; exit 1; }
+}
 MAIN_STORES="$(store_images)"
 MAIN_DBS="$(db_ids)"
+cp "${WORK_DIR}/docker-compose.cells.yml" "${WORK_DIR}/main.cells.yml"
 cp deploy/docker-compose.cells.yml "${WORK_DIR}/docker-compose.cells.yml"
 NEW_STORES="$(store_images)"
 if [ -z "$MAIN_STORES" ] || [ -z "$NEW_STORES" ] || [ -z "$MAIN_DBS" ]; then
@@ -486,15 +512,9 @@ if [ "$NEW_STORES" = "$MAIN_STORES" ]; then
   done
 else
   # This branch names another image of a database or of Redis, so the deploy starts that
-  # store again. A cell ends when its database goes and Docker starts it again: its
-  # container has to stay the same, not its start time. So go through the deploy's own
-  # steps, in its order and with its limits: pull, stores and gateway, then roll-cells.sh.
+  # store again, and its cells may start again, too.
   STORES_CHANGE=1
   echo ">>> [stores] this branch changes: $(diff <(echo "$MAIN_STORES") <(echo "$NEW_STORES") | sed -n 's/^> //p' | tr '\n' ' ')"
-  dc pull -q redis elsa-desktop-db elsa-saas-db </dev/null
-  stores_start=$SECONDS
-  dc up --pull never -d --wait --wait-timeout 60 redis elsa-desktop-db elsa-saas-db gateway </dev/null >/dev/null
-  echo ">>> [stores] stores and gateway healthy after $((SECONDS - stores_start))s"
   # roll-cells.sh names one compose file; here the project has more.
   mkdir "${WORK_DIR}/roll-bin"
   {
@@ -506,23 +526,13 @@ else
     printf 'exec %q "$@"\n' "$(command -v docker)"
   } > "${WORK_DIR}/roll-bin/docker"
   chmod 700 "${WORK_DIR}/roll-bin/docker"
-  roll_rc=0
-  PATH="${WORK_DIR}/roll-bin:$PATH" CELL_FLOWS_ON="desktop saas" CELL_ROLL_BUDGET=900 \
-    bash deploy/hetzner/roll-cells.sh "${WORK_DIR}/docker-compose.cells.yml" --profile shared-stores -- \
-    desktop-cell-1=desktop desktop-cell-2=desktop saas-cell-1=saas saas-cell-2=saas </dev/null || roll_rc=$?
-  for c in desktop-cell-1 desktop-cell-2 saas-cell-1 saas-cell-2; do
-    echo ">>> [stores] ${c}: $(docker inspect --format 'restarts={{.RestartCount}} exit={{.State.ExitCode}} health={{.State.Health.Status}}' "$(dc ps -a -q "$c" | head -n1)")"
-  done
-  [ "$roll_rc" -eq 0 ] || { echo "::error::roll-cells.sh did not get every cell healthy after the stores started again (exit ${roll_rc})" >&2; exit 1; }
-  echo ">>> [stores] every cell healthy after $((SECONDS - stores_start))s"
-  # The same databases on their volumes, not new, empty ones.
-  [ "$(db_ids)" = "$MAIN_DBS" ] || { echo "::error::a database is not the one from before the deploy" >&2; exit 1; }
-  ready=0
-  for _ in $(seq 1 30); do
-    if curl -fsS --max-time 2 "${GATEWAY_URL}/readyz" 2>/dev/null | grep -q '"status":"ready"'; then ready=1; break; fi
-    sleep 2
-  done
-  [ "$ready" -eq 1 ] || { echo "::error::gateway did not become ready after the stores started again" >&2; exit 1; }
+  deploy_changed_stores "there"
+  # The way back is the same deploy with the compose file from before. Then there again, for the rest.
+  cp "${WORK_DIR}/main.cells.yml" "${WORK_DIR}/docker-compose.cells.yml"
+  [ "$(store_images)" = "$MAIN_STORES" ] || { echo "::error::the way back does not name the images from before" >&2; exit 1; }
+  deploy_changed_stores "back"
+  cp deploy/docker-compose.cells.yml "${WORK_DIR}/docker-compose.cells.yml"
+  deploy_changed_stores "there again"
 fi
 idx=0
 for c in desktop-cell-1 desktop-cell-2 saas-cell-1 saas-cell-2; do
