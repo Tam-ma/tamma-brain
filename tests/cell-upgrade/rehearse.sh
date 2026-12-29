@@ -476,7 +476,9 @@ MAIN_STORES="$(store_images)"
 MAIN_DBS="$(db_ids)"
 cp deploy/docker-compose.cells.yml "${WORK_DIR}/docker-compose.cells.yml"
 NEW_STORES="$(store_images)"
-[ -n "$MAIN_STORES" ] && [ -n "$NEW_STORES" ] && [ -n "$MAIN_DBS" ] || { echo "::error::could not read the stores before the first deploy" >&2; exit 1; }
+if [ -z "$MAIN_STORES" ] || [ -z "$NEW_STORES" ] || [ -z "$MAIN_DBS" ]; then
+  echo "::error::could not read the stores before the first deploy" >&2; exit 1
+fi
 if [ "$NEW_STORES" = "$MAIN_STORES" ]; then
   STORES_CHANGE=0
   for c in desktop-cell-1 desktop-cell-2 saas-cell-1 saas-cell-2; do
@@ -497,6 +499,7 @@ else
   mkdir "${WORK_DIR}/roll-bin"
   {
     printf '#!/usr/bin/env bash\nset -euo pipefail\n'
+    # shellcheck disable=SC2016
     printf 'if [ "${1:-}" = compose ] && [ "${2:-}" = -f ]; then shift 3; exec %q compose -p %q -f %q -f %q -f %q "$@"; fi\n' \
       "$(command -v docker)" "$PROJ" "${WORK_DIR}/docker-compose.cells.yml" \
       "${REPO_ROOT}/tests/cell-upgrade/compose.yml" "${REPO_ROOT}/tests/cell-contract/flow-store.yml"
