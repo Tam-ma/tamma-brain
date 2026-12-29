@@ -47,17 +47,22 @@ replay seat erasures made after the backup (step 5 of "Restoring production").
   if that is clearly empty. If it fails there, start a new one by hand.
 
 - **The change to these names.** A run from before it writes to the plain date of the day
-  it runs. So merge it between 00:00 and 02:00 UTC, as early as possible, with no backup
-  running or waiting, and read right before that no set with that day's plain date exists.
-  If there is one, wait for the next night. Then every plain-date set is from an earlier
-  day, and no older run can reach it.
+  it runs. So merge it between 00:00 and 02:00 UTC, as early as possible, not before
+  31 December 2026, with no backup running or waiting. Check right before that no backup
+  has run since midnight, so that no set with that day's plain date exists. If one has,
+  wait for the next night. Then every plain-date set is from an earlier day, and no older
+  run can reach it. Nobody starts or repeats a backup from the check until the merge's own
+  backup is done. Check again right after the merge: only that one may show. The pull
+  request has the command. It reads the runs, not the bucket.
 
   **Never repeat a run from before the merge.** Start a new one. If the backup after the
   merge fails, delete and rename nothing.
 - **`.github/workflows/backup-watch.yml`** opens an issue when the nightly backup failed,
   or when none has succeeded 4 hours after it was due. One that is still running then is
   late, not missing, if the night before was good. Only the nightly run itself counts: a
-  backup by hand, after a merge or by a re-run is looked at by whoever starts it.
+  backup by hand, after a merge or by a re-run is looked at by whoever starts it. A night
+  that was missed while the watch did not run either, and was followed by a good one, is
+  not reported.
 - **Keys:** a backup opens with either of two age private keys:
   - the nightly key, GitHub secret `BACKUP_AGE_PRIVATE_KEY` (tamma-brain,
     environment `production`), which the restore test uses;

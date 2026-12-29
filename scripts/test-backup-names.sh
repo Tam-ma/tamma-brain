@@ -21,7 +21,7 @@ case "$3" in
   get)
     : > "$6" # wrangler makes the file first
     # shellcheck disable=SC2254 # a pattern, by design
-    case "$4" in ${BROKEN:-none}) echo "[ERROR] The specified key does not exist." >&2; exit 1 ;; esac
+    case "$4" in ${BROKEN:-none}) [ "$(grep -c "^get ${4#*/}" "$CALLS")" -gt "${BROKEN_TIMES:-99}" ] || { echo "[ERROR] The specified key does not exist." >&2; exit 1; } ;; esac
     [ -e "$STORE/$4" ] || exit 1
     cp "$STORE/$4" "$6" ;;
 esac
@@ -77,6 +77,8 @@ case "$1 $2" in
       case "$1" in --workflow) file="$2" ;; --event) event="$2" ;; esac
       shift
     done
+    echo "$file" >> "$LISTED"
+    if [ "$file" = backup.yml ] && [ "$(grep -c '^backup.yml' "$LISTED")" -le "${NO_LIST:-0}" ]; then echo "HTTP 502" >&2; exit 1; fi
     jq -c --arg f "$file" --arg e "$event" '[.[] | select(.file == $f and ($e == "" or .event == $e))]' "$RUNS" ;;
   "api "*/attempts/1)
     id="${2%/attempts/1}"
@@ -91,7 +93,7 @@ case "$1 $2" in
 esac
 STUB
 chmod +x "$t/bin/"*
-export PATH="$t/bin:$PATH" STORE="$t/store" CALLS="$t/calls" RUNS="$t/runs" ISSUES="$t/issues" ASKED="$t/asked" LEAKS="$t/leaks"
+export PATH="$t/bin:$PATH" STORE="$t/store" CALLS="$t/calls" RUNS="$t/runs" ISSUES="$t/issues" ASKED="$t/asked" LISTED="$t/listed" LEAKS="$t/leaks"
 export CLOUDFLARE_API_TOKEN=a-token CLOUDFLARE_ACCOUNT_ID=an-account
 export BUCKET=a-bucket WRANGLER=wrangler RUNNER_TEMP="$t/tmp" GH_REPO=an/example NOW
 export GITHUB_STEP_SUMMARY="$t/summary" GITHUB_ENV="$t/env"
@@ -209,21 +211,29 @@ for f in redis.rdb.gz.age manifest.json other; do
   mkdir -p "$STORE/$BUCKET/brain/2026-12-29-nightly"; echo part > "$STORE/$BUCKET/brain/2026-12-29-nightly/$f"
   refused "only $f is there" schedule 1 $at nightly
 done
-# So is every answer that is not a clear, whole, empty list.
+# So is every answer that is not a clear, whole, empty list, here for a name with a good set.
 clean
+upload schedule 1 $at good || fail "setup"
 empty='{"success":true,"result":[],"result_info":{"is_truncated":false}}'
 unclear=("403 $empty" "404 $empty" "500 $empty" "302 $empty" "000 " "200 " "200 not json" "200 $empty $empty"
   '200 {"success":false,"result":[]}' '200 {"result":[]}' '200 {"success":"true","result":[]}' '200 {"success":true}'
   '200 {"success":true,"result":null}' '200 {"success":true,"result":{}}' '200 {"success":true,"result":""}'
-  '200 {"success":true,"result":[],"result_info":{"is_truncated":true}}')
+  '200 {"success":true,"result":[],"result_info":{"is_truncated":true}}'
+  '200 {"success":true,"result":[],"result_info":{"is_truncated":"true"}}'
+  '200 {"success":true,"result":[],"result_info":{"cursor":"more"}}' '200 {"success":true,"result":[]}invalid'
+  '200 {"success":true,"result":[],"errors":[{"code":1000,"message":"no"}]}'
+  '200 {"success":true,"result":[{"key":"a"}],"result":[]}')
 for LIST in "${unclear[@]}"; do
   export LIST
   refused "answer '$LIST'" schedule 1 $at nightly
 done
 refused "an unclear answer, by hand" workflow_dispatch 1 $at by-hand
 LIST="200 $empty" LIST_ENDS=28 refused "a list that broke off" schedule 1 $at nightly
-LIST="200 $empty"
-upload schedule 1 $at nightly || fail "a clear answer was refused"
+clean
+for LIST in "200 $empty" '200 {"success":true,"result":[]}' \
+    '200 {"success":true,"errors":[],"messages":[],"result":[],"result_info":{"cursor":"","per_page":1000}}'; do
+  upload schedule 1 $at nightly || fail "a clear answer was refused: $LIST"
+done
 unset LIST
 
 # --- Reading ----------------------------------------------------------------
@@ -257,14 +267,16 @@ old_run 2026-12-31 "elsa-desktop.pgdump.gz.age elsa-saas.pgdump.gz.age redis.rdb
 NOW=1798718400 # 2026-12-31T12:00:00Z
 download "" || fail "the newest nightly set was not read"
 took 2026-12-29-nightly "an empty input does not take the newest nightly set"
+[ "$(grep -c '^get .*/manifest.json$' "$CALLS")" = 3 ] || fail "asked again after a clear answer"
 download 2026-12-28-nightly || fail "a set was not read by its name"
 took 2026-12-28-nightly "another set than the named nightly one"
 download 2026-12-30T0230Z-77-1 || fail "a set was not read by its longer name"
 took 2026-12-30T0230Z-77-1 "another set than the longer name"
 grep -qx "TAKEN_AT_MS=$((at + 86400000))" "$GITHUB_ENV" || fail "not the time of the named set"
-for bad in 2026-12-30T0230Z ../2026-12-29 2026-12-30T9930Z-77-1; do
+for bad in 2026-12-30T0230Z ../2026-12-29 2026-12-30T9930Z-77-1 $'2026-12-29\n::warning::words'; do
   unread "$bad" "'$bad'"
   [ ! -s "$CALLS" ] || fail "'$bad' reached the bucket"
+  if grep -qF -- "${bad##*$'\n'}" "$t/log"; then fail "the input is repeated in the log"; fi
 done
 for none in 2026-12-27-nightly 2026-12-30T0230Z-78-1 2026-12-29; do unread "$none" "a name without a set" "no complete backup"; done
 # A manifest that is there but not good, or no clear answer: never another set, never without it.
@@ -274,7 +286,10 @@ for name in "" 2026-12-29-nightly 2026-12-30T0230Z-77-1; do
     echo "$text" > "$f"; unread "$name" "manifest '$text' of '$name'" "the manifest of .* could not be read"
   done
   cp "$t/kept" "$f"
-  BROKEN='*/manifest.json' unread "$name" "unreadable manifest of '$name'"
+  BROKEN='*/manifest.json' unread "$name" "unreadable manifest of '$name'" "the manifest of .* could not be read"
+  [ "$(grep -c "^get brain/${name:-2026-12-29-nightly}/" "$CALLS")" = 3 ] || fail "an unreadable manifest: not three tries for one set"
+  BROKEN='*/manifest.json' BROKEN_TIMES=2 download "$name" || fail "the third try did not count"
+  took "${name:-2026-12-29-nightly}" "another set after a second try"
 done
 # Sets from before these names, of the days before the merge: whole, and read by their date.
 clean
@@ -324,7 +339,7 @@ watch() {
   done
   # Any run of the restore test counts, also one started by hand.
   jq -s . > "$RUNS" <<<"$runs"'{"file":"backup-restore-test.yml","event":"workflow_dispatch","createdAt":"'"${RESTORED:-2026-12-27T04:00:00Z}"'","status":"completed","conclusion":"'"${RESTORE:-success}"'","attempt":1,"databaseId":99,"url":"run/99"}'
-  : > "$ISSUES"; : > "$ASKED"
+  : > "$ISSUES"; : > "$ASKED"; : > "$LISTED"
   ended=ok
   OPEN="$open" bash -e "$t/watch.sh" >"$t/log" 2>&1 || ended=failed
   [ "$ended" = "${ENDS:-ok}" ] || fail "the watch ended '$ended' for: $runs"
@@ -368,6 +383,9 @@ watch "" "create"
 NOW=1798513200; watch "" "" "$before"
 watch "" "create" "schedule 2026-12-28T02:30:00Z completed failure"
 watch "" "create" "$two_before"
+# ... and a run of that night excuses only itself, not the night before.
+watch "" "create" "$queued" "$two_before"
+watch "" "" "$queued" "$before"
 NOW=1798525799; watch "" "" "$before"
 NOW=1798525800; watch "" "create" "$before"
 NOW=1798528500
@@ -381,6 +399,8 @@ watch "" "" "$night success" "$before 2 failure"
 watch "" "" "$night failure 2 success"
 [ "$(grep -c . "$ASKED")" = 1 ] || fail "asked again after an answer"
 NO_ANSWER=2 watch "" "" "$night failure 2 success"
+ENDS=failed watch "" "create" "$night success 2"
+grep -q 'The result of run/1 could not be read' "$t/log" || fail "an answer without a result was taken as one"
 export NO_ANSWER=99
 ENDS=failed watch "" "create" "$night success 2 success" "$before"
 grep -q 'The result of run/1 could not be read' "$t/log" || fail "the issue does not name the run that could not be read"
@@ -388,5 +408,14 @@ grep -q 'The result of run/1 could not be read' "$t/log" || fail "the issue does
 ENDS=failed watch "$opened" "comment" "$two_before 2 success"
 RESTORE=failure ENDS=failed watch "" $'create\ncreate' "$night success 2 success" "$before"
 unset NO_ANSWER
+# The list of runs: three tries too, then the same way.
+NO_LIST=2 watch "" "" "$night success"
+export NO_LIST=99
+ENDS=failed watch "" "create" "$night success"
+grep -q 'The list of runs .* could not be read' "$t/log" || fail "the issue does not say that the list could not be read"
+[ "$(grep -c '^backup.yml' "$LISTED")" = 3 ] || fail "the list was not asked for three times"
+ENDS=failed watch "$opened" "comment" "$night success"
+RESTORE=failure ENDS=failed watch "" $'create\ncreate' "$night success"
+unset NO_LIST
 
 echo "backup names: all checks passed"

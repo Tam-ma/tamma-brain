@@ -41,7 +41,7 @@ check() {
 # a yes. The token and the account go in on standard input, never on the command line.
 # https://developers.cloudflare.com/api/resources/r2/subresources/buckets/subresources/objects/methods/list/
 nothing_at() {
-  local answer code
+  local answer code body
   : "${BUCKET:?}" "${CLOUDFLARE_ACCOUNT_ID:?}" "${CLOUDFLARE_API_TOKEN:?}"
   answer="$(curl -q -s --max-time 60 -K - -G -H 'cf-r2-jurisdiction: eu' --data-urlencode "prefix=$1" \
     --data per_page=1000 -w '\n%{http_code}' <<EOF
@@ -49,9 +49,13 @@ url = "https://api.cloudflare.com/client/v4/accounts/$CLOUDFLARE_ACCOUNT_ID/r2/b
 header = "Authorization: Bearer $CLOUDFLARE_API_TOKEN"
 EOF
 )" || { echo "no list of $1" >&2; return 1; }
-  code="${answer##*$'\n'}"
-  if [ "$code" = 200 ] && [ "$(jq '.success == true and .result == [] and .result_info.is_truncated != true' \
-      <<<"${answer%$'\n'*}" 2>/dev/null)" = true ]; then return 0; fi
+  code="${answer##*$'\n'}" body="${answer%$'\n'*}"
+  # One whole answer, no error, no further page, and no "key" anywhere, not even in a
+  # field that a second one of the same name hides.
+  if [ "$code" = 200 ] && [[ "$body" != *'"key"'* ]] && jq -es 'length == 1 and (.[0]
+      | .success == true and (.errors // []) == [] and .result == []
+      and (.result_info.is_truncated // false) == false and (.result_info.cursor // "") == "")' \
+      <<<"$body" >/dev/null 2>&1; then return 0; fi
   echo "the list of $1 is not clearly empty (HTTP $code)" >&2
   return 1
 }

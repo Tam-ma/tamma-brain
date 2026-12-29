@@ -48,9 +48,10 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p enc
-          # Refuses what is not a name. 3: clearly not there. Any other failure is no answer.
+          # 3: clearly not there. Any other failure is no answer.
           get() { deploy/hetzner/backup-name.sh get "$1" "$2" "enc/$2"; }
           if [ -n "$INPUT_DATE" ]; then
+            deploy/hetzner/backup-name.sh check "$INPUT_DATE"
             days=("$INPUT_DATE")
           else
             # The newest nightly one; without any, the newest from before these names.
@@ -65,7 +66,11 @@ jobs:
           # one that waited on deploy.lock and is still uploading is skipped. A manifest
           # that can't be read, or isn't good, ends the run: never another set instead.
           for d in "${days[@]}"; do
-            rc=0; get "$d" manifest.json || rc=$?
+            for try in 1 2 3; do
+              [ "$try" = 1 ] || sleep 15
+              rc=0; get "$d" manifest.json || rc=$?
+              case "$rc" in 0 | 3) break ;; esac
+            done
             [ "$rc" != 3 ] || continue
             if [ "$rc" = 0 ] && taken="$(jq -er '.taken_at_ms' enc/manifest.json 2>/dev/null)" && [[ "$taken" =~ ^[0-9]{13}$ ]]; then
               day="$d"
