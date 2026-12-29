@@ -43,6 +43,9 @@ SENTENCES=(
   "::error::The report could not be encrypted."
   "The comparison is finished."
   "Everything but the encrypted report is removed."
+  "::error::Not every file could be removed."
+  "::error::Not every container could be removed."
+  "::error::It could not be seen whether the containers are removed."
 )
 
 child="" stopped="" rc=0

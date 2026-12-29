@@ -182,6 +182,39 @@ for limit in lock_timeout=500 statement_timeout= idle_in_transaction_session_tim
   grep -q -- "$limit" <<<"$(PATH="$t/bin:$PATH" count >/dev/null; cat "$CALLS")" || fail "the counting has no $limit"
 done
 
+echo "--- the clean-up"
+mkdir "$t/clean"
+cat > "$t/clean/docker" <<'STUB'
+#!/usr/bin/env bash
+echo "madeup-id 12345" >&2
+case "$DOCKER $1 $2" in
+  down*) exit 1 ;;
+  blind-*" $1 $2") if [ "$1" = "${DOCKER#blind-}" ] && [[ "$1 $2" =~ ^ps|ls ]]; then exit 1; fi ;;
+  "ps ps "* | "volume volume ls" | "image image ls") echo madeup-left ;;
+esac
+STUB
+chmod +x "$t/clean/docker"
+clean_with() { # clean_with <what docker does>: the last line, after the exit code
+  mkdir -p "$t/c/work/from" "$t/c/out"; echo secret > "$t/c/work/from/x"; echo kept > "$t/c/out/report.md.age"
+  local rc=0
+  DOCKER="$1" PATH="$t/clean:$PATH" COMPARE_DIR="$t/c" "$script" clean > "$t/out" 2>&1 || rc=$?
+  [ ! -e "$t/c/work" ] || fail "the files stay when Docker is: $1"
+  [ -s "$t/c/out/report.md.age" ] || fail "the report is gone"
+  if grep -q madeup "$t/out"; then fail "the clean-up shows an output"; fi
+  echo "$rc $(cat "$t/out")"
+}
+[ "$(clean_with fine)" = "0 Everything but the encrypted report is removed." ] || fail "a clean-up that worked: $(cat "$t/out")"
+for how in down blind-ps blind-volume blind-image; do
+  [ "$(clean_with "$how")" = "1 ::error::It could not be seen whether the containers are removed." ] || fail "a clean-up that saw nothing ($how): $(cat "$t/out")"
+done
+for how in ps volume image; do
+  [ "$(clean_with "$how")" = "1 ::error::Not every container could be removed." ] || fail "a clean-up that left something ($how): $(cat "$t/out")"
+done
+printf '#!/bin/sh\nexit 1\n' > "$t/clean/rm"; chmod +x "$t/clean/rm"
+got="$(DOCKER=fine PATH="$t/clean:$PATH" COMPARE_DIR="$t/c" "$script" clean 2>&1)" && fail "files that stay are called removed"
+[ "$got" = "::error::Not every file could be removed." ] || fail "files that stay: $got"
+rm "$t/clean/rm"
+
 echo "--- the workflows"
 grep -q "if: github.ref == 'refs/heads/main'" "$wf" || fail "runs on other branches"
 grep -q 'environment: production' "$wf" || fail "no environment"

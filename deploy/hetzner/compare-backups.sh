@@ -267,13 +267,25 @@ report() {
   echo "The comparison is finished."
 }
 
+# Says "removed" only after it looked. The files go first, whatever Docker does.
 clean() {
-  mkdir -p "$work"
+  local left rc=0
+  rm -rf -- "${COMPARE_DIR:?}/work" || rc=1
+  quiet() { "$@" </dev/null >/dev/null 2>&1; } # its log went with them
   remove_containers from
   remove_containers to
   quiet docker image rm "$redis_image" || true
-  rm -rf -- "${COMPARE_DIR:?}/work"
-  echo "Everything but the encrypted report is removed."
+  if [ "$rc" != 0 ] || [ -e "${COMPARE_DIR:?}/work" ]; then echo "::error::Not every file could be removed."; rc=1; fi
+  if left="$(docker ps -aq --filter name=compare-from- --filter name=compare-to- 2>/dev/null)" \
+    && left+="$(docker volume ls -q --filter name=compare-from- --filter name=compare-to- 2>/dev/null)" \
+    && left+="$(docker image ls -q "$redis_image" 2>/dev/null)"; then
+    if [ -n "$left" ]; then echo "::error::Not every container could be removed."; rc=1; fi
+  else
+    echo "::error::It could not be seen whether the containers are removed."
+    rc=1
+  fi
+  if [ "$rc" = 0 ]; then echo "Everything but the encrypted report is removed."; fi
+  return "$rc"
 }
 
 case "${1:-}" in
