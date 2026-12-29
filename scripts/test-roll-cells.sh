@@ -87,6 +87,8 @@ fi
 #   ps-fail.<svc>       ("1" => ps exits 1)
 #   inspect-fail.<svc>  ("daemon" => stderr daemon error + exit 1;
 #                        "missing" => stderr "Error: No such object" + exit 1)
+#   db-volume           (default: "vol"; empty => the pool has no database volume)
+#   db-table            (what the database answers about its table of runs; default "present"; "fail" => exit 1)
 #   up-change.<svc>     ("0" => unchanged [default], "1" => replace with new cid/start)
 #   up-after.<svc>      (status after an `up` that exits 0; default "running healthy")
 #   up-breaks.<svc>     ("ps" or "inspect" => Docker stops answering after `up`)
@@ -130,6 +132,30 @@ if [ "${1:-}" = "events" ]; then
   if [ "$ev" = "__FAIL__" ]; then exit 1; fi
   if [ "$ev" = "__EMPTY__" ]; then exit 0; fi
   if [ -n "$ev" ]; then printf '%s\n' "$ev"; fi
+  exit 0
+fi
+
+if [ "${1:-}" = "ps" ]; then
+  [[ "$*" == *"label=com.docker.compose.project=tamma-cells "* ]] || exit 0
+  svc="$*"; svc="${svc#*com.docker.compose.service=}"; svc="${svc%% *}"
+  if [ "$(read_state "ps-fail.$svc" "0")" = "1" ]; then exit 1; fi
+  cid="$(read_state "cid.$svc" "cid-$svc-v1")"
+  if [ "$cid" != "missing" ] && [ -n "$cid" ]; then printf '%s\n' "$cid"; fi
+  exit 0
+fi
+
+if [ "${1:-}" = "exec" ]; then
+  cat >/dev/null
+  v="$(read_state "db-table" "present")"
+  if [ "$v" = "fail" ]; then exit 1; fi
+  printf '%s\n' "$v"
+  exit 0
+fi
+
+if [ "${1:-}" = "volume" ]; then
+  v="$(read_state "db-volume" "vol")"
+  if [ "$v" = "fail" ]; then exit 1; fi
+  [ -z "$v" ] || printf '%s\n' "$v"
   exit 0
 fi
 
@@ -184,7 +210,7 @@ if [ "${1:-}" = "compose" ]; then
   case "$sub" in
     config)
       if [ "$(read_state "config-fail" "0")" = "1" ]; then exit 1; fi
-      printf '{"services":{'
+      printf '{"name":"tamma-cells","services":{'
       for p in desktop saas; do for n in 1 2; do printf '"%s-cell-%s":{"image":"stub:%s"},' "$p" "$n" "$p"; done; done
       printf '"gateway":{}}}\n'
       ;;
@@ -419,7 +445,7 @@ for after in "running starting" "running unhealthy" "exited none" "ps" "inspect"
     first=desktop-cell-1 second=desktop-cell-2
     case "$start" in
       replace) printf '1' > "$stub/state/up-change.$first" ;;
-      fresh) printf 'missing' > "$stub/state/cid.$first"; printf 'missing' > "$stub/state/cid.$second" ;;
+      fresh) printf 'missing' > "$stub/state/cid.$first"; printf 'missing' > "$stub/state/cid.$second"; printf 'missing' > "$stub/state/db-table" ;;
       repair) first=desktop-cell-2 second=desktop-cell-1; printf 'exited none' > "$stub/state/status.$first" ;;
     esac
     case "$after" in
@@ -495,13 +521,54 @@ for bad in image.desktop-cell-2=sha256:other config-fail=1; do
   [ ! -s "$stub/events" ] || fail "$bad: cells were touched: [$(cat "$stub/events")]"
 done
 
-# 9. Fresh installation (no containers yet): brings up every cell one by one with -t 60.
+# 8c. The same for a cell of the pool that is not named, whether the named one exists or not, and for a second container.
+for named in cid-desktop-cell-1-v1 missing; do
+  reset_stub
+  printf '%s' "$named" > "$stub/state/cid.desktop-cell-1"
+  printf 'sha256:other' > "$stub/state/image.desktop-cell-2"
+  run_roll 1 "$stub/docker-compose.cells.yml" -- desktop-cell-1=desktop
+  grep -q 'Only a pool move changes the engine' <<<"$OUT" || fail "8c ($named): the other cell of the pool was not looked at: [$OUT]"
+  [ ! -s "$stub/events" ] || fail "8c ($named): cells were touched: [$(cat "$stub/events")]"
+done
+reset_stub
+printf 'cid-desktop-cell-1-v1\ncid-old-v1' > "$stub/state/cid.desktop-cell-1"
+printf 'sha256:other' > "$stub/state/image.old"
+run_roll 1 "$stub/docker-compose.cells.yml" -- desktop-cell-1=desktop desktop-cell-2=desktop
+[ ! -s "$stub/events" ] || fail "8c: a second container with another image was not looked at: [$(cat "$stub/events")]"
+# One cell is gone and the other one has the image: the missing one is started.
 reset_stub
 printf 'missing' > "$stub/state/cid.desktop-cell-1"
-printf 'missing' > "$stub/state/cid.desktop-cell-2"
-run_roll 0 "$stub/docker-compose.cells.yml" -- desktop-cell-1=desktop desktop-cell-2=desktop
-[ "$(normalize_wt_events < "$stub/events" | grep -c '^up d=1 no_deps=0 t=60 wait=1 wt=230\.\.240 ')" -eq 2 ] \
-  || fail "fresh install did not bring up both cells: [$(cat "$stub/events")]"
+run_roll 0 "$stub/docker-compose.cells.yml" -- desktop-cell-1=desktop
+[ "$(grep -c '^up .* desktop-cell-1$' "$stub/events")" -eq 1 ] || fail "8c: the missing cell was not started: [$(cat "$stub/events")]"
+
+# 8d. A database but no cell to compare with: nothing is started, also when the database can't be asked.
+for bad in db-table=present db-table=fail db-table=other db-volume=fail cid.elsa-desktop-db=missing; do
+  reset_stub
+  printf 'missing' > "$stub/state/cid.desktop-cell-1"
+  printf 'missing' > "$stub/state/cid.desktop-cell-2"
+  printf '%s' "${bad#*=}" > "$stub/state/${bad%%=*}"
+  run_roll 1 "$stub/docker-compose.cells.yml" -- desktop-cell-1=desktop desktop-cell-2=desktop
+  grep -qE "has a database but no cells|could not be asked whether it has a database" <<<"$OUT" || fail "8d ($bad): did not stop with its reason: [$OUT]"
+  [ ! -s "$stub/events" ] || fail "8d ($bad): cells were touched: [$(cat "$stub/events")]"
+done
+
+# 8e. The comparison is the normal deploy's own: without that script nothing is started.
+mkdir -p "$stub/alone"; cp "$script" "$stub/alone/"
+reset_stub
+( script="$stub/alone/roll-cells.sh"; failures=0; run_roll 1 "$stub/docker-compose.cells.yml" -- desktop-cell-1=desktop desktop-cell-2=desktop; [ "$failures" -eq 0 ] ) || fail "8e: rolled without apply-pool-pins.sh"
+[ ! -s "$stub/events" ] || fail "8e: cells were touched: [$(cat "$stub/events")]"
+
+# 9. Fresh installation (no containers yet): brings up every cell one by one with -t 60. The deploy has started the
+#    databases by then, so there may be one already, still without the table of runs.
+for new in db-volume= db-table=missing; do
+  reset_stub
+  printf 'missing' > "$stub/state/cid.desktop-cell-1"
+  printf 'missing' > "$stub/state/cid.desktop-cell-2"
+  printf '%s' "${new#*=}" > "$stub/state/${new%%=*}"
+  run_roll 0 "$stub/docker-compose.cells.yml" -- desktop-cell-1=desktop desktop-cell-2=desktop
+  [ "$(normalize_wt_events < "$stub/events" | grep -c '^up d=1 no_deps=0 t=60 wait=1 wt=230\.\.240 ')" -eq 2 ] \
+    || fail "fresh install ($new) did not bring up both cells: [$(cat "$stub/events")]"
+done
 
 # 10. Overall deadline (CELL_ROLL_BUDGET) clamps --wait-timeout.
 reset_stub

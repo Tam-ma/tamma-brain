@@ -231,6 +231,7 @@ case "${1:-}" in
       if [[ "${!#}" == *":${i%%=*}" ]]; then echo "${i#*=}"; exit 0; fi
     done; exit 1 ;;
   exec)
+    if [[ "$*" == *psql* ]]; then cat >/dev/null; if [ "${PINS_TABLE:-present}" = "fail" ]; then exit 1; fi; echo "${PINS_TABLE:-present}"; exit 0; fi
     if [ "${PINS_HEALTH_BAD:-0}" = "1" ]; then exit 1; fi
     if [ "${PINS_HEALTH_NO_FLOWS:-0}" = "1" ]; then printf '{"ready":true}\n'; exit 0; fi
     printf '{"ready":true,"flows":{"channel":"%s","seq":1,"checked_at":"2026-01-01T00:00:00Z","last_failure":null}}\n' "${PINS_FLOW_CHANNEL:-production}" ;;
@@ -333,6 +334,11 @@ run_pins 0 "recorded image, neither containers nor a database" "$stub/pins/old.e
 for e in old none; do
   run_pins 3 "a database but no containers ($e.env)" "$stub/pins/$e.env" PINS_VOLUMES="elsa-saas-pg" PINS_IMAGES="$local_imgs"
 done
+# Only one that answers that it has no table of runs is new. Any other answer, or none, is not.
+for t in present fail other; do
+  run_pins 3 "a database without cells, table: $t" "$stub/pins/none.env" PINS_VOLUMES="elsa-saas-pg" PINS_CELLS="elsa-saas-db=sha256:db" PINS_TABLE="$t"
+done
+run_pins 0 "an empty database without cells" "$stub/pins/none.env" PINS_VOLUMES="elsa-saas-pg" PINS_CELLS="elsa-saas-db=sha256:db" PINS_TABLE=missing
 run_pins 3 "volumes can't be read" "$stub/pins/none.env" PINS_VOLUMES_DOWN=1
 # Another Compose project on this host does not count, and the project can be named.
 run_pins 0 "cells and database of another project" "$stub/pins/old.env" PINS_PROJECT=other PINS_CELLS="${same//sha256:c/sha256:x}" PINS_VOLUMES="elsa-saas-pg" PINS_IMAGES="$local_imgs"
