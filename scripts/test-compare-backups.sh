@@ -103,16 +103,21 @@ elif any("psql" in a for a in args):
     if os.environ.get("BAD") == "sql": print("ERROR: madeup-id 1"); sys.exit(3)
     print("Elsa.Bookmarks|4\nElsa.WorkflowInstances|2")
 else:
+    # MOVES: how many commands in all see a changing store, and how it changes.
+    how, _, times = os.environ.get("MOVES", ":0").partition(":")
+    calls = open(os.environ["CALLS"]).read().count("--no-auth-warning")
     rest = args[args.index("rcli") + 1:]
     if rest == ["PING"]: print("PONG")
-    elif rest == ["--scan"]: print("\n".join([*keys, *list(keys)[:2]]))  # SCAN may repeat a key
+    elif rest == ["--scan"]:
+        if how == "new" and calls <= int(times): keys[f"madeup:new:{calls}"] = {}
+        print("\n".join([*keys, *list(keys)[:2]]))  # SCAN may repeat a key
     elif not rest:
         for line in sys.stdin.read().splitlines():
             with open(os.environ["CALLS"], "a") as f: f.write(json.dumps(line) + "\n")
             command, key = line.split(" ")
             if os.environ.get("BAD") == "redis": print("ERR madeup-id")
-            elif command == "PTTL": print(keys[key]["ttl"])
-            elif command == "HLEN": print(keys[key]["len"])
+            elif command == "PTTL": print(-2 if how == "gone" and calls <= int(times) else keys.get(key, {"ttl": -1})["ttl"])
+            elif command == "HLEN": print(0 if how == "empty" and calls <= int(times) else keys[key]["len"])
             else: sys.exit(1)
 STUB
 chmod +x "$t/bin/docker"
@@ -131,6 +136,29 @@ out="$(BAD=sql count)"
 out="$out$(BAD=redis count)"
 [[ "$out" == *"failed redis"*end ]] || fail "a Redis that fails: $out"
 if grep -q 'madeup' <<<"$out"; then fail "an error of a store is shown"; fi
+# A tool that fails without a word: the part must fail, or not have needed it.
+mkdir "$t/broken"
+for tool in sort uniq sed wc grep paste tr cat; do
+  printf '#!/bin/sh\nexit 1\n' > "$t/broken/$tool"; chmod +x "$t/broken/$tool"
+  : > "$CALLS"
+  out="$(PATH="$t/broken:$t/bin:$PATH" "$root/deploy/hetzner/count-stores.sh" 2>&1)"
+  rm "$t/broken/$tool"
+  [[ "$out" == *"failed redis"*end ]] || LC_ALL=C sort <(sed 1d <<<"$out") | cmp -s - "$t/got-counts" || fail "$tool fails, and the counts look complete"
+done
+# A store that changes: read again, and after too often given up. A read has a scan and two questions.
+for how in new gone empty; do
+  out="$(MOVES="$how:4" count | sed 1d | LC_ALL=C sort)"
+  if [ "$how" = new ]; then [[ "$out" == *"ok redis"* ]] || fail "a store that changed once is not read again"
+  else [ "$out" = "$(cat "$t/got-counts")" ] || fail "a store that changed once is not read again ($how)"; fi
+  out="$(MOVES="$how:99" count)"
+  [[ "$out" == *"failed redis"*end ]] || fail "a store that keeps changing is counted ($how)"
+  [ "$(grep -c -- '--scan' "$CALLS")" = 4 ] || fail "a store that keeps changing is not read four times ($how)"
+done
+# What keeps it out of the way of others; the test with Docker shows that it works.
+for limit in lock_timeout=500 statement_timeout= idle_in_transaction_session_timeout= client_connection_check_interval= pg_blocking_pids \
+  'timeout -k 5 60 psql' 'timeout -k 5 30 redis-cli'; do
+  grep -q -- "$limit" <<<"$(PATH="$t/bin:$PATH" count >/dev/null; cat "$CALLS")" || fail "the counting has no $limit"
+done
 
 echo "--- the workflows"
 grep -q "if: github.ref == 'refs/heads/main'" "$wf" || fail "runs on other branches"
@@ -255,6 +283,48 @@ STUB
       live_redis INFO commandstats </dev/null | grep -oE '^cmdstat_[a-z|]+' | grep -vE 'info|scan|ping|auth|pttl|hlen|hello|command'
     } | sha256sum
   }
+
+  # >>> giving way
+  # A migration and the counting want the same tables: the counting ends, the migration does not.
+  saas() { docker exec -i compare-test-live-saas psql -X -q -t -A -v ON_ERROR_STOP=1 -U elsa -d elsa "$@"; }
+  counting="$root/deploy/hetzner/count-stores.sh"
+  # Copies in which each count takes a second, and one that may only take two in all.
+  sed 's/count(\*) from %I\.%I/&, pg_sleep(1)/' "$counting" > "$t/slow.sh"
+  sed 's/timeout -k 5 60 psql/timeout -k 5 2 psql/' "$t/slow.sh" > "$t/short.sh"
+  if cmp -s "$counting" "$t/slow.sh" || cmp -s "$t/slow.sh" "$t/short.sh"; then fail "the copies are no copies"; fi
+  COUNT_PROJECT=compare-test-live bash "$counting" > "$t/counted" 2>&1
+  grep -qx 'ok saas' "$t/counted" || fail "without a migration the counting fails"
+  # It holds the last table and then wants the first one, which the counting has by then.
+  saas -c 'begin; lock table "Elsa"."WorkflowInstances" in access exclusive mode; select pg_sleep(3); alter table "Elsa"."Bookmarks" add column madeup1 int; commit' \
+    > "$t/ddl" 2>&1 & ddl=$!
+  sleep 1
+  SECONDS=0
+  COUNT_PROJECT=compare-test-live bash "$counting" > "$t/counted" 2>&1
+  took=$SECONDS
+  grep -qx 'failed saas' "$t/counted" || fail "the counting waits for a lock"
+  if grep -q '^table saas' "$t/counted"; then fail "a part that failed has counts"; fi
+  [ "$took" -le 3 ] || fail "the counting took $took s to give up"
+  wait "$ddl" || fail "the migration failed: $(cat "$t/ddl")"
+  # It wants a table that was counted already, while the others still are.
+  COUNT_PROJECT=compare-test-live bash "$t/slow.sh" > "$t/counted" 2>&1 & slow=$!
+  for _ in $(seq 1 80); do
+    [ "$(saas -c "select count(*) from pg_locks where relation = '\"Elsa\".\"Bookmarks\"'::regclass and granted" </dev/null)" = 0 ] || break
+    sleep 0.1
+  done
+  SECONDS=0
+  saas -c 'alter table "Elsa"."Bookmarks" add column madeup2 int' </dev/null > "$t/ddl" 2>&1 || fail "the migration failed: $(cat "$t/ddl")"
+  took=$SECONDS
+  wait "$slow" || true
+  [ "$took" -le 3 ] || fail "the migration waited $took s for the counting"
+  grep -qx 'failed saas' "$t/counted" || fail "the counting did not give way"
+  # The time limit is inside: nothing goes on in the database after it.
+  COUNT_PROJECT=compare-test-live bash "$t/short.sh" > "$t/counted" 2>&1
+  grep -qx 'failed saas' "$t/counted" || fail "the counting has no time limit"
+  sleep 3
+  [ "$(saas -c "select count(*) from pg_stat_activity where query like '%pg_sleep(1)%' and pid <> pg_backend_pid()" </dev/null)" = 0 ] \
+    || fail "the counting goes on after its time"
+  saas -c 'alter table "Elsa"."Bookmarks" drop column madeup1, drop column madeup2' </dev/null
+  # <<< giving way
 
   backup from "$t0" 2026-01-01 all
   backup to "$t1" 2026-01-02 all
