@@ -387,6 +387,7 @@ Rules for all steps:
 - From step 4 on, always finish with steps 15 and 16, also after a `STOP`.
 - A window was closed by mistake? Begin again at step 1. If the pool is open already, do steps 1 and 15.
 - Steps 4 and 15 restart the gateway. Both pools are interrupted for some seconds each time. Between them the gateway refuses the usual admin token, so other callers of the admin API get an error until step 15 is done.
+- **There is no way by hand for a pool that stopped while reopening, also when none of its cells is active.** Don't start or register a cell, don't change the move file, and don't restore. Wait for GitHub.
 - Never put an older copy of the move file back. The steps trust what it says.
 
 **Is it still running?** A lost connection does not always end the move. It can go on for up to 191 minutes, and it opens the pool again by itself where it can. If this says `STOP`, wait and paste it again. Do not end the script.
