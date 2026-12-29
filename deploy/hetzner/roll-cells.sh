@@ -32,6 +32,10 @@
 # - When a pool's database started after its cells (the deploy has just replaced it), those cells
 #   end some seconds later and Docker starts them again. Waits for that before it looks at the
 #   pool, at most a minute, and then goes on by the rules above.
+# - A cell that runs on without getting healthy doesn't end, so Docker never starts it again, and
+#   `up` leaves an unchanged container alone. It is started again once, in its own container, but
+#   only when it gave no good answer itself for CELL_STUCK_AFTER seconds while its database was
+#   healthy: Docker's "unhealthy" can be older than the cell's recovery.
 # - Enforces one overall deadline (CELL_ROLL_BUDGET, default 900s) limiting
 #   waiting for health so post-rollout checks always fit inside the job limit.
 #
@@ -47,6 +51,8 @@
 #   CELL_WAIT_TIMEOUT      Per-cell health wait timeout in seconds (default 240).
 #   CELL_ROLL_BUDGET       Overall rollout budget in seconds (default 900).
 #   CELL_WAIT_RETRY_SLEEP  Sleep between retries for flow-store pools (default 10).
+#   CELL_STUCK_AFTER       Seconds without a good answer before a new start (default 60).
+#   CELL_START_RESERVE     Seconds a new start needs besides its stop (default 60).
 set -euo pipefail
 
 if [ "$#" -lt 3 ]; then
@@ -100,11 +106,15 @@ wait_timeout="${CELL_WAIT_TIMEOUT:-240}"
 roll_budget="${CELL_ROLL_BUDGET:-900}"
 retry_sleep="${CELL_WAIT_RETRY_SLEEP:-10}"
 cmd_timeout="${CELL_CMD_TIMEOUT:-30}"
+stuck_after="${CELL_STUCK_AFTER:-60}"
+start_reserve="${CELL_START_RESERVE:-60}"
 [[ "$stop_timeout" =~ ^[1-9][0-9]{0,2}$ ]] || stop_timeout=60
 [[ "$wait_timeout" =~ ^[1-9][0-9]{0,2}$ ]] || wait_timeout=240
 [[ "$roll_budget" =~ ^[1-9][0-9]{0,3}$ ]] || roll_budget=900
 [[ "$retry_sleep" =~ ^[1-9][0-9]{0,2}$ ]] || retry_sleep=10
 [[ "$cmd_timeout" =~ ^[1-9][0-9]{0,2}$ ]] || cmd_timeout=30
+[[ "$stuck_after" =~ ^[1-9][0-9]{0,2}$ ]] || stuck_after=60
+[[ "$start_reserve" =~ ^[1-9][0-9]{0,2}$ ]] || start_reserve=60
 flows_on="${CELL_FLOWS_ON:-}"
 
 # Bounded call helper: ends with SIGTERM after <secs> and SIGKILL 10s later.
@@ -199,15 +209,16 @@ pool_reads_store() {
   return 1
 }
 
-# Sets CELL_CID to the container id (empty if no container exists).
+# Sets CELL_CID to the container id (empty if no container exists), CELL_CIDS to all of them.
 # Returns 1 if `docker compose ps` itself failed (Docker unreachable/error).
 cell_cid() {
   local out rc=0
-  CELL_CID=""
+  CELL_CID="" CELL_CIDS=""
   out="$(run_bounded "$cmd_timeout" docker compose -f "$compose_file" "${profiles[@]+"${profiles[@]}"}" ps -a -q "$1" </dev/null 2>/dev/null)" || rc=$?
   if [ "$rc" -ne 0 ]; then
     return 1
   fi
+  CELL_CIDS="$out"
   CELL_CID="$(head -n1 <<<"$out")"
   return 0
 }
@@ -256,6 +267,19 @@ check_cell_healthy() {
   [ -n "$CELL_STATE" ] || return 1
   read -r st hl _rest <<<"$CELL_STATE"
   is_healthy_state "$st" "$hl"
+}
+
+# Asks this very container, now, what Docker's health check asks. Returns 0 for a good answer, 1 for
+# none or a bad one, 2 if the question itself didn't work.
+cell_answers() {
+  local rc=0
+  run_bounded 15 docker exec "$1" curl --http2-prior-knowledge -fsS -o /dev/null --max-time 5 \
+    http://localhost:8080/internal/brain/v1/health </dev/null >/dev/null 2>&1 || rc=$?
+  case "$rc" in
+    0) return 0 ;;
+    7|22|28|52|56) return 1 ;; # curl: refused, an error status, too slow, empty, broken off
+    *) return 2 ;;
+  esac
 }
 
 # Sets STARTED_AT to a service's start time, to the second; empty if it has no container or Docker
@@ -341,7 +365,7 @@ roll_one_cell() {
   local cell="$1" pool="$2"
   local old_cid="" old_st="" old_sa="" was_running=0
   local since_ts reads_store=0 cell_start cell_deadline rem wt healthy=0 health_rc=0
-  local new_cid="" new_sa=""
+  local new_cid="" new_sa="" started_again=0 stuck_since="" stuck_state="" answer_rc said=""
 
   if ! cell_cid "$cell"; then
     echo "::error title=Elsa cell rollout::Could not query Docker for $cell in pool $pool; stopping before touching $cell."
@@ -396,6 +420,47 @@ roll_one_cell() {
         break
       fi
       [ "$health_rc" -ne 2 ] || break
+    fi
+    # Only the one container from before: one that was just replaced fails for a reason of its own.
+    if [ -n "$old_cid" ] && cell_cid "$cell" && [ "$CELL_CIDS" = "$old_cid" ] \
+       && cell_state "$old_cid" && [[ "$CELL_STATE" == "running unhealthy "* ]]; then
+      if [ "$CELL_STATE" != "$stuck_state" ]; then stuck_state="$CELL_STATE" stuck_since=""; fi
+      answer_rc=0
+      cell_answers "$old_cid" || answer_rc=$?
+      if [ "$answer_rc" -eq 0 ]; then
+        stuck_since=""
+        [ "$said" = answers ] || echo "$cell answers; waiting for Docker to see it"
+        said=answers
+        sleep "$retry_sleep"
+        continue
+      fi
+      if [ "$started_again" -eq 0 ]; then
+        if [ "$answer_rc" -ne 1 ] || ! check_cell_healthy "elsa-${pool}-db"; then
+          stuck_since=""
+        elif [ -z "$stuck_since" ]; then
+          stuck_since=$SECONDS
+        fi
+        if [ -n "$stuck_since" ] && [ $((SECONDS - stuck_since)) -ge "$stuck_after" ] \
+           && cell_state "$old_cid" && [ "$CELL_STATE" = "$stuck_state" ]; then
+          # The last look at the time, right before the stop: it has to leave room for the start.
+          if [ "$SECONDS" -lt "$cell_deadline" ] \
+             && [ $((roll_deadline - SECONDS)) -ge $((stop_timeout + 20 + start_reserve)) ]; then
+            started_again=1
+            echo "::warning title=Elsa cell rollout::$cell runs but does not answer; starting it again once"
+            run_bounded --keep-lock "$((stop_timeout + 10))" docker restart -t "$stop_timeout" "$old_cid" </dev/null >/dev/null || true
+            # The new start gets the time any cell gets, inside the overall budget.
+            cell_deadline=$((SECONDS + wait_timeout))
+            if [ "$cell_deadline" -gt "$roll_deadline" ]; then cell_deadline=$roll_deadline; fi
+            continue
+          fi
+          [ "$said" = late ] || echo "$cell does not answer, but the time left is too short to start it again"
+          said=late
+        fi
+        if [ -n "$stuck_since" ] && [ "$SECONDS" -lt "$cell_deadline" ]; then
+          sleep "$retry_sleep"
+          continue
+        fi
+      fi
     fi
     if [ "$reads_store" -eq 1 ] && [ "$SECONDS" -lt "$cell_deadline" ]; then
       sleep "$retry_sleep"
