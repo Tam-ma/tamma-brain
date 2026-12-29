@@ -290,7 +290,7 @@ Tamma Desktop only.
 - `end` answers `{run_id, ended}`, nothing else.
 - `where` and `end` also answer after the subscription has ended; `start` and `report` then get
   `403` with `ENTITLEMENT.TAMMA_AI_REQUIRED`. They also answer a client below the minimum
-  version; the other messages then get `426`.
+  version, and so does the list of open runs (below); the other messages then get `426`.
 - While it is switched off, `start` of a run that isn't there gets `404 no_block_version`;
   a run that is there still answers every message.
 - **The list of flows.** With `blocks_v1` in the request's `x-tamma-client-capabilities`,
@@ -302,8 +302,8 @@ Tamma Desktop only.
 - **The open runs.** `/v1/workflows/active` with `{"blocks_v1": true, "computer": "…"}`, both or
   neither, adds `blocks_v1_runs`: `{run_id, flow, version, block, on_this_computer}`, or
   `{run_id}` alone for one that can't be read whole. `more` stands for both lists. After the
-  subscription has ended the request is answered too, but without `runs`: that says nothing
-  about them. Never take it for an empty list.
+  subscription has ended, and for a client below the minimum version, the request is answered
+  too, but without `runs`: that says nothing about them. Never take it for an empty list.
 
 ## Pause and resume (protocol v2)
 
