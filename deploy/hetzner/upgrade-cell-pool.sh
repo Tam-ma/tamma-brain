@@ -167,8 +167,8 @@ CLOSE_TO_END_BUDGET=$(( 27 * B_CMD + 4 * B_GROUP + DRAIN_WAIT + 4 + 2 * B_STOP +
 #   4 manifest reads with one shared limit (B_MANIFEST) + open runs (B_CMD) + way back and check_space (B_CMD + B_GROUP) +
 #   trial dump (B_DUMP_OP) + stuck/unexpected (B_CMD + B_UNEXP) + gateway and check_space (2*B_CMD + B_GROUP) +
 #   live checks of the other pool's cells (4*B_CMD) + the database's image (B_GROUP).
-# A move that has begun may have to pull the database's image, too (DB_PULL_LIMIT + KILL_GRACE + 3*B_CMD). It makes no trial
-#   dump (B_DUMP_OP), which takes longer, so it stays below this sum.
+# A move that has begun may have to pull the database's image (DB_PULL_LIMIT + KILL_GRACE + 3*B_CMD) and to start the
+#   database (B_UP + 5*B_CMD), too: 940s. It makes no trial dump (B_DUMP_OP), which takes longer, so it stays below this sum.
 # shellcheck disable=SC2034
 TOTAL_WORST_CASE_BUDGET=$(( 32 * B_CMD + 6 * B_GROUP + B_MANIFEST + B_PULL + B_DUMP_OP + B_UNEXP + CLOSE_TO_END_BUDGET ))
 
@@ -479,7 +479,7 @@ fail_stop() {
   # far it came. Only these name their own next step.
   case "$1" in
     preflight_backup|backup_verify|preflight_restore_image_mismatch|restore_flows_missing|post_move_flows_missing) BY_HAND=1 ;;
-    legacy_move_file|older_move_file|move_file_unreadable|done_file_unreadable|other_pool_*|restore_flows_stale|post_move_*|pull_db_image) ;;
+    legacy_move_file|older_move_file|move_file_unreadable|done_file_unreadable|other_pool_*|restore_flows_stale|post_move_*|pull_db_image|database_volume|start_database|start_again_database) ;;
     *) NEXT_BY_STATE=1 ;;
   esac
   echo "::error title=Pool ${POOL} ${ACTION} failed ($1)::$2" >&2
@@ -538,13 +538,24 @@ bind_tag() {
   run_bounded --keep-lock "$CMD_TIMEOUT" docker tag "$2" "$1" >>"$DETAIL_LOG" 2>&1 && [ "$(image_id "$1")" = "$2" ]
 }
 
+# Compose may replace the database's container when it starts the cells, and what is read afterwards needs the one that
+# runs now. So every start goes through here. Returns 1 if they did not start, 2 if there is not exactly one
+# running database container then; DB_CID is empty in that case.
+DB_CID=""
+up_services() {
+  local flag=()
+  if [[ "$1" == --* ]]; then flag=("$1"); shift; fi
+  run_bounded --keep-lock "$UP_LIMIT" "${DC[@]}" up --pull never -d "${flag[@]}" --wait --wait-timeout "$WAIT_TIMEOUT" "$@" </dev/null >>"$DETAIL_LOG" 2>&1 || return 1
+  find_db || return 2
+}
+find_db() { DB_CID=""; DB_CID="$(single_running_cid "$DB_SVC")"; }
+
 # Before the old cells open again: both hold the list the store has now. If the store can't be read, the
 # newest list this move has seen is enough: they would have kept it without this move too.
 # FLOW_SEQ in the move file rises with every newer list that is seen, so a later attempt still knows it.
 old_cells_hold_current_list() {
   local deadline=$(( SECONDS + GO_BACK_LIST_WAIT )) f1="" f2="" want="" r1="" r2="" store="" n=""
   if [ -z "${FLOW_CHANNEL:-}" ] || [[ ! "${FLOW_SEQ:-}" =~ ^[0-9]+$ ]]; then return 0; fi
-  if [ -z "${DB_CID:-}" ]; then DB_CID="$(single_running_cid "$DB_SVC" || true)"; fi
   while :; do
     r1="$(within_deadline "$deadline" read_cell_flows "$CELL1" || true)"; r2="$(within_deadline "$deadline" read_cell_flows "$CELL2" || true)"
     store=""
@@ -572,7 +583,7 @@ raise_flow_seq() {
 }
 
 go_back() {
-  local old_bak w_end gb_rc1=0 gb_rc2=0 gb_p1 gb_p2 studio_svcs=()
+  local old_bak w_end gb_up=0 gb_rc1=0 gb_rc2=0 gb_p1 gb_p2 studio_svcs=()
   echo ">>> [${POOL}] No new cell was started yet: starting the old cells and opening the pool again" || true
   # A signal can arrive while the cells are still being stopped: let that end first (bounded).
   if [ -n "${stop_pid:-}" ]; then
@@ -619,7 +630,9 @@ go_back() {
   old_bak="$BACKUP_FILE"; BACKUP_FILE="" BACKUP_SHA256="" CLOSED_AT="" CELLS_STARTED="no"
   write_move_file_raw || return 1
   if [ -n "$old_bak" ]; then rm -f "$old_bak"; fi
-  run_bounded --keep-lock "$UP_LIMIT" "${DC[@]}" up --pull never -d --no-recreate --wait --wait-timeout "$WAIT_TIMEOUT" "$CELL1" "$CELL2" </dev/null >>"$DETAIL_LOG" 2>&1 || return 1
+  up_services --no-recreate "$CELL1" "$CELL2" || gb_up=$?
+  if [ "$gb_up" -eq 2 ]; then echo "There is not exactly one running container of ${DB_SVC}; not opening." >&2 || true; fi
+  if [ "$gb_up" -ne 0 ]; then return 1; fi
   WANT_IMG_ID="$OLD_IMAGE_ID"
   wait_cell_ready "$CELL1" 9>&- & gb_p1=$!
   wait_cell_ready "$CELL2" 9>&- & gb_p2=$!
@@ -1811,6 +1824,24 @@ EOF
   fail_stop "$step" "${what} Pool ${POOL} is still CLOSED and nothing was lost. ${NEXT_STEP}${IF_AGAIN:+ | ${IF_AGAIN}}"
 }
 
+# Stops before this attempt has touched the pool; its own action goes on later. $3 is what has to be done before that.
+fail_same_action() {
+  local step="$1" what="$2" first="${3:-}" with="pool_upgrade_action=${ACTION}, pool_upgrade_pool=${POOL}" state=""
+  case "$ACTION" in
+    restore) with="${with}, pool_upgrade_image_tag= (empty), pool_upgrade_restore_move_id=${RESTORE_MOVE_ID}" ;;
+    start_again) ;;
+    *) with="${with}, pool_upgrade_image_tag=$(tag_of_image "$TARGET_IMAGE")" ;;
+  esac
+  CAN_GO_BACK=0 GROUP_END=""
+  detect_pool_state
+  if [ "$POOL_STATE" = "closed" ]; then state="still CLOSED"; else state="not opened by this attempt (the gateway has it as ${POOL_STATE})"; fi
+  NEXT_STEP="Next step: ${first}repeat the same action: run workflow \"Deploy Hetzner Docker Compose\" (.github/workflows/deploy-hetzner.yml) with ${with}"
+  IF_AGAIN="If it stops here again: do nothing by hand and tell the coordinator"
+  SUMMARY_PRINTED=1
+  printf '%s\n' "POOL_MOVE_SUMMARY_BEGIN" "### Pool move stopped: \`${step}\`" "" "- Status: pool \`${POOL}\` is ${state} (move \`${MOVE_ID:-unknown}\`)." "- ${NEXT_STEP}" "- ${IF_AGAIN}" "POOL_MOVE_SUMMARY_END"
+  fail_stop "$step" "${what} Pool ${POOL} is ${state}. ${NEXT_STEP} | ${IF_AGAIN}"
+}
+
 fail_post_move_manifest_unreadable() {
   set_next_step
   fail_post_move "post_move_manifest_unreadable" "Could not read post-move manifest from $1 within ${MANIFEST_TIMEOUT}s." "$1"
@@ -2062,17 +2093,20 @@ list_still_current() {
 
 image_id() { run_bounded "$CMD_TIMEOUT" docker image inspect --format '{{.Id}}' "$1" 2>>"$DETAIL_LOG" || true; }
 
-# The image that the compose file names for the pool's database.
-compose_db_image() {
-  run_bounded "$CMD_TIMEOUT" "${DC[@]}" config --format json 2>>"$DETAIL_LOG" \
-    | python3 -c 'import json, sys; print(json.load(sys.stdin)["services"][sys.argv[1]]["image"])' "$DB_SVC" 2>/dev/null
+# What the compose file names for the pool's database: its image, or the volume with its data.
+compose_db() {
+  run_bounded "$CMD_TIMEOUT" "${DC[@]}" config --format json 2>>"$DETAIL_LOG" | python3 -c '
+import json, sys
+c = json.load(sys.stdin); s = c["services"][sys.argv[1]]
+if sys.argv[2] == "image": print(s["image"])
+else: print(*[c["volumes"][v["source"]]["name"] for v in s["volumes"] if v["type"] == "volume" and v["target"] == "/var/lib/postgresql/data"])' "$DB_SVC" "$1" 2>/dev/null
 }
 
 # Compose starts the database again together with the cells if the compose file names another image for it, and
 # without that image on the host the cells would not start in a pool that is closed by then.
 check_db_image() {
   local ref="" want="" have="" why="" GROUP_END=$((SECONDS + GROUP_TIMEOUT))
-  ref="$(compose_db_image)" || ref=""
+  ref="$(compose_db image)" || ref=""
   have="$(run_bounded "$CMD_TIMEOUT" docker inspect --format '{{.Image}}' "$DB_CID" 2>>"$DETAIL_LOG")" || have=""
   if [ -n "$ref" ]; then want="$(image_id "$ref")"; fi
   if [ -z "$ref" ] || [ -z "$have" ]; then why="Could not read which image ${DB_SVC} runs, or which one the Compose file names"
@@ -2086,13 +2120,31 @@ check_db_image() {
 # was closed. They bring a missing image themselves, before they touch a container. If that fails the pool stays as it is.
 fetch_db_image() {
   local ref=""
-  ref="$(compose_db_image)" || ref=""
+  ref="$(compose_db image)" || ref=""
   # A compose file that can't be read is refused by the checks that follow.
   if [ -z "$ref" ] || [ -n "$(image_id "$ref")" ]; then return 0; fi
   echo ">>> [${POOL}] Pulling ${ref}, the image of ${DB_SVC}, which is not on the host"
   if run_bounded --keep-lock "$DB_PULL_LIMIT" docker pull "$ref" >/dev/null 2>>"$DETAIL_LOG" && [ -n "$(image_id "$ref")" ]; then return 0; fi
-  CAN_GO_BACK=0
-  fail_preflight "pull_db_image" "Could not pull ${ref}, the image that the Compose file names for ${DB_SVC}. No container, setting or database was touched by this attempt, and the pool stays as it was. Repeat the same action (${ACTION}) once the image can be pulled."
+  fail_same_action "pull_db_image" "Could not pull ${ref}, the image that the Compose file names for ${DB_SVC}. No container, setting or database was touched by this attempt." "make sure the image can be pulled, then "
+}
+
+# No container of the pool's database runs. An answer that can't be read is not that.
+db_is_down() {
+  local out=""
+  out="$(service_cids running "$DB_SVC")" && [ -z "$out" ]
+}
+
+# Starts the pool's database, and the services named in "$@", waits until they are healthy and sets DB_CID. If the
+# database does not run, its volume has to be there: Compose would make a new, empty one.
+start_pool_db() {
+  local vol=""
+  if ! single_running_cid "$DB_SVC" >/dev/null; then
+    vol="$(compose_db volume)" || vol=""
+    if [ -z "$vol" ] || [ "$(run_bounded "$CMD_TIMEOUT" docker volume inspect --format '{{.Name}}' "$vol" 2>>"$DETAIL_LOG")" != "$vol" ]; then
+      fail_same_action "database_volume" "The volume with the data of ${DB_SVC} (${vol:-unknown}) is not there, or that could not be read. Nothing was started, and no new volume was made." "do nothing by hand and tell the coordinator; once the volume is there, "
+    fi
+  fi
+  up_services --no-recreate "$DB_SVC" "$@"
 }
 
 # The compose file with the image this move is about to start.
@@ -2188,16 +2240,15 @@ check_start_again() {
 }
 
 start_again() {
-  local svcs=("$DB_SVC")
+  local svcs=()
   # Only the pool's own database and way to the flow store, and only if they do not run: the cells need both.
   if [ -n "$(get_kv "$ENV_FILE" "FLOWS_${POOL_UPPER}_RELAY_HOST")" ]; then svcs+=("flow-store-${POOL}"); fi
-  run_bounded --keep-lock "$UP_LIMIT" "${DC[@]}" up --pull never -d --no-recreate --wait --wait-timeout "$WAIT_TIMEOUT" "${svcs[@]}" </dev/null >>"$DETAIL_LOG" 2>&1 \
-    || fail_preflight "start_again_database" "The database of ${POOL}, or its way to the flow store, did not start. No cell was started. Do nothing by hand and tell the coordinator."
-  DB_CID="$(single_running_cid "$DB_SVC")" || fail_preflight "start_again_database" "Database container ${DB_SVC} is not running. No cell was started. Do nothing by hand and tell the coordinator."
+  start_pool_db "${svcs[@]+"${svcs[@]}"}" \
+    || fail_same_action "start_again_database" "The database of ${POOL}, or its way to the flow store, did not start healthy. No cell was started."
   # Any number of open runs is right. A database without the table of runs is not the one the pool had.
   check_open_runs
   if [ "$open_v" = "unknown" ]; then
-    fail_preflight "start_again_database" "The database of ${POOL} did not say which runs it has. No cell was started. Do nothing by hand and tell the coordinator."
+    fail_same_action "start_again_database" "The database of ${POOL} did not say which runs it has. No cell was started." "do nothing by hand and tell the coordinator; once the cause is found, "
   fi
   MOVE_ACTION="start_again" NEW_IMAGE="$OLD_IMAGE" NEW_IMAGE_ID="$OLD_IMAGE_ID" NEW_RESUME="$OLD_RESUME"
   write_move_file
@@ -2254,7 +2305,7 @@ fi
 # Load and check an existing move file, check for foreign DB sessions/backups BEFORE arming
 # go_back (so a backup refusal never restarts cells or reopens the pool), then arm go_back
 # BEFORE staging files or pulling the target image.
-FRESH_MOVE=0
+FRESH_MOVE=0 DB_DOWN=0
 OP_ID="$IN_OP_ID" MOVE_ID="" MOVE_ACTION="" OLD_IMAGE="" OLD_IMAGE_ID="" OLD_IMAGE_DIGEST="" NEW_IMAGE="" NEW_IMAGE_ID="" PRIOR_IMAGE_IDS="" STARTED_IMAGE_IDS="" LAST_UPGRADE_IMAGE_ID="" MAX_STARTED_ENGINE="" CELL_DB_ADDRS="" FLOW_CHANNEL="" FLOW_SEQ="" OLD_RESUME="" NEW_RESUME="" BACKUP_FILE="" BACKUP_SHA256="" PHASE="" DB_STATE="" CLOSED_AT="" CELLS_STARTED="" STUDIO_STOPPED=""
 if [ -e "$MOVE_FILE" ] || [ -L "$MOVE_FILE" ]; then
   POOL_STATE="unknown"
@@ -2299,8 +2350,13 @@ if [ -e "$MOVE_FILE" ] || [ -L "$MOVE_FILE" ]; then
   fi
   # Check for foreign DB sessions / backups BEFORE arming go_back so refusing does not
   # restart old cells or reopen the pool while a backup is running.
-  if [ "$ACTION" != "start_again" ]; then refuse_if_foreign_session; fi
-  arm_go_back
+  # A database that does not run has no session. It may have been about to be replaced when the move was killed: it is
+  # started below, and only then looked at. Until then nothing goes back, because that would start it, too.
+  if [ "$ACTION" != "start_again" ] && db_is_down; then DB_DOWN=1
+  else
+    if [ "$ACTION" != "start_again" ]; then refuse_if_foreign_session; fi
+    arm_go_back
+  fi
 else
   FRESH_MOVE=1
   if [ "$ACTION" = "restore" ]; then
@@ -2328,6 +2384,12 @@ if [ -n "$STAGE_DIR" ] && [ -d "$STAGE_DIR" ]; then
 fi
 if [ "$FRESH_MOVE" = "0" ] || [ "$ACTION" = "start_again" ]; then fetch_db_image; fi
 if [ "$ACTION" = "start_again" ]; then start_again; fi
+if [ "$DB_DOWN" = "1" ]; then
+  echo ">>> [${POOL}] ${DB_SVC} does not run; starting it with its data"
+  start_pool_db || fail_same_action "start_database" "${DB_SVC} did not start healthy. Nothing else was touched by this attempt."
+  refuse_if_foreign_session "$DB_CID"
+  arm_go_back
+fi
 TARGET_ENGINE=""
 if [ "$ACTION" != "restore" ]; then
   # The approved list knows commits, not where an image comes from.
@@ -2810,14 +2872,19 @@ fi
 CAN_GO_BACK=0
 CELL_START_TRIED=1 UNCLEAN_ACCEPTED=0
 if [ "$PHASE" != "reopening" ] && [ "${TEST_KILL_AT:-}" = "after_one_started" ] && ! is_prod_path "$COMPOSE_DIR" && ! is_prod_path "$STATE_DIR"; then
-  run_bounded --keep-lock "$UP_LIMIT" "${DC[@]}" up --pull never -d --wait --wait-timeout "$WAIT_TIMEOUT" "$CELL1" </dev/null >>"$DETAIL_LOG" 2>&1 || fail_stop "start_cells" "Failed starting ${CELL1}."
+  up_services "$CELL1" || fail_stop "start_cells" "Failed starting ${CELL1}."
   test_hook "after_one_started"
 fi
 up_extra=()
 if [ "$MOVE_ACTION" = "restore" ] && [ "$prev_cs" = "yes" ] && [ "$PHASE" != "reopening" ]; then
   up_extra+=(--force-recreate)
 fi
-run_bounded --keep-lock "$UP_LIMIT" "${DC[@]}" up --pull never -d --wait --wait-timeout "$WAIT_TIMEOUT" "${up_extra[@]}" "$CELL1" "$CELL2" </dev/null >>"$DETAIL_LOG" 2>&1 \
+up_rc=0; up_services "${up_extra[@]}" "$CELL1" "$CELL2" || up_rc=$?
+if [ "$up_rc" -eq 2 ]; then
+  set_next_step
+  fail_post_move "database_after_start" "After the start of the ${POOL} cells there is not exactly one running container of ${DB_SVC}, or that could not be read."
+fi
+[ "$up_rc" -eq 0 ] \
   || { if [ "$PHASE" = "fix_forward" ] || [ "$PHASE" = "reopening" ]; then fail_stop "start_cells" "The ${POOL} cells did not start healthy (${MOVE_ACTION}, reopening had begun)."
        elif [ "$PHASE" = "db_done" ]; then fail_stop "start_cells" "Cells did not start healthy after database step (database will not be touched again)."
        else fail_stop "start_cells" "New cells did not start healthy. Run restore (pool_upgrade_restore_move_id=${MOVE_ID}) or upgrade with a fixed tag."; fi; }

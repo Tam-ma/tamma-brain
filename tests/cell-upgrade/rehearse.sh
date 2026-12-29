@@ -1340,6 +1340,33 @@ again_out="$(run_wrapper "rehearsal-again-after" start_again "" 0 2>&1)"
 again_opened "after the refusals" "$again_out"
 section_done "A3. start_again refuses: cells run, another tag, no record, image gone, other build; then opens the pool"
 
+# A stopped upgrade whose database container is gone, or stopped, as after a kill while Compose replaced it.
+again_containers() { docker ps -a --no-trunc --filter "label=com.docker.compose.project=${PROJ}" --format '{{.ID}} {{.State}}' | sort; sha256sum "${STATE_DIR}/move-desktop.env" "${WORK_DIR}/.env"; }
+printf 'volumes:\n  elsa-desktop-pg:\n    name: %s-not-there\n' "$PROJ" > "${WORK_DIR}/again-volume.yml"
+for again_case in removed stopped; do
+  again_begin
+  kill_pg_at "after_stop" "rehearsal-again-down-${again_case}" upgrade "$NEW_TAG"
+  AGAIN_RUNS="$(again_runs)"
+  grep -q '^run ' <<<"$AGAIN_RUNS" || again_fail "database ${again_case}" "no run is open"
+  dc stop -t 60 elsa-desktop-db >/dev/null
+  if [ "$again_case" = "removed" ]; then dc rm -f elsa-desktop-db >/dev/null; fi
+  [ -z "$(dc ps -q elsa-desktop-db)" ] || again_fail "database ${again_case}" "it still runs"
+  again_containers > "${WORK_DIR}/again.before"
+  rc=0; again_out="$(run_wrapper "rehearsal-again-volume-${again_case}" upgrade "$NEW_TAG" 0 EXTRA_COMPOSE_FILES="${EXTRA_FILES}:${WORK_DIR}/again-volume.yml" 2>&1)" || rc=$?
+  if [ "$rc" -eq 0 ] || ! grep -qF "(database_volume)" <<<"$again_out"; then tail -n 30 <<<"$again_out" >&2; again_fail "database ${again_case}" "a missing volume was not refused (rc=${rc})"; fi
+  again_containers > "${WORK_DIR}/again.after"
+  diff -u "${WORK_DIR}/again.before" "${WORK_DIR}/again.after" >&2 || again_fail "database ${again_case}" "the refusal changed something"
+  if docker volume inspect "${PROJ}-not-there" >/dev/null 2>&1; then again_fail "database ${again_case}" "a new volume was made"; fi
+  rc=0; again_out="$(run_wrapper "rehearsal-again-up-${again_case}" upgrade "$NEW_TAG" 0 2>&1)" || rc=$?
+  if [ "$rc" -ne 0 ] || ! grep -q "^POOL_MOVE_DONE action=upgrade pool=desktop tag=${NEW_TAG}$" <<<"$again_out"; then
+    tail -n 30 <<<"$again_out" >&2; again_fail "database ${again_case}" "the same action did not go on (rc=${rc})"
+  fi
+  [ "$(again_runs)" = "$AGAIN_RUNS" ] || again_fail "database ${again_case}" "the database does not have the same open runs"
+  python3 tests/cell-upgrade/driver.py check-pool-open "$GATEWAY_URL" "$KEY_DIR"
+  python3 tests/cell-upgrade/driver.py answer-question "$GATEWAY_URL" "$KEY_DIR" "${WORK_DIR}/question.json"
+done
+section_done "A4. a stopped upgrade starts its removed or stopped database on its volume and finishes; without the volume it is refused"
+
 # The Compose file names another image for the database by the time a stopped upgrade goes on, and it is not on the host.
 again_begin
 kill_pg_at "after_stop" "rehearsal-again-db" upgrade "$NEW_TAG"
@@ -1349,6 +1376,12 @@ db_cid="$(dc ps -q elsa-desktop-db)"
 for db_image in "localhost:9/postgres:16-alpine" "postgres:16.9-alpine"; do
   if docker image inspect "$db_image" >/dev/null 2>&1; then again_fail "database image" "${db_image} is on the host already"; fi
   printf 'services:\n  elsa-desktop-db:\n    image: %s\n' "$db_image" > "${WORK_DIR}/again-db.yml"
+  if [[ "$db_image" != localhost:* ]]; then
+    # Killed when Compose has replaced the database and one cell has started: the same action goes on.
+    kill_pg_at "after_one_started" "rehearsal-again-db-kill" upgrade "$NEW_TAG" EXTRA_COMPOSE_FILES="${EXTRA_FILES}:${WORK_DIR}/again-db.yml"
+    grep -qF "Pulling ${db_image}, the image of elsa-desktop-db" "${WORK_DIR}/bg-after_one_started.log" || again_fail "database image" "the image was not pulled"
+    if [ "$(dc ps -q elsa-desktop-db)" = "$db_cid" ]; then again_fail "database image" "the database was not replaced before the kill"; fi
+  fi
   snapshot_pool_state desktop "${WORK_DIR}/again.before"
   rc=0; again_out="$(run_wrapper "rehearsal-again-db-${db_image##*:}" upgrade "$NEW_TAG" 0 EXTRA_COMPOSE_FILES="${EXTRA_FILES}:${WORK_DIR}/again-db.yml" 2>&1)" || rc=$?
   if [[ "$db_image" == localhost:* ]]; then
@@ -1365,7 +1398,7 @@ fi
 [ "$(again_runs)" = "$AGAIN_RUNS" ] || again_fail "database image" "the database does not have the same open runs"
 python3 tests/cell-upgrade/driver.py check-pool-open "$GATEWAY_URL" "$KEY_DIR"
 python3 tests/cell-upgrade/driver.py answer-question "$GATEWAY_URL" "$KEY_DIR" "${WORK_DIR}/question.json"
-section_done "A4. a stopped upgrade pulls the missing image of its database: refused unchanged while it can't, then finished with its data"
+section_done "A5. a stopped upgrade pulls the missing image of its database: refused unchanged while it can't, killed after the database was replaced, then finished with its data"
 exit 0  # the refusal summary below is for the other parts
 fi
 

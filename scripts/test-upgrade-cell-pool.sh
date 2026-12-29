@@ -588,6 +588,13 @@ id_for_ref() {
   fi
 }
 cmd="${1:-}"; shift || true
+# The database's container. With STUB_DB_NEW_ID=1 every start gives it a new ID, and the old one is gone.
+db_id="$(cat "$STUB_DIR/db_id" 2>/dev/null || echo cid-elsa-desktop-db)"
+if [ "$cmd" = "exec" ] || [ "$cmd" = "inspect" ]; then
+  for a in "$@"; do
+    if [[ "$a" == cid-elsa-desktop-db* ]] && [ "$a" != "$db_id" ]; then printf 'old_db_id\n' >> "$STUB_LOG"; echo "Error response from daemon: No such container: $a" >&2; exit 1; fi
+  done
+fi
 case "$cmd" in
   ps)
     # With STUB_STUDIO_RENAMED=1 only the labels say what the containers are.
@@ -639,13 +646,16 @@ case "$cmd" in
       printf '%s\n' "${STUB_REPO_DIGEST:-}"
     fi
     exit 0 ;;
+  volume)
+    if [ -f "$STUB_DIR/no_db_volume" ]; then echo "no such volume" >&2; exit 1; fi
+    echo "${*: -1}"; exit 0 ;;
   network)
     if [ "${1:-}" = "inspect" ]; then
       if [ "${STUB_NET_INSPECT_FAILS:-0}" = "1" ]; then exit 1; fi
       if [ -n "${STUB_REUSED_DB_NET_ADDR:-}" ]; then
         printf '{"foreign-reused-cid":{"Name":"manual-container","IPv4Address":"%s/16","IPv6Address":""}}\n' "$STUB_REUSED_DB_NET_ADDR"
       else
-        printf '{"cid-elsa-desktop-db":{"Name":"elsa-desktop-db","IPv4Address":"172.18.0.2/16","IPv6Address":""}}\n'
+        printf '{"%s":{"Name":"elsa-desktop-db","IPv4Address":"172.18.0.2/16","IPv6Address":""}}\n' "$db_id"
       fi
       exit 0
     fi
@@ -662,7 +672,7 @@ case "$cmd" in
         if [ "${STUB_NET_INSPECT_FAILS:-0}" = "1" ]; then exit 1; fi
         for t in "${targets[@]}"; do
           case "$t" in
-            cid-elsa-desktop-db)
+            cid-elsa-desktop-db*)
               printf '{"tamma-cells_db-desktop":{"IPAddress":"172.18.0.2","GlobalIPv6Address":""}}\n' ;;
             cid-elsa-saas-db)
               printf '{"tamma-cells_db-saas":{"IPAddress":"172.19.0.2","GlobalIPv6Address":""}}\n' ;;
@@ -939,6 +949,14 @@ print(json.dumps({"schema": "tamma.signed-flow-index.v1", "payload": b64, "signa
           exit 1
         fi
         rm -f "$STUB_DIR/no_containers"
+        # The database starts by itself or with its cells; without its volume Compose makes an empty one.
+        if [ -f "$STUB_DIR/no_db_volume" ]; then printf 'new_db_volume\n' >> "$STUB_LOG"; fi
+        if [[ "$*" == *elsa-desktop-db* ]] && [ "${STUB_DB_UP_FAILS:-0}" = "1" ]; then exit 1; fi
+        rm -f "$STUB_DIR/removed.elsa-desktop-db" "$STUB_DIR/stopped.elsa-desktop-db"
+        if [ "${STUB_DB_NEW_ID:-0}" = "1" ]; then echo "${db_id}x" > "$STUB_DIR/db_id"; fi
+        # The move is killed when Compose has replaced the database and not yet started a cell.
+        if [ "${STUB_KILL_IN_UP:-0}" = "1" ] && [[ "$*" == *-cell-* ]]; then kill -9 "$(find_script_pid)"; exit 1; fi
+        case "${STUB_DB_AFTER_UP:-}" in none) touch "$STUB_DIR/removed.elsa-desktop-db" ;; two) touch "$STUB_DIR/two_dbs" ;; esac
         # Record running container image IDs from .env (matching real Compose recreate/start).
         for a in "$@"; do
           if [[ "$a" =~ ^(desktop|saas)-cell-[12]$ ]]; then
@@ -953,7 +971,7 @@ print(json.dumps({"schema": "tamma.signed-flow-index.v1", "payload": b64, "signa
       start) if [ "${STUB_STUDIO_START_RC:-0}" = "0" ]; then rm -f "$STUB_DIR/studio_off"; fi; exit "${STUB_STUDIO_START_RC:-0}" ;;
       config)
         if [[ "$*" == *"--format json"* ]]; then
-          printf '{"services":{"elsa-desktop-db":{"image":"postgres:16-alpine"},"elsa-saas-db":{"image":"postgres:16-alpine"}}}\n'
+          python3 -c 'import json; print(json.dumps({"services": {f"elsa-{p}-db": {"image": "postgres:16-alpine", "volumes": [{"type": "volume", "source": f"elsa-{p}-pg", "target": "/var/lib/postgresql/data"}]} for p in ("desktop", "saas")}, "volumes": {f"elsa-{p}-pg": {"name": f"tamma-cells_elsa-{p}-pg"} for p in ("desktop", "saas")}}))'
           exit "${STUB_CONFIG_JSON_RC:-0}"
         fi
         printf 'config_image %s\n' "${TAMMA_ELSA_DESKTOP_IMAGE:-none}" >> "$STUB_LOG"
@@ -974,6 +992,7 @@ print(json.dumps({"schema": "tamma.signed-flow-index.v1", "payload": b64, "signa
           exit 0
         fi
         if [ -f "$STUB_DIR/removed.$ps_svc" ]; then exit 0; fi
+        if [ "$ps_only_running" -eq 1 ] && [ -f "$STUB_DIR/stopped.$ps_svc" ]; then exit 0; fi
         if [ -n "${STUB_MISSING_CONTAINER:-}" ] && [ "$ps_svc" = "$STUB_MISSING_CONTAINER" ] && [ -f "$STUB_DIR/state/move-desktop.env" ]; then
           if ! grep -q '^compose up --pull never -d --no-recreate' "$STUB_LOG" 2>/dev/null; then
             exit 0
@@ -989,6 +1008,8 @@ print(json.dumps({"schema": "tamma.signed-flow-index.v1", "payload": b64, "signa
         fi
         if [ "${STUB_MANIFEST_RESTART_ONCE:-0}" = "1" ] && [ "$ps_svc" = "desktop-cell-1" ] && [ -f "$STUB_DIR/mf_restarted" ]; then
           echo "cid-${ps_svc}-restarted"
+        elif [ "$ps_svc" = "elsa-desktop-db" ]; then
+          echo "$db_id"; if [ -f "$STUB_DIR/two_dbs" ]; then echo "cid-second-db"; fi
         else
           echo "cid-${ps_svc}"
         fi
@@ -4475,7 +4496,7 @@ STUB
   f_reset() {
     rm -f "$stub/u/state/move-desktop.env" "$stub/u/state/done-desktop.env" "$stub/u/state/pin-desktop.env" "$stub/u/state/flows-desktop-"* \
       "$stub/u/mf_fail.count" "$stub/u/mf_behind.count" "$stub/u/cell_state."* "$stub/u/running_img."* "$stub/u/studio_off" \
-      "$stub/u/removed."* "$stub/u/tag."*
+      "$stub/u/removed."* "$stub/u/stopped."* "$stub/u/no_db_volume" "$stub/u/db_id" "$stub/u/two_dbs" "$stub/u/tag."*
     printf 'TAMMA_ELSA_DESKTOP_IMAGE=ghcr.io/tam-ma/tamma-elsa:sha-7b9904a\n' > "$stub/u/.env"
     echo "active" > "$stub/u/status.desktop-cell-1"; echo "active" > "$stub/u/status.desktop-cell-2"
     : > "$stub/u/log"
@@ -5119,6 +5140,16 @@ e["payload"] = base64.urlsafe_b64encode(json.dumps(d).encode()).decode().rstrip(
   # O14: the database's image is missing in a move that has begun, or for start_again: it is pulled before any container is
   # touched. If that fails nothing has changed, and the same action goes on later.
   o_files() { { cat "$stub/u/state/"*.env "$stub/u/.env" "$stub/u/pool-desktop.env" "$stub/u/status.desktop-cell-"[12] 2>/dev/null || true; } | sha256sum; }
+  # A stop before the pool was touched says that it is closed, or what the gateway has, and names the workflow run that opens it.
+  o_says_step() {
+    local what="$1" code="$2" act="$3" out="$4" line state="not opened by this attempt (the gateway has it as "
+    if [ "$(cat "$stub/u/status.desktop-cell-"[12] | sort -u)" = "offline" ]; then state="still CLOSED"; fi
+    grep -q "^::error title=Pool desktop $act failed ($code)::.* Pool desktop is $state.*\. Next step: .*run workflow " <<<"$out" || fail "$what: does not say how pool desktop is, or how to open it: $out"
+    line="$(sed -n '/^POOL_MOVE_SUMMARY_BEGIN$/,/^POOL_MOVE_SUMMARY_END$/p' <<<"$out")"
+    if ! grep -qF -- "- Status: pool \`desktop\` is $state" <<<"$line" || ! grep -q "^- Next step: .*pool_upgrade_action=$act, pool_upgrade_pool=desktop" <<<"$line" || ! grep -q 'tell the coordinator' <<<"$line"; then
+      fail "$what: the summary does not name the pool and the step: $out"
+    fi
+  }
   o_db_pull() {
     local case="$1, then $2" from="$1" act="$2" out rc before args
     if [ "$from" = "none" ]; then s_done; s_gone desktop-cell-1 desktop-cell-2; : > "$stub/u/log"; else o_arrive "$from"; fi
@@ -5126,15 +5157,13 @@ e["payload"] = base64.urlsafe_b64encode(json.dumps(d).encode()).decode().rstrip(
     case "$act" in restore) args=(RESTORE_MOVE_ID=op-o) ;; start_again) args=() ;; *) args=(TARGET_IMAGE="$F_NEW") ;; esac
     before="$(o_files)"
     rc=0; out="$(o_u op-o-dp1 "$act" "${args[@]}" STUB_DB_IMAGE_ID= STUB_REGISTRY_DOWN=1 2>&1)" || rc=$?
-    if [ "$rc" -eq 0 ] || ! grep -q "failed (pull_db_image)::Could not pull postgres:16-alpine" <<<"$out" || ! grep -q "^Next action: .*Repeat the same action ($act)" <<<"$out"; then
-      fail "O14 ($case): a failed pull did not stop with what to do: $out"
-    fi
+    if [ "$rc" -eq 0 ] || ! grep -q "failed (pull_db_image)::Could not pull postgres:16-alpine" <<<"$out"; then fail "O14 ($case): a failed pull did not stop it: $out"; fi
+    o_says_step "O14 ($case)" pull_db_image "$act" "$out"
     if grep -qE '/offline|/register|^compose (stop|up|start|rm) |^db_(dump|drop|restore|create)$' "$stub/u/log" \
       || [ "$before" != "$(o_files)" ]; then
       fail "O14 ($case): a failed pull changed something: $(cat "$stub/u/log")"
     fi
-    : > "$stub/u/log"
-    out="$(o_u op-o-dp2 "$act" "${args[@]}" STUB_DB_IMAGE_ID= 2>&1)" || fail "O14 ($case): the repeat with the image pulled failed: $out"
+    out="$(o_step "$out" STUB_DB_IMAGE_ID=)" || fail "O14 ($case): the repeat with the image pulled failed: $out"
     o_open || fail "O14 ($case): the pool is not open: $out"
     [ "$(grep -cE '^docker_pull postgres:16-alpine$' "$stub/u/log")" = "1" ] || fail "O14 ($case): the image was not pulled once: $(cat "$stub/u/log")"
     [[ "$(grep -E '^docker_pull postgres|/offline|^compose (stop|up|start) ' "$stub/u/log" | head -n1)" == "docker_pull postgres"* ]] \
@@ -5147,6 +5176,93 @@ e["payload"] = base64.urlsafe_b64encode(json.dumps(d).encode()).decode().rstrip(
     rm -f "$stub/u/db_image_pulled"
     out="$(o_u op-o-dp3 upgrade TARGET_IMAGE="$F_NEW" 2>&1)" || fail "O14: the move with the image on the host failed: $out"
     if grep -q '^docker_pull postgres' "$stub/u/log"; then fail "O14: an image that is on the host was pulled"; fi
+  }
+
+  # O15: a move was killed while the container of its database was replaced ($3: removed or stopped). The same action starts
+  # it on its volume and goes on; without that volume nothing is started, so that no empty one is made.
+  o_db_down() {
+    local case="$1, then $2, database $3" from="$1" act="$2" how="$3" out rc before args
+    if [ "$from" = "none" ]; then s_done; s_gone desktop-cell-1 desktop-cell-2; : > "$stub/u/log"; else o_arrive "$from"; fi
+    touch "$stub/u/$how.elsa-desktop-db" "$stub/u/no_db_volume"
+    case "$act" in restore) args=(RESTORE_MOVE_ID=op-o) ;; start_again) args=() ;; *) args=(TARGET_IMAGE="$F_NEW") ;; esac
+    before="$(o_files)"
+    rc=0; out="$(o_u op-o-dd1 "$act" "${args[@]}" 2>&1)" || rc=$?
+    if [ "$rc" -eq 0 ] || ! grep -q "failed (database_volume)::The volume .*tamma-cells_elsa-desktop-pg" <<<"$out"; then fail "O15 ($case): not refused without the volume: $out"; fi
+    o_says_step "O15 ($case, no volume)" database_volume "$act" "$out"
+    if grep -qE '/offline|/register|^compose (stop|up|start|rm) |^new_db_volume$' "$stub/u/log" || [ "$before" != "$(o_files)" ]; then fail "O15 ($case): something was touched without the volume: $(cat "$stub/u/log")"; fi
+    rm "$stub/u/no_db_volume"; : > "$stub/u/log"
+    rc=0; out="$(o_step "$out" STUB_DB_UP_FAILS=1)" || rc=$?
+    [ "$rc" -ne 0 ] || fail "O15 ($case): a database that does not get healthy did not stop it: $out"
+    o_says_step "O15 ($case, not healthy)" "$([ "$act" = start_again ] && echo start_again_database || echo start_database)" "$act" "$out"
+    if grep -E '/offline|/register|^compose (stop|up|start|rm) ' "$stub/u/log" | grep -qv '^compose up .*--no-recreate .*elsa-desktop-db' || [ "$before" != "$(o_files)" ]; then fail "O15 ($case): more than the database was touched: $(cat "$stub/u/log")"; fi
+    out="$(o_step "$out")" || fail "O15 ($case): the same action did not go on: $out"
+    o_open || fail "O15 ($case): the pool is not open: $out"
+    [[ "$(grep -E '/offline|^compose (stop|up|start) ' "$stub/u/log" | head -n1)" == "compose up "*"--no-recreate "*"elsa-desktop-db"* ]] || fail "O15 ($case): the database was not started first: $(cat "$stub/u/log")"
+    if [[ "$act" =~ ^(upgrade|start_again)$ ]] && grep -qE '^db_(drop|restore|create)$' "$stub/u/log"; then fail "O15 ($case): the database was emptied or loaded"; fi
+  }
+  # O16: Compose may replace the database's container together with the cells. What is read afterwards comes from the new
+  # one, on every way that starts something: a move, the restore after it, going back, and start_again.
+  o_new_db_id() {
+    local out rc bad
+    o_reads_new() {
+      if grep -q '^old_db_id$' "$stub/u/log" || grep -q 'Flow list not checked' <<<"$2"; then fail "O16 ($1): the database's old container was asked: $2"; fi
+      [ -s "$stub/u/db_id" ] || fail "O16 ($1): setup: the container was not replaced"
+      o_open || fail "O16 ($1): the pool is not open: $2"
+    }
+    case "$1" in
+      upgrade)
+        f_reset
+        out="$(o_u op-o-id upgrade TARGET_IMAGE="$F_NEW" STUB_DB_NEW_ID=1 2>&1)" || fail "O16: the upgrade stopped: $out"
+        o_reads_new upgrade "$out" ;;
+      restore)
+        f_reset
+        rc=0; out="$(o_u op-o upgrade TARGET_IMAGE="$F_NEW" STUB_DB_NEW_ID=1 STUB_UNHEALTHY=1 WAIT_TIMEOUT=2 2>&1)" || rc=$?
+        [ "$rc" -ne 0 ] || fail "O16 setup: cells that are not healthy did not stop the upgrade"
+        out="$(o_step "$out" STUB_DB_NEW_ID=1)" || fail "O16: the way back stopped: $out"
+        o_reads_new restore "$out"
+        grep -q '^POOL_MOVE_DONE action=restore ' <<<"$out" || fail "O16: the printed step was not the restore: $out"
+        [ "$(cat "$stub/u/running_img.desktop-cell-"[12] | sort -u)" = "sha256:stub-sha-7b9904a" ] || fail "O16: the cells do not have the old image" ;;
+      back)
+        f_reset
+        rc=0; out="$(o_u op-o-id upgrade TARGET_IMAGE="$F_NEW" STUB_DB_NEW_ID=1 STUB_UNEXP_LATE=1 STUB_UNEXP_NB=some 2>&1)" || rc=$?
+        went_back "O16 (going back)" "$out" "ghcr.io/tam-ma/tamma-elsa:sha-7b9904a"
+        o_reads_new "going back" "$out" ;;
+      again)
+        s_done; s_gone desktop-cell-1 desktop-cell-2
+        out="$(o_u op-o-id start_again STUB_DB_NEW_ID=1 2>&1)" || fail "O16: start_again stopped: $out"
+        o_reads_new start_again "$out" ;;
+      killed-*)
+        # The Compose file has another image for the database by the time the move goes on, and it is killed when Compose
+        # has replaced the database and no cell runs yet. Then the same action, or restore.
+        o_arrive upgrade///no
+        rc=0; out="$(o_u op-o-kill upgrade TARGET_IMAGE="$F_NEW" STUB_DB_IMAGE_ID=sha256:stub-db-other STUB_DB_NEW_ID=1 STUB_KILL_IN_UP=1 2>&1)" || rc=$?
+        if [ "$rc" -ne 137 ] || [ ! -s "$stub/u/db_id" ] || o_open; then fail "O16 setup: not killed right after the database was replaced (rc=$rc): $out"; fi
+        : > "$stub/u/log"
+        case "$1" in killed-upgrade) set -- "$1" upgrade TARGET_IMAGE="$F_NEW" ;; *) set -- "$1" restore RESTORE_MOVE_ID=op-o ;; esac
+        out="$(o_u op-o-after "${@:2}" STUB_DB_IMAGE_ID=sha256:stub-db-other 2>&1)" || fail "O16 ($1): did not go on: $out"
+        o_reads_new "$1" "$out" ;;
+      none|two)
+        # Not exactly one running container afterwards: the pool stays closed, with the step that goes on.
+        f_reset
+        rc=0; out="$(o_u op-o upgrade TARGET_IMAGE="$F_NEW" STUB_DB_AFTER_UP="$1" 2>&1)" || rc=$?
+        if [ "$rc" -eq 0 ] || ! grep -q "failed (database_after_start)" <<<"$out" || ! grep -q '^- Next step: .*pool_upgrade_action=restore, pool_upgrade_pool=desktop' <<<"$out" \
+          || ! grep -q 'Pool desktop is still CLOSED and nothing was lost' <<<"$out" || grep -q '/register' "$stub/u/log" \
+          || [ "$(cat "$stub/u/status.desktop-cell-"[12] | sort -u)" != "offline" ]; then fail "O16 ($1 after the start): did not stop with the pool closed: $out"; fi
+        rm -f "$stub/u/two_dbs"
+        out="$(o_step "$out")" || fail "O16 ($1 after the start): the printed step stopped: $out"
+        o_open || fail "O16 ($1 after the start): the printed step did not open the pool: $out" ;;
+    esac
+  }
+  # A new move does not start a database.
+  o_db_down_new() {
+    local act how out rc
+    for act in upgrade reset_empty; do
+      for how in removed stopped; do
+        f_reset; touch "$stub/u/$how.elsa-desktop-db"
+        rc=0; out="$(o_u op-o-dn "$act" TARGET_IMAGE="$F_NEW" 2>&1)" || rc=$?
+        if [ "$rc" -eq 0 ] || grep -qE '/offline|^compose (stop|up|start) ' "$stub/u/log"; then fail "O15 (new $act, database $how): not refused with nothing touched: $out"; fi
+      done
+    done
   }
 
   # O8: every state a stopped move can leave, and every next dispatch, while a run is open.
@@ -5284,7 +5400,7 @@ TABLE
     local what="$1" code="$2" keep out rc=0; shift 2
     keep="$(s_state)"
     out="$(o_u op-s-no start_again STUB_OPEN_RUNS=some "$@" 2>&1)" || rc=$?
-    if [ "$rc" -eq 0 ] || ! grep -q "failed ($code)" <<<"$out" || ! grep -q 'Do nothing by hand and tell the coordinator' <<<"$out"; then fail "O12 ($what): not refused with $code: $out"; fi
+    if [ "$rc" -eq 0 ] || ! grep -q "failed ($code)" <<<"$out" || ! grep -q 'Do nothing by hand and tell the coordinator\|^- Next step: do nothing by hand and tell the coordinator' <<<"$out"; then fail "O12 ($what): not refused with $code: $out"; fi
     if grep -qE '/offline|/register|^docker_tag |^db_(drop|restore)$|^compose (stop|up) .*-cell-' "$stub/u/log" || [ "$(s_state)" != "$keep" ]; then fail "O12 ($what): something was touched: $(cat "$stub/u/log")"; fi
   }
   o_again_opens() {
@@ -5373,6 +5489,13 @@ TABLE
   o_run o2-forward o_sessions upgrade/reopening//yes sha-e300001
   for from in upgrade/reopening//yes reset_empty/reopening//yes upgrade/fix_forward//yes reset_empty/db_done//yes; do o_run "o6-${from//\//-}" o_moved_tag "$from"; done
   o_run o1b o_restore_over; o_run o9 o_two_refusals; o_run o8b o_no_backup; o_run o10 o_no_way_out; o_run o11 o_cell_missing; o_run o13 o_db_image; o_run o14 o_db_no_pull
+  for w in upgrade restore back again killed-upgrade killed-restore none two; do o_run "o16-$w" o_new_db_id "$w"; done
+  o_run o15 o_db_down_new
+  o15=0
+  for dd in "upgrade///no upgrade removed" "upgrade///no upgrade stopped" "upgrade///yes upgrade removed" "upgrade///yes restore stopped" "reset_empty/db_done//yes reset_empty removed" \
+    "upgrade/reopening//yes upgrade stopped" "none start_again removed" "none start_again stopped"; do
+    o15=$((o15 + 1)); read -r -a dd_args <<<"$dd"; o_run "o15-$o15" o_db_down "${dd_args[@]}"
+  done
   o14=0
   for dp in "upgrade///no upgrade" "upgrade///yes upgrade" "upgrade///yes restore" "reset_empty///no reset_empty" \
     "reset_empty/db_done//yes reset_empty" "upgrade/reopening//yes upgrade" "upgrade///no start_again" "none start_again"; do
@@ -5395,7 +5518,7 @@ TABLE
     grep -qE "^${state} +(open|back|kept) " <<<"$o_table" || fail "O8: the script wrote the state ${state}, which has no line of its own or counts as never written"
   done < <(sort -u "$stub/o.states")
   unset STUB_STATES
-  echo "PASS group: open runs and the step that opens the pool (O1-O14)"
+  echo "PASS group: open runs and the step that opens the pool (O1-O16)"
 
   rm -f "$stub/u/state/move-desktop.env" "$stub/u/state/done-desktop.env" "$stub/u/state/pin-desktop.env" "$stub/u/cell_state."* "$stub/u/running_img."*
   printf 'TAMMA_ELSA_DESKTOP_IMAGE=ghcr.io/tam-ma/tamma-elsa:sha-c9dc5e4\n' > "$stub/u/.env"
