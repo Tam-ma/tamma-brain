@@ -4974,6 +4974,10 @@ e["payload"] = base64.urlsafe_b64encode(json.dumps(d).encode()).decode().rstrip(
     # Database work that is noted without a backup of this move: nothing is deleted, and no reset is named.
     o_arrive reset_empty//reset_empty/no
     sed -i.bak "s/^BACKUP_FILE=.*/BACKUP_FILE=''/;s/^BACKUP_SHA256=.*/BACKUP_SHA256=''/" "$stub/u/state/move-desktop.env"; rm -f "$stub/u/state/move-desktop.env.bak"
+    rc=0; out="$(o_u op-o-nb1 upgrade TARGET_IMAGE="$F_NEW" 2>&1)" || rc=$?
+    if [ "$rc" -eq 0 ] || ! grep -q "failed (other_action)" <<<"$out" || ! grep -q "Next step: tell the coordinator" <<<"$out" || grep -q 'pool_upgrade_action=reset_empty' <<<"$out"; then
+      fail "O4: a reset without its backup was named as the next step: $out"
+    fi
     rc=0; out="$(o_u op-o-nb reset_empty TARGET_IMAGE="$F_NEW" 2>&1)" || rc=$?
     if [ "$rc" -eq 0 ] || ! grep -q "failed (backup_verify)" <<<"$out" || grep -qE '^db_(drop|dump)$' "$stub/u/log" || grep -q 'pool_upgrade_action=reset_empty' <<<"$out"; then
       fail "O4: database work without a backup of this move went on: $out"
