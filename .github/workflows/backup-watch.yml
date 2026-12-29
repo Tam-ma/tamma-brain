@@ -39,8 +39,9 @@ jobs:
           now=$(date -u +%s)
 
           # No call takes longer than 14 seconds. At most, for both checks together: 9 reads of
-          # runs with 6 pauses of 10 seconds, and 14 calls about issues with 6 pauses. That is
-          # 442 seconds of the job's 600. Closing issues never takes longer than telling.
+          # runs with 6 pauses of 10 seconds, and 18 calls about issues with 6 pauses. That is a
+          # budget of 498 seconds for calls and pauses; the job has 600. Closing issues never
+          # takes longer than telling.
           gh() { timeout -k 2 12 gh "$@"; }
 
           # The newest 02:30 UTC that is at least 4 hours ago: a nightly backup is due.
@@ -62,10 +63,11 @@ jobs:
           mine='select(.user.login == "github-actions[bot]" and .pull_request == null)'
           last_line='((.body // "") | sub("\\s+$"; "") | split("\n") | last // "")'
 
-          # Runs a read, and once more if it fails. Says only what a whole answer said.
-          twice() {
+          # Runs a read, in the first round once more if it fails. Says only what a whole
+          # answer said.
+          look() {
             local said
-            said="$("$@")" || { sleep 10; said="$("$@")"; } || return 1
+            said="$("$@")" || { [ "$round" = 1 ] && sleep 10 && said="$("$@")"; } || return 1
             printf '%s\n' "$said"
           }
 
@@ -82,12 +84,12 @@ jobs:
             gh api --paginate "repos/$GH_REPO/issues/$number/comments?per_page=100" --jq ".[] | $mine | $last_line"
           }
 
-          # Writes the message once: on the issue, or in a new one.
+          # Writes the message: on the issue, or in a new one.
           write() {
             local text="$problem"
-            [ -z "$blind" ] || text="$text
+            [ -z "$note" ] || text="$text
 
-          The watch could not check whether it said this before, so this may be a repeat."
+          The watch can't be sure whether it said this before, so this may be a repeat."
             if [ -n "$number" ]; then
               gh issue comment "$number" --body "$text
 
@@ -101,49 +103,39 @@ jobs:
             fi
           }
 
-          # One look after a write that failed: did it arrive? If it can't be seen, or if there
-          # is an open issue that was not known, the next message gets the note.
-          arrived() {
-            if [ -n "$number" ]; then
-              found="$(comments)" || { blind=1; return 1; }
-              grep -Fx -- "$mark" <<<"$found" >/dev/null
-            else
-              found="$(issues)" || { blind=1; return 1; }
-              if jq -e --arg m "$mark" 'any(.mark == $m)' <<<"$found" >/dev/null; then return 0; fi
-              number="$(jq -r '.[0].number // empty' <<<"$found")"
-              [ -z "$number" ] || blind=1
-              return 1
-            fi
-          }
-
-          # Says a problem, in the oldest open issue: find it, read what was said, write. Each
-          # step has two tries of its own. What can't be read never keeps the message back: it
-          # gets a note, and the run ends red.
+          # Says a problem in the oldest open issue, unless it was said there: once for each
+          # kind of problem and run (or day). If writing fails, everything is done once more,
+          # for the issues may have changed and the message may have arrived, or still arrive.
+          # What can't be read never keeps the message back; the run ends red then.
           tell() {
-            local found number="" blind="" mark="<!-- backup-watch: $key -->"
-            if found="$(twice issues)"; then
-              number="$(jq -r '.[0].number // empty' <<<"$found")"
-            else
-              blind=1
-            fi
-            if [ -n "$number" ]; then
-              # One message per kind of problem and run (or day), not per watch run.
-              if [ "$(jq -r '.[0].mark' <<<"$found")" = "$mark" ]; then return 0; fi
-              if found="$(twice comments)"; then
-                if grep -Fx -- "$mark" <<<"$found" >/dev/null; then return 0; fi
+            local round found said number="" note="" red="" other mark="<!-- backup-watch: $key -->"
+            for round in 1 2; do
+              if [ "$round" = 2 ]; then sleep 10; note=1; fi
+              if found="$(look issues)"; then
+                number="$(jq -r '.[0].number // empty' <<<"$found")"
               else
-                blind=1
+                found="[]" red=1 note=1
               fi
-            fi
-            write || { sleep 10; arrived || write; } || return 1
-            [ -z "$blind" ]
+              said="$(jq -r '.[0].mark // empty' <<<"$found")"
+              if [ -n "$number" ]; then
+                said="$said"$'\n'"$(look comments)" || red=1 note=1
+              fi
+              if grep -Fx -- "$mark" <<<"$said" >/dev/null || write; then
+                # Who follows a younger issue is sent to this one: one issue in each run.
+                other="$(jq -r '.[1].number // empty' <<<"$found")"
+                [ -z "$other" ] || gh issue close "$other" --comment "This goes on in #$number." || true
+                [ -z "$red" ]
+                return
+              fi
+            done
+            return 1
           }
 
-          # Closes every open issue older than the success, so a retry still running does not
-          # close one on an older success. What is left after 50 seconds waits for next time.
+          # Closes every open issue older than the success. What is left after 50 seconds
+          # waits for next time.
           close() {
-            local found number left="" until
-            found="$(twice issues)" || return 1
+            local round=1 found number left="" until
+            found="$(look issues)" || return 1
             until=$((SECONDS + 50))
             for number in $(jq -r --arg ok "$last_ok" '.[] | select(.created_at < $ok) | .number' <<<"$found"); do
               if [ "$SECONDS" -ge "$until" ]; then return 1; fi
@@ -156,7 +148,7 @@ jobs:
           # check <workflow file> <nightly, or max hours since a success> <issue title>
           check() {
             local file="$1" rule="$2" title="$3" event="" runs id attempt status conclusion created url
-            local at=0 waiting="" last="" last_ok="" last_url="" unread="" problem="" key today
+            local at=0 newer="" waiting="" last="" last_ok="" last_url="" unread="" problem="" key today
             [ "$rule" != nightly ] || event=schedule
             runs="$(ask gh run list --workflow "$file" --branch main ${event:+--event "$event"} --limit 20 \
               --json attempt,conclusion,createdAt,databaseId,status,url \
@@ -174,6 +166,7 @@ jobs:
               if [ "$status" = completed ]; then
                 last="$conclusion"; last_ok="$created"; last_url="$url"; break
               fi
+              newer=1
               if [ "$at" -ge "$due" ] && [ "$at" -lt $((due + 86400)) ]; then waiting=1; fi
             done <<<"$runs"
 
@@ -201,7 +194,8 @@ jobs:
             if [ -n "$problem" ]; then
               echo "::warning::$title: $problem"
               tell
-            else
+            elif [ -z "$newer" ]; then
+              # Not while a newer run has not ended; the watch runs again when it ends.
               close
             fi
             [ -z "$unread" ]
