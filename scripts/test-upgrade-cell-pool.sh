@@ -1005,6 +1005,8 @@ print(json.dumps({"schema": "tamma.signed-flow-index.v1", "payload": b64, "signa
             rm -f "$STUB_DIR/removed.${a}" "$STUB_DIR/stopped.${a}"
           fi
         done
+        # The new start doesn't answer either.
+        if [ "${STUB_STUCK_AGAIN:-0}" = "1" ] && [[ "$*" == *-cell-* ]]; then : > "$STUB_DIR/old_db.desktop-cell-2"; echo "container is unhealthy" >&2; exit 1; fi
         exit 0 ;;
       start) if [ "${STUB_STUDIO_START_RC:-0}" = "0" ]; then rm -f "$STUB_DIR/studio_off"; fi; exit "${STUB_STUDIO_START_RC:-0}" ;;
       config)
@@ -1154,6 +1156,12 @@ print(json.dumps({"schema": "tamma.signed-flow-index.v1", "payload": b64, "signa
           exit 0
         fi
         if [ "${STUB_FLOW_UNREADABLE:-0}" = "1" ]; then exit 1; fi
+        # A cell that runs and doesn't answer; and one that answers only after some questions.
+        if [ "${STUB_CELLS_END:-}" = "never" ] && [ -f "$STUB_DIR/old_db.$svc" ]; then exit 28; fi
+        if [ -n "${STUB_ANSWERS_LATE:-}" ] && [ "$svc" = "desktop-cell-2" ]; then
+          printf x >> "$STUB_DIR/late.count"
+          if [ "$(wc -c < "$STUB_DIR/late.count" | tr -d ' ')" -le "$STUB_ANSWERS_LATE" ]; then exit 28; fi
+        fi
         hc_fail=0
         case "${STUB_FAIL_HEALTH_PHASE:-}" in
           pre_reopen)
@@ -1272,7 +1280,7 @@ run_u() {
   printf '%s' "test-admin-secret" | env PATH="$stub/u/bin:$PATH" \
     OP_ID="$op_id" RUN_ATTEMPT="$attempt" STUB_DIR="$stub/u" STUB_LOG="$stub/u/log" STATE_DIR="$stub/u/state" \
     STUCK_RUNS_SCRIPT="$stub/u/stuck-runs.sh" UNEXPECTED_RUNS_SCRIPT="$stub/u/unexpected-runs.sh" \
-    MIN_FREE_MIB=1 DRAIN_WAIT=0 WAIT_TIMEOUT=2 MANIFEST_TIMEOUT=6 MANIFEST_TRY_TIMEOUT=2 MANIFEST_RETRY_INTERVAL=1 CLOSE_RETRY_WAIT=0 \
+    MIN_FREE_MIB=1 DRAIN_WAIT=0 WAIT_TIMEOUT=2 MANIFEST_TIMEOUT=6 MANIFEST_TRY_TIMEOUT=2 MANIFEST_RETRY_INTERVAL=1 CLOSE_RETRY_WAIT=0 STUCK_AFTER=2 \
     "$@" bash "$stub/u/scripts/upgrade-cell-pool.sh" "$action" "$stub/u/docker-compose.cells.yml" -- "$pool"
 }
 
@@ -4535,7 +4543,7 @@ STUB
   f_reset() {
     rm -f "$stub/u/state/move-desktop.env" "$stub/u/state/done-desktop.env" "$stub/u/state/pin-desktop.env" "$stub/u/state/flows-desktop-"* \
       "$stub/u/mf_fail.count" "$stub/u/mf_behind.count" "$stub/u/cell_state."* "$stub/u/running_img."* "$stub/u/studio_off" \
-      "$stub/u/removed."* "$stub/u/stopped."* "$stub/u/no_db_volume" "$stub/u/db_id" "$stub/u/two_dbs" "$stub/u/tag."* "$stub/u/old_db."* "$stub/u/started."*
+      "$stub/u/removed."* "$stub/u/stopped."* "$stub/u/no_db_volume" "$stub/u/db_id" "$stub/u/two_dbs" "$stub/u/tag."* "$stub/u/old_db."* "$stub/u/started."* "$stub/u/late.count"
     printf 'TAMMA_ELSA_DESKTOP_IMAGE=ghcr.io/tam-ma/tamma-elsa:sha-7b9904a\n' > "$stub/u/.env"
     echo "active" > "$stub/u/status.desktop-cell-1"; echo "active" > "$stub/u/status.desktop-cell-2"
     : > "$stub/u/log"
@@ -5320,7 +5328,7 @@ e["payload"] = base64.urlsafe_b64encode(json.dumps(d).encode()).decode().rstrip(
     [ "$(cat "$stub/u/status.desktop-cell-"[12] | tr '\n' ' ')" = "active offline " ] || fail "O17 setup ($1): the pool is not half open"
   }
   # What is the matter with the database when the action is repeated: it is removed or stopped; the Compose file has another
-  # image, or another name of it; or it came back without the script, after both cells had started or after one of them.
+  # image, or another name of it; or it came back without the script, after both cells had started or after one of them. Or it runs, and one cell doesn't answer.
   o_db_is() {
     local c
     case "$1" in
@@ -5331,7 +5339,8 @@ e["payload"] = base64.urlsafe_b64encode(json.dumps(d).encode()).decode().rstrip(
         echo "2026-01-02T00:00:09.25Z" > "$stub/u/started.elsa-desktop-db"
         for c in desktop-cell-1 desktop-cell-2; do echo "2026-01-02T00:00:09Z" > "$stub/u/started.$c"; : > "$stub/u/old_db.$c"; done
         if [ "$1" = "back-one" ]; then echo "2026-01-02T00:00:09.3Z" > "$stub/u/started.desktop-cell-1"; rm "$stub/u/old_db.desktop-cell-1"; fi ;;
-      runs)
+      runs|stuck)
+        if [ "$1" = "stuck" ]; then : > "$stub/u/old_db.desktop-cell-2"; O17+=(STUB_CELLS_END=never); fi
         echo "2026-01-02T00:00:09Z" > "$stub/u/started.elsa-desktop-db"
         for c in desktop-cell-1 desktop-cell-2; do echo "2026-01-02T00:00:09.000000001Z" > "$stub/u/started.$c"; done ;;
     esac
@@ -5361,8 +5370,8 @@ e["payload"] = base64.urlsafe_b64encode(json.dumps(d).encode()).decode().rstrip(
     order="$(o_order)"
     case "$from/$how" in
       # start_again always names the database to Compose first, which leaves one that runs as it is.
-      again/back|again/runs) want="db closed stopped cells opened " ;;
-      */other-*|*/back*|*/runs) want="closed stopped cells opened " ;;
+      again/back|again/runs|again/stuck) want="db closed stopped cells opened " ;;
+      */other-*|*/back*|*/runs|*/stuck) want="closed stopped cells opened " ;;
       reopening/*) want="closed stopped db closed cells opened " ;;
       back/*) want="closed stopped db cells opened " ;;
       again/*) want="closed stopped db closed cells opened " ;;
@@ -5373,7 +5382,7 @@ e["payload"] = base64.urlsafe_b64encode(json.dumps(d).encode()).decode().rstrip(
   o_old_db_none() {
     local from="$1" out rc=0
     o_two_run "$from"; o_db_is runs
-    out="$(o_u op-o-od "${O17[@]}" STUB_CELLS_END=opened 2>&1)" || rc=$?
+    out="$(o_u op-o-od "${O17[@]}" STUB_CELLS_END=opened "${@:2}" 2>&1)" || rc=$?
     o_ended_well "$from" "$rc" "$out" || fail "O17 ($from, database runs): the pool was not opened: $out"
     o_cells_stay "$from, database runs"
     if grep -q '^compose stop ' "$stub/u/log"; then fail "O17 ($from, database runs): a cell was stopped: $(o_order)"; fi
@@ -5393,6 +5402,23 @@ e["payload"] = base64.urlsafe_b64encode(json.dumps(d).encode()).decode().rstrip(
     out="$(o_u op-o-od "${O17[@]}" STUB_CELLS_END=opened 2>&1)" || rc=$?
     o_ended_well "$from" "$rc" "$out" || fail "O17 ($from, database $how, killed at $at): the same action did not open the pool: $out"
     o_cells_stay "$from, killed at $at"
+  }
+  # One cell doesn't answer, and its new start doesn't either: the pool stays closed and the message says how to go on. The
+  # same action stops that cell once more and opens the pool as soon as the cell can start.
+  o_stuck_again() {
+    local from="$1" out rc=0 more=()
+    o_two_run "$from"; o_db_is stuck
+    out="$(o_u op-o-st "${O17[@]}" STUB_CELLS_END=never STUB_STUCK_AGAIN=1 STUB_UNCLEAN=1 2>&1)" || rc=$?
+    if [ "$rc" -eq 0 ] || [ "$(o_order | tr -d ' ')" != "$([ "$from" != again ] || echo db)closedstoppedcells" ] || [ "$(cat "$stub/u/status.desktop-cell-"[12] | sort -u)" != "offline" ]; then
+      fail "O17 ($from, stuck again): did not stop with the pool closed: $(o_order): $out"
+    fi
+    if ! grep -q "^Pool 'desktop' remains CLOSED" <<<"$out" || ! grep -q '^- Status: pool desktop is closed' <<<"$out" || ! grep -q "^- Next step: .*pool_upgrade_action=${O17[0]}, pool_upgrade_pool=desktop" <<<"$out"; then
+      fail "O17 ($from, stuck again): does not name the closed pool and the same action: $out"
+    fi
+    if [ "$from" = "back" ]; then more=(PULL_TARGET=1 STUB_REGISTRY_DOWN=1); fi
+    out="$(o_step "$out" STUB_CELLS_END=never STUB_UNCLEAN=1 "${more[@]}")" || true
+    if ! o_open || ! grep -q '^compose stop ' "$stub/u/log"; then fail "O17 ($from, stuck again): the same action did not open the pool: $(o_order): $out"; fi
+    o_cells_stay "$from, stuck again"
   }
   # The gateway refuses, does not take it over, or can't be read: no cell is touched and no database started, and the message says
   # what to do. That then opens the pool.
@@ -5674,6 +5700,9 @@ TABLE
     "o_old_db reopening runs opened STUB_NO_START_TIME=elsa-desktop-db" "o_old_db back runs opened STUB_NO_START_TIME=desktop-cell-2" "o_old_db again runs opened STUB_NO_START_TIME=elsa-desktop-db" \
     "o_old_db_killed reopening back after_stop_for_database" "o_old_db_killed back back after_stop_for_database" "o_old_db_killed again back after_stop_for_database" "o_old_db_killed again back up" \
     "o_old_db_unsure reopening back" "o_old_db_unsure back back" "o_old_db_unsure again back" \
+    "o_old_db reopening stuck never STUB_UNCLEAN=1" "o_old_db back stuck never STUB_UNCLEAN=1" "o_old_db again stuck never STUB_UNCLEAN=1" \
+    "o_stuck_again reopening" "o_stuck_again back" "o_stuck_again again" "o_old_db_killed reopening stuck after_stop_for_database" \
+    "o_old_db_none reopening STUB_ANSWERS_LATE=3 STUCK_AFTER=60" "o_old_db_none again STUB_ANSWERS_LATE=3 STUCK_AFTER=60" \
     "o_old_db_none reopening" "o_old_db_none back" "o_old_db_none again" \
     "o_old_db_killed reopening removed after_stop_for_database" "o_old_db_killed back removed after_stop_for_database" "o_old_db_killed again removed after_stop_for_database" \
     "o_old_db_killed reopening other-image after_stop_for_database" "o_old_db_killed reopening other-image up" \
