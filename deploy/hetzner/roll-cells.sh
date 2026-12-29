@@ -22,6 +22,8 @@
 # - When a pool's database started after its cells (the deploy has just replaced it), those cells
 #   end some seconds later and Docker starts them again. Waits for that before it looks at the
 #   pool, at most a minute, and then goes on by the rules above.
+# - A cell that runs on without getting healthy doesn't end, so Docker never starts it again, and
+#   `up` leaves an unchanged container alone. It is started again once, in its own container.
 # - Enforces one overall deadline (CELL_ROLL_BUDGET, default 900s) limiting
 #   waiting for health so post-rollout checks always fit inside the job limit.
 #
@@ -278,7 +280,7 @@ roll_one_cell() {
   local cell="$1" pool="$2"
   local old_cid="" old_st="" old_sa="" was_running=0
   local since_ts reads_store=0 cell_start cell_deadline rem wt healthy=0 health_rc=0
-  local new_cid="" new_sa=""
+  local new_cid="" new_sa="" started_again=0
 
   if ! cell_cid "$cell"; then
     echo "::error title=Elsa cell rollout::Could not query Docker for $cell in pool $pool; stopping before touching $cell."
@@ -333,6 +335,15 @@ roll_one_cell() {
         break
       fi
       [ "$health_rc" -ne 2 ] || break
+    fi
+    # Only the container from before: one that was just replaced fails for a reason of its own.
+    if [ "$started_again" -eq 0 ] && [ -n "$old_cid" ] && cell_cid "$cell" && [ "$CELL_CID" = "$old_cid" ] \
+       && cell_state "$old_cid" && [[ "$CELL_STATE" == "running unhealthy "* ]]; then
+      started_again=1
+      echo "::warning title=Elsa cell rollout::$cell runs but is not healthy; starting it again once"
+      run_bounded --keep-lock "$((stop_timeout + 60))" docker compose -f "$compose_file" "${profiles[@]+"${profiles[@]}"}" \
+        restart -t "$stop_timeout" "$cell" </dev/null || true
+      continue
     fi
     if [ "$reads_store" -eq 1 ] && [ "$SECONDS" -lt "$cell_deadline" ]; then
       sleep "$retry_sleep"

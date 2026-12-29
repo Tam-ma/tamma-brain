@@ -88,6 +88,7 @@ fi
 #   up-breaks.<svc>     ("ps" or "inspect" => Docker stops answering after `up`)
 #   up-fail.<svc>       ("always", or count of failures before succeeding)
 #   live-events.<cid>   (output of the event stream opened before `up`; default none)
+#   restart-fail.<svc>  ("1" => compose restart exits 1)
 #   on-sleep            (run by every stubbed sleep: what happens while the script waits)
 #   die-events.<cid>    (event history read afterwards; events output; "__FAIL__" => exit 1; "__EMPTY__" => empty)
 cat > "$stub/bin/docker" <<'STUB'
@@ -233,6 +234,13 @@ if [ "${1:-}" = "compose" ]; then
         inspect) printf 'daemon' > "$STUB_DIR/state/inspect-fail.$svc" ;;
       esac
       exit 0
+      ;;
+    restart)
+      printf 'restart %s\n' "$*" >> "$STUB_DIR/events"
+      for svc in "$@"; do :; done
+      [ "$(read_state "restart-fail.$svc" "0")" = 0 ] || exit 1
+      printf 'running starting' > "$STUB_DIR/state/status.$svc"
+      printf '2026-12-25T22:00:00Z' > "$STUB_DIR/state/started.$svc"
       ;;
     *)
       echo "unexpected compose subcommand: $sub" >&2
@@ -627,6 +635,35 @@ for state in "started.elsa-desktop-db 2026-12-25T19:00:00Z" "cid.elsa-desktop-db
   grep -q '^sleep' "$stub/events" && fail "no replaced database (${state}): waited"
   [ "$(grep -c '^up ' "$stub/events")" = 2 ] || fail "no replaced database (${state}): the cells were not looked after"
 done
+# A cell that runs on but never gets healthy: Docker starts nothing that hasn't ended, and `up`
+# leaves an unchanged container alone. It gets one clean start, and its neighbour only goes on after that.
+reset_stub
+printf 'running unhealthy' > "$stub/state/status.desktop-cell-1"
+printf '1' > "$stub/state/up-fail.desktop-cell-1"
+run_roll 0 compose.yml -- desktop-cell-1=desktop desktop-cell-2=desktop
+[ "$(sed 's/ d=.* / /' "$stub/events" | grep -E '^(up|restart)')" = $'up desktop-cell-1\nrestart -t 60 desktop-cell-1\nup desktop-cell-1\nup desktop-cell-2' ] \
+  || fail "stuck cell: wrong steps: $(cat "$stub/events")"
+grep -q '^::warning title=Elsa cell rollout::desktop-cell-1 runs but is not healthy' <<<"$OUT" || fail "stuck cell: not named: $OUT"
+# Only once: still not healthy, then it stops with the error, and the healthy cell stays as it is.
+for failing in 0 1; do
+  reset_stub
+  printf 'running unhealthy' > "$stub/state/status.desktop-cell-1"
+  printf 'always' > "$stub/state/up-fail.desktop-cell-1"
+  printf '%s' "$failing" > "$stub/state/restart-fail.desktop-cell-1"
+  run_roll 1 compose.yml -- desktop-cell-1=desktop desktop-cell-2=desktop
+  [ "$(grep -c '^restart ' "$stub/events")" = 1 ] || fail "stuck cell (restart fails: $failing): started again $(grep -c '^restart ' "$stub/events") times"
+  grep -q 'desktop-cell-2$' "$stub/events" && fail "stuck cell (restart fails: $failing): the healthy cell was touched"
+  grep -q 'desktop-cell-1 did not become healthy' <<<"$OUT" || fail "stuck cell (restart fails: $failing): no error: $OUT"
+done
+# Not for a cell this rollout has just replaced, and not for one that is still starting.
+reset_stub
+printf 'always' > "$stub/state/up-fail.desktop-cell-1"; printf '1' > "$stub/state/up-change.desktop-cell-1"
+run_roll 1 compose.yml -- desktop-cell-1=desktop desktop-cell-2=desktop
+grep -q '^restart ' "$stub/events" && fail "a cell that was just replaced was started again"
+reset_stub
+printf 'running starting' > "$stub/state/status.desktop-cell-1"; printf 'always' > "$stub/state/up-fail.desktop-cell-1"
+run_roll 1 compose.yml -- desktop-cell-1=desktop desktop-cell-2=desktop
+grep -q '^restart ' "$stub/events" && fail "a cell that was still starting was started again"
 # Another pool's database says nothing about this pool.
 settle_case
 run_roll 0 compose.yml -- saas-cell-1=saas saas-cell-2=saas
