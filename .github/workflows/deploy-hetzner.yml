@@ -111,11 +111,11 @@ jobs:
     # with the +10s timeout -k grace of every limited call and one shared limit for calls that belong together:
     #   pre-close 4135s (done file/sessions/stage 300s + pull 910s + image/settings/gateway checks and space 1010s
     #     + flow health/index reads 240s + 4 manifest reads with one shared limit 165s + trial dump 1360s + run checks 150s)
-    #   + close-to-new 3588s (sessions/close/drain 604s + stop/studio/inspect 490s + sessions/open runs 604s + backup/space 1470s
+    #   + close-to-new 3628s (sessions/close/drain 604s + stop/studio/inspect 530s + sessions/open runs 604s + backup/space 1470s
     #     + second stopped/post-stop checks 340s + settings/move writes 80s)
     #   + go-back 2544s (re-stop 130s + checks 300s + up 310s + wait_ready 310s + flow list 230s
     #     + move file/studio 120s + open/live/fallback/report 1144s)
-    #   = 10267s (~171.1m) <= RUN_DEADLINE_SECONDS=11040s (184m) + 11m checkout/SSH/upload margin -> 195m.
+    #   = 10307s (~171.8m) <= RUN_DEADLINE_SECONDS=11040s (184m) + 11m checkout/SSH/upload margin -> 195m.
     timeout-minutes: ${{ inputs.pool_upgrade_action != '' && 195 || 145 }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0

@@ -583,7 +583,7 @@ id_for_ref() {
 cmd="${1:-}"; shift || true
 case "$cmd" in
   ps)
-    printf '%s\n' "${STUB_STUDIO:-}"
+    if [ ! -f "$STUB_DIR/studio_off" ]; then printf '%s\n' "${STUB_STUDIO:-}"; fi
     if [[ "$*" != *"label=com.docker.compose.project=tamma-cells "* ]]; then printf '%s\n' "${STUB_STUDIO_ELSEWHERE:-}"; fi
     exit "${STUB_STUDIO_RC:-0}" ;;
   pull)
@@ -860,13 +860,23 @@ print(json.dumps({"schema": "tamma.signed-flow-index.v1", "payload": b64, "signa
     esac
     exit 0 ;;
   compose)
+    profiles=" "
     while [ "$#" -gt 0 ]; do
-      case "$1" in -f|-p|--profile) shift 2 ;; *) break ;; esac
+      case "$1" in --profile) profiles+="$2 "; shift 2 ;; -f|-p) shift 2 ;; *) break ;; esac
     done
     sub="${1:-}"; shift || true
     printf 'compose %s %s\n' "$sub" "$*" >> "$STUB_LOG"
+    # As with Compose: a service of a profile that is not on can be named, but not one that depends on such a service.
+    case "$sub $*" in
+      st[oa]*cloudflared-studio-*) if [[ "$profiles" != *" studio "* ]]; then echo "no such service: studio-desktop" >&2; exit 1; fi ;;
+    esac
     case "$sub" in
       stop)
+        # The Studio's services: STUB_STUDIO_STAYS=<exit code> leaves them running.
+        if [[ "$*" == *studio-* ]]; then
+          if [ -n "${STUB_STUDIO_STAYS:-}" ]; then exit "$STUB_STUDIO_STAYS"; fi
+          : > "$STUB_DIR/studio_off"; exit 0
+        fi
         if [ -n "${STUB_STOP_STARTED_MARKER:-}" ]; then : > "$STUB_STOP_STARTED_MARKER"; fi
         if [ "${STUB_STOP_FAIL_ONCE_KEEP_RUNNING:-0}" = "1" ] && [ ! -f "$STUB_DIR/stop_attempted" ]; then
           : > "$STUB_DIR/stop_attempted"
@@ -924,7 +934,7 @@ print(json.dumps({"schema": "tamma.signed-flow-index.v1", "payload": b64, "signa
           fi
         done
         exit 0 ;;
-      start) exit "${STUB_STUDIO_START_RC:-0}" ;;
+      start) if [ "${STUB_STUDIO_START_RC:-0}" = "0" ]; then rm -f "$STUB_DIR/studio_off"; fi; exit "${STUB_STUDIO_START_RC:-0}" ;;
       config)
         printf 'config_image %s\n' "${TAMMA_ELSA_DESKTOP_IMAGE:-none}" >> "$STUB_LOG"
         if [ "${STUB_CONFIG_LATE_FAILS:-0}" = "1" ] && [ -f "$STUB_DIR/state/move-desktop.env" ]; then exit 1; fi
@@ -4416,7 +4426,7 @@ STUB
   # F1-F27: the cells must hold the list the store has now; the printed next step fits the phase and works.
   f_reset() {
     rm -f "$stub/u/state/move-desktop.env" "$stub/u/state/done-desktop.env" "$stub/u/state/pin-desktop.env" "$stub/u/state/flows-desktop-"* \
-      "$stub/u/mf_fail.count" "$stub/u/mf_behind.count" "$stub/u/cell_state."* "$stub/u/running_img."*
+      "$stub/u/mf_fail.count" "$stub/u/mf_behind.count" "$stub/u/cell_state."* "$stub/u/running_img."* "$stub/u/studio_off"
     printf 'TAMMA_ELSA_DESKTOP_IMAGE=ghcr.io/tam-ma/tamma-elsa:sha-7b9904a\n' > "$stub/u/.env"
     echo "active" > "$stub/u/status.desktop-cell-1"; echo "active" > "$stub/u/status.desktop-cell-2"
     : > "$stub/u/log"
@@ -4926,6 +4936,18 @@ e["payload"] = base64.urlsafe_b64encode(json.dumps(d).encode()).decode().rstrip(
     went_back "O7 (Studio)" "$out" "ghcr.io/tam-ma/tamma-elsa:sha-7b9904a"
     grep -q '^compose start studio-desktop$' "$stub/u/log" || fail "O7: the Studio this move stopped was not started again: $(grep '^compose ' "$stub/u/log")"
     grep -q '^compose stop -t 30 studio-desktop$' "$stub/u/log" || fail "O7: more was stopped than what was running: $(grep '^compose ' "$stub/u/log")"
+    # The tunnel alone: Compose needs the Studio's profile for it, too.
+    f_reset
+    rc=0; out="$(o_u op-o-st8 upgrade TARGET_IMAGE="$F_NEW" STUB_STUDIO=cloudflared-studio-desktop STUB_UNCLEAN=1 2>&1)" || rc=$?
+    went_back "O7 (tunnel)" "$out" "ghcr.io/tam-ma/tamma-elsa:sha-7b9904a"
+    if [ -f "$stub/u/studio_off" ] || ! grep -q '^compose stop -t 30 cloudflared-studio-desktop$' "$stub/u/log" || grep -q 'Studio not started' <<<"$out"; then fail "O7: the tunnel was not stopped and started again: $out"; fi
+    # It does not stop, whatever the command says: the move does not go on, and no new cell starts.
+    for want in 1 0; do
+      f_reset
+      rc=0; out="$(o_u op-o-st9 upgrade TARGET_IMAGE="$F_NEW" STUB_STUDIO=$'studio-desktop\ncloudflared-studio-desktop' STUB_STUDIO_STAYS="$want" 2>&1)" || rc=$?
+      if [ "$rc" -eq 0 ] || ! grep -q "failed (stop_studio)" <<<"$out"; then fail "O7: went on with a Studio that still runs (exit $want): $out"; fi
+      went_back "O7 (Studio does not stop, exit $want)" "$out" "ghcr.io/tam-ma/tamma-elsa:sha-7b9904a"
+    done
     # It can't be started: the log has the command for it.
     f_reset
     rc=0; out="$(o_u op-o-st5 upgrade TARGET_IMAGE="$F_NEW" STUB_STUDIO=studio-desktop STUB_STUDIO_START_RC=1 STUB_UNCLEAN=1 2>&1)" || rc=$?

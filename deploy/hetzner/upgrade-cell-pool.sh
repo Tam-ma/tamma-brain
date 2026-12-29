@@ -128,8 +128,8 @@ RUN_DEADLINE_SECONDS="${RUN_DEADLINE_SECONDS:-11040}"
 #   B_STOP=130s, B_UP=310s, B_DUMP=340s, B_PULL=910s,
 #   B_SESSIONS=564s (4 address lookups + 5 tries x 2 psql + 4s), B_DUMP_OP=1360s (dump + sha + verify sha + restore -f /dev/null),
 #   B_UNEXP=70s, FINAL_REPORT_BUDGET=400s (2 pool + 6 cells + 2 move file = 10*B_CMD),
-#   B_LIST=230s, GO_BACK_BUDGET=2544s (42.4m), CLOSE_TO_END_BUDGET=6132s (102.2m),
-#   TOTAL_WORST_CASE_BUDGET=10267s (171.1m) <= RUN_DEADLINE_SECONDS=11040s (184m) < 195m job timeout.
+#   B_LIST=230s, GO_BACK_BUDGET=2544s (42.4m), CLOSE_TO_END_BUDGET=6172s (102.9m),
+#   TOTAL_WORST_CASE_BUDGET=10307s (171.8m) <= RUN_DEADLINE_SECONDS=11040s (184m) < 195m job timeout.
 B_CMD=$((CMD_TIMEOUT + KILL_GRACE))
 GROUP_TIMEOUT="${GROUP_TIMEOUT:-60}"
 B_GROUP=$((GROUP_TIMEOUT + KILL_GRACE))
@@ -153,10 +153,10 @@ B_LIST=$((2 * GO_BACK_LIST_WAIT + KILL_GRACE + 4 * B_CMD))
 GO_BACK_BUDGET=$(( B_STOP + B_UP + WAIT_TIMEOUT + 22 * B_CMD + 5 * B_GROUP + B_LIST + FINAL_REPORT_BUDGET + 4 ))
 # Close-to-end (upgrade): foreign sessions (B_GROUP) + saved flow list, Studio lookup and write_move (3*B_CMD) +
 #   close_pool (8*B_CMD+4) + write_move (B_CMD) + drain (B_CMD+DRAIN_WAIT) + stop + studio_stop (2*B_STOP) +
-#   first assert_stopped (B_GROUP) + unclean (4*B_CMD) + clear_sessions (B_SESSIONS) + open runs (B_CMD) +
+#   Studio stopped (B_CMD) + first assert_stopped (B_GROUP) + unclean (4*B_CMD) + clear_sessions (B_SESSIONS) + open runs (B_CMD) +
 #   check_space (B_GROUP) + real dump (B_DUMP_OP) + write_move (B_CMD) + second assert_stopped (B_GROUP) +
 #   post-stop checks (5*B_CMD + B_UNEXP) + settings/move writes (2*B_CMD) + GO_BACK_BUDGET.
-CLOSE_TO_END_BUDGET=$(( 26 * B_CMD + 4 * B_GROUP + DRAIN_WAIT + 4 + 2 * B_STOP + B_SESSIONS + B_DUMP_OP + B_UNEXP + GO_BACK_BUDGET ))
+CLOSE_TO_END_BUDGET=$(( 27 * B_CMD + 4 * B_GROUP + DRAIN_WAIT + 4 + 2 * B_STOP + B_SESSIONS + B_DUMP_OP + B_UNEXP + GO_BACK_BUDGET ))
 # Pre-close: done file reads (4*B_CMD) + foreign sessions (B_GROUP) + stage (B_GROUP) + pull (B_PULL) +
 #   image, container and settings checks (13*B_CMD + B_GROUP) + flow health/index reads (6*B_CMD) +
 #   4 manifest reads with one shared limit (B_MANIFEST) + open runs (B_CMD) + way back and check_space (B_CMD + B_GROUP) +
@@ -251,6 +251,8 @@ if [ -n "${EXTRA_COMPOSE_FILES:-}" ]; then
   for _ef in "${_extra[@]}"; do if [ -n "$_ef" ]; then DC+=(-f "$_ef"); fi; done
 fi
 DC+=("${PROFILES[@]+"${PROFILES[@]}"}")
+# The tunnel depends on the Studio, so Compose needs both profiles to stop or start either.
+STUDIO_DC=("${DC[@]}" --profile studio --profile studio-tunnel)
 
 CELL1="${POOL}-cell-1"; CELL2="${POOL}-cell-2"; DB_SVC="elsa-${POOL}-db"; DB_APP_NAME="tamma-pool-move-${POOL}"; POOL_STATE="unknown"; GO_BACK_FAILED=0
 t_drain=0 t_stop=0 t_backup=0 t_check=0 t_db=0 t_start=0 t_stuck=0 t_reopen=0
@@ -623,10 +625,17 @@ go_back() {
   fi
   if [ -n "$STUDIO_STOPPED" ]; then
     IFS=',' read -r -a studio_svcs <<<"$STUDIO_STOPPED"
-    run_bounded --keep-lock "$CMD_TIMEOUT" "${DC[@]}" start "${studio_svcs[@]}" </dev/null >>"$DETAIL_LOG" 2>&1 \
+    run_bounded --keep-lock "$CMD_TIMEOUT" "${STUDIO_DC[@]}" start "${studio_svcs[@]}" </dev/null >>"$DETAIL_LOG" 2>&1 \
       || echo "::warning title=Studio not started::This move stopped the Studio of ${POOL} and could not start it again, and no deploy does. Start it on the host: docker compose -f docker-compose.cells.yml --profile studio --profile studio-tunnel start ${studio_svcs[*]}" >&2 || true
   fi
   rm -f "$MOVE_FILE"
+}
+
+# Prints the services of this pool's Studio that run, one per line.
+running_studio() {
+  local out
+  out="$(run_bounded "$CMD_TIMEOUT" docker ps --filter "label=com.docker.compose.project=${COMPOSE_PROJECT:-tamma-cells}" --filter "name=studio-${POOL}" --format '{{.Label "com.docker.compose.service"}}' 2>>"$DETAIL_LOG")" || return 1
+  grep -E "^(cloudflared-)?studio-${POOL}\$" <<<"$out" || true
 }
 
 report_stuck_runs() {
@@ -2448,10 +2457,9 @@ if [ "$PHASE" != "reopening" ]; then
       || fail_stop "write_move_file" "Could not write pre-move loaded flow snapshot."
   fi
   # The optional Studio services that will be stopped with the cells: going back starts them again.
-  studio_out="$(run_bounded "$CMD_TIMEOUT" docker ps --filter "label=com.docker.compose.project=${COMPOSE_PROJECT:-tamma-cells}" --filter "name=studio-${POOL}" --format '{{.Label "com.docker.compose.service"}}' 2>>"$DETAIL_LOG")" \
-    || fail_preflight "preflight_studio" "Could not list the running Studio services of ${POOL}; no cell was touched by this attempt."
+  studio_out="$(running_studio)" || fail_preflight "preflight_studio" "Could not list the running Studio services of ${POOL}; no cell was touched by this attempt."
   while IFS= read -r svc; do
-    if [[ "$svc" =~ ^(cloudflared-)?studio-${POOL}$ ]]; then STUDIO_STOPPED="$(add_prior_id "$STUDIO_STOPPED" "$svc")"; fi
+    if [ -n "$svc" ]; then STUDIO_STOPPED="$(add_prior_id "$STUDIO_STOPPED" "$svc")"; fi
   done <<<"$studio_out"
   write_move_file
   echo ">>> [${POOL}] Move ID: ${MOVE_ID}"
@@ -2476,7 +2484,11 @@ if [ "$PHASE" != "reopening" ]; then
   stop_pid=""
   if [ -n "$STUDIO_STOPPED" ]; then
     IFS=',' read -r -a studio_svcs <<<"$STUDIO_STOPPED"
-    run_bounded --keep-lock "$STOP_LIMIT" "${DC[@]}" stop -t 30 "${studio_svcs[@]}" >>"$DETAIL_LOG" 2>&1 || true
+    run_bounded --keep-lock "$STOP_LIMIT" "${STUDIO_DC[@]}" stop -t 30 "${studio_svcs[@]}" >>"$DETAIL_LOG" 2>&1 || true
+  fi
+  # The Studio reaches a cell past the gateway, so what decides is that none runs, not what the command said.
+  if ! studio_out="$(running_studio)" || [ -n "$studio_out" ]; then
+    fail_stop "stop_studio" "The Studio of ${POOL} or its tunnel still runs, or that could not be read; no new cell was started by this attempt."
   fi
   assert_pool_stopped
   STOP_STARTED=0
