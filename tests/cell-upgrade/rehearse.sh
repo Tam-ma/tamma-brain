@@ -547,39 +547,58 @@ read_cells() {
   done
   return "$healthy"
 }
-# The deploy's own check of the cells, which also fails a cell whose last read of the flow store failed. A cell can
-# notice only after the roll that its database went, so then all four have to get healthy and stay as they are for 30s.
+# Is the only thing wrong in this output of the deploy's check that a cell's last read of its flows met the change of its
+# database? The cell keeps its flows then and reads again after its refresh time (5 minutes in production, 1 here).
+only_a_late_read() {
+  local errors
+  errors="$(grep '^::error' "$1")" || return 1
+  ! grep -qvE '^::error title=Elsa cell health::[a-z0-9-]+: last read of the flow store failed: cell_error\. To go back ' <<<"$errors"
+}
+# The deploy's own check of the cells, which also fails a cell whose last read of the flow store failed. That one failure
+# makes a real deploy red too; here it is said, and a clean read of every cell has to follow. A cell can notice only after
+# the roll that its database went, so then all four have to get healthy and stay as they are for 30s.
 all_cells_as_before() {
-  local label="$1" before="" since=0 deadline=$((SECONDS + 180))
+  local label="$1" before="" since=0 healthy clean out="${WORK_DIR}/cell-check.txt" deadline=$((SECONDS + 180))
   as_deployed env CELLS="${CELL_ENTRIES[*]}" bash "${WORK_DIR}/cell-collect-first.sh" > "${WORK_DIR}/cell-rows.tsv" \
     || { echo "::error::${label}: could not ask the cells" >&2; exit 1; }
-  PATH="${WORK_DIR}/roll-bin:$PATH" bash deploy/hetzner/cell-health-wait.sh "${WORK_DIR}/cell-rows.tsv" "${WORK_DIR}/cell-collect-again.sh" "${CELL_ENTRIES[@]}" -- \
-    env CELLS="${CELL_ENTRIES[*]}" timeout --kill-after=5s 30s bash -s \
-    || { echo "::error::${label}: the deploy's check of the cells failed" >&2; exit 1; }
-  echo ">>> [stores ${label}] the deploy's own checks passed $((SECONDS - STORES_START))s after the stores began to start again"
+  if PATH="${WORK_DIR}/roll-bin:$PATH" bash deploy/hetzner/cell-health-wait.sh "${WORK_DIR}/cell-rows.tsv" "${WORK_DIR}/cell-collect-again.sh" "${CELL_ENTRIES[@]}" -- \
+    env CELLS="${CELL_ENTRIES[*]}" timeout --kill-after=5s 30s bash -s > "$out" 2>&1; then
+    cat "$out"
+    echo ">>> [stores ${label}] the deploy's own checks passed $((SECONDS - STORES_START))s after the stores began to start again"
+  elif only_a_late_read "$out"; then
+    sed 's/^::error title=Elsa cell health::/deploy check: /' "$out"
+    echo ">>> [stores ${label}] a real deploy would be red here, $((SECONDS - STORES_START))s after the stores began to start again: a cell's last read of its flows met the change of its database. A clean read has to follow."
+  else
+    cat "$out"; echo "::error::${label}: the deploy's check of the cells failed" >&2; exit 1
+  fi
   while :; do
-    if ! read_cells "$label"; then before=""
-    elif [ "$CELL_STATES" != "$before" ]; then before="$CELL_STATES"; since=$SECONDS
-    elif [ $((SECONDS - since)) -ge 30 ]; then break
-    fi
+    healthy=0; read_cells "$label" || healthy=1
     if [ "$SECONDS" -ge "$deadline" ]; then
-      printf '%s' "$CELL_STATES"
-      echo "::error::${label}: the cells did not get healthy and stay so" >&2; exit 1
+      printf '%s' "$CELL_STATES"; cat "$out"
+      echo "::error::${label}: the cells did not get healthy and stay so, each with a clean read of its flows" >&2; exit 1
+    fi
+    if [ "$healthy" -ne 0 ]; then before=""
+    elif [ "$CELL_STATES" != "$before" ]; then before="$CELL_STATES"; since=$SECONDS
+    elif [ $((SECONDS - since)) -ge 30 ]; then
+      # A cell that started late has read its flows anew: ask all once more, strictly, and nothing may have changed meanwhile.
+      as_deployed env CELLS="${CELL_ENTRIES[*]}" bash "${WORK_DIR}/cell-collect-again.sh" > "${WORK_DIR}/cell-rows.tsv" \
+        || { echo "::error::${label}: could not ask the cells again" >&2; exit 1; }
+      clean=0
+      bash deploy/hetzner/cell-health-check.sh "${CELL_ENTRIES[@]}" < "${WORK_DIR}/cell-rows.tsv" > "$out" 2>&1 || clean=1
+      if [ "$clean" -eq 0 ]; then break; fi
+      only_a_late_read "$out" \
+        || { cat "$out"; echo "::error::${label}: a cell is not all right after all were healthy for 30s" >&2; exit 1; }
     fi
     sleep 2
   done
   printf '%s' "$CELL_STATES"
-  # A cell that started late has read its flows anew: ask all once more, strictly, and nothing may have changed meanwhile.
-  as_deployed env CELLS="${CELL_ENTRIES[*]}" bash "${WORK_DIR}/cell-collect-again.sh" > "${WORK_DIR}/cell-rows.tsv" \
-    || { echo "::error::${label}: could not ask the cells again" >&2; exit 1; }
-  bash deploy/hetzner/cell-health-check.sh "${CELL_ENTRIES[@]}" < "${WORK_DIR}/cell-rows.tsv" \
-    || { echo "::error::${label}: a cell is not all right after all were healthy for 30s" >&2; exit 1; }
+  cat "$out"
   curl -fsS --max-time 5 "${GATEWAY_URL}/readyz" 2>/dev/null | grep -q '"status":"ready"' \
     || { echo "::error::${label}: the gateway is not ready any more" >&2; exit 1; }
   if ! read_cells "$label" || [ "$CELL_STATES" != "$before" ]; then
     echo "::error::${label}: a cell started again during the last check" >&2; exit 1
   fi
-  echo ">>> [stores ${label}] first seen healthy together for 30s from second $((since - STORES_START)) after the stores began to start again"
+  echo ">>> [stores ${label}] healthy together for 30s from second $((since - STORES_START)), all with a clean read at second $((SECONDS - STORES_START)) after the stores began to start again"
 }
 # Our own check before a deploy, on the real containers: it must let the deploy through with every cell.
 preflight() {
@@ -587,8 +606,12 @@ preflight() {
   mkdir -p "${WORK_DIR}/pins-state"
   cp "${WORK_DIR}/.env" "${WORK_DIR}/env.incoming"
   out="$(COMPOSE_PROJECT="$PROJ" SAVED_ELSA_TAG_DESKTOP="" SAVED_ELSA_TAG_SAAS="" bash deploy/hetzner/apply-pool-pins.sh \
-    "${WORK_DIR}/.env" "${WORK_DIR}/env.incoming" "${WORK_DIR}/pins-state" "${CELL_ENTRIES[*]}")" \
-    || { echo "::error::${label}: the check before a deploy refused it" >&2; exit 1; }
+    "${WORK_DIR}/.env" "${WORK_DIR}/env.incoming" "${WORK_DIR}/pins-state" "${CELL_ENTRIES[*]}" 2>"${WORK_DIR}/preflight.err")" \
+    || { cat "${WORK_DIR}/preflight.err" >&2; echo "::error::${label}: the check before a deploy refused it" >&2; exit 1; }
+  cat "${WORK_DIR}/preflight.err" >&2
+  if [ "$label" = "back without a database" ] && [ "$(grep -c '^Cell desktop-cell-[12] does not answer; ' "${WORK_DIR}/preflight.err")" -ne 2 ]; then
+    echo "::error::${label}: the check before a deploy did not meet two cells without an answer" >&2; exit 1
+  fi
   [ "$out" = "${CELL_ENTRIES[*]}" ] || { echo "::error::${label}: the check before a deploy left out a cell" >&2; exit 1; }
 }
 # The case in which the way back is needed: a database that is gone. Ends when both cells of its pool have given up.
@@ -639,10 +662,10 @@ store_containers() {
 deploy_changed_stores() {
   local label="$1" ready=0 gateway_before gateway_after stores_before stores_after wanted c
   local compose=(docker compose -f docker-compose.cells.yml --profile shared-stores)
-  as_deployed timeout -k 10 600 "${compose[@]}" pull -q redis elsa-desktop-db elsa-saas-db
   gateway_before="$(dc ps -a -q gateway)"
   next_gateway_image || { echo "::error::could not build the gateway image: ${label}" >&2; exit 1; }
   preflight "$label"
+  as_deployed timeout -k 10 600 "${compose[@]}" pull -q redis elsa-desktop-db elsa-saas-db
   stores_before="$(store_containers)" || { echo "::error::${label}: could not read the stores' containers" >&2; exit 1; }
   wanted="$(store_images)"
   [ -n "$wanted" ] && [ "$(wc -l <<<"$wanted")" -eq 3 ] || { echo "::error::${label}: could not read the stores' images" >&2; exit 1; }
