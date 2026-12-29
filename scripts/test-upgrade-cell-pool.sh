@@ -4514,6 +4514,12 @@ print(json.dumps({"schema":"tamma.signed-flow-index.v1","payload":base64.urlsafe
   if [ "$rc" -eq 0 ] || ! grep -q "needed: 6); not opening" <<<"$out_f21" || ! f_closed; then
     fail "F21 (list seen by the check of unfinished runs): expected the pool to stay closed! rc=$rc out=$out_f21"
   fi
+  # F22: a store that answers with an older list than one seen before (by F21) does not open the pool.
+  rc=0; out_f22="$(run_u op-f22 upgrade TARGET_IMAGE="$F_NEW" 2>&1)" || rc=$?
+  if [ "$rc" -eq 0 ] || ! grep -q "post_move_flows_behind" <<<"$out_f22" || ! grep -q "list 6 was seen before" <<<"$out_f22" || ! f_closed; then
+    fail "F22 (store went back to an older list): expected post_move_flows_behind with pool closed! rc=$rc out=$out_f22"
+  fi
+  grep -q '^- Next step: publish a flow list with a number above 6, then .*pool_upgrade_action=upgrade' <<<"$out_f22" || fail "F22: expected the newer list as next step: $out_f22"
   # F21b: and so does a newer list that reached the store and the cells right before the lists were compared.
   f_reset
   f_man6="$(printf '{"manifest_version":1,"flow_store":{"channel":"production","seq":6},"flows":[{"flow_id":"hold-notes","version":"1.0.0","pools":["desktop","saas"],"sha256":"%s"}]}' "$(printf 'a%.0s' {1..64})")"
@@ -4522,13 +4528,6 @@ print(json.dumps({"schema":"tamma.signed-flow-index.v1","payload":base64.urlsafe
   if [ "$rc" -eq 0 ] || ! grep -q "failed (open_runs)" <<<"$out_f21b" || ! grep -q "needed: 6); not opening" <<<"$out_f21b" || ! f_closed; then
     fail "F21b (list seen by the comparison before closing): expected the pool to stay closed! rc=$rc out=$out_f21b"
   fi
-  f_reset
-  # F22: a store that answers with an older list than one seen before does not open the pool.
-  rc=0; out_f22="$(run_u op-f22 upgrade TARGET_IMAGE="$F_NEW" 2>&1)" || rc=$?
-  if [ "$rc" -eq 0 ] || ! grep -q "post_move_flows_behind" <<<"$out_f22" || ! grep -q "list 6 was seen before" <<<"$out_f22" || ! f_closed; then
-    fail "F22 (store went back to an older list): expected post_move_flows_behind with pool closed! rc=$rc out=$out_f22"
-  fi
-  grep -q '^- Next step: publish a flow list with a number above 6, then .*pool_upgrade_action=upgrade' <<<"$out_f22" || fail "F22: expected the newer list as next step: $out_f22"
   # F23: the number of a list for another channel does not count.
   f_reset
   f23_idx="$(F_IDX="$f_idx6" python3 -c '
