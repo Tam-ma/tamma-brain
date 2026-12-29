@@ -7,7 +7,7 @@
 #   compare-backups.sh download   both backups and the deletion log
 #   compare-backups.sh read       decrypts, restores and reads both backups
 #   compare-backups.sh live       counts the live stores over ssh
-#   compare-backups.sh report     one word per check, and the encrypted report
+#   compare-backups.sh report     the encrypted report
 #   compare-backups.sh clean      removes the containers and every file but that report
 #
 # Needs FROM_DATE, TO_DATE (YYYY-MM-DD), REPORT_KEY (an age public key) and

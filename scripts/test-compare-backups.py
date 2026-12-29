@@ -259,8 +259,10 @@ class Compare(unittest.TestCase):
         for text, what in ((self.output, "output"), (self.report, "report")):
             for i in ids():
                 self.assertNotIn(i, text, f"an id in the {what}")
-        self.assertNotRegex(self.output, "[0-9]")
-        checks = dict(line.split(": ") for line in self.output.splitlines())
+        # Public, so it is the same whatever was found.
+        self.assertEqual(self.output, "The answers are in the report.\n")
+        rows = self.report.split("| check | answer |\n|---|---|\n", 1)[1].split("\n\n", 1)[0].splitlines()
+        checks = dict(row.strip("| ").split(" | ") for row in rows)
         self.assertLessEqual(set(checks.values()), WORDS)
         return checks
 

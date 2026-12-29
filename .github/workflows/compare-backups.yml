@@ -4,7 +4,7 @@ name: Compare two backups
 # stores. Changes nothing: the backups are restored into throwaway containers
 # without a network, the live stores are only counted, on the server.
 #
-# The log shows one fixed word per check. The counts are in the artifact, encrypted
+# The log says only which steps finished. Answers and counts are in the artifact, encrypted
 # with age to the public key given as report_key; it is kept for one day.
 # See deploy/hetzner/compare-backups.sh.
 

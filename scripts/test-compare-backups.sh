@@ -214,7 +214,7 @@ STUB
     docker rm -fv "compare-test-$side-redis" >/dev/null
     manifest "$d" "$(((at - 60) * 1000))"
   }
-  # run <name> <what must be in the public output, a line each>
+  # run <name> <the answers the report must give, a line each>
   run() {
     local name="$1" want="$2" dir="$t/run" step rc=0
     rm -rf -- "${dir:?}"
@@ -225,12 +225,13 @@ STUB
       BACKUP_AGE_PRIVATE_KEY="$(cat "$t/nightly.key")" "$script" "$step" >> "$t/public" 2>&1 || { rc=$?; fail "$name: $step ended with $rc"; }
     done
     echo "$name:"; sed 's/^/  /' "$t/public"
-    while IFS= read -r line; do grep -qxF -- "$line" "$t/public" || fail "$name: no line \"$line\""; done <<<"$want"
+    if grep -nE 'covered|could not tell' "$t/public"; then fail "$name: an answer is public"; fi
     if grep -nFf "$t/ids" "$t/public"; then fail "$name: an id is public"; fi
     if grep -n '[0-9]' "$t/public"; then fail "$name: a number is public"; fi
     [ "$(cd "$dir" && find . -type f)" = ./out/report.md.age ] || fail "$name: files are left: $(cd "$dir" && find . -type f)"
     if docker ps -a --format '{{.Names}}' | grep -E '^compare-(from|to)-'; then fail "$name: containers are left"; fi
     age -d -i "$t/report.key" "$dir/out/report.md.age" > "$t/report.md" || fail "$name: the report does not open"
+    while IFS= read -r line; do grep -qxF -- "| ${line%%: *} | ${line#*: } |" "$t/report.md" || fail "$name: not in the report: $line"; done <<<"$want"
     if grep -nFf "$t/ids" "$t/report.md"; then fail "$name: an id is in the report"; fi
   }
   reported() { grep -qxF -- "$1" "$t/report.md" || fail "the report has no line: $1"; }

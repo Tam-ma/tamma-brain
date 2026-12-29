@@ -4,9 +4,9 @@ which rule explains it. compare-backups.sh reads the stores and calls this:
 
     python3 -I compare-backups.py <folder> <report file>
 
-Standard output is public: one fixed word per check, "covered", "not covered" or
-"could not tell". No number, no id, no text of an error. The report file has the
-counts (still no id) and is encrypted by the caller.
+Standard output is public: one fixed sentence, the same whatever was found. The
+report file has a word per check, "covered", "not covered" or "could not tell", and
+the counts (still no id); the caller encrypts it.
 
 Whatever could not be read makes its check "could not tell", never "covered".
 
@@ -60,7 +60,7 @@ class Unreadable(Exception):
 
 
 def word(classes):
-    """The public word for a Counter of classes, or for None: not read."""
+    """The word for a Counter of classes, or for None: not read."""
     if classes is None:
         return "could not tell"
     found = {c for c, n in classes.items() if n}
@@ -590,6 +590,7 @@ def compare(folder, now):
         out += ["**The two backups are further apart than the idle limit.** So every Desktop run that did not wait in the "
                 "first one counts as idle past the limit. That class then says only that the rule allows it. See "
                 "\"with a record of the delete\" below for what the cell itself noted.", ""]
+    checks.append(("live counts", "finished" if len(live.parts) == 3 else "not finished"))
     table(out, ["check", "answer"], checks)
 
     for pool, cell in cells.items():
@@ -628,16 +629,14 @@ def compare(folder, now):
     for part in ("desktop", "saas", "redis"):
         out += [f"### {part}", ""]
         counted(out, second.counts.parts.get(part), live.parts.get(part), ["second", "live"])
-    checks.append(("live counts", "finished" if len(live.parts) == 3 else "not finished"))
     return checks, "\n".join(out)
 
 
 def main():
     folder, report = Path(sys.argv[1]), Path(sys.argv[2])
-    checks, body = compare(folder, int(datetime.now(timezone.utc).timestamp() * 1000))
+    _, body = compare(folder, int(datetime.now(timezone.utc).timestamp() * 1000))
     report.write_text(body + "\n", "utf-8")
-    for name, answer in checks:
-        print(f"{name}: {answer}")
+    print("The answers are in the report.")
 
 
 if __name__ == "__main__":
