@@ -16,6 +16,7 @@
 # WRANGLER.
 set -euo pipefail
 export LC_ALL=C
+here="$(cd "$(dirname "$0")" && pwd)"
 
 die() { echo "::error::$1" >&2; exit 1; }
 
@@ -37,48 +38,29 @@ check() {
     || die "a backup's name is YYYY-MM-DD-nightly, YYYY-MM-DDTHHMMZ-<run id>-<attempt>, or an old YYYY-MM-DD"
 }
 
-# Reads Cloudflare's answer: is it one whole, clearly empty list? A field that is there
-# twice, an error, a further page or anything unexpected is not.
-clearly_empty() {
-  python3 -I -c '
-import json, sys
-
-def once(pairs):
-    fields = dict(pairs)
-    if len(fields) != len(pairs):
-        raise ValueError("a field is there twice")
-    return fields
-
-answer = json.loads(sys.stdin.read(), object_pairs_hook=once)
-info = answer.get("result_info")
-info = {} if info is None else info
-sys.exit(not (
-    answer["success"] is True
-    and answer.get("errors") in (None, "", [])
-    and answer["result"] == []
-    and info.get("is_truncated", False) is False
-    and info.get("cursor") in (None, "", [])
-    and info.get("delimited") in (None, "", [])
-))' 2>/dev/null
-}
-
 # Does Cloudflare's list say that no key begins with this? 0: yes. 1: no, or an odd
 # answer. 2: no answer; it may help to ask again. The token and the account go in on
 # standard input, never on the command line.
 # https://developers.cloudflare.com/api/resources/r2/subresources/buckets/subresources/objects/methods/list/
 nothing_at() {
-  local answer code
+  local body code rc=0
   : "${BUCKET:?}" "${CLOUDFLARE_ACCOUNT_ID:?}" "${CLOUDFLARE_API_TOKEN:?}"
-  answer="$(curl -q -s --max-time 20 -K - -G -H 'cf-r2-jurisdiction: eu' --data-urlencode "prefix=$1" \
-    --data per_page=1000 -w '\n%{http_code}' <<EOF
+  # The answer stays in a file: a shell variable would drop some bytes.
+  body="$(mktemp "${TMPDIR:-/tmp}/list.XXXXXX")" || return 1
+  code="$(curl -q -s --max-time 20 -K - -G -H 'cf-r2-jurisdiction: eu' --data-urlencode "prefix=$1" \
+    --data per_page=1000 -o "$body" -w '%{http_code}' <<EOF
 url = "https://api.cloudflare.com/client/v4/accounts/$CLOUDFLARE_ACCOUNT_ID/r2/buckets/$BUCKET/objects"
 header = "Authorization: Bearer $CLOUDFLARE_API_TOKEN"
 EOF
-)" || { echo "no list of $1" >&2; return 2; }
-  code="${answer##*$'\n'}"
-  if [ "$code" = 200 ] && clearly_empty <<<"${answer%$'\n'*}"; then return 0; fi
-  echo "the list of $1 is not clearly empty (HTTP $code)" >&2
-  case "$code" in 000 | 429 | 5??) return 2 ;; *) return 1 ;; esac
+)" || rc=2
+  if [ "$rc" = 2 ]; then
+    echo "no list of $1" >&2
+  elif [ "$code" != 200 ] || ! python3 -I "$here/strict-json.py" empty-list "$body"; then
+    echo "the list of $1 is not clearly empty (HTTP $code)" >&2
+    case "$code" in 000 | 429 | 5??) rc=2 ;; *) rc=1 ;; esac
+  fi
+  rm -f -- "$body"
+  return "$rc"
 }
 
 get() {

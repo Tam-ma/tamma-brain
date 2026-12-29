@@ -12,7 +12,7 @@ fail() { echo "FAIL: $1"; [ ! -s "$t/log" ] || sed 's/^/  | /' "$t/log"; exit 1;
 
 mkdir "$t/bin"
 # A bucket in a folder. BROKEN: a pattern of keys that can't be downloaded. SPOIL: which
-# downloads of a manifest have something after its end.
+# downloads of a manifest have something after its end, or SPOIL_EDIT (for sed) done to it.
 cat > "$t/bin/wrangler" <<'STUB'
 #!/usr/bin/env bash
 set -eu
@@ -25,19 +25,21 @@ case "$3" in
     case "$4" in ${BROKEN:-none}) [ "$(grep -c "^get ${4#*/}" "$CALLS")" -gt "${BROKEN_TIMES:-99}" ] || { echo "[ERROR] The specified key does not exist." >&2; exit 1; } ;; esac
     [ -e "$STORE/$4" ] || exit 1
     cp "$STORE/$4" "$6"
-    case "$4  ${SPOIL:-} " in *"/manifest.json "*" $(grep -c "^get ${4#*/}" "$CALLS") "*) echo "${SPOIL_WITH:-invalid}" >> "$6" ;; esac ;;
+    case "$4  ${SPOIL:-} " in *"/manifest.json "*" $(grep -c "^get ${4#*/}" "$CALLS") "*)
+      if [ -n "${SPOIL_EDIT:-}" ]; then sed "$SPOIL_EDIT" "$STORE/$4" > "$6"; else echo "${SPOIL_WITH:-invalid}" >> "$6"; fi ;; esac ;;
 esac
 STUB
 # Cloudflare's list of the bucket. LIST: the HTTP code and the body to answer instead, the
-# first LIST_TIMES times.
+# first LIST_TIMES times. LIST_BYTES: the body to answer, its \0nnn are bytes.
 cat > "$t/bin/curl" <<'STUB'
 #!/usr/bin/env bash
 set -eu
-config="$(cat)" all=" $* " prefix=""
-while [ $# -gt 0 ]; do case "$1" in --data-urlencode) prefix="${2#prefix=}" ;; esac; shift; done
+config="$(cat)" all=" $* " prefix="" out=/dev/stdout
+while [ $# -gt 0 ]; do case "$1" in --data-urlencode) prefix="${2#prefix=}" ;; -o) out="$2" ;; esac; shift; done
 echo "list $prefix" >> "$CALLS"
 case "$all" in *a-token*) echo "the token is an argument" >> "$LEAKS" ;; esac
-answer() { printf '%s\n%s' "$2" "$1"; exit "${3:-0}"; }
+answer() { printf '%s\n' "$2" > "$out"; printf '%s' "$1"; exit "${3:-0}"; }
+[ -z "${LIST_BYTES:-}" ] || { printf '%b' "$LIST_BYTES" > "$out"; printf 200; exit 0; }
 [ -z "${LIST:-}" ] || [ "$(grep -c '^list ' "$CALLS")" -gt "${LIST_TIMES:-99}" ] || answer "${LIST%% *}" "${LIST#* }" "${LIST_ENDS:-0}"
 case "$config" in *'header = "Authorization: Bearer a-token"'*) ;; *) answer 403 '{"success":false,"result":null}' ;; esac
 case "$config$all" in *"/accounts/an-account/r2/buckets/$BUCKET/objects\""*" cf-r2-jurisdiction: eu "*) ;; *) answer 404 '{"success":false,"result":null}' ;; esac
@@ -78,12 +80,15 @@ shift 3
 exec perl -e 'alarm 1; exec @ARGV' "$@"
 STUB
 # Runs from RUNS; what happens to issues goes to ISSUES. HANG: a pattern of calls that
-# answer too late.
+# answer too late, the first HANG_TIMES times.
 cat > "$t/bin/gh" <<'STUB'
 #!/usr/bin/env bash
 set -eu
 # shellcheck disable=SC2254 # a pattern, by design
-case "$*" in ${HANG:-none}) /bin/sleep 2 >/dev/null 2>&1 ;; esac
+case "$*" in ${HANG:-none})
+  echo hung >> "$HUNG"
+  [ "$(grep -c . "$HUNG")" -gt "${HANG_TIMES:-99}" ] || /bin/sleep 2 >/dev/null 2>&1 ;;
+esac
 case "$1 $2" in
   "run list")
     file="" event=""
@@ -107,7 +112,8 @@ case "$1 $2" in
 esac
 STUB
 chmod +x "$t/bin/"*
-export PATH="$t/bin:$PATH" STORE="$t/store" CALLS="$t/calls" RUNS="$t/runs" ISSUES="$t/issues" ASKED="$t/asked" LISTED="$t/listed" LEAKS="$t/leaks"
+export PATH="$t/bin:$PATH" STORE="$t/store" CALLS="$t/calls" RUNS="$t/runs" ISSUES="$t/issues" ASKED="$t/asked" LISTED="$t/listed" LEAKS="$t/leaks" HUNG="$t/hung" TMPDIR="$t/tmpdir"
+mkdir "$TMPDIR"
 export CLOUDFLARE_API_TOKEN=a-token CLOUDFLARE_ACCOUNT_ID=an-account
 export BUCKET=a-bucket WRANGLER=wrangler RUNNER_TEMP="$t/tmp" GH_REPO=an/example NOW
 export GITHUB_STEP_SUMMARY="$t/summary" GITHUB_ENV="$t/env"
@@ -250,7 +256,13 @@ done
 refused "an unclear answer, by hand" workflow_dispatch 1 $at by-hand
 LIST="200 $empty" LIST_ENDS=28 refused "a list that broke off" schedule 1 $at nightly
 [ "$(grep -c '^list ' "$CALLS")" = 3 ] || fail "a list that broke off: not asked three times"
+unset LIST
+# Bytes that a shell variable or a lenient reader would drop.
+LIST_BYTES='{"success":true,"errors":[],"result":[\0000]}' refused "a NUL in the list" schedule 1 $at nightly
+LIST_BYTES='{"success":true,"errors":[],"result":[],"messages":["\0377"]}' refused "a list that is not UTF-8" schedule 1 $at nightly
+LIST_BYTES='{"success":true,"errors":[],"result":[],"other":NaN}' refused "a list that is not JSON" schedule 1 $at nightly
 LIST="503 " LIST_TIMES=2 refused "something is there, after two times no answer" schedule 1 $at nightly
+export LIST
 yes() { # yes <what>: nothing is there, and it is uploaded
   clean
   upload schedule 1 $at nightly || fail "refused: $1"
@@ -265,6 +277,30 @@ LIST="200 $empty" LIST_ENDS=28 LIST_TIMES=2 yes "a list that broke off twice, th
 unset LIST
 
 # --- Reading ----------------------------------------------------------------
+# The reader gives the time and the three hashes of a whole manifest, and nothing of any other.
+clean
+upload schedule 1 $at nightly || fail "setup"
+whole="$(jq -c . "$t/work/out/manifest.json")"
+manifest() { python3 -I "$root/deploy/hetzner/strict-json.py" manifest "$t/read" >"$t/log" 2>/dev/null; }
+echo "$whole" > "$t/read"
+manifest || fail "a good manifest was refused"
+[ "$(cat "$t/log")" = "$(echo $at; cd "$t/work/out" && sha256sum -- *.age)" ] || fail "not the time and the hashes of the manifest"
+a_hash="$(jq -r '.objects[0].sha256' <<<"$whole")"
+for edit in 's/^{/{"taken_at_ms":1798518659000,/' 's/^{/{"taken_at_\\u006ds":1798518659000,/' 's/^{/{"objects":[],/' \
+    's/"name":/"name":"redis.rdb.gz.age","name":/' "s/\"sha256\":/\"sha256\":\"$a_hash\",\"sha256\":/" 's/"objects":\[/"objects":[5,/' \
+    's/"taken_at_ms":/"other":/' 's/"taken_at_ms":\([0-9]*\)/"taken_at_ms":"\1"/' 's/"taken_at_ms":\([0-9]*\)/"taken_at_ms":\1.0/' \
+    's/"taken_at_ms":/"taken_at_ms":1/' 's/"taken_at_ms":[0-9]*/"taken_at_ms":-179851145900/' \
+    's/"taken_at_ms":[0-9]*/"taken_at_ms":17985114590.5/' 's/redis.rdb/elsa-saas.pgdump/' 's/redis.rdb/other/' \
+    "s/$a_hash/${a_hash%?}/" "s/$a_hash/${a_hash%?}G/" "s/\"$a_hash\"/5/" 's/^{/{"other":NaN,/' 's/}$//' 's/^/[/;s/$/]/' 's/$/{}/'; do
+  sed "$edit" <<<"$whole" > "$t/read"
+  ! cmp -s "$t/read" - <<<"$whole" || fail "the edit '$edit' changes nothing"
+  if manifest; then fail "a manifest was accepted after '$edit'"; fi
+  [ ! -s "$t/log" ] || fail "something was read from a manifest after '$edit'"
+done
+for bytes in '\0000' '\0377'; do
+  { printf '%s' "${whole%\}}"; printf '%b' ",\"other\":\"$bytes\"}"; } > "$t/read"
+  if manifest; then fail "a manifest with the byte $bytes was accepted"; fi
+done
 got() { rc=0; "$script" get 2026-12-29-nightly "$1" "$t/got" >"$t/log" 2>&1 || rc=$?; [ "$rc" = "$2" ] || fail "get $1: $rc, expected $2"; }
 clean
 upload schedule 1 $at nightly || fail "setup"
@@ -326,11 +362,16 @@ export SPOIL_WITH='{"taken_at_ms":"","objects":[]}'
 SPOIL="1 2 3" unread 2026-12-29-nightly "a manifest with a second document" "the manifest of .* could not be read"
 BROKEN='*/redis.rdb.gz.age' BROKEN_TIMES=1 SPOIL="2 3" unread 2026-12-29-nightly "a second document in later tries" "did not match manifest.json"
 unset SPOIL_WITH
+# Two times in one manifest: nobody can say which one counts.
+export SPOIL_EDIT='s/"taken_at":/"taken_at_ms": 1798518659000, "taken_at":/'
+SPOIL="1 2 3" unread 2026-12-29-nightly "a manifest with two times" "the manifest of .* could not be read"
+BROKEN='*/redis.rdb.gz.age' BROKEN_TIMES=1 SPOIL="2 3" unread 2026-12-29-nightly "two times in later tries" "did not match manifest.json"
+unset SPOIL_EDIT
 SPOIL="1 2" download 2026-12-29-nightly || fail "a good manifest in the third try did not count"
 grep -qx "TAKEN_AT_MS=$at" "$GITHUB_ENV" || fail "not the time of the good manifest"
 f="$sets/2026-12-29-nightly/manifest.json"; cp "$f" "$t/kept"
 jq '.objects += [5]' "$t/kept" > "$f"
-unread 2026-12-29-nightly "a manifest with something else in its list" "did not match manifest.json"
+unread 2026-12-29-nightly "a manifest with something else in its list" "the manifest of .* could not be read"
 cp "$t/kept" "$f"
 # Sets from before these names, of the days before the merge: whole, and read by their date.
 clean
@@ -363,6 +404,7 @@ for name in 2026-12-29 2026-12-29-nightly 2026-12-29T0230Z-77-1; do
   unread "$name" "'$name' without a manifest" "no complete backup"
 done
 [ ! -s "$LEAKS" ] || fail "$(head -n 1 "$LEAKS")"
+[ -z "$(ls -A "$TMPDIR")" ] || fail "a temporary file was left"
 
 # --- Watching ---------------------------------------------------------------
 NOW=1798528500 # 2026-12-29T07:15:00Z
@@ -380,7 +422,7 @@ watch() {
   done
   # Any run of the restore test counts, also one started by hand.
   jq -s . > "$RUNS" <<<"$runs"'{"file":"backup-restore-test.yml","event":"workflow_dispatch","createdAt":"'"${RESTORED:-2026-12-27T04:00:00Z}"'","status":"completed","conclusion":"'"${RESTORE:-success}"'","attempt":1,"databaseId":99,"url":"run/99"}'
-  : > "$ISSUES"; : > "$ASKED"; : > "$LISTED"
+  : > "$ISSUES"; : > "$ASKED"; : > "$LISTED"; : > "$HUNG"
   ended=ok
   OPEN="$open" bash -e "$t/watch.sh" >"$t/log" 2>&1 || ended=failed
   [ "$ended" = "${ENDS:-ok}" ] || fail "the watch ended '$ended' for: $runs"
@@ -458,12 +500,20 @@ grep -q 'The list of runs .* could not be read' "$t/log" || fail "the issue does
 ENDS=failed watch "$opened" "comment" "$night success"
 RESTORE=failure ENDS=failed watch "" $'create\ncreate' "$night success"
 unset NO_LIST
+grep -q "^    timeout-minutes: 10$" .github/workflows/backup-watch.yml || fail "the watch may not have the time its calls can take"
 # A call that hangs is no answer; the issue is opened, and the other check still runs.
 export HANG='run list --workflow backup.yml *'
 RESTORE=failure ENDS=failed watch "" $'create\ncreate' "$night success"
 grep -q 'The list of runs .* could not be read' "$t/log" || fail "a list that hangs is not reported"
 HANG='issue list *Nightly*'
 RESTORE=failure ENDS=failed watch "" "create" "$night failure"
-unset HANG
+# shellcheck disable=SC2016 # the backquotes are text
+grep -q '^::warning::Nightly backup is failing: The last run ended `failure`: run/1' "$t/log" || fail "a problem is not in the log when the issues can't be read"
+# One late answer hides nothing: everything about the issue is done once more, after a new look.
+export HANG HANG_TIMES=1
+for HANG in 'issue list *Nightly*' 'issue create *Nightly*'; do watch "" "create" "$night failure"; done
+HANG='issue comment *'; watch "$opened" "comment" "$night failure"
+HANG='issue close *'; watch "$opened" "close" "$night success"
+unset HANG HANG_TIMES
 
 echo "backup names: all checks passed"

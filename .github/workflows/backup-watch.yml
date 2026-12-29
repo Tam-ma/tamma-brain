@@ -28,7 +28,7 @@ jobs:
   watch:
     name: Check the last backup and restore test
     runs-on: ubuntu-latest
-    timeout-minutes: 5
+    timeout-minutes: 10
     steps:
       - name: Open or close the issues
         env:
@@ -38,8 +38,8 @@ jobs:
           set -euo pipefail
           now=$(date -u +%s)
 
-          # No call takes longer than 14 seconds. At most 9 reads with 6 pauses of 10 seconds
-          # and 6 calls for issues: 270 seconds of the job's 300.
+          # No call takes longer than 14 seconds. At most 9 reads of runs and 12 calls for
+          # issues, with 8 pauses of 10 seconds: 374 seconds of the job's 600.
           gh() { timeout -k 2 12 gh "$@"; }
 
           # The newest 02:30 UTC that is at least 4 hours ago: a nightly backup is due.
@@ -53,6 +53,33 @@ jobs:
               if said="$("$@" </dev/null)" && [ -n "$said" ]; then printf '%s\n' "$said"; return 0; fi
             done
             return 1
+          }
+
+          # Opens, comments on or closes the issue for the check that calls it. On a failure
+          # it is called once more and looks again first. If GitHub's search does not show a
+          # new issue yet, there can be a second one; later good runs close both.
+          tell() {
+            # Only issues this workflow opened.
+            local open opened_at
+            open="$(gh issue list --state open --author app/github-actions \
+              --search "in:title \"$title\"" --json number,title,createdAt \
+              | jq -c --arg t "$title" '[.[] | select(.title == $t)][0] // {}')" || return 1
+            opened_at="$(jq -r '.createdAt // empty' <<<"$open")" || return 1
+            open="$(jq -r '.number // empty' <<<"$open")" || return 1
+            if [ -n "$problem" ]; then
+              if [ -z "$open" ]; then
+                gh issue create --title "$title" --body "$problem
+
+          Opened by the Backup watch workflow; it closes this issue once a later ${event:+nightly }run succeeds. Restore steps: docs/BACKUPS.md."
+              # One comment per failing run (or day without one), not per watch run.
+              elif ! gh issue view "$open" --json body,comments -q '.body, .comments[].body' | grep -F "$key" >/dev/null; then
+                gh issue comment "$open" --body "$problem"
+              fi
+            elif [ -n "$open" ] && [[ "$last_ok" > "$opened_at" ]]; then
+              # Only a success that started after the issue was opened, so a
+              # retry still running does not close it on an older success.
+              gh issue close "$open" --comment "Succeeded again: $last_url"
+            fi
           }
 
           # check <workflow file> <nightly, or max hours since a success> <issue title>
@@ -97,30 +124,9 @@ jobs:
               problem="No success since $last_ok (expected within ${rule}h), $key."
             fi
 
-            # Only issues this workflow opened.
-            local open opened_at
-            open="$(gh issue list --state open --author app/github-actions \
-              --search "in:title \"$title\"" --json number,title,createdAt \
-              | jq -c --arg t "$title" '[.[] | select(.title == $t)][0] // {}')"
-            opened_at="$(jq -r '.createdAt // empty' <<<"$open")"
-            open="$(jq -r '.number // empty' <<<"$open")"
-            if [ -n "$problem" ]; then
-              echo "::warning::$title: $problem"
-              if [ -z "$open" ]; then
-                gh issue create --title "$title" --body "$problem
-
-          Opened by the Backup watch workflow; it closes this issue once a later ${event:+nightly }run succeeds. Restore steps: docs/BACKUPS.md."
-              else
-                # One comment per failing run (or day without one), not per watch run.
-                if ! gh issue view "$open" --json body,comments -q '.body, .comments[].body' | grep -F "$key" >/dev/null; then
-                  gh issue comment "$open" --body "$problem"
-                fi
-              fi
-            elif [ -n "$open" ] && [[ "$last_ok" > "$opened_at" ]]; then
-              # Only a success that started after the issue was opened, so a
-              # retry still running does not close it on an older success.
-              gh issue close "$open" --comment "Succeeded again: $last_url"
-            fi
+            # In the log first, whatever happens to the issue.
+            [ -z "$problem" ] || echo "::warning::$title: $problem"
+            tell || { sleep 10; tell; }
             [ -z "$unread" ]
           }
 

@@ -80,7 +80,7 @@ replay seat erasures made after the backup (step 5 of "Restoring production").
   and can also be run by hand with the name of any set as `date`. Without one it
   takes the newest nightly set of the last 4 days, or the newest plain date if there
   is none. It never takes a set without a manifest, and it fails if a manifest can't
-  be read or isn't whole. It downloads the set, decrypts it, and restores it into throwaway Postgres
+  be read, isn't whole or has a field twice. It downloads the set, decrypts it, and restores it into throwaway Postgres
   and Redis containers on the runner, with no network route out. It then checks that:
   - the Elsa tables exist;
   - Redis loaded the RDB;
@@ -142,25 +142,69 @@ until step 5 (replay seat erasures) has succeeded.** The privacy policy promises
 account deletion made since the backup is repeated before the service is used
 again.
 
-1. **Download and decrypt** on a trusted machine (not the server). Use the
-   recovery key from its owner, never a copy on disk that outlives this. All three
-   files must open before you stop anything in step 2.
+1. **Download, check and decrypt** on a trusted machine (not the server), in a new
+   empty folder outside any repository. Use the recovery key from its owner, never
+   a copy on disk that outlives this. All three files must be OK and open before you
+   stop anything in step 2.
+
+   First the manifest. The first line of `set.txt` is the backup time for step 5. The
+   others are the hashes of the three files as they are in the bucket. If `set.txt` is
+   empty, the manifest did not arrive or isn't good: download it again, and if that
+   doesn't help, take another backup.
+   ```sh
+   wrangler r2 object get "tamma-backups/brain/<name>/manifest.json" --file manifest.json --jurisdiction eu --remote
+   python3 -I <tamma-brain checkout>/deploy/hetzner/strict-json.py manifest manifest.json > set.txt
+   head -n 1 set.txt
+   ```
+   Check the backup's age now, before any writer is stopped: step 5 refuses a backup
+   older than 30 days less 2 hours, so leave enough time to get there.
+
+   Then the files, checked before anything is decrypted:
    ```sh
    for o in elsa-desktop.pgdump elsa-saas.pgdump redis.rdb; do
      wrangler r2 object get "tamma-backups/brain/<name>/$o.gz.age" --file "$o.gz.age" --jurisdiction eu --remote
+   done
+   tail -n +2 set.txt | shasum -a 256 -c   # all three must be OK
+   ```
+   Then decrypt them:
+   ```sh
+   for o in elsa-desktop.pgdump elsa-saas.pgdump redis.rdb; do
      age -d -i <key-file> "$o.gz.age" | gunzip > "$o"
    done
-   wrangler r2 object get "tamma-backups/brain/<name>/manifest.json" --file manifest.json --jurisdiction eu --remote
-   jq -r '.objects[] | "\(.sha256)  \(.name)"' manifest.json | shasum -a 256 -c   # all three must be OK
-   jq .taken_at_ms manifest.json   # the backup time for step 5
    ```
-   A backup made for the nightly key only (see "Keys") doesn't open with the recovery
+
+   **A backup made for the nightly key only** (see "Keys") doesn't open with the recovery
    key. The nightly key is a secret of the environment `production`, so only a job on
-   `main` in that environment can read it: add a job that decrypts the three files and
-   encrypts them again for the recovery key, and go on with its result. Never print
-   the key or upload a decrypted file.
-   Check the backup's age now, before any writer is stopped: step 5 refuses a backup
-   older than 30 days less 2 hours, so leave enough time to get there.
+   `main` in that environment can read it. Add a job that encrypts the three files again
+   for the recovery key. It starts like the restore test (checkout, Node 22, `age`) and has
+   `CLOUDFLARE_API_TOKEN`, `CLOUDFLARE_ACCOUNT_ID` and `BACKUP_AGE_PRIVATE_KEY` from the
+   secrets, `RECOVERY` from the variable `BACKUP_RECOVERY_RECIPIENT` and `SET`, the name
+   of the backup. It checks the originals against the manifest first, and prints the
+   hashes of its own copies, which are other files. It never prints the key and writes
+   no decrypted file:
+   ```sh
+   set -euo pipefail
+   object() { npx --yes wrangler@4.169.1 r2 object "$@" --jurisdiction eu --remote </dev/null >/dev/null; }
+   files="elsa-desktop.pgdump.gz.age elsa-saas.pgdump.gz.age redis.rdb.gz.age"
+   mkdir old new
+   for f in manifest.json $files; do object get "tamma-backups/brain/$SET/$f" --file "old/$f"; done
+   python3 -I deploy/hetzner/strict-json.py manifest old/manifest.json > set.txt
+   (cd old && tail -n +2 ../set.txt | shasum -a 256 -c)
+   for f in $files; do
+     age -d -i <(printf '%s\n' "$BACKUP_AGE_PRIVATE_KEY") "old/$f" | age -r "$RECOVERY" -o "new/$f"
+     object put "tamma-backups/recovery/$SET/$f" --file "new/$f"
+   done
+   (cd new && shasum -a 256 $files)
+   ```
+   Do the steps above with these changes: the manifest still comes from `brain/<name>/`,
+   and the time in `set.txt` stays the backup time for step 5. The three files come from
+   `recovery/<name>/`. Check them against the three lines at the end of the job's log, not
+   against `set.txt`: put those lines in `copies.txt` and run
+   ```sh
+   shasum -a 256 -c copies.txt   # all three must be OK
+   ```
+   Then decrypt them with the recovery key. Delete `recovery/<name>/` and the job once the
+   restore is done.
 2. **Stop the writers.** In `/opt/tamma-brain/deploy`, stop the gateway and the
    cells, and leave the databases and Redis running:
    ```sh

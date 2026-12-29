@@ -50,14 +50,14 @@ jobs:
           mkdir -p enc
           # 3: clearly not there. Any other failure is no answer.
           get() { deploy/hetzner/backup-name.sh get "$1" "$2" "enc/$2"; }
-          # The manifest of a set and its time: one whole document with a 13-digit time.
-          # 3: clearly not there. Any other failure: no clear answer, or not good. -s prints
-          # nothing unless the whole file could be read.
+          # The manifest of a set, read once and strictly: enc/set.txt has its time, then
+          # the hash and the name of each object. 3: clearly not there. Any other failure:
+          # no clear answer, or not good.
           take_manifest() {
             taken=""
             get "$1" manifest.json || return
-            taken="$(jq -sr 'select(length == 1) | .[0].taken_at_ms' enc/manifest.json 2>/dev/null)"
-            [[ "$taken" =~ ^[0-9]{13}$ ]]
+            python3 -I deploy/hetzner/strict-json.py manifest enc/manifest.json > enc/set.txt || return 1
+            taken="$(head -n 1 enc/set.txt)"
           }
           if [ -n "$INPUT_DATE" ]; then
             deploy/hetzner/backup-name.sh check "$INPUT_DATE"
@@ -99,11 +99,7 @@ jobs:
             ok=1
             for obj in elsa-desktop.pgdump.gz.age elsa-saas.pgdump.gz.age redis.rdb.gz.age; do
               rm -f "enc/$obj"
-              want_sha="$(jq -er --arg n "$obj" '.objects[] | select(.name == $n) | .sha256' enc/manifest.json 2>/dev/null)" || want_sha=""
-              if [[ ! "$want_sha" =~ ^[0-9a-f]{64}$ ]]; then
-                echo "::warning::brain/$day manifest.json missing valid sha256 for $obj (attempt ${attempt}/3)"
-                ok=0; break
-              fi
+              want_sha="$(awk -v n="$obj" '$2 == n { print $1 }' enc/set.txt)"
               if ! get "$day" "$obj"; then
                 echo "::warning::brain/$day failed downloading $obj (attempt ${attempt}/3)"
                 ok=0; break
