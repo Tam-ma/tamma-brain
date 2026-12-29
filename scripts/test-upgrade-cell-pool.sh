@@ -742,6 +742,9 @@ case "$cmd" in
           id_for_ref "$env_img"
         fi ;;
       *".State.StartedAt"*)
+        svc_name="${target#cid-}"; if [[ "$svc_name" == elsa-desktop-db* ]]; then svc_name="elsa-desktop-db"; fi
+        if [ "${STUB_NO_START_TIME:-}" = "$svc_name" ]; then echo "cannot inspect" >&2; exit 1; fi
+        if [ -f "$STUB_DIR/started.$svc_name" ]; then cat "$STUB_DIR/started.$svc_name"; exit 0; fi
         echo "${STUB_STARTED_AT:-2026-01-01T00:00:00Z}" ;;
       *".State.Running"*)
         svc_name="${target#cid-}"
@@ -988,12 +991,16 @@ print(json.dumps({"schema": "tamma.signed-flow-index.v1", "payload": b64, "signa
         # The move is killed when Compose has replaced the database and not yet started a cell.
         if [ "${STUB_KILL_IN_UP:-0}" = "1" ] && [[ "$*" == *-cell-* ]]; then kill -9 "$(find_script_pid)"; exit 1; fi
         case "${STUB_DB_AFTER_UP:-}" in none) touch "$STUB_DIR/removed.elsa-desktop-db" ;; two) touch "$STUB_DIR/two_dbs" ;; esac
+        # Cells that lost their database and neither end nor get healthy: Compose leaves them as they are and gives up.
+        if [ "${STUB_CELLS_END:-}" = "never" ] && [[ "$*" == *-cell-* ]] && ls "$STUB_DIR"/old_db.* >/dev/null 2>&1; then echo "container is unhealthy" >&2; exit 1; fi
         # Record running container image IDs from .env (matching real Compose recreate/start).
         for a in "$@"; do
           if [[ "$a" =~ ^(desktop|saas)-cell-[12]$ ]]; then
             pk="$( [ "${a%%-*}" = desktop ] && echo DESKTOP || echo SAAS )"
             eimg="$(grep -m1 "^TAMMA_ELSA_${pk}_IMAGE=" "$STUB_DIR/.env" 2>/dev/null | cut -d= -f2- || true)"
             if [ -n "$eimg" ]; then id_for_ref "$eimg" > "$STUB_DIR/running_img.${a}"; fi
+            # A new start, after the database's.
+            if [ -f "$STUB_DIR/started.elsa-desktop-db" ] && [ "$(cat "$STUB_DIR/cell_state.${a}" 2>/dev/null)" != "running true" ]; then echo "2026-01-02T00:00:09.5Z" > "$STUB_DIR/started.${a}"; fi
             echo "running true" > "$STUB_DIR/cell_state.${a}"
             rm -f "$STUB_DIR/removed.${a}" "$STUB_DIR/stopped.${a}"
           fi
@@ -4528,7 +4535,7 @@ STUB
   f_reset() {
     rm -f "$stub/u/state/move-desktop.env" "$stub/u/state/done-desktop.env" "$stub/u/state/pin-desktop.env" "$stub/u/state/flows-desktop-"* \
       "$stub/u/mf_fail.count" "$stub/u/mf_behind.count" "$stub/u/cell_state."* "$stub/u/running_img."* "$stub/u/studio_off" \
-      "$stub/u/removed."* "$stub/u/stopped."* "$stub/u/no_db_volume" "$stub/u/db_id" "$stub/u/two_dbs" "$stub/u/tag."* "$stub/u/old_db."*
+      "$stub/u/removed."* "$stub/u/stopped."* "$stub/u/no_db_volume" "$stub/u/db_id" "$stub/u/two_dbs" "$stub/u/tag."* "$stub/u/old_db."* "$stub/u/started."*
     printf 'TAMMA_ELSA_DESKTOP_IMAGE=ghcr.io/tam-ma/tamma-elsa:sha-7b9904a\n' > "$stub/u/.env"
     echo "active" > "$stub/u/status.desktop-cell-1"; echo "active" > "$stub/u/status.desktop-cell-2"
     : > "$stub/u/log"
@@ -5311,6 +5318,23 @@ e["payload"] = base64.urlsafe_b64encode(json.dumps(d).encode()).decode().rstrip(
     [ "$(cat "$stub/u/cell_state.desktop-cell-"[12] | sort -u)" = "running true" ] || fail "O17 setup ($1): not both cells run"
     [ "$(cat "$stub/u/status.desktop-cell-"[12] | tr '\n' ' ')" = "active offline " ] || fail "O17 setup ($1): the pool is not half open"
   }
+  # What is the matter with the database when the action is repeated: it is removed or stopped; the Compose file has another
+  # image, or another name of it; or it came back without the script, after both cells had started or after one of them.
+  o_db_is() {
+    local c
+    case "$1" in
+      removed|stopped) touch "$stub/u/$1.elsa-desktop-db" ;;
+      other-image) O17+=(STUB_DB_NEW_ID=1 STUB_DB_IMAGE_ID=sha256:stub-db-other) ;;
+      other-name) O17+=(STUB_DB_NEW_ID=1 STUB_DB_REF=postgres:16-alpine@sha256:stub) ;;
+      back|back-one)
+        echo "2026-01-02T00:00:09.25Z" > "$stub/u/started.elsa-desktop-db"
+        for c in desktop-cell-1 desktop-cell-2; do echo "2026-01-02T00:00:09Z" > "$stub/u/started.$c"; : > "$stub/u/old_db.$c"; done
+        if [ "$1" = "back-one" ]; then echo "2026-01-02T00:00:09.3Z" > "$stub/u/started.desktop-cell-1"; rm "$stub/u/old_db.desktop-cell-1"; fi ;;
+      runs)
+        echo "2026-01-02T00:00:09Z" > "$stub/u/started.elsa-desktop-db"
+        for c in desktop-cell-1 desktop-cell-2; do echo "2026-01-02T00:00:09.000000001Z" > "$stub/u/started.$c"; done ;;
+    esac
+  }
   # The order of what was touched: closed, stopped, db (started by itself), cells (started, with a replaced database or not), opened.
   o_order() { sed -nE 's#^POST .*/offline .*#closed#p; s/^compose stop .*desktop-cell-1 desktop-cell-2$/stopped/p; s/^compose up .*desktop-cell-1 desktop-cell-2$/cells/p; s/^compose up .*elsa-desktop-db.*/db/p; s#^POST .*/register .*#opened#p' "$stub/u/log" | uniq | tr '\n' ' '; }
   # How the repeated action ended. A failed "back" has opened the pool on the old image; the others finish.
@@ -5329,17 +5353,13 @@ e["payload"] = base64.urlsafe_b64encode(json.dumps(d).encode()).decode().rstrip(
   o_old_db() {
     local from="$1" how="$2" end="$3" bad="${4:-}" what="$1, database $2, cells end $3${4:+, $4}" out rc=0 order want
     o_two_run "$from"
-    case "$how" in
-      removed|stopped) touch "$stub/u/$how.elsa-desktop-db" ;;
-      other-image) O17+=(STUB_DB_NEW_ID=1 STUB_DB_IMAGE_ID=sha256:stub-db-other) ;;
-      other-name) O17+=(STUB_DB_NEW_ID=1 STUB_DB_REF=postgres:16-alpine@sha256:stub) ;;
-    esac
+    o_db_is "$how"
     out="$(o_u op-o-od "${O17[@]}" STUB_CELLS_END="$end" ${bad:+"$bad"} 2>&1)" || rc=$?
     if ! o_ended_well "$from" "$rc" "$out"; then fail "O17 ($what): the pool was not opened (gateway: $(cat "$stub/u/status.desktop-cell-"[12] | tr '\n' ' ')): $out"; return 0; fi
     o_cells_stay "$what"
     order="$(o_order)"
     case "$from/$how" in
-      */other-*) want="closed stopped cells opened " ;;
+      */other-*|*/back*|*/runs) want="closed stopped cells opened " ;;
       reopening/*) want="closed stopped db closed cells opened " ;;
       back/*) want="closed stopped db cells opened " ;;
       again/*) want="closed stopped db closed cells opened " ;;
@@ -5349,7 +5369,7 @@ e["payload"] = base64.urlsafe_b64encode(json.dumps(d).encode()).decode().rstrip(
   # The database runs with the image the Compose file names: no cell is stopped.
   o_old_db_none() {
     local from="$1" out rc=0
-    o_two_run "$from"
+    o_two_run "$from"; o_db_is runs
     out="$(o_u op-o-od "${O17[@]}" STUB_CELLS_END=opened 2>&1)" || rc=$?
     o_ended_well "$from" "$rc" "$out" || fail "O17 ($from, database runs): the pool was not opened: $out"
     o_cells_stay "$from, database runs"
@@ -5359,7 +5379,7 @@ e["payload"] = base64.urlsafe_b64encode(json.dumps(d).encode()).decode().rstrip(
   o_old_db_killed() {
     local from="$1" how="$2" at="$3" out rc=0
     o_two_run "$from"
-    if [ "$how" = "removed" ]; then touch "$stub/u/removed.elsa-desktop-db"; else O17+=(STUB_DB_NEW_ID=1 STUB_DB_IMAGE_ID=sha256:stub-db-other); fi
+    o_db_is "$how"
     if [ "$at" = "up" ]; then
       out="$(o_u op-o-kill2 "${O17[@]}" STUB_KILL_IN_UP=1 2>&1)" || rc=$?
       [ "$rc" -eq 137 ] || fail "O17 setup ($from): not killed while Compose started the cells (rc=$rc): $out"
@@ -5377,7 +5397,7 @@ e["payload"] = base64.urlsafe_b64encode(json.dumps(d).encode()).decode().rstrip(
     local from="$1" how="$2" bad out rc cells
     for bad in "STUB_FAIL_OFFLINE_CELL=desktop-cell-1" "STUB_OFFLINE_STAYS_ACTIVE=desktop-cell-1" "STUB_READBACK_FAIL=1"; do
       o_two_run "$from"
-      if [ "$how" = "removed" ]; then touch "$stub/u/removed.elsa-desktop-db"; else O17+=(STUB_DB_NEW_ID=1 STUB_DB_IMAGE_ID=sha256:stub-db-other); fi
+      o_db_is "$how"
       cells="$(cat "$stub/u/cell_state."*)"; rc=0
       out="$(o_u op-o-un "${O17[@]}" "$bad" 2>&1)" || rc=$?
       if [ "$rc" -eq 0 ] || grep -qE '^compose (stop|up|start|rm) |/register' "$stub/u/log" || [ "$(cat "$stub/u/cell_state."*)" != "$cells" ]; then
@@ -5386,7 +5406,7 @@ e["payload"] = base64.urlsafe_b64encode(json.dumps(d).encode()).decode().rstrip(
       if [ "$how" = "removed" ]; then
         if ! grep -q '(close_before_database)::.*could not be confirmed in the gateway that both cells are offline' <<<"$out"; then fail "O17 ($from, $bad): does not say why it stopped: $out"; fi
         o_says_step "O17 ($from, $bad)" close_before_database "${O17[0]}" "$out"
-      else grep -q '(close_pool)::Could not confirm both desktop cells are offline' <<<"$out" || fail "O17 ($from, database $how, $bad): does not say why it stopped: $out"; fi
+      else grep -qE '\(close_pool\)::Could not confirm both desktop cells are offline|^Could not confirm in the gateway that both desktop cells are offline; no cell was stopped' <<<"$out" || fail "O17 ($from, database $how, $bad): does not say why it stopped: $out"; fi
       if [ "$from" = "back" ]; then out="$(o_step "$out" PULL_TARGET=1 STUB_REGISTRY_DOWN=1)" || true; else out="$(o_step "$out" "${O17[@]:$([ "$how" = removed ] && echo 99 || echo 2)}")" || true; fi
       o_open || fail "O17 ($from, database $how, $bad): the printed step did not open the pool: $out"
       o_cells_stay "$from, database $how, after $bad"
@@ -5647,10 +5667,14 @@ TABLE
   for od in "o_old_db reopening removed opened" "o_old_db reopening stopped later" "o_old_db reopening other-image opened" "o_old_db reopening other-name later" \
     "o_old_db back removed opened" "o_old_db back stopped later" "o_old_db again removed opened" "o_old_db again stopped later" \
     "o_old_db reopening removed opened STUB_UNCLEAN=1" "o_old_db reopening other-image opened STUB_UNCLEAN=1" "o_old_db back removed opened STUB_UNCLEAN=1" "o_old_db again removed opened STUB_UNCLEAN=1" \
+    "o_old_db reopening back opened" "o_old_db reopening back never" "o_old_db reopening back-one later" "o_old_db back back later" "o_old_db back back never" "o_old_db again back opened" "o_old_db again back never" \
+    "o_old_db reopening runs opened STUB_NO_START_TIME=elsa-desktop-db" "o_old_db back runs opened STUB_NO_START_TIME=desktop-cell-2" "o_old_db again runs opened STUB_NO_START_TIME=elsa-desktop-db" \
+    "o_old_db_killed reopening back after_stop_for_database" "o_old_db_killed back back after_stop_for_database" "o_old_db_killed again back after_stop_for_database" "o_old_db_killed again back up" \
+    "o_old_db_unsure reopening back" "o_old_db_unsure back back" "o_old_db_unsure again back" \
     "o_old_db_none reopening" "o_old_db_none back" "o_old_db_none again" \
     "o_old_db_killed reopening removed after_stop_for_database" "o_old_db_killed back removed after_stop_for_database" "o_old_db_killed again removed after_stop_for_database" \
-    "o_old_db_killed reopening replaced after_stop_for_database" "o_old_db_killed reopening replaced up" \
-    "o_old_db_unsure reopening removed" "o_old_db_unsure back removed" "o_old_db_unsure again removed" "o_old_db_unsure reopening replaced" "o_old_db_unread"; do
+    "o_old_db_killed reopening other-image after_stop_for_database" "o_old_db_killed reopening other-image up" \
+    "o_old_db_unsure reopening removed" "o_old_db_unsure back removed" "o_old_db_unsure again removed" "o_old_db_unsure reopening other-image" "o_old_db_unread"; do
     o17=$((o17 + 1)); read -r -a od_args <<<"$od"; o_run "o17-$o17" "${od_args[@]}"
   done
   o15=0
