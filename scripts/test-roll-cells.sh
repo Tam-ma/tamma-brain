@@ -33,6 +33,7 @@ mkdir -p "$stub/bin"
 cat > "$stub/bin/sleep" <<'STUB'
 #!/usr/bin/env bash
 printf 'sleep %s\n' "$*" >> "$STUB_DIR/events"
+if [ -f "$STUB_DIR/state/on-sleep" ]; then . "$STUB_DIR/state/on-sleep"; fi
 STUB
 
 if ! command -v timeout >/dev/null 2>&1; then
@@ -87,6 +88,7 @@ fi
 #   up-breaks.<svc>     ("ps" or "inspect" => Docker stops answering after `up`)
 #   up-fail.<svc>       ("always", or count of failures before succeeding)
 #   live-events.<cid>   (output of the event stream opened before `up`; default none)
+#   on-sleep            (run by every stubbed sleep: what happens while the script waits)
 #   die-events.<cid>    (event history read afterwards; events output; "__FAIL__" => exit 1; "__EMPTY__" => empty)
 cat > "$stub/bin/docker" <<'STUB'
 #!/usr/bin/env bash
@@ -574,6 +576,62 @@ grep -qi 'locked at both' "$doc" || fail "$doc missing note that a run locked at
 #     - Verifies hung cell with `-t 3` is killed ("was killed") with event-measured stop time < 10s
 #     - Verifies unhealthy first cell fails while leaving second cell and DB untouched
 #     - Verifies interrupted-deploy recovery repairs unhealthy cell first
+# A database that was replaced: its cells end some seconds later and start again. Nothing is
+# rolled before that has happened.
+settle_case() {
+  reset_stub
+  printf '2026-12-25T21:00:00Z' > "$stub/state/started.elsa-desktop-db"
+}
+# Both cells end at the third look, and are healthy when `up` has waited for them.
+settle_case
+cat > "$stub/state/on-sleep" <<'ONSLEEP'
+if [ "$(grep -c '^sleep 2$' "$STUB_DIR/events")" = 3 ]; then
+  for c in desktop-cell-1 desktop-cell-2; do
+    printf 'running starting' > "$STUB_DIR/state/status.$c"
+    printf '2026-12-25T21:00:09Z' > "$STUB_DIR/state/started.$c"
+  done
+fi
+ONSLEEP
+run_roll 0 compose.yml -- desktop-cell-1=desktop desktop-cell-2=desktop
+[ "$(grep -c '^sleep 2$' "$stub/events")" = 3 ] || fail "replaced database: waited $(grep -c '^sleep 2$' "$stub/events") times, want 3"
+[ "$(grep -v '^sleep' "$stub/events" | awk '{print $1, $NF}')" = $'up desktop-cell-1\nup desktop-cell-2' ] \
+  || fail "replaced database: wrong order: $(cat "$stub/events")"
+grep -q '^::warning' <<<"$OUT" && fail "replaced database: a warning though both cells started again: $OUT"
+# One of them is still the old one: that isn't enough.
+settle_case
+cat > "$stub/state/on-sleep" <<'ONSLEEP'
+n="$(grep -c '^sleep 2$' "$STUB_DIR/events")"
+[ "$n" != 1 ] || printf '2026-12-25T21:00:05Z' > "$STUB_DIR/state/started.desktop-cell-1"
+[ "$n" != 5 ] || printf '2026-12-25T21:00:12Z' > "$STUB_DIR/state/started.desktop-cell-2"
+ONSLEEP
+run_roll 0 compose.yml -- desktop-cell-1=desktop desktop-cell-2=desktop
+[ "$(grep -c '^sleep 2$' "$stub/events")" = 5 ] || fail "replaced database: did not wait for the second cell: $(cat "$stub/events")"
+# Cells that go on without a new start: the wait ends, and the rollout goes on.
+settle_case
+run_roll 0 compose.yml -- desktop-cell-1=desktop desktop-cell-2=desktop
+[ "$(grep -c '^sleep 2$' "$stub/events")" = 30 ] || fail "replaced database: the wait has no end after 30 looks: $(grep -c '^sleep 2$' "$stub/events")"
+[ "$(grep -c '^up ' "$stub/events")" = 2 ] || fail "replaced database: the rollout did not go on after the wait"
+# After the wait the old rule still counts: no healthy neighbour, no rolling.
+settle_case
+printf 'always' > "$stub/state/up-fail.desktop-cell-1"
+cat > "$stub/state/on-sleep" <<'ONSLEEP'
+printf 'exited none' > "$STUB_DIR/state/status.desktop-cell-1"
+ONSLEEP
+CELL_WAIT_TIMEOUT=1 run_roll 1 compose.yml -- desktop-cell-1=desktop desktop-cell-2=desktop
+grep -q ' desktop-cell-2$' "$stub/events" && fail "replaced database: the healthy cell was touched though its neighbour did not start"
+# No wait: the database is older than its cells, there is none, or it can't be read.
+for state in "started.elsa-desktop-db 2026-12-25T19:00:00Z" "cid.elsa-desktop-db missing" "ps-fail.elsa-desktop-db 1" "inspect-fail.elsa-desktop-db daemon"; do
+  reset_stub
+  printf '%s' "${state#* }" > "$stub/state/${state%% *}"
+  run_roll 0 compose.yml -- desktop-cell-1=desktop desktop-cell-2=desktop
+  grep -q '^sleep' "$stub/events" && fail "no replaced database (${state}): waited"
+  [ "$(grep -c '^up ' "$stub/events")" = 2 ] || fail "no replaced database (${state}): the cells were not looked after"
+done
+# Another pool's database says nothing about this pool.
+settle_case
+run_roll 0 compose.yml -- saas-cell-1=saas saas-cell-2=saas
+grep -q '^sleep' "$stub/events" && fail "waited for the other pool's database"
+
 if [ "${1:-}" = "--docker" ]; then
   echo "--- real docker compose version: $(docker compose version --short)"
   proj="roll-cells-test-$$"
