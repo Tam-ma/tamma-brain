@@ -27,7 +27,7 @@ use tamma_brain_core::{
     util::{ct_eq, sha256},
     CoreError,
 };
-use tamma_brain_protocol::{refuse_duplicate_keys, ErrorCode, DPOP_HEADER};
+use tamma_brain_protocol::{refuse_duplicate_keys, CellPool, ErrorCode, DPOP_HEADER};
 
 use crate::{error::ApiError, state::AppState};
 
@@ -198,6 +198,20 @@ impl FromRequestParts<AppState> for WaitAuthed {
 impl WaitAuthed {
     fn run(st: &AppState, parts: &Parts) -> Result<Self, ApiError> {
         Self::with(st, parts, &SeatGate::run(st, parts)?)
+    }
+
+    /// Whether the seat is a Desktop one that is signed in, but without the
+    /// entitlement. It proves nothing else and counts nothing.
+    pub(crate) fn lapsed(st: &AppState, parts: &Parts) -> bool {
+        bearer_from_header(header_str(parts, AUTHORIZATION.as_str()))
+            .and_then(|bearer| st.auth.verify_seat(bearer, st.now()))
+            .is_ok_and(|c| c.surface == CellPool::Desktop && !c.has_tamma_ai())
+    }
+
+    /// `paid_only`: as every [`WaitAuthed`]. Without it a seat passes that
+    /// has no entitlement.
+    pub(crate) fn check(st: &AppState, parts: &Parts, paid_only: bool) -> Result<Self, ApiError> {
+        Self::with(st, parts, &SeatGate::check(st, parts, paid_only)?)
     }
 
     fn with(st: &AppState, parts: &Parts, gate: &SeatGate) -> Result<Self, ApiError> {

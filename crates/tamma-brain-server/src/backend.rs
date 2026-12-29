@@ -12,7 +12,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use crate::blocks::{NewVersions, OpenRuns, WithBlocks};
+use crate::blocks::{NewList, NewVersions, OpenRuns, WithBlocks};
 use serde::{de::DeserializeOwned, Serialize};
 use tamma_brain_core::{
     auth::AuthContext,
@@ -4529,7 +4529,7 @@ impl ElsaCellBackend {
         &self,
         ctx: &AuthContext,
         req: &ActiveRunsRequest,
-        computer: Option<&str>,
+        new: Option<NewList<'_>>,
         declared: &[String],
         now_ms: u64,
         metrics: &crate::metrics::Metrics,
@@ -4554,8 +4554,8 @@ impl ElsaCellBackend {
                 project_id: req.project_id.clone(),
                 approval_changes: says_approval_changes(declared),
             },
-            blocks_v1: computer.map(|_| true),
-            computer,
+            blocks_v1: new.map(|_| true),
+            computer: new.map(|n| n.computer),
         };
         // A seat's runs live on whichever cells of its pool it was pinned
         // to over time, so ask every reachable cell of that pool only.
@@ -4573,7 +4573,10 @@ impl ElsaCellBackend {
             let (buf, status) = self
                 .call_body(cell, ctx.pool, PATH_ACTIVE, &ctx.tenant_id, body, now_ms)
                 .await?;
-            let new = computer.map(|_| OpenRuns::read(&buf)).transpose()?;
+            let listed = new.map(|_| OpenRuns::read(&buf)).transpose()?;
+            if new.is_some_and(|n| n.alone) {
+                return Ok((Vec::new(), false, false, listed));
+            }
             let mut drops = ActiveDrops::new(cell, metrics);
             let runs = decode_active_runs(cell, status, &buf, &mut drops).map(|runs| {
                 runs.into_iter()
@@ -4590,12 +4593,12 @@ impl ElsaCellBackend {
                 .is_ok_and(|r| drops.cut && distinct(r) < L::MAX_ACTIVE_RUNS);
             let (incomplete, cut) = (drops.incomplete || short, drops.cut);
             drops.finish();
-            runs.map(|runs| (runs, incomplete, cut, new))
+            runs.map(|runs| (runs, incomplete, cut, listed))
         }))
         .await;
         let mut runs = Vec::new();
         let (mut incomplete, mut more) = (false, false);
-        let mut all_new = computer.map(|_| OpenRuns::default());
+        let mut all_new = new.map(|_| OpenRuns::default());
         for answer in answers {
             match answer {
                 Ok((r, i, cut, new)) => {

@@ -146,11 +146,9 @@ pub fn policy(method: &Method, path: &str) -> RoutePolicy {
         | (&Method::POST, "/v1/workflows/open")
         | (&Method::POST, "/v1/workflows/continue")
         | (&Method::POST, "/v1/orc/decide")
-        | (
-            &Method::POST,
-            "/v1/runs/start" | "/v1/runs/report" | "/v1/runs/where" | "/v1/runs/end"
-            | "/v1/runs/copy",
-        )
+        // Not `where` and `end`: a run that is there can always be looked at
+        // and ended ([`crate::blocks`]).
+        | (&Method::POST, "/v1/runs/start" | "/v1/runs/report" | "/v1/runs/copy")
         | (&Method::GET | &Method::HEAD, gh::PATH_INSTALL)
         | (&Method::GET | &Method::HEAD | &Method::POST, gh::PATH_INSTALLATIONS)
         | (&Method::POST, gh::PATH_BINDINGS)

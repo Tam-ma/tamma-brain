@@ -212,7 +212,7 @@ async fn every_wrong_message_gets_its_code() {
         play(&who, text(&case, "message"), name, &case).await;
         played += 1;
     }
-    assert_eq!(played, 49, "cases of piece 1, and `start` of a step alone");
+    assert_eq!(played, 50, "cases of piece 1, and `start` of a step alone");
 }
 
 #[tokio::test]
@@ -926,18 +926,17 @@ async fn a_damaged_newest_version_refuses_a_new_start_plainly() {
     let r = send(&c, "start", &other).await;
     right("another flow", &r, &json!({"status": 200, "number": 1}));
     cell(&h).catalog_reply(Some((200, cell_catalog())));
-    // The flow keeps what it has today, and names no version of the form.
-    let listed = c.catalog_with(&NEW_APP).await.body;
-    let of_the_flow = |listed: &Value| {
+    // The damaged version isn't in the list, and the older one can't start.
+    let versions = |listed: Value| -> Vec<Value> {
         let flows = listed["workflows"].as_array().expect("flows");
-        let one = flows.iter().find(|w| w["id"] == "sample-flow");
-        one.expect("the flow").clone()
+        let new = flows.iter().filter(|w| w["flow"] == "sample-flow");
+        new.map(|w| json!([w["version"], w["available"]])).collect()
     };
-    assert_eq!(of_the_flow(&listed).get("version"), None, "{listed}");
-    assert_eq!(of_the_flow(&listed)["workflow_version"], "1.4.0");
+    let listed = versions(c.catalog_with(&NEW_APP).await.body);
+    assert_eq!(listed, [json!(["2.0.0", false])]);
     cell(&h).blocks(|s| s.withdrawn.insert(newest));
-    let listed = c.catalog_with(&NEW_APP).await.body;
-    assert_eq!(of_the_flow(&listed)["version"], "2.0.0");
+    let listed = versions(c.catalog_with(&NEW_APP).await.body);
+    assert_eq!(listed, [json!(["2.0.0", true])]);
     let r = send(&c, "start", &m).await;
     right(
         "withdrawn",
@@ -1071,13 +1070,23 @@ async fn an_app_that_is_too_old_is_told_so_as_today() {
     });
     cell(&h).knows_blocks(3);
     let c = h.client("tenant-1", "seat-p").await;
+    open(&c).await;
+    // A run that is there can always be looked at and ended.
     for (message, m) in messages() {
         let old = agent("tamma-desktop/0.1.86");
+        let asked = cell(&h).hit_count();
         let r = c.post_with_headers(&path(message), m, &old).await;
+        if ["where", "end"].contains(&message) {
+            assert_eq!(r.status, StatusCode::OK, "{message}: {}", r.body);
+            assert_eq!(r.body["run_id"], RUN, "{message}");
+            continue;
+        }
         assert_eq!(r.status, StatusCode::UPGRADE_REQUIRED, "{message}");
         assert_eq!(r.body["code"], "PROTOCOL.UPDATE_REQUIRED", "{message}");
+        assert_eq!(cell(&h).hit_count(), asked, "{message}");
     }
-    assert_eq!(cell(&h).hit_count(), 0);
+    let ended = cell(&h).blocks(|s| s.runs[RUN].ended.clone());
+    assert_eq!(ended.as_deref(), Some("cancelled"));
 
     // Too old to start: what is open goes on, and the same start again is
     // answered.
@@ -1209,23 +1218,21 @@ async fn the_list_of_flows_names_the_form_only_to_an_app_that_knows_it() {
         "outer-limit",
         "read-project",
         "sample-flow",
+        "sample-flow",
         "sample-tidy",
     ];
     assert_eq!(ids, all);
-    // What an entry has today stays; whether it can start is the new way's.
-    let mut want = today.body["workflows"][0].clone();
-    want["available"] = json!(true);
-    want.as_object_mut()
-        .expect("entry")
-        .remove("unavailable_reason");
+    // Today's entries stay as they are, and each version of the form has one
+    // of its own beside them, without a version for the old way.
+    assert_eq!(flows[3], today.body["workflows"][0]);
+    assert_eq!(flows[5], today.body["workflows"][1]);
+    let mut want = json!({"id": "sample-flow", "title": "Made up: sample-flow", "tier": "full",
+                          "delivers_changes": false, "roles": [], "available": true});
     let new = &shared("messages")["list_of_flows"]["answer"]["workflows"][0];
     for (k, v) in new.as_object().expect("entry") {
         want[k] = v.clone();
     }
-    assert_eq!(flows[3], want);
-    // A flow without the new form keeps its entry; one with only that has no
-    // version for the old way.
-    assert_eq!(flows[4], today.body["workflows"][1]);
+    assert_eq!(flows[4], want);
     assert_eq!(flows[1].get("workflow_version"), None);
     assert_eq!(flows[1]["piece"], 1);
     assert_eq!(r.body["withdrawn_versions"], json!([]));
@@ -1251,6 +1258,53 @@ async fn the_list_of_flows_names_the_form_only_to_an_app_that_knows_it() {
     let withdrawn = json!([{"flow": "sample-flow", "version": "2.0.1"}]);
     assert_eq!(r.body["withdrawn_versions"], withdrawn);
     assert_eq!(c.catalog().await.raw, today.raw);
+}
+
+/// Every version says for itself which form it is in and which piece it
+/// needs.
+#[tokio::test]
+async fn the_list_of_flows_has_an_entry_for_every_version() {
+    let h = Harness::with(on());
+    let c = h.client("tenant-1", "seat-p").await;
+    let one = |version: &str, form: &str, piece: u32, available: bool| {
+        json!({"flow": "sample-flow", "version": version, "form_version": form, "piece": piece,
+               "title": format!("Sample {version}"), "delivers_changes": false,
+               "roles": ["developer"], "available": available})
+    };
+    let mut a = cell_catalog();
+    a["blocks_v1_workflows"] = json!([
+        one("2.0.0", "4.0", 1, false),
+        one("10.0.0", "4.1", 3, true),
+        one("9.0.0", "4.0", 2, false),
+    ]);
+    let gone = json!([{"flow": "sample-flow", "version": "2.0.1"},
+                      {"flow": "flow-of-before", "version": "1.0.0"}]);
+    a["withdrawn_versions"] = gone.clone();
+    cell(&h).catalog_reply(Some((200, a)));
+    let r = c.catalog_with(&NEW_APP).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    let flows = r.body["workflows"].as_array().expect("flows");
+    assert_eq!(flows.len(), 5);
+    let today = c.catalog().await.body["workflows"].clone();
+    assert_eq!((&flows[0], &flows[4]), (&today[0], &today[1]));
+    let said: Vec<_> = flows[1..4]
+        .iter()
+        .map(|w| {
+            assert_eq!((&w["id"], &w["flow"]), (&json!("sample-flow"), &w["id"]));
+            assert_eq!(w.get("workflow_version"), None);
+            let off = w["available"] == false;
+            assert_eq!(w.get("unavailable_reason").is_some(), off, "{w}");
+            let keys = ["version", "form_version", "piece", "title", "available"];
+            json!(keys.map(|k| w[k].clone()))
+        })
+        .collect();
+    let want = json!([
+        ["2.0.0", "4.0", 1, "Sample 2.0.0", false],
+        ["10.0.0", "4.1", 3, "Sample 10.0.0", true],
+        ["9.0.0", "4.0", 2, "Sample 9.0.0", false],
+    ]);
+    assert_eq!(json!(said), want);
+    assert_eq!(r.body["withdrawn_versions"], gone);
 }
 
 #[tokio::test]
@@ -1294,19 +1348,25 @@ async fn a_list_of_flows_with_a_fault_in_the_new_fields_fails_as_a_whole() {
             json!([{"flow": "sample-flow", "version": "new"}]),
         ),
         (json!([entry]), json!(null)),
+        // Offered and withdrawn.
+        (
+            json!([entry]),
+            json!([{"flow": "sample-flow", "version": "2.0.0"}]),
+        ),
     ] {
         cell(&h).catalog_reply(Some((200, answer(flows.clone(), gone.clone()))));
         let r = c.catalog_with(&NEW_APP).await;
-        assert_eq!(
-            r.status,
-            StatusCode::BAD_GATEWAY,
-            "{flows} {gone}: {}",
-            r.body
-        );
-        assert!(!r.body.to_string().to_lowercase().contains("private words"));
+        cannot_read(&format!("{flows} {gone}"), &r);
         // An older app isn't touched by it.
         assert_eq!(c.catalog().await.status, StatusCode::OK);
     }
+    // The cell can't read it, or gives no answer. An older app is told as
+    // today.
+    cell(&h).catalog_reply(Some((500, json!({}))));
+    cannot_read("the cell's own", &c.catalog_with(&NEW_APP).await);
+    assert_eq!(c.catalog().await.status, StatusCode::BAD_GATEWAY);
+    cell(&h).catalog_reply(Some((503, json!({}))));
+    unclear("no answer", &c.catalog_with(&NEW_APP).await);
     // A cell that doesn't know the form: the list of today.
     cell(&h).catalog_reply(Some((200, cell_catalog())));
     let (new, old) = (c.catalog_with(&NEW_APP).await, c.catalog().await);
@@ -1432,9 +1492,13 @@ async fn the_list_of_open_runs() {
     assert_eq!(ask(good.clone()).await.body, before);
     // Whose a run is can't be read: no list at all.
     cell(&h).blocks(|s| s.unreadable = true);
-    let r = ask(good.clone()).await;
-    assert!(r.status.is_server_error(), "{}", r.body);
+    cannot_read("whose a run is", &ask(good.clone()).await);
     cell(&h).blocks(|s| s.unreadable = false);
+    // No answer at all is another matter, and an older app is told as today.
+    cell(&h).fail_next_with(503);
+    unclear("no answer", &ask(good.clone()).await);
+    cell(&h).fail_next_with(500);
+    assert_eq!(ask(json!({})).await.status, StatusCode::BAD_GATEWAY);
 }
 
 /// What the cell says of a run is looked at too. No run is left out
@@ -1473,14 +1537,101 @@ async fn an_open_run_the_gateway_cannot_read_is_named_or_the_list_fails() {
     ] {
         cell(&h).fail_next_with_body(200, answer(runs.clone(), more.clone()));
         let r = c.post("/v1/workflows/active", send.clone()).await;
-        assert!(r.status.is_server_error(), "{runs} {more}: {}", r.body);
-        assert!(!r.body.to_string().contains("rivate words"));
+        cannot_read(&format!("{runs} {more}"), &r);
     }
     // A cell that doesn't know the form can't say that there are none.
     let h = Harness::with(on());
     let c = h.client("tenant-1", "seat-p").await;
     let r = c.post("/v1/workflows/active", send).await;
-    assert!(r.status.is_server_error(), "{}", r.body);
+    cannot_read("a cell from before the form", &r);
+}
+
+/// A person who doesn't pay any more still finds the runs that `where` and
+/// `end` answer for. What the list has today stays refused.
+#[tokio::test]
+async fn the_list_of_open_runs_after_the_subscription_has_ended() {
+    let file = shared("open-runs");
+    let good = file["send"].clone();
+    let h = harness();
+    let c = h.client("tenant-1", "seat-p").await;
+    open(&c).await;
+    let gone = lapsed(&c);
+    let ask = |body: Value| gone.post("/v1/workflows/active", body);
+    let want = json!({"protocol_version": "v2", "more": false,
+                      "blocks_v1_runs": [file["answer"]["blocks_v1_runs"][0]]});
+    // No list of today's runs, so nobody takes it for an empty one.
+    assert_eq!(ask(good.clone()).await.body, want);
+    // Nor does a fault in those keep the new ones back.
+    let mut a = json!({"protocol_version": "v2", "runs": [{"x": 1}], "more": true,
+                       "blocks_v1_more": false});
+    a["blocks_v1_runs"] = want["blocks_v1_runs"].clone();
+    cell(&h).fail_next_with_body(200, a);
+    assert_eq!(ask(good.clone()).await.body, want);
+    cell(&h).blocks(|s| s.fits = 0);
+    let r = ask(good.clone()).await;
+    assert_eq!((ids_of(&r), &r.body["more"]), (json!([]), &json!(true)));
+    cell(&h).blocks(|s| s.fits = 50);
+    cell(&h).blocks(|s| s.unreadable = true);
+    cannot_read("whose a run is", &ask(good.clone()).await);
+    cell(&h).blocks(|s| s.unreadable = false);
+
+    let mut new = start();
+    new["run_id"] = json!("00000000-0000-4000-8000-000000000002");
+    let not_paid = json!({"status": 403, "code": "ENTITLEMENT.TAMMA_AI_REQUIRED"});
+    right("start", &send(&gone, "start", &new).await, &not_paid);
+    assert_eq!(cell(&h).blocks(|s| s.runs.len()), 1);
+
+    // The request of an older app: as today, whatever is in it.
+    let asked = cell(&h).hit_count();
+    let before = Harness::new();
+    let b = before.client("tenant-1", "seat-p").await;
+    for body in [
+        json!({}),
+        json!({"x": 1}),
+        json!([]),
+        json!({"thread_id": 7}),
+    ] {
+        let r = ask(body.clone()).await;
+        let today = lapsed(&b).post("/v1/workflows/active", body).await;
+        assert_eq!((r.status, &r.raw), (today.status, &today.raw));
+        assert_eq!(r.status, StatusCode::FORBIDDEN);
+    }
+    // Switched off, the new fields change nothing.
+    let r = lapsed(&b).post("/v1/workflows/active", good.clone()).await;
+    assert_eq!(r.status, StatusCode::FORBIDDEN, "{}", r.body);
+    // Sign-in and computer's key are checked, and only the Desktop has it.
+    let r = gone
+        .raw_post("/v1/workflows/active", good.clone(), None)
+        .await;
+    assert_eq!(r.status, StatusCode::UNAUTHORIZED, "{}", r.body);
+    let web = h.client_on("tenant-1", "seat-w", CellPool::Saas).await;
+    let web = Client {
+        bearer: h.bearer_on("tenant-1", "seat-w", SeatTier::Free, false, CellPool::Saas),
+        ..web
+    };
+    let r = web.post("/v1/workflows/active", good.clone()).await;
+    assert_eq!(r.status, StatusCode::FORBIDDEN, "{}", r.body);
+    let wrong = json!({"status": 400, "code": "invalid_state"});
+    right("one", &ask(json!({"blocks_v1": true})).await, &wrong);
+    assert_eq!(cell(&h).hit_count(), asked);
+    let q = h.client("tenant-1", "seat-q").await;
+    let r = lapsed(&q).post("/v1/workflows/active", good.clone()).await;
+    assert_eq!((r.status, ids_of(&r)), (StatusCode::OK, json!([])));
+
+    // The limits of today hold for it. The first call registers the computer.
+    let h = Harness::with(Options {
+        rate: RateConfig {
+            burst: 2,
+            per_second: 0.001,
+        },
+        ..on()
+    });
+    cell(&h).knows_blocks(3);
+    let c = h.client("tenant-1", "seat-p").await;
+    for status in [StatusCode::OK, StatusCode::TOO_MANY_REQUESTS] {
+        let r = lapsed(&c).post("/v1/workflows/active", good.clone()).await;
+        assert_eq!(r.status, status, "{}", r.body);
+    }
 }
 
 /// An old message that names a run of the new way.

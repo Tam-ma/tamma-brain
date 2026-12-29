@@ -504,29 +504,27 @@ impl Store {
         Some((mine.into_iter().take(self.fits).collect::<Value>(), more))
     }
 
-    /// The new fields of `/workflows/catalog`.
+    /// The new fields of `/workflows/catalog`: every version that is whole
+    /// and not withdrawn. Only the one a start takes is available; if that
+    /// one is damaged, none is.
     pub fn listed(&self) -> (Value, Value) {
-        let mut newest: BTreeMap<&str, (&str, &Flow)> = BTreeMap::new();
-        for (key, f) in &self.flows {
-            if self.withdrawn.contains(key) {
-                continue;
-            }
-            let was = newest.get(key.0.as_str());
-            if was.map_or(true, |(v, _)| newest_first(v) < newest_first(&key.1)) {
-                newest.insert(&key.0, (&key.1, f));
+        let mut newest: BTreeMap<&str, &str> = BTreeMap::new();
+        let offered = |key: &(String, String)| !self.withdrawn.contains(key);
+        for (flow, version) in self.flows.keys().filter(|k| offered(k)) {
+            let best = newest.entry(flow).or_insert(version);
+            if newest_first(best) < newest_first(version) {
+                *best = version;
             }
         }
-        // The version a start takes, or none: never an older one instead.
-        newest.retain(|flow, (version, _)| {
-            let key = (flow.to_string(), version.to_string());
-            !self.spoiled.contains(&key)
-        });
-        let flows = newest
+        let flows = self
+            .flows
             .iter()
-            .map(|(flow, (version, f))| {
+            .filter(|(key, _)| offered(key) && !self.spoiled.contains(*key))
+            .map(|((flow, version), f)| {
                 json!({"flow": flow, "version": version, "piece": f.piece,
                        "form_version": f.file["form_version"], "title": format!("Made up: {flow}"),
-                       "delivers_changes": false, "roles": [], "available": true})
+                       "delivers_changes": false, "roles": [],
+                       "available": newest[flow.as_str()] == version})
             })
             .collect();
         let withdrawn = self

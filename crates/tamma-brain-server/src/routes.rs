@@ -934,11 +934,16 @@ async fn workflow_catalog(
     negotiate(&headers, &mut probe)?;
     tamma_brain_core::engine::require_current_client(&probe)?;
     let new_too = st.blocks_v1 && ctx.pool == CellPool::Desktop && blocks::app_knows(&headers);
-    let (resp, new) = st
+    let listed = st
         .backend
         .catalog(&ctx, &probe, new_too, now)
         .await
-        .inspect_err(|e| cell_failure(&st, e))?;
+        .inspect_err(|e| cell_failure(&st, e));
+    let (resp, new) = match listed {
+        Ok(listed) => listed,
+        Err(e) if new_too => return blocks::list_failed(e),
+        Err(e) => return Err(e.into()),
+    };
     let body = match new {
         Some(new) => encode(&new.join(&resp)?)?,
         None => encode(&resp)?,
@@ -1859,15 +1864,34 @@ async fn evaluate(
     Ok(Json(resp).into_response())
 }
 
+/// Without the subscription there are only the open runs of
+/// [`crate::blocks`], and only for an app that asks for them: `where` and
+/// `end` answer for those. The answer then has no `runs`, since an empty list
+/// would say that there are none.
 async fn active_runs(
     State(st): State<AppState>,
-    auth: WaitAuthed,
     deadline: Option<Extension<WaitDeadline>>,
     headers: HeaderMap,
     req: Request,
 ) -> Result<Response, ApiError> {
+    let (parts, body) = req.into_parts();
+    let req = Request::from_parts(parts.clone(), body);
+    // Whether today's rule holds is in the body, for a lapsed seat alone.
+    let read = if st.blocks_v1 && WaitAuthed::lapsed(&st, &parts) {
+        Ok(wire_bytes(req, &st).await)
+    } else {
+        Err(req)
+    };
+    let alone = match &read {
+        Ok(Ok(body)) => !matches!(blocks::split_active(body.clone()), Ok((_, None))),
+        _ => false,
+    };
+    let auth = WaitAuthed::check(&st, &parts, !alone)?;
     let ctx = &auth.ctx;
-    let mut body = wire_bytes(req, &st).await?;
+    let mut body = match read {
+        Ok(body) => body?,
+        Err(req) => wire_bytes(req, &st).await?,
+    };
     let mut computer = None;
     if st.blocks_v1 && ctx.pool == CellPool::Desktop {
         (body, computer) = match blocks::split_active(body) {
@@ -1890,15 +1914,26 @@ async fn active_runs(
     if waited {
         check_after_wait(&st, &auth, WaitTokenCheck::None, now)?;
     }
-    let (resp, new) = st
+    let ask = computer
+        .as_deref()
+        .map(|computer| blocks::NewList { computer, alone });
+    let listed = st
         .backend
-        .active(ctx, &req, computer.as_deref(), &declared, now, &st.metrics)
+        .active(ctx, &req, ask, &declared, now, &st.metrics)
         .await
-        .inspect_err(|e| cell_failure(&st, e))?;
+        .inspect_err(|e| cell_failure(&st, e));
+    let (resp, new) = match listed {
+        Ok(listed) => listed,
+        Err(e) if ask.is_some() => return blocks::list_failed(e),
+        Err(e) => return Err(e.into()),
+    };
     let Some(new) = new else {
         return Ok(Json(resp).into_response());
     };
     let mut answer = serde_json::to_value(&resp).map_err(|e| CoreError::Internal(e.to_string()))?;
+    if alone {
+        answer.as_object_mut().and_then(|a| a.remove("runs"));
+    }
     new.put_into(&mut answer);
     Ok(Json(answer).into_response())
 }

@@ -62,7 +62,7 @@
   {
    "name": "a run where nobody can read whose it is",
    "piece": 1,
-   "expect": "the whole answer fails, 500; nobody could say whether it belongs in the list. Not readable is also an empty person"
+   "expect": "the whole answer fails, 500; nobody could say whether it belongs in the list. Not readable is also an empty person. If only the record is damaged, what was written down when the run was made says whose it is"
   },
   {
    "name": "a run whose end can't be read",
@@ -102,7 +102,7 @@
   {
    "name": "a run whose record holds another run id, or none",
    "piece": 1,
-   "expect": "`where`, `start` and `report` 500 without a code, never the other id and never without an answer; `end` 200 with the id that was asked for, and the end the run has, or `cancelled`. An open one is in the list with the id it is kept under, and nothing else"
+   "expect": "`where`, `start` and `report` 500 without a code, never the other id and never without an answer; `end` 200 with the id that was asked for, and `cancelled`, because the end in such a record may be another run's. It is in the list until then with the id it is kept under, and nothing else"
   },
   {
    "name": "an end that contradicts the saved reports",
@@ -137,7 +137,7 @@
   {
    "name": "an end of an older flow that the saved reports do not show",
    "piece": 1,
-   "expect": "completed without a report or after a last report `stopped`, any end without a report, or open with a report for its number: as with every damaged record. `stopped` may follow any last report, because a result can lead there by a test"
+   "expect": "completed without a report or after a last report `stopped`, any end without a report, or open with a report for its number: as with every damaged record. `stopped` may follow any last report, because a result can lead there by a test. `cancelled` with a number after a report `stopped`"
   },
   {
    "name": "control: the same older runs, undamaged",
@@ -173,6 +173,51 @@
    "name": "an older form: a name that is none, a report after `stopped`, an end that is no word",
    "piece": 1,
    "expect": "damaged; `end` gives `cancelled`"
+  },
+  {
+   "name": "two runs of one person, each under the id of the other",
+   "piece": 1,
+   "expect": "in this form and in an older one, open, stopped or completed: the list has only the run id asked under; `where`, `start` and `report` are a plain 500; `end` gives `cancelled` for that id, also asked again, and neither record is changed. What was written down when the run was made says whose it is"
+  },
+  {
+   "name": "two runs of two people, each under the id of the other",
+   "piece": 1,
+   "expect": "each person sees and ends only their own id. If nothing that belongs to an id proves whose it is, every message about it gets `unknown_run`, and the list of the people named there is refused rather than left without it"
+  },
+  {
+   "name": "a run of which only the record or only the note is there",
+   "piece": 1,
+   "expect": "only the note: 500, the list has only the run id, `end` gives `cancelled`, and no new run begins under this id. Only the record: the same, but a run of an older form goes on as before"
+  },
+  {
+   "name": "a record and a note that name two people",
+   "piece": 1,
+   "expect": "nobody gets the run: `unknown_run` for both, and the list of both is refused"
+  },
+  {
+   "name": "a run under a key that is no run id",
+   "piece": 1,
+   "expect": "that key is never in a list, and no message reaches it; the server counts it for whoever runs it. The run is in the list with only its id, because of the note. If the note stands there too, the list of this person is refused, and no new run begins under the id"
+  },
+  {
+   "name": "a record or a note in which only something can still be read",
+   "piece": 1,
+   "expect": "the record names one person and the note, however damaged, another one: nobody gets the run, and the people named there get no list. If only a damaged note is left and its id and person can be read, that person can end the run. A record whose computer, version or end was changed to another right one doesn't fit the hash in the note: damaged. If record and note both say that they belong to another run, every message gets `unknown_run`, and nobody gets a list"
+  },
+  {
+   "name": "a version whose definition or mark is lost, and the same content put back",
+   "piece": 1,
+   "expect": "500 for a new start and for the runs on it, never an older version; other content is `version_taken`; after the same content was put back the runs go on. If definition and mark are both gone, nobody can notice it at a new start. A definition that can be read and stands in the place of the lost one is never written over: it may be the last trace of another version"
+  },
+  {
+   "name": "a flow of which something stands under a wrong key, or can only be read in part",
+   "piece": 1,
+   "expect": "a definition or a mark that names the flow, whatever its key looks like: 500 for a new start, never an older version, and nothing else is published for that version (`version_taken`). Withdrawing is the one exception. No message puts two swapped marks right"
+  },
+  {
+   "name": "a flow and what is written down about it, or a run and its note, are one write and are read in one go",
+   "piece": 1,
+   "expect": "a write that breaks off leaves both as they were; a list or a start that comes in between sees both as before or both as after"
   },
   {
    "name": "every field of a record and of its flow, taken away or spoiled",
@@ -220,6 +265,11 @@
    "name": "`where` answers 500 again and again for one run",
    "piece": 1,
    "expect": "says that the run can't be read, offers only end; not ended by itself"
+  },
+  {
+   "name": "the server answers `unknown_run` for a run the app knows as open",
+   "piece": 1,
+   "expect": "the card says that the server can't find this run and that the work is still here, never that the run is over; no new run starts by itself"
   }
  ]
 }

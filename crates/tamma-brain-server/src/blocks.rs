@@ -12,7 +12,7 @@
 //! What can't be a name or a value of a flow by its form is replaced first:
 //! no free text leaves the gateway, and none is logged.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 
 use axum::{
     body::Bytes,
@@ -734,7 +734,7 @@ async fn message(
                 run_id = text(&sent, "run_id"),
                 "elsa cell can't read a run"
             );
-            return Ok((StatusCode::INTERNAL_SERVER_ERROR, Json(json!({}))).into_response());
+            return Ok(cannot_read());
         }
         Some(Said::No(status, code)) => (
             StatusCode::from_u16(status).map_err(|e| CoreError::Internal(e.to_string()))?,
@@ -781,6 +781,21 @@ fn log_answer(what: What, sent: &Object, a: &Answer) {
     );
 }
 
+/// Something a cell keeps can't be read, and nothing is guessed.
+fn cannot_read() -> Response {
+    (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({}))).into_response()
+}
+
+/// A list with the fields of the form that failed: `500` if a cell gave one
+/// that can't be read, never a shorter or an empty one. No answer stays
+/// `503`.
+pub(crate) fn list_failed(e: CoreError) -> Result<Response, ApiError> {
+    match e {
+        CoreError::CellUpstream(_) => Ok(cannot_read()),
+        e => Err(e.into()),
+    }
+}
+
 // ---- The list of flows ----------------------------------------------------
 
 /// Whether this app says it knows the form.
@@ -804,7 +819,7 @@ pub(crate) struct WithBlocks<'a, T> {
     pub computer: Option<&'a str>,
 }
 
-/// The version of a flow that a start takes.
+/// One version of a flow. `available`: a start would take this one now.
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct NewVersion {
@@ -832,7 +847,8 @@ pub(crate) struct NewVersions {
 }
 
 impl NewVersions {
-    /// Both lists right, or both not there (`None`: a cell from before them).
+    /// Both lists right, each version named once and not in both, or both
+    /// not there (`None`: a cell from before them).
     /// With one fault the whole answer fails: an app must not take a version
     /// for one that is not withdrawn.
     pub(crate) fn read(flows: Option<Value>, gone: Option<Value>) -> CoreResult<Option<Self>> {
@@ -843,10 +859,10 @@ impl NewVersions {
         let list = |v: Option<Value>| v.filter(Value::is_array).ok_or_else(wrong);
         let flows: Vec<NewVersion> = serde_json::from_value(list(flows)?).map_err(|_| wrong())?;
         let withdrawn: Vec<Withdrawn> = serde_json::from_value(list(gone)?).map_err(|_| wrong())?;
-        let mut names = BTreeSet::new();
+        let mut seen: BTreeSet<_> = withdrawn.iter().map(|w| (&w.flow, &w.version)).collect();
         let ok = flows.iter().all(|f| {
             is_flow(&f.flow)
-                && names.insert(f.flow.as_str())
+                && seen.insert((&f.flow, &f.version))
                 && is_version(&f.version)
                 && is_form_version(&f.form_version)
                 && f.piece > 0
@@ -860,48 +876,37 @@ impl NewVersions {
         Ok(Some(Self { flows, withdrawn }))
     }
 
-    /// The list of today with these joined in. What an entry has stays; a
-    /// flow with only the new form has no `workflow_version`.
+    /// The list of today with an entry for each of these versions beside it.
+    /// Today's entries stay as they are; one of these has no
+    /// `workflow_version`, so nobody starts it the old way.
     pub(crate) fn join(self, today: &WorkflowCatalogResponse) -> CoreResult<Value> {
         let failed = |e: serde_json::Error| CoreError::Internal(e.to_string());
         let mut out = serde_json::to_value(today).map_err(failed)?;
-        let mut entries: BTreeMap<&str, WorkflowCatalogEntry> = today
-            .workflows
-            .iter()
-            .map(|w| (w.id.as_str(), w.clone()))
-            .collect();
-        let mut new = BTreeMap::new();
-        for f in &self.flows {
-            let reason = (!f.available).then(|| WORKFLOW_UNAVAILABLE_REASON.to_string());
-            if let Some(e) = entries.get_mut(f.flow.as_str()) {
-                (e.available, e.unavailable_reason) = (f.available, reason);
-            } else {
-                let e = WorkflowCatalogEntry {
-                    id: f.flow.clone(),
-                    title: f.title.clone(),
-                    workflow_version: None,
-                    tier: WorkflowTier::Full,
-                    delivers_changes: f.delivers_changes,
-                    roles: f.roles.clone(),
-                    available: f.available,
-                    unavailable_reason: reason,
-                };
-                entries.insert(&f.flow, e);
-            }
-            new.insert(f.flow.as_str(), f);
+        let mut listed = Vec::with_capacity(today.workflows.len() + self.flows.len());
+        for w in &today.workflows {
+            listed.push((w.id.clone(), serde_json::to_value(w).map_err(failed)?));
         }
-        let mut listed = Vec::with_capacity(entries.len());
-        for (id, e) in &entries {
-            let mut e = serde_json::to_value(e).map_err(failed)?;
-            if let Some(f) = new.get(id) {
-                e["flow"] = json!(f.flow);
-                e["version"] = json!(f.version);
-                e["form_version"] = json!(f.form_version);
-                e["piece"] = json!(f.piece);
-            }
-            listed.push(e);
+        for f in self.flows {
+            let entry = WorkflowCatalogEntry {
+                id: f.flow.clone(),
+                title: f.title,
+                workflow_version: None,
+                tier: WorkflowTier::Full,
+                delivers_changes: f.delivers_changes,
+                roles: f.roles,
+                available: f.available,
+                unavailable_reason: (!f.available).then(|| WORKFLOW_UNAVAILABLE_REASON.into()),
+            };
+            let mut entry = serde_json::to_value(entry).map_err(failed)?;
+            entry["flow"] = json!(f.flow);
+            entry["version"] = json!(f.version);
+            entry["form_version"] = json!(f.form_version);
+            entry["piece"] = json!(f.piece);
+            listed.push((f.flow, entry));
         }
-        out["workflows"] = listed.into();
+        // By flow: today's entry first, then the versions as the cell has them.
+        listed.sort_by(|a, b| a.0.cmp(&b.0));
+        out["workflows"] = listed.into_iter().map(|(_, entry)| entry).collect();
         out["withdrawn_versions"] = serde_json::to_value(&self.withdrawn).map_err(failed)?;
         Ok(out)
     }
@@ -936,6 +941,14 @@ pub(crate) fn split_active(body: Bytes) -> Result<(Bytes, Option<String>), &'sta
     rest.remove("blocks_v1");
     rest.remove("computer");
     Ok((Value::Object(rest).to_string().into(), computer))
+}
+
+/// An app asks for the open runs of the form too.
+#[derive(Clone, Copy)]
+pub(crate) struct NewList<'a> {
+    pub computer: &'a str,
+    /// Without the subscription only these are listed, not today's runs.
+    pub alone: bool,
 }
 
 /// One open run as a list names it.

@@ -10,14 +10,14 @@
   {
    "code": "invalid_state",
    "status": "400",
-   "when": "a field is missing or has another type; an id that is no id",
+   "when": "a field is missing or has another type; an id that is no id; the body is too large; a number is over 32 bit",
    "app": "a fault in the app"
   },
   {
    "code": "unknown_run",
    "status": "404",
-   "when": "no such run, or the run of another person, in every message",
-   "app": "tells the person; never starts a new run by itself"
+   "when": "no such run, the run of another person, or one of which nothing shows whose it is, in every message",
+   "app": "says that the server can't find this run, never that it is over, and that the work is still here; never starts a new run by itself"
   },
   {
    "code": "other_computer",
@@ -35,7 +35,7 @@
    "code": "ENTITLEMENT.TAMMA_AI_REQUIRED",
    "status": "403",
    "when": "start, report or copy: the subscription has ended",
-   "app": "keeps the answer, says so, and sends the same one when the person pays again, unless a late no took it back"
+   "app": "keeps the answer, says so, and sends the same one when the person pays again, unless a late no took it back or \"Stop it\" put `stopped` in its place, and not while the card of a late no waits for its answer"
   },
   {
    "code": "run_id_taken",
@@ -117,8 +117,14 @@
   },
   {
    "code": "(as today)",
-   "status": "401, 426, 429, 503",
-   "when": "signed out, app too old, too many calls, server or connection down",
+   "status": "403",
+   "when": "the sign-in isn't a desktop's",
+   "app": "a fault in the app; keeps the answer"
+  },
+  {
+   "code": "(as today)",
+   "status": "401, 408, 426, 429, 503",
+   "when": "signed out, the request too slow, app too old, too many calls, server or connection down",
    "app": "keeps the answer and sends the same one later; never changes the way"
   }
  ],
@@ -156,6 +162,28 @@
     "flow": "sample-flow",
     "version": "2.0.0",
     "number": 2,
+    "result": "filed",
+    "state": {
+     "filed": true,
+     "file_tries": 1
+    }
+   },
+   "expect": {
+    "status": 400,
+    "code": "invalid_state"
+   }
+  },
+  {
+   "name": "a number over 32 bit",
+   "piece": 1,
+   "message": "report",
+   "send": {
+    "computer": "7d1e4c90-52ab-4f6e-8a37-0c9b1f2d3e44",
+    "run_id": "3f0c8a52-1b7e-4a53-9f0e-2f6f5d0a7c11",
+    "flow": "sample-flow",
+    "version": "2.0.0",
+    "block": "file_issue",
+    "number": 2147483648,
     "result": "filed",
     "state": {
      "filed": true,
