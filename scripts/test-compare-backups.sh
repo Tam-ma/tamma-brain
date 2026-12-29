@@ -115,6 +115,7 @@ else:
         for line in sys.stdin.read().splitlines():
             with open(os.environ["CALLS"], "a") as f: f.write(json.dumps(line) + "\n")
             command, key = line.split(" ")
+            if os.environ.get("BAD") == "more" and command == "HLEN": print(1)
             if os.environ.get("BAD") == "redis": print("ERR madeup-id")
             elif command == "PTTL": print(-2 if how == "gone" and calls <= int(times) else keys.get(key, {"ttl": -1})["ttl"])
             elif command == "HLEN": print(0 if how == "empty" and calls <= int(times) else keys[key]["len"])
@@ -136,6 +137,7 @@ out="$(BAD=sql count)"
 out="$out$(BAD=redis count)"
 [[ "$out" == *"failed redis"*end ]] || fail "a Redis that fails: $out"
 if grep -q 'madeup' <<<"$out"; then fail "an error of a store is shown"; fi
+[[ "$(BAD="more" count)" == *"failed redis"*end ]] || fail "more answers than questions are taken"
 # A tool that fails without a word: the part must fail, or not have needed it.
 mkdir "$t/broken"
 for tool in sort uniq sed wc grep paste tr cat; do
@@ -145,6 +147,10 @@ for tool in sort uniq sed wc grep paste tr cat; do
   rm "$t/broken/$tool"
   [[ "$out" == *"failed redis"*end ]] || LC_ALL=C sort <(sed 1d <<<"$out") | cmp -s - "$t/got-counts" || fail "$tool fails, and the counts look complete"
 done
+# shellcheck disable=SC2016 # expanded there
+printf '#!/bin/sh\nread -r a; echo "1 $a"\n' > "$t/broken/uniq"; chmod +x "$t/broken/uniq"
+[[ "$(PATH="$t/broken:$t/bin:$PATH" "$root/deploy/hetzner/count-stores.sh" 2>&1)" == *"failed redis"*end ]] || fail "a list that is cut is taken"
+rm "$t/broken/uniq"
 # A store that changes: read again, and after too often given up. A read has a scan and two questions.
 for how in new gone empty; do
   out="$(MOVES="$how:4" count | sed 1d | LC_ALL=C sort)"

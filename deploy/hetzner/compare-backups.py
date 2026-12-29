@@ -60,7 +60,8 @@ UNCOVERED = {WAITS, PART, NONE, CLAIM_AGAINST, LOG_AGAINST, EARLY_CLAIM, REVOKED
 UNREAD, NEAR = "could not be read", "too close to a backup to tell"
 NO_CLAIM, NO_END = "no claim to check it by", "no record of its end"
 NO_OWNER, NEWER, RUN_THERE = "its owner is not known", "needs a newer cell", "its run is still there"
-UNKNOWN = {UNREAD, NEAR, NO_CLAIM, NO_END, NO_OWNER, NEWER, RUN_THERE}
+STRAY = "a new part of some run has no parent"
+UNKNOWN = {UNREAD, NEAR, NO_CLAIM, NO_END, NO_OWNER, NEWER, RUN_THERE, STRAY}
 
 
 class Unreadable(Exception):
@@ -323,6 +324,9 @@ class Cell:
             for i in run:
                 self.root[i.id] = root
         left = self.runs_left(set(runs))
+        # Nobody can say whose these are. Who deletes a run deletes all of it.
+        self.strays = any(i.parent and i.id not in self.instances and i.parent not in self.root and i.parent not in runs
+                          and i.parent not in self.later for i in self.later.values())
         for root, run in runs.items():
             if any(i.id not in self.later for i in run):
                 self.gone[root] = PART if root in left else self.run_class(root, run)
@@ -342,18 +346,10 @@ class Cell:
         self.other = sum(self.rows.values(), Counter())
 
     def runs_left(self, roots):
-        """Runs of the first backup of which the second has anything: an instance that was there,
-        or one that names one of them as a parent, however far up. Who deletes a run deletes all of it."""
-        left = set()
-        for i in self.later.values():
-            at, seen = i, set()
-            while at and at.id not in seen:
-                seen.add(at.id)
-                for name in (at.id, at.parent):
-                    if name in self.root or name in roots:
-                        left.add(self.root.get(name, name))
-                at = self.later.get(at.parent) or self.instances.get(at.parent)
-        return left
+        """Runs of the first backup of which the second has anything: an instance that was there, or a new
+        one below one that was. A chain of new ones ends at such a one, or at a parent that no backup has."""
+        names = {name for i in self.later.values() for name in (i.id, i.parent)}
+        return {self.root[name] for name in names & self.root.keys()} | names & roots
 
     def run_class(self, root, run):
         """A run of which nothing is left."""
@@ -378,7 +374,8 @@ class Cell:
                 found.append(self.claims_say(run, lambda at: LOGGED if at <= last else CLAIM_AGAINST) or LOGGED)
             else:
                 found.append(logged)
-        return best(found)
+        why = best(found)
+        return STRAY if self.strays and why in COVERED else why
 
     def claims_say(self, run, fits):
         """Whoever deletes an instance takes its claim, which sets the claim's time and makes a claim

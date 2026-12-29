@@ -239,7 +239,8 @@ live() {
   printf '%s\n' "$HETZNER_SSH_HOST_KEY" >"$s/known_hosts"
   unset HETZNER_SSH_PRIVATE_KEY HETZNER_SSH_HOST_KEY
   # The remote end has a limit of its own, so it also ends when the connection is gone.
-  if timeout -k 5 200 ssh -i "$s/id" -p "$port" -o BatchMode=yes -o StrictHostKeyChecking=yes -o ConnectTimeout=15 \
+  # --foreground: in the same process group, so what stops this step stops ssh too.
+  if timeout --foreground -k 5 200 ssh -i "$s/id" -p "$port" -o BatchMode=yes -o StrictHostKeyChecking=yes -o ConnectTimeout=15 \
     -o ServerAliveInterval=10 -o ServerAliveCountMax=3 -o UserKnownHostsFile="$s/known_hosts" \
     "$user@$HETZNER_HOST" "timeout -k 5 180 bash -s" <"$here/count-stores.sh" >"$work/live.part" 2>>"$work/log"; then
     mv "$work/live.part" "$work/live"

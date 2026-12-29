@@ -609,6 +609,19 @@ class Stories(Base):
             add(s, "to", instance("grandchild", 5, 6, parent="new-child-2"), instance("new-child-2", 5, 6, parent="lost-child"))
         self.check(deeper, runs=NOT)
 
+    def test_2_a_new_child_without_a_parent(self):
+        """Its parent came after the first backup and is gone too: it can be of any run that went."""
+        self.check(lambda s: add(s, "to", instance("grandchild", 5, 6, parent="unknown")), runs=COULD, rows=COULD, saas=YES)
+        orphan = instance("orphan", -5, -1, parent="long-ago")
+        self.check(lambda s: (add(s, "from", orphan), add(s, "to", orphan, instance("orphan2", 5, 6, parent="long-ago"))), runs=YES)
+
+    def test_2_a_new_child_of_a_parent_that_was_gone(self):
+        def change(s):
+            add(s, "from", instance("orphan", -40, -30, parent="long-ago"))
+            claims(s, "to", claim("orphan", 20))
+        self.check(change, runs=YES)
+        self.check(lambda s: (change(s), add(s, "to", instance("orphan2", 5, 6, parent="long-ago"))), runs=NOT)
+
     def test_2_an_erase_that_left_a_part(self):
         def change(s):
             child = instance("erased-child", -3, -1, seat="erased", parent="erased")
@@ -662,7 +675,8 @@ class Stories(Base):
             self.directive(broken, COULD)
         self.directive({"kind": "execute", "stageId": "s"}, COULD)
         # Too large for the cell's number type: it reads no deadline.
-        self.directive(directive(**ok, stepJson=call({"deadline_minutes": 2 ** 31})), NOT)
+        for n in (2 ** 31, -2 ** 31 - 1):
+            self.directive(directive(**ok, stepJson=call({"deadline_minutes": n})), NOT)
         self.directive(directive(**ok), COULD, StepWait="b|soon")
         self.directive(directive(**ok), COULD, AnsweredAt="soon")
         self.directive(directive(**ok), COULD, RequiresEngine="30")
@@ -744,6 +758,22 @@ class Stories(Base):
             claims(s, "to", claim("idle-child", -30))
         self.check(change, runs=NOT)
 
+    def test_5_no_table_of_claims(self):
+        for sides in (("from", "to"), ("to",)):
+            def change(s):
+                for side in sides:
+                    del s[side]["cells"]["desktop"][1][cb.CLAIMS]
+            self.check(change, runs=COULD)
+
+    def test_doubt_is_no_contradiction(self):
+        """The rule of age says no, and the log may explain it."""
+        def change(s):
+            add(s, "from", instance("asks", -40, -30, seat="late", what=AWAITS))
+            claims(s, "to", claim("asks", 23.8))
+            s["log"].append(entry(T1 - 3 * MIN, "late"))
+        self.check(change, runs=COULD)
+        self.check(change, lambda d: (d / "deletion-log.json").rename(d / "x"), runs=COULD)
+
     def test_5_the_claim_of_an_erased_run(self):
         for at, word in ((-2, NOT), (0, COULD), (23.4, YES), (23.7, NOT)):
             with self.subTest(at):
@@ -778,7 +808,7 @@ class Stories(Base):
                 with self.subTest(f"{kind}, {what}"):
                     def both(s):
                         change(s)
-                        s["from"]["keys"] |= owner(*seats)
+                        s["from"]["keys"] |= {key("seat:{madeup-t-shared/madeup-s-a}:links"): ("set", None, ["9"])} | owner(*seats)
                         s["to"]["keys"] |= {k: v for k, v in owner(*seats).items() if "madeup-s-b" in k}
                     self.check(both, keys=word)
 
@@ -875,7 +905,7 @@ class Edge(unittest.TestCase):
             (self.work / side / "enc/redis.rdb.gz.age").write_text("x")
         self.program("timeout", None)
         for name in ("wrangler", "age", "docker", "ssh"):
-            self.program(name, f"echo madeup-out 12345; echo madeup-err 12345 >&2; : > {self.dir}/started; sleep 60")
+            self.program(name, f"echo madeup-out 12345; echo madeup-err 12345 >&2; echo $$ >> {self.dir}/pids; : > {self.dir}/started; exec sleep 60")
         self.env = os.environ | {
             "PATH": f"{self.bin}:{os.environ['PATH']}", "RUNNER_TEMP": str(self.dir), "COMPARE_DIR": str(self.dir / "compare"),
             "FROM_DATE": "2026-01-01", "TO_DATE": "2026-01-02", "REPORT_KEY": "age1" + "q" * 58, "BUCKET": "b", "WRANGLER": "wrangler",
@@ -932,12 +962,37 @@ class Edge(unittest.TestCase):
         self.assertLessEqual(set(lines[:-1]), allowed, out)
         self.assertNotRegex(out, "madeup|12345|Traceback|line [0-9]|Killed|Terminated")
         self.assertEqual([f.name for f in self.dir.glob("step.*")], ["step.sh"], "a log is left")
+        end = time.monotonic() + 2
+        while left := [pid for pid in self.pids() if self.runs(pid)]:
+            self.assertLess(time.monotonic(), end, f"{len(left)} still at work")
+            time.sleep(0.05)
+
+    def pids(self):
+        path = self.dir / "pids"
+        return [int(line) for line in path.read_text().split()] if path.exists() else []
+
+    @staticmethod
+    def runs(pid):
+        try:
+            os.kill(pid, 0)
+            return True
+        except ProcessLookupError:
+            return False
 
     def test_6_a_signal(self):
         for step in ("download", "read", "live", "clean"):
             for how in ("INT", "TERM", "INT to all", "TERM to all"):
                 with self.subTest(f"{step} {how}"):
                     self.quiet(self.stop(step, how), "::error::The step was stopped.")
+
+    def test_6_it_ends_after_the_command(self):
+        """What a stopped command still does is over when the step ends."""
+        script = self.dir / "slow"
+        script.write_text(f"trap 'sleep 1; : > {self.dir}/late; exit' TERM; : > {self.dir}/started; while :; do sleep 0.1; done")
+        for how in ("INT", "TERM"):
+            with self.subTest(how):
+                self.quiet(self.stop(None, how, f"exec deploy/hetzner/quietly.sh 1 bash {script}"), "::error::The step was stopped.")
+                (self.dir / "late").unlink()
 
     def test_6_a_signal_while_the_report_is_made(self):
         """The real program, waiting for a file: its traceback shows paths and lines."""
@@ -960,9 +1015,9 @@ class Edge(unittest.TestCase):
     def test_6_the_time_limit(self):
         for step in ("download", "read", "live", "clean"):
             with self.subTest(step):
-                command, n = re.subn(r"quietly\.sh [0-9]+ ", "quietly.sh 0.01 ", self.steps()[step])
+                command, n = re.subn(r"quietly\.sh [0-9]+ ", "quietly.sh 0.03 ", self.steps()[step])
                 self.assertEqual(n, 1, "no time limit")
-                self.quiet(self.stop(step, None, command), "::error::The step took too long.")
+                self.quiet(self.stop(step, None, command, lambda: True), "::error::The step took too long.")
 
     def test_6_a_step_that_fails_or_not(self):
         quietly = "deploy/hetzner/quietly.sh 1 "
@@ -995,8 +1050,13 @@ class Edge(unittest.TestCase):
 
 def timeout(args):
     """timeout -k <seconds> <time> <command...> for a Mac: its own group, TERM, then KILL."""
+    group = args[0] != "--foreground"
+    args = args if group else args[1:]
     unit = {"m": 60}.get(args[2][-1], 1)
-    p = subprocess.Popen(args[3:], start_new_session=True)
+    if group:
+        os.setpgid(0, 0)  # as the real one: a signal to the group it came from passes it by
+    p = subprocess.Popen(args[3:])
+    kill = (lambda sig: os.killpg(0, sig)) if group else p.send_signal
     stopped = []
     for s in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
         signal.signal(s, lambda *_: stopped.append(1))
@@ -1005,12 +1065,13 @@ def timeout(args):
         time.sleep(0.02)
     if p.poll() is not None:
         return p.returncode
-    os.killpg(p.pid, signal.SIGTERM)
+    code = 143 if stopped else 124
+    kill(signal.SIGTERM)
     try:
         p.wait(float(args[1]))
     except subprocess.TimeoutExpired:
-        os.killpg(p.pid, signal.SIGKILL)
-    return 143 if stopped else 124
+        kill(signal.SIGKILL)
+    return code
 
 
 if __name__ == "__main__":
