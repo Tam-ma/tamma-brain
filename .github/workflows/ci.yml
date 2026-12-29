@@ -216,9 +216,34 @@ jobs:
         run: scripts/test-run-one-test.sh
       - name: Paused-run count before the cells are recreated
         run: scripts/test-paused-runs.sh --postgres
-      - name: Clean rolling cell stop (stub and runner Docker Compose)
+      - name: Stuck-run check after new cells are healthy
+        run: scripts/test-stuck-runs.sh --postgres
+      - name: Unexpected unfinished runs check (non-brain & disabled-brain)
+        run: scripts/test-unexpected-runs.sh --postgres
+      - name: Backup keys and move backups
+        run: |
+          sudo apt-get update -qq >/dev/null && sudo apt-get install -y -qq age >/dev/null
+          scripts/test-move-backups.sh --postgres
+          scripts/test-backup-keys.sh
+
+  cell-roller:
+    name: Clean rolling cell stop (${{ matrix.compose }} Docker Compose)
+    # Its own job: it waits for real time limits, once with each Compose, side by side.
+    # Pinned to ubuntu-24.04 for GNU timeout (ubuntu-26.04 ships uutils timeout).
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        # v2.29.2: the config hash from before 2.29.3.
+        compose: [runner, v2.29.2]
+    steps:
+      - uses: actions/checkout@v4
+      - name: Stub and the runner's Docker Compose
+        if: matrix.compose == 'runner'
         run: scripts/test-roll-cells.sh --docker
-      - name: Clean rolling cell stop (pinned Docker Compose v2.29.2, pre-2.29.3 hash)
+      - name: Stub and pinned Docker Compose v2.29.2
+        if: matrix.compose == 'v2.29.2'
         run: |
           set -euo pipefail
           dir="$RUNNER_TEMP/compose-2.29.2"
@@ -230,15 +255,6 @@ jobs:
           ver="$(DOCKER_CONFIG="$dir" docker compose version --short)"
           test "$ver" = "2.29.2" || { echo "::error::Expected Compose 2.29.2, got $ver"; exit 1; }
           DOCKER_CONFIG="$dir" scripts/test-roll-cells.sh --docker
-      - name: Stuck-run check after new cells are healthy
-        run: scripts/test-stuck-runs.sh --postgres
-      - name: Unexpected unfinished runs check (non-brain & disabled-brain)
-        run: scripts/test-unexpected-runs.sh --postgres
-      - name: Backup keys and move backups
-        run: |
-          sudo apt-get update -qq >/dev/null && sudo apt-get install -y -qq age >/dev/null
-          scripts/test-move-backups.sh --postgres
-          scripts/test-backup-keys.sh
 
   pool-move-script:
     name: Whole-pool cell move script
