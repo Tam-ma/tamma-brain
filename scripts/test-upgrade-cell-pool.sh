@@ -207,6 +207,12 @@ case "${1:-}" in
       if [[ "$*" == *"label=com.docker.compose.service=${c%%=*}"* ]]; then echo "cid-${c%%=*}"; fi
     done ;;
   inspect)
+    if [[ "$*" == *".Config.Env"* ]]; then
+      if [ "${PINS_ENV_BAD:-0}" = "1" ]; then exit 1; fi
+      printf 'ASPNETCORE_URLS=http://0.0.0.0:8080\n'
+      if [ -n "${PINS_ENV_CHANNEL:-}" ]; then printf 'TAMMA_BRAIN_FLOWS_CHANNEL=%s\n' "$PINS_ENV_CHANNEL"; fi
+      exit 0
+    fi
     for c in ${PINS_CELLS:-}; do
       if [ "${!#}" = "cid-${c%%=*}" ]; then echo "${c#*=}"; exit 0; fi
     done; exit 1 ;;
@@ -215,7 +221,7 @@ case "${1:-}" in
       if [[ "${!#}" == *":${i%%=*}" ]]; then echo "${i#*=}"; exit 0; fi
     done; exit 1 ;;
   exec)
-    if [ "${PINS_HEALTH_BAD:-0}" = "1" ]; then exit 1; fi
+    if [ "${PINS_HEALTH_BAD:-0}" = "1" ] || [[ " ${PINS_DOWN:-} " == *" ${2#cid-} "* ]]; then exit 1; fi
     if [ "${PINS_HEALTH_NO_FLOWS:-0}" = "1" ]; then printf '{"ready":true}\n'; exit 0; fi
     printf '{"ready":true,"flows":{"channel":"%s","seq":1,"checked_at":"2026-01-01T00:00:00Z","last_failure":null}}\n' "${PINS_FLOW_CHANNEL:-production}" ;;
   *) exit 1 ;;
@@ -4703,6 +4709,17 @@ fi
 rm -f "$stub/b1/state/pin-desktop.env"
 run_pins_b1 0 "first installation (no cells)" "staging" PINS_CELLS="" PINS_IMAGES="" PINS_VOLUMES="" >/dev/null
 run_pins_b1 3 "unreadable health" "production" PINS_CELLS="$b1_cells" PINS_IMAGES="$b1_imgs" PINS_HEALTH_BAD=1 >/dev/null
+run_pins_b1 3 "unreadable health and container" "production" PINS_CELLS="$b1_cells" PINS_IMAGES="$b1_imgs" PINS_HEALTH_BAD=1 PINS_ENV_BAD=1 PINS_ENV_CHANNEL=production >/dev/null
+# A cell that is down counts with the channel of its container, so a deploy can repair it.
+out_b1_down="$(run_pins_b1 0 "one cell down" "production" PINS_CELLS="$b1_cells" PINS_IMAGES="$b1_imgs" PINS_DOWN="desktop-cell-1" PINS_ENV_CHANNEL=production)"
+if ! grep -q "Cell desktop-cell-1 does not answer; its container is set to flow channel production" <<<"$out_b1_down" || grep -q "Cell saas-cell-1" <<<"$out_b1_down" || grep -q "ASPNETCORE" <<<"$out_b1_down"; then
+  fail "B1 (one cell down): must name only that cell and print no other setting: $out_b1_down"
+fi
+run_pins_b1 0 "every cell down" "production" PINS_CELLS="$b1_cells" PINS_IMAGES="$b1_imgs" PINS_HEALTH_BAD=1 PINS_ENV_CHANNEL=production >/dev/null
+run_pins_b1 3 "cell down, changed channel" "staging" PINS_CELLS="$b1_cells" PINS_IMAGES="$b1_imgs" PINS_HEALTH_BAD=1 PINS_ENV_CHANNEL=production >/dev/null
+run_pins_b1 3 "cell down on another channel than the others" "production" PINS_CELLS="desktop-cell-1=sha256:c desktop-cell-2=sha256:c saas-cell-1=sha256:c" PINS_IMAGES="$b1_imgs" PINS_DOWN="desktop-cell-1" PINS_ENV_CHANNEL=staging >/dev/null
+run_pins_b1 3 "cell down, another image" "production" PINS_CELLS="desktop-cell-1=sha256:other saas-cell-1=sha256:c" PINS_IMAGES="$b1_imgs" PINS_DOWN="desktop-cell-1" PINS_ENV_CHANNEL=production >/dev/null
+run_pins_b1 3 "an answer without a channel, whatever the container says" "production" PINS_CELLS="$b1_cells" PINS_IMAGES="$b1_imgs" PINS_HEALTH_NO_FLOWS=1 PINS_ENV_CHANNEL=production >/dev/null
 run_pins_b1 3 "missing flows.channel" "production" PINS_CELLS="$b1_cells" PINS_IMAGES="$b1_imgs" PINS_HEALTH_NO_FLOWS=1 >/dev/null
 
 if [ "$failures" -gt 0 ]; then echo "test-upgrade-cell-pool.sh: $failures failure(s)" >&2; exit 1; fi
