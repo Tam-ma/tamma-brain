@@ -1680,6 +1680,8 @@ print(f"newly startable flows ({pool}, engine {cur_e}->{tgt_e}, channel={ch}, se
   if [ -z "$FLOW_SNAPSHOT_JSON" ]; then
     fail_preflight "flow_manifest_mismatch" "Pre-move loaded flow snapshot is empty for ${POOL}; refusing before closing."
   fi
+  # The list may have become newer since the cells' health was read.
+  raise_flow_seq "$(sed -nE 's/.*"seq": ([0-9]+).*/\1/p' <<<"$FLOW_SNAPSHOT_JSON")" || fail_stop "write_move_file" "Could not write the pool move file on disk."
 }
 
 tag_of_image() {

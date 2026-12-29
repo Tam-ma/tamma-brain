@@ -4500,6 +4500,15 @@ print(json.dumps({"schema":"tamma.signed-flow-index.v1","payload":base64.urlsafe
   if [ "$rc" -eq 0 ] || ! grep -q "needed: 6); not opening" <<<"$out_f21" || ! f_closed; then
     fail "F21 (list seen by the check of unfinished runs): expected the pool to stay closed! rc=$rc out=$out_f21"
   fi
+  # F21b: and so does a newer list that reached the store and the cells right before the lists were compared.
+  f_reset
+  f_man6="$(printf '{"manifest_version":1,"flow_store":{"channel":"production","seq":6},"flows":[{"flow_id":"hold-notes","version":"1.0.0","pools":["desktop","saas"],"sha256":"%s"}]}' "$(printf 'a%.0s' {1..64})")"
+  rc=0; out_f21b="$(run_u op-f21b reset_empty TARGET_IMAGE="$F_NEW" STUB_FLOW_INDEX_JSON="$f_idx6" STUB_MANIFEST_JSON="$f_man6" STUB_OPEN_RUNS=some STUB_OPEN_RUNS_LATE=1 \
+    STUB_POST_INDEX_FAIL=1 GO_BACK_LIST_WAIT=5 2>&1)" || rc=$?
+  if [ "$rc" -eq 0 ] || ! grep -q "failed (open_runs)" <<<"$out_f21b" || ! grep -q "needed: 6); not opening" <<<"$out_f21b" || ! f_closed; then
+    fail "F21b (list seen by the comparison before closing): expected the pool to stay closed! rc=$rc out=$out_f21b"
+  fi
+  f_reset
   # F22: a store that answers with an older list than one seen before does not open the pool.
   rc=0; out_f22="$(run_u op-f22 upgrade TARGET_IMAGE="$F_NEW" 2>&1)" || rc=$?
   if [ "$rc" -eq 0 ] || ! grep -q "post_move_flows_behind" <<<"$out_f22" || ! grep -q "list 6 was seen before" <<<"$out_f22" || ! f_closed; then
