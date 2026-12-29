@@ -216,6 +216,8 @@ struct Inner {
     /// When set, `/workflows/catalog` answers `(status, text)` as written,
     /// before `catalog_reply`.
     catalog_text: Mutex<Option<(u16, String)>>,
+    /// Every start as it came, before the typed decode.
+    start_bodies: Mutex<Vec<Value>>,
     /// Per tenant, before `catalog_reply`.
     catalog_by_tenant: Mutex<HashMap<String, (u16, Value)>>,
 }
@@ -330,6 +332,7 @@ impl MockCell {
             engine_25: std::sync::atomic::AtomicBool::new(false),
             catalog_reply: Mutex::new(None),
             catalog_text: Mutex::new(None),
+            start_bodies: Mutex::new(Vec::new()),
             catalog_by_tenant: Mutex::new(HashMap::new()),
         });
         let app = Router::new()
@@ -633,6 +636,11 @@ impl MockCell {
         m.values().filter(|i| owned_by(&m, i, tenant, seat)).count()
     }
 
+    /// Every start's body as the gateway wrote it.
+    pub fn start_bodies(&self) -> Vec<Value> {
+        self.inner.start_bodies.lock().expect("lock").clone()
+    }
+
     /// Hits on `path`.
     pub fn hits_on(&self, path: &str) -> Vec<Hit> {
         self.hits().into_iter().filter(|h| h.path == path).collect()
@@ -767,6 +775,10 @@ async fn verify(State(inner): State<Arc<Inner>>, req: Request, next: Next) -> Re
     };
     if !inner.key.verify(&signed, ts, &h(HEADER_SIG), now, 30_000) {
         return reject(&inner, StatusCode::UNAUTHORIZED);
+    }
+    if parts.uri.path() == PATH_START {
+        let raw = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
+        inner.start_bodies.lock().expect("lock").push(raw);
     }
     parts.extensions.insert(VerifiedTenant(tenant));
     let resp = next

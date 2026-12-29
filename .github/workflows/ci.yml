@@ -198,6 +198,8 @@ jobs:
       - uses: actions/checkout@v4
       - name: Mapping, what each pool gets, and the only way out
         run: scripts/test-flow-store-env.sh --network
+      - name: Public images pinned by digest
+        run: scripts/test-image-pins.sh
       - name: Relay key rotation, failed at every step
         run: scripts/test-flow-relay-keys.sh
       - name: Elsa cell health check after a deploy
@@ -496,9 +498,10 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
+        # stores: the first deploy with this compose file, on the engine that is live, also there and back.
         # studio: a real Studio through moves that go back; again: a pool without running cells.
-        # Both check their own cases and have no section or refusal in the summary below.
-        part: [part1, part2, part3, studio, again]
+        # These three check their own cases and have no section or refusal in the summary below.
+        part: [part1, part2, part3, stores, studio, again]
     env:
       # Single place to pin the release/engine-29 commit for the rehearsal.
       ELSA_NEXT_REF: "a9aad36f6abba0a01efd943c667fa50d15798d24"

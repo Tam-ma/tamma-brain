@@ -4,7 +4,6 @@
   "description": "Start a run of a **server-side** playbook. Only `workflow_id` selects the workflow; user-authored workflow definitions are not accepted (unknown fields are rejected).",
   "type": "object",
   "required": [
-    "issue",
     "workflow_id"
   ],
   "properties": {
@@ -36,7 +35,17 @@
       }
     },
     "issue": {
-      "$ref": "#/definitions/IssueContext"
+      "description": "Left out, or without a title, only where the catalog says [`WorkflowCatalogResponse::start_without_text`].",
+      "default": {
+        "labels": [],
+        "summary": "",
+        "title": ""
+      },
+      "allOf": [
+        {
+          "$ref": "#/definitions/StartIssue"
+        }
+      ]
     },
     "measured_failure": {
       "description": "Tamma engine 22: a start of `desktop-debug` from a `needs_debug` wait may carry the wait's measured failure. Passed to the cell within [`crate::MeasuredFailure::is_valid`]; the cell decides the rest (`400 unexpected_measured_failure`, `400 no_measured_failure`).",
@@ -73,39 +82,6 @@
   },
   "additionalProperties": false,
   "definitions": {
-    "IssueContext": {
-      "description": "Compact, client-supplied description of the work item.",
-      "type": "object",
-      "required": [
-        "title"
-      ],
-      "properties": {
-        "assumptions": {
-          "description": "Tamma engine 20: what Tamma chose where nobody stated a preference, as the client sent it, whatever its shape: the cell normalises it (#862) and never refuses over it, so the gateway passes it on as raw JSON and refuses nothing over it. Only its size is capped ([`limits::MAX_CLIENT_ASSUMPTIONS_BYTES`]). Left out when absent."
-        },
-        "labels": {
-          "default": [],
-          "type": "array",
-          "items": {
-            "type": "string"
-          }
-        },
-        "language": {
-          "description": "Primary language of the repository, e.g. `rust`, `typescript`.",
-          "type": [
-            "string",
-            "null"
-          ]
-        },
-        "summary": {
-          "default": "",
-          "type": "string"
-        },
-        "title": {
-          "type": "string"
-        }
-      }
-    },
     "MeasuredFailure": {
       "description": "The measured failure behind a `needs_debug` wait, and what a start of `desktop-debug` may carry. Never made from a refusal.",
       "type": "object",
@@ -193,6 +169,40 @@
         "issue",
         "connector"
       ]
+    },
+    "StartIssue": {
+      "description": "The [`IssueContext`] of a start: its title may be missing. Whether a start without one is accepted is the pool's to say, and the cell's.",
+      "type": "object",
+      "properties": {
+        "assumptions": {
+          "description": "What the client chose where nobody stated a preference. Passed to the cell as sent, whatever its shape; only its size is capped ([`limits::MAX_CLIENT_ASSUMPTIONS_BYTES`]).",
+          "default": null
+        },
+        "labels": {
+          "default": [],
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "language": {
+          "description": "Primary language of the repository, e.g. `rust`, `typescript`.",
+          "default": null,
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "summary": {
+          "default": "",
+          "type": "string"
+        },
+        "title": {
+          "description": "Left out only where the catalog says [`WorkflowCatalogResponse::start_without_text`].",
+          "default": "",
+          "type": "string"
+        }
+      }
     }
   }
 }

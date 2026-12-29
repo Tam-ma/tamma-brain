@@ -29,6 +29,9 @@
 #   stops before any cell of the pool is touched if one would get another image
 #   or that can't be told. Only a pool move (upgrade-cell-pool.sh) changes the
 #   engine, and only while no run is open.
+# - When a pool's database started after its cells (the deploy has just replaced it), those cells
+#   end some seconds later and Docker starts them again. Waits for that before it looks at the
+#   pool, at most a minute, and then goes on by the rules above.
 # - Enforces one overall deadline (CELL_ROLL_BUDGET, default 900s) limiting
 #   waiting for health so post-rollout checks always fit inside the job limit.
 #
@@ -255,6 +258,38 @@ check_cell_healthy() {
   is_healthy_state "$st" "$hl"
 }
 
+# Sets STARTED_AT to a service's start time, to the second; empty if it has no container or Docker
+# doesn't say (the checks of the pool report that).
+started_at() {
+  STARTED_AT=""
+  if cell_cid "$1" && [ -n "$CELL_CID" ] && cell_state "$CELL_CID" && [ -n "$CELL_STATE" ]; then
+    STARTED_AT="${CELL_STATE##* }"
+    STARTED_AT="${STARTED_AT:0:19}"
+  fi
+}
+
+# Returns when every cell of the pool that has a container started after the pool's database, or
+# after 30 looks: a cell may also go on without a new start.
+wait_after_new_database() {
+  local pool="$1" db_started cell older look
+  shift
+  started_at "elsa-${pool}-db"
+  db_started="$STARTED_AT"
+  [ -n "$db_started" ] || return 0
+  for ((look = 0; look <= 30; look++)); do
+    older=""
+    for cell in "$@"; do
+      started_at "$cell"
+      if [ -n "$STARTED_AT" ] && [[ "$STARTED_AT" < "$db_started" ]]; then older="$cell"; break; fi
+    done
+    [ -n "$older" ] || return 0
+    [ "$look" -lt 30 ] || break
+    [ "$look" -gt 0 ] || echo "pool $pool: its database started after $older; waiting for the cells to start again"
+    sleep 2
+  done
+  echo "pool $pool: $older did not start again; going on"
+}
+
 stop_event_format='{{.Action}} {{index .Actor.Attributes "exitCode"}} {{index .Actor.Attributes "signal"}}'
 events_file=""
 events_pid=""
@@ -403,6 +438,8 @@ for pool in "${pools[@]}"; do
       pool_cells+=("${entry%%=*}")
     fi
   done
+
+  wait_after_new_database "$pool" "${pool_cells[@]}"
 
   # Inspect EVERY cell in the pool before touching any of them. A Docker error
   # stops immediately instead of misclassifying a cell as down.

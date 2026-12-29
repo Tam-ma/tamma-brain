@@ -37,12 +37,13 @@ use tamma_brain_protocol::{
     limits::{MAX_BODY_BYTES, MAX_WORKFLOW_DEPTH},
     CancelRunRequest, ChildRunState, ChildState, ContinueRunOutcome, ContinueRunRequest,
     ContinueRunResponse, Decision, EraseSeatRequest, EraseSeatResponse, EvaluateRequest,
-    IssueContext, NextStepRequest, NextStepResponse, OrcDecideRequest, RegisterDeviceRequest,
-    RespondRequest, RevokeDeviceRequest, RevokeDeviceResponse, RunEventsRequest, RunEventsResponse,
-    StartRunRequest, WorkflowCatalogEntry, WorkflowCatalogResponse, WorkflowTier,
-    CLIENT_CAPABILITIES_HEADER, DPOP_AUTHORIZER_HEADER, DPOP_HEADER, LITE_CONTINUE_PATH,
-    LITE_REGISTER_DEVICE_PATH, LITE_START_PATH, LITE_WORKFLOW_CATALOG_PATH, PROTOCOL_VERSION,
-    PROTOCOL_VERSION_HEADER, PROTOCOL_VERSION_V2, PROTOCOL_VERSION_V3,
+    IssueContext, NextStepRequest, NextStepResponse, ObjectOnly, OrcDecideRequest,
+    RegisterDeviceRequest, RespondRequest, RevokeDeviceRequest, RevokeDeviceResponse,
+    RunEventsRequest, RunEventsResponse, StartRunRequest, WorkflowCatalogEntry,
+    WorkflowCatalogResponse, WorkflowTier, CLIENT_CAPABILITIES_HEADER, DPOP_AUTHORIZER_HEADER,
+    DPOP_HEADER, LITE_CONTINUE_PATH, LITE_REGISTER_DEVICE_PATH, LITE_START_PATH,
+    LITE_WORKFLOW_CATALOG_PATH, PROTOCOL_VERSION, PROTOCOL_VERSION_HEADER, PROTOCOL_VERSION_V2,
+    PROTOCOL_VERSION_V3,
 };
 
 use crate::{
@@ -953,9 +954,10 @@ impl<S: SeatStorage> SeatService<S> {
     fn start_run(&self, packs: &LitePacks, req: &LiteRequest, now: u64) -> Res {
         let ctx = self.authed(req, now)?;
         let seat = ctx.seat_key();
-        let mut body: StartRunRequest = parse(&req.body)?;
+        let ObjectOnly(mut body): ObjectOnly<StartRunRequest> = parse(&req.body)?;
         // Before any replay, limit or count.
         negotiate(req, &mut body)?;
+        tamma_brain_core::engine::require_title(&body.issue)?;
         let fp = sha256(&[&encode(&body)?]);
         let idem = match &body.client_request_id {
             Some(cid) => {
@@ -1124,6 +1126,7 @@ impl<S: SeatStorage> SeatService<S> {
             .into(),
             pack_version: (pinned.len() == 1).then(|| pinned.pop_first()).flatten(),
             workflows,
+            start_without_text: false,
         };
         let out = encode(&resp)?;
         let etag = format!("\"{}\"", hex::encode(sha256(&[&out])));
