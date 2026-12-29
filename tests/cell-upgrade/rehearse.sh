@@ -59,8 +59,9 @@ LAST_SECTION="init"
 REHEARSAL_PART="${REHEARSAL_PART:-all}"
 case "$REHEARSAL_PART" in
   all|part1|part2|part3) ;;
+  by_hand) ;;  # like studio: a machine of its own
   studio) STUDIO_IMAGE="ghcr.io/tam-ma/tamma-studio:main" ;;  # not in "all": it has a machine of its own
-  *) echo "::error::Invalid REHEARSAL_PART='${REHEARSAL_PART}' (expected all, part1, part2, part3, or studio)" >&2; exit 2 ;;
+  *) echo "::error::Invalid REHEARSAL_PART='${REHEARSAL_PART}' (expected all, part1, part2, part3, studio, or by_hand)" >&2; exit 2 ;;
 esac
 REHEARSAL_SUMMARY_DIR="${REHEARSAL_SUMMARY_DIR:-}"
 if [ -n "$REHEARSAL_SUMMARY_DIR" ]; then
@@ -592,7 +593,7 @@ echo ">>> [proof] Elsa.KeyValuePairs columns=${kv_cols} flow_index_row=${kv_has}
 [ "$kv_has" = "yes" ] || { echo "::error::flow index row missing in Elsa.KeyValuePairs" >&2; exit 1; }
 section_done "1. booted on main compose, applied new compose: all 4 container IDs unchanged, switch unset"
 
-if [ "$REHEARSAL_PART" != "studio" ]; then
+if [ "$REHEARSAL_PART" != "studio" ] && [ "$REHEARSAL_PART" != "by_hand" ]; then
 # 2. Seed Desktop runs (step, question, an interrupted resume, fan-out issue cycle,
 #    nested sub-flow, read-notes, cancel parent/wide, time-limit parity, plus restore set) & SaaS live probe.
 python3 tests/cell-upgrade/driver.py seed       "$GATEWAY_URL" "$KEY_DIR" "$RUNS_JSON"
@@ -1126,6 +1127,8 @@ extract_timing() {
 }
 total_of() { sed -nE 's/^>>> \[[^]]+\] pool closed duration \([^)]+\): ([0-9]+)s .*/\1/p' <<<"$1"; }
 
+open_run_ids() { run_rehearsal_psql elsa-desktop-db -t -A -c "SELECT \"Id\" FROM \"Elsa\".\"WorkflowInstances\" WHERE \"Status\" IS DISTINCT FROM 'Finished' ORDER BY 1;"; }
+
 # Publish one of the prepared flow lists and wait until both pools have loaded it.
 publish_flow_list() {
   local seq="$1"
@@ -1225,6 +1228,112 @@ studio_move "rehearsal-studio-off"
 [ "$(studio_state)" = "$studio_before" ] || studio_fail "was off, and did not stay as it was"
 echo ">>> [studio] off before: stays off"
 section_done "S. a real Studio through three moves that went back: runs again, started by the printed command, stays off"
+exit 0  # the refusal summary below is for the other parts
+fi
+
+if [ "$REHEARSAL_PART" = "by_hand" ]; then
+# H. The guide's section "If GitHub fails in the middle of a move": its steps are read out of the guide (by_hand.py) and
+#    run on a pool whose move was killed. What is different from a server: the folders, the gateway's port, the project
+#    and the two extra Compose files; ssh and scp are the stand-ins from above, so no real connection is part of this.
+publish_flow_list 6
+python3 tests/cell-upgrade/driver.py start-waiting "$GATEWAY_URL" "$KEY_DIR"
+[ -n "$(open_run_ids)" ] || { echo "::error::no open run to look after" >&2; exit 1; }
+echo "TAMMA_BRAIN_IMAGE=ubuntu:24.04" >> "${WORK_DIR}/.env"  # what tests/cell-upgrade/compose.yml runs the gateway on
+checkout="${WORK_DIR}/checkout"
+mkdir -p "$checkout"; cp -R deploy "$checkout/"
+cp "${MOVE_SCRIPTS_DIR}/paused-runs.sh" "$checkout/deploy/hetzner/"  # it knows the engines of the images built here
+token_file="$(mktemp)"; before="${WORK_DIR}/by-hand.before"; now="${WORK_DIR}/by-hand.now"
+
+by_hand() {
+  env SSH_BIN="${BIN_DIR}/ssh" SCP_BIN="${BIN_DIR}/scp" REMOTE_DEPLOY_DIR="$WORK_DIR" TAMMA_DEPLOY_DIR="$WORK_DIR" \
+    TAMMA_STATE_DIR="$STATE_DIR" TAMMA_ELSA_IMAGE_REPO="$IMAGE_REPO" SKIP_DOCKER_PULL=1 GATEWAY_URL="$GATEWAY_URL" \
+    COMPOSE_PROJECT="$PROJ" EXTRA_COMPOSE_FILES="$EXTRA_FILES" STUCK_RUNS_SCRIPT="${WORK_DIR}/stuck-runs.sh" MIN_FREE_MIB=1 WAIT_TIMEOUT=180 \
+    python3 -B tests/cell-upgrade/by_hand.py --computer-dir "$checkout" --token-file "$token_file" \
+      --set pool=desktop --set "gateway address=${GATEWAY_URL}" --set "key file=${SSH_DIR}/id" \
+      --set "known hosts file=${SSH_DIR}/known_hosts" --set "user and server=rehearsal@local" --set port=22 \
+      --replace "/opt/tamma-brain/deploy=${WORK_DIR}" --replace "/opt/tamma-brain/upgrade-state=${STATE_DIR}" \
+      --replace "http://127.0.0.1:8080=${GATEWAY_URL}" \
+      --replace "docker compose -f docker-compose.cells.yml=docker compose -p ${PROJ} -f docker-compose.cells.yml -f ${EXTRA_FILES/:/ -f }" \
+      "$@"
+}
+# What must be as before: the open runs, the database, the gateway's cells, the settings, and the list of both cells. The
+# usual admin token reads the gateway's cells here, so it has to work, too. The lines of .env can have another order.
+pool_as_it_is() {
+  snapshot_pool_state desktop "$1" stored
+  if [ "$2" = "same_containers" ]; then sed -i '/^\.env /d' "$1"; else sed -i '1,/^=== GATEWAY ===$/d' "$1"; fi
+  { echo "=== OPEN RUNS, FLOWS, SETTINGS ==="; open_run_ids
+    for c in desktop-cell-1 desktop-cell-2; do
+      dc exec -T "$c" curl --http2-prior-knowledge -sS --max-time 5 http://localhost:8080/internal/brain/v1/health </dev/null \
+        | python3 -c 'import json,sys; f=json.load(sys.stdin)["flows"]; print(f["channel"], f["seq"])'
+    done
+    LC_ALL=C sort "${WORK_DIR}/.env" | sha256sum; cat "${WORK_DIR}/pool-desktop.env" 2>/dev/null || true; } >> "$1"
+}
+assert_by_hand_done() {
+  local what="$1" how="$2" c code
+  pool_as_it_is "$now" "$how"
+  diff -u "$before" "$now" >&2 || { echo "::error::${what}: not as it was before the move" >&2; exit 1; }
+  assert_claim_locks_only_rose "$what" "${before}.locks" "${now}.locks"
+  [ "$REFUSAL_FAILURES" -eq 0 ] || exit 1
+  for c in desktop-cell-1 desktop-cell-2; do
+    [ "$(docker inspect --format '{{.Image}} {{.State.Health.Status}}' "$(dc ps -q "$c")")" = "${old_img_id} healthy" ] \
+      || { echo "::error::${what}: ${c} is not healthy on the old image" >&2; exit 1; }
+  done
+  [ ! -e "${STATE_DIR}/move-desktop.env" ] || { echo "::error::${what}: the move file is still there" >&2; exit 1; }
+  flock -n "${STATE_DIR}/deploy.lock" true || { echo "::error::${what}: the lock is still held" >&2; exit 1; }
+  code="$(printf 'header = "Authorization: Bearer %s"\n' "$(cat "$token_file")" | curl -sS -o /dev/null -w '%{http_code}' -K - "${GATEWAY_URL}/v1/admin/cells")"
+  [ "$code" = "401" ] || { echo "::error::${what}: the gateway answers ${code} to the emergency token" >&2; exit 1; }
+  if grep -rqF -f "$token_file" "$WORK_DIR"; then echo "::error::${what}: the emergency token is in a file" >&2; exit 1; fi
+  python3 tests/cell-upgrade/driver.py check-pool-open "$GATEWAY_URL" "$KEY_DIR"
+  python3 tests/cell-upgrade/driver.py check-saas "$GATEWAY_URL" "$KEY_DIR" "$RUNS_JSON"
+}
+move_file="${STATE_DIR}/move-desktop.env"
+kept="${WORK_DIR}/move-file.kept"
+
+pool_as_it_is "$before" same_containers
+kill_pg_at "after_stop" "rehearsal-by-hand-closed" upgrade "$NEW_TAG"
+#    The same move file, but saying that reopening had begun: the steps stop where they first look, and change nothing.
+#    Going on all the same stops, too, before the gateway is touched.
+cp "$move_file" "$kept"
+sed -i 's/^PHASE=.*/PHASE=reopening/' "$move_file"
+snapshot_pool_state desktop "${WORK_DIR}/reopening.before"
+gateway_was="$(docker inspect --format '{{.Id}} {{.State.StartedAt}}' "$(dc ps -q gateway)")"
+by_hand --stops-at "there is only the way forward" server:1 server:2
+by_hand --set "check sum=${ADMIN_SHA}" --stops-at "step 2 did not name a way" server:1 server:4
+snapshot_pool_state desktop "${WORK_DIR}/reopening.after"
+diff -u "${WORK_DIR}/reopening.before" "${WORK_DIR}/reopening.after" >&2 || { echo "::error::a step that stopped has changed something" >&2; exit 1; }
+[ "$(docker inspect --format '{{.Id}} {{.State.StartedAt}}' "$(dc ps -q gateway)")" = "$gateway_was" ] || { echo "::error::a step that stopped has restarted the gateway" >&2; exit 1; }
+cp "$kept" "$move_file"
+section_done "H1. the move file says reopening: the steps stop at the first look, nothing changed"
+
+by_hand server:1 server:2 server:3 server:4 server:5 server:6 server:7 server:8 server:9 server:10 server:11 server:15 server:16
+assert_by_hand_done "way A" same_containers
+section_done "H2. killed after closing, before a new cell: by hand back on the old cells, runs and flow list as before"
+
+pool_as_it_is "$before" new_containers
+kill_pg_at "after_one_started" "rehearsal-by-hand-started" upgrade "$NEW_TAG"
+#    restore is possible in this state. It is refused as soon as the move file says that reopening had begun, or can't
+#    be read, or is gone: the pool stays closed.
+cp "$move_file" "$kept"
+for case_ in reopening:reopening_locked fix_forward:reopening_locked unreadable:move_file_unreadable gone:restore_no_unfinished_move; do
+  snapshot_pool_state desktop "${WORK_DIR}/no-restore.before"
+  case "${case_%%:*}" in
+    unreadable) echo "(" >> "$move_file" ;;
+    gone) rm -f "$move_file" ;;
+    *) sed -i "s/^PHASE=.*/PHASE=${case_%%:*}/" "$move_file" ;;
+  esac
+  rc=0; no_restore="$(RESTORE_MOVE_ID="rehearsal-by-hand-started" run_wrapper "rehearsal-no-restore-${case_%%:*}" restore "" 0 2>&1)" || rc=$?
+  if [ "$rc" -eq 0 ] || ! grep -qF "(${case_#*:})" <<<"$no_restore"; then echo "::error::restore with a move file that is ${case_%%:*}: rc=${rc}, want (${case_#*:})" >&2; exit 1; fi
+  cp -p "$kept" "$move_file"
+  snapshot_pool_state desktop "${WORK_DIR}/no-restore.after"
+  diff -u "${WORK_DIR}/no-restore.before" "${WORK_DIR}/no-restore.after" >&2 || { echo "::error::a refused restore has changed something" >&2; exit 1; }
+  echo ">>> [by hand] restore refused, move file ${case_%%:*}: ${case_#*:}"
+done
+section_done "H3. restore refused when reopening had begun, or the move file can't be read or is gone"
+
+by_hand server:1 server:2 computer:3 server:4 computer:12 server:13 computer:14 server:15 computer:16
+assert_by_hand_done "way B" new_containers
+rm -f "$token_file"
+section_done "H4. killed after the first new cell: restore from a checkout with the emergency token, runs and flow list as before"
 exit 0  # the refusal summary below is for the other parts
 fi
 
@@ -2283,7 +2392,6 @@ section_done "7a. other-pool-closed refusal, unclean-stop, stuck-runs some/unkno
 # 7a2. As in production, where nothing lets open runs go along: the seeded ones stop the move, before
 #      anything is closed and also when the pool is closed already. They are all still there afterwards.
 #      Compared by their ids, in private files: nothing of them is printed.
-open_run_ids() { run_rehearsal_psql elsa-desktop-db -t -A -c "SELECT \"Id\" FROM \"Elsa\".\"WorkflowInstances\" WHERE \"Status\" IS DISTINCT FROM 'Finished' ORDER BY 1;"; }
 same_open_runs() { open_run_ids > "$1.now"; [ -s "$1" ] && cmp -s "$1" "$1.now"; }
 open_run_ids > "${WORK_DIR}/open-runs.ids"
 [ -s "${WORK_DIR}/open-runs.ids" ] || { echo "::error::no open run to try the refusal with" >&2; exit 1; }
