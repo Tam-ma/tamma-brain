@@ -2489,7 +2489,7 @@ if [ "$PHASE" != "reopening" ]; then
     IFS=',' read -r -a studio_svcs <<<"$STUDIO_STOPPED"
     run_bounded --keep-lock "$STOP_LIMIT" "${STUDIO_DC[@]}" stop -t 30 "${studio_svcs[@]}" >>"$DETAIL_LOG" 2>&1 || true
   fi
-  # The Studio reaches a cell past the gateway, so what decides is that none runs, not what the command said.
+  # Everything that uses the cells has to be stopped: what decides is that none runs, not what the command said.
   if ! studio_out="$(running_studio)" || [ -n "$studio_out" ]; then
     fail_stop "stop_studio" "The Studio of ${POOL} or its tunnel still runs, or that could not be read; no new cell was started by this attempt."
   fi
