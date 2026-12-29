@@ -17,13 +17,15 @@
 # The log of a run is public. So this prints fixed sentences without numbers, and the
 # output of every other program goes to a file or nowhere. compare-backups.yml runs each
 # step through quietly.sh, which lets only those sentences out. A part that cannot be read
-# does not end the run: the report says "could not tell" for it.
+# does not end the run: the report says so.
 set -euo pipefail
 umask 077
 here="$(cd "$(dirname "$0")" && pwd)"
 
 work="${COMPARE_DIR:?}/work" out="${COMPARE_DIR:?}/out"
 redis_image=compare-backups-redis
+# What the gateway's keys begin with (TAMMA_BRAIN_REDIS_PREFIX there). Both readers get it from here.
+export COUNT_PREFIX="${COUNT_PREFIX:-tamma:brain:v1}"
 quiet() { "$@" </dev/null >>"$work/log" 2>&1; }
 missing() { echo "::warning::$1"; }
 date_of() { if [ "$1" = from ]; then printf '%s' "$FROM_DATE"; else printf '%s' "$TO_DATE"; fi; }
@@ -36,6 +38,7 @@ check() {
   for d in "${FROM_DATE:-}" "${TO_DATE:-}"; do
     [[ "$d" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}$ ]] || { echo "::error::from and to must be YYYY-MM-DD"; exit 1; }
   done
+  [[ "$COUNT_PREFIX" =~ ^[A-Za-z0-9._:-]{1,64}$ ]] || { echo "::error::COUNT_PREFIX is not valid"; exit 1; }
   [[ "$FROM_DATE" < "$TO_DATE" ]] || { echo "::error::from must be before to"; exit 1; }
   echo "The inputs are valid."
 }
@@ -63,17 +66,18 @@ download() {
 }
 
 # A throwaway store has the labels by which count-stores.sh finds the live one.
-start() { # start <side> <service> <docker run arguments...>
-  local side="$1" service="$2"; shift 2
-  quiet docker run -d --name "compare-$side-$service" --network none \
+start() { # start <side> <service> <folder of its data> <docker run arguments...>
+  local side="$1" service="$2" volume="$3"; shift 3
+  # Its data is in a volume with its name, so clean can see that it is gone.
+  quiet docker run -d --name "compare-$side-$service" --network none -v "compare-$side-$service:$volume" \
     --label "com.docker.compose.project=compare-$side" --label "com.docker.compose.service=$service" "$@"
 }
 
-# One row of each table: its table, primary key, run instance, and of a claim its time.
+# One row of each table: its table, primary key, run instance, and of a claim its time and number.
 # Names come from the catalog and are quoted by format(); \gexec runs what it made.
 # shellcheck disable=SC2016 # no shell variables: the dollars quote SQL
 ROWS_SQL='BEGIN TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY;
-select format($f$select json_build_object($s$t$s$, %L::text, $s$k$s$, %s, $s$i$s$, %s, $s$a$s$, %s)::text from %I.%I$f$,
+select format($f$select json_build_object($s$t$s$, %L::text, $s$k$s$, %s, $s$i$s$, %s, $s$a$s$, %s, $s$g$s$, %s)::text from %I.%I$f$,
   n.nspname || $f$.$f$ || c.relname,
   coalesce((select format($f$json_build_array(%s)::text$f$, string_agg(format($f$%I::text$f$, a.attname), $f$, $f$ order by a.attnum))
     from pg_index x join pg_attribute a on a.attrelid = x.indrelid and a.attnum = any(x.indkey)
@@ -82,6 +86,7 @@ select format($f$select json_build_object($s$t$s$, %L::text, $s$k$s$, %s, $s$i$s
     and a.attname in ($f$WorkflowInstanceId$f$, $f$InstanceId$f$, $f$instance_id$f$) order by a.attname limit 1), $f$null::text$f$),
   case when c.relname = $f$tamma_brain_run_claims$f$
     then $f$floor(extract(epoch from updated_at) * 1000)::bigint$f$ else $f$null::text$f$ end,
+  case when c.relname = $f$tamma_brain_run_claims$f$ then $f$generation$f$ else $f$null::text$f$ end,
   n.nspname, c.relname)
 from pg_class c join pg_namespace n on n.oid = c.relnamespace
 where c.relkind = $f$r$f$ and n.nspname <> $f$information_schema$f$ and n.nspname !~ $f$^pg_$f$ \gexec
@@ -104,7 +109,7 @@ export_sql() {
 read_database() { # read_database <side> <cell>
   local d="$work/$1" c="compare-$1-elsa-$2-db" up="" logs
   [ -s "$d/plain/elsa-$2.pgdump" ] || return 1
-  start "$1" "elsa-$2-db" -e POSTGRES_HOST_AUTH_METHOD=trust -e POSTGRES_USER=elsa -e POSTGRES_DB=elsa \
+  start "$1" "elsa-$2-db" /var/lib/postgresql/data -e POSTGRES_HOST_AUTH_METHOD=trust -e POSTGRES_USER=elsa -e POSTGRES_DB=elsa \
     postgres:16-alpine || return 1
   # The image starts a temporary server for init, then restarts; wait for the real one.
   for _ in $(seq 1 90); do
@@ -147,23 +152,23 @@ count() { # count <side>
 }
 
 # A load drops each key whose expiry has passed, and a file can have such keys from the
-# start: Redis saves one that it did not get to remove. So Redis gets a clock a year
-# before the backup, and must say itself that it dropped nothing, neither while loading nor
-# while it was read. The report also holds the keys against the number redis-check-rdb found.
-early=$((365 * 86400))
+# start: Redis saves one that it did not get to remove. So Redis gets a clock from before
+# there was a Redis: no expiry in a file can be older. It must also say itself that it dropped
+# nothing, neither while loading nor while it was read, and the report holds the keys
+# against the number that redis-check-rdb found.
+clock=946684800 # 2000-01-01
 read_redis() { # read_redis <side>
   local d="$work/$1" c="compare-$1-redis" rdb checked saved total now info up=""
   rdb="$d/plain/redis.rdb"
   [ -s "$rdb" ] || return 1
   chmod 644 "$rdb" # for the container's user; the folder is closed to others
-  checked="$(docker run --rm --network none -v "$rdb:/data/dump.rdb:ro" --entrypoint redis-check-rdb \
+  checked="$(docker run --rm --name "compare-$1-check" --network none -v "$rdb:/data/dump.rdb:ro" --entrypoint redis-check-rdb \
     "$redis_image" /data/dump.rdb </dev/null 2>>"$work/log")" || return 1
   saved="$(sed -n "s/^.*AUX FIELD ctime = '\([0-9]\{10\}\)'.*\$/\1/p" <<<"$checked")"
   total="$(sed -n 's/^\[info\] \([0-9]\{1,12\}\) keys read$/\1/p' <<<"$checked")"
   [[ "$saved" =~ ^[0-9]{10}$ && "$total" =~ ^[0-9]+$ ]] || return 1
-  now="$(date -u -d "@$((saved - early))" '+%Y-%m-%d %H:%M:%S')" || return 1
-  start "$1" redis --user 999:999 -v "$rdb:/data/dump.rdb:ro" --entrypoint env "$redis_image" TZ=UTC \
-    LD_PRELOAD=/usr/local/lib/faketime.so FAKETIME="@$now" FAKETIME_DONT_FAKE_MONOTONIC=1 \
+  start "$1" redis /data --user 999:999 -v "$rdb:/data/dump.rdb:ro" --entrypoint env "$redis_image" TZ=UTC \
+    LD_PRELOAD=/usr/local/lib/faketime.so FAKETIME="@2000-01-01 00:00:00" FAKETIME_DONT_FAKE_MONOTONIC=1 \
     redis-server --dir /data --save '' --appendonly no || return 1
   for _ in $(seq 1 60); do
     if [ "$(docker exec "$c" redis-cli PING 2>/dev/null </dev/null)" = PONG ]; then up=1; break; fi
@@ -172,8 +177,8 @@ read_redis() { # read_redis <side>
   [ -n "$up" ] || return 1
   now="$(docker exec "$c" redis-cli TIME 2>/dev/null </dev/null)" || return 1
   now="${now%%$'\n'*}"
-  [[ "$now" =~ ^[0-9]{10}$ ]] || return 1
-  if [ "$now" -lt $((saved - early)) ] || [ "$now" -ge $((saved - early + 3600)) ]; then return 1; fi
+  [[ "$now" =~ ^[0-9]{9,10}$ ]] || return 1
+  if [ "$now" -lt "$clock" ] || [ "$now" -ge $((clock + 3600)) ]; then return 1; fi
   docker exec "$c" redis-cli --raw EVAL "$KEYS_LUA" 0 </dev/null >"$d/redis.part" 2>>"$work/log" || return 1
   echo end >>"$d/redis.part"
   count "$1" || return 1
@@ -188,7 +193,10 @@ read_redis() { # read_redis <side>
 
 remove_containers() { # remove_containers <side>
   local s
-  for s in elsa-desktop-db elsa-saas-db redis; do quiet docker rm -fv "compare-$1-$s" || true; done
+  for s in elsa-desktop-db elsa-saas-db redis check; do
+    quiet docker rm -fv "compare-$1-$s" || true
+    quiet docker volume rm -f "compare-$1-$s" || true
+  done
 }
 
 read_all() {
@@ -234,6 +242,7 @@ live() {
   local s="$work/ssh" user="${HETZNER_SSH_USER:-root}" port="${HETZNER_SSH_PORT:-22}"
   [[ "$user" =~ ^[A-Za-z0-9._-]+$ && "$port" =~ ^[0-9]{1,5}$ && "${HETZNER_HOST:-}" =~ ^[A-Za-z0-9.:-]+$ ]] \
     || { echo "::error::the settings for ssh are not valid"; exit 1; }
+  [[ "$COUNT_PREFIX" =~ ^[A-Za-z0-9._:-]{1,64}$ ]] || { echo "::error::COUNT_PREFIX is not valid"; exit 1; }
   mkdir -p "$s"
   printf '%s\n' "$HETZNER_SSH_PRIVATE_KEY" >"$s/id"
   printf '%s\n' "$HETZNER_SSH_HOST_KEY" >"$s/known_hosts"
@@ -242,7 +251,7 @@ live() {
   # --foreground: in the same process group, so what stops this step stops ssh too.
   if timeout --foreground -k 5 200 ssh -i "$s/id" -p "$port" -o BatchMode=yes -o StrictHostKeyChecking=yes -o ConnectTimeout=15 \
     -o ServerAliveInterval=10 -o ServerAliveCountMax=3 -o UserKnownHostsFile="$s/known_hosts" \
-    "$user@$HETZNER_HOST" "timeout -k 5 180 bash -s" <"$here/count-stores.sh" >"$work/live.part" 2>>"$work/log"; then
+    "$user@$HETZNER_HOST" "COUNT_PREFIX=$COUNT_PREFIX timeout -k 5 180 bash -s" <"$here/count-stores.sh" >"$work/live.part" 2>>"$work/log"; then
     mv "$work/live.part" "$work/live"
     echo "Counting the live stores finished."
   else

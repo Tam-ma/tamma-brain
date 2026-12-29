@@ -6,12 +6,12 @@
 # numbers are made alike.
 #
 # It finds each container by its Compose labels (COUNT_PROJECT, default
-# tamma-cells). Output, one line each:
+# tamma-cells). COUNT_PREFIX is what the gateway's keys begin with. Output, one line each:
 #
 #   time <Unix ms>
 #   table <desktop|saas> <schema.table> <rows>
-#   keys <kind> <expiry|none|unread> <keys>
-#   set <seats|devices|tenants> <count>
+#   keys <kind> <expiry|none> <keys>
+#   devices <count>
 #   ok <desktop|saas|redis>        or: failed <desktop|saas|redis>
 #   end
 #
@@ -25,7 +25,7 @@
 set -uo pipefail
 export LC_ALL=C
 
-project="${COUNT_PROJECT:-tamma-cells}"
+project="${COUNT_PROJECT:-tamma-cells}" prefix="${COUNT_PREFIX:-tamma:brain:v1}"
 
 ctr() {
   local id
@@ -107,17 +107,20 @@ KINDS=(
   "gh-tenant-insts ^gh:tenant:\\{$id\\}:insts\$"
 )
 
-kind_of() { # sets KIND
-  local rest="${1#tamma:brain:v1:}" entry form
+kind_of() { # sets KIND. A key like ours under another prefix could be ours: it is no "other".
+  local entry form
   KIND=other
-  [ "$rest" != "$1" ] || return 0
   for entry in "${KINDS[@]}"; do
-    form="${entry#* }"
-    if [[ "$rest" =~ $form ]]; then KIND="${entry%% *}"; return 0; fi
+    form="${entry#* ^}"
+    [[ "$1" =~ (^|:)$form ]] || continue
+    KIND=other-prefix
+    if [[ "$1" == "$prefix:"* && "${1#"$prefix:"}" =~ ^$form ]]; then KIND="${entry%% *}"; return 0; fi
   done
 }
 
-# ask <command> <key>...: one whole number per key, in order, into ANSWERS.
+quoted='^"([^"\\]|\\.)*"$'
+
+# ask <command> <quoted key>...: one whole number per key, in order, into ANSWERS.
 ask() {
   local command="$1" key commands="" out line; shift
   ANSWERS=()
@@ -134,32 +137,32 @@ ask() {
 # Reads all keys once. FOUND is what to print, SEEN all it goes by. Returns 2 when
 # something changed under it, 1 when something failed.
 read_keys() {
-  local names name odd=0 keys=() active=() lines="" tenants="" n=0 total=0 seats=0 devices=0 ttl
+  local names name keys=() active=() lines="" n=0 total=0 devices=0 ttl
   FOUND="" SEEN="seen"
-  names="$(rcli --scan)" || return 1
+  # Each name in quotes on a line of its own, with every odd character escaped. In the
+  # same form it goes back as an argument. So an empty or odd name is a key like any other.
+  names="$(rcli --no-raw --scan)" || return 1
   names="$(sort -u <<<"$names")" || return 1
   while IFS= read -r name; do
-    # Only a name of plain characters goes back into a command. The gateway writes no other.
-    if [[ "$name" =~ ^[A-Za-z0-9._:{}/|-]+$ ]]; then keys+=("$name"); elif [ -n "$name" ]; then odd=$((odd + 1)); fi
+    [ -n "$name" ] || continue # no keys at all: an empty name has its quotes
+    [[ "$name" =~ $quoted ]] || return 1
+    keys+=("$name")
   done <<<"$names"
   ask PTTL ${keys[@]+"${keys[@]}"} || return 1
   for name in ${keys[@]+"${keys[@]}"}; do
     ttl="${ANSWERS[n]}" n=$((n + 1))
     [ "$ttl" != -2 ] || return 2 # gone since the scan
-    kind_of "$name"
     if [ "$ttl" -lt 0 ]; then ttl=none; else ttl=expiry; fi
-    lines+="$KIND $ttl"$'\n' SEEN+=" $name $ttl"
-    case "$KIND" in
-      dev-active) active+=("$name") ;;
-      pin) tenants+="${name##*\}:}"$'\n' ;;
-    esac
+    SEEN+=" $name $ttl" name="${name#\"}"
+    kind_of "${name%\"}"
+    lines+="$KIND $ttl"$'\n'
+    if [ "$KIND" = dev-active ]; then active+=("\"$name"); fi
   done
   ask HLEN ${active[@]+"${active[@]}"} || return 1
   for n in ${ANSWERS[@]+"${ANSWERS[@]}"}; do
     [ "$n" -gt 0 ] || return 2 # Redis has no empty hash: it went since
-    seats=$((seats + 1)) devices=$((devices + n)) SEEN+=" $n"
+    devices=$((devices + n)) SEEN+=" $n"
   done
-  SEEN+=" $odd"
   if [ -n "$lines" ]; then
     lines="$(printf '%s' "$lines" | sort | uniq -c)" || return 1
     while read -r n name ttl; do
@@ -168,20 +171,14 @@ read_keys() {
     done <<<"$lines"
   fi
   [ "$total" -eq "${#keys[@]}" ] || return 1
-  n=0
-  if [ -n "$tenants" ]; then
-    tenants="$(printf '%s' "$tenants" | sort -u)" || return 1
-    while IFS= read -r name; do [ -z "$name" ] || n=$((n + 1)); done <<<"$tenants"
-    [ "$n" -gt 0 ] || return 1
-  fi
-  [ "$odd" -eq 0 ] || FOUND+="keys other unread $odd"$'\n'
-  FOUND+="set seats $seats"$'\n'"set devices $devices"$'\n'"set tenants $n"
+  FOUND+="devices $devices"
 }
 
 # A scan has no snapshot. So what counts is what two reads in a row have alike, name by
 # name; when they differ, it reads again, twice at most. Then the part has failed.
 count_keys() {
   local redis last="" rc
+  [[ "$prefix" =~ ^[A-Za-z0-9._:-]{1,64}$ ]] || return 1
   redis="$(ctr redis)" || return 1
   [ "$(rcli PING)" = PONG ] || return 1
   for _ in 1 2 3 4; do

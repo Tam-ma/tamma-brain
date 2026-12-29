@@ -18,6 +18,7 @@ SENTENCES=(
   "::error::report_key is not a valid age public key"
   "::error::from and to must be YYYY-MM-DD"
   "::error::from must be before to"
+  "::error::COUNT_PREFIX is not valid"
   "::error::date must be YYYY-MM-DD"
   "::warning::the manifest could not be downloaded"
   "::warning::the manifest has no valid time"

@@ -4,7 +4,7 @@
 #
 #   test-compare-backups.sh [--docker]
 #
-# Without --docker: the classes, the inputs, the download and the counting, with
+# Without --docker: the groups, the inputs, the download and the counting, with
 # stand-ins for wrangler and Docker. With it (CI): made-up stores in real containers,
 # backed up with real age, go through the whole run; ssh is a local shell.
 # No secret and no server is used.
@@ -29,7 +29,7 @@ cleanup() {
 trap cleanup EXIT
 mkdir "$t/bin"
 
-echo "--- the classes"
+echo "--- the groups"
 "${fixture[@]}" 2>&1 | tail -n 4
 [ "${PIPESTATUS[0]}" -eq 0 ] || fail "the unit tests"
 
@@ -53,6 +53,8 @@ a command as a date|2026-01-01|\$(id)|$report_key
 the wrong order|2026-01-03|2026-01-01|$report_key
 the same day|2026-01-01|2026-01-01|$report_key
 CASES
+# shellcheck disable=SC2016 # literal
+if COUNT_PREFIX='x$(id)' check 2026-01-01 2026-01-03 "$report_key" >/dev/null; then fail "a command as a prefix is taken"; fi
 [ ! -e "$t/c" ] || fail "the check wrote something"
 
 echo "--- the download"
@@ -93,6 +95,9 @@ cat > "$t/bin/docker" <<'STUB'
 #!/usr/bin/env python3
 import json, os, re, sys
 args = sys.argv[1:]
+# As redis-cli --no-raw prints a name: in quotes, with every odd character escaped.
+odd = {"\\": "\\\\", '"': '\\"', "\n": "\\n", "\r": "\\r", "\t": "\\t"}
+quoted = lambda name: '"' + "".join(odd.get(c) or (c if " " <= c <= "~" else "\\x%02x" % ord(c)) for c in name) + '"'
 with open(os.environ["CALLS"], "a") as f: f.write(json.dumps(args) + "\n")
 keys = json.load(open(os.environ["KEYS"]))
 if args[0] == "ps":
@@ -108,13 +113,15 @@ else:
     calls = open(os.environ["CALLS"]).read().count("--no-auth-warning")
     rest = args[args.index("rcli") + 1:]
     if rest == ["PING"]: print("PONG")
-    elif rest == ["--scan"]:
+    elif rest == ["--no-raw", "--scan"]:
         if how == "new" and calls <= int(times): keys[f"madeup:new:{calls}"] = {}
-        print("\n".join([*keys, *list(keys)[:2]]))  # SCAN may repeat a key
+        if os.environ.get("BAD") == "raw": print("madeup")
+        print("\n".join(map(quoted, [*keys, *list(keys)[:2]])))  # SCAN may repeat a key
     elif not rest:
         for line in sys.stdin.read().splitlines():
             with open(os.environ["CALLS"], "a") as f: f.write(json.dumps(line) + "\n")
-            command, key = line.split(" ")
+            command, key = line.split(" ", 1)
+            key = {quoted(k): k for k in keys}.get(key, key)
             if os.environ.get("BAD") == "more" and command == "HLEN": print(1)
             if os.environ.get("BAD") == "redis": print("ERR madeup-id")
             elif command == "PTTL": print(-2 if how == "gone" and calls <= int(times) else keys.get(key, {"ttl": -1})["ttl"])
@@ -130,7 +137,7 @@ count | sed '1d' | LC_ALL=C sort > "$t/got-counts"
 LC_ALL=C sort "$t/want" | diff - "$t/got-counts" || fail "the two programs count differently"
 if grep -q madeup "$t/got-counts"; then fail "the counts have an id"; fi
 grep -q 'READ ONLY' "$CALLS" || fail "the transaction is not read-only"
-if grep -oE '"(PTTL|HLEN|[A-Z]{3,}) ' "$CALLS" | sort -u | grep -vE 'PTTL|HLEN|BEGIN'; then fail "another command was sent to Redis"; fi
+if grep -oE '^"[A-Z]{3,} ' "$CALLS" | sort -u | grep -vE 'PTTL|HLEN|BEGIN'; then fail "another command was sent to Redis"; fi
 if grep -qE '"KEYS"|EVAL' "$CALLS"; then fail "KEYS or EVAL was sent"; fi
 out="$(BAD=sql count)"
 [[ "$out" == *"failed desktop"*"failed saas"*"ok redis"*end ]] || fail "a database that fails: $out"
@@ -138,6 +145,15 @@ out="$out$(BAD=redis count)"
 [[ "$out" == *"failed redis"*end ]] || fail "a Redis that fails: $out"
 if grep -q 'madeup' <<<"$out"; then fail "an error of a store is shown"; fi
 [[ "$(BAD="more" count)" == *"failed redis"*end ]] || fail "more answers than questions are taken"
+[[ "$(BAD="raw" count)" == *"failed redis"*end ]] || fail "a name without quotes is taken"
+# The prefix is a setting. Under another one no key of this gateway is just "other".
+got="$(COUNT_PREFIX=tamma:brain:v2 count)"
+grep -qx 'keys dev-active expiry 1' <<<"$got" || fail "another prefix is not used"
+if grep -qE '^keys (pin|pos|dpop) ' <<<"$got"; then fail "a key under another prefix counts as ours"; fi
+[ "$(grep -E '^keys other ' <<<"$got")" = "$(grep -E '^keys other ' "$t/got-counts")" ] || fail "a key under another prefix is called other"
+[[ "$(COUNT_PREFIX='a b' count)" == *"failed redis"*end ]] || fail "a prefix that cannot be is taken"
+echo '{}' > "$t/none.json"
+[[ "$(KEYS="$t/none.json" count)" == *"devices 0"$'\n'"ok redis"*end ]] || fail "an empty Redis is not counted"
 # A tool that fails without a word: the part must fail, or not have needed it.
 mkdir "$t/broken"
 for tool in sort uniq sed wc grep paste tr cat; do
@@ -219,7 +235,7 @@ STUB
     done
     fail "Redis did not start"; exit 1
   }
-  pg() { # pg <name> <side> <cell> <all|explained> [docker arguments]
+  pg() { # pg <name> <side> <cell> <all|clean> [docker arguments]
     local name="$1" side="$2" cell="$3" what="$4"; shift 4
     made+=" $name"
     docker run -d --name "$name" --network none "$@" -e POSTGRES_HOST_AUTH_METHOD=trust -e POSTGRES_USER=elsa -e POSTGRES_DB=elsa \
@@ -248,7 +264,7 @@ STUB
     mv "$t/$1.new" "$t/$1.rdb"
     chmod 644 "$t/$1.rdb"
   }
-  # backup <side> <seconds> <date> <all|explained>: made as backup-stores.sh makes it, at that time.
+  # backup <side> <seconds> <date> <all|clean>: made as backup-stores.sh makes it, at that time.
   backup() {
     local side="$1" at="$2" d="$BUCKET_DIR/$3" what="$4" cell
     rm -rf -- "${d:?}"; mkdir -p "$d"
@@ -257,10 +273,12 @@ STUB
       docker exec "compare-test-$side-$cell" pg_dump -U elsa -d elsa -Fc -Z0 | gzip | age -r "$nightly" > "$d/elsa-$cell.pgdump.gz.age"
       docker rm -fv "compare-test-$side-$cell" >/dev/null
     done
-    # First at a time long before, when no key has expired. Then at the time of the backup, as
+    # First at a time long before, when no key has expired. Some expired years before the backup. Then at the time of the backup, as
     # a replica of nobody: that keeps a key whose time is over, as a Redis does until it gets to it.
-    redis_at "$side" $((at - 400 * 86400))
+    redis_at "$side" 946684800
     "${fixture[@]}" redis "$side" "$what" | docker exec -i "compare-test-$side-redis" redis-cli > "$t/redis.out"
+    docker exec "compare-test-$side-redis" redis-cli SET "madeup odd" x PXAT $(((at - 366 * 86400) * 1000)) >> "$t/redis.out"
+    docker exec "compare-test-$side-redis" redis-cli SET "" x PXAT $(((at - 3000 * 86400) * 1000)) >> "$t/redis.out"
     if grep -qi err "$t/redis.out"; then fail "the made-up keys"; fi
     save_redis "$side"
     redis_at "$side" "$at" -v "$t/$side.rdb:/made.rdb:ro" -- --replicaof 127.0.0.1 1
@@ -268,9 +286,9 @@ STUB
     gzip -c "$t/$side.rdb" | age -r "$nightly" > "$d/redis.rdb.gz.age"
     manifest "$d" "$(((at - 60) * 1000))"
   }
-  # run <name> <the answers the report must give, a line each>
+  # run <name> <what could not be read>
   run() {
-    local name="$1" want="$2" dir="$t/run" step rc=0
+    local name="$1" dir="$t/run" step rc=0
     rm -rf -- "${dir:?}"
     export FROM_DATE=2026-01-01 TO_DATE=2026-01-02 REPORT_KEY="$report_key" COMPARE_DIR="$dir"
     export HETZNER_HOST=madeup-host HETZNER_SSH_USER=root HETZNER_SSH_PORT=22 HETZNER_SSH_PRIVATE_KEY=x HETZNER_SSH_HOST_KEY=x
@@ -279,14 +297,14 @@ STUB
       BACKUP_AGE_PRIVATE_KEY="$(cat "$t/nightly.key")" RUNNER_TEMP="$t" "$root/deploy/hetzner/quietly.sh" 10 "$script" "$step" >> "$t/public" 2>&1 || { rc=$?; fail "$name: $step ended with $rc"; }
     done
     echo "$name:"; sed 's/^/  /' "$t/public"
-    if grep -nE 'covered|could not tell' "$t/public"; then fail "$name: an answer is public"; fi
     if grep -nFf "$t/ids" "$t/public"; then fail "$name: an id is public"; fi
     if grep -n '[0-9]' "$t/public"; then fail "$name: a number is public"; fi
     [ "$(cd "$dir" && find . -type f)" = ./out/report.md.age ] || fail "$name: files are left: $(cd "$dir" && find . -type f)"
     if ls "$t"/step.* >/dev/null 2>&1; then fail "$name: the output of a step is left"; fi
-    if docker ps -a --format '{{.Names}}' | grep -E '^compare-(from|to)-'; then fail "$name: containers are left"; fi
+    if { docker ps -a --format '{{.Names}}'; docker volume ls -q; } | grep -E '^compare-(from|to)-'; then fail "$name: containers or volumes are left"; fi
     age -d -i "$t/report.key" "$dir/out/report.md.age" > "$t/report.md" || fail "$name: the report does not open"
-    while IFS= read -r line; do grep -qxF -- "| ${line%%: *} | ${line#*: } |" "$t/report.md" || fail "$name: not in the report: $line"; done <<<"$want"
+    reported "Not read, so nothing of it is counted below: $2."
+    reported "The groups of each kind add up to what went."
     if grep -nFf "$t/ids" "$t/report.md"; then fail "$name: an id is in the report"; fi
   }
   reported() { grep -qxF -- "$1" "$t/report.md" || fail "the report has no line: $1"; }
@@ -381,7 +399,7 @@ STUB
   backup to "$t1" 2026-01-02 all
   "${fixture[@]}" log all > "$BUCKET_DIR/log.json"
 
-  # Why the clock is a year early: an hour before the save, some of its keys are past already.
+  # Why the clock is so early: an hour before the save, some of its keys are past already.
   chmod 755 "$t"
   redis_at late $((t0 - 3600)) -v "$t/from.rdb:/made.rdb:ro"
   dropped="$(docker exec compare-test-late-redis redis-cli INFO persistence | tr -d '\r' | sed -n 's/^rdb_last_load_keys_expired://p')"
@@ -390,26 +408,17 @@ STUB
 
   before="$(state)"
   sums="$(cat "$BUCKET_DIR"/2026-01-0[12]/* | sha256sum)"
-  run "every class" "runs, desktop: not covered
-other rows, desktop: not covered
-runs, saas: not covered
-keys: not covered
-seats: not covered
-devices: not covered
-tenants: not covered
-live counts: finished"
-  for line in "idle past the limit" "older than the hard age" "in the deletion log" "waits without a deadline" "none"; do
-    reported "| $line | 1 |"
+  run "every kind of thing" nothing
+  reported "Deletion log: read."
+  reported "Live counts: finished."
+  for line in "runs, desktop | 6 | 1 | 5 | 0 | 0 | 0 | 0 | 1 | 0 | 2 | 2 | 0" "runs, saas | 3 | 1 | 2 | 0 | 0 | 0 | 0 | 1 | 0 | 0 | 1 | 0" \
+    "Elsa.tamma_brain_run_claims, desktop | 2 | 4 | 1 | 0 | 0 | 0 | 0 | 0 | 0 | 1 | 0 | 0" \
+    "keys dpop | 4 | 0 | 4 | 0 | 0 | 0 | 0 | 0 | 4 | 0 | 0 | 0" "seats | 3 | 1 | 2 | 0 | 0 | 0 | 0 | 1 | 0 | 0 | 1 | 0" \
+    "devices | 6 | 2 | 4 | 0 | 0 | 0 | 0 | 1 | 0 | 0 | 3 | 0" "keys pos | none of these | no end record | 3" \
+    "runs, desktop | old enough by the rule | claim touched after the first backup | 2" \
+    "keys other expiry | 2 | 2 | +0" "table desktop Elsa.Empty | 0 | 0 | +0" "table saas Elsa.Bookmarks | 1 | 2 | +1"; do
+    reported "| $line |"
   done
-  reported "| dpop | expired | 4 |"
-  reported "| dev-active | in the deletion log | 1 |"
-  reported "| dev-active | none | 1 |"
-  reported "| devices | 6 | 2 | 4 | 1 |"
-  reported "| pos | its run ended | 1 |"
-  reported "| pos | no record of its end | 3 |"
-  reported "| Elsa.tamma_brain_run_claims | old claim record | 1 |"
-  reported "| table desktop Elsa.Empty | 0 | 0 | +0 |"
-  reported "| table saas Elsa.Bookmarks | 1 | 2 | +1 |"
   [ "$(state)" = "$before" ] || fail "the live stores changed"
   [ "$(cat "$BUCKET_DIR"/2026-01-0[12]/* | sha256sum)" = "$sums" ] || fail "the backups changed"
 
@@ -417,33 +426,20 @@ live counts: finished"
   d="$BUCKET_DIR/2026-01-02"
   head -c 300 "$t/to.rdb" | gzip | age -r "$nightly" > "$d/redis.rdb.gz.age"
   manifest "$d" "$(((t1 - 60) * 1000))"
-  run "a broken Redis file" "runs, desktop: not covered
-keys: could not tell
-seats: could not tell
-devices: could not tell
-tenants: could not tell"
+  run "a broken Redis file" Redis
   gzip -c "$t/to.rdb" | age -r "$nightly" > "$d/redis.rdb.gz.age"
   echo "no dump" | gzip | age -r "$nightly" > "$d/elsa-desktop.pgdump.gz.age"
   manifest "$d" "$(((t1 - 60) * 1000))"
-  run "a broken database file" "runs, desktop: could not tell
-other rows, desktop: could not tell
-runs, saas: not covered
-seats: not covered"
+  run "a broken database file" "database desktop"
 
-  backup from "$t0" 2026-01-01 explained
-  backup to "$t1" 2026-01-02 explained
-  run "all explained" "runs, desktop: covered
-other rows, desktop: covered
-runs, saas: covered
-other rows, saas: covered
-keys: covered
-seats: covered
-devices: covered
-tenants: covered"
+  backup from "$t0" 2026-01-01 clean
+  backup to "$t1" 2026-01-02 clean
+  run "clean groups only" nothing
+  if sed -n '/^## Look at this/,/^## All/p' "$t/report.md" | grep -E '^\| .* \| [0-9]+ \|'; then fail "something is to be looked at"; fi
   echo "madeup" > "$BUCKET_DIR/log.json"
-  run "a broken deletion log" "runs, desktop: could not tell
-runs, saas: could not tell
-seats: could not tell"
+  run "a broken deletion log" nothing
+  reported "Deletion log: could not be read, or does not reach over both times."
+  reported "| runs, desktop | 4 | 1 | 3 | 3 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 |"
   docker image rm "$image" >/dev/null 2>&1 || true
 fi
 
