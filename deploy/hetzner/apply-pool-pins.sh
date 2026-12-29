@@ -89,14 +89,25 @@ pool_image_ids() {
   done
 }
 
-# Prints the flow channel reported by each cell container of this pool via /internal/brain/v1/health.
+# Prints the flow channel of each cell container of this pool: what it reports via /internal/brain/v1/health.
+# A cell that gives no answer (stopped, or starting again because its database is gone) counts with the channel
+# its container was made with. A container's settings never change, so that is what it runs once it is up again.
+# Without this a deploy could never repair a cell that is down. An answer without a channel is refused as before.
 pool_cell_channels() {
-  local entry cids cid body ch
+  local entry cids cid body ch env
   for entry in $CELLS_IN; do
     if [ "${entry#*=}" != "$1" ]; then continue; fi
     cids="$(run_bounded "$PIN_CMD_TIMEOUT" docker ps -aq --no-trunc --filter "$PROJECT_LABEL" --filter "label=com.docker.compose.service=${entry%%=*}" --filter "label=com.docker.compose.oneoff=False" </dev/null)" || return 1
     for cid in $cids; do
-      body="$(run_bounded "$PIN_CMD_TIMEOUT" docker exec "$cid" curl --http2-prior-knowledge -sS --max-time 5 http://localhost:8080/internal/brain/v1/health </dev/null 2>/dev/null)" || return 1
+      body="$(run_bounded "$PIN_CMD_TIMEOUT" docker exec "$cid" curl --http2-prior-knowledge -sS --max-time 5 http://localhost:8080/internal/brain/v1/health </dev/null 2>/dev/null)" || body=""
+      if [ -z "$body" ]; then
+        env="$(run_bounded "$PIN_CMD_TIMEOUT" docker inspect --format '{{range .Config.Env}}{{println .}}{{end}}' "$cid" </dev/null 2>/dev/null)" || return 1
+        ch="$(sed -n 's/^TAMMA_BRAIN_FLOWS_CHANNEL=//p' <<<"$env")"
+        [[ "$ch" =~ ^[a-z0-9-]+$ ]] || return 1
+        echo "Cell ${entry%%=*} does not answer; its container is set to flow channel ${ch}." >&2
+        printf '%s\n' "$ch"
+        continue
+      fi
       ch="$(printf '%s' "$body" | run_bounded "$PIN_CMD_TIMEOUT" python3 -c 'import json,sys; d=json.load(sys.stdin); c=(d.get("flows") or {}).get("channel"); assert isinstance(c,str) and c; print(c)' 2>/dev/null)" || return 1
       printf '%s\n' "$ch"
     done
@@ -156,7 +167,7 @@ for pool in desktop saas; do
       refuse_engine "has cells that do not all run the image that ${new_img##*:} names on this host"
     fi
     new_ch="$(get_kv "$NEW_ENV" FLOWS_CHANNEL)"; [ -n "$new_ch" ] || new_ch="production"
-    run_chs="$(pool_cell_channels "$pool")" || refuse_channel "could not read the flow channel of its running cells"
+    run_chs="$(pool_cell_channels "$pool")" || refuse_channel "could not read the flow channel of its cells"
     run_chs="$(sort -u <<<"$run_chs")"
     if [ -z "$run_chs" ] || [ "$run_chs" != "$new_ch" ]; then
       refuse_channel "runs flow channel '${run_chs//$'\n'/,}', this deploy has '${new_ch}'"

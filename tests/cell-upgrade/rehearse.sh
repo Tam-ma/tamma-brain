@@ -569,7 +569,42 @@ all_cells_as_before() {
     sleep 2
   done
   printf '%s' "$CELL_STATES"
-  echo ">>> [stores ${label}] every cell healthy $((since - STORES_START))s after the stores began to start again, and unchanged for 30s"
+  # A cell that started late has read its flows anew: ask all once more, strictly, and nothing may have changed meanwhile.
+  as_deployed env CELLS="${CELL_ENTRIES[*]}" bash "${WORK_DIR}/cell-collect-again.sh" > "${WORK_DIR}/cell-rows.tsv" \
+    || { echo "::error::${label}: could not ask the cells again" >&2; exit 1; }
+  bash deploy/hetzner/cell-health-check.sh "${CELL_ENTRIES[@]}" < "${WORK_DIR}/cell-rows.tsv" \
+    || { echo "::error::${label}: a cell is not all right after all were healthy for 30s" >&2; exit 1; }
+  curl -fsS --max-time 5 "${GATEWAY_URL}/readyz" 2>/dev/null | grep -q '"status":"ready"' \
+    || { echo "::error::${label}: the gateway is not ready any more" >&2; exit 1; }
+  if ! read_cells "$label" || [ "$CELL_STATES" != "$before" ]; then
+    echo "::error::${label}: a cell started again during the last check" >&2; exit 1
+  fi
+  echo ">>> [stores ${label}] first seen healthy together for 30s from second $((since - STORES_START)) after the stores began to start again"
+}
+# Our own check before a deploy, on the real containers: it must let the deploy through with every cell.
+preflight() {
+  local label="$1" out
+  mkdir -p "${WORK_DIR}/pins-state"
+  cp "${WORK_DIR}/.env" "${WORK_DIR}/env.incoming"
+  out="$(COMPOSE_PROJECT="$PROJ" SAVED_ELSA_TAG_DESKTOP="" SAVED_ELSA_TAG_SAAS="" bash deploy/hetzner/apply-pool-pins.sh \
+    "${WORK_DIR}/.env" "${WORK_DIR}/env.incoming" "${WORK_DIR}/pins-state" "${CELL_ENTRIES[*]}")" \
+    || { echo "::error::${label}: the check before a deploy refused it" >&2; exit 1; }
+  [ "$out" = "${CELL_ENTRIES[*]}" ] || { echo "::error::${label}: the check before a deploy left out a cell" >&2; exit 1; }
+}
+# The case in which the way back is needed: a database that is gone. Ends when both cells of its pool have given up.
+lose_desktop_db() {
+  local c down deadline=$((SECONDS + 120))
+  docker stop -t 30 "$(dc ps -q elsa-desktop-db)" >/dev/null || return 1
+  while :; do
+    down=0
+    for c in desktop-cell-1 desktop-cell-2; do
+      dc exec -T "$c" curl --http2-prior-knowledge -sS --max-time 5 http://localhost:8080/internal/brain/v1/health </dev/null >/dev/null 2>&1 || down=$((down + 1))
+    done
+    [ "$down" -lt 2 ] || break
+    [ "$SECONDS" -lt "$deadline" ] || return 1
+    sleep 2
+  done
+  echo ">>> [stores] the desktop database is stopped, and neither of its cells answers"
 }
 # Marks in part "stores": a row in each database and a key in Redis have to be there after each deploy.
 marks() {
@@ -589,32 +624,42 @@ set_marks() {
   dc exec -T redis sh -c 'REDISCLI_AUTH="$REDIS_PASSWORD" redis-cli SET rehearsal:mark kept' </dev/null >/dev/null || return 1
   [ "$(marks)" = $'desktop|kept\nsaas|kept\nkept' ]
 }
-store_containers() { local c; for c in redis elsa-desktop-db elsa-saas-db; do echo "$c $(dc ps -a -q "$c")"; done; }
+store_containers() {
+  local c id
+  for c in redis elsa-desktop-db elsa-saas-db; do
+    id="$(dc ps -a -q "$c")" || return 1
+    [[ "$id" =~ ^[0-9a-f]+$ ]] || return 1
+    echo "$c $id"
+  done
+}
 # The deploy's own steps, in its order and with its limits, when the compose file names another
 # image of a database or of Redis: pull, stores and the release's new gateway side by side, then
 # roll-cells.sh, the gateway again, its /readyz and every cell. A cell ends when its database goes and Docker starts it again: its
 # container has to stay the same, not its start time.
 deploy_changed_stores() {
-  local label="$1" ready=0 gateway_before gateway_after stores_before stores_after c
+  local label="$1" ready=0 gateway_before gateway_after stores_before stores_after wanted c
   local compose=(docker compose -f docker-compose.cells.yml --profile shared-stores)
   as_deployed timeout -k 10 600 "${compose[@]}" pull -q redis elsa-desktop-db elsa-saas-db
   gateway_before="$(dc ps -a -q gateway)"
   next_gateway_image || { echo "::error::could not build the gateway image: ${label}" >&2; exit 1; }
-  stores_before="$(store_containers)"
+  preflight "$label"
+  stores_before="$(store_containers)" || { echo "::error::${label}: could not read the stores' containers" >&2; exit 1; }
+  wanted="$(store_images)"
+  [ -n "$wanted" ] && [ "$(wc -l <<<"$wanted")" -eq 3 ] || { echo "::error::${label}: could not read the stores' images" >&2; exit 1; }
   STORES_START=$SECONDS
   as_deployed timeout -k 10 600 "${compose[@]}" up --pull never -d --wait --wait-timeout 60 redis elsa-desktop-db elsa-saas-db gateway >/dev/null
   gateway_after="$(dc ps -a -q gateway)"
   if [ -z "$gateway_before" ] || [ -z "$gateway_after" ] || [ "$gateway_after" = "$gateway_before" ]; then
     echo "::error::the gateway was not replaced together with the stores: ${label}" >&2; exit 1
   fi
-  stores_after="$(store_containers)"
-  for c in $(diff <(echo "$STORES_NOW") <(store_images) | sed -n 's/^> \([^ ]*\) .*/\1/p'); do
+  stores_after="$(store_containers)" || { echo "::error::${label}: could not read the stores' containers" >&2; exit 1; }
+  for c in $(diff <(echo "$STORES_NOW") <(echo "$wanted") | sed -n 's/^> \([^ ]*\) .*/\1/p'); do
     if [ "$(grep "^$c " <<<"$stores_after")" = "$(grep "^$c " <<<"$stores_before")" ]; then
       echo "::error::${label}: ${c} has another image now, but is the container from before" >&2; exit 1
     fi
     echo ">>> [stores ${label}] ${c}: a new container"
   done
-  STORES_NOW="$(store_images)"
+  STORES_NOW="$wanted"
   echo ">>> [stores ${label}] the deploy's first wait is over after $((SECONDS - STORES_START))s, $(docker inspect --format 'gateway restarts={{.RestartCount}}' "$gateway_after")"
   as_deployed env CELL_FLOWS_ON="desktop saas" CELL_ROLL_BUDGET=900 \
     bash "${REPO_ROOT}/deploy/hetzner/roll-cells.sh" docker-compose.cells.yml --profile shared-stores -- "${CELL_ENTRIES[@]}" \
@@ -665,6 +710,12 @@ else
     deploy_changed_stores "back"
     cp deploy/docker-compose.cells.yml "${WORK_DIR}/docker-compose.cells.yml"
     deploy_changed_stores "there again"
+    # And the way back when it is really needed: a database is gone, and its cells don't answer.
+    lose_desktop_db || { echo "::error::could not take the desktop database away" >&2; exit 1; }
+    cp "${WORK_DIR}/main.cells.yml" "${WORK_DIR}/docker-compose.cells.yml"
+    deploy_changed_stores "back without a database"
+    cp deploy/docker-compose.cells.yml "${WORK_DIR}/docker-compose.cells.yml"
+    deploy_changed_stores "there at the end"
   fi
 fi
 idx=0
