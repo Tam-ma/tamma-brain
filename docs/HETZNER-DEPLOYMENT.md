@@ -500,7 +500,7 @@ else
 fi
 ```
 
-**Stop both cells,** and look that they are the old ones.
+**Stop both cells,** and check that they are the old ones.
 
 ```sh
 # step 6, way A, on the server
