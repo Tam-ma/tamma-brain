@@ -288,9 +288,11 @@ Tamma Desktop only.
   `where` says so again and again, the run can only be ended: `end` still works. A list (below)
   that can't be read gets the same; keep what you knew before.
 - `end` answers `{run_id, ended}`, nothing else.
-- `where` and `end` also answer after the subscription has ended; `start` and `report` then get
-  `403` with `ENTITLEMENT.TAMMA_AI_REQUIRED`. They also answer a client below the minimum
-  version, and so does the list of open runs (below); the other messages then get `426`.
+- `where`, `end` and the list of open runs (below) also answer after the subscription has ended;
+  `start` and `report` then get `403` with `ENTITLEMENT.TAMMA_AI_REQUIRED`.
+- `start` and `report` of a client below the minimum version get `426`, after the sign-in and
+  before the message is read. Nothing else gets it: `where`, `end` and the list still answer.
+  Keep the report and send it after the update.
 - While it is switched off, `start` of a run that isn't there gets `404 no_block_version`;
   a run that is there still answers every message.
 - **The list of flows.** With `blocks_v1` in the request's `x-tamma-client-capabilities`,
@@ -299,11 +301,13 @@ Tamma Desktop only.
   an entry also has `flow`, `version`, `form_version` and `piece`, and no `workflow_version`.
   `available` is true only for the version that a start takes. `withdrawn_versions` lists every
   withdrawn version. Without the name in the header the list is as before.
-- **The open runs.** `/v1/workflows/active` with `{"blocks_v1": true, "computer": "…"}`, both or
-  neither, adds `blocks_v1_runs`: `{run_id, flow, version, block, on_this_computer}`, or
-  `{run_id}` alone for one that can't be read whole. `more` stands for both lists. After the
-  subscription has ended, and for a client below the minimum version, the request is answered
-  too, but without `runs`: that says nothing about them. Never take it for an empty list.
+- **The open runs.** `/v1/workflows/active` with `blocks_v1` in the same header and
+  `{"blocks_v1": true, "computer": "…"}`, both or neither, adds `blocks_v1_runs`:
+  `{run_id, flow, version, block, on_this_computer}`, or `{run_id}` alone for one that can't be
+  read whole. `more` stands for both lists. After the subscription has ended, and for a client
+  below the minimum version, the request is answered too, but without `runs`: that says nothing
+  about them. Never take it for an empty list. Without the name in the header the two fields
+  aren't looked at, and the answer is the one of today.
 
 ## Pause and resume (protocol v2)
 
