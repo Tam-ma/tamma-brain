@@ -93,6 +93,18 @@ def twice(name, part):
     return lambda d: (d / name).write_text(re.sub(rf"^(.*{part}.*\n)", r"\1\1", (d / name).read_text(), count=1, flags=re.M))
 
 
+def keyless(side, table):
+    """That table of the first database has no primary key, and so no row in the file."""
+    def change(d):
+        path, out = d / side / "desktop.rows", []
+        for line in path.read_text().split("\n")[:-2]:
+            line = json.loads(line)
+            if line["t"] != table or "n" in line:
+                out.append(json.dumps(line | ({"key": False} if line["t"] == table else {})))
+        path.write_text("\n".join([*out, "end\n"]))
+    return change
+
+
 class Base(unittest.TestCase):
     def run_it(self, s, spoil=lambda d: None):
         """Runs the program. title -> [totals, lines], each a list of rows."""
@@ -171,7 +183,7 @@ class Instances(Base):
 
     def test_a_state_that_cannot_be_read(self):
         """It takes two columns with it, because both are read from there."""
-        for bad in ("{madeup", "[]", "{}", None, '{"properties": []}'):
+        for bad in ("{madeup", "[]", "{}", None, '{"properties": []}', json.dumps({"properties": props()})[:-1] + ', "properties": {}}'):
             line = self.x(change=lambda s: s["from"]["desktop"][cb.INSTANCES][X][1].update(Data=bad))
             self.assertEqual(line, ["desktop", "Running", "no", "under 46 h", "under 166 h", UNREAD, UNREAD, "none in both", "no"])
 
@@ -188,7 +200,7 @@ class Instances(Base):
         self.log("only a GitHub disconnect", ("github-disconnect", T0 + 5, "s"))
         self.log("yes", ("github-disconnect", T0 + 5, "s"), ("erase", T0 + 5, "s"))
         self.row("log", "names no seat", properties=props(TenantId=None, SeatId=None))
-        for bad in (dict(TenantId=None), dict(SeatId=5)):
+        for bad in (dict(TenantId=None), dict(SeatId=5), dict(SeatId=""), dict(TenantId="made/up")):
             self.row("log", UNREAD, properties=props(**bad))
 
     def test_a_log_that_cannot_be_used(self):
@@ -215,8 +227,11 @@ class Instances(Base):
         for before, after, value in ((3, None, "went"), (None, 3, "new"), (3, 3, "same number"), (3, 4, "higher number"), (3, 2, "lower number"),
                                      (3, True, UNREAD), ("3", 4, UNREAD)):
             self.only("claim", value, claims(before, after))
+        # A table that is not there has no rows; one without a key can't be asked for one.
+        self.only("claim", "went", lambda s: (claims(3, 3)(s), s["to"]["desktop"].pop(cb.CLAIMS)))
+        self.only("claim", "new", lambda s: (claims(3, 3)(s), s["from"]["desktop"].pop(cb.CLAIMS)))
         for side in ("from", "to"):
-            self.only("claim", UNREAD, lambda s: s[side]["desktop"].pop(cb.CLAIMS))
+            self.only("claim", UNREAD, spoil=keyless(side, cb.CLAIMS))
 
     def test_what_is_left_of_it(self):
         for table in cb.PARTS:
@@ -256,7 +271,12 @@ class Others(Base):
             self.assertEqual(self.x("Claims", change), ["desktop", *facts])
         s = stores()
         del s["to"]["saas"][cb.CLAIMS]
-        self.assertEqual(self.run_it(s)["Claims"][0], [["desktop", "0", "0", "0", "0", "0"], ["saas", "0", UNREAD, "-", "-", "-"]])
+        self.assertEqual(self.run_it(s)["Claims"][0], [["desktop", "0", "0", "0", "0", "0"], ["saas", "0", "0", "0", "0", "0"]])
+        went = claim(iso(T0), "from", "to")
+        self.assertEqual(self.x("Claims", lambda s: (went(s), s["to"]["desktop"].pop(cb.CLAIMS))), ["desktop", "under 7 days", "yes", "yes"])
+        # The rows are still counted when the instances can't be matched, and no other column suffers.
+        self.assertEqual(self.x("Claims", went, keyless("to", cb.INSTANCES)), ["desktop", "under 7 days", "yes", UNREAD])
+        self.assertEqual(self.x("Claims", lambda s: (went(s), s["to"]["desktop"].pop(cb.INSTANCES))), ["desktop", "under 7 days", "yes", "no"])
 
     def test_rows(self):
         def row(table, i):
@@ -264,7 +284,9 @@ class Others(Base):
         title = "Rows of every other table"
         self.assertEqual(self.x(title, row("Elsa.Bookmarks", X)), ["desktop", "Elsa.Bookmarks", "yes", "no"])
         self.assertEqual(self.x(title, row("Elsa.Bookmarks", "madeup-kept")), ["desktop", "Elsa.Bookmarks", "yes", "yes"])
-        self.assertEqual(self.x(title, row("Elsa.Bookmarks", None)), ["desktop", "Elsa.Bookmarks", "no", "-"])
+        for none in (None, ""):
+            self.assertEqual(self.x(title, row("Elsa.Bookmarks", none)), ["desktop", "Elsa.Bookmarks", "no", "-"])
+        self.assertEqual(self.x(title, row("Elsa.Bookmarks", X), keyless("to", cb.INSTANCES)), ["desktop", "Elsa.Bookmarks", "yes", UNREAD])
         self.assertEqual(self.x(title, row("Elsa.KeyValuePairs", None)), ["desktop", "Elsa.KeyValuePairs", "no column for it", "-"])
 
     def test_a_table_without_a_primary_key(self):
@@ -275,6 +297,9 @@ class Others(Base):
         self.assertIn(["saas", "Elsa.Loose", "2", "1", "-", "-", "-"], totals)
         self.assertEqual(lines, [])
         self.assertIn("without a primary key has totals only", self.report)
+        self.assertNotIn("Nothing went", self.report)
+        found = self.run_it(stores(), keyless("to", cb.INSTANCES))
+        self.assertEqual(found["Workflow instances"][0][0], ["desktop", "2", "1", "-", "-", "-"])
 
     def test_devices(self):
         """One goes from a hash that stays."""
@@ -321,8 +346,8 @@ class Unreadable(Base):
         """The other one and Redis still come, and what was read of this one is still counted."""
         for spoil in (lambda d: (d / "to/desktop.rows").unlink(), edit("to/desktop.rows", "end\n", ""), edit("to/desktop.rows", '"n": 1,', '"n": 2,'),
                       edit("to/desktop.rows", '"n": 1,', '"n": true,'), twice("to/desktop.rows", '"k": \\["madeup-kept'), twice("to/desktop.rows", '"t": "Elsa.Book'),
-                      edit("to/desktop.rows", '"i": null', '"i": 5'), edit("to/desktop.rows", cb.INSTANCES, "Elsa.Madeup"),
-                      edit("to/desktop.rows", '"n": 1, "key": true', '"n": 1, "key": false')):
+                      edit("to/desktop.rows", '"i": null', '"i": 5'),
+                      edit("to/desktop.rows", '"n": 1,', '"n": 1, "n": 1,')):
             found = self.run_it(stores(), spoil)
             self.assertEqual(found["Workflow instances"], [[["desktop", "2", UNREAD, "-", "-", "-"], ["saas", "0", "0", "0", "0", "0"]], []])
             self.assertEqual(found["Devices"][0], [["2", "1", "1", "1", "0"]])
@@ -331,6 +356,7 @@ class Unreadable(Base):
         other = lambda name: lambda s: s["to"]["keys"].update({name: ("string", None, None)})
         nothing = lambda s: None
         for change, spoil in ((other("tamma:brain:v2:dpop:0a"), nothing), (other("madeup"), nothing), (other("tamma:brain:v1"), nothing),
+                              (other(f"{P}test:dev:{SEAT}:active"), nothing), (other(f"{P}dev:{SEAT}:madeup"), nothing),
                               (nothing, lambda d: (d / "from/redis.keys").unlink()), (nothing, edit("to/redis.keys", "end\n", "")),
                               (nothing, edit("to/redis.keys", '{"n": 1}', '{"n": 2}')), (nothing, edit("to/redis.keys", '{"n": 1}', '{"n": true}')),
                               (nothing, edit("from/redis.keys", '"t": "hash"', '"t": "set"')), (nothing, edit("from/redis.keys", '"m": [', '"m": 5, "x": [')),
@@ -365,7 +391,8 @@ class Unreadable(Base):
     def test_the_words(self):
         self.run_it(stores())
         for words in ("None of them says that something was right or wrong", "values that changed", "made and went between", "other\ndatabases", "live stores",
-                      "an entry of the deletion log is right", "without a primary\nkey", "why something went", "46 hours, 166 hours and 7 days", "before the year 2000"):
+                      "an entry of the deletion log is right", "without a primary\nkey", "why something went", "46 hours, 166 hours and 7 days", "before the year 2000",
+                      "back from the\nstart of the second backup", "the start of the second in which that backup saved Redis"):
             self.assertIn(words, self.report[:1600])
         s = stores()
         for n in range(3):

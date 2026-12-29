@@ -4,8 +4,8 @@
 #
 #   compare-backups.sh check|download|read_all|report|clean
 #
-# Needs FROM_DATE, TO_DATE (YYYY-MM-DD), REPORT_KEY (an age public key) and COMPARE_DIR, a
-# folder of its own. What is read goes to its folder "work"; the report is out/report.md.age.
+# Reads "from", "to" (YYYY-MM-DD) and "report_key" (an age public key) from the event of the run,
+# because the log shows the environment of a step. COMPARE_DIR is a folder of its own. What is read goes to its folder "work"; the report is out/report.md.age.
 #
 # The log of a run is public. So this prints fixed sentences without numbers, and the output of
 # every other program goes to a file. quietly.sh lets only those sentences out. A part that
@@ -16,23 +16,27 @@ here="$(cd "$(dirname "$0")" && pwd)"
 work="${COMPARE_DIR:?}/work" out="${COMPARE_DIR:?}/out"
 redis_image=compare-backups-redis
 quiet() { "$@" </dev/null >>"$work/log" 2>&1; }
+input() { jq -r --arg name "$1" '.inputs[$name] // ""' "${GITHUB_EVENT_PATH:?}"; }
 missing() { echo "::warning::$1"; }
 
 check() {
-  local d
-  if ! [[ "${REPORT_KEY:-}" =~ ^age1[a-z0-9]{58}$ ]] || ! age -r "$REPORT_KEY" </dev/null >/dev/null 2>&1; then
+  local d key from to
+  key="$(input report_key)" from="$(input from)" to="$(input to)"
+  if ! [[ "$key" =~ ^age1[a-z0-9]{58}$ ]] || ! age -r "$key" </dev/null >/dev/null 2>&1; then
     echo "::error::report_key must be an age public key"; exit 1 # age checks its checksum too
   fi
-  for d in "${FROM_DATE:-}" "${TO_DATE:-}"; do
+  for d in "$from" "$to"; do
     [[ "$d" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}$ ]] || { echo "::error::from and to must be YYYY-MM-DD"; exit 1; }
   done
-  [[ "$FROM_DATE" < "$TO_DATE" ]] || { echo "::error::from must be before to"; exit 1; }
+  [[ "$from" < "$to" ]] || { echo "::error::from must be before to"; exit 1; }
   echo "The inputs are valid."
 }
 
 download() {
-  local side ns date="$FROM_DATE"
+  local side ns date
+  export WRANGLER_WRITE_LOGS=false # else it keeps a copy of what it prints
   for side in from to; do
+    date="$(input "$side")"
     mkdir -p "$work/$side"
     # Without its manifest here, nothing of a backup is used.
     if "$here/get-backup.sh" "$date" "$work/$side/enc" "$work/log"; then
@@ -40,7 +44,6 @@ download() {
     else
       missing "One of the backups is missing."
     fi
-    date="$TO_DATE"
   done
   echo "$(date +%s)000" >"$work/deletion-log.time" # when the listing starts
   # shellcheck disable=SC2086 # WRANGLER is a command with its arguments
@@ -63,8 +66,9 @@ rows_sql() {
   cat <<'SQL'
 begin transaction isolation level repeatable read read only;
 with tables as (select n.nspname || '.' || c.relname as name, n.nspname, c.relname,
-    (select string_agg(format('%I::text', a.attname), ', ' order by a.attnum) from pg_index x
-      join pg_attribute a on a.attrelid = x.indrelid and a.attnum = any(x.indkey) where x.indrelid = c.oid and x.indisprimary) as key,
+    (select string_agg(format('%I::text', a.attname), ', ' order by i) from pg_index x
+      cross join lateral generate_series(0, x.indnkeyatts - 1) i -- after them come columns that are only included
+      join pg_attribute a on a.attrelid = x.indrelid and a.attnum = x.indkey[i] where x.indrelid = c.oid and x.indisprimary) as key,
     (select format('%I::text', a.attname) from pg_attribute a where a.attrelid = c.oid and not a.attisdropped
       and a.attname in ('WorkflowInstanceId', 'InstanceId', 'instance_id') order by a.attname limit 1) as instance
   from pg_class c join pg_namespace n on n.oid = c.relnamespace
@@ -170,7 +174,7 @@ read_all() {
 report() {
   mkdir -p "$out"
   python3 -I "$here/compare-backups.py" "$work" "$work/report.md"
-  age -r "$REPORT_KEY" -o "$out/report.md.age" "$work/report.md" 2>/dev/null || { echo "::error::The report could not be encrypted."; exit 1; }
+  age -r "$(input report_key)" -o "$out/report.md.age" "$work/report.md" 2>/dev/null || { echo "::error::The report could not be encrypted."; exit 1; }
   echo "The comparison is finished."
 }
 

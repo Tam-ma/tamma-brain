@@ -16,7 +16,8 @@ trap 'rm -rf -- "${t:?}"; [ -z "$made" ] || docker rm -fv $made >/dev/null 2>&1 
 mkdir "$t/bin" "$t/tmp"
 stub() { cat >"$t/bin/$1"; chmod +x "$t/bin/$1"; }
 export BUCKET=b BUCKET_DIR="$t/bucket" GET_BACKUP_WAIT=0 WRANGLER="$t/bin/wrangler" COMPARE_DIR="$t/c" RUNNER_TEMP="$t/tmp"
-export FROM_DATE=2026-01-01 TO_DATE=2026-01-02 REPORT_KEY
+export GITHUB_EVENT_PATH="$t/event.json"
+event() { jq -n --arg from "$1" --arg to "$2" --arg report_key "$3" '{inputs: $ARGS.named}' >"$GITHUB_EVENT_PATH"; }
 
 echo "--- the facts"
 python3 -B scripts/test-compare-backups.py 2>&1 | tail -n 3
@@ -25,10 +26,12 @@ python3 -B scripts/test-compare-backups.py 2>&1 | tail -n 3
 echo "--- the inputs"
 age-keygen -o "$t/key" 2>/dev/null
 REPORT_KEY="$(age-keygen -y "$t/key")"
+event 2026-01-01 2026-01-02 "$REPORT_KEY"
 "$script" check >/dev/null || fail "good inputs are refused"
 last=q; [ "${REPORT_KEY: -1}" != q ] || last=p
 while IFS='|' read -r what from to key; do
-  if out="$(FROM_DATE="$from" TO_DATE="$to" REPORT_KEY="$key" "$script" check 2>&1)"; then fail "$what: not refused"; fi
+  event "$from" "$to" "$key"
+  if out="$("$script" check 2>&1)"; then fail "$what: not refused"; fi
   [[ "$out" == "::error::"* ]] || fail "$what: no reason given"
 done <<CASES
 no key|2026-01-01|2026-01-03|
@@ -38,12 +41,14 @@ a bad date|2025-1-1|2026-01-03|$REPORT_KEY
 a command as a date|2026-01-01|3\$(id)|$REPORT_KEY
 the same day|2026-01-01|2026-01-01|$REPORT_KEY
 CASES
+event 2026-01-01 2026-01-02 "$REPORT_KEY"
 
 echo "--- the download"
 # A bucket in a folder. "wrangler" logs an id, as an error of a store could.
 stub wrangler <<'STUB'
 #!/usr/bin/env bash
 echo "madeup-id 12345" >&2
+[ "$WRANGLER_WRITE_LOGS" = false ] || exit 1
 case "$1 $2" in
   "r2 object") cp "$BUCKET_DIR/${4#*/brain/}" "$6" ;;
   "kv key") sleep 1; cat "$BUCKET_DIR/log.json" ;;
@@ -142,7 +147,8 @@ for line in "    if: github.ref == 'refs/heads/main'" "    environment: producti
   "          path: \${{ runner.temp }}/compare/out/report.md.age"; do
   [ "$(grep -cxF -- "$line" "$wf")" = 1 ] || fail "the workflow has no, or more than one:$line"
 done
-if grep -F 'inputs.' "$wf" | grep -vE '^      (FROM_DATE|TO_DATE|REPORT_KEY): '; then fail "an input is used in a command"; fi
+if grep -nE 'inputs\.|github\.event' "$wf"; then fail "an input is shown, or used in a command"; fi
+if grep -n 'apt-get' "$wf" | grep -vF '; } >/dev/null 2>&1 ||'; then fail "an installation shows its output"; fi
 [ "$(grep -cE '^ +(run: )?(COMPARE_DIR=\S+ )?exec deploy/hetzner/quietly\.sh [0-9]+ deploy/hetzner/compare-backups\.sh [a-z_]+$' "$wf")" = 5 ] \
   || fail "a step does not go through the wrapper"
 if grep -nE 'HETZNER_|ssh ' "$wf"; then fail "the workflow gets to the server"; fi
@@ -202,6 +208,8 @@ create table "Elsa"."Pairs of ""two""" (a int, b text, primary key (b, a));
 insert into "Elsa"."Pairs of ""two""" values (1, 'madeup |'), (2, 'madeup |');
 create table "Elsa"."Loose" (a text);
 insert into "Elsa"."Loose" values ('madeup');
+create table "Elsa"."Noted" (note text, id text, primary key (id) include (note));
+insert into "Elsa"."Noted" values ('madeup', 'madeup');
 SQL
   key HSET "$p$active" madeup-d1 x madeup-d2 x
   key SET "${p}dpop:0a" x PX 3000
@@ -213,6 +221,7 @@ delete from "Elsa"."Bookmarks" where "Id" = 'madeup-b1';
 update "Elsa".tamma_brain_run_claims set generation = 9, updated_at = now() where instance_id = 'madeup-1';
 delete from "Elsa".tamma_brain_run_claims where instance_id = 'madeup-4';
 delete from "Elsa"."Pairs of ""two""" where a = 1;
+update "Elsa"."Noted" set note = 'madeup too';
 SQL
   key HDEL "$p$active" madeup-d1
   key SADD "$p${active%active}revoked" madeup-d1
@@ -227,6 +236,7 @@ SQL
     reported "$pool | 7 days or more | no | no | 1"
     reported "$pool | Elsa.Bookmarks | yes | no | 1"
     reported "$pool | Elsa.Pairs of \"two\" | no column for it | - | 1"
+    reported "$pool | Elsa.Noted | 1 | 1 | 1 | 0 | 0"
     reported "$pool | Elsa.Loose | 1 | 1 | - | - | -"
   done
   reported "2 | 1 | 1 | 1 | 0"

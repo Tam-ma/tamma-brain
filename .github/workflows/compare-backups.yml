@@ -3,7 +3,7 @@ name: Compare two backups
 # Puts facts about two nightly backups side by side. Changes nothing: the backups are
 # restored into throwaway containers without a network.
 #
-# The log says only which steps finished. The counts are in the artifact, encrypted
+# The tool prints only which steps finished; Actions adds its own lines about the run. The counts are in the artifact, encrypted
 # with age to the public key given as report_key; it is kept for one day.
 # See deploy/hetzner/compare-backups.sh. quietly.sh keeps everything else out of the log;
 # "exec" puts it in the place of the step's shell, so a signal gets to it.
@@ -37,9 +37,6 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     env:
-      FROM_DATE: ${{ inputs.from }}
-      TO_DATE: ${{ inputs.to }}
-      REPORT_KEY: ${{ inputs.report_key }}
       BUCKET: tamma-backups
       WRANGLER: npx --yes wrangler@4.169.1
     steps:
@@ -51,7 +48,7 @@ jobs:
         run: |
           set -euo pipefail
           echo "COMPARE_DIR=$RUNNER_TEMP/compare" >> "$GITHUB_ENV"
-          sudo apt-get update -qq >/dev/null && sudo apt-get install -y -qq age >/dev/null
+          { sudo apt-get update -qq && sudo apt-get install -y -qq age; } >/dev/null 2>&1 || { echo "::error::age could not be installed."; exit 1; }
           COMPARE_DIR="$RUNNER_TEMP/compare" exec deploy/hetzner/quietly.sh 1 deploy/hetzner/compare-backups.sh check
 
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0

@@ -45,8 +45,9 @@ databases; the live stores; whether an entry of the deletion log is right; which
 key; why something went. A key that expired before the year 2000 makes Redis unreadable; it is not left out in silence.
 
 The first table of each part has totals. The second has one line for each combination of facts among the things that went,
-and its lines add up to "went". 46 hours, 166 hours and 7 days are only borders. They are counted back from the time of the
-second backup, and "passed" means at or before its save of Redis. The deletion log counts from the first backup to that save.
+and its lines add up to "went". 46 hours, 166 hours and 7 days are only borders. They are counted back from the
+start of the second backup. "passed" means at or before the start of the second in which that backup saved Redis, and the
+deletion log counts from the start of the first backup to that moment.
 A fact that could not be read says so in its own column. A table that is not there has 0 rows."""
 
 
@@ -67,6 +68,14 @@ def fact(read, *of):
         return UNREAD
 
 
+def load(source):
+    """JSON in which no name comes twice: with two, the later one would win in silence."""
+    def once(pairs):
+        need(len(dict(pairs)) == len(pairs))
+        return dict(pairs)
+    return json.loads(source, object_pairs_hook=once)
+
+
 def yes(true):
     return "yes" if true else "no"
 
@@ -84,7 +93,7 @@ def text(value):
 def lines_of(path):
     lines = path.read_text("utf-8", errors="surrogateescape").split("\n")
     need(lines[-2:] == ["end", ""])
-    return [json.loads(line) for line in lines[:-2]]
+    return [load(line) for line in lines[:-2]]
 
 
 # --- The databases --------------------------------------------------------------
@@ -106,7 +115,6 @@ def database(path):
     for table in tables.values():
         need(number(table["n"]) == len(table["rows"]) or not table["key"])
         table["rows"] = table["rows"] if table["key"] else table["n"]
-    need(INSTANCES in tables and all(t["key"] for name, t in tables.items() if name in (INSTANCES, CLAIMS)))
     return tables
 
 
@@ -132,7 +140,7 @@ def waiting(props):
 
 
 def claim(before, after, key):
-    a, b = (t[CLAIMS]["rows"].get(key) for t in (before, after))
+    a, b = (side(t, CLAIMS).get(key) for t in (before, after))
     if a is None or b is None:
         return "none in both" if a is b else "went" if b is None else "new"
     a, b = (number(row["row"]["generation"]) for row in (a, b))
@@ -146,7 +154,7 @@ def instance_facts(before, after, at, log):
 
     def facts(key):
         row = before[INSTANCES]["rows"][key]["row"]
-        props = fact(lambda: json.loads(row["Data"])["properties"])
+        props = fact(lambda: load(row["Data"])["properties"])
         return (
             fact(lambda: {"Running": "Running", "Finished": "Finished"}[row["Status"]]),
             fact(lambda: yes(text(row["ParentWorkflowInstanceId"]))),
@@ -165,7 +173,8 @@ def redis(path):
     total, *keys = lines_of(path)
     found = {k["k"]: k for k in keys}
     need(number(total["n"]) == len(keys) == len(found))
-    need(all(name.startswith(PREFIX) for name in found))
+    # Devices under a longer prefix would be missing without a word.
+    need(all(name.startswith(PREFIX) and (":dev:{" not in name or kind_of(name)[0] != "other") for name in found))
     return found
 
 
@@ -207,7 +216,7 @@ ENTRY = re.compile(rf"(erase|github-disconnect)/([0-9]{{13}})/({ID})/({ID})")
 def deletion_log(folder, start, end):
     """A function: what the log says of a seat. It fails when the log is not usable."""
     def read():
-        listed, entries = int((folder / "deletion-log.time").read_text()), json.loads((folder / "deletion-log.json").read_text())
+        listed, entries = int((folder / "deletion-log.time").read_text()), load((folder / "deletion-log.json").read_text())
         need(isinstance(entries, list) and listed >= end + LOG_LAG_MS and start >= listed - LOG_KEEPS_MS)
         found = {}
         for entry in entries:
@@ -221,7 +230,7 @@ def deletion_log(folder, start, end):
         need(entries != UNREAD)
         if tenant is None and seat is None:
             return "names no seat"
-        need(isinstance(tenant, str) and isinstance(seat, str))
+        need(re.fullmatch(ID, tenant) and re.fullmatch(ID, seat))
         kinds = entries.get((tenant, seat), ())
         return "yes" if "erase" in kinds else "only a GitHub disconnect" if kinds else "no"
     return says
@@ -253,17 +262,17 @@ def section(title, labels, columns, parts):
     if any(type(s) is int for first, second, _ in parts.values() for s in (first, second)):
         out += ["A table without a primary key has totals only: its rows can't be matched.", ""]
     return out + (table([*labels, *columns, "count"], [(*of, n) for of, n in sorted(lines.items(), key=lambda x: (-x[1], x[0]))])
-                  if lines else ["Nothing went.", ""] if any("-" not in row for row in totals) else [])
+                  if lines else [])
 
 
 def compare(folder):
     def time_of(name, read):
         return fact(lambda: number(read((folder / name).read_text())))
-    taken = [time_of(f"{s}/manifest.json", lambda text: json.loads(text)["taken_at_ms"]) for s in ("from", "to")]
+    taken = [time_of(f"{s}/manifest.json", lambda text: load(text)["taken_at_ms"]) for s in ("from", "to")]
     saved = [time_of(f"{s}/redis.time", lambda text: int(text) * 1000) for s in ("from", "to")]
     need(UNREAD in taken or taken[0] < taken[1])
     log = deletion_log(folder, taken[0], saved[1])
-    logged = "The deletion log " + ("could not be read" if fact(log, "", "") == UNREAD else "was read") + "."
+    logged = "The deletion log " + ("could not be read" if fact(log, None, None) == UNREAD else "was read") + "."
 
     def when(ms):
         return ms if ms == UNREAD else datetime.fromtimestamp(ms / 1000, timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")
@@ -273,23 +282,23 @@ def compare(folder):
     instances, claims, rows = {}, {}, {}
     for pool in POOLS:
         a, b = (t if t != UNREAD else None for t in (fact(database, folder / s / f"{pool}.rows") for s in ("from", "to")))
-        there = [set(t[INSTANCES]["rows"]) if t else set() for t in (a, b)]
+        there = [side(t, INSTANCES) for t in (a, b)]
         instances[pool,] = side(a, INSTANCES), side(b, INSTANCES), a and b and instance_facts(a, b, taken[1], log)
 
         def claim_facts(key, a=a, there=there):
             row = a[CLAIMS]["rows"][key]["row"]
-            return fact(lambda: since(row["updated_at"], taken[1], 168, "7 days")), *(yes(key in t) for t in there)
-        claims[pool,] = *(side(t, CLAIMS) if t and CLAIMS in t else None for t in (a, b)), claim_facts
+            return fact(lambda: since(row["updated_at"], taken[1], 168, "7 days")), *(fact(lambda: yes(key in t)) for t in there)
+        claims[pool,] = side(a, CLAIMS), side(b, CLAIMS), claim_facts
         for name in sorted({*(a or ()), *(b or ())} - {INSTANCES, CLAIMS}):
             def row_facts(key, table=(a or {}).get(name), there=there[1]):
                 if not table["names"]:
                     return "no column for it", "-"
                 named = table["rows"][key]["i"]
-                return ("no", "-") if named is None else ("yes", yes((named,) in there))
+                return ("yes", fact(lambda: yes((named,) in there))) if named else ("no", "-")
             rows[pool, name] = side(a, name), side(b, name), row_facts
     out += section("Workflow instances", ["database"], [
-        "status", "has a parent", "silent for", "age", "waiting for", "its seat in the deletion log", "its claim",
-        "something of it left in the second backup"], instances)
+        "status", "has a parent", "silent for", "age", "stored directive", "its seat in the deletion log", "its claim",
+        "named in bookmarks, activity records or workflow logs of the second backup"], instances)
     out += section("Claims", ["database"], ["age of its time", "its instance in the first backup", "in the second"], claims)
     out += section("Rows of every other table", ["database", "table"], ["names an instance", "that instance in the second backup"], rows)
 
