@@ -7,17 +7,18 @@
 set -euo pipefail
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 
-# Our own images, by the setting that names each: they may come without a digest.
-# Any other setting in an image name is refused.
+# Our own images, by the setting that names each: they may come without a digest, and
+# without the setting they are still ours. Any other setting in an image name is refused.
 own=(TAMMA_BRAIN_IMAGE TAMMA_ELSA_DESKTOP_IMAGE TAMMA_ELSA_SAAS_IMAGE TAMMA_STUDIO_IMAGE)
 
-# services <compose file>: "<service> <image>" for each. A setting in an image name
-# reads as "setting/<its name>"; settings that must be there get a made-up value.
+# services <compose file> [unset]: "<service> <image>" for each. A setting in an image
+# name reads as "setting/<its name>", or with "unset" as what the file has without it;
+# settings that must be there get a made-up value.
 services() {
   local name settings=()
   while read -r name; do settings+=("$name=0"); done \
     < <(grep -oE '\$\{[A-Z0-9_]+:?\?' "$1" | grep -oE '[A-Z0-9_]+' | sort -u)
-  while read -r name; do settings+=("$name=setting/$name"); done \
+  [ "${2:-}" = unset ] || while read -r name; do settings+=("$name=setting/$name"); done \
     < <(grep -E '^[[:space:]]*image:' "$1" | grep -oE '\$\{[A-Z0-9_]+' | grep -oE '[A-Z0-9_]+' | sort -u)
   env -i PATH="$PATH" HOME="$HOME" ${settings[@]+"${settings[@]}"} \
     docker compose -f "$1" --env-file /dev/null --profile '*' config --format json \
@@ -25,11 +26,16 @@ services() {
 }
 
 check() {
-  local services service image mine public="" bad=0 pg db
+  local services fallback service image mine public="" bad=0 pg db
   services="$(services "$1")" || { echo "unreadable: $1"; return 1; }
+  fallback="$(services "$1" unset)" || { echo "unreadable: $1"; return 1; }
   [ -n "$services" ] || { echo "no service found in $1"; return 1; }
   while read -r service image; do
-    for mine in "${own[@]}"; do if [ "$image" = "setting/$mine" ]; then continue 2; fi; done
+    for mine in "${own[@]}"; do if [ "$image" = "setting/$mine" ]; then
+      grep -qE "^$service ghcr\.io/tam-ma/tamma-(brain|elsa|studio):[A-Za-z0-9._-]+$" <<<"$fallback" \
+        || { echo "not our own image without its setting: $service"; bad=1; }
+      continue 2
+    fi; done
     if [[ ! "$image" =~ ^[a-z0-9./-]+:[A-Za-z0-9._-]+@sha256:[0-9a-f]{64}$ ]]; then
       echo "not pinned by digest: $service $image"; bad=1; continue
     fi
@@ -76,6 +82,8 @@ refused "a tag without a digest" "not pinned by digest: flow-store-desktop hapro
 # shellcheck disable=SC2016 # the text as the file has it
 sed -E 's/image: (cloudflare[^@]+)@.*/image: ${TAMMA_TUNNEL_IMAGE:-\1}/' "$file" > "$work/compose.yml"
 refused "a public image behind a setting" "not pinned by digest: cloudflared "
+sed 's#ghcr.io/tam-ma/tamma-studio#ghcr.io/other/tamma-studio#' "$file" > "$work/compose.yml"
+refused "our own setting with another image behind it" "not our own image without its setting: studio-"
 other_build redis
 refused "two builds of one image" "two versions of one image"
 other_build postgres
