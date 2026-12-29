@@ -20,7 +20,7 @@ age -d -i "$key" -o "$work/dump.gz" "$enc" || die "could not decrypt"
 gunzip -c "$work/dump.gz" > "$work/dump" || die "the backup is damaged"
 
 c="$(docker run -d --network none -e POSTGRES_HOST_AUTH_METHOD=trust \
-  -e POSTGRES_USER=elsa -e POSTGRES_DB=elsa postgres:16-alpine@sha256:e7642ac3e515e24afb33f63eb6a21f3326e4c0ae6110129f5ef206ee48502c93)"
+  -e POSTGRES_USER=elsa -e POSTGRES_DB=elsa postgres:16-alpine)"
 ready=0
 # The image starts a temporary server first, then restarts; wait for the real one.
 for _ in $(seq 1 90); do
