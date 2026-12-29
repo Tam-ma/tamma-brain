@@ -530,13 +530,12 @@ old_cells_hold_current_list() {
     if within_deadline "$deadline" fetch_flow_index "$FLOW_CHANNEL" "post" >/dev/null; then store="$(within_deadline "$deadline" flow_index_seq || true)"; fi
     for n in "$store" "${r1#"${FLOW_CHANNEL} "}" "${r2#"${FLOW_CHANNEL} "}"; do raise_flow_seq "$n" || return 1; done
     if [ -n "$store" ] && [ "$store" -ge "$FLOW_SEQ" ] && [ "$r1" = "${FLOW_CHANNEL} ${store}" ] && [ "$r2" = "$r1" ]; then return 0; fi
-    # The end of the wait cut this round off: what the round before it read still counts.
-    if [ "$SECONDS" -ge "$deadline" ] && [ -n "$f1" ]; then break; fi
-    f1="$r1" f2="$r2" want="$store"
+    # The newest answer of each counts. One that gave none, or was cut off by the end of the wait, does not undo it.
+    f1="${r1:-$f1}" f2="${r2:-$f2}" want="${store:-$want}"
     if [ "$SECONDS" -ge "$deadline" ]; then break; fi
     sleep 2
   done
-  if [ -z "$want" ] && [ "$f1" = "$f2" ] && [ "$f1" = "${FLOW_CHANNEL} ${FLOW_SEQ}" ]; then
+  if { [ -z "$want" ] || [ "$want" = "$FLOW_SEQ" ]; } && [ "$f1" = "$f2" ] && [ "$f1" = "${FLOW_CHANNEL} ${FLOW_SEQ}" ]; then
     echo "::warning title=Flow list not checked::The flow store could not be read; ${POOL} opens again with the newest list this move has seen (seq ${FLOW_SEQ})." >&2 || true
     return 0
   fi

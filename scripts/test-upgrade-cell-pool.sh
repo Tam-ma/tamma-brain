@@ -4457,7 +4457,8 @@ print(json.dumps({"schema":"tamma.signed-flow-index.v1","payload":base64.urlsafe
   fi
   out_f19c="$(run_u op-f19c restore RESTORE_MOVE_ID=op-f19 2>&1)" || fail "F19 (printed step) failed: $out_f19c"
   # F20: which list numbers let the old cells open again; every number seen counts (cell 1, cell 2, store, wanted).
-  #      A round of reads that the end of the wait cuts off does not count against what the round before it read.
+  #      The newest reading of each cell counts, also when the store took the rest of the time; what the end of the
+  #      wait cut off does not count against what the round before it read.
   f20="$(bash -c '
     eval "$(sed -n "/^old_cells_hold_current_list()/,/^}/p;/^raise_flow_seq()/,/^}/p;/^within_deadline()/,/^}/p" "$1")"
     sleep() { SECONDS=$((SECONDS + $1)); }
@@ -4468,8 +4469,15 @@ print(json.dumps({"schema":"tamma.signed-flow-index.v1","payload":base64.urlsafe
     for t in "5 5 none" "6 6 none" "6 5 none" "5 5 6" "6 6 6" "6 6 5"; do
       read -r C1 C2 STORE <<<"$t"; FLOW_SEQ=5
       if old_cells_hold_current_list 2>/dev/null; then echo "$t open"; else echo "$t closed $FLOW_SEQ"; fi
+    done
+    # The first round reads 5 and 5, the second one what is named here, and then the store takes the rest of the time.
+    read_cell_flows() { if [ "$SECONDS" -lt 2 ]; then echo "production 5"; elif [ "${!1}" != none ]; then echo "production ${!1}"; else return 1; fi; }
+    fetch_flow_index() { if [ "$SECONDS" -ge 2 ]; then SECONDS=$((SECONDS + 40)); fi; return 1; }
+    for t in "5 5" "4 5" "4 none" "none 4" "none none"; do
+      read -r c1 c2 <<<"$t"; FLOW_SEQ=5 SECONDS=0
+      if old_cells_hold_current_list 2>/dev/null; then echo "then $t open"; else echo "then $t closed"; fi
     done' _ "$upgrade" 2>&1)"
-  [ "$f20" = "$(printf '5 5 none open\n6 6 none open\n6 5 none closed 6\n5 5 6 closed 6\n6 6 6 open\n6 6 5 closed 6')" ] || fail "F20 (list numbers): got: $f20"
+  [ "$f20" = "$(printf '5 5 none open\n6 6 none open\n6 5 none closed 6\n5 5 6 closed 6\n6 6 6 open\n6 6 5 closed 6\nthen 5 5 open\nthen 4 5 closed\nthen 4 none closed\nthen none 4 closed\nthen none none open')" ] || fail "F20 (list numbers): got: $f20"
   # F21: a newer list that only the check of the unfinished runs has read counts as well.
   f_reset
   rc=0; out_f21="$(run_u op-f21 upgrade TARGET_IMAGE="$F_NEW" STUB_UNEXP_LATE=1 STUB_UNEXP_NB=some STUB_UNEXP_SEQ=6 STUB_POST_INDEX_FAIL=1 GO_BACK_LIST_WAIT=5 2>&1)" || rc=$?
@@ -4677,7 +4685,7 @@ e["payload"] = base64.urlsafe_b64encode(json.dumps(d).encode()).decode().rstrip(
   # F13: a newer list that was seen once still counts when the store can't be read afterwards.
   f_reset; rm -f "$stub/u/post_index_read"
   rc=0; out_f13="$(run_u op-f13 upgrade TARGET_IMAGE="$F_NEW" STUB_UNEXP_LATE=1 STUB_UNEXP_NB=some STUB_POST_INDEX_JSON="$f_idx6" STUB_POST_INDEX_ONCE=1 GO_BACK_LIST_WAIT=15 2>&1)" || rc=$?
-  if [ "$rc" -eq 0 ] || ! grep -q "store: unreadable, needed: 6); not opening" <<<"$out_f13" || ! f_closed; then
+  if [ "$rc" -eq 0 ] || ! grep -q "store: 6, needed: 6); not opening" <<<"$out_f13" || ! f_closed; then
     fail "F13 (newer list seen, then store unreadable): expected the pool to stay closed! rc=$rc out=$out_f13"
   fi
   #      The next attempt still knows it, also when it can't read the store at all; then the printed step finishes.
