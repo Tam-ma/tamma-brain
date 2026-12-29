@@ -63,8 +63,8 @@ case "$REHEARSAL_PART" in
   all|part1|part2|part3|stores) ;;
   # Not in "all": each has a machine of its own.
   studio) STUDIO_IMAGE="tamma-studio-rehearsal:${PROJ}" ;;  # a name only this run has, so it can remove it afterwards
-  again) ;;
-  *) echo "::error::Invalid REHEARSAL_PART='${REHEARSAL_PART}' (expected all, part1, part2, part3, stores, studio, or again)" >&2; exit 2 ;;
+  again|silent) ;;
+  *) echo "::error::Invalid REHEARSAL_PART='${REHEARSAL_PART}' (expected all, part1, part2, part3, stores, studio, again, or silent)" >&2; exit 2 ;;
 esac
 REHEARSAL_SUMMARY_DIR="${REHEARSAL_SUMMARY_DIR:-}"
 if [ -n "$REHEARSAL_SUMMARY_DIR" ]; then
@@ -902,7 +902,7 @@ echo ">>> [proof] Elsa.KeyValuePairs columns=${kv_cols} flow_index_row=${kv_has}
 [ "$kv_has" = "yes" ] || { echo "::error::flow index row missing in Elsa.KeyValuePairs" >&2; exit 1; }
 section_done "1. booted on main compose, applied new compose: all 4 container IDs unchanged, switch unset"
 
-if [[ ! "$REHEARSAL_PART" =~ ^(studio|again)$ ]]; then
+if [[ ! "$REHEARSAL_PART" =~ ^(studio|again|silent)$ ]]; then
 # 2. Seed Desktop runs (step, question, an interrupted resume, fan-out issue cycle,
 #    nested sub-flow, read-notes, cancel parent/wide, time-limit parity, plus restore set) & SaaS live probe.
 python3 tests/cell-upgrade/driver.py seed       "$GATEWAY_URL" "$KEY_DIR" "$RUNS_JSON"
@@ -1539,7 +1539,7 @@ section_done "S. a real Studio through three moves that went back: runs again, s
 exit 0  # the refusal summary below is for the other parts
 fi
 
-if [ "$REHEARSAL_PART" = "again" ]; then
+if [ "$REHEARSAL_PART" = "again" ] || [ "$REHEARSAL_PART" = "silent" ]; then
 # A. A pool without running cells: the normal deploy refuses it, start_again brings it back on the image it last ran. In
 #    each case one run waits for a person: it is still there afterwards, takes its answer and goes to its end.
 publish_flow_list 6
@@ -1605,6 +1605,9 @@ again_refused() {
   echo ">>> [start-again] ${what}: refused (${code}), nothing touched"
 }
 
+again_both_run() { [ "$(dc ps -q desktop-cell-1 desktop-cell-2 | grep -c .)" = "2" ] || again_fail "$1" "not both cells run after the kill"; }
+
+if [ "$REHEARSAL_PART" = "again" ]; then
 for again_case in removed stopped mixed; do
   again_begin
   again_take_away "$again_case"
@@ -1737,7 +1740,6 @@ again_newer_cells() {
     if [ -z "$db" ] || ! [[ "$(again_started "$c")" > "$db" ]]; then again_fail "$1" "${c} started before its database"; fi
   done
 }
-again_both_run() { [ "$(dc ps -q desktop-cell-1 desktop-cell-2 | grep -c .)" = "2" ] || again_fail "$1" "not both cells run after the kill"; }
 again_begin
 again_take_away removed
 kill_pg_at "after_one_registered" "rehearsal-again-old-db-1" start_again ""
@@ -1776,6 +1778,77 @@ again_newer_cells "database replaced"
 python3 tests/cell-upgrade/driver.py check-pool-open "$GATEWAY_URL" "$KEY_DIR"
 python3 tests/cell-upgrade/driver.py answer-question "$GATEWAY_URL" "$KEY_DIR" "${WORK_DIR}/question.json"
 section_done "A7. both cells run and their database is gone, came back or gets another image: none runs on that is older than it, also after one more kill, and the waiting run is answered"
+fi
+
+if [ "$REHEARSAL_PART" = "silent" ]; then
+# A cell that runs and doesn't answer, and doesn't end by itself: its process is held, so Docker calls it unhealthy, and a
+# stop needs its whole time limit and then ends it hard.
+again_state() { docker inspect --format '{{.State.Status}} {{.State.Health.Status}}' "$1"; }
+again_hold() {
+  local cid deadline=$((SECONDS + 300))
+  cid="$(dc ps -q "$2")"
+  docker kill --signal STOP "$cid" >/dev/null
+  until [ "$(again_state "$cid")" = "running unhealthy" ]; do
+    [ "$SECONDS" -lt "$deadline" ] || again_fail "$1" "Docker says '$(again_state "$cid")' of the held cell"
+    sleep 2
+  done
+  if dc exec -T "$2" curl --http2-prior-knowledge -sS --max-time 5 http://localhost:8080/internal/brain/v1/health </dev/null >/dev/null 2>&1; then again_fail "$1" "the held cell answers"; fi
+}
+# Holds the next start of service $1 as well, as soon as it runs.
+again_hold_next() {
+  local old="$2" cid now
+  for _ in $(seq 1 1500); do
+    cid="$(dc ps -q "$1" 2>/dev/null)" || cid=""
+    now=""; [ -z "$cid" ] || now="$(docker inspect --format '{{.State.StartedAt}}' "$cid" 2>/dev/null)" || now=""
+    if [ -n "$now" ] && [ "$now" != "$old" ]; then docker kill --signal STOP "$cid" >/dev/null; return 0; fi
+    sleep 0.2
+  done
+  return 1
+}
+again_was_stuck() {
+  local cell="$2"
+  if ! grep -q "${cell}: runs, but gave no good answer" <<<"$again_out" || ! grep -q "Stopping desktop-cell-1 and desktop-cell-2 cleanly" <<<"$again_out"; then
+    tail -n 30 <<<"$again_out" >&2; again_fail "$1" "the script did not stop the held cell"
+  fi
+}
+again_begin
+again_take_away removed
+kill_pg_at "after_one_registered" "rehearsal-again-held-1" start_again ""
+again_both_run "held cell"
+again_hold "held cell" desktop-cell-1
+again_out="$(run_wrapper "rehearsal-again-held-2" start_again "" 0 2>&1)"
+again_was_stuck "held cell" desktop-cell-1
+wait_pool_flow_seq desktop 6
+again_opened "one cell runs and doesn't answer" "$again_out"
+
+# It doesn't answer after the new start either: the pool stays closed, and the same action brings it back.
+again_begin
+AGAIN_RUNS="$(again_runs)"
+grep -q '^run ' <<<"$AGAIN_RUNS" || again_fail "held again" "no run is open"
+kill_pg_at "after_one_registered" "rehearsal-again-held-3" upgrade "$NEW_TAG"
+again_both_run "held again"
+again_hold "held again" desktop-cell-2
+again_hold_next desktop-cell-2 "$(docker inspect --format '{{.State.StartedAt}}' "$(dc ps -q desktop-cell-2)")" & hold_pid=$!
+rc=0; again_out="$(run_wrapper "rehearsal-again-held-4" upgrade "$NEW_TAG" 0 2>&1)" || rc=$?
+wait "$hold_pid" || again_fail "held again" "the cell was not started again"
+again_was_stuck "held again" desktop-cell-2
+if [ "$rc" -eq 0 ] || ! grep -q "^Pool 'desktop' remains CLOSED" <<<"$again_out" || ! grep -q "^- Next step: .*pool_upgrade_action=upgrade, pool_upgrade_pool=desktop, pool_upgrade_image_tag=${NEW_TAG}" <<<"$again_out"; then
+  tail -n 30 <<<"$again_out" >&2; again_fail "held again" "did not stop with the closed pool and the same action named (rc=${rc})"
+fi
+assert_desktop_offline "a cell did not answer after its new start"
+[ "$(again_runs)" = "$AGAIN_RUNS" ] || again_fail "held again" "the database does not have the same open runs"
+rc=0; again_out="$(run_wrapper "rehearsal-again-held-5" upgrade "$NEW_TAG" 0 2>&1)" || rc=$?
+if [ "$rc" -ne 0 ] || ! grep -q "^POOL_MOVE_DONE action=upgrade pool=desktop tag=${NEW_TAG}$" <<<"$again_out"; then
+  tail -n 30 <<<"$again_out" >&2; again_fail "held again" "the same action did not open the pool (rc=${rc})"
+fi
+again_was_stuck "held again, repeated" desktop-cell-2
+wait_pool_flow_seq desktop 6
+for c in desktop-cell-1 desktop-cell-2; do [ "$(again_state "$(dc ps -q "$c")")" = "running healthy" ] || again_fail "held again" "${c} is not healthy"; done
+[ "$(again_runs)" = "$AGAIN_RUNS" ] || again_fail "held again" "the database does not have the same open runs"
+python3 tests/cell-upgrade/driver.py check-pool-open "$GATEWAY_URL" "$KEY_DIR"
+python3 tests/cell-upgrade/driver.py answer-question "$GATEWAY_URL" "$KEY_DIR" "${WORK_DIR}/question.json"
+section_done "A8. a cell runs and doesn't answer: the script stops and starts it; if it still doesn't answer the pool stays closed, and the same action opens it with the waiting run"
+fi
 exit 0  # the refusal summary below is for the other parts
 fi
 

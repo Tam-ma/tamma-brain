@@ -499,9 +499,10 @@ jobs:
       fail-fast: false
       matrix:
         # stores: the first deploy with this compose file, on the engine that is live, also there and back.
-        # studio: a real Studio through moves that go back; again: a pool without running cells.
-        # These three check their own cases and have no section or refusal in the summary below.
-        part: [part1, part2, part3, stores, studio, again]
+        # studio: a real Studio through moves that go back; again: a pool without running cells;
+        # silent: a cell that runs and doesn't answer.
+        # These four check their own cases and have no section or refusal in the summary below.
+        part: [part1, part2, part3, stores, studio, again, silent]
     env:
       # Single place to pin the release/engine-29 commit for the rehearsal.
       ELSA_NEXT_REF: "a9aad36f6abba0a01efd943c667fa50d15798d24"
