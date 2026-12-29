@@ -498,7 +498,8 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        part: [part1, part2, part3]
+        # stores: the first deploy with this compose file, on the engine that is live, also there and back.
+        part: [part1, part2, part3, stores]
     env:
       # Single place to pin the release/engine-29 commit for the rehearsal.
       ELSA_NEXT_REF: "a9aad36f6abba0a01efd943c667fa50d15798d24"

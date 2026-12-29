@@ -58,8 +58,8 @@ dc() {
 LAST_SECTION="init"
 REHEARSAL_PART="${REHEARSAL_PART:-all}"
 case "$REHEARSAL_PART" in
-  all|part1|part2|part3) ;;
-  *) echo "::error::Invalid REHEARSAL_PART='${REHEARSAL_PART}' (expected all, part1, part2, or part3)" >&2; exit 2 ;;
+  all|part1|part2|part3|stores) ;;
+  *) echo "::error::Invalid REHEARSAL_PART='${REHEARSAL_PART}' (expected all, part1, part2, part3, or stores)" >&2; exit 2 ;;
 esac
 REHEARSAL_SUMMARY_DIR="${REHEARSAL_SUMMARY_DIR:-}"
 if [ -n "$REHEARSAL_SUMMARY_DIR" ]; then
@@ -396,6 +396,9 @@ ADMIN_TOK="$(openssl rand -hex 32)"
 ADMIN_SHA="$(printf '%s' "$ADMIN_TOK" | sha256sum | cut -d' ' -f1)"
 REDIS_PASS="$(openssl rand -hex 16)"
 
+# Part "stores" is only about the first deploy, with the engine that is live. The others begin with the one before a move.
+START_IMAGE="$OLD_IMAGE"
+if [ "$REHEARSAL_PART" = "stores" ]; then START_IMAGE="$NEW_IMAGE"; fi
 cat > "${WORK_DIR}/.env" <<ENV
 TAMMA_BRAIN_SERVER_BIN=${TAMMA_BRAIN_SERVER_BIN}
 TAMMA_BRAIN_BUILD_INFO_HOST_DIR=${WORK_DIR}/build-info
@@ -426,8 +429,8 @@ FLOWS_DESKTOP_RELAY_KEY=$(openssl rand -base64 32 | tr '/+' '_-' | tr -d =)
 FLOWS_SAAS_RELAY_URL=http://flow-relay-saas:8080/v1/lite/flow-store
 FLOWS_SAAS_RELAY_KEY_ID=rehearsal-saas
 FLOWS_SAAS_RELAY_KEY=$(openssl rand -base64 32 | tr '/+' '_-' | tr -d =)
-TAMMA_ELSA_DESKTOP_IMAGE=${OLD_IMAGE}
-TAMMA_ELSA_SAAS_IMAGE=${OLD_IMAGE}
+TAMMA_ELSA_DESKTOP_IMAGE=${START_IMAGE}
+TAMMA_ELSA_SAAS_IMAGE=${START_IMAGE}
 ENV
 chmod 600 "${WORK_DIR}/.env"
 
@@ -472,30 +475,74 @@ db_ids() {
       (SELECT count(*) FROM information_schema.tables WHERE table_schema NOT IN ('pg_catalog', 'information_schema'))" </dev/null || return 1
   done
 }
-# The deploy's own steps, in its order and with its limits, when the compose file names another
-# image of a database or of Redis: pull, stores and gateway, then roll-cells.sh. A cell ends when
-# its database goes and Docker starts it again: its container has to stay the same, not its start time.
-deploy_changed_stores() {
-  local label="$1" roll_rc=0 ready=0 stores_start c
-  dc pull -q redis elsa-desktop-db elsa-saas-db </dev/null
-  stores_start=$SECONDS
-  dc up --pull never -d --wait --wait-timeout 60 redis elsa-desktop-db elsa-saas-db gateway </dev/null >/dev/null
-  echo ">>> [stores ${label}] stores and gateway healthy after $((SECONDS - stores_start))s"
-  PATH="${WORK_DIR}/roll-bin:$PATH" CELL_FLOWS_ON="desktop saas" CELL_ROLL_BUDGET=900 \
-    bash deploy/hetzner/roll-cells.sh "${WORK_DIR}/docker-compose.cells.yml" --profile shared-stores -- \
-    desktop-cell-1=desktop desktop-cell-2=desktop saas-cell-1=saas saas-cell-2=saas </dev/null || roll_rc=$?
-  for c in desktop-cell-1 desktop-cell-2 saas-cell-1 saas-cell-2; do
-    echo ">>> [stores ${label}] ${c}: $(docker inspect --format 'restarts={{.RestartCount}} exit={{.State.ExitCode}} health={{.State.Health.Status}}' "$(dc ps -a -q "$c" | head -n1)")"
+CELL_ENTRIES=(desktop-cell-1=desktop desktop-cell-2=desktop saas-cell-1=saas saas-cell-2=saas)
+# Docker as the deploy calls it, with one compose file; here the project has more.
+as_deployed() { (cd "$WORK_DIR" && PATH="${WORK_DIR}/roll-bin:$PATH" "$@" </dev/null); }
+prepare_as_deployed() {
+  mkdir "${WORK_DIR}/roll-bin"
+  {
+    printf '#!/usr/bin/env bash\nset -euo pipefail\n'
+    # shellcheck disable=SC2016
+    printf 'if [ "${1:-}" = compose ] && [ "${2:-}" = -f ]; then shift 3; exec %q compose -p %q -f %q -f %q -f %q "$@"; fi\n' \
+      "$(command -v docker)" "$PROJ" "${WORK_DIR}/docker-compose.cells.yml" \
+      "${REPO_ROOT}/tests/cell-upgrade/compose.yml" "${REPO_ROOT}/tests/cell-contract/flow-store.yml"
+    printf 'exec %q "$@"\n' "$(command -v docker)"
+  } > "${WORK_DIR}/roll-bin/docker"
+  chmod 700 "${WORK_DIR}/roll-bin/docker"
+  # The deploy's own way to ask each cell, taken from its workflow, and its script that asks again.
+  {
+    printf 'PROFILES=(--profile shared-stores)\nFLOWS_ON=(desktop saas)\n'
+    awk '/^          b64\(\) \{/ { on = 1 } on { sub(/^          /, ""); print } on && /^}$/ { exit }' .github/workflows/deploy-hetzner.yml
+  } > "${WORK_DIR}/cell-collect.sh"
+  if ! grep -q '^collect_cell() {$' "${WORK_DIR}/cell-collect.sh" || ! bash -n "${WORK_DIR}/cell-collect.sh"; then
+    echo "::error::could not take collect_cell from the deploy workflow" >&2; exit 1
+  fi
+  sed "s|^cd /opt/tamma-brain/deploy$|cd '${WORK_DIR}'|" deploy/hetzner/cell-collect-again.sh > "${WORK_DIR}/cell-collect-again.sh"
+  grep -qF "cd '${WORK_DIR}'" "${WORK_DIR}/cell-collect-again.sh" || { echo "::error::could not prepare cell-collect-again.sh" >&2; exit 1; }
+}
+# Every cell at the same time: the container from before, running and healthy, and past the deploy's own check,
+# which also fails a cell whose last read of the flow store failed.
+all_cells_as_before() {
+  local label="$1" idx c cid state
+  for idx in 0 1 2 3; do
+    c="${CELL_ENTRIES[$idx]%%=*}"
+    cid="$(dc ps -a -q "$c")" || { echo "::error::${label}: could not read ${c}" >&2; exit 1; }
+    [ "$cid" = "${MAIN_CIDS[$idx]}" ] || { echo "::error::${label}: ${c} is not the container from before" >&2; exit 1; }
+    state="$(docker inspect --format '{{.State.Status}} {{.State.Health.Status}} restarts={{.RestartCount}}' "$cid")" \
+      || { echo "::error::${label}: could not inspect ${c}" >&2; exit 1; }
+    echo ">>> [stores ${label}] ${c}: ${state}"
+    [[ "$state" == "running healthy "* ]] || { echo "::error::${label}: ${c} is not running and healthy" >&2; exit 1; }
   done
-  [ "$roll_rc" -eq 0 ] || { echo "::error::roll-cells.sh did not get every cell healthy after the stores started again: ${label} (exit ${roll_rc})" >&2; exit 1; }
-  echo ">>> [stores ${label}] every cell healthy after $((SECONDS - stores_start))s"
-  # The same databases on their volumes, not new, empty ones.
-  [ "$(db_ids)" = "$MAIN_DBS" ] || { echo "::error::a database is not the one from before the deploy: ${label}" >&2; exit 1; }
+  as_deployed env CELLS="${CELL_ENTRIES[*]}" bash "${WORK_DIR}/cell-collect-again.sh" > "${WORK_DIR}/cell-rows.tsv" \
+    || { echo "::error::${label}: could not ask the cells" >&2; exit 1; }
+  PATH="${WORK_DIR}/roll-bin:$PATH" bash deploy/hetzner/cell-health-wait.sh "${WORK_DIR}/cell-rows.tsv" "${WORK_DIR}/cell-collect-again.sh" "${CELL_ENTRIES[@]}" -- \
+    env CELLS="${CELL_ENTRIES[*]}" timeout --kill-after=5s 30s bash -s \
+    || { echo "::error::${label}: the deploy's check of the cells failed" >&2; exit 1; }
+}
+# The deploy's own steps, in its order and with its limits, when the compose file names another
+# image of a database or of Redis: pull, stores and gateway, then roll-cells.sh, the gateway again,
+# its /readyz and every cell. A cell ends when its database goes and Docker starts it again: its
+# container has to stay the same, not its start time.
+deploy_changed_stores() {
+  local label="$1" ready=0 stores_start
+  local compose=(docker compose -f docker-compose.cells.yml --profile shared-stores)
+  as_deployed timeout -k 10 600 "${compose[@]}" pull -q redis elsa-desktop-db elsa-saas-db
+  stores_start=$SECONDS
+  as_deployed timeout -k 10 600 "${compose[@]}" up --pull never -d --wait --wait-timeout 60 redis elsa-desktop-db elsa-saas-db gateway >/dev/null
+  echo ">>> [stores ${label}] stores and gateway healthy after $((SECONDS - stores_start))s"
+  as_deployed env CELL_FLOWS_ON="desktop saas" CELL_ROLL_BUDGET=900 \
+    bash "${REPO_ROOT}/deploy/hetzner/roll-cells.sh" docker-compose.cells.yml --profile shared-stores -- "${CELL_ENTRIES[@]}" \
+    || { echo "::error::roll-cells.sh did not get every cell healthy after the stores started again: ${label}" >&2; exit 1; }
+  as_deployed timeout -k 10 600 "${compose[@]}" up --pull never -d --remove-orphans --wait --wait-timeout 60 gateway >/dev/null
   for _ in $(seq 1 30); do
     if curl -fsS --max-time 2 "${GATEWAY_URL}/readyz" 2>/dev/null | grep -q '"status":"ready"'; then ready=1; break; fi
     sleep 2
   done
   [ "$ready" -eq 1 ] || { echo "::error::gateway did not become ready after the stores started again: ${label}" >&2; exit 1; }
+  all_cells_as_before "$label"
+  echo ">>> [stores ${label}] every cell and the gateway ready $((SECONDS - stores_start))s after the stores began to start again"
+  # The same databases on their volumes, not new, empty ones.
+  [ "$(db_ids)" = "$MAIN_DBS" ] || { echo "::error::a database is not the one from before the deploy: ${label}" >&2; exit 1; }
 }
 MAIN_STORES="$(store_images)"
 MAIN_DBS="$(db_ids)"
@@ -515,24 +562,16 @@ else
   # store again, and its cells may start again, too.
   STORES_CHANGE=1
   echo ">>> [stores] this branch changes: $(diff <(echo "$MAIN_STORES") <(echo "$NEW_STORES") | sed -n 's/^> //p' | tr '\n' ' ')"
-  # roll-cells.sh names one compose file; here the project has more.
-  mkdir "${WORK_DIR}/roll-bin"
-  {
-    printf '#!/usr/bin/env bash\nset -euo pipefail\n'
-    # shellcheck disable=SC2016
-    printf 'if [ "${1:-}" = compose ] && [ "${2:-}" = -f ]; then shift 3; exec %q compose -p %q -f %q -f %q -f %q "$@"; fi\n' \
-      "$(command -v docker)" "$PROJ" "${WORK_DIR}/docker-compose.cells.yml" \
-      "${REPO_ROOT}/tests/cell-upgrade/compose.yml" "${REPO_ROOT}/tests/cell-contract/flow-store.yml"
-    printf 'exec %q "$@"\n' "$(command -v docker)"
-  } > "${WORK_DIR}/roll-bin/docker"
-  chmod 700 "${WORK_DIR}/roll-bin/docker"
+  prepare_as_deployed
   deploy_changed_stores "there"
-  # The way back is the same deploy with the compose file from before. Then there again, for the rest.
-  cp "${WORK_DIR}/main.cells.yml" "${WORK_DIR}/docker-compose.cells.yml"
-  [ "$(store_images)" = "$MAIN_STORES" ] || { echo "::error::the way back does not name the images from before" >&2; exit 1; }
-  deploy_changed_stores "back"
-  cp deploy/docker-compose.cells.yml "${WORK_DIR}/docker-compose.cells.yml"
-  deploy_changed_stores "there again"
+  if [ "$REHEARSAL_PART" = "stores" ] || [ "$REHEARSAL_PART" = "all" ]; then
+    # The way back is the same deploy with the compose file from before. Then there again, for the rest.
+    cp "${WORK_DIR}/main.cells.yml" "${WORK_DIR}/docker-compose.cells.yml"
+    [ "$(store_images)" = "$MAIN_STORES" ] || { echo "::error::the way back does not name the images from before" >&2; exit 1; }
+    deploy_changed_stores "back"
+    cp deploy/docker-compose.cells.yml "${WORK_DIR}/docker-compose.cells.yml"
+    deploy_changed_stores "there again"
+  fi
 fi
 idx=0
 for c in desktop-cell-1 desktop-cell-2 saas-cell-1 saas-cell-2; do
@@ -543,6 +582,10 @@ for c in desktop-cell-1 desktop-cell-2 saas-cell-1 saas-cell-2; do
   fi
   idx=$((idx + 1))
 done
+if [ "$REHEARSAL_PART" = "stores" ]; then
+  echo "=== SECTION PASSED: first deploy with this branch's compose file on ${NEW_TAG} ==="
+  exit 0
+fi
 
 check_resume_env() {
   local svc="$1" want="$2" cid got
