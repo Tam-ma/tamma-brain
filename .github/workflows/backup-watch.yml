@@ -38,10 +38,8 @@ jobs:
           set -euo pipefail
           now=$(date -u +%s)
 
-          # No call takes longer than 14 seconds. At most, for both checks together: 9 reads of
-          # runs with 6 pauses of 10 seconds, and 18 calls about issues with 6 pauses. That is a
-          # budget of 498 seconds for calls and pauses; the job has 600. Closing issues never
-          # takes longer than telling.
+          # No call takes longer than 14 seconds. At most 9 reads of runs and 12 calls for
+          # issues, with 8 pauses of 10 seconds: 374 seconds of the job's 600.
           gh() { timeout -k 2 12 gh "$@"; }
 
           # The newest 02:30 UTC that is at least 4 hours ago: a nightly backup is due.
@@ -57,98 +55,37 @@ jobs:
             return 1
           }
 
-          # A message about a problem has a hidden mark as its last line: the kind of problem,
-          # and the run or the day. A mark counts only as the last line of a message whose
-          # author is github-actions[bot]; whether somebody edited it later is not checked.
-          mine='select(.user.login == "github-actions[bot]" and .pull_request == null)'
-          last_line='((.body // "") | sub("\\s+$"; "") | split("\n") | last // "")'
-
-          # Runs a read, in the first round once more if it fails. Says only what a whole
-          # answer said.
-          look() {
-            local said
-            said="$("$@")" || { [ "$round" = 1 ] && sleep 10 && said="$("$@")"; } || return 1
-            printf '%s\n' "$said"
-          }
-
-          # The open issues with this title, oldest first. Not through the search: that can
-          # miss a new one.
-          issues() {
-            gh api --paginate "repos/$GH_REPO/issues?state=open&creator=github-actions%5Bbot%5D&per_page=100" \
-              --jq ".[] | $mine | {number, title, created_at, mark: $last_line}" \
-              | jq -sc --arg t "$title" 'map(select(.title == $t)) | sort_by(.number)'
-          }
-
-          # The marks in the comments on the issue.
-          comments() {
-            gh api --paginate "repos/$GH_REPO/issues/$number/comments?per_page=100" --jq ".[] | $mine | $last_line"
-          }
-
-          # Writes the message: on the issue, or in a new one.
-          write() {
-            local text="$problem"
-            [ -z "$note" ] || text="$text
-
-          The watch can't be sure whether it said this before, so this may be a repeat."
-            if [ -n "$number" ]; then
-              gh issue comment "$number" --body "$text
-
-          $mark"
-            else
-              gh issue create --title "$title" --body "$text
-
-          Opened by the Backup watch workflow; it closes this issue once a later ${event:+nightly }run succeeds. Restore steps: docs/BACKUPS.md.
-
-          $mark"
-            fi
-          }
-
-          # Says a problem in the oldest open issue, unless it was said there: once for each
-          # kind of problem and run (or day). If writing fails, everything is done once more,
-          # for the issues may have changed and the message may have arrived, or still arrive.
-          # What can't be read never keeps the message back; the run ends red then.
+          # Opens, comments on or closes the issue for the check that calls it. On a failure
+          # it is called once more and looks again first. If GitHub's search does not show a
+          # new issue yet, there can be a second one; later good runs close both.
           tell() {
-            local round found said number="" note="" red="" other mark="<!-- backup-watch: $key -->"
-            for round in 1 2; do
-              if [ "$round" = 2 ]; then sleep 10; note=1; fi
-              if found="$(look issues)"; then
-                number="$(jq -r '.[0].number // empty' <<<"$found")"
-              else
-                found="[]" red=1 note=1
-              fi
-              said="$(jq -r '.[0].mark // empty' <<<"$found")"
-              if [ -n "$number" ]; then
-                said="$said"$'\n'"$(look comments)" || red=1 note=1
-              fi
-              if grep -Fx -- "$mark" <<<"$said" >/dev/null || write; then
-                # Who follows a younger issue is sent to this one: one issue in each run.
-                other="$(jq -r '.[1].number // empty' <<<"$found")"
-                [ -z "$other" ] || gh issue close "$other" --comment "This goes on in #$number." || true
-                [ -z "$red" ]
-                return
-              fi
-            done
-            return 1
-          }
+            # Only issues this workflow opened.
+            local open opened_at
+            open="$(gh issue list --state open --author app/github-actions \
+              --search "in:title \"$title\"" --json number,title,createdAt \
+              | jq -c --arg t "$title" '[.[] | select(.title == $t)][0] // {}')" || return 1
+            opened_at="$(jq -r '.createdAt // empty' <<<"$open")" || return 1
+            open="$(jq -r '.number // empty' <<<"$open")" || return 1
+            if [ -n "$problem" ]; then
+              if [ -z "$open" ]; then
+                gh issue create --title "$title" --body "$problem
 
-          # Closes every open issue older than the success. What is left after 50 seconds
-          # waits for next time.
-          close() {
-            local round=1 found number left="" until
-            found="$(look issues)" || return 1
-            until=$((SECONDS + 50))
-            for number in $(jq -r --arg ok "$last_ok" '.[] | select(.created_at < $ok) | .number' <<<"$found"); do
-              if [ "$SECONDS" -ge "$until" ]; then return 1; fi
-              gh issue close "$number" --comment "Succeeded again: $last_url" \
-                || { sleep 10; gh issue close "$number" --comment "Succeeded again: $last_url"; } || left=1
-            done
-            [ -z "$left" ]
+          Opened by the Backup watch workflow; it closes this issue once a later ${event:+nightly }run succeeds. Restore steps: docs/BACKUPS.md."
+              # One comment per failing run (or day without one), not per watch run.
+              elif ! gh issue view "$open" --json body,comments -q '.body, .comments[].body' | grep -F "$key" >/dev/null; then
+                gh issue comment "$open" --body "$problem"
+              fi
+            elif [ -n "$open" ] && [[ "$last_ok" > "$opened_at" ]]; then
+              # Only a success that started after the issue was opened, so a
+              # retry still running does not close it on an older success.
+              gh issue close "$open" --comment "Succeeded again: $last_url"
+            fi
           }
 
           # check <workflow file> <nightly, or max hours since a success> <issue title>
           check() {
             local file="$1" rule="$2" title="$3" event="" runs id attempt status conclusion created url
-            local at=0 newer="" waiting="" last="" last_ok="" last_url="" unread="" problem="" key today
+            local at=0 waiting="" last="" last_ok="" last_url="" unread="" problem="" key
             [ "$rule" != nightly ] || event=schedule
             runs="$(ask gh run list --workflow "$file" --branch main ${event:+--event "$event"} --limit 20 \
               --json attempt,conclusion,createdAt,databaseId,status,url \
@@ -166,38 +103,30 @@ jobs:
               if [ "$status" = completed ]; then
                 last="$conclusion"; last_ok="$created"; last_url="$url"; break
               fi
-              newer=1
               if [ "$at" -ge "$due" ] && [ "$at" -lt $((due + 86400)) ]; then waiting=1; fi
             done <<<"$runs"
 
-            today="$(date -u +%F)"
-            key="missing $today"
+            key="as of $(date -u +%F)"
             if [ -n "$unread" ]; then
-              key="unreadable $unread"
+              key="$unread"
               problem="The $unread could not be read."
             elif [ -z "$last" ]; then
-              key="not ended $today"
-              problem="None of the last 20 runs has ended, as of $today."
+              problem="None of the last 20 runs has ended, $key."
             elif [ "$last" != success ]; then
-              key="failed $last_url"
+              key="$last_url"
               problem="The last run ended \`$last\`: $last_url."
             elif [ -n "$event" ]; then
               # Good since it was due; or late, not missing, if the night before was good.
               # The watch runs again when a late one ends.
               [ "$at" -ge "$due" ] || { [ -n "$waiting" ] && [ "$at" -ge $((due - 86400)) ]; } \
-                || problem="No nightly backup since $last_ok, as of $today."
+                || problem="No nightly backup since $last_ok, $key."
             elif [ $((now - at)) -gt $((rule * 3600)) ]; then
-              problem="No success since $last_ok (expected within ${rule}h), as of $today."
+              problem="No success since $last_ok (expected within ${rule}h), $key."
             fi
 
             # In the log first, whatever happens to the issue.
-            if [ -n "$problem" ]; then
-              echo "::warning::$title: $problem"
-              tell
-            elif [ -z "$newer" ]; then
-              # Not while a newer run has not ended; the watch runs again when it ends.
-              close
-            fi
+            [ -z "$problem" ] || echo "::warning::$title: $problem"
+            tell || { sleep 10; tell; }
             [ -z "$unread" ]
           }
 
