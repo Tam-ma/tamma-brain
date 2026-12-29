@@ -297,7 +297,7 @@ Both pools ran `sha-7b9904a` until they moved to engine 29 (below). CI checked `
 
 #### Moving the cells to engine 29 (`release/engine-29`)
 
-Both pools run `sha-a9aad36` (engine 29, `release/engine-29`, which carries `#933`, `#934`, `#935`, `#938`, `#939` with engine 27's closing, retention, cancel, and list behaviour unchanged; engine 28 was skipped). The next move target is `sha-f246727` (`#946`), engine 29 as well. CI's cell contract jobs check both commits on real cells, each with an upgrade from the cells before it with paused runs and a rollback to them. The whole-pool move rehearsal (`tests/cell-upgrade/rehearse.sh`) moves `sha-7b9904a` -> `sha-f246727` -> restore `sha-7b9904a` end-to-end.
+Both pools run `sha-a9aad36` (engine 29, `release/engine-29`, which carries `#933`, `#934`, `#935`, `#938`, `#939` with engine 27's closing, retention, cancel, and list behaviour unchanged; engine 28 was skipped). The next move target is `sha-f246727` (`#946`), engine 29 as well. CI's cell contract jobs check both commits on real cells, each with an upgrade from the cells before it with paused runs and a rollback to them. `sha-f246727` leaves a run that `sha-a9aad36` started as it is: the run stays listed and its person can cancel it, but it does not go on there. So this move, like the way back and forward again, is made with no open run. The whole-pool move rehearsal (`tests/cell-upgrade/rehearse.sh`) moves `sha-7b9904a` -> `sha-f246727` -> restore `sha-7b9904a` end-to-end.
 
 Deploy in this order:
 

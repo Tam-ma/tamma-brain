@@ -1501,7 +1501,7 @@ async fn real_cell_disputes() {
         left.on_rollback_cells().await;
     }
     // A new run there is of the version those cells can run; the new cells
-    // carry it on as it is. Before engine 22 it has no disputes.
+    // carry it on as it is, or leave the runs of those cells alone. Before engine 22 it has no disputes.
     let plain = if engine < ENGINE_22 {
         let mut plain = started(&other, "desktop-coding", BOTH).await;
         to_green(&other, &mut plain, BOTH).await;
@@ -1532,7 +1532,10 @@ async fn real_cell_disputes() {
     if let Some(left) = left_26 {
         left.on_new_cells_again().await;
     }
-    if engine < ENGINE_22 {
+    if leaves_the_runs_of("ROLLBACK") {
+        let refused = resumed_as(&other, &plain, BOTH).await;
+        left_as_it_is(&other, RB, "the rollback cells' own run", &plain, &refused).await;
+    } else if engine < ENGINE_22 {
         let mut plain = plain;
         let (_, step) = step_as(&other, &mut plain, edited(11), BOTH).await;
         assert_eq!(plain.stage, "green", "{}", shown(&step));
