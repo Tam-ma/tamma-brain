@@ -131,8 +131,8 @@ RUN_DEADLINE_SECONDS="${RUN_DEADLINE_SECONDS:-11040}"
 #   B_STOP=130s, B_UP=310s, B_DUMP=340s, B_PULL=910s,
 #   B_SESSIONS=564s (4 address lookups + 5 tries x 2 psql + 4s), B_DUMP_OP=1360s (dump + sha + verify sha + restore -f /dev/null),
 #   B_UNEXP=70s, FINAL_REPORT_BUDGET=400s (2 pool + 6 cells + 2 move file = 10*B_CMD),
-#   B_LIST=230s, GO_BACK_BUDGET=2544s (42.4m), CLOSE_TO_END_BUDGET=6172s (102.9m),
-#   TOTAL_WORST_CASE_BUDGET=10377s (173.0m) <= RUN_DEADLINE_SECONDS=11040s (184m).
+#   B_LIST=230s, GO_BACK_BUDGET=2978s (49.6m), CLOSE_TO_END_BUDGET=6606s (110.1m),
+#   TOTAL_WORST_CASE_BUDGET=10811s (180.2m) <= RUN_DEADLINE_SECONDS=11040s (184m).
 # The final report is the one exception: it always gets its own time, so that a move that ran out of time still says
 # what state it left. At most that is RUN_DEADLINE_SECONDS + FINAL_REPORT_BUDGET = 11440s (190.7m) < 195m job timeout.
 B_CMD=$((CMD_TIMEOUT + KILL_GRACE))
@@ -151,11 +151,12 @@ FINAL_REPORT_BUDGET=$((10 * B_CMD))
 # old_cells_hold_current_list: its reads end with GO_BACK_LIST_WAIT, but one that has begun may take the
 # same time again; + database container lookup + up to 3 move file writes.
 B_LIST=$((2 * GO_BACK_LIST_WAIT + KILL_GRACE + 4 * B_CMD))
-# Go-back worst case: re-stop (B_STOP) + confirm stopped (B_GROUP) + container checks (B_GROUP) +
+# Go-back worst case: re-stop (B_STOP) + confirm stopped (B_GROUP) + database lookup (B_CMD) + are the cells stopped (B_GROUP) +
+#   if they are not (there was no re-stop then): close_pool (8*B_CMD + 4), and stop and confirm as above + container checks (B_GROUP) +
 #   image/tag checks (4*B_CMD) + settings and move file writes (2*B_CMD) + up (B_UP) + parallel wait_cell_ready
 #   (WAIT_TIMEOUT + B_GROUP) + flow list (B_LIST) + open_pool (5*B_CMD) + check_cell_live x2 (2*B_GROUP) +
 #   Studio start (B_CMD) + fallback close_pool (8*B_CMD + 4) + pool state (2*B_CMD) + FINAL_REPORT_BUDGET.
-GO_BACK_BUDGET=$(( B_STOP + B_UP + WAIT_TIMEOUT + 22 * B_CMD + 5 * B_GROUP + B_LIST + FINAL_REPORT_BUDGET + 4 ))
+GO_BACK_BUDGET=$(( B_STOP + B_UP + WAIT_TIMEOUT + 31 * B_CMD + 6 * B_GROUP + B_LIST + FINAL_REPORT_BUDGET + 8 ))
 # Close-to-end (upgrade): foreign sessions (B_GROUP) + saved flow list, Studio lookup and write_move (3*B_CMD) +
 #   close_pool (8*B_CMD+4) + write_move (B_CMD) + drain (B_CMD+DRAIN_WAIT) + stop + studio_stop (2*B_STOP) +
 #   Studio stopped (B_CMD) + first assert_stopped (B_GROUP) + unclean (4*B_CMD) + clear_sessions (B_SESSIONS) + open runs (B_CMD) +
@@ -167,8 +168,9 @@ CLOSE_TO_END_BUDGET=$(( 27 * B_CMD + 4 * B_GROUP + DRAIN_WAIT + 4 + 2 * B_STOP +
 #   4 manifest reads with one shared limit (B_MANIFEST) + open runs (B_CMD) + way back and check_space (B_CMD + B_GROUP) +
 #   trial dump (B_DUMP_OP) + stuck/unexpected (B_CMD + B_UNEXP) + gateway and check_space (2*B_CMD + B_GROUP) +
 #   live checks of the other pool's cells (4*B_CMD) + the database's image (B_GROUP).
-# A move that has begun may have to pull the database's image (DB_PULL_LIMIT + KILL_GRACE + 3*B_CMD) and to start the
-#   database (B_UP + 5*B_CMD), too: 940s. It makes no trial dump (B_DUMP_OP), which takes longer, so it stays below this sum.
+# A move that has begun may have to pull the database's image (DB_PULL_LIMIT + KILL_GRACE + 3*B_CMD), to close the pool and
+#   stop the cells (8*B_CMD + 4 + B_STOP + 2*B_GROUP) and to start the database (B_UP + 5*B_CMD), too: 1534s. It makes no trial
+#   dump (B_DUMP_OP = 1360s), so it needs at most 174s more than this sum: 10985s, still below RUN_DEADLINE_SECONDS.
 # shellcheck disable=SC2034
 TOTAL_WORST_CASE_BUDGET=$(( 32 * B_CMD + 6 * B_GROUP + B_MANIFEST + B_PULL + B_DUMP_OP + B_UNEXP + CLOSE_TO_END_BUDGET ))
 
@@ -479,7 +481,7 @@ fail_stop() {
   # far it came. Only these name their own next step.
   case "$1" in
     preflight_backup|backup_verify|preflight_restore_image_mismatch|restore_flows_missing|post_move_flows_missing) BY_HAND=1 ;;
-    legacy_move_file|older_move_file|move_file_unreadable|done_file_unreadable|other_pool_*|restore_flows_stale|post_move_*|pull_db_image|database_volume|start_database|start_again_database) ;;
+    legacy_move_file|older_move_file|move_file_unreadable|done_file_unreadable|other_pool_*|restore_flows_stale|post_move_*|pull_db_image|database_volume|database_image|close_before_database|stop_before_database|start_database|start_again_database) ;;
     *) NEXT_BY_STATE=1 ;;
   esac
   echo "::error title=Pool ${POOL} ${ACTION} failed ($1)::$2" >&2
@@ -583,7 +585,7 @@ raise_flow_seq() {
 }
 
 go_back() {
-  local old_bak w_end gb_up=0 gb_rc1=0 gb_rc2=0 gb_p1 gb_p2 studio_svcs=()
+  local old_bak w_end gb_stop=0 gb_up=0 gb_rc1=0 gb_rc2=0 gb_p1 gb_p2 studio_svcs=()
   echo ">>> [${POOL}] No new cell was started yet: starting the old cells and opening the pool again" || true
   # A signal can arrive while the cells are still being stopped: let that end first (bounded).
   if [ -n "${stop_pid:-}" ]; then
@@ -609,6 +611,16 @@ go_back() {
       return 1
     fi
     STOP_STARTED=0
+  fi
+  # The start below brings back a database that does not run.
+  if ! single_running_cid "$DB_SVC" >/dev/null; then
+    stop_cells_before_db || gb_stop=$?
+    if [ "$gb_stop" -eq 1 ]; then echo "Could not confirm in the gateway that both ${POOL} cells are offline; no cell was stopped or started." >&2 || true; fi
+    if [ "$gb_stop" -eq 2 ]; then
+      echo "Could not confirm ${CELL1} and ${CELL2} are stopped before starting ${DB_SVC}." >&2 || true
+      GO_BACK_UNCONFIRMED=1
+    fi
+    if [ "$gb_stop" -ne 0 ]; then return 1; fi
   fi
   # Before starting anything: EVERY surviving container of both cells must match OLD_IMAGE_ID,
   # OLD_IMAGE_ID must still exist on the host, and OLD_IMAGE must point to it.
@@ -2134,15 +2146,44 @@ db_is_down() {
   out="$(service_cids running "$DB_SVC")" && [ -z "$out" ]
 }
 
+# Cells that run while their database is started or replaced end by themselves some seconds later: after the checks, or
+# after the pool was opened. So they are stopped cleanly first, and before that the pool is closed for sure: it may be
+# half open if an attempt was killed while opening it. Does nothing if no cell runs.
+# Returns 1 if the pool is not surely closed (no cell was touched then), 2 if the cells are not surely stopped.
+stop_cells_before_db() {
+  if inspect_pool_stopped; then return 0; fi
+  close_pool "$CELL1" || return 1
+  echo ">>> [${POOL}] Stopping ${CELL1} and ${CELL2} cleanly before ${DB_SVC} starts (-t ${STOP_TIMEOUT})"
+  run_bounded --keep-lock "$STOP_LIMIT" "${DC[@]}" stop -t "$STOP_TIMEOUT" "$CELL1" "$CELL2" </dev/null >>"$DETAIL_LOG" 2>&1 || return 2
+  inspect_pool_stopped || return 2
+  test_hook "after_stop_for_database"
+}
+
+# The next start of the cells leaves the database's container as it is: it has the image, and the name of it, that the
+# Compose file has. Returns 1 if Compose would replace it, 2 if that can't be read.
+db_stays() {
+  local ref="" want="" have="" GROUP_END=$((SECONDS + GROUP_TIMEOUT))
+  ref="$(compose_db image)" || return 2
+  want="$(image_id "$ref")"
+  have="$(run_bounded "$CMD_TIMEOUT" docker inspect --format '{{.Config.Image}} {{.Image}}' "$DB_CID" 2>>"$DETAIL_LOG")" || return 2
+  if [ -z "$ref" ] || [ -z "$want" ] || [ -z "${have#* }" ]; then return 2; fi
+  [ "$have" = "${ref} ${want}" ]
+}
+
 # Starts the pool's database, and the services named in "$@", waits until they are healthy and sets DB_CID. If the
-# database does not run, its volume has to be there: Compose would make a new, empty one.
+# database does not run, its volume has to be there: Compose would make a new, empty one. Cells that run are stopped first.
 start_pool_db() {
-  local vol=""
+  local vol="" stop_rc=0
   if ! single_running_cid "$DB_SVC" >/dev/null; then
     vol="$(compose_db volume)" || vol=""
     if [ -z "$vol" ] || [ "$(run_bounded "$CMD_TIMEOUT" docker volume inspect --format '{{.Name}}' "$vol" 2>>"$DETAIL_LOG")" != "$vol" ]; then
       fail_same_action "database_volume" "The volume with the data of ${DB_SVC} (${vol:-unknown}) is not there, or that could not be read. Nothing was started, and no new volume was made." "do nothing by hand and tell the coordinator; once the volume is there, "
     fi
+    stop_cells_before_db || stop_rc=$?
+    case "$stop_rc" in
+      1) fail_same_action "close_before_database" "${DB_SVC} does not run, but a cell of ${POOL} does, and it could not be confirmed in the gateway that both cells are offline. No cell and no database was stopped or started." "make sure that the gateway answers, then " ;;
+      2) fail_same_action "stop_before_database" "${DB_SVC} does not run, and it could not be confirmed that ${CELL1} and ${CELL2} are stopped. The database was not started." ;;
+    esac
   fi
   up_services --no-recreate "$DB_SVC" "$@"
 }
@@ -2386,7 +2427,7 @@ if [ "$FRESH_MOVE" = "0" ] || [ "$ACTION" = "start_again" ]; then fetch_db_image
 if [ "$ACTION" = "start_again" ]; then start_again; fi
 if [ "$DB_DOWN" = "1" ]; then
   echo ">>> [${POOL}] ${DB_SVC} does not run; starting it with its data"
-  start_pool_db || fail_same_action "start_database" "${DB_SVC} did not start healthy. Nothing else was touched by this attempt."
+  start_pool_db || fail_same_action "start_database" "${DB_SVC} did not start healthy. No cell was started by this attempt."
   refuse_if_foreign_session "$DB_CID"
   arm_go_back
 fi
@@ -2744,6 +2785,15 @@ else
   echo ">>> [${POOL}] Ensuring pool is closed before retrying reopening"
   close_pool "$CELL1" || fail_stop "close_pool" "Could not confirm both ${POOL} cells are offline before retrying reopening."
   stop_studio
+  # The start below replaces the database's container if the Compose file names another image for it by now.
+  if ! inspect_pool_stopped; then
+    db_rc=0; db_stays || db_rc=$?
+    if [ "$db_rc" -eq 2 ]; then
+      fail_same_action "database_image" "Could not read which image ${DB_SVC} runs, or which one the Compose file names. No cell and no database was stopped or started."
+    elif [ "$db_rc" -eq 1 ]; then
+      stop_cells_before_db || fail_stop "stop_cells" "Could not confirm that both ${POOL} cells are offline in the gateway and stopped; ${DB_SVC} was not replaced."
+    fi
+  fi
 fi
 
 if [ -z "$PHASE" ]; then

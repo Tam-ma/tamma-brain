@@ -5213,9 +5213,11 @@ e["payload"] = base64.urlsafe_b64encode(json.dumps(d).encode()).decode().rstrip(
   # O15: a move was killed while the container of its database was replaced ($3: removed or stopped). The same action starts
   # it on its volume and goes on; without that volume nothing is started, so that no empty one is made.
   o_db_down() {
-    local case="$1, then $2, database $3" from="$1" act="$2" how="$3" out rc before args
+    local case="$1, then $2, database $3" from="$1" act="$2" how="$3" out rc before args first="db "
     if [ "$from" = "none" ]; then s_done; s_gone desktop-cell-1 desktop-cell-2; : > "$stub/u/log"; else o_arrive "$from"; fi
     touch "$stub/u/$how.elsa-desktop-db" "$stub/u/no_db_volume"
+    # Cells that still run are stopped before the database starts, in a pool that is closed for sure (O17).
+    if grep -qs 'running true' "$stub/u/cell_state."*; then first="closed stopped db "; fi
     case "$act" in restore) args=(RESTORE_MOVE_ID=op-o) ;; start_again) args=() ;; *) args=(TARGET_IMAGE="$F_NEW") ;; esac
     before="$(o_files)"
     rc=0; out="$(o_u op-o-dd1 "$act" "${args[@]}" 2>&1)" || rc=$?
@@ -5226,9 +5228,10 @@ e["payload"] = base64.urlsafe_b64encode(json.dumps(d).encode()).decode().rstrip(
     rc=0; out="$(o_step "$out" STUB_DB_UP_FAILS=1)" || rc=$?
     [ "$rc" -ne 0 ] || fail "O15 ($case): a database that does not get healthy did not stop it: $out"
     o_says_step "O15 ($case, not healthy)" "$([ "$act" = start_again ] && echo start_again_database || echo start_database)" "$act" "$out"
-    if grep -E '/offline|/register|^compose (stop|up|start|rm) ' "$stub/u/log" | grep -qv '^compose up .*--no-recreate .*elsa-desktop-db' || [ "$before" != "$(o_files)" ]; then fail "O15 ($case): more than the database was touched: $(cat "$stub/u/log")"; fi
+    if [ "$(o_order)" != "$first" ] || grep '^compose up ' "$stub/u/log" | grep -qv -- '--no-recreate .*elsa-desktop-db' || [ "$before" != "$(o_files)" ]; then fail "O15 ($case): more was touched than \"$first\": $(cat "$stub/u/log")"; fi
     out="$(o_step "$out")" || fail "O15 ($case): the same action did not go on: $out"
     o_open || fail "O15 ($case): the pool is not open: $out"
+    # The attempt before has stopped the cells already.
     [[ "$(grep -E '/offline|^compose (stop|up|start) ' "$stub/u/log" | head -n1)" == "compose up "*"--no-recreate "*"elsa-desktop-db"* ]] || fail "O15 ($case): the database was not started first: $(cat "$stub/u/log")"
     if [[ "$act" =~ ^(upgrade|start_again)$ ]] && grep -qE '^db_(drop|restore|create)$' "$stub/u/log"; then fail "O15 ($case): the database was emptied or loaded"; fi
   }
@@ -5322,15 +5325,16 @@ e["payload"] = base64.urlsafe_b64encode(json.dumps(d).encode()).decode().rstrip(
     fi
     if grep -qE '^db_(drop|restore|create)$' "$stub/u/log"; then fail "O17 ($1): the database was emptied or loaded"; fi
   }
+  # With STUB_UNCLEAN=1 the cells had to be killed when their time to stop was over.
   o_old_db() {
-    local from="$1" how="$2" end="$3" what="$1, database $2, cells end $3" out rc=0 order want
+    local from="$1" how="$2" end="$3" bad="${4:-}" what="$1, database $2, cells end $3${4:+, $4}" out rc=0 order want
     o_two_run "$from"
     case "$how" in
       removed|stopped) touch "$stub/u/$how.elsa-desktop-db" ;;
       other-image) O17+=(STUB_DB_NEW_ID=1 STUB_DB_IMAGE_ID=sha256:stub-db-other) ;;
       other-name) O17+=(STUB_DB_NEW_ID=1 STUB_DB_REF=postgres:16-alpine@sha256:stub) ;;
     esac
-    out="$(o_u op-o-od "${O17[@]}" STUB_CELLS_END="$end" 2>&1)" || rc=$?
+    out="$(o_u op-o-od "${O17[@]}" STUB_CELLS_END="$end" ${bad:+"$bad"} 2>&1)" || rc=$?
     if ! o_ended_well "$from" "$rc" "$out"; then fail "O17 ($what): the pool was not opened (gateway: $(cat "$stub/u/status.desktop-cell-"[12] | tr '\n' ' ')): $out"; return 0; fi
     o_cells_stay "$what"
     order="$(o_order)"
@@ -5642,6 +5646,7 @@ TABLE
   o17=0
   for od in "o_old_db reopening removed opened" "o_old_db reopening stopped later" "o_old_db reopening other-image opened" "o_old_db reopening other-name later" \
     "o_old_db back removed opened" "o_old_db back stopped later" "o_old_db again removed opened" "o_old_db again stopped later" \
+    "o_old_db reopening removed opened STUB_UNCLEAN=1" "o_old_db reopening other-image opened STUB_UNCLEAN=1" "o_old_db back removed opened STUB_UNCLEAN=1" "o_old_db again removed opened STUB_UNCLEAN=1" \
     "o_old_db_none reopening" "o_old_db_none back" "o_old_db_none again" \
     "o_old_db_killed reopening removed after_stop_for_database" "o_old_db_killed back removed after_stop_for_database" "o_old_db_killed again removed after_stop_for_database" \
     "o_old_db_killed reopening replaced after_stop_for_database" "o_old_db_killed reopening replaced up" \

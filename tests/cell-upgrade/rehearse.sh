@@ -1710,6 +1710,46 @@ again_after="$(again_runs)"
 python3 tests/cell-upgrade/driver.py check-pool-open "$GATEWAY_URL" "$KEY_DIR"
 python3 tests/cell-upgrade/driver.py answer-question "$GATEWAY_URL" "$KEY_DIR" "${WORK_DIR}/question.json"
 section_done "A6. killed after the database was replaced with another image, then restored from the backup: the waiting run is there and is answered"
+
+# Both cells run, and their database has to be started or replaced when a killed attempt is repeated: the cells are stopped
+# first, in a pool that is closed, so that none goes on that is older than its database.
+again_started() { docker inspect --format '{{.State.StartedAt}}' "$(dc ps -q "$1")" | cut -c1-19; }
+again_newer_cells() {
+  local c db
+  db="$(again_started elsa-desktop-db)"
+  for c in desktop-cell-1 desktop-cell-2; do
+    if [ -z "$db" ] || ! [[ "$(again_started "$c")" > "$db" ]]; then again_fail "$1" "${c} started before its database"; fi
+  done
+}
+again_both_run() { [ "$(dc ps -q desktop-cell-1 desktop-cell-2 | grep -c .)" = "2" ] || again_fail "$1" "not both cells run after the kill"; }
+again_begin
+again_take_away removed
+kill_pg_at "after_one_registered" "rehearsal-again-old-db-1" start_again ""
+again_both_run "database gone"
+dc stop -t 60 elsa-desktop-db >/dev/null; dc rm -f elsa-desktop-db >/dev/null
+kill_pg_at "after_stop_for_database" "rehearsal-again-old-db-2" start_again ""
+if [ -n "$(dc ps -q desktop-cell-1 desktop-cell-2)" ] || [ -n "$(dc ps -q elsa-desktop-db)" ]; then again_fail "database gone" "the cells were not stopped before the database starts"; fi
+assert_desktop_offline "both cells were stopped before their database starts"
+again_out="$(run_wrapper "rehearsal-again-old-db-3" start_again "" 0 2>&1)"
+again_opened "database gone while both cells run" "$again_out"
+again_newer_cells "database gone"
+
+again_begin
+AGAIN_RUNS="$(again_runs)"
+grep -q '^run ' <<<"$AGAIN_RUNS" || again_fail "database replaced" "no run is open"
+kill_pg_at "after_one_registered" "rehearsal-again-old-db-4" upgrade "$NEW_TAG"
+again_both_run "database replaced"
+db_cid="$(dc ps -q elsa-desktop-db)"
+rc=0; again_out="$(run_wrapper "rehearsal-again-old-db-5" upgrade "$NEW_TAG" 0 EXTRA_COMPOSE_FILES="${EXTRA_FILES}:${WORK_DIR}/again-db.yml" 2>&1)" || rc=$?
+if [ "$rc" -ne 0 ] || ! grep -q "^POOL_MOVE_DONE action=upgrade pool=desktop tag=${NEW_TAG}$" <<<"$again_out"; then
+  tail -n 30 <<<"$again_out" >&2; again_fail "database replaced" "the reopening did not finish (rc=${rc})"
+fi
+[ "$(dc ps -q elsa-desktop-db)" != "$db_cid" ] || again_fail "database replaced" "the database was not replaced"
+again_newer_cells "database replaced"
+[ "$(again_runs)" = "$AGAIN_RUNS" ] || again_fail "database replaced" "the database does not have the same open runs"
+python3 tests/cell-upgrade/driver.py check-pool-open "$GATEWAY_URL" "$KEY_DIR"
+python3 tests/cell-upgrade/driver.py answer-question "$GATEWAY_URL" "$KEY_DIR" "${WORK_DIR}/question.json"
+section_done "A7. both cells run and their database is gone or gets another image: they are stopped first, also after one more kill, and the waiting run is answered"
 exit 0  # the refusal summary below is for the other parts
 fi
 
