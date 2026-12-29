@@ -227,7 +227,7 @@ jobs:
           chmod +x "$dir/cli-plugins/docker-compose"
           ver="$(DOCKER_CONFIG="$dir" docker compose version --short)"
           test "$ver" = "2.29.2" || { echo "::error::Expected Compose 2.29.2, got $ver"; exit 1; }
-          DOCKER_CONFIG="$dir" scripts/test-roll-cells.sh --docker
+          DOCKER_CONFIG="$dir" scripts/test-roll-cells.sh --docker --no-database
       - name: Stuck-run check after new cells are healthy
         run: scripts/test-stuck-runs.sh --postgres
       - name: Unexpected unfinished runs check (non-brain & disabled-brain)

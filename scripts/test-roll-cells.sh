@@ -16,7 +16,8 @@
 # - checks deploy/docker-compose.cells.yml, .github/workflows/deploy-hetzner.yml
 #   (including preflight Compose check before modifying the host), and docs
 #
-#   test-roll-cells.sh [--docker]
+#   test-roll-cells.sh [--docker [--no-database]]   (--no-database leaves out part F, which has nothing to do with
+#                                                    the Compose version)
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
@@ -676,6 +677,7 @@ if [ "${1:-}" = "--docker" ]; then
   cleanup_dc() {
     [ -z "$stop_events_pid" ] || kill "$stop_events_pid" 2>/dev/null || true
     docker compose -p "$proj" -f "$dc_file" --env-file "$dc_env" down -v --remove-orphans >/dev/null 2>&1 || true
+    [ ! -d "$dc_dir/cells" ] || dcells down -v >/dev/null 2>&1 || true
     rm -rf "$stub"
   }
   trap cleanup_dc EXIT
@@ -925,6 +927,46 @@ else:
     || fail "real docker: desktop-cell-2 did not roll cleanly after cell-1 repair: [$OUT]"
   [ "$(cid_of elsa-desktop-db)" = "$db_d_id" ] && [ "$(started_of elsa-desktop-db)" = "$db_d_st" ] \
     || fail "real docker: elsa-desktop-db changed during recovery"
+
+  # F. A pool without cells is new only if its database answers that it has no table of runs. The question goes to the
+  #    PostgreSQL of deploy/docker-compose.cells.yml itself, so the image, the labels and the volume are those of a
+  #    deploy; only the project name and the values in .env are made up. No cell and no gateway is started.
+  dcells() { docker compose -p "${proj}-cells" -f "$dc_dir/cells/docker-compose.cells.yml" "$@"; }
+  db_sql() { dcells exec -T elsa-desktop-db psql -X -q -v ON_ERROR_STOP=1 -U elsa -d elsa -c "$1" >/dev/null; }
+  ask_image() {
+    local want="$1" what="$2" rc=0 t0=$SECONDS
+    OUT="$(COMPOSE_PROJECT="${proj}-cells" PIN_CMD_TIMEOUT=5 bash deploy/hetzner/apply-pool-pins.sh \
+      --check-image desktop stub:none "desktop-cell-1=desktop desktop-cell-2=desktop" 2>&1)" || rc=$?
+    echo "--- real database, $what: exit $rc after $((SECONDS - t0))s"
+    [ "$rc" -eq "$want" ] || fail "real database, $what: exit $rc, want $want: [$OUT]"
+    if [ "$want" -ne 0 ] && ! grep -q 'has a database but no cells' <<<"$OUT"; then fail "real database, $what: refused for another reason: [$OUT]"; fi
+  }
+  if [ "${2:-}" != "--no-database" ]; then
+    mkdir "$dc_dir/cells"
+    cp "$compose_repo" "$dc_dir/cells/"
+    grep -oE '\$\{[A-Z0-9_]+:\?' "$compose_repo" | tr -d '${:?' | sort -u | sed 's/$/=made-up/' > "$dc_dir/cells/.env"
+    dcells up -d --wait --wait-timeout 120 elsa-desktop-db >/dev/null
+    db_cid="$(dcells ps -q elsa-desktop-db)"
+    ask_image 0 "new and empty"
+    # Still empty, but it takes the connection and does not answer. Then it does not run at all.
+    docker kill -s STOP "$db_cid" >/dev/null
+    ask_image 3 "empty, does not answer"
+    docker kill -s CONT "$db_cid" >/dev/null
+    dcells stop elsa-desktop-db >/dev/null 2>&1
+    ask_image 3 "empty, stopped"
+    # Once it runs again the answer is as before: only the missing answer was refused.
+    dcells up -d --wait --wait-timeout 120 elsa-desktop-db >/dev/null
+    ask_image 0 "empty, started again"
+    db_sql 'CREATE SCHEMA "Elsa"; CREATE TABLE "Elsa"."WorkflowInstances" ("Id" text PRIMARY KEY);'
+    ask_image 3 "table of runs without a row"
+    # The rollout gets the same answer through its own way of asking, and starts nothing.
+    rc=0; OUT="$(COMPOSE_PROJECT_NAME="${proj}-cells" bash "$script" "$dc_dir/cells/docker-compose.cells.yml" -- desktop-cell-1=desktop desktop-cell-2=desktop 2>&1)" || rc=$?
+    if [ "$rc" -ne 1 ] || ! grep -q 'has a database but no cells' <<<"$OUT" || [ -n "$(dcells ps -aq desktop-cell-1 desktop-cell-2)" ]; then
+      fail "real database: the rollout did not stop before the first cell (exit $rc): [$OUT]"
+    fi
+    db_sql "INSERT INTO \"Elsa\".\"WorkflowInstances\" VALUES ('run');"
+    ask_image 3 "table of runs with a row"
+  fi
 fi
 
 if [ "$failures" -ne 0 ]; then echo "$failures check(s) failed"; exit 1; fi
