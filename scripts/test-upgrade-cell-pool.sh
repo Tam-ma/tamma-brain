@@ -1459,10 +1459,10 @@ STUB
 
   # 5f. Stuck runs 'some', 'unknown', and missing stuck-runs.sh all report and reopen.
   for st in some unknown; do
-    out="$(run_u "op-st-$st" upgrade TARGET_IMAGE="ghcr.io/tam-ma/tamma-elsa:sha-next333" STUB_STUCK="$st" 2>&1)" || fail "stuck=$st failed"
+    out="$(run_u "op-st-$st" upgrade TARGET_IMAGE="ghcr.io/tam-ma/tamma-elsa:sha-next333" STUB_STUCK="$st" 2>&1)" || fail "stuck=$st failed: $out"
     grep -q "^stuck runs: desktop ${st}$" <<<"$out" || fail "missing stuck=$st"
   done
-  out="$(run_u op-missing upgrade TARGET_IMAGE="ghcr.io/tam-ma/tamma-elsa:sha-next334" STUCK_RUNS_SCRIPT="$stub/nope.sh" 2>&1)" || fail "missing stuck script failed"
+  out="$(run_u op-missing upgrade TARGET_IMAGE="ghcr.io/tam-ma/tamma-elsa:sha-next334" STUCK_RUNS_SCRIPT="$stub/nope.sh" 2>&1)" || fail "missing stuck script failed: $out"
   grep -q '^stuck runs: desktop unknown$' <<<"$out" || fail "missing stuck script did not report unknown"
 
   # Point 1 live test: half-failed reopen leaves PHASE=reopening; simulate desktop-cell-1 active (killed right after 1st register):
