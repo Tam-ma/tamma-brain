@@ -12,7 +12,7 @@ on:
   workflow_dispatch:
     inputs:
       date:
-        description: "Name of the backup (YYYY-MM-DD or YYYY-MM-DDTHHMMZ). Empty: the newest nightly one of the last 4 days."
+        description: "Name of the backup, as its run shows it. Empty: the newest nightly one of the last 4 days."
         required: false
         default: ""
 
@@ -48,42 +48,38 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p enc
-          get() {
-            $WRANGLER r2 object get "$BUCKET/brain/$1/$2" --file "enc/$2" --jurisdiction eu --remote \
-              </dev/null >"$RUNNER_TEMP/get.log" 2>&1 || { tail -3 "$RUNNER_TEMP/get.log"; return 1; }
-          }
+          # Refuses what is not a name. 3: clearly not there. Any other failure is no answer.
+          get() { deploy/hetzner/backup-name.sh get "$1" "$2" "enc/$2"; }
           if [ -n "$INPUT_DATE" ]; then
-            deploy/hetzner/backup-name.sh check "$INPUT_DATE"
             days=("$INPUT_DATE")
           else
-            # Only nightly backups have a name without a time.
-            days=(); for i in 0 1 2 3; do days+=("$(date -u -d "-$i day" +%F)"); done
+            # The newest nightly one; without any, the newest from before these names.
+            days=()
+            for kind in -nightly ""; do
+              for i in 0 1 2 3; do days+=("$(date -u -d "-$i day" +%F)$kind"); done
+            done
           fi
           day=""
           taken=""
           has_manifest=0
-          if [ -n "$INPUT_DATE" ]; then
-            d="$INPUT_DATE"
-            rm -f enc/manifest.json
-            if get "$d" manifest.json && taken="$(jq -er '.taken_at_ms' enc/manifest.json 2>/dev/null)" && [[ "$taken" =~ ^[0-9]{13}$ ]]; then
+          # The first COMPLETE backup (manifest.json is uploaded last by backup.yml), so
+          # one that waited on deploy.lock and is still uploading is skipped. A manifest
+          # that can't be read, or isn't good, ends the run: never another set instead.
+          for d in "${days[@]}"; do
+            rc=0; get "$d" manifest.json || rc=$?
+            [ "$rc" != 3 ] || continue
+            if [ "$rc" = 0 ] && taken="$(jq -er '.taken_at_ms' enc/manifest.json 2>/dev/null)" && [[ "$taken" =~ ^[0-9]{13}$ ]]; then
               day="$d"
               has_manifest=1
-            elif [[ "$d" != *T* ]] && get "$d" elsa-desktop.pgdump.gz.age; then
-              echo "::warning::brain/$d has no manifest.json; using midnight UTC"
-              taken=$(( $(date -u -d "$d" +%s) * 1000 ))
-              day="$d"
+              break
             fi
-          else
-            # Pick the newest COMPLETE backup (manifest.json is uploaded last by backup.yml)
-            # so a backup that waited on deploy.lock and is still uploading is skipped.
-            for d in "${days[@]}"; do
-              rm -f enc/manifest.json
-              if get "$d" manifest.json && taken="$(jq -er '.taken_at_ms' enc/manifest.json 2>/dev/null)" && [[ "$taken" =~ ^[0-9]{13}$ ]]; then
-                day="$d"
-                has_manifest=1
-                break
-              fi
-            done
+            echo "::error::the manifest of brain/$d could not be read"; exit 1
+          done
+          # Only sets with a plain date can be from before the manifest.
+          if [ -z "$day" ] && [[ "$INPUT_DATE" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}$ ]] && get "$INPUT_DATE" elsa-desktop.pgdump.gz.age; then
+            echo "::warning::brain/$INPUT_DATE has no manifest.json; using midnight UTC"
+            taken=$(( $(date -u -d "$INPUT_DATE" +%s) * 1000 ))
+            day="$INPUT_DATE"
           fi
           [ -n "$day" ] || { echo "::error::no complete backup found for ${days[*]}"; exit 1; }
           if [ "$has_manifest" = 1 ]; then

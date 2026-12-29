@@ -11,9 +11,8 @@ name: Backup Hetzner stores
 # dumps started, and each object's size and hash). After a restore, every seat
 # erasure logged since that time is replayed (docs/BACKUPS.md).
 #
-# The nightly run writes to brain/<YYYY-MM-DD>/, every other run to
-# brain/<YYYY-MM-DDTHHMMZ>/, and none to a name that already has a manifest
-# (deploy/hetzner/backup-name.sh).
+# The nightly run writes to brain/<YYYY-MM-DD>-nightly/, every other run to
+# brain/<YYYY-MM-DDTHHMMZ>-<run id>-<attempt>/ (deploy/hetzner/backup-name.sh).
 #
 # Restore: docs/BACKUPS.md. Weekly restore test: backup-restore-test.yml.
 
@@ -33,6 +32,8 @@ permissions:
 concurrency:
   group: backup-hetzner
   cancel-in-progress: false
+  # Runs wait in line. Without this, a new one cancels the one that waits.
+  queue: max
 
 env:
   # Public key only. The private key is BACKUP_AGE_PRIVATE_KEY (production env).
@@ -139,16 +140,19 @@ jobs:
           CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
         run: |
           set -euo pipefail
-          # The runner sets the event and the attempt. Runs of this workflow never
-          # overlap (concurrency), so a free name stays free until the upload ends.
-          set_name=$(deploy/hetzner/backup-name.sh name "$GITHUB_EVENT_NAME" "$GITHUB_RUN_ATTEMPT" "$TAKEN_AT_MS")
-          deploy/hetzner/backup-name.sh free "$set_name"
+          objects=(out/*.age)
+          set_name=$(deploy/hetzner/backup-name.sh name "$GITHUB_EVENT_NAME" "$GITHUB_RUN_ATTEMPT" "$TAKEN_AT_MS" "$GITHUB_RUN_ID")
+          # Two nightly runs can start on one UTC day when one is very late. Every
+          # other name holds the run's own number.
+          if [[ "$set_name" == *-nightly ]]; then
+            deploy/hetzner/backup-name.sh free "$set_name" manifest.json "${objects[@]##*/}"
+          fi
           {
             echo "### Backups for $set_name (r2://$BUCKET/brain/$set_name/, EU)"
             echo "| object | bytes | sha256 |"
             echo "|---|---|---|"
           } >> "$GITHUB_STEP_SUMMARY"
-          for f in out/*.age; do
+          for f in "${objects[@]}"; do
             name=$(basename "$f"); key="$BUCKET/brain/$set_name/$name"
             $WRANGLER r2 object put "$key" --file "$f" --content-type application/octet-stream \
               --jurisdiction eu --remote </dev/null

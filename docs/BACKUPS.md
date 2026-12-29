@@ -28,20 +28,26 @@ replay seat erasures made after the backup (step 5 of "Restoring production").
 
   The runner then copies the encrypted files and checks each one's size and
   SHA-256 against the server's. It uploads them to R2 and reads each one back
-  to compare. Last, it uploads `manifest.json`. Any mismatch, a missing store, a
-  file that is too small, or a server clock more than 10 minutes off the runner's
-  fails the run.
+  to compare. Last, it uploads `manifest.json`. Any mismatch, a missing store, or a
+  file that is too small fails the run. So does a start time from the server that,
+  once the dumps are done, is more than 10 minutes ahead of the runner's clock or
+  more than 60 minutes behind it.
 - **Where:** R2 bucket `tamma-backups` on the Tamma Cloudflare account, EU
   jurisdiction, at `brain/<name>/<object>`. A bucket lifecycle rule deletes
   objects after **30 days**.
-- **Names:** both are the UTC time the dumps started.
-  - `<YYYY-MM-DD>`: the nightly run.
-  - `<YYYY-MM-DDTHHMMZ>`, for example `2026-12-29T0230Z`: every other run (by hand,
-    after a merge that changes the workflow, or a re-run of a nightly run).
+- **Names:** each run ends with the name of its set, in the log and in the summary.
+  Both forms start with the UTC time the dumps started.
+  - `<YYYY-MM-DD>-nightly`: the nightly run.
+  - `<YYYY-MM-DDTHHMMZ>-<run id>-<attempt>`, for example `2026-12-29T0230Z-52435394053-1`:
+    every other run (by hand, after a merge that changes the workflow, or a re-run of a
+    nightly run). No two runs share such a name.
+  - `<YYYY-MM-DD>`: a set from before these names.
 
-  A run never writes to a name that already has a manifest, or when it can't tell:
-  it fails before the upload. Then start a new one by hand. Each run ends with the
-  name of its set, in the log and in the summary.
+  A second nightly run on one UTC day, after a long delay, fails before the upload if
+  anything is at its name, or if it can't tell. Then start a new one by hand.
+
+  **Never re-run a backup from before these names** (its set has a plain date): it would
+  write to the plain date again. Start a new one.
 - **`.github/workflows/backup-watch.yml`** opens an issue when the nightly backup
   failed or is missing. Only the nightly run itself counts, not a run by hand or a
   re-run, so the issue closes after the next good night.
@@ -58,7 +64,8 @@ replay seat erasures made after the backup (step 5 of "Restoring production").
   as there should be.
 - **`.github/workflows/backup-restore-test.yml`** runs weekly (Sunday 04:00 UTC),
   and can also be run by hand with the name of any set as `date`. Without one it
-  takes the newest nightly set of the last 4 days. It downloads the set, decrypts
+  takes the newest nightly set of the last 4 days, or the newest plain date if there
+  is none. A manifest that can't be read fails the test. It downloads the set, decrypts
   it, and restores it into throwaway Postgres and Redis containers on the runner,
   with no network route out. It then checks that:
   - the Elsa tables exist;

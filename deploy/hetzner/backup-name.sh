@@ -1,51 +1,77 @@
 #!/usr/bin/env bash
 # The name of a backup set: its folder under brain/ in the bucket (docs/BACKUPS.md).
 #
-#   backup-name.sh name <event> <attempt> <taken_at_ms>   prints the name
-#   backup-name.sh check <name>                           is this the form of a name?
-#   backup-name.sh free <name>                            is there no such set yet?
+#   backup-name.sh name <event> <attempt> <taken_at_ms> <run id>   prints the name
+#   backup-name.sh check <name>                     has this the form of a name?
+#   backup-name.sh get <name> <object> <file>       downloads one object
+#   backup-name.sh free <name> <object>...          is none of these objects there yet?
 #
-# The nightly run's first attempt gets <YYYY-MM-DD>; every other run, a re-run
-# of the nightly one too, gets <YYYY-MM-DDTHHMMZ>. Both are the UTC time the
-# dumps started. "free" needs BUCKET, WRANGLER and Cloudflare's credentials.
+# The nightly run's first attempt gets <YYYY-MM-DD>-nightly. Every other run, a
+# re-run of the nightly one too, gets <YYYY-MM-DDTHHMMZ>-<run id>-<attempt>, which
+# no other run can get. Both start with the UTC time the dumps started. A plain
+# <YYYY-MM-DD> is a set from before these names; no run gets it.
+#
+# "get" ends with 3 when the object is clearly not there, and with 1 when there is
+# no clear answer. "get" and "free" need BUCKET, WRANGLER and Cloudflare's credentials.
 set -euo pipefail
 export LC_ALL=C
 
-die() { echo "::error::$1"; exit 1; }
+die() { echo "::error::$1" >&2; exit 1; }
 
 name() {
-  local format=%Y-%m-%dT%H%MZ
-  [[ "${2:-}" =~ ^[1-9][0-9]*$ ]] || die "bad attempt number" >&2
-  [[ "${3:-}" =~ ^[0-9]{13}$ ]] || die "bad backup time" >&2
-  if [ "$1" = schedule ] && [ "$2" = 1 ]; then format=%Y-%m-%d; fi
-  jq -nr --argjson ms "$3" --arg f "$format" '$ms / 1000 | floor | strftime($f)'
+  local number='^[1-9][0-9]*$'
+  [[ "$2" =~ $number ]] || die "bad attempt number"
+  [[ "$3" =~ ^[0-9]{13}$ ]] || die "bad backup time"
+  [[ "$4" =~ $number ]] || die "bad run id"
+  if [ "$1" = schedule ] && [ "$2" = 1 ]; then
+    jq -nr --argjson ms "$3" '$ms / 1000 | floor | strftime("%Y-%m-%d-nightly")'
+  else
+    jq -nr --argjson ms "$3" --arg run "$4-$2" '$ms / 1000 | floor | strftime("%Y-%m-%dT%H%MZ-") + $run'
+  fi
 }
 
 check() {
   local day='[0-9]{4}-(0[1-9]|1[0-2])-(0[1-9]|[12][0-9]|3[01])' time='T([01][0-9]|2[0-3])[0-5][0-9]Z'
-  [[ "$1" =~ ^$day($time)?$ ]] || die "a backup's name is YYYY-MM-DD or YYYY-MM-DDTHHMMZ"
+  [[ "$1" =~ ^$day(-nightly|$time-[1-9][0-9]*-[1-9][0-9]*)?$ ]] \
+    || die "a backup's name is YYYY-MM-DD-nightly, YYYY-MM-DDTHHMMZ-<run id>-<attempt>, or an old YYYY-MM-DD"
+}
+
+get() {
+  local out errors gone='^[^[]*\[ERROR\] The specified key does not exist\.$'
+  check "$1"
+  : "${BUCKET:?}" "${WRANGLER:?}"
+  # shellcheck disable=SC2086 # WRANGLER is a command with its arguments
+  if out="$($WRANGLER r2 object get "$BUCKET/brain/$1/$2" --file "$3" --jurisdiction eu --remote </dev/null 2>&1)"; then
+    return 0
+  fi
+  rm -f -- "$3"
+  # wrangler says this for a 404 and for nothing else. The text of another failure
+  # can contain the same words, so they must be all of its only error line.
+  # shellcheck disable=SC2001 # a pattern, not a fixed text
+  errors="$(sed $'s/\x1b\\[[0-9;]*m//g' <<<"$out" | grep -F '[ERROR]' || true)"
+  if [[ "$errors" =~ $gone ]]; then return 3; fi
+  tail -n 3 <<<"$out" >&2
+  return 1
 }
 
 free() {
-  local tmp
-  check "$1"
-  : "${BUCKET:?}" "${WRANGLER:?}"
+  local name="$1" object rc tmp; shift
   tmp="$(mktemp -d)"
   # shellcheck disable=SC2064 # the folder of now
   trap "rm -rf -- '$tmp'" EXIT
-  # shellcheck disable=SC2086 # WRANGLER is a command with its arguments
-  if $WRANGLER r2 object get "$BUCKET/brain/$1/manifest.json" --file "$tmp/manifest.json" \
-      --jurisdiction eu --remote </dev/null >"$tmp/log" 2>&1; then
-    die "brain/$1 already has a manifest; nothing was uploaded. Start a new backup by hand."
-  fi
-  # wrangler's words for "404", and for nothing else. Any other answer is not a yes.
-  grep -qF 'The specified key does not exist.' "$tmp/log" \
-    || die "brain/$1 could not be checked; nothing was uploaded. Start a new backup by hand."
+  for object in "$@"; do
+    rc=0
+    get "$name" "$object" "$tmp/object" || rc=$?
+    case "$rc" in
+      3) ;;
+      0) die "brain/$name/$object is already there; nothing was uploaded. Start a new backup by hand." ;;
+      *) die "brain/$name/$object could not be read; nothing was uploaded. Start a new backup by hand." ;;
+    esac
+  done
 }
 
-case "${1:-}" in
-  name) name "${2:-}" "${3:-}" "${4:-}" ;;
-  check) check "${2:-}" ;;
-  free) free "${2:-}" ;;
-  *) die "usage: backup-name.sh name|check|free ..." ;;
+case "${1:-}/$#" in
+  name/5 | check/2 | get/4) "$@" ;;
+  free/[3-9]) "$@" ;;
+  *) die "usage: backup-name.sh name|check|get|free ... (see the top of this file)" ;;
 esac
