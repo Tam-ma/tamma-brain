@@ -561,7 +561,7 @@ grep -qi 'Elsa upgrade' "$wf" || fail "$wf missing comment about the later Elsa 
 grep -qi 'Elsa upgrade' "$script" || fail "$script missing comment about the later Elsa upgrade"
 
 # Deploy README notes.
-grep -qi 'Start a stopped cell again' "$doc" || fail "$doc missing note that a stopped cell must be started again before the next deploy"
+grep -qi 'so a deploy can repair a cell that is down' "$doc" || fail "$doc missing note on what a deploy does when a cell does not answer"
 grep -qi 'waiting for health' "$doc" || fail "$doc missing note that the rollout budget limits waiting for health"
 grep -qi 'locked at both' "$doc" || fail "$doc missing note that a run locked at both samples can be missed"
 

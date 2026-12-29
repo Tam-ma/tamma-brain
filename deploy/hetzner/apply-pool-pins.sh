@@ -92,18 +92,24 @@ pool_image_ids() {
 # Prints the flow channel of each cell container of this pool: what it reports via /internal/brain/v1/health.
 # A cell that gives no answer (stopped, or starting again because its database is gone) counts with the channel
 # its container was made with. A container's settings never change, so that is what it runs once it is up again.
-# Without this a deploy could never repair a cell that is down. An answer without a channel is refused as before.
+# Without this a deploy could never repair a cell that is down. An answer without a channel is refused as before, and
+# so is one that breaks off twice. Codes 125 to 128 are docker's own: the command never ran, what it prints is no answer.
 pool_cell_channels() {
-  local entry cids cid body ch env
+  local entry cids cid body ch env rc
   for entry in $CELLS_IN; do
     if [ "${entry#*=}" != "$1" ]; then continue; fi
     cids="$(run_bounded "$PIN_CMD_TIMEOUT" docker ps -aq --no-trunc --filter "$PROJECT_LABEL" --filter "label=com.docker.compose.service=${entry%%=*}" --filter "label=com.docker.compose.oneoff=False" </dev/null)" || return 1
     for cid in $cids; do
-      body="$(run_bounded "$PIN_CMD_TIMEOUT" docker exec "$cid" curl --http2-prior-knowledge -sS --max-time 5 http://localhost:8080/internal/brain/v1/health </dev/null 2>/dev/null)" || body=""
+      body="$(run_bounded "$PIN_CMD_TIMEOUT" docker exec "$cid" curl --http2-prior-knowledge -sS --max-time 5 http://localhost:8080/internal/brain/v1/health </dev/null 2>/dev/null)" && rc=0 || rc=$?
+      if [ "$rc" -ne 0 ] && [ -n "$body" ]; then
+        body="$(run_bounded "$PIN_CMD_TIMEOUT" docker exec "$cid" curl --http2-prior-knowledge -sS --max-time 5 http://localhost:8080/internal/brain/v1/health </dev/null 2>/dev/null)" && rc=0 || rc=$?
+      fi
+      if [ "$rc" -ge 125 ] && [ "$rc" -le 128 ]; then body=""; fi
+      if [ "$rc" -ne 0 ] && [ -n "$body" ]; then return 1; fi
       if [ -z "$body" ]; then
         env="$(run_bounded "$PIN_CMD_TIMEOUT" docker inspect --format '{{range .Config.Env}}{{println .}}{{end}}' "$cid" </dev/null 2>/dev/null)" || return 1
         ch="$(sed -n 's/^TAMMA_BRAIN_FLOWS_CHANNEL=//p' <<<"$env")"
-        [[ "$ch" =~ ^[a-z0-9-]+$ ]] || return 1
+        case "$ch" in production|staging) ;; *) return 1 ;; esac
         echo "Cell ${entry%%=*} does not answer; its container is set to flow channel ${ch}." >&2
         printf '%s\n' "$ch"
         continue

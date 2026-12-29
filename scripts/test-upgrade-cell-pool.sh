@@ -221,6 +221,10 @@ case "${1:-}" in
       if [[ "${!#}" == *":${i%%=*}" ]]; then echo "${i#*=}"; exit 0; fi
     done; exit 1 ;;
   exec)
+    if [ -n "${PINS_BREAKS_OFF:-}" ]; then
+      printf 'asked\n' >> "${PINS_ASKED:-/dev/null}"
+      if [ "${PINS_BREAKS_ONCE:-0}" != "1" ] || [ "$(wc -l < "$PINS_ASKED")" -eq 1 ]; then printf '%s' "$PINS_BREAKS_OFF"; exit "${PINS_BREAKS_CODE:-18}"; fi
+    fi
     if [ "${PINS_HEALTH_BAD:-0}" = "1" ] || [[ " ${PINS_DOWN:-} " == *" ${2#cid-} "* ]]; then exit 1; fi
     if [ "${PINS_HEALTH_NO_FLOWS:-0}" = "1" ]; then printf '{"ready":true}\n'; exit 0; fi
     printf '{"ready":true,"flows":{"channel":"%s","seq":1,"checked_at":"2026-01-01T00:00:00Z","last_failure":null}}\n' "${PINS_FLOW_CHANNEL:-production}" ;;
@@ -4694,7 +4698,7 @@ run_pins_b1() {
   local rc=0 out=""
   out="$(PATH="$stub/pins/bin:$PATH" env "$@" \
     SAVED_ELSA_TAG_DESKTOP="sha-7b9904a" SAVED_ELSA_TAG_SAAS="sha-7b9904a" \
-    bash "$pins" "$stub/b1/old.env" "$stub/b1/new.env" "$stub/b1/state" "desktop-cell-1=desktop saas-cell-1=saas" 2>&1)" || rc=$?
+    bash "$pins" "$stub/b1/old.env" "$stub/b1/new.env" "$stub/b1/state" "${b1_entries:-desktop-cell-1=desktop saas-cell-1=saas}" 2>&1)" || rc=$?
   [ "$rc" -eq "$want_rc" ] || fail "B1 ($what): rc=$rc, want $want_rc ($out)"
   printf '%s' "$out"
 }
@@ -4717,9 +4721,17 @@ if ! grep -q "Cell desktop-cell-1 does not answer; its container is set to flow 
 fi
 run_pins_b1 0 "every cell down" "production" PINS_CELLS="$b1_cells" PINS_IMAGES="$b1_imgs" PINS_HEALTH_BAD=1 PINS_ENV_CHANNEL=production >/dev/null
 run_pins_b1 3 "cell down, changed channel" "staging" PINS_CELLS="$b1_cells" PINS_IMAGES="$b1_imgs" PINS_HEALTH_BAD=1 PINS_ENV_CHANNEL=production >/dev/null
-run_pins_b1 3 "cell down on another channel than the others" "production" PINS_CELLS="desktop-cell-1=sha256:c desktop-cell-2=sha256:c saas-cell-1=sha256:c" PINS_IMAGES="$b1_imgs" PINS_DOWN="desktop-cell-1" PINS_ENV_CHANNEL=staging >/dev/null
+b1_entries="desktop-cell-1=desktop desktop-cell-2=desktop saas-cell-1=saas" run_pins_b1 3 "cell down on another channel than the others" "production" PINS_CELLS="desktop-cell-1=sha256:c desktop-cell-2=sha256:c saas-cell-1=sha256:c" PINS_IMAGES="$b1_imgs" PINS_DOWN="desktop-cell-1" PINS_ENV_CHANNEL=staging >/dev/null
 run_pins_b1 3 "cell down, another image" "production" PINS_CELLS="desktop-cell-1=sha256:other saas-cell-1=sha256:c" PINS_IMAGES="$b1_imgs" PINS_DOWN="desktop-cell-1" PINS_ENV_CHANNEL=production >/dev/null
 run_pins_b1 3 "an answer without a channel, whatever the container says" "production" PINS_CELLS="$b1_cells" PINS_IMAGES="$b1_imgs" PINS_HEALTH_NO_FLOWS=1 PINS_ENV_CHANNEL=production >/dev/null
+# An answer that breaks off is asked for once more and then refused; the container's settings don't stand in for it.
+run_pins_b1 3 "half an answer" "production" PINS_CELLS="$b1_cells" PINS_IMAGES="$b1_imgs" PINS_BREAKS_OFF='{"flows":{"chan' PINS_ENV_CHANNEL=production >/dev/null
+run_pins_b1 3 "another channel, then broken off" "production" PINS_CELLS="$b1_cells" PINS_IMAGES="$b1_imgs" PINS_BREAKS_OFF='{"flows":{"channel":"staging"}}' PINS_BREAKS_CODE=28 PINS_ENV_CHANNEL=production >/dev/null
+: > "$stub/b1/asked"
+run_pins_b1 0 "broken off once" "production" PINS_CELLS="$b1_cells" PINS_IMAGES="$b1_imgs" PINS_BREAKS_OFF='{"flows":{"chan' PINS_BREAKS_ONCE=1 PINS_ASKED="$stub/b1/asked" PINS_FLOW_CHANNEL=production >/dev/null
+run_pins_b1 0 "docker could not run the command" "production" PINS_CELLS="$b1_cells" PINS_IMAGES="$b1_imgs" PINS_BREAKS_OFF='OCI runtime exec failed' PINS_BREAKS_CODE=126 PINS_ENV_CHANNEL=production >/dev/null
+out_b1_odd="$(run_pins_b1 3 "a channel nobody knows" "production" PINS_CELLS="$b1_cells" PINS_IMAGES="$b1_imgs" PINS_HEALTH_BAD=1 PINS_ENV_CHANNEL=not-a-channel)"
+if grep -q "not-a-channel" <<<"$out_b1_odd"; then fail "B1 (a channel nobody knows): must not print the value: $out_b1_odd"; fi
 run_pins_b1 3 "missing flows.channel" "production" PINS_CELLS="$b1_cells" PINS_IMAGES="$b1_imgs" PINS_HEALTH_NO_FLOWS=1 >/dev/null
 
 if [ "$failures" -gt 0 ]; then echo "test-upgrade-cell-pool.sh: $failures failure(s)" >&2; exit 1; fi
