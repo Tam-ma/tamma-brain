@@ -2,7 +2,7 @@
 """Tests of deploy/hetzner/compare-backups.py, and the made-up stores for the test
 with Docker (test-compare-backups.sh).
 
-    test-compare-backups.py                          the unit tests
+    test-compare-backups.py [Class.test]             the unit tests
     test-compare-backups.py sql <from|to> <cell> <all|explained>
     test-compare-backups.py redis <from|to> <all|explained>      commands for redis-cli
     test-compare-backups.py log <all|explained>                  the deletion log
@@ -53,6 +53,7 @@ def directive(**d):
 
 
 AWAITS = directive(kind="await_human", stageId="s", bookmarkId="b")
+MIN = 60_000
 
 
 def instance(name, created, updated, seat="kept", pool="desktop", parent=None, status="Running", what=None, **props):
@@ -65,6 +66,18 @@ def instance(name, created, updated, seat="kept", pool="desktop", parent=None, s
             "created": T0 + created * H, "updated": T0 + updated * H,
             # A text with a \u0000, as the cell may store one.
             "data": json.dumps({"status": status, "note": "a\u0000b", "properties": p})}
+
+
+def claim(name, at, pool="desktop"):
+    return {f"madeup-{pool}-{name}": (f"madeup-{pool}-{name}", int(T0 + at * H))}
+
+
+def dev(seat, what):
+    return f"{P}dev:{{madeup-t-{seat}/madeup-s-{seat}}}:{what}"
+
+
+def entry(at, seat, tenant=None, kind="erase"):
+    return {"name": f"{kind}/{int(at):013d}/madeup-t-{tenant or seat}/madeup-s-{seat}", "expiration": 0}
 
 
 def scenario(explained=False):
@@ -92,21 +105,25 @@ def scenario(explained=False):
             out[table] |= more
         return out
 
-    claim = lambda name, at: {f"madeup-desktop-{name}": (f"madeup-desktop-{name}", T0 + at * H)}
     first = {"desktop": ([kept, *gone], rows([kept, *gone], "desktop", {
         cb.CLAIMS: claim("idle", -30) | claim("long-gone", -160),
         "Elsa.KeyValuePairs": {} if explained else {"madeup-pair": (None, None)}})),
         "saas": ([saas_kept, *saas_gone], rows([saas_kept, *saas_gone], "saas", {}))}
-    second = {"desktop": ([kept], rows([kept], "desktop", {cb.CLAIMS: claim("idle", 20) | claim("old", 17)})),
-              "saas": ([saas_kept], rows([saas_kept], "saas", {}))}
+    # Who deletes a run takes the claim of each of its instances.
+    second = {"desktop": ([kept], rows([kept], "desktop", {
+        cb.CLAIMS: claim("idle", 20) | claim("idle-child", 20) | claim("old", 17) | claim("erased", 23.4)})),
+              "saas": ([saas_kept], rows([saas_kept], "saas", {cb.CLAIMS: claim("erased", 23.4, "saas")}))}
 
     # name -> (type, expiry in hours after T0 or None, content)
-    dev = lambda s, k: f"{P}dev:{{madeup-t-{s}/madeup-s-{s}}}:{k}"
     was = {
         f"{P}dpop:{'0a' * 32}": ("string", 2, "1"),
+        # Past at the first save already, an hour before it, and at it.
+        f"{P}dpop:{'0b' * 32}": ("string", -2, "1"),
+        f"{P}dpop:{'0c' * 32}": ("string", -1, "1"),
+        f"{P}dpop:{'0d' * 32}": ("string", 0, "1"),
         f"{P}hwm:{scope('kept')}": ("string", 40, "1"),
         f"{P}pos:{scope('kept')}": ("string", None, "x"),
-        f"{P}pos:{scope('idle')}": ("string", None, "x"),
+        f"{P}pos:{scope('ended')}": ("string", None, "x"),
         f"{P}head:{scope('ended')}": ("string", None, "x"),
         dev("kept", "active"): ("hash", None, ["madeup-d-1", "madeup-d-2"]),
         dev("erased", "active"): ("hash", None, ["madeup-d-3"]),
@@ -114,16 +131,23 @@ def scenario(explained=False):
         f"{P}pin:{{desktop}}:madeup-t-erased": ("string", None, "cell"),
         f"{P}cells:{{cells}}:map": ("hash", None, ["cell"]),
         f"{P}gh:seat:{{madeup-t-kept/madeup-s-kept}}:binds": ("zset", None, T0 + 3 * H),
+        # A link the erased seat made, with its reverse index.
+        f"{P}gh:inst:{{1}}:links": ("hash", None, ["madeup-t-erased"]),
+        f"{P}gh:inst:{{1}}:seen": ("hash", None, ["madeup-t-erased"]),
+        f"{P}gh:inst:{{1}}:allow:madeup-t-erased": ("set", None, ["7"]),
+        f"{P}gh:seat:{{madeup-t-erased/madeup-s-erased}}:links": ("set", None, ["1"]),
+        f"{P}gh:tenant:{{madeup-t-erased}}:insts": ("set", None, ["1"]),
     }
     now = {k: v for k, v in was.items() if "kept" in k or "cells" in k}
     del now[f"{P}gh:seat:{{madeup-t-kept/madeup-s-kept}}:binds"]
     now |= {f"{P}hwm:{scope('kept')}": was[f"{P}hwm:{scope('kept')}"], f"{P}pos:{scope('kept')}": ("string", None, "y"),
             f"{P}term:{scope('ended')}": ("string", None, "x"),
-            dev("erased", "revoked"): ("set", 30, ["!erased", "madeup-d-3"])}
+            dev("erased", "revoked"): ("set", 24.5, ["!erased", "madeup-d-3"])}
     if not explained:
         was |= {
             f"{P}hwm:{scope('unexplained')}": ("string", 40, "1"),
             f"{P}pos:{scope('unexplained')}": ("string", None, "x"),
+            f"{P}pos:{scope('idle')}": ("string", None, "x"),
             f"{P}pos:{scope('child')}": ("string", None, "x"),
             dev("kept", "active"): ("hash", None, [f"madeup-d-{n}" for n in (1, 2, 4, 5)]),
             dev("unlisted", "active"): ("hash", None, ["madeup-d-6"]),
@@ -131,19 +155,24 @@ def scenario(explained=False):
             "madeup:thing": ("string", None, "x"),
         }
         now |= {dev("kept", "revoked"): ("set", None, ["madeup-d-4"])}
-    log = [{"name": f"erase/{at:013d}/madeup-t-{s}/madeup-s-{s}", "expiration": 0}
-           for at, s in ((T0 + 5 * H, "erased"), (T0 - 5 * H, "unlisted"), (T0 - 5 * H, "kept"))]
+    log = [entry(T0 + 23.5 * H, "erased"), entry(T0 - 5 * H, "unlisted"), entry(T0 - 5 * H, "kept")]
     return {"from": {"cells": first, "keys": was}, "to": {"cells": second, "keys": now}, "log": log}
 
 
 # --- The scenario as the files compare-backups.sh writes ------------------------
 
 
+def set_lines(keys):
+    active = [c for k, (_, _, c) in keys.items() if k.endswith(":active")]
+    tenants = {k.rsplit(":", 1)[1] for k in keys if cb.kind_of(k)[0] == "pin"}
+    return [f"set seats {len(active)}", f"set devices {sum(map(len, active))}", f"set tenants {len(tenants)}"]
+
+
 def write(folder, s):
     for side, at in (("from", T0), ("to", T1)):
         d = folder / side
         d.mkdir(parents=True)
-        d.joinpath("manifest.json").write_text(json.dumps({"taken_at_ms": at - 60_000, "objects": []}))
+        d.joinpath("manifest.json").write_text(json.dumps({"taken_at_ms": at - s.get("dumps", MIN), "objects": []}))
         d.joinpath("redis.time").write_text(f"{at // 1000}\n")
         counts = [f"time {at}"]
         for pool, (instances, rows) in s[side]["cells"].items():
@@ -153,12 +182,13 @@ def write(folder, s):
             counts += [f"table {pool} {t} {len(rs)}" for t, rs in rows.items()] + [f"ok {pool}"]
         keys = []
         for name, (kind, expiry, content) in s[side]["keys"].items():
-            key = {"k": name, "e": -1 if expiry is None else T0 + expiry * H}
+            key = {"k": name, "t": kind, "e": -1 if expiry is None else int(T0 + expiry * H)}
             key |= {"hash": {"fields": content}, "set": {"members": content}, "zset": {"score": str(content)}}.get(kind, {})
             keys.append(key)
         d.joinpath("redis.keys").write_text("".join(json.dumps(k) + "\n" for k in keys) + "end\n")
         kinds = Counter(f"keys {cb.kind_of(k['k'])[0]} {'none' if k['e'] < 0 else 'expiry'}" for k in keys)
-        counts += [f"{k} {n}" for k, n in kinds.items()] + ["ok redis", "end"]
+        d.joinpath("redis.total").write_text(f"{len(keys)}\n")
+        counts += [f"{k} {n}" for k, n in kinds.items()] + set_lines(s[side]["keys"]) + ["ok redis", "end"]
         d.joinpath("counts").write_text("\n".join(counts) + "\n")
     folder.joinpath("live").write_text((folder / "to/counts").read_text())
     folder.joinpath("deletion-log.json").write_text(json.dumps(s["log"]))
@@ -194,7 +224,7 @@ def redis_commands(keys):
         else:
             yield f"SET {name} {content}"
         if expiry is not None:
-            yield f"PEXPIREAT {name} {T0 + expiry * H}"
+            yield f"PEXPIREAT {name} {int(T0 + expiry * H)}"
 
 
 def ids():
@@ -223,11 +253,8 @@ def stand_in(path):
     was = scenario()["from"]["keys"]
     print("\n".join(f"keys {k} {n}" for k, n in Counter(
         f"{cb.kind_of(k)[0]} {'none' if v['ttl'] < 0 else 'expiry'}" for k, v in keys.items()).items()))
-    keys[P + "gone:madeup"] = {"ttl": -2, "len": 0}  # expired between two questions
     keys["madeup; a name\twith more"] = {"ttl": -1, "len": 0}
-    seats = {s for s, _ in cb.Redis.devices({k: {"fields": c} for k, (_, _, c) in was.items() if isinstance(c, list)})}
-    devices = sum(len(c) for k, (_, _, c) in was.items() if k.endswith(":active"))
-    print(f"keys other unread 1\nset seats {len(seats)}\nset devices {devices}\nset tenants {len(cb.Redis.tenants(was))}")
+    print("\n".join(["keys other unread 1", *set_lines(was)]))
     for cell in ("desktop", "saas"):
         print(f"table {cell} Elsa.Bookmarks 4\ntable {cell} Elsa.WorkflowInstances 2\nok {cell}")
     print("ok redis\nend")
@@ -239,7 +266,10 @@ def stand_in(path):
 WORDS = {"covered", "not covered", "could not tell", "finished", "not finished"}
 
 
-class Compare(unittest.TestCase):
+IDS = ids()
+
+
+class Base(unittest.TestCase):
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
@@ -257,7 +287,7 @@ class Compare(unittest.TestCase):
             sys.argv = old
         self.output, self.report = out.getvalue(), (self.dir / "report.md").read_text()
         for text, what in ((self.output, "output"), (self.report, "report")):
-            for i in ids():
+            for i in IDS:
                 self.assertNotIn(i, text, f"an id in the {what}")
         # Public, so it is the same whatever was found.
         self.assertEqual(self.output, "The answers are in the report.\n")
@@ -266,12 +296,13 @@ class Compare(unittest.TestCase):
         self.assertLessEqual(set(checks.values()), WORDS)
         return checks
 
+
+class Compare(Base):
     def parts(self, s=None):
         write(self.dir, s or scenario())
         first, second = cb.Backup(self.dir / "from"), cb.Backup(self.dir / "to")
         log = cb.DeletionLog(json.loads((self.dir / "deletion-log.json").read_text()), T0, T1, T1 + 24 * H)
-        cells = [cb.Cell(first, second, p, T1, log) for p in ("desktop", "saas")]
-        return cells, cb.Redis(first, second, T1, log, cells)
+        return [cb.Cell(first, second, p, log) for p in ("desktop", "saas")], cb.Redis(first, second, log)
 
     def test_every_class_of_run(self):
         (desktop, saas), _ = self.parts()
@@ -282,7 +313,7 @@ class Compare(unittest.TestCase):
             "madeup-desktop-waiting": "waits without a deadline",
             "madeup-desktop-unexplained": "none"})
         self.assertEqual(saas.gone, {"madeup-saas-erased": "in the deletion log", "madeup-saas-idle": "none"})
-        self.assertEqual((desktop.gone_instances, desktop.recorded, desktop.recorded_idle), (6, 2, 2))
+        self.assertEqual(desktop.gone_instances, 6)
         self.assertEqual(desktop.definitions, (3, 3, 0, 0))
 
     def test_rows_of_other_tables(self):
@@ -296,16 +327,18 @@ class Compare(unittest.TestCase):
     def test_every_class_of_key(self):
         _, redis = self.parts()
         self.assertEqual(redis.kinds, {
-            "dpop": Counter({"expired": 1}), "hwm": Counter({"none": 1}),
-            "pos": Counter({"its run ended": 1, "none": 1, "its run is not known": 1}),
+            "dpop": Counter({"expired": 4}), "hwm": Counter({"none": 1}),
+            "pos": Counter({"its run ended": 1, "no record of its end": 3}),
             "head": Counter({"its run ended": 1}),
             "dev-active": Counter({"in the deletion log": 1, "none": 1}),
             "pin": Counter({"in the deletion log": 1, "none": 1}),
+            **{k: Counter({"in the deletion log": 1}) for k in (
+                "gh-inst-links", "gh-inst-seen", "gh-inst-allow", "gh-seat-links", "gh-tenant-insts")},
             "gh-seat-binds": Counter({"expired": 1}), "other": Counter({"none": 1})})
-        self.assertEqual(redis.sets["seats"], (3, 1, Counter({"in the deletion log": 1, "none": 1})))
-        self.assertEqual(redis.sets["devices"], (6, 2, Counter({
+        self.assertEqual(redis.sets["seats"], (3, 1, 2, Counter({"in the deletion log": 1, "none": 1})))
+        self.assertEqual(redis.sets["devices"], (6, 2, 4, Counter({
             "in the deletion log": 1, "device revoked, not in the deletion log": 1, "none": 2})))
-        self.assertEqual(redis.sets["tenants"], (3, 1, Counter({"in the deletion log": 1, "none": 1})))
+        self.assertEqual(redis.sets["tenants"], (3, 1, 2, Counter({"in the deletion log": 1, "none": 1})))
 
     def test_words(self):
         checks = self.run_it(scenario())
@@ -322,8 +355,9 @@ class Compare(unittest.TestCase):
         # Written out here: only these may ever be called covered.
         self.assertEqual(cb.COVERED, {"older than the hard age", "idle past the limit", "in the deletion log", "expired",
                                       "its run ended", "old claim record"})
-        self.assertEqual(cb.UNCOVERED, {"waits without a deadline", "part of the run is still there",
-                                        "device revoked, not in the deletion log", "belongs to no run", "none"})
+        self.assertEqual(cb.UNCOVERED, {"waits without a deadline", "part of the run is still there", "none", "its claim says otherwise",
+                                        "in the deletion log, but the seat's devices say otherwise", "a claim record that went too early",
+                                        "device revoked, not in the deletion log", "belongs to no run"})
         for classes, word in ((cb.COVERED, "covered"), (cb.UNCOVERED, "not covered"), (cb.UNKNOWN, "could not tell")):
             for c in classes:
                 self.assertEqual(cb.word(Counter({c: 1})), word, c)
@@ -339,8 +373,9 @@ class Compare(unittest.TestCase):
         def put(name, text):
             return lambda d: (d / name).write_text(text)
 
-        # Whether a run ended, and so its keys, is asked of its database.
-        db, redis = {"runs, desktop", "other rows, desktop", "keys"}, {"keys", "seats", "devices", "tenants"}
+        db, redis = {"runs, desktop", "other rows, desktop"}, {"keys", "seats", "devices", "tenants"}
+        # Without the time of its Redis, the first backup does not say from when on the log counts.
+        logged = db | {"runs, saas", "other rows, saas"}
         every = db | {"runs, saas", "other rows, saas"} | redis
         cases = {
             "an export is cut": (cut("from/desktop.instances"), db),
@@ -351,7 +386,7 @@ class Compare(unittest.TestCase):
             "the counts have no end": (cut("from/counts"), every),
             "keys are cut": (cut("to/redis.keys"), redis),
             "the time of Redis is of another day": (put("to/redis.time", str(T1 // 1000 + 86400)), redis),
-            "Redis was not read": (lambda d: (d / "from/redis.time").rename(d / "x"), redis),
+            "Redis was not read": (lambda d: (d / "from/redis.time").rename(d / "x"), redis | logged),
             "no manifest": (lambda d: (d / "from/manifest.json").rename(d / "x"), every),
             "the wrong way round": (put("from/manifest.json", json.dumps({"taken_at_ms": T1 + H})), every),
             "no log": (lambda d: (d / "deletion-log.json").rename(d / "x"), every),
@@ -386,7 +421,7 @@ class Compare(unittest.TestCase):
             with self.assertRaises(cb.Unreadable):
                 cb.DeletionLog(entries, T0, T1, now)
         log = cb.DeletionLog(entries, T0, T1, T1 + H)
-        self.assertEqual(log.seats, {("madeup-t-erased", "madeup-s-erased")})
+        self.assertEqual(log.seat(("madeup-t-erased", "madeup-s-erased")), [T0 + 23.5 * H])
 
     def test_live_differences_are_listed(self):
         def spoil(d):
@@ -421,16 +456,16 @@ class Compare(unittest.TestCase):
         # When a wait ended counts like an update.
         self.assertEqual(self.age(run(AnsweredAt=str(T0 - 1 * H))), none)
         self.assertEqual(self.age(run(AWAITS)), waits)
-        self.assertEqual(self.age(run(directive(kind="await_human", expiresAtMs=T0))), idle)
+        self.assertEqual(self.age(run(directive(kind="await_human", stageId="s", expiresAtMs=T0))), idle)
         self.assertEqual(self.age(run(AWAITS, status="Finished")), idle)
-        self.assertEqual(self.age(run(directive(kind="retry_wait"))), waits)
-        self.assertEqual(self.age(run(directive(kind="retry_wait", retryAtMs=T0))), none)
-        self.assertEqual(self.age(run(directive(kind="execute", bookmarkId="b"), StepWait="b|5")), waits)
-        self.assertEqual(self.age(run(directive(kind="execute", bookmarkId="b"), StepWait="c|5")), idle)
+        self.assertEqual(self.age(run(directive(kind="retry_wait", stageId="s"))), waits)
+        self.assertEqual(self.age(run(directive(kind="retry_wait", stageId="s", retryAtMs=T0))), none)
+        self.assertEqual(self.age(run(directive(kind="execute", stageId="s", bookmarkId="b"), StepWait="b|5")), waits)
+        self.assertEqual(self.age(run(directive(kind="execute", stageId="s", bookmarkId="b"), StepWait="c|5")), idle)
         step = lambda **p: json.dumps({"exact_calls": [{"action": "forge.pr.checks.wait", "params": p}]})
-        self.assertEqual(self.age(run(directive(kind="execute", stepJson=step(), sentAtMs=T0))), waits)
-        self.assertEqual(self.age(run(directive(kind="execute", stepJson=step(deadline_minutes=60), sentAtMs=T0))), none)
-        self.assertEqual(self.age(run(directive(kind="execute", stepJson=step(deadline_minutes=60), sentAtMs=T0 - 30 * H))), idle)
+        self.assertEqual(self.age(run(directive(kind="execute", stageId="s", stepJson=step(), sentAtMs=T0))), waits)
+        self.assertEqual(self.age(run(directive(kind="execute", stageId="s", stepJson=step(deadline_minutes=60), sentAtMs=T0))), none)
+        self.assertEqual(self.age(run(directive(kind="execute", stageId="s", stepJson=step(deadline_minutes=60), sentAtMs=T0 - 30 * H))), idle)
         # A wait of a child counts only while its parent can still get to it.
         child = instance("idle-child", -40, -30, parent="idle", what=AWAITS)
         self.assertEqual(self.age(run(), child), waits)
@@ -451,6 +486,8 @@ class Compare(unittest.TestCase):
         self.run_it(scenario())
         self.assertNotIn("further apart than the idle limit", self.report)
         global T1
+        self.assertIn("less than 5 minutes from a backup", self.report)
+        self.assertNotIn("record of the delete", self.report)
         old, T1 = T1, T0 + 48 * H
         try:
             self.dir = self.dir.parent / "far"
@@ -464,24 +501,364 @@ class Compare(unittest.TestCase):
     def test_every_documented_key_has_a_kind(self):
         found = 0
         for name in ("keys.rs", "github.rs"):
-            for row in re.findall(r"^//! \| `<p>:([^`]+)`", (ROOT / "crates/tamma-brain-redis/src" / name).read_text(), re.M):
+            for row, of in re.findall(r"^//! \| `<p>:([^`]+)` \| (\w+) \|", (ROOT / "crates/tamma-brain-redis/src" / name).read_text(), re.M):
                 for form, value in (("<hex proof id>", "a" * 64), ("<hex scope>", "a" * 32), ("<op>", "next"), ("<step_seq>", "1"),
                                     ("<pool>", "saas"), ("<sha256 hex>", "a" * 64), ("<id>", "1"), ("<repo>", "1"),
                                     ("<tenant>", "t"), ("<seat>", "s")):
                     row = row.replace(form, value)
                 self.assertNotEqual(cb.kind_of(P + row)[0], "other", row)
+                self.assertEqual(cb.TYPES[cb.kind_of(P + row)[0]], of, row)
                 found += 1
         self.assertGreaterEqual(found, 24)
+
+    def test_the_time_of_grace_is_the_gateways(self):
+        auth = (ROOT / "crates/tamma-brain-core/src/auth.rs").read_text()
+        ms = lambda name: eval(re.search(rf"const {name}: \w+ = ([0-9_ *]+);", auth)[1])  # numbers and * only
+        self.assertEqual(cb.GRACE_MS, ms("MAX_SEAT_BEARER_TTL_S") * 1000 + ms("SEAT_ERASE_CLOCK_SKEW_MS"))
+        self.assertIn(f'ERASED_SEAT_MARKER: &str = "{cb.ERASED}";', auth)
+        self.assertEqual(cb.TYPES.keys(), cb.KINDS.keys())
 
     def test_the_limits_are_not_changed_in_the_deployment(self):
         for f in (ROOT / "deploy").rglob("*"):
             if f.is_file() and not f.name.startswith("compare-backups"):
                 self.assertNotRegex(f.read_text(errors="replace"), "RUN_RETENTION_HOURS|RUN_MAX_AGE_HOURS|RunRetentionHours|RunMaxAgeHours", f.name)
 
+COULD, NOT, YES = "could not tell", "not covered", "covered"
+
+
+def add(s, side, *instances, pool="desktop"):
+    """More instances in one of the backups."""
+    listed, rows = s[side]["cells"][pool]
+    for i in instances:
+        listed.append(i)
+        rows[cb.INSTANCES][i["id"]] = (i["id"], None)
+
+
+def claims(s, side, *rows, pool="desktop"):
+    for r in rows:
+        s[side]["cells"][pool][1][cb.CLAIMS] |= r
+
+
+def key(name):
+    return f"{P}gh:{name}"
+
+
+class Stories(Base):
+    """What must never be called covered. Each starts from a scenario in which all is, and changes one thing."""
+
+    def check(self, change, spoil=lambda d: None, **want):
+        s = scenario(explained=True)
+        change(s)
+        self.n = getattr(self, "n", 0) + 1
+        self.dir = self.dir.parent / f"story-{self.n}"
+        checks = self.run_it(s, spoil)
+        for name, word in want.items():
+            self.assertEqual(checks[{"runs": "runs, desktop", "rows": "other rows, desktop", "saas": "runs, saas"}.get(name, name)], word, name)
+
+    # 1. Each store has its own time.
+
+    def long_dumps(self, s):
+        """The dumps begin half an hour before Redis is saved, and the erase was long before."""
+        s["dumps"], s["log"][0] = 30 * MIN, entry(T0 + 20 * H, "erased")
+        for pool in ("desktop", "saas"):
+            claims(s, "to", claim("erased", 19.9, pool), pool=pool)
+
+    def test_1_a_run_that_is_old_enough_too_late(self):
+        for minutes, claimed, word in ((-20, False, COULD), (-32, False, COULD), (-34, True, COULD), (-36, True, YES), (3, False, COULD), (7, False, NOT)):
+            with self.subTest(minutes):
+                def change(s):
+                    self.long_dumps(s)
+                    add(s, "from", instance("late", -40, 24 - 46 + minutes / 60 - 0.0001))
+                    if claimed:
+                        claims(s, "to", claim("late", 24 + minutes / 60 + 0.01))
+                self.check(change, runs=word)
+
+    def test_1_an_erase_logged_between_two_saves(self):
+        for at, word in ((T1 - 20 * MIN, COULD), (T1 - 33 * MIN, COULD), (T0 - 10 * MIN, COULD), (T0 + 3 * MIN, COULD),
+                         (T0 + 6 * MIN, YES), (T1 - 36 * MIN, YES), (T0 - 40 * MIN, NOT), (T1 + 8 * MIN, NOT)):
+            with self.subTest((at - T0) / MIN):
+                def change(s):
+                    self.long_dumps(s)
+                    add(s, "from", instance("late", -40, -1, seat="late"))
+                    claims(s, "to", claim("late", (at - T0) / H - 0.01))
+                    s["log"].append(entry(at, "late"))
+                self.check(change, runs=word)
+
+    def test_1_a_key_that_expires_at_the_second_save(self):
+        for minutes, word in ((-6, YES), (-2, COULD), (2, COULD), (6, NOT)):
+            with self.subTest(minutes):
+                def change(s):
+                    s["from"]["keys"][f"{P}hwm:{scope('waiting')}"] = ("string", 24 + minutes / 60, "1")
+                self.check(change, keys=word)
+
+    # 2. What is left of a run, and whose it is.
+
+    def test_2_a_child_that_is_only_in_the_second_backup(self):
+        def change(s):
+            add(s, "from", instance("root", -40, -30))
+            claims(s, "to", claim("root", 20))
+            add(s, "to", instance("new-child", 5, 6, parent="root"))
+        self.check(change, runs=NOT)
+
+        def deeper(s):
+            change(s)
+            add(s, "from", instance("lost-child", -40, -30, parent="root"))
+            claims(s, "to", claim("lost-child", 20))
+            add(s, "to", instance("grandchild", 5, 6, parent="new-child-2"), instance("new-child-2", 5, 6, parent="lost-child"))
+        self.check(deeper, runs=NOT)
+
+    def test_2_an_erase_that_left_a_part(self):
+        def change(s):
+            child = instance("erased-child", -3, -1, seat="erased", parent="erased")
+            add(s, "from", child)
+            add(s, "to", child)
+        self.check(change, runs=NOT)
+
+    def test_2_a_run_of_another_pool_or_owner(self):
+        for made in (dict(seat="erased", pool="saas"), dict(seat="erased", SeatId="madeup-s-other"), dict(seat="erased", TenantId="madeup-t-other")):
+            with self.subTest(str(made)):
+                def change(s):
+                    i = instance("other", -3, -1, **made) | {"id": "madeup-desktop-other"}
+                    add(s, "from", i)
+                    claims(s, "to", claim("other", 23.4))
+                self.check(change, runs=NOT)
+
+    # 3. The directive, as the cell reads it.
+
+    def directive(self, what, word, **props):
+        def change(s):
+            add(s, "from", instance("asks", -40, -30, what=what, **props))
+            claims(s, "to", claim("asks", 20))
+        with self.subTest(str(what)[:90]):
+            self.check(change, runs=word)
+
+    def test_3_names_in_another_case(self):
+        self.directive('{"Kind": "await_human", "StageId": "s", "BookmarkId": "b"}', NOT)
+        self.directive('{"KIND": "retry_wait", "stageid": "s"}', NOT)
+        self.directive('{"Kind": "execute", "StageId": "s", "BookmarkId": "b"}', NOT, StepWait="b|5")
+        self.directive('{"Kind": "await_human", "StageId": "s", "ExpiresAtMs": "5"}', YES)
+
+    def test_3_what_the_cell_would_read_otherwise(self):
+        ok = dict(kind="execute", stageId="s", bookmarkId="b", sentAtMs=5)
+        call = lambda params: json.dumps({"exact_calls": [{"action": "forge.pr.checks.wait", "params": params}]})
+        self.directive(directive(**ok), YES)
+        self.directive(directive(**ok, stepJson=call({"deadline_minutes": 5})), YES)
+        for broken in (
+            "{madeup", "[]", "5", '"x"', '{"kind": "execute"}', '{"stageId": "s"}', '{"kind": null, "stageId": "s"}',
+            '{"kind": "execute", "Kind": "await_human", "stageId": "s"}', '{"kind": "a new kind", "stageId": "s"}',
+            directive(**ok | {"sentAtMs": True}), directive(**ok | {"sentAtMs": 1.5}), directive(**ok | {"sentAtMs": "x"}),
+            directive(kind="retry_wait", stageId="s", retryAtMs=[5]), directive(kind="retry_wait", stageId="s", retryAtMs=2 ** 63),
+            directive(**ok | {"bookmarkId": 5}), directive(**ok, stepJson=5),
+            '{"kind": "execute", "stageId": "s", "sentAtMs": NaN}',
+            directive(**ok, stepJson="{madeup forge.pr.checks.wait"),
+            directive(**ok, stepJson='["forge.pr.checks.wait"]'),
+            directive(**ok, stepJson='{"exact_calls": "forge.pr.checks.wait"}'),
+            directive(**ok, stepJson='{"exact_calls": ["forge.pr.checks.wait"]}'),
+            directive(**ok, stepJson=call([])), directive(**ok, stepJson=call({"deadline_minutes": True})),
+            directive(**ok, stepJson=call({"deadline_minutes": "5"})), directive(**ok, stepJson=call({"deadline_minutes": 1.5})),
+        ):
+            self.directive(broken, COULD)
+        self.directive({"kind": "execute", "stageId": "s"}, COULD)
+        # Too large for the cell's number type: it reads no deadline.
+        self.directive(directive(**ok, stepJson=call({"deadline_minutes": 2 ** 31})), NOT)
+        self.directive(directive(**ok), COULD, StepWait="b|soon")
+        self.directive(directive(**ok), COULD, AnsweredAt="soon")
+        self.directive(directive(**ok), COULD, RequiresEngine="30")
+
+    def test_3_a_state_that_says_something_else_than_its_row(self):
+        def change(s):
+            i = instance("asks", -40, -30, what=AWAITS)
+            add(s, "from", i | {"status": "Finished"})
+            claims(s, "to", claim("asks", 20))
+        self.check(change, runs=COULD)
+
+    # 4. A seat in the log, and its devices.
+
+    def erased(self, s, minutes, was, revoked, active=()):
+        """The log says "erased" that long before the second save."""
+        s["log"][0] = entry(T1 - minutes * MIN, "erased")
+        claims(s, "to", claim("erased", 24 - minutes / 60 - 0.01))
+        claims(s, "to", claim("erased", 24 - minutes / 60 - 0.01, "saas"), pool="saas")
+        s["from"]["keys"][dev("erased", "active")] = ("hash", None, was)
+        if revoked is None:
+            del s["to"]["keys"][dev("erased", "revoked")]
+        else:
+            s["to"]["keys"][dev("erased", "revoked")] = ("set", 25, revoked)
+        if active:
+            s["to"]["keys"][dev("erased", "active")] = ("hash", None, list(active))
+
+    def test_4_a_device_without_its_tombstone(self):
+        two = ["madeup-d-3", "madeup-d-7"]
+        for what, minutes, revoked, word in (
+            ("both revoked", 10, ["!erased", *two], YES),
+            ("one is missing", 10, ["!erased", "madeup-d-7"], NOT),
+            ("no mark of the erase", 10, two, NOT),
+            ("no set", 10, None, NOT),
+            ("the time of grace is nearly over", 63, None, COULD),
+            ("the time of grace is just over", 67, None, COULD),
+            ("the time of grace is over", 75, None, YES),
+        ):
+            with self.subTest(what):
+                self.check(lambda s: self.erased(s, minutes, two, revoked), devices=word, seats=word, keys=word)
+
+    def test_4_a_device_that_is_still_active(self):
+        for minutes, word in ((10, NOT), (63, COULD), (75, YES)):
+            with self.subTest(minutes):
+                self.check(lambda s: self.erased(s, minutes, ["madeup-d-3"], ["!erased"] if minutes < 65 else None, ["madeup-d-3"]),
+                           devices=word, seats=word, keys=word)
+
+    def test_4_a_revoked_set_that_is_gone_too_early(self):
+        for minutes, word in ((10, NOT), (63, COULD), (75, YES)):
+            with self.subTest(minutes):
+                def change(s):
+                    self.erased(s, minutes, ["madeup-d-3"], None)
+                    del s["from"]["keys"][dev("erased", "active")]
+                    s["from"]["keys"][dev("erased", "revoked")] = ("set", None, ["madeup-d-9"])
+                self.check(change, keys=word)
+
+    # 5. The claim of a run that went.
+
+    def test_5_a_claim_that_does_not_fit(self):
+        def change(before, after):
+            def f(s):
+                add(s, "from", instance("idle2", -40, -30))
+                if before is not None:
+                    claims(s, "from", claim("idle2", before))
+                if after is not None:
+                    claims(s, "to", claim("idle2", after))
+            return f
+        # Old enough to go from 16 hours after the first save on.
+        for what, before, after, word in (
+            ("not touched", -30, -30, NOT), ("touched too early", -30, 1, NOT), ("touched just too early", -30, 15.95, COULD),
+            ("touched at the first save", -30, 0, COULD), ("a claim that is gone", -30, None, NOT), ("no claim at all", None, None, COULD),
+            ("touched when it could go", -30, 17, YES), ("a new one, then", None, 17, YES),
+        ):
+            with self.subTest(what):
+                self.check(change(before, after), runs=word)
+
+    def test_5_every_instance_has_its_claim(self):
+        def change(s):
+            claims(s, "from", claim("idle-child", -30))
+            claims(s, "to", claim("idle-child", -30))
+        self.check(change, runs=NOT)
+
+    def test_5_the_claim_of_an_erased_run(self):
+        for at, word in ((-2, NOT), (0, COULD), (23.4, YES), (23.7, NOT)):
+            with self.subTest(at):
+                def change(s):
+                    claims(s, "from", claim("erased", -2))
+                    claims(s, "to", claim("erased", at))
+                self.check(change, runs=word)
+
+    def test_5_a_claim_row_that_went(self):
+        for what, i, at, word in (("fresh", "gone-before", -1, NOT), ("seven days old at the dump", "gone-before", 24 - 168, COULD),
+                                  ("old", "gone-before", 24 - 169, YES), ("of a run that is there", "kept", -160, NOT)):
+            with self.subTest(what):
+                self.check(lambda s: claims(s, "from", claim(i, at)), rows=word)
+
+        def with_its_run(s):
+            del s["to"]["cells"]["desktop"][1][cb.CLAIMS]["madeup-desktop-idle"]
+        self.check(with_its_run, rows=NOT)
+        self.check(with_its_run, runs=NOT)
+
+    # 7. Whose link it is, and how a position ends.
+
+    def test_7_a_link_of_another_seat(self):
+        for kind in ("erase", "github-disconnect"):
+            def change(s):
+                s["log"].append(entry(T0 + 5 * H, "a", "shared", kind))
+                s["from"]["keys"] |= {key("inst:{2}:links"): ("hash", None, ["madeup-t-shared"]),
+                                      key("inst:{2}:seen"): ("hash", None, ["madeup-t-shared"]),
+                                      key("inst:{2}:allow:madeup-t-shared"): ("set", None, ["7"]),
+                                      key("tenant:{madeup-t-shared}:insts"): ("set", None, ["2"])}
+            owner = lambda *seats: {key(f"seat:{{madeup-t-shared/madeup-s-{x}}}:links"): ("set", None, ["2"]) for x in seats}
+            for what, seats, word in (("the other seat's", "b", NOT), ("its own", "a", YES), ("both say so", "ab", COULD), ("nobody's", "", COULD)):
+                with self.subTest(f"{kind}, {what}"):
+                    def both(s):
+                        change(s)
+                        s["from"]["keys"] |= owner(*seats)
+                        s["to"]["keys"] |= {k: v for k, v in owner(*seats).items() if "madeup-s-b" in k}
+                    self.check(both, keys=word)
+
+    def test_7_a_position_without_a_record_of_its_end(self):
+        for kind in ("pos", "head"):
+            for run in ("idle", "erased", "kept", "child"):
+                with self.subTest(f"{kind} {run}"):
+                    def change(s):
+                        s["from"]["keys"][f"{P}{kind}:{scope(run)}"] = ("string", None, "x")
+                        s["to"]["keys"].pop(f"{P}{kind}:{scope(run)}", None)
+                    self.check(change, keys=COULD)
+
+    def test_7_the_repos_of_an_installation(self):
+        repos, repo = key("inst:{3}:repos"), key("inst:{3}:repo:8")
+        for what, keys, word in (
+            ("all bindings expired", {repo: ("zset", None, T0 + 3 * H)}, YES),
+            ("a binding that had not", {repo: ("zset", None, T1 + 3 * H)}, COULD),
+            ("a repo without its bindings", {}, COULD)):
+            with self.subTest(what):
+                self.check(lambda s: s["from"]["keys"].update(keys | {repos: ("set", None, ["8"])}), keys=word)
+
+    # 8 and 10. An export that is not whole.
+
+    def test_8_an_export_that_is_not_whole(self):
+        def edit(name, f):
+            def spoil(d):
+                path = d / "from/redis.keys"
+                lines = path.read_text().splitlines()
+                n = next(n for n, line in enumerate(lines) if name in line)
+                k = json.loads(lines[n])
+                f(k)
+                lines[n] = json.dumps(k)
+                path.write_text("\n".join(lines) + "\n")
+            return spoil
+
+        def swap(file, a, b):
+            def spoil(d):
+                text = (d / file).read_text()
+                assert a in text, a
+                (d / file).write_text(text.replace(a, b))
+            return spoil
+        active, revoked, links, binds = "erased}:active", "erased}:links", "{1}:links", ":binds"
+        for what, spoil in {
+            "no fields": edit(active, lambda k: k.pop("fields")),
+            "empty fields": edit(active, lambda k: k.update(fields={})),
+            "fields that are no texts": edit(active, lambda k: k.update(fields=[5])),
+            "a field less": edit("kept}:active", lambda k: k["fields"].pop()),
+            "no type": edit(active, lambda k: k.pop("t")),
+            "another type": edit("pin:", lambda k: k.update(t="hash", fields=["x"])),
+            "no fields of a link": edit(links, lambda k: k.pop("fields")),
+            "no members": edit("}:insts", lambda k: k.pop("members")),
+            "no score": edit(binds, lambda k: k.pop("score")),
+            "a score that is no number": edit(binds, lambda k: k.update(score="nan")),
+            "an expiry that is no number": edit("0a0a", lambda k: k.update(e=True)),
+            "a key that went while it was read": edit("0a0a", lambda k: k.update(e=-2)),
+            "another number of seats": swap("from/counts", "set seats 2", "set seats 1"),
+            "another number of devices": swap("from/counts", "set devices 3", "set devices 2"),
+            "another number of tenants": swap("from/counts", "set tenants 2", "set tenants 1"),
+            "no number of tenants": swap("from/counts", "set tenants 2\n", ""),
+            "a number twice": swap("from/counts", "set tenants 2\n", "set tenants 2\nset tenants 2\n"),
+            "fewer keys than in the file": lambda d: (d / "from/redis.total").write_text(f"{int((d / 'from/redis.total').read_text()) + 1}\n"),
+            "no number of keys": lambda d: (d / "from/redis.total").rename(d / "x"),
+        }.items():
+            with self.subTest(what):
+                self.check(lambda s: None, spoil, keys=COULD, seats=COULD, devices=COULD, tenants=COULD)
+
+    def test_8_live_counts_that_cannot_be(self):
+        for a, b in (("set seats 1", "set seats 0"), ("set devices 2", "set devices 0"), ("set tenants 1", "set tenants 9"), ("set seats 1\n", "")):
+            with self.subTest(b):
+                def spoil(d):
+                    text = (d / "live").read_text()
+                    assert a in text, a
+                    (d / "live").write_text(text.replace(a, b))
+                s = scenario(explained=True)
+                self.dir = self.dir.parent / b.strip().replace(" ", "-") / a.strip().replace(" ", "-")
+                self.assertEqual(self.run_it(s, spoil)["live counts"], "not finished")
+
+
 
 if __name__ == "__main__":
     args = sys.argv[1:]
-    if not args:
+    if not args or args[0][0].isupper():
         unittest.main()
     data = scenario(args[-1] == "explained")
     if args[0] == "sql":
