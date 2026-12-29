@@ -93,6 +93,7 @@ cleanup() {
   fi
   dc down -v --remove-orphans >/dev/null 2>&1 || true
   docker image rm "$NEW2_IMAGE" "$NEW_IMAGE" "$OLD_IMAGE" >/dev/null 2>&1 || true
+  for ((step = 1; step <= ${GATEWAY_STEP:-0}; step++)); do docker image rm "${PROJ}-gateway:${step}" >/dev/null 2>&1 || true; done
   rm -rf "$WORK_DIR" "$STORE_DIR"
 }
 trap cleanup EXIT
@@ -531,9 +532,9 @@ prepare_as_deployed() {
     echo "::error::could not prepare the deploy's check of the cells" >&2; exit 1
   fi
 }
-# Reads each cell in turn into CELL_STATES: the container from before, running and healthy.
+# Reads each cell in turn into CELL_STATES: always the container from before. Fails while one isn't running and healthy.
 read_cells() {
-  local label="$1" idx c cid state
+  local label="$1" idx c cid state healthy=0
   CELL_STATES=""
   for idx in 0 1 2 3; do
     c="${CELL_ENTRIES[$idx]%%=*}"
@@ -541,46 +542,80 @@ read_cells() {
     [ "$cid" = "${MAIN_CIDS[$idx]}" ] || { echo "::error::${label}: ${c} is not the container from before" >&2; exit 1; }
     state="$(docker inspect --format '{{.State.Status}} {{.State.Health.Status}} restarts={{.RestartCount}} started={{.State.StartedAt}}' "$cid")" \
       || { echo "::error::${label}: could not inspect ${c}" >&2; exit 1; }
-    [[ "$state" == "running healthy "* ]] || { echo "::error::${label}: ${c} is not running and healthy: ${state}" >&2; exit 1; }
+    [[ "$state" == "running healthy "* ]] || healthy=1
     CELL_STATES+=">>> [stores ${label}] ${c}: ${state}"$'\n'
   done
+  return "$healthy"
 }
-# All four cells, then the deploy's own check of them, which also fails a cell whose last read of the
-# flow store failed, then all four again: the same starts, so none started again while the others were asked.
+# The deploy's own check of the cells, which also fails a cell whose last read of the flow store failed. A cell can
+# notice only after the roll that its database went, so then all four have to get healthy and stay as they are for 30s.
 all_cells_as_before() {
-  local label="$1" before
-  read_cells "$label"
-  before="$CELL_STATES"
-  printf '%s' "$before"
+  local label="$1" before="" since=0 deadline=$((SECONDS + 180))
   as_deployed env CELLS="${CELL_ENTRIES[*]}" bash "${WORK_DIR}/cell-collect-first.sh" > "${WORK_DIR}/cell-rows.tsv" \
     || { echo "::error::${label}: could not ask the cells" >&2; exit 1; }
   PATH="${WORK_DIR}/roll-bin:$PATH" bash deploy/hetzner/cell-health-wait.sh "${WORK_DIR}/cell-rows.tsv" "${WORK_DIR}/cell-collect-again.sh" "${CELL_ENTRIES[@]}" -- \
     env CELLS="${CELL_ENTRIES[*]}" timeout --kill-after=5s 30s bash -s \
     || { echo "::error::${label}: the deploy's check of the cells failed" >&2; exit 1; }
-  read_cells "$label"
-  if [ "$CELL_STATES" != "$before" ]; then
-    printf '%s' "$CELL_STATES"
-    echo "::error::${label}: a cell started again while the cells were checked" >&2; exit 1
-  fi
+  echo ">>> [stores ${label}] the deploy's own checks passed $((SECONDS - STORES_START))s after the stores began to start again"
+  while :; do
+    if ! read_cells "$label"; then before=""
+    elif [ "$CELL_STATES" != "$before" ]; then before="$CELL_STATES"; since=$SECONDS
+    elif [ $((SECONDS - since)) -ge 30 ]; then break
+    fi
+    if [ "$SECONDS" -ge "$deadline" ]; then
+      printf '%s' "$CELL_STATES"
+      echo "::error::${label}: the cells did not get healthy and stay so" >&2; exit 1
+    fi
+    sleep 2
+  done
+  printf '%s' "$CELL_STATES"
+  echo ">>> [stores ${label}] every cell healthy $((since - STORES_START))s after the stores began to start again, and unchanged for 30s"
 }
+# Marks in part "stores": a row in each database and a key in Redis have to be there after each deploy.
+marks() {
+  local pool
+  for pool in desktop saas; do
+    run_rehearsal_psql "elsa-${pool}-db" -A -t -c "SELECT '${pool}', mark FROM rehearsal_mark" </dev/null || return 1
+  done
+  # shellcheck disable=SC2016
+  dc exec -T redis sh -c 'REDISCLI_AUTH="$REDIS_PASSWORD" redis-cli GET rehearsal:mark' </dev/null || return 1
+}
+set_marks() {
+  local pool
+  for pool in desktop saas; do
+    run_rehearsal_psql "elsa-${pool}-db" -c "CREATE TABLE rehearsal_mark (mark text); INSERT INTO rehearsal_mark VALUES ('kept')" </dev/null || return 1
+  done
+  # shellcheck disable=SC2016
+  dc exec -T redis sh -c 'REDISCLI_AUTH="$REDIS_PASSWORD" redis-cli SET rehearsal:mark kept' </dev/null >/dev/null || return 1
+  [ "$(marks)" = $'desktop|kept\nsaas|kept\nkept' ]
+}
+store_containers() { local c; for c in redis elsa-desktop-db elsa-saas-db; do echo "$c $(dc ps -a -q "$c")"; done; }
 # The deploy's own steps, in its order and with its limits, when the compose file names another
 # image of a database or of Redis: pull, stores and the release's new gateway side by side, then
-# roll-cells.sh, the gateway again,
-# its /readyz and every cell. A cell ends when its database goes and Docker starts it again: its
+# roll-cells.sh, the gateway again, its /readyz and every cell. A cell ends when its database goes and Docker starts it again: its
 # container has to stay the same, not its start time.
 deploy_changed_stores() {
-  local label="$1" ready=0 stores_start gateway_before gateway_after
+  local label="$1" ready=0 gateway_before gateway_after stores_before stores_after c
   local compose=(docker compose -f docker-compose.cells.yml --profile shared-stores)
   as_deployed timeout -k 10 600 "${compose[@]}" pull -q redis elsa-desktop-db elsa-saas-db
   gateway_before="$(dc ps -a -q gateway)"
   next_gateway_image || { echo "::error::could not build the gateway image: ${label}" >&2; exit 1; }
-  stores_start=$SECONDS
+  stores_before="$(store_containers)"
+  STORES_START=$SECONDS
   as_deployed timeout -k 10 600 "${compose[@]}" up --pull never -d --wait --wait-timeout 60 redis elsa-desktop-db elsa-saas-db gateway >/dev/null
   gateway_after="$(dc ps -a -q gateway)"
   if [ -z "$gateway_before" ] || [ -z "$gateway_after" ] || [ "$gateway_after" = "$gateway_before" ]; then
     echo "::error::the gateway was not replaced together with the stores: ${label}" >&2; exit 1
   fi
-  echo ">>> [stores ${label}] stores and new gateway healthy after $((SECONDS - stores_start))s, $(docker inspect --format 'gateway restarts={{.RestartCount}}' "$gateway_after")"
+  stores_after="$(store_containers)"
+  for c in $(diff <(echo "$STORES_NOW") <(store_images) | sed -n 's/^> \([^ ]*\) .*/\1/p'); do
+    if [ "$(grep "^$c " <<<"$stores_after")" = "$(grep "^$c " <<<"$stores_before")" ]; then
+      echo "::error::${label}: ${c} has another image now, but is the container from before" >&2; exit 1
+    fi
+    echo ">>> [stores ${label}] ${c}: a new container"
+  done
+  STORES_NOW="$(store_images)"
+  echo ">>> [stores ${label}] the deploy's first wait is over after $((SECONDS - STORES_START))s, $(docker inspect --format 'gateway restarts={{.RestartCount}}' "$gateway_after")"
   as_deployed env CELL_FLOWS_ON="desktop saas" CELL_ROLL_BUDGET=900 \
     bash "${REPO_ROOT}/deploy/hetzner/roll-cells.sh" docker-compose.cells.yml --profile shared-stores -- "${CELL_ENTRIES[@]}" \
     || { echo "::error::roll-cells.sh did not get every cell healthy after the stores started again: ${label}" >&2; exit 1; }
@@ -591,11 +626,19 @@ deploy_changed_stores() {
   done
   [ "$ready" -eq 1 ] || { echo "::error::gateway did not become ready after the stores started again: ${label}" >&2; exit 1; }
   all_cells_as_before "$label"
-  echo ">>> [stores ${label}] every cell and the gateway ready $((SECONDS - stores_start))s after the stores began to start again"
   # The same databases on their volumes, not new, empty ones.
   [ "$(db_ids)" = "$MAIN_DBS" ] || { echo "::error::a database is not the one from before the deploy: ${label}" >&2; exit 1; }
+  if [ "$REHEARSAL_PART" = "stores" ]; then
+    [ "$(marks)" = "$MAIN_MARKS" ] || { echo "::error::${label}: a mark set before the deploy is gone" >&2; exit 1; }
+  fi
 }
 MAIN_STORES="$(store_images)"
+STORES_NOW="$MAIN_STORES"
+MAIN_MARKS=""
+if [ "$REHEARSAL_PART" = "stores" ]; then
+  set_marks || { echo "::error::could not set the marks before the first deploy" >&2; exit 1; }
+  MAIN_MARKS="$(marks)"
+fi
 MAIN_DBS="$(db_ids)"
 cp "${WORK_DIR}/docker-compose.cells.yml" "${WORK_DIR}/main.cells.yml"
 cp deploy/docker-compose.cells.yml "${WORK_DIR}/docker-compose.cells.yml"
