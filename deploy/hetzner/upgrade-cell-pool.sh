@@ -457,6 +457,9 @@ report_final_state() {
 }
 
 NEXT_BY_STATE=0 BY_HAND=0 SUMMARY_PRINTED=0 CLOSE_TRIED=0 STOPPED_BY=""
+# What this attempt had to accept: an unclean stop until its cells are started again, unexpected runs until a
+# check finds none.
+UNCLEAN_ACCEPTED=0 UNEXPECTED_ACCEPTED="$ACCEPT_UNEXPECTED_RUNS"
 fail_stop() {
   GROUP_END=""  # the way back and the report have their own time
   LAST_NEXT_ACTION="$2" STOPPED_BY="$1"
@@ -1714,12 +1717,14 @@ set_next_step() {
     NEXT_STEP="Next step: ${wf} ${same_args}"
     IF_AGAIN="If it stops here again: look at the log of the named cell, then run upgrade with a fixed newer image tag (restore is refused by now)"
   fi
-  # What stopped this attempt is still there when the step comes to the same check again.
-  case "${STOPPED_BY}:${PHASE}" in
-    unclean_stop:reopening) ;;
-    unclean_stop:*) NEXT_STEP="Next step: look at the log of the named cell first, then ${NEXT_STEP#Next step: }, pool_upgrade_accept_unclean_stop=true" ;;
-    unexpected_runs:fix_forward) NEXT_STEP="${NEXT_STEP}, pool_upgrade_accept_unexpected_runs=true" ;;
-  esac
+  # What stopped this attempt, or had to be accepted to come this far, is still there when the step comes to
+  # the same check again. Finishing a reopening does not come to these checks.
+  if [ "$PHASE" != "reopening" ] && { [ "$STOPPED_BY" = "unclean_stop" ] || [ "$UNCLEAN_ACCEPTED" = "1" ]; }; then
+    NEXT_STEP="Next step: look at the log of the named cell first, then ${NEXT_STEP#Next step: }, pool_upgrade_accept_unclean_stop=true"
+  fi
+  if [ "$PHASE" = "fix_forward" ] && { [ "$STOPPED_BY" = "unexpected_runs" ] || [ "$UNEXPECTED_ACCEPTED" = "1" ]; }; then
+    NEXT_STEP="${NEXT_STEP}, pool_upgrade_accept_unexpected_runs=true"
+  fi
 }
 
 # Stops with the pool closed, and the same text for the run's summary page.
@@ -2480,7 +2485,7 @@ if [ "$PHASE" != "reopening" ]; then
       st="" ec="" oom=""
       read -r st ec oom <<<"$info"
       if [ "$st" = "created" ] || { [ "$st" = "exited" ] && [ "$ec" = "0" ] && [ "$oom" = "false" ]; }; then echo "${svc}: stopped cleanly"
-      elif [ "$ACCEPT_UNCLEAN_STOP" = "1" ]; then echo "::warning title=Unclean cell stop accepted::${svc} exited with status=${st} exit=${ec} oom=${oom}."
+      elif [ "$ACCEPT_UNCLEAN_STOP" = "1" ]; then UNCLEAN_ACCEPTED=1; echo "::warning title=Unclean cell stop accepted::${svc} exited with status=${st} exit=${ec} oom=${oom}."
       elif [ "$PHASE" = "fix_forward" ]; then fail_stop "unclean_stop" "${svc} did not stop cleanly (status=${st}, exit=${ec}, oom=${oom}). Look at its log, then repeat with pool_upgrade_accept_unclean_stop=true."
       elif [ "$PHASE" = "db_done" ]; then fail_stop "unclean_stop" "${svc} did not stop cleanly (status=${st}, exit=${ec}, oom=${oom}). Re-run ${MOVE_ACTION} with pool_upgrade_accept_unclean_stop=true (database will not be touched again)."
       elif [ -n "$BACKUP_FILE" ] && [ -n "$BACKUP_SHA256" ]; then fail_stop "unclean_stop" "${svc} did not stop cleanly (status=${st}, exit=${ec}, oom=${oom}). After investigating the unclean stop, start a new dispatch with pool_upgrade_accept_unclean_stop=true. You may also choose restore with an empty tag, pool_upgrade_restore_move_id=${MOVE_ID}, and the same acceptance flag if you intend to roll back to the checked backup."
@@ -2570,7 +2575,9 @@ if [ "$MOVE_ACTION" = "upgrade" ] && [ "$PHASE" != "reopening" ]; then
   report_stuck_runs
   check_unexpected_runs
   t_check=$((SECONDS - t0))
-  if [ "$nb_v" != "none" ] || [ "$db_v" != "none" ]; then
+  if [ "$nb_v" = "none" ] && [ "$db_v" = "none" ]; then
+    UNEXPECTED_ACCEPTED=0
+  else
     if [ "$ACCEPT_UNEXPECTED_RUNS" = "1" ]; then
       echo "::warning title=Unexpected unfinished runs accepted::Continuing ${POOL} upgrade with non-brain=${nb_v}, disabled-brain=${db_v} (accepted via pool_upgrade_accept_unexpected_runs)."
     elif [ "$PHASE" = "fix_forward" ]; then
@@ -2627,7 +2634,7 @@ if [ "$need_start_write" -eq 1 ]; then
 fi
 # From here on the new cells may start and write to the database: the way back is restore.
 CAN_GO_BACK=0
-CELL_START_TRIED=1
+CELL_START_TRIED=1 UNCLEAN_ACCEPTED=0
 if [ "$PHASE" != "reopening" ] && [ "${TEST_KILL_AT:-}" = "after_one_started" ] && ! is_prod_path "$COMPOSE_DIR" && ! is_prod_path "$STATE_DIR"; then
   run_bounded --keep-lock "$UP_LIMIT" "${DC[@]}" up --pull never -d --wait --wait-timeout "$WAIT_TIMEOUT" "$CELL1" </dev/null >>"$DETAIL_LOG" 2>&1 || fail_stop "start_cells" "Failed starting ${CELL1}."
   test_hook "after_one_started"

@@ -4991,6 +4991,21 @@ TABLE
     if ! o_open; then out="$(o_step "$out" STUB_UNCLEAN=1)" || true; fi
     o_open || fail "O8 ($from, unclean stop): the printed steps did not open the pool: $out"
   }
+  # O9: two things that stop the same step. The step printed at the second one keeps what the first one needed, and
+  # still sends the person to the log first.
+  o_two_refusals() {
+    local out n=0
+    o_arrive upgrade/fix_forward//yes; out="$o_out"
+    while [ "$n" -lt 3 ] && ! o_open; do n=$((n + 1)); out="$(o_step "$out" STUB_UNCLEAN=1 STUB_UNEXP_NB=unknown)" || true; done
+    o_open || fail "O9: the printed steps never opened the pool: $out"
+    o_arrive upgrade/fix_forward//yes
+    out="$(o_step "$o_out" STUB_UNCLEAN=1 STUB_UNEXP_NB=unknown ACCEPT_UNCLEAN_STOP=1)" || true
+    grep -q '^- Next step: look at the log of the named cell first, then .*pool_upgrade_accept_unclean_stop=true.*pool_upgrade_accept_unexpected_runs=true' <<<"$out" || fail "O9: the step does not name both, or not the log first: $out"
+    # What this attempt accepted without need is not carried on.
+    o_arrive upgrade/fix_forward//yes
+    out="$(o_step "$o_out" STUB_UNHEALTHY=1 WAIT_TIMEOUT=2 ACCEPT_UNCLEAN_STOP=1 ACCEPT_UNEXPECTED_RUNS=1)" || true
+    if ! grep -q '^- Next step: ' <<<"$out" || grep '^- Next step: ' <<<"$out" | grep -q 'pool_upgrade_accept_'; then fail "O9: the step accepts what did not come up: $out"; fi
+  }
   # The script's own lists of actions, phases and database work: one without a line here fails.
   o_words() { sed -nE "s/.*\"$1\": (sq \+ \"\|)?\"?([a-z_|]+)\".*/\2/p" "$upgrade" | tr '|' '\n'; }
   o_acts="$(o_words MOVE_ACTION)" o_phases="$(o_words PHASE)" o_dbs="$(o_words DB_STATE)"
@@ -5011,6 +5026,8 @@ TABLE
   o_run o2-fresh o_sessions fresh sha-e290001
   o_run o2-backup o_sessions upgrade///yes sha-e300001
   o_run o2-forward o_sessions upgrade/reopening//yes sha-e300001
+  for from in upgrade/reopening//yes reset_empty/reopening//yes upgrade/fix_forward//yes reset_empty/db_done//yes; do o_run "o6-${from//\//-}" o_moved_tag "$from"; done
+  o_run o9 o_two_refusals
   o_run o3 o_missing; o_run o4 o_reset_back; o_run o5 o_failed_read; o_run o7 o_before
   while read -r from cols; do
     # shellcheck disable=SC2086
