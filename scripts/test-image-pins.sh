@@ -7,41 +7,40 @@
 set -euo pipefail
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 
-# Our own images, by the setting that names each: they may come without a digest, and
-# without the setting they are still ours. Any other setting in an image name is refused.
-own=(TAMMA_BRAIN_IMAGE TAMMA_ELSA_DESKTOP_IMAGE TAMMA_ELSA_SAAS_IMAGE TAMMA_STUDIO_IMAGE)
+tag='[A-Za-z0-9._-]+'
+pinned="[a-z0-9./-]+:$tag@sha256:[0-9a-f]{64}"
+# Our own images may come from a setting, and without it they are still ours.
+brain="\\$\{TAMMA_BRAIN_IMAGE:-(ghcr\.io/tam-ma/tamma-brain:$tag)\}"
+cells="\\$\{TAMMA_ELSA_(DESKTOP|SAAS)_IMAGE:-\\$\{TAMMA_ELSA_SERVER_IMAGE:-(ghcr\.io/tam-ma/tamma-elsa:$tag)\}\}"
+studio="\\$\{TAMMA_STUDIO_IMAGE:-(ghcr\.io/tam-ma/tamma-studio:$tag)\}"
 
-# services <compose file> [unset]: "<service> <image>" for each. A setting in an image
-# name reads as "setting/<its name>", or with "unset" as what the file has without it;
-# settings that must be there get a made-up value.
+# services <compose file>: "<service> <image>" for each, with no image setting set and a
+# made-up value for each setting that must be there.
 services() {
   local name settings=()
   while read -r name; do settings+=("$name=0"); done \
     < <(grep -oE '\$\{[A-Z0-9_]+:?\?' "$1" | grep -oE '[A-Z0-9_]+' | sort -u)
-  [ "${2:-}" = unset ] || while read -r name; do settings+=("$name=setting/$name"); done \
-    < <(grep -E '^[[:space:]]*image:' "$1" | grep -oE '\$\{[A-Z0-9_]+' | grep -oE '[A-Z0-9_]+' | sort -u)
   env -i PATH="$PATH" HOME="$HOME" ${settings[@]+"${settings[@]}"} \
     docker compose -f "$1" --env-file /dev/null --profile '*' config --format json \
     | jq -r '.services | to_entries[] | "\(.key) \(.value.image // "none")"'
 }
 
 check() {
-  local services fallback service image mine public="" bad=0 pg db
+  local services lines other names service image bad=0 pg db
+  # Each image stands on a line of its own, written out in full: a pinned public one, or
+  # one of our own. So no other setting, and no other way to write it, can change one.
+  lines="$(grep -vE '^[[:space:]]*#' "$1" | grep -iE "image[\"']?[[:space:]]*:" || true)"
+  other="$(grep -vE "^ +image: ($pinned|$brain|$cells|$studio)$" <<<"$lines" || true)"
+  if [ -n "$other" ]; then echo "neither pinned by digest nor our own: $other"; bad=1; fi
+  names="$(sed -E "s#^ *image: ##; s#^($brain|$cells|$studio)\$#\2\4\5#" <<<"$lines")"
   services="$(services "$1")" || { echo "unreadable: $1"; return 1; }
-  fallback="$(services "$1" unset)" || { echo "unreadable: $1"; return 1; }
   [ -n "$services" ] || { echo "no service found in $1"; return 1; }
   while read -r service image; do
-    for mine in "${own[@]}"; do if [ "$image" = "setting/$mine" ]; then
-      grep -qE "^$service ghcr\.io/tam-ma/tamma-(brain|elsa|studio):[A-Za-z0-9._-]+$" <<<"$fallback" \
-        || { echo "not our own image without its setting: $service"; bad=1; }
-      continue 2
-    fi; done
-    if [[ ! "$image" =~ ^[a-z0-9./-]+:[A-Za-z0-9._-]+@sha256:[0-9a-f]{64}$ ]]; then
-      echo "not pinned by digest: $service $image"; bad=1; continue
-    fi
-    image="${image#index.}"; image="${image#docker.io/}"; public+="${image#library/}"$'\n'
+    grep -qxF -- "$image" <<<"$names" || { echo "not from a line of its own: $service $image"; bad=1; }
   done <<<"$services"
-  if [ -n "$(sort -u <<<"$public" | sed -E 's/[:@].*//' | uniq -d)" ]; then echo "two versions of one image"; bad=1; fi
+  if [ "$(grep -E "^$pinned$" <<<"$names" | sort -u | sed -E 's/@.*//; s/:[^:]*$//; s#^(index\.)?docker\.io/##; s#^library/##' | sort | uniq -d)" != "" ]; then
+    echo "two versions of one image"; bad=1
+  fi
   pg="$(sed -nE 's/.* (postgres:[^ )]+)\)"$/\1/p' "$2")"
   for db in elsa-desktop-db elsa-saas-db; do
     if [ -z "$pg" ] || ! grep -qxF "$db $pg" <<<"$services"; then
@@ -78,12 +77,19 @@ other_build() {
 }
 cp "$backup" "$work/backup.sh"
 sed -E 's/(haproxy:[^@]+)@.*/\1/' "$file" > "$work/compose.yml"
-refused "a tag without a digest" "not pinned by digest: flow-store-desktop haproxy"
+refused "a tag without a digest" "nor our own:   image: haproxy:"
 # shellcheck disable=SC2016 # the text as the file has it
 sed -E 's/image: (cloudflare[^@]+)@.*/image: ${TAMMA_TUNNEL_IMAGE:-\1}/' "$file" > "$work/compose.yml"
-refused "a public image behind a setting" "not pinned by digest: cloudflared "
+refused "a public image behind a setting" "nor our own:     image: \${TAMMA_TUNNEL_IMAGE:-"
 sed 's#ghcr.io/tam-ma/tamma-studio#ghcr.io/other/tamma-studio#' "$file" > "$work/compose.yml"
-refused "our own setting with another image behind it" "not our own image without its setting: studio-"
+refused "our own setting with another image behind it" "nor our own:     image: \${TAMMA_STUDIO_IMAGE:-ghcr.io/other/"
+# shellcheck disable=SC2016 # the text as the file has it
+sed -E 's/(image: redis:[^@]+)(@.*)/\1${PIN_REDIS:+\2}/' "$file" > "$work/compose.yml"
+refused "a digest that a setting turns on" "nor our own:     image: redis:"
+# shellcheck disable=SC2016 # the text as the file has it
+awk '/^    image: redis:/ && !n++ { ref = $2; print "    image: >-"; print "      ${REDIS_IMAGE:-" ref "}"; next } { print }' \
+  "$file" > "$work/compose.yml"
+refused "a setting on the next line" "nor our own:     image: >-"
 other_build redis
 refused "two builds of one image" "two versions of one image"
 other_build postgres
