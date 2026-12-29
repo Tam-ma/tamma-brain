@@ -131,6 +131,8 @@ pub enum RoutePolicy {
 }
 
 const ACTIVE_RUNS_PATH: &str = "/v1/workflows/active";
+const RUN_START_PATH: &str = "/v1/runs/start";
+const RUN_REPORT_PATH: &str = "/v1/runs/report";
 
 /// Classify every gateway route for the hard floor. Unknown routes and
 /// cleanup/ops/admin/webhook routes default to [`RoutePolicy::Allow`].
@@ -148,9 +150,9 @@ pub fn policy(method: &Method, path: &str) -> RoutePolicy {
         | (&Method::POST, "/v1/workflows/open")
         | (&Method::POST, "/v1/workflows/continue")
         | (&Method::POST, "/v1/orc/decide")
-        // Not `where` and `end`: a run that is there can always be looked at
-        // and ended ([`crate::blocks`]).
-        | (&Method::POST, "/v1/runs/start" | "/v1/runs/report" | "/v1/runs/copy")
+        // Only these of [`crate::blocks`]: a run that is there can always be
+        // looked at and ended.
+        | (&Method::POST, RUN_START_PATH | RUN_REPORT_PATH)
         | (&Method::GET | &Method::HEAD, gh::PATH_INSTALL)
         | (&Method::GET | &Method::HEAD | &Method::POST, gh::PATH_INSTALLATIONS)
         | (&Method::POST, gh::PATH_BINDINGS)
@@ -205,8 +207,9 @@ fn parse_user_agent(headers: &HeaderMap) -> AgentVersion {
     }
 }
 
-/// The client is below the hard floor. Only the list of open runs gets this
-/// with a request: whether it is refused is in its body ([`crate::blocks`]).
+/// The client is below the hard floor. What [`crate::blocks`] answers gets
+/// this with a request and refuses it itself: a start and a report after the
+/// sign-in, the list of open runs by what is asked.
 #[derive(Clone, Copy)]
 pub(crate) struct TooOld(PlainVersion);
 
@@ -227,7 +230,7 @@ impl TooOld {
 
 /// Route middleware enforcing the hard floor (`TAMMA_BRAIN_MIN_DESKTOP_VERSION`)
 /// before body parsing, authentication, database/Redis access, or cell calls.
-/// With `blocks.v1` on, the list of open runs decides for itself ([`TooOld`]).
+/// What gets a [`TooOld`] decides for itself.
 pub async fn enforce(State(st): State<AppState>, mut req: Request, next: Next) -> Response {
     let Some(min) = st.min_desktop_version else {
         return next.run(req).await;
@@ -238,7 +241,10 @@ pub async fn enforce(State(st): State<AppState>, mut req: Request, next: Next) -
         .map(|m| m.as_str())
         .unwrap_or_else(|| req.uri().path());
     let hard_policy = policy(req.method(), path);
-    let decides_itself = st.blocks_v1 && path == ACTIVE_RUNS_PATH;
+    let decides_itself = match path {
+        RUN_START_PATH | RUN_REPORT_PATH => true,
+        path => st.blocks_v1 && path == ACTIVE_RUNS_PATH,
+    };
     if hard_policy == RoutePolicy::Allow {
         return next.run(req).await;
     }

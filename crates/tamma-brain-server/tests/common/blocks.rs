@@ -42,12 +42,17 @@ pub struct Store {
     flows: BTreeMap<(String, String), Flow>,
     pub withdrawn: BTreeSet<(String, String)>,
     pub runs: BTreeMap<String, Run>,
-    /// Runs whose record can't be read. Whose they are can.
+    /// Runs whose record has a wrong value. Whose they are is known.
     pub damaged: BTreeSet<String>,
+    /// Damaged runs that were ended: their end stands apart, and they stay
+    /// damaged.
+    apart: BTreeSet<String>,
     /// Versions whose stored files are damaged.
     pub spoiled: BTreeSet<(String, String)>,
-    /// It can't be read whose a run is.
-    pub unreadable: bool,
+    /// Runs that also name somebody else.
+    pub two_people: BTreeMap<String, String>,
+    /// Run ids that something stored names, and nobody can tell whose.
+    pub nobodys: BTreeSet<String>,
     pub fits: usize,
 }
 
@@ -209,7 +214,9 @@ impl Store {
             runs: BTreeMap::new(),
             damaged: BTreeSet::new(),
             spoiled: BTreeSet::new(),
-            unreadable: false,
+            apart: BTreeSet::new(),
+            two_people: BTreeMap::new(),
+            nobodys: BTreeSet::new(),
             fits: 50,
         };
         s.publish("sample-flow", "2.0.0", "flow-state", 2);
@@ -281,10 +288,19 @@ impl Store {
 
     fn mine(&self, who: &str, id: &str) -> Result<Run, Refusal> {
         match self.runs.get(id) {
-            // Nobody can say whose it is.
-            Some(_) if self.unreadable => Err((500, "")),
-            Some(r) if r.person == who => Ok(r.clone()),
+            Some(r) if r.person == who && !self.two_people.contains_key(id) => Ok(r.clone()),
             _ => Err((404, "unknown_run")),
+        }
+    }
+
+    /// The one door for a new run: `None` if nothing stored names the id.
+    fn known(&self, who: &str, id: &str) -> Result<Option<Run>, Refusal> {
+        if self.nobodys.contains(id) {
+            return Err((500, ""));
+        }
+        match self.runs.contains_key(id) {
+            true => self.whole(who, id).map(Some),
+            false => Ok(None),
         }
     }
 
@@ -297,9 +313,12 @@ impl Store {
         }
     }
 
-    /// The record is damaged. Only `cancelled` can be trusted on any run.
+    /// The run or its version is damaged. Only `cancelled` can be trusted on
+    /// any run.
     fn cannot_tell(&self, id: &str, r: &Run) -> bool {
-        self.damaged.contains(id) && r.ended.as_deref() != Some("cancelled")
+        let version = (r.flow.clone(), r.version.clone());
+        (self.damaged.contains(id) || self.spoiled.contains(&version))
+            && r.ended.as_deref() != Some("cancelled")
     }
 
     /// The whole answer is there before anything is kept.
@@ -312,10 +331,7 @@ impl Store {
     fn start(&mut self, who: &str, m: &Value) -> Result<Value, Refusal> {
         let id = m["run_id"].as_str().expect("id");
         let inputs = m["inputs"].as_object().expect("inputs");
-        let known = match self.runs.contains_key(id) {
-            true => Some(self.whole(who, id)?),
-            false => None,
-        };
+        let known = self.known(who, id)?;
         if known.as_ref().is_some_and(|r| m["computer"] != r.computer) {
             return Err((409, "other_computer"));
         }
@@ -333,15 +349,16 @@ impl Store {
         if there.is_empty() {
             return Err((404, "no_block_version"));
         }
+        // Whichever version it is, also a withdrawn one.
+        if there.iter().any(|k| self.spoiled.contains(*k)) {
+            return Err((500, ""));
+        }
         let key = there
             .into_iter()
             .filter(|k| !self.withdrawn.contains(*k))
             .max_by_key(|(_, v)| newest_first(v))
             .ok_or((409, "withdrawn"))?
             .clone();
-        if self.spoiled.contains(&key) {
-            return Err((500, ""));
-        }
         let f = &self.flows[&key];
         self.fit(f)?;
         if f.stages().len() == 1 {
@@ -374,7 +391,7 @@ impl Store {
 
     fn report(&mut self, who: &str, m: &Value) -> Result<Value, Refusal> {
         let id = m["run_id"].as_str().expect("id");
-        let mut r = self.whole(who, id)?;
+        let mut r = self.known(who, id)?.ok_or((404, "unknown_run"))?;
         if m["computer"] != r.computer {
             return Err((409, "other_computer"));
         }
@@ -469,11 +486,14 @@ impl Store {
             "report" => self.report(who, m),
             "where" => self.whole(who, &id).and_then(|r| self.at(&id, &r)),
             _ => self.mine(who, &id).map(|mut r| {
-                if self.cannot_tell(&id, &r) {
-                    r.ended = None;
-                }
-                let ended = r.ended.get_or_insert_with(|| "cancelled".into()).clone();
-                self.runs.insert(id.clone(), r);
+                let ended = if self.cannot_tell(&id, &r) {
+                    self.apart.insert(id.clone());
+                    "cancelled".into()
+                } else {
+                    let ended = r.ended.get_or_insert_with(|| "cancelled".into()).clone();
+                    self.runs.insert(id.clone(), r);
+                    ended
+                };
                 json!({ "run_id": id, "ended": ended })
             }),
         };
@@ -487,13 +507,15 @@ impl Store {
 
     /// The new fields of `/workflows/active`; `None`: the answer fails.
     pub fn open_runs(&self, who: &str, computer: &Value) -> Option<(Value, bool)> {
-        if self.unreadable {
+        let named = |(id, other): (&String, &String)| other == who || self.runs[id].person == who;
+        if self.two_people.iter().any(named) {
             return None;
         }
         let mine: Vec<Value> = self
             .runs
             .iter()
-            .filter(|(id, r)| r.person == who && (r.ended.is_none() || self.cannot_tell(id, r)))
+            .filter(|(id, r)| r.person == who && !self.apart.contains(*id))
+            .filter(|(id, r)| r.ended.is_none() || self.cannot_tell(id, r))
             .map(|(id, r)| match self.cannot_tell(id, r) {
                 true => json!({ "run_id": id }),
                 false => json!({"run_id": id, "flow": r.flow, "version": r.version,
@@ -505,8 +527,8 @@ impl Store {
     }
 
     /// The new fields of `/workflows/catalog`: every version that is whole
-    /// and not withdrawn. Only the one a start takes is available; if that
-    /// one is damaged, none is.
+    /// and not withdrawn. Only the one a start takes is available; if any
+    /// version of the flow is damaged, none is.
     pub fn listed(&self) -> (Value, Value) {
         let mut newest: BTreeMap<&str, &str> = BTreeMap::new();
         let offered = |key: &(String, String)| !self.withdrawn.contains(key);
@@ -524,7 +546,8 @@ impl Store {
                 json!({"flow": flow, "version": version, "piece": f.piece,
                        "form_version": f.file["form_version"], "title": format!("Made up: {flow}"),
                        "delivers_changes": false, "roles": [],
-                       "available": newest[flow.as_str()] == version})
+                       "available": newest[flow.as_str()] == version
+                                    && !self.spoiled.iter().any(|(f, _)| f == flow)})
             })
             .collect();
         let withdrawn = self

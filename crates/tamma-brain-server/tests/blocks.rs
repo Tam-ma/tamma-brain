@@ -77,8 +77,15 @@ fn look() -> Value {
     m
 }
 
+/// As an app that knows the form.
 async fn send(c: &Client<'_>, message: &str, body: &Value) -> Resp {
-    c.post(&path(message), body.clone()).await
+    c.post_with_headers(&path(message), body.clone(), &NEW_APP)
+        .await
+}
+
+/// Something stored names two people, or nobody can tell whose it is.
+fn also_names(h: &Harness, id: &str, seat: &str) {
+    cell(h).blocks(|s| s.two_people.insert(id.into(), format!("tenant-1/{seat}")));
 }
 
 /// Number 1 is reported, number 2 (`file_issue`) is open.
@@ -882,22 +889,103 @@ async fn a_damaged_run_can_only_be_ended() {
                 &json!({"status": 404, "code": "unknown_run"}),
             );
         }
-        // Nobody can say whose it is.
-        cell(&h).blocks(|s| s.unreadable = true);
-        cannot_read("end", &send(&c, "end", &json!({"run_id": RUN})).await);
-        cell(&h).blocks(|s| s.unreadable = false);
-        assert_eq!(kept(), before, "nothing changed");
-        for _ in 0..2 {
-            let r = send(&c, "end", &json!({"run_id": RUN})).await;
+        // Two people are named: it is nobody's.
+        let unknown = json!({"status": 404, "code": "unknown_run"});
+        also_names(&h, RUN, "seat-q");
+        for who in [&c, &q] {
+            for (message, m) in messages().into_iter().take(4).skip(usize::from(!on)) {
+                right(message, &send(who, message, &m).await, &unknown);
+            }
+        }
+        cell(&h).blocks(|s| s.two_people.clear());
+        // Ended also without the subscription. It stays damaged, and a late
+        // report is refused as before.
+        for who in [&lapsed(&c), &c] {
+            let r = send(who, "end", &json!({"run_id": RUN})).await;
             assert_eq!(r.status, StatusCode::OK, "{}", r.body);
             assert_eq!(r.body, json!({"run_id": RUN, "ended": "cancelled"}));
+            for (message, m) in messages().into_iter().take(3) {
+                cannot_read(message, &send(&c, message, &m).await);
+            }
         }
+        assert_eq!(kept(), before, "the end stands apart");
     }
 }
 
-/// The newest version is damaged: a new start is refused plainly and begins
-/// nothing, also not with an older version that is whole. Open runs and other
-/// flows aren't touched by it, and a withdrawn version isn't looked at.
+/// A run id is free only if nothing stored names it. `where` says of such an
+/// id that it is unknown; a start gets what the cell says to a start, never a
+/// new run and never "you have to pay" for what is somebody else's.
+#[tokio::test]
+async fn an_id_that_something_names_is_not_free() {
+    let h = harness();
+    let c = h.client("tenant-1", "seat-p").await;
+    let q = h.client("tenant-1", "seat-q").await;
+    open(&q).await;
+    let second = h.pools.as_ref().expect("pools").another_desktop("a-second");
+    second.set_clock(h.clock());
+    second.knows_blocks(3);
+    let first = cell(&h);
+    let nobodys = "00000000-0000-4000-8000-000000000004";
+    let start_with = |id: &str| {
+        let mut m = start();
+        m["run_id"] = json!(id);
+        m
+    };
+    let unknown = json!({"status": 404, "code": "unknown_run"});
+    let runs = || first.blocks(|s| s.runs.len()) + second.blocks(|s| s.runs.len());
+    first.blocks(|s| s.nobodys.insert(nobodys.into()));
+    // With one cell, and then with a second one that has a database of its
+    // own.
+    for cells in 1..=2 {
+        if cells == 2 {
+            let cell = second.registration();
+            h.state.cells.seed_cell(&cell).expect("cell");
+            // Whichever of the two the tenant would start on.
+            let there = "00000000-0000-4000-8000-000000000005";
+            second.blocks(|s| s.nobodys.insert(there.into()));
+            let m = start_with(there);
+            cannot_read("at the other", &send(&c, "start", &m).await);
+        }
+        for who in [&c, &lapsed(&c)] {
+            right("start", &send(who, "start", &start()).await, &unknown);
+            let m = start_with(nobodys);
+            cannot_read("start", &send(who, "start", &m).await);
+            let m = json!({"run_id": nobodys});
+            for message in ["where", "end"] {
+                right(message, &send(who, message, &m).await, &unknown);
+            }
+        }
+        let mut m = look();
+        m["run_id"] = json!(nobodys);
+        cannot_read("report", &send(&c, "report", &m).await);
+        assert_eq!(runs(), cells, "nothing begun");
+        // An id that is free: only who pays begins a run.
+        let free = start_with(&format!("00000000-0000-4000-8000-00000000001{cells}"));
+        let not_paid = json!({"status": 403, "code": "ENTITLEMENT.TAMMA_AI_REQUIRED"});
+        let r = send(&lapsed(&c), "start", &free).await;
+        right("not paid", &r, &not_paid);
+        assert_eq!(runs(), cells);
+        let starts = || {
+            let hits = first.hits().into_iter().chain(second.hits());
+            let starts = hits.filter(|x| x.path.ends_with("/runs/start"));
+            let (paid, asked): (Vec<_>, Vec<_>) = starts.partition(|x| x.body["paid"] == true);
+            (asked.len(), paid.len())
+        };
+        let before = starts();
+        let r = send(&c, "start", &free).await;
+        right("paid", &r, &json!({"status": 200, "number": 1}));
+        // The other cell is only asked; one cell gets the start itself.
+        let after = starts();
+        let more = (after.0 - before.0, after.1 - before.1);
+        assert_eq!(more, (cells - 1, 1));
+        assert_eq!(runs(), cells + 1);
+    }
+}
+
+/// Any version of the flow is damaged: a new start is refused plainly and
+/// begins nothing, also not with another version that is whole. Open runs on
+/// the others and other flows aren't touched by it, and to withdraw the
+/// version explains nothing away.
 #[tokio::test]
 async fn a_damaged_newest_version_refuses_a_new_start_plainly() {
     let h = harness();
@@ -938,6 +1026,11 @@ async fn a_damaged_newest_version_refuses_a_new_start_plainly() {
     let listed = versions(c.catalog_with(&NEW_APP).await.body);
     assert_eq!(listed, [json!(["2.0.0", false])]);
     cell(&h).blocks(|s| s.withdrawn.insert(newest));
+    let listed = versions(c.catalog_with(&NEW_APP).await.body);
+    assert_eq!(listed, [json!(["2.0.0", false])]);
+    cannot_read("withdrawn", &send(&c, "start", &m).await);
+    // Put right.
+    cell(&h).blocks(|s| s.spoiled.clear());
     let listed = versions(c.catalog_with(&NEW_APP).await.body);
     assert_eq!(listed, [json!(["2.0.0", true])]);
     let r = send(&c, "start", &m).await;
@@ -1065,7 +1158,7 @@ async fn only_a_sign_in_of_the_desktop_app_and_the_limits_of_today() {
 }
 
 #[tokio::test]
-async fn an_app_that_is_too_old_is_told_so_as_today() {
+async fn an_app_that_is_too_old_is_told_so_after_the_sign_in() {
     let agent = |v: &'static str| [("user-agent", v)];
     let h = Harness::with(Options {
         min_desktop_version: Some(PlainVersion::new(0, 1, 87)),
@@ -1073,6 +1166,7 @@ async fn an_app_that_is_too_old_is_told_so_as_today() {
     });
     cell(&h).knows_blocks(3);
     let c = h.client("tenant-1", "seat-p").await;
+    let web = h.client_on("tenant-1", "seat-w", CellPool::Saas).await;
     open(&c).await;
     // A run that is there can always be looked at and ended.
     for (message, m) in messages() {
@@ -1082,10 +1176,46 @@ async fn an_app_that_is_too_old_is_told_so_as_today() {
         if ["where", "end"].contains(&message) {
             assert_eq!(r.status, StatusCode::OK, "{message}: {}", r.body);
             assert_eq!(r.body["run_id"], RUN, "{message}");
+            let r = c.post_with_headers(&path(message), json!({}), &old).await;
+            let wrong = json!({"status": 400, "code": "invalid_state"});
+            right(message, &r, &wrong);
             continue;
         }
-        assert_eq!(r.status, StatusCode::UPGRADE_REQUIRED, "{message}");
-        assert_eq!(r.body["code"], "PROTOCOL.UPDATE_REQUIRED", "{message}");
+        if message == "copy" {
+            let later = json!({"status": 409, "code": "not_built_yet"});
+            right(message, &r, &later);
+            continue;
+        }
+        let told = |r: &Resp, name: &str, code: &str| {
+            assert_eq!(r.status, StatusCode::UPGRADE_REQUIRED, "{message}, {name}");
+            assert_eq!(r.body["code"], code, "{message}, {name}");
+        };
+        told(&r, "right", "PROTOCOL.UPDATE_REQUIRED");
+        // Before the message is read, and before the subscription.
+        let p = path(message);
+        let r = c.post_with_headers(&p, json!({"x": "y"}), &old).await;
+        told(&r, "wrong", "PROTOCOL.UPDATE_REQUIRED");
+        let r = lapsed(&c).post_with_headers(&p, json!({}), &old).await;
+        told(&r, "not paid", "PROTOCOL.UPDATE_REQUIRED");
+        // From before that code.
+        let older = agent("tamma-desktop/0.1.69");
+        let r = c.post_with_headers(&p, json!({}), &older).await;
+        told(&r, "older", "WORKFLOW.VERSION_RETIRED");
+        // After the sign-in.
+        let nobody = Client {
+            bearer: "none".into(),
+            ..lapsed(&c)
+        };
+        let r = nobody.post_with_headers(&p, json!({}), &old).await;
+        assert_eq!(r.status, StatusCode::UNAUTHORIZED, "{message}: {}", r.body);
+        let unknown = Client {
+            device_id: "dev-unknown".into(),
+            ..lapsed(&c)
+        };
+        let r = unknown.post_with_headers(&p, json!({}), &old).await;
+        assert_eq!(r.status, StatusCode::UNAUTHORIZED, "{message}: {}", r.body);
+        let r = web.post_with_headers(&p, json!({}), &old).await;
+        assert_eq!(r.status, StatusCode::FORBIDDEN, "{message}: {}", r.body);
         assert_eq!(cell(&h).hit_count(), asked, "{message}");
     }
     let ended = cell(&h).blocks(|s| s.runs[RUN].ended.clone());
@@ -1131,20 +1261,23 @@ async fn an_app_that_is_too_old_gets_only_the_new_list_of_open_runs() {
     // From before its code for this, and from after it.
     for agent in ["tamma-desktop/0.1.69", "tamma-desktop/0.1.86"] {
         let old = [("user-agent", agent)];
+        let knows = [("user-agent", agent), NEW_APP[0]];
         // Without `runs`, which would say something about today's runs.
         let want = json!({"protocol_version": "v2", "more": false,
                           "blocks_v1_runs": [file["answer"]["blocks_v1_runs"][0]]});
         for who in [&c, &lapsed(&c)] {
-            let r = who.post_with_headers(active, good.clone(), &old).await;
+            let r = who.post_with_headers(active, good.clone(), &knows).await;
             assert_eq!((r.status, &r.body), (StatusCode::OK, &want), "{agent}");
         }
         let one = json!({"blocks_v1": true});
-        let r = c.post_with_headers(active, one, &old).await;
+        let r = c.post_with_headers(active, one, &knows).await;
         let wrong = json!({"status": 400, "code": "invalid_state"});
         right("one field alone", &r, &wrong);
 
-        // Everything else is told to update as today, before anything is
-        // looked at: another body, no sign-in, another product, switched off.
+        // An app that doesn't name the form is told to update as today,
+        // before anything is looked at. So is one that names it and asks for
+        // today's runs, another product, and everybody while it is switched
+        // off.
         let asked = cell(&h).hit_count();
         let before = floor(false);
         let b = before.client("tenant-1", "seat-p").await;
@@ -1154,25 +1287,31 @@ async fn an_app_that_is_too_old_gets_only_the_new_list_of_open_runs() {
             let (got, want) = ((r.status, &r.raw), (today.status, &today.raw));
             assert_eq!(got, want, "{agent}, {what}: {}", r.body);
         };
-        for body in [json!({}), json!([]), json!({"thread_id": 7})] {
-            for who in [&c, &lapsed(&c)] {
-                let r = who.post_with_headers(active, body.clone(), &old).await;
-                as_today("an old request", &r);
-            }
-        }
         let nobody = Client {
             bearer: "none".into(),
             ..lapsed(&c)
         };
-        let r = nobody.post_with_headers(active, good.clone(), &old).await;
-        as_today("no sign-in", &r);
+        for body in [json!({}), json!([]), json!({"thread_id": 7})] {
+            for who in [&c, &lapsed(&c)] {
+                for headers in [&old[..], &knows[..]] {
+                    let r = who.post_with_headers(active, body.clone(), headers).await;
+                    as_today("an old request", &r);
+                }
+            }
+        }
+        for who in [&c, &lapsed(&c), &nobody] {
+            let r = who.post_with_headers(active, good.clone(), &old).await;
+            as_today("the form isn't named", &r);
+        }
+        let r = nobody.post_with_headers(active, good.clone(), &knows).await;
+        assert_eq!(r.status, StatusCode::UNAUTHORIZED, "{}", r.body);
         let web = Client {
             bearer: h.bearer_on("tenant-1", "seat-p", SeatTier::Pro, true, CellPool::Saas),
             ..lapsed(&c)
         };
-        let r = web.post_with_headers(active, good.clone(), &old).await;
+        let r = web.post_with_headers(active, good.clone(), &knows).await;
         as_today("another product", &r);
-        let r = b.post_with_headers(active, good.clone(), &old).await;
+        let r = b.post_with_headers(active, good.clone(), &knows).await;
         as_today("switched off", &r);
         assert_eq!(cell(&h).hit_count(), asked, "{agent}");
     }
@@ -1181,11 +1320,11 @@ async fn an_app_that_is_too_old_gets_only_the_new_list_of_open_runs() {
         device: second_device(&c, "dev-other").await.device,
         ..lapsed(&c)
     };
-    let old = [("user-agent", "tamma-desktop/0.1.86")];
+    let old = [("user-agent", "tamma-desktop/0.1.86"), NEW_APP[0]];
     let r = unknown.post_with_headers(active, good.clone(), &old).await;
     assert_eq!(r.status, StatusCode::UNAUTHORIZED, "{}", r.body);
     // Who isn't too old has both lists.
-    let new = [("user-agent", "tamma-desktop/0.1.87")];
+    let new = [("user-agent", "tamma-desktop/0.1.87"), NEW_APP[0]];
     let r = c.post_with_headers(active, good, &new).await;
     assert_eq!((r.status, &r.body["runs"]), (StatusCode::OK, &json!([])));
 }
@@ -1271,7 +1410,7 @@ async fn switched_off_nothing_can_start_and_what_is_open_can_be_ended() {
         .expect("text");
     assert!(!listed.contains("blocks"), "{listed}");
     let m = json!({"blocks_v1": true, "computer": COMPUTER});
-    let r = c.post("/v1/workflows/active", m).await;
+    let r = send(&c, "active", &m).await;
     assert_eq!(r.status, StatusCode::BAD_REQUEST, "as today: {}", r.body);
     assert_eq!(r.body["code"], "bad_request");
 }
@@ -1498,7 +1637,7 @@ async fn the_list_of_open_runs() {
     send(&c, "start", &m).await;
     let ask = |body: Value| {
         let c = &c;
-        async move { c.post("/v1/workflows/active", body).await }
+        async move { send(c, "active", &body).await }
     };
     let good = file["send"].clone();
     let r = ask(good.clone()).await;
@@ -1531,6 +1670,30 @@ async fn the_list_of_open_runs() {
         assert_eq!((r.status, &r.raw), (today.status, &today.raw));
     }
 
+    // Without the form's name in the header the two fields aren't looked at,
+    // right or wrong: the list of today, and the cell isn't asked for more.
+    for mut body in [
+        good.clone(),
+        json!({"blocks_v1": true}),
+        json!({"computer": null}),
+        json!({"blocks_v1": "x", "computer": 7}),
+    ] {
+        for headers in [
+            &[][..],
+            &[(CLIENT_CAPABILITIES_HEADER, "optional_max_turns")],
+        ] {
+            let r = c
+                .post_with_headers("/v1/workflows/active", body.clone(), headers)
+                .await;
+            assert_eq!((r.status, &r.raw), (today.status, &today.raw), "{body}");
+            let hit = &sent(&h);
+            assert_eq!((hit.get("blocks_v1"), hit.get("computer")), (None, None));
+        }
+        body["x"] = json!(1);
+        let r = c.post("/v1/workflows/active", body).await;
+        assert_eq!(r.status, StatusCode::BAD_REQUEST, "{}", r.body);
+    }
+
     // One field alone, `null`, and what is no id.
     let asked = cell(&h).hits_on(PATH_ACTIVE).len();
     for body in [
@@ -1555,7 +1718,7 @@ async fn the_list_of_open_runs() {
     assert_eq!(cell(&h).hits_on(PATH_ACTIVE).len(), asked);
 
     // Somebody else sees none of them.
-    let r = q.post("/v1/workflows/active", good.clone()).await;
+    let r = send(&q, "active", &good).await;
     assert_eq!(ids_of(&r), json!([]));
     // A run that can't be read whole is there with its id.
     cell(&h).blocks(|s| s.damaged.insert(second.into()));
@@ -1600,10 +1763,20 @@ async fn the_list_of_open_runs() {
     let r = send(&c, "end", &json!({"run_id": third})).await;
     assert_eq!(r.body, json!({"run_id": third, "ended": "cancelled"}));
     assert_eq!(ask(good.clone()).await.body, before);
-    // Whose a run is can't be read: no list at all.
-    cell(&h).blocks(|s| s.unreadable = true);
-    cannot_read("whose a run is", &ask(good.clone()).await);
-    cell(&h).blocks(|s| s.unreadable = false);
+    // A run that names somebody else too: no list at all for these two, and
+    // everybody else gets theirs. So does everybody if nobody is named.
+    also_names(&h, RUN, "seat-q");
+    cannot_read("named", &ask(good.clone()).await);
+    cannot_read("named too", &send(&q, "active", &good).await);
+    let r = h.client("tenant-1", "seat-r").await;
+    let r = send(&r, "active", &good).await;
+    assert_eq!((r.status, ids_of(&r)), (StatusCode::OK, json!([])));
+    cell(&h).blocks(|s| s.two_people.clear());
+    cell(&h).blocks(|s| {
+        s.nobodys
+            .insert("00000000-0000-4000-8000-000000000005".into())
+    });
+    assert_eq!(ask(good.clone()).await.body, before);
     // No answer at all is another matter, and an older app is told as today.
     cell(&h).fail_next_with(503);
     unclear("no answer", &ask(good.clone()).await);
@@ -1617,6 +1790,7 @@ async fn the_list_of_open_runs() {
 async fn an_open_run_the_gateway_cannot_read_is_named_or_the_list_fails() {
     let h = harness();
     let c = h.client("tenant-1", "seat-p").await;
+    let active = "/v1/workflows/active";
     let send = json!({"blocks_v1": true, "computer": COMPUTER});
     let whole = json!({"run_id": RUN, "flow": "sample-flow", "version": "2.0.0", "block": "look",
                        "on_this_computer": true});
@@ -1635,7 +1809,7 @@ async fn an_open_run_the_gateway_cannot_read_is_named_or_the_list_fails() {
         let mut run = whole.clone();
         run[k] = v;
         cell(&h).fail_next_with_body(200, answer(json!([run]), json!(false)));
-        let r = c.post("/v1/workflows/active", send.clone()).await;
+        let r = c.post_with_headers(active, send.clone(), &NEW_APP).await;
         assert_eq!(r.body["blocks_v1_runs"], json!([{"run_id": RUN}]), "{k}");
     }
     for (runs, more) in [
@@ -1646,13 +1820,13 @@ async fn an_open_run_the_gateway_cannot_read_is_named_or_the_list_fails() {
         (json!([]), json!(null)),
     ] {
         cell(&h).fail_next_with_body(200, answer(runs.clone(), more.clone()));
-        let r = c.post("/v1/workflows/active", send.clone()).await;
+        let r = c.post_with_headers(active, send.clone(), &NEW_APP).await;
         cannot_read(&format!("{runs} {more}"), &r);
     }
     // A cell that doesn't know the form can't say that there are none.
     let h = Harness::with(on());
     let c = h.client("tenant-1", "seat-p").await;
-    let r = c.post("/v1/workflows/active", send).await;
+    let r = c.post_with_headers(active, send, &NEW_APP).await;
     cannot_read("a cell from before the form", &r);
 }
 
@@ -1666,7 +1840,10 @@ async fn the_list_of_open_runs_after_the_subscription_has_ended() {
     let c = h.client("tenant-1", "seat-p").await;
     open(&c).await;
     let gone = lapsed(&c);
-    let ask = |body: Value| gone.post("/v1/workflows/active", body);
+    let ask = |body: Value| {
+        let gone = &gone;
+        async move { send(gone, "active", &body).await }
+    };
     let want = json!({"protocol_version": "v2", "more": false,
                       "blocks_v1_runs": [file["answer"]["blocks_v1_runs"][0]]});
     // No list of today's runs, so nobody takes it for an empty one.
@@ -1681,9 +1858,9 @@ async fn the_list_of_open_runs_after_the_subscription_has_ended() {
     let r = ask(good.clone()).await;
     assert_eq!((ids_of(&r), &r.body["more"]), (json!([]), &json!(true)));
     cell(&h).blocks(|s| s.fits = 50);
-    cell(&h).blocks(|s| s.unreadable = true);
-    cannot_read("whose a run is", &ask(good.clone()).await);
-    cell(&h).blocks(|s| s.unreadable = false);
+    also_names(&h, RUN, "seat-x");
+    cannot_read("named with somebody else", &ask(good.clone()).await);
+    cell(&h).blocks(|s| s.two_people.clear());
 
     let mut new = start();
     new["run_id"] = json!("00000000-0000-4000-8000-000000000002");
@@ -1706,26 +1883,30 @@ async fn the_list_of_open_runs_after_the_subscription_has_ended() {
         assert_eq!((r.status, &r.raw), (today.status, &today.raw));
         assert_eq!(r.status, StatusCode::FORBIDDEN);
     }
+    let r = gone.post("/v1/workflows/active", good.clone()).await;
+    assert_eq!(r.status, StatusCode::FORBIDDEN, "not named: {}", r.body);
     // Switched off, the new fields change nothing.
-    let r = lapsed(&b).post("/v1/workflows/active", good.clone()).await;
+    let r = send(&lapsed(&b), "active", &good).await;
     assert_eq!(r.status, StatusCode::FORBIDDEN, "{}", r.body);
     // Sign-in and computer's key are checked, and only the Desktop has it.
-    let r = gone
-        .raw_post("/v1/workflows/active", good.clone(), None)
-        .await;
+    let unknown = Client {
+        device_id: "dev-unknown".into(),
+        ..lapsed(&c)
+    };
+    let r = send(&unknown, "active", &good).await;
     assert_eq!(r.status, StatusCode::UNAUTHORIZED, "{}", r.body);
     let web = h.client_on("tenant-1", "seat-w", CellPool::Saas).await;
     let web = Client {
         bearer: h.bearer_on("tenant-1", "seat-w", SeatTier::Free, false, CellPool::Saas),
         ..web
     };
-    let r = web.post("/v1/workflows/active", good.clone()).await;
+    let r = send(&web, "active", &good).await;
     assert_eq!(r.status, StatusCode::FORBIDDEN, "{}", r.body);
     let wrong = json!({"status": 400, "code": "invalid_state"});
     right("one", &ask(json!({"blocks_v1": true})).await, &wrong);
     assert_eq!(cell(&h).hit_count(), asked);
     let q = h.client("tenant-1", "seat-q").await;
-    let r = lapsed(&q).post("/v1/workflows/active", good.clone()).await;
+    let r = send(&lapsed(&q), "active", &good).await;
     assert_eq!((r.status, ids_of(&r)), (StatusCode::OK, json!([])));
 
     // The limits of today hold for it. The first call registers the computer.
@@ -1739,7 +1920,7 @@ async fn the_list_of_open_runs_after_the_subscription_has_ended() {
     cell(&h).knows_blocks(3);
     let c = h.client("tenant-1", "seat-p").await;
     for status in [StatusCode::OK, StatusCode::TOO_MANY_REQUESTS] {
-        let r = lapsed(&c).post("/v1/workflows/active", good.clone()).await;
+        let r = send(&lapsed(&c), "active", &good).await;
         assert_eq!(r.status, status, "{}", r.body);
     }
 }

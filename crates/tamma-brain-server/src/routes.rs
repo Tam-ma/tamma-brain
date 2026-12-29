@@ -1877,21 +1877,26 @@ async fn active_runs(
     let (parts, body) = req.into_parts();
     let req = Request::from_parts(parts.clone(), body);
     let too_old = parts.extensions.get::<client_version::TooOld>().copied();
+    let knows = st.blocks_v1 && blocks::app_knows(&parts.headers);
+    if let (false, Some(too_old)) = (knows, too_old) {
+        return Ok(too_old.refuse(&st));
+    }
     // For these alone, whether today's rule holds is in the body.
-    let paid = st.blocks_v1.then(|| WaitAuthed::desktop_paid(&st, &parts));
+    let paid = knows.then(|| WaitAuthed::desktop_paid(&st, &parts));
     let read = if matches!(paid.flatten(), Some(paid) if !paid || too_old.is_some()) {
         Ok(wire_bytes(req, &st).await)
     } else {
         Err(req)
     };
     let alone = match &read {
-        Ok(Ok(body)) => !matches!(blocks::split_active(body.clone()), Ok((_, None))),
+        Ok(Ok(body)) => !matches!(blocks::split_active(body.clone(), true), Ok((_, None))),
         _ => false,
     };
+    // First the sign-in, then the version, then the subscription.
+    let auth = WaitAuthed::check(&st, &parts, !alone && too_old.is_none())?;
     if let (false, Some(too_old)) = (alone, too_old) {
         return Ok(too_old.refuse(&st));
     }
-    let auth = WaitAuthed::check(&st, &parts, !alone)?;
     let ctx = &auth.ctx;
     let mut body = match read {
         Ok(body) => body?,
@@ -1899,7 +1904,7 @@ async fn active_runs(
     };
     let mut computer = None;
     if st.blocks_v1 && ctx.pool == CellPool::Desktop {
-        (body, computer) = match blocks::split_active(body) {
+        (body, computer) = match blocks::split_active(body, knows) {
             Ok(split) => split,
             Err(code) => return Ok(blocks::invalid(code)),
         };

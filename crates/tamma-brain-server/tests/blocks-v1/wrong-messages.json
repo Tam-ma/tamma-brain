@@ -1,5 +1,5 @@
 {
- "about": "Every wrong message and its code, with valid/state.json; number 1 is reported, number 2 (`file_issue`) is open. After each of them nothing has changed: no run, no number, no state. `table` stands in the order in which the server looks, so if two are true the upper one counts.",
+ "about": "Every wrong message and its code, with valid/state.json; number 1 is reported, number 2 (`file_issue`) is open. After each of them nothing has changed: no run, no number, no state. `table` stands in the order in which the server looks, so if two are true the upper one counts. The rows \"(as today)\" come before all others: first the sign-in, then the version of the app (426), then the message is read.",
  "table": [
   {
    "code": "unknown_field",
@@ -16,7 +16,7 @@
   {
    "code": "unknown_run",
    "status": "404",
-   "when": "no such run, the run of another person, or one of which nothing shows whose it is, in every message",
+   "when": "no such run, the run of another person, or one at which two people are named, in every message",
    "app": "says that the server can't find this run, never that it is over, and that the work is still here; never starts a new run by itself"
   },
   {
@@ -123,8 +123,14 @@
   },
   {
    "code": "(as today)",
-   "status": "401, 408, 426, 429, 503",
-   "when": "signed out, the request too slow, app too old, too many calls, server or connection down",
+   "status": "426",
+   "when": "start or report: the app is older than the oldest version the server accepts. Never `where`, `end` or the list of open runs, or a person couldn't see a run they may stop",
+   "app": "says that it needs the update. It keeps a report and sends the same one after the update, with the same exceptions as after a subscription that has ended; nothing is lost and nothing is done twice"
+  },
+  {
+   "code": "(as today)",
+   "status": "401, 408, 429, 503",
+   "when": "signed out, the request too slow, too many calls, server or connection down",
    "app": "keeps the answer and sends the same one later; never changes the way"
   }
  ],

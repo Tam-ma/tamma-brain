@@ -539,6 +539,25 @@ impl ElsaCellBackend {
         Ok(found.map_or(Said::No(404, UNKNOWN_RUN), |(_, said)| said))
     }
 
+    /// What a cell says to a start whose id something there names; `None` if
+    /// the id is free at every one of them.
+    async fn named(
+        &self,
+        by: &Asker<'_>,
+        message: &Object,
+        cells: Vec<CellInfo>,
+    ) -> CoreResult<Option<Said>> {
+        let by = Asker { paid: false, ..*by };
+        for cell in cells {
+            match self.ask(&cell, What::Start, &by, message).await? {
+                Said::No(_, NOT_PAID) => {}
+                Said::NoSuchPath => return Err(unavailable()),
+                said => return Ok(Some(said)),
+            }
+        }
+        Ok(None)
+    }
+
     /// A start. With `begin` it goes to the tenant's cell, after no other
     /// cell knew the run; without, only to a cell that has the run already.
     /// `None`: there is no such run, and none was begun.
@@ -565,8 +584,17 @@ impl ElsaCellBackend {
             .map(|(k, v)| (k.clone(), v.clone()))
             .collect();
         let found = self
-            .find(What::Where, by, &look, cells, old_cells_too)
+            .find(What::Where, by, &look, cells.clone(), old_cells_too)
             .await?;
+        // To `where` an id is unknown too if it is somebody else's, or if
+        // nobody can tell whose. Only what a cell says to a start tells them
+        // from a free one, so each is asked as for somebody who doesn't pay:
+        // that never begins a run. Switched off, no start goes out.
+        if found.is_none() && !old_cells_too {
+            if let Some(said) = self.named(by, message, cells).await? {
+                return Ok(Some(said));
+            }
+        }
         if matches!(found, Some((_, Said::CantRead))) {
             return Ok(Some(Said::CantRead));
         }
@@ -676,6 +704,11 @@ async fn message(
 ) -> Result<Response, ApiError> {
     let ctx = &auth.ctx;
     desktop_only(ctx)?;
+    // After the sign-in, before the message is read. Only a start and a
+    // report have it.
+    if let Some(too_old) = req.extensions().get::<client_version::TooOld>().copied() {
+        return Ok(too_old.refuse(&st));
+    }
     let body = body_of(req, &st).await.unwrap_or_default();
     let sent = match read(&body, what.fields()) {
         Ok(sent) => sent,
@@ -916,13 +949,19 @@ impl NewVersions {
 
 /// Takes the two new fields out of a request for the open runs: the computer
 /// and the request of today without them. Both or neither; what is wrong
-/// with today's fields stays today's refusal.
-pub(crate) fn split_active(body: Bytes) -> Result<(Bytes, Option<String>), &'static str> {
+/// with today's fields stays today's refusal. For an app that doesn't name
+/// the form (`knows`) they aren't looked at.
+pub(crate) fn split_active(
+    body: Bytes,
+    knows: bool,
+) -> Result<(Bytes, Option<String>), &'static str> {
     let Ok(Node::Object(entries)) = serde_json::from_slice(&body) else {
         return Ok((body, None));
     };
+    let new = |k: &str| ["blocks_v1", "computer"].contains(&k);
+    let any = entries.iter().any(|(k, _)| new(k));
     let (mut on, mut computer, mut wrong) = (false, None, false);
-    for (k, v) in entries {
+    for (k, v) in entries.into_iter().filter(|_| knows) {
         match (k.as_str(), v) {
             ("blocks_v1", Node::Bool(true)) if !on => on = true,
             ("computer", Node::Text(s)) if computer.is_none() && is_id(&s) => computer = Some(s),
@@ -934,7 +973,7 @@ pub(crate) fn split_active(body: Bytes) -> Result<(Bytes, Option<String>), &'sta
         return Err(INVALID);
     }
     // A name of today that is there twice is refused as today.
-    if computer.is_none() || refuse_duplicate_keys(&body).is_err() {
+    if !any || refuse_duplicate_keys(&body).is_err() {
         return Ok((body, computer));
     }
     let mut rest: Object = serde_json::from_slice(&body).map_err(|_| INVALID)?;

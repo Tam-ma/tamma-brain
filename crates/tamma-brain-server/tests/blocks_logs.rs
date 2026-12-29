@@ -11,6 +11,7 @@ use std::{
 
 use common::{blocks::shared, *};
 use serde_json::{json, Value};
+use tamma_brain_protocol::CLIENT_CAPABILITIES_HEADER;
 
 #[derive(Clone, Default)]
 struct Sink(Arc<Mutex<Vec<u8>>>);
@@ -83,6 +84,7 @@ fn no_word_of_a_client_reaches_a_log_an_event_or_a_refusal() {
         look["number"] = json!(1);
         look["result"] = json!("ready");
         look["state"] = json!({"tracker": "there"});
+        let knows = [(CLIENT_CAPABILITIES_HEADER, "blocks_v1")];
         for (path, m) in [
             ("/v1/runs/start", &all["start"]["send"]),
             ("/v1/runs/report", &look),
@@ -93,7 +95,7 @@ fn no_word_of_a_client_reaches_a_log_an_event_or_a_refusal() {
         ] {
             for mark in MARKS {
                 for wrong in marked(m, mark) {
-                    let r = c.post(path, wrong.clone()).await;
+                    let r = c.post_with_headers(path, wrong.clone(), &knows).await;
                     assert!(!r.status.is_success(), "{path} {wrong}");
                     let said = String::from_utf8_lossy(&r.raw).to_lowercase();
                     // Today's refusal of `active` names an unknown field.
@@ -102,7 +104,7 @@ fn no_word_of_a_client_reaches_a_log_an_event_or_a_refusal() {
                     }
                 }
             }
-            let r = c.post(path, m.clone()).await;
+            let r = c.post_with_headers(path, m.clone(), &knows).await;
             assert!(
                 r.status.is_success() || path.ends_with("copy"),
                 "{path}: {}",
