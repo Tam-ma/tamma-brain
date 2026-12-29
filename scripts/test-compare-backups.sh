@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Tests the comparison of two backups: deploy/hetzner/compare-backups.sh, .py,
-# count-stores.sh and get-backup.sh, and compare-backups.yml.
+# count-stores.sh, get-backup.sh and quietly.sh, and compare-backups.yml.
 #
 #   test-compare-backups.sh [--docker]
 #
@@ -221,6 +221,27 @@ STUB
     wait_pg "$name"
     "${fixture[@]}" sql "$side" "$cell" "$what" | docker exec -i "$name" psql -X -q -v ON_ERROR_STOP=1 -U elsa -d elsa
   }
+  # redis_at <side> <seconds> [docker arguments --] [Redis arguments]: with that clock, and /made.rdb if it is there
+  redis_at() {
+    local side="$1" at="$2" extra=(); shift 2
+    while [ "$#" -gt 0 ] && [ "$1" != -- ]; do extra+=("$1"); shift; done
+    [ "$#" -eq 0 ] || shift
+    made+=" compare-test-$side-redis"
+    # shellcheck disable=SC2016 # expanded in the container
+    docker run -d --name "compare-test-$side-redis" --network none "${extra[@]}" -e TZ=UTC \
+      -e "FAKE=@$(date -u -d "@$at" '+%Y-%m-%d %H:%M:%S')" --entrypoint sh "$image" -c '
+        if [ -e /made.rdb ]; then cp /made.rdb /tmp/dump.rdb; fi
+        exec env LD_PRELOAD=/usr/local/lib/faketime.so FAKETIME="$FAKE" FAKETIME_DONT_FAKE_MONOTONIC=1 \
+          redis-server --dir /tmp --save "" "$@"' sh "$@" >/dev/null
+    wait_redis "compare-test-$side-redis"
+  }
+  save_redis() { # save_redis <side>: to <side>.rdb, and away with it
+    docker exec "compare-test-$1-redis" redis-cli SAVE >/dev/null
+    docker exec "compare-test-$1-redis" cat /tmp/dump.rdb > "$t/$1.new"
+    docker rm -fv "compare-test-$1-redis" >/dev/null
+    mv "$t/$1.new" "$t/$1.rdb"
+    chmod 644 "$t/$1.rdb"
+  }
   # backup <side> <seconds> <date> <all|explained>: made as backup-stores.sh makes it, at that time.
   backup() {
     local side="$1" at="$2" d="$BUCKET_DIR/$3" what="$4" cell
@@ -230,16 +251,15 @@ STUB
       docker exec "compare-test-$side-$cell" pg_dump -U elsa -d elsa -Fc -Z0 | gzip | age -r "$nightly" > "$d/elsa-$cell.pgdump.gz.age"
       docker rm -fv "compare-test-$side-$cell" >/dev/null
     done
-    made+=" compare-test-$side-redis"
-    docker run -d --name "compare-test-$side-redis" --network none --entrypoint env "$image" TZ=UTC LD_PRELOAD=/usr/local/lib/faketime.so \
-      FAKETIME="@$(date -u -d "@$at" '+%Y-%m-%d %H:%M:%S')" FAKETIME_DONT_FAKE_MONOTONIC=1 redis-server --dir /tmp --save '' >/dev/null
-    wait_redis "compare-test-$side-redis"
+    # First at a time long before, when no key has expired. Then at the time of the backup, as
+    # a replica of nobody: that keeps a key whose time is over, as a Redis does until it gets to it.
+    redis_at "$side" $((at - 400 * 86400))
     "${fixture[@]}" redis "$side" "$what" | docker exec -i "compare-test-$side-redis" redis-cli > "$t/redis.out"
     if grep -qi err "$t/redis.out"; then fail "the made-up keys"; fi
-    docker exec "compare-test-$side-redis" redis-cli SAVE >/dev/null
-    docker exec "compare-test-$side-redis" cat /tmp/dump.rdb > "$t/$side.rdb"
+    save_redis "$side"
+    redis_at "$side" "$at" -v "$t/$side.rdb:/made.rdb:ro" -- --replicaof 127.0.0.1 1
+    save_redis "$side"
     gzip -c "$t/$side.rdb" | age -r "$nightly" > "$d/redis.rdb.gz.age"
-    docker rm -fv "compare-test-$side-redis" >/dev/null
     manifest "$d" "$(((at - 60) * 1000))"
   }
   # run <name> <the answers the report must give, a line each>
@@ -250,13 +270,14 @@ STUB
     export HETZNER_HOST=madeup-host HETZNER_SSH_USER=root HETZNER_SSH_PORT=22 HETZNER_SSH_PRIVATE_KEY=x HETZNER_SSH_HOST_KEY=x
     : > "$t/public"
     for step in check download read live report clean; do
-      BACKUP_AGE_PRIVATE_KEY="$(cat "$t/nightly.key")" "$script" "$step" >> "$t/public" 2>&1 || { rc=$?; fail "$name: $step ended with $rc"; }
+      BACKUP_AGE_PRIVATE_KEY="$(cat "$t/nightly.key")" RUNNER_TEMP="$t" "$root/deploy/hetzner/quietly.sh" 10 "$script" "$step" >> "$t/public" 2>&1 || { rc=$?; fail "$name: $step ended with $rc"; }
     done
     echo "$name:"; sed 's/^/  /' "$t/public"
     if grep -nE 'covered|could not tell' "$t/public"; then fail "$name: an answer is public"; fi
     if grep -nFf "$t/ids" "$t/public"; then fail "$name: an id is public"; fi
     if grep -n '[0-9]' "$t/public"; then fail "$name: a number is public"; fi
     [ "$(cd "$dir" && find . -type f)" = ./out/report.md.age ] || fail "$name: files are left: $(cd "$dir" && find . -type f)"
+    if ls "$t"/step.* >/dev/null 2>&1; then fail "$name: the output of a step is left"; fi
     if docker ps -a --format '{{.Names}}' | grep -E '^compare-(from|to)-'; then fail "$name: containers are left"; fi
     age -d -i "$t/report.key" "$dir/out/report.md.age" > "$t/report.md" || fail "$name: the report does not open"
     while IFS= read -r line; do grep -qxF -- "| ${line%%: *} | ${line#*: } |" "$t/report.md" || fail "$name: not in the report: $line"; done <<<"$want"
@@ -275,14 +296,38 @@ STUB
     -c 'echo "requirepass madeup-pass" > /run/redis/auth.conf; exec redis-server --include /run/redis/auth.conf --save ""' >/dev/null
   live_redis() { docker exec -i -e REDISCLI_AUTH=madeup-pass compare-test-live-redis redis-cli --no-auth-warning "$@"; }
   for _ in $(seq 1 60); do if [ "$(live_redis PING </dev/null 2>/dev/null)" = PONG ]; then break; fi; sleep 1; done
-  "${fixture[@]}" redis to all | grep -v PEXPIREAT | live_redis >/dev/null
+  # The expiries are of some days ago; here each has an hour more.
+  "${fixture[@]}" redis to all | sed -E 's/^PEXPIREAT ([^ ]+) .*/PEXPIRE \1 3600000/' | live_redis >/dev/null
   state() { # everything in the live stores, as a hash
     {
       for cell in desktop saas; do docker exec "compare-test-live-$cell" pg_dump -U elsa -d elsa --data-only | grep -vE '^\\(un)?restrict'; done
-      live_redis --scan </dev/null | sort
-      live_redis INFO commandstats </dev/null | grep -oE '^cmdstat_[a-z|]+' | grep -vE 'info|scan|ping|auth|pttl|hlen|hello|command'
+      live_redis --scan </dev/null | sort | sed -E 's/(.*)/ECHO \1\nDUMP \1\nPEXPIRETIME \1/' | live_redis
+      live_redis INFO commandstats </dev/null | grep -oE '^cmdstat_[a-z|]+' | grep -vE 'info|scan|ping|auth|pttl|hlen|hello|command|echo|dump|pexpiretime'
     } | sha256sum
   }
+
+  # It must see another value and another expiry of the same key, set by a command that was there before.
+  live_redis SET madeup:state 1 </dev/null >/dev/null
+  live_redis PEXPIRE madeup:state 3000000 </dev/null >/dev/null
+  one="$(state)"
+  [ "$(state)" = "$one" ] || fail "the state changes by itself"
+  live_redis SET madeup:state 2 KEEPTTL </dev/null >/dev/null
+  two="$(state)"
+  live_redis PEXPIRE madeup:state 2000000 </dev/null >/dev/null
+  if [ "$one" = "$two" ] || [ "$(state)" = "$two" ]; then fail "a change of the live stores would not be seen"; fi
+  live_redis DEL madeup:state </dev/null >/dev/null
+
+  # A Redis that other keys come to all the time is not counted. Afterwards it is again.
+  docker exec -d -e REDISCLI_AUTH=madeup-pass compare-test-live-redis sh -c \
+    'i=0; while [ ! -e /tmp/stop ]; do i=$((i + 1)); redis-cli SET "madeup:new:$i" x; done; touch /tmp/stopped'
+  for _ in $(seq 1 50); do [ "$(live_redis EXISTS madeup:new:5 </dev/null)" = 0 ] || break; sleep 0.1; done
+  COUNT_PROJECT=compare-test-live bash "$root/deploy/hetzner/count-stores.sh" > "$t/counted" 2>&1
+  grep -qx 'failed redis' "$t/counted" || fail "a Redis that changes all the time is counted"
+  docker exec compare-test-live-redis touch /tmp/stop
+  for _ in $(seq 1 50); do if docker exec compare-test-live-redis test -e /tmp/stopped; then break; fi; sleep 0.1; done
+  live_redis --scan --pattern 'madeup:new:*' </dev/null | sed 's/^/DEL /' | live_redis >/dev/null
+  COUNT_PROJECT=compare-test-live bash "$root/deploy/hetzner/count-stores.sh" > "$t/counted" 2>&1
+  grep -qx 'ok redis' "$t/counted" || fail "a Redis that does not change is not counted"
 
   # >>> giving way
   # A migration and the counting want the same tables: the counting ends, the migration does not.
@@ -330,15 +375,12 @@ STUB
   backup to "$t1" 2026-01-02 all
   "${fixture[@]}" log all > "$BUCKET_DIR/log.json"
 
-  # Why the clock matters: without it, the same file has fewer keys.
-  chmod 755 "$t"; chmod 644 "$t/from.rdb"
-  made+=" compare-test-plain"
-  docker run -d --name compare-test-plain --network none -v "$t/from.rdb:/data/dump.rdb:ro" --entrypoint redis-server "$image" \
-    --dir /data --save '' >/dev/null
-  wait_redis compare-test-plain
-  dropped="$(docker exec compare-test-plain redis-cli INFO persistence | tr -d '\r' | sed -n 's/^rdb_last_load_keys_expired://p')"
-  [ "${dropped:-0}" -gt 0 ] || fail "a normal load dropped no key: the test proves nothing"
-  docker rm -fv compare-test-plain >/dev/null
+  # Why the clock is a year early: an hour before the save, some of its keys are past already.
+  chmod 755 "$t"
+  redis_at late $((t0 - 3600)) -v "$t/from.rdb:/made.rdb:ro"
+  dropped="$(docker exec compare-test-late-redis redis-cli INFO persistence | tr -d '\r' | sed -n 's/^rdb_last_load_keys_expired://p')"
+  [ "${dropped:-0}" -gt 0 ] || fail "with the clock an hour early no key was dropped: the test proves nothing"
+  docker rm -fv compare-test-late-redis >/dev/null
 
   before="$(state)"
   sums="$(cat "$BUCKET_DIR"/2026-01-0[12]/* | sha256sum)"
@@ -353,11 +395,12 @@ live counts: finished"
   for line in "idle past the limit" "older than the hard age" "in the deletion log" "waits without a deadline" "none"; do
     reported "| $line | 1 |"
   done
-  reported "| dpop | expired | 1 |"
+  reported "| dpop | expired | 4 |"
   reported "| dev-active | in the deletion log | 1 |"
   reported "| dev-active | none | 1 |"
   reported "| devices | 6 | 2 | 4 | 1 |"
   reported "| pos | its run ended | 1 |"
+  reported "| pos | no record of its end | 3 |"
   reported "| Elsa.tamma_brain_run_claims | old claim record | 1 |"
   reported "| table desktop Elsa.Empty | 0 | 0 | +0 |"
   reported "| table saas Elsa.Bookmarks | 1 | 2 | +1 |"

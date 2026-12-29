@@ -15,7 +15,8 @@
 # encrypted report is out/report.md.age.
 #
 # The log of a run is public. So this prints fixed sentences without numbers, and the
-# output of every other program goes to a file or nowhere. A part that cannot be read
+# output of every other program goes to a file or nowhere. compare-backups.yml runs each
+# step through quietly.sh, which lets only those sentences out. A part that cannot be read
 # does not end the run: the report says "could not tell" for it.
 set -euo pipefail
 umask 077
@@ -121,8 +122,8 @@ read_database() { # read_database <side> <cell>
   export_sql "$c" "$ROWS_SQL" "$d/$2.rows"
 }
 
-# Every key with its expiry, the fields of a hash (never a value), the members of a
-# set, and the highest score of a sorted set. Runs on the throwaway Redis only.
+# Every key with its type and expiry, the fields of a hash (never a value), the members of
+# a set, and the highest score of a sorted set. Runs on the throwaway Redis only.
 KEYS_LUA='local out, seen, cur = {}, {}, "0"
 repeat
   local r = redis.call("SCAN", cur, "COUNT", 1000)
@@ -131,7 +132,7 @@ repeat
     if not seen[k] then
       seen[k] = true
       local t = redis.call("TYPE", k).ok
-      local key = {k = k, e = redis.call("PEXPIRETIME", k)}
+      local key = {k = k, t = t, e = redis.call("PEXPIRETIME", k)}
       if t == "hash" then key.fields = redis.call("HKEYS", k) end
       if t == "set" then key.members = redis.call("SMEMBERS", k) end
       if t == "zset" then key.score = redis.call("ZRANGE", k, -1, -1, "WITHSCORES")[2] end
@@ -145,19 +146,22 @@ count() { # count <side>
   COUNT_PROJECT="compare-$1" "$here/count-stores.sh" </dev/null >"$work/$1/counts" 2>>"$work/log"
 }
 
-# A normal load drops each key whose expiry has passed since. So Redis gets the clock of
-# the backup, an hour early, and must say itself that it dropped nothing, neither
-# while loading nor while it was read.
+# A load drops each key whose expiry has passed, and a file can have such keys from the
+# start: Redis saves one that it did not get to remove. So Redis gets a clock a year
+# before the backup, and must say itself that it dropped nothing, neither while loading nor
+# while it was read. The report also holds the keys against the number redis-check-rdb found.
+early=$((365 * 86400))
 read_redis() { # read_redis <side>
-  local d="$work/$1" c="compare-$1-redis" rdb saved now info up=""
+  local d="$work/$1" c="compare-$1-redis" rdb checked saved total now info up=""
   rdb="$d/plain/redis.rdb"
   [ -s "$rdb" ] || return 1
   chmod 644 "$rdb" # for the container's user; the folder is closed to others
-  saved="$(docker run --rm --network none -v "$rdb:/data/dump.rdb:ro" --entrypoint redis-check-rdb \
+  checked="$(docker run --rm --network none -v "$rdb:/data/dump.rdb:ro" --entrypoint redis-check-rdb \
     "$redis_image" /data/dump.rdb </dev/null 2>>"$work/log")" || return 1
-  saved="$(sed -n "s/^.*AUX FIELD ctime = '\([0-9]\{10\}\)'.*\$/\1/p" <<<"$saved")"
-  [[ "$saved" =~ ^[0-9]{10}$ ]] || return 1
-  now="$(date -u -d "@$((saved - 3600))" '+%Y-%m-%d %H:%M:%S')" || return 1
+  saved="$(sed -n "s/^.*AUX FIELD ctime = '\([0-9]\{10\}\)'.*\$/\1/p" <<<"$checked")"
+  total="$(sed -n 's/^\[info\] \([0-9]\{1,12\}\) keys read$/\1/p' <<<"$checked")"
+  [[ "$saved" =~ ^[0-9]{10}$ && "$total" =~ ^[0-9]+$ ]] || return 1
+  now="$(date -u -d "@$((saved - early))" '+%Y-%m-%d %H:%M:%S')" || return 1
   start "$1" redis --user 999:999 -v "$rdb:/data/dump.rdb:ro" --entrypoint env "$redis_image" TZ=UTC \
     LD_PRELOAD=/usr/local/lib/faketime.so FAKETIME="@$now" FAKETIME_DONT_FAKE_MONOTONIC=1 \
     redis-server --dir /data --save '' --appendonly no || return 1
@@ -169,7 +173,7 @@ read_redis() { # read_redis <side>
   now="$(docker exec "$c" redis-cli TIME 2>/dev/null </dev/null)" || return 1
   now="${now%%$'\n'*}"
   [[ "$now" =~ ^[0-9]{10}$ ]] || return 1
-  if [ "$now" -lt $((saved - 3600)) ] || [ "$now" -ge "$saved" ]; then return 1; fi
+  if [ "$now" -lt $((saved - early)) ] || [ "$now" -ge $((saved - early + 3600)) ]; then return 1; fi
   docker exec "$c" redis-cli --raw EVAL "$KEYS_LUA" 0 </dev/null >"$d/redis.part" 2>>"$work/log" || return 1
   echo end >>"$d/redis.part"
   count "$1" || return 1
@@ -177,6 +181,7 @@ read_redis() { # read_redis <side>
   info="$(docker exec "$c" redis-cli INFO 2>/dev/null </dev/null | tr -d '\r')" || return 1
   grep -qx 'rdb_last_load_keys_expired:0' <<<"$info" || return 1
   grep -qx 'expired_keys:0' <<<"$info" || return 1
+  printf '%s\n' "$total" >"$d/redis.total"
   printf '%s\n' "$saved" >"$d/redis.time"
   mv "$d/redis.part" "$d/redis.keys"
 }
