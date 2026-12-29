@@ -19,6 +19,11 @@
 #   healthy neighbour; before changing a healthy cell, at least one neighbour
 #   must be healthy. If a cell cannot be made healthy, remaining cells stay
 #   running and this exits non-zero with a clear error.
+# - Runs only as a part of the deploy (.github/workflows/deploy-hetzner.yml): it needs the deploy's lock,
+#   held and passed on as FD 9, from its first check to its last start. Without it nothing is touched.
+# - The pool of a cell, the other cells of that pool and their database are what the resolved compose file
+#   says. An argument that says something else, a pool with an unfinished move, or a database that can't be
+#   told stops the rollout before the first cell of any pool is touched.
 # - Never changes a cell's image: asks apply-pool-pins.sh (next to this script),
 #   as the normal deploy does, for every cell of the pool, named here or not, and
 #   stops before any cell of the pool is touched if one would get another image
@@ -50,6 +55,18 @@ fi
 unset TAMMA_ELSA_DESKTOP_IMAGE TAMMA_ELSA_SAAS_IMAGE TAMMA_ELSA_SERVER_IMAGE COMPOSE_ENV_FILES COMPOSE_DISABLE_ENV_FILE
 compose_file="$1"
 shift
+
+# True only if FD 9 is the lock file and this very FD holds the lock: another one can't get it, FD 9 has it.
+state_dir=/opt/tamma-brain/upgrade-state
+holds_deploy_lock() {
+  python3 -c 'import os, sys; sys.exit(not os.path.samestat(os.fstat(9), os.stat(sys.argv[1])))' "$state_dir/deploy.lock" || return 1
+  if flock -n 8 8<"$state_dir/deploy.lock"; then return 1; fi
+  flock -n 9
+}
+if ! holds_deploy_lock 2>/dev/null; then
+  echo '::error title=Elsa cell rollout::Cells are rolled only by a deploy, which holds the deploy lock; use the workflow "Deploy Hetzner Docker Compose". No cell was touched.'
+  exit 1
+fi
 
 profiles=()
 while [ "$#" -gt 0 ] && [ "$1" != "--" ]; do
@@ -124,6 +141,45 @@ check_compose_version() {
 
 check_compose_version
 
+# The project's name, then a line "<service> <pool> <image> <known or unknown>" for each cell. The database is known
+# if the cells use database "elsa" of elsa-<pool>-db on volume elsa-<pool>-pg: that is where apply-pool-pins.sh looks.
+compose_cells="$(run_bounded "$cmd_timeout" docker compose -f "$compose_file" "${profiles[@]+"${profiles[@]}"}" config --format json </dev/null 2>/dev/null \
+  | run_bounded "$cmd_timeout" python3 -c '
+import json, sys
+conf = json.load(sys.stdin)
+services = conf["services"]
+print(conf["name"])
+for name, service in services.items():
+    env = service.get("environment") or {}
+    pool = env.get("CELL_POOL")
+    if pool is None:
+        continue
+    used = [part.strip() for part in (env.get("ConnectionStrings__DefaultConnection") or "").split(";")]
+    volumes = [v.get("source") for v in services.get(f"elsa-{pool}-db", {}).get("volumes", [])]
+    known = f"Host=elsa-{pool}-db" in used and "Database=elsa" in used and f"elsa-{pool}-pg" in volumes
+    print(name, pool, service["image"], "known" if known else "unknown")' 2>/dev/null)" || compose_cells=""
+if [ -z "$compose_cells" ]; then
+  echo "::error title=Elsa cell rollout::Could not read the cells and their pools from the compose file; no cell was touched."
+  exit 1
+fi
+compose_project="$(head -n1 <<<"$compose_cells")"
+compose_cells="$(tail -n +2 <<<"$compose_cells")"
+for entry in "${entries[@]}"; do
+  cell="${entry%%=*}" pool="${entry#*=}"
+  if ! grep -q "^${cell} ${pool} " <<<"$compose_cells"; then
+    echo "::error title=Elsa cell rollout::${cell} is not a cell of pool ${pool} in the compose file; no cell was touched."
+    exit 1
+  fi
+  if grep -q "^[^ ]* ${pool} .* unknown\$" <<<"$compose_cells"; then
+    echo "::error title=Elsa cell rollout::The compose file does not say which database the cells of pool ${pool} use, or it is not the pool's own; no cell was touched."
+    exit 1
+  fi
+  if [ -e "$state_dir/move-${pool}.env" ] || [ -L "$state_dir/move-${pool}.env" ]; then
+    echo "::error title=Elsa cell rollout::Pool ${pool} has an unfinished move; no cell was touched. Finish that move first."
+    exit 1
+  fi
+done
+
 roll_deadline=$((SECONDS + roll_budget))
 
 # Group cells by pool in order of first appearance (portable bash 3.2: no declare -A).
@@ -181,18 +237,13 @@ cell_state() {
   return 0
 }
 
-# Every cell the compose file has for pool $1, and the named ones that follow, keep their image. The answer is
-# apply-pool-pins.sh's.
+# Every cell the compose file has for pool $1 keeps its image. The answer is apply-pool-pins.sh's.
 pool_keeps_image() {
-  local pool="$1" project image cells
-  { read -r project; read -r image; read -r cells; } < <(run_bounded "$cmd_timeout" docker compose -f "$compose_file" "${profiles[@]+"${profiles[@]}"}" config --format json </dev/null 2>/dev/null \
-    | run_bounded "$cmd_timeout" python3 -c '
-import json, re, sys
-conf, pool = json.load(sys.stdin), sys.argv[1]
-cells = sorted({s for s in conf["services"] if re.fullmatch(pool + "-cell-[0-9]+", s)} | set(sys.argv[2:]))
-[image] = {conf["services"][c]["image"] for c in cells}
-print(conf["name"], image, " ".join(f"{c}={pool}" for c in cells), sep="\n")' "$@" 2>/dev/null) || return 1
-  COMPOSE_PROJECT="$project" PIN_CMD_TIMEOUT="$cmd_timeout" bash "$(dirname "$0")/apply-pool-pins.sh" --check-image "$pool" "$image" "$cells" </dev/null
+  local image cells
+  image="$(awk -v p="$1" '$2 == p { print $3 }' <<<"$compose_cells" | sort -u)"
+  cells="$(awk -v p="$1" '$2 == p { print $1 "=" $2 }' <<<"$compose_cells" | tr '\n' ' ')"
+  [ -n "$image" ] && [ "$(wc -l <<<"$image")" -eq 1 ] || return 1
+  COMPOSE_PROJECT="$compose_project" PIN_CMD_TIMEOUT="$cmd_timeout" bash "$(dirname "$0")/apply-pool-pins.sh" --check-image "$1" "$image" "$cells" </dev/null
 }
 
 is_healthy_state() {
@@ -393,7 +444,7 @@ for pool in "${pools[@]}"; do
     fi
   done
 
-  if ! pool_keeps_image "$pool" "${pool_cells[@]}"; then
+  if ! pool_keeps_image "$pool"; then
     echo "::error title=Elsa cell rollout::The cells of pool $pool would get another image than they have, or that can't be told; stopping before touching any cell in this pool. Only a pool move changes the engine."
     exit 1
   fi
