@@ -11,7 +11,8 @@ trap 'rm -rf -- "${t:?}"' EXIT
 fail() { echo "FAIL: $1"; [ ! -s "$t/log" ] || sed 's/^/  | /' "$t/log"; exit 1; }
 
 mkdir "$t/bin"
-# A bucket in a folder. BROKEN: a pattern of keys that can't be downloaded.
+# A bucket in a folder. BROKEN: a pattern of keys that can't be downloaded. SPOIL: which
+# downloads of a manifest have something after its end.
 cat > "$t/bin/wrangler" <<'STUB'
 #!/usr/bin/env bash
 set -eu
@@ -23,10 +24,12 @@ case "$3" in
     # shellcheck disable=SC2254 # a pattern, by design
     case "$4" in ${BROKEN:-none}) [ "$(grep -c "^get ${4#*/}" "$CALLS")" -gt "${BROKEN_TIMES:-99}" ] || { echo "[ERROR] The specified key does not exist." >&2; exit 1; } ;; esac
     [ -e "$STORE/$4" ] || exit 1
-    cp "$STORE/$4" "$6" ;;
+    cp "$STORE/$4" "$6"
+    case "$4  ${SPOIL:-} " in *"/manifest.json "*" $(grep -c "^get ${4#*/}" "$CALLS") "*) echo "${SPOIL_WITH:-invalid}" >> "$6" ;; esac ;;
 esac
 STUB
-# Cloudflare's list of the bucket. LIST: the HTTP code and the body to answer instead.
+# Cloudflare's list of the bucket. LIST: the HTTP code and the body to answer instead, the
+# first LIST_TIMES times.
 cat > "$t/bin/curl" <<'STUB'
 #!/usr/bin/env bash
 set -eu
@@ -35,7 +38,7 @@ while [ $# -gt 0 ]; do case "$1" in --data-urlencode) prefix="${2#prefix=}" ;; e
 echo "list $prefix" >> "$CALLS"
 case "$all" in *a-token*) echo "the token is an argument" >> "$LEAKS" ;; esac
 answer() { printf '%s\n%s' "$2" "$1"; exit "${3:-0}"; }
-[ -z "${LIST:-}" ] || answer "${LIST%% *}" "${LIST#* }" "${LIST_ENDS:-0}"
+[ -z "${LIST:-}" ] || [ "$(grep -c '^list ' "$CALLS")" -gt "${LIST_TIMES:-99}" ] || answer "${LIST%% *}" "${LIST#* }" "${LIST_ENDS:-0}"
 case "$config" in *'header = "Authorization: Bearer a-token"'*) ;; *) answer 403 '{"success":false,"result":null}' ;; esac
 case "$config$all" in *"/accounts/an-account/r2/buckets/$BUCKET/objects\""*" cf-r2-jurisdiction: eu "*) ;; *) answer 404 '{"success":false,"result":null}' ;; esac
 cd "$STORE/$BUCKET" 2>/dev/null || cd "$STORE"
@@ -66,10 +69,21 @@ if ! stat -c %s "$0" >/dev/null 2>&1; then
   # shellcheck disable=SC2016 # for the stand-in
   printf '#!/bin/sh\nexec /usr/bin/stat -f %%z "$3"\n' > "$t/bin/stat"
 fi
-# Runs from RUNS; what happens to issues goes to ISSUES.
+# The limit of a call, a second here. Only a call that is to hang needs it.
+cat > "$t/bin/timeout" <<'STUB'
+#!/usr/bin/env bash
+[ "$1 $2 $3" = "-k 2 12" ] || { echo "unexpected: timeout $*" >&2; exit 1; }
+shift 3
+[ -n "${HANG:-}" ] || exec "$@"
+exec perl -e 'alarm 1; exec @ARGV' "$@"
+STUB
+# Runs from RUNS; what happens to issues goes to ISSUES. HANG: a pattern of calls that
+# answer too late.
 cat > "$t/bin/gh" <<'STUB'
 #!/usr/bin/env bash
 set -eu
+# shellcheck disable=SC2254 # a pattern, by design
+case "$*" in ${HANG:-none}) /bin/sleep 2 >/dev/null 2>&1 ;; esac
 case "$1 $2" in
   "run list")
     file="" event=""
@@ -222,18 +236,32 @@ unclear=("403 $empty" "404 $empty" "500 $empty" "302 $empty" "000 " "200 " "200 
   '200 {"success":true,"result":[],"result_info":{"is_truncated":"true"}}'
   '200 {"success":true,"result":[],"result_info":{"cursor":"more"}}' '200 {"success":true,"result":[]}invalid'
   '200 {"success":true,"result":[],"errors":[{"code":1000,"message":"no"}]}'
-  '200 {"success":true,"result":[{"key":"a"}],"result":[]}')
+  '200 {"success":true,"result":[{"key":"a"}],"result":[]}' '200 {"success":true,"result":[{"\u006bey":"a"}],"result":[]}'
+  '200 {"success":true,"errors":[{"code":1000}],"errors":[],"result":[]}' '200 {"success":true,"errors":"no","result":[]}'
+  '200 {"success":true,"result":[],"result_info":{"is_truncated":true,"is_truncated":false}}'
+  '200 {"success":true,"result":[],"result_info":{"delimited":["brain/"]}}' '200 {"success":true,"result":[],"result_info":[]}'
+  '200 {"success":false,"\u0073uccess":true,"result":[]}' '200 [{"success":true,"result":[]}]' '200 {"success":1,"result":[]}')
 for LIST in "${unclear[@]}"; do
   export LIST
   refused "answer '$LIST'" schedule 1 $at nightly
+  tries=1; case "$LIST" in 000* | 5*) tries=3 ;; esac
+  [ "$(grep -c '^list ' "$CALLS")" = "$tries" ] || fail "answer '$LIST': not asked $tries times"
 done
 refused "an unclear answer, by hand" workflow_dispatch 1 $at by-hand
 LIST="200 $empty" LIST_ENDS=28 refused "a list that broke off" schedule 1 $at nightly
-clean
+[ "$(grep -c '^list ' "$CALLS")" = 3 ] || fail "a list that broke off: not asked three times"
+LIST="503 " LIST_TIMES=2 refused "something is there, after two times no answer" schedule 1 $at nightly
+yes() { # yes <what>: nothing is there, and it is uploaded
+  clean
+  upload schedule 1 $at nightly || fail "refused: $1"
+}
 for LIST in "200 $empty" '200 {"success":true,"result":[]}' \
-    '200 {"success":true,"errors":[],"messages":[],"result":[],"result_info":{"cursor":"","per_page":1000}}'; do
-  upload schedule 1 $at nightly || fail "a clear answer was refused: $LIST"
+    '200 {"success":true,"errors":null,"result":[],"result_info":{"cursor":null,"delimited":null}}' \
+    '200 {"success":true,"errors":[],"messages":[],"result":[],"result_info":{"cursor":"","delimited":[],"per_page":1000}}'; do
+  yes "$LIST"
 done
+for LIST in "429 " "503 " "000 "; do LIST_TIMES=2 yes "two times '$LIST', then a clear answer"; done
+LIST="200 $empty" LIST_ENDS=28 LIST_TIMES=2 yes "a list that broke off twice, then a clear answer"
 unset LIST
 
 # --- Reading ----------------------------------------------------------------
@@ -282,7 +310,7 @@ for none in 2026-12-27-nightly 2026-12-30T0230Z-78-1 2026-12-29; do unread "$non
 # A manifest that is there but not good, or no clear answer: never another set, never without it.
 for name in "" 2026-12-29-nightly 2026-12-30T0230Z-77-1; do
   f="$sets/${name:-2026-12-29-nightly}/manifest.json"; cp "$f" "$t/kept"
-  for text in "" "not json" '{}' "$(jq -c '.taken_at_ms = 5' "$t/kept")"; do
+  for text in "" "not json" '{}' "$(cat "$t/kept" "$t/kept")" "$(jq -c '.taken_at_ms = 5' "$t/kept")"; do
     echo "$text" > "$f"; unread "$name" "manifest '$text' of '$name'" "the manifest of .* could not be read"
   done
   cp "$t/kept" "$f"
@@ -291,6 +319,19 @@ for name in "" 2026-12-29-nightly 2026-12-30T0230Z-77-1; do
   BROKEN='*/manifest.json' BROKEN_TIMES=2 download "$name" || fail "the third try did not count"
   took "${name:-2026-12-29-nightly}" "another set after a second try"
 done
+# A broken manifest counts for nothing in a later try either.
+BROKEN='*/redis.rdb.gz.age' BROKEN_TIMES=1 SPOIL="2 3" unread 2026-12-29-nightly "a manifest broken in later tries" "did not match manifest.json"
+BROKEN='*/redis.rdb.gz.age' BROKEN_TIMES=1 SPOIL=2 download 2026-12-29-nightly || fail "a third try with a good manifest did not count"
+export SPOIL_WITH='{"taken_at_ms":"","objects":[]}'
+SPOIL="1 2 3" unread 2026-12-29-nightly "a manifest with a second document" "the manifest of .* could not be read"
+BROKEN='*/redis.rdb.gz.age' BROKEN_TIMES=1 SPOIL="2 3" unread 2026-12-29-nightly "a second document in later tries" "did not match manifest.json"
+unset SPOIL_WITH
+SPOIL="1 2" download 2026-12-29-nightly || fail "a good manifest in the third try did not count"
+grep -qx "TAKEN_AT_MS=$at" "$GITHUB_ENV" || fail "not the time of the good manifest"
+f="$sets/2026-12-29-nightly/manifest.json"; cp "$f" "$t/kept"
+jq '.objects += [5]' "$t/kept" > "$f"
+unread 2026-12-29-nightly "a manifest with something else in its list" "did not match manifest.json"
+cp "$t/kept" "$f"
 # Sets from before these names, of the days before the merge: whole, and read by their date.
 clean
 mkdir -p "$sets"
@@ -417,5 +458,12 @@ grep -q 'The list of runs .* could not be read' "$t/log" || fail "the issue does
 ENDS=failed watch "$opened" "comment" "$night success"
 RESTORE=failure ENDS=failed watch "" $'create\ncreate' "$night success"
 unset NO_LIST
+# A call that hangs is no answer; the issue is opened, and the other check still runs.
+export HANG='run list --workflow backup.yml *'
+RESTORE=failure ENDS=failed watch "" $'create\ncreate' "$night success"
+grep -q 'The list of runs .* could not be read' "$t/log" || fail "a list that hangs is not reported"
+HANG='issue list *Nightly*'
+RESTORE=failure ENDS=failed watch "" "create" "$night failure"
+unset HANG
 
 echo "backup names: all checks passed"

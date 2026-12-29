@@ -50,6 +50,15 @@ jobs:
           mkdir -p enc
           # 3: clearly not there. Any other failure is no answer.
           get() { deploy/hetzner/backup-name.sh get "$1" "$2" "enc/$2"; }
+          # The manifest of a set and its time: one whole document with a 13-digit time.
+          # 3: clearly not there. Any other failure: no clear answer, or not good. -s prints
+          # nothing unless the whole file could be read.
+          take_manifest() {
+            taken=""
+            get "$1" manifest.json || return
+            taken="$(jq -sr 'select(length == 1) | .[0].taken_at_ms' enc/manifest.json 2>/dev/null)"
+            [[ "$taken" =~ ^[0-9]{13}$ ]]
+          }
           if [ -n "$INPUT_DATE" ]; then
             deploy/hetzner/backup-name.sh check "$INPUT_DATE"
             days=("$INPUT_DATE")
@@ -68,15 +77,13 @@ jobs:
           for d in "${days[@]}"; do
             for try in 1 2 3; do
               [ "$try" = 1 ] || sleep 15
-              rc=0; get "$d" manifest.json || rc=$?
+              rc=0; take_manifest "$d" || rc=$?
               case "$rc" in 0 | 3) break ;; esac
             done
             [ "$rc" != 3 ] || continue
-            if [ "$rc" = 0 ] && taken="$(jq -er '.taken_at_ms' enc/manifest.json 2>/dev/null)" && [[ "$taken" =~ ^[0-9]{13}$ ]]; then
-              day="$d"
-              break
-            fi
-            echo "::error::the manifest of brain/$d could not be read"; exit 1
+            [ "$rc" = 0 ] || { echo "::error::the manifest of brain/$d could not be read"; exit 1; }
+            day="$d"
+            break
           done
           [ -n "$day" ] || { echo "::error::no complete backup found for ${days[*]}"; exit 1; }
           # Verify all three downloaded object hashes against manifest.json so a repeated
@@ -84,24 +91,15 @@ jobs:
           # instead of silently stepping back to an older day.
           verified=0
           for attempt in 1 2 3; do
-            if [ "$attempt" -gt 1 ]; then
-              rm -f enc/manifest.json
-              if ! get "$day" manifest.json; then
-                echo "::warning::brain/$day manifest.json fetch failed on attempt ${attempt}/3"
-                if [ "$attempt" -lt 3 ]; then sleep 15; fi
-                continue
-              fi
-              taken="$(jq -er '.taken_at_ms' enc/manifest.json 2>/dev/null || true)"
-              if [[ ! "$taken" =~ ^[0-9]{13}$ ]]; then
-                echo "::warning::brain/$day manifest.json had invalid taken_at_ms on attempt ${attempt}/3"
-                if [ "$attempt" -lt 3 ]; then sleep 15; fi
-                continue
-              fi
+            if [ "$attempt" -gt 1 ] && ! take_manifest "$day"; then
+              echo "::warning::brain/$day manifest.json could not be read on attempt ${attempt}/3"
+              if [ "$attempt" -lt 3 ]; then sleep 15; fi
+              continue
             fi
             ok=1
             for obj in elsa-desktop.pgdump.gz.age elsa-saas.pgdump.gz.age redis.rdb.gz.age; do
               rm -f "enc/$obj"
-              want_sha="$(jq -er --arg n "$obj" '.objects[] | select(.name == $n) | .sha256' enc/manifest.json 2>/dev/null || true)"
+              want_sha="$(jq -er --arg n "$obj" '.objects[] | select(.name == $n) | .sha256' enc/manifest.json 2>/dev/null)" || want_sha=""
               if [[ ! "$want_sha" =~ ^[0-9a-f]{64}$ ]]; then
                 echo "::warning::brain/$day manifest.json missing valid sha256 for $obj (attempt ${attempt}/3)"
                 ok=0; break

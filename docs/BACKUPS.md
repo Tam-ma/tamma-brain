@@ -35,7 +35,7 @@ replay seat erasures made after the backup (step 5 of "Restoring production").
 - **Where:** R2 bucket `tamma-backups` on the Tamma Cloudflare account, EU
   jurisdiction, at `brain/<name>/<object>`. A bucket lifecycle rule deletes
   objects after **30 days**.
-- **Names:** each run ends with the name of its set, in the log and in the summary.
+- **Names:** each successful run ends with the name of its set, in the log and in the summary.
   Both forms start with the UTC time the dumps started.
   - `<YYYY-MM-DD>-nightly`: the nightly run.
   - `<YYYY-MM-DDTHHMMZ>-<run id>-<attempt>`, for example `2026-12-29T0230Z-52435394053-1`:
@@ -44,7 +44,9 @@ replay seat erasures made after the backup (step 5 of "Restoring production").
   - `<YYYY-MM-DD>`: a set from before these names.
 
   Before the upload, a run asks Cloudflare for the list of its name and goes on only
-  if that is clearly empty. If it fails there, start a new one by hand.
+  if that is clearly empty. It asks up to three times when there is no answer. If it
+  fails there, start a new one by hand; if access was refused (HTTP 401 or 403 in the
+  log), repair that first.
 
 - **The change to these names.** A run from before it writes to the plain date of the day
   it runs. So merge it between 00:00 and 02:00 UTC, as early as possible, not before
@@ -58,7 +60,7 @@ replay seat erasures made after the backup (step 5 of "Restoring production").
   **Never repeat a run from before the merge.** Start a new one. If the backup after the
   merge fails, delete and rename nothing.
 - **`.github/workflows/backup-watch.yml`** opens an issue when the nightly backup failed,
-  or when none has succeeded 4 hours after it was due. One that is still running then is
+  when none has succeeded 4 hours after it was due, or when it can't read the result. One that is still running then is
   late, not missing, if the night before was good. Only the nightly run itself counts: a
   backup by hand, after a merge or by a re-run is looked at by whoever starts it. A night
   that was missed while the watch did not run either, and was followed by a good one, is
@@ -78,7 +80,7 @@ replay seat erasures made after the backup (step 5 of "Restoring production").
   and can also be run by hand with the name of any set as `date`. Without one it
   takes the newest nightly set of the last 4 days, or the newest plain date if there
   is none. It never takes a set without a manifest, and it fails if a manifest can't
-  be read. It downloads the set, decrypts it, and restores it into throwaway Postgres
+  be read or isn't whole. It downloads the set, decrypts it, and restores it into throwaway Postgres
   and Redis containers on the runner, with no network route out. It then checks that:
   - the Elsa tables exist;
   - Redis loaded the RDB;
@@ -135,8 +137,8 @@ stop while a move is unfinished. The private key is never on the server.
 ## Restoring production
 
 Pick the backup first, by its name (see "Names"). A restore brings back data **up
-to 30 days old**, so see "After a restore" below. **Do not let the gateway take traffic until step
-5 (replay seat erasures) has succeeded.** The privacy policy promises that every
+to 30 days old**, so see "After a restore" below. **Do not let the gateway take traffic
+until step 5 (replay seat erasures) has succeeded.** The privacy policy promises that every
 account deletion made since the backup is repeated before the service is used
 again.
 
@@ -149,6 +151,7 @@ again.
      age -d -i <key-file> "$o.gz.age" | gunzip > "$o"
    done
    wrangler r2 object get "tamma-backups/brain/<name>/manifest.json" --file manifest.json --jurisdiction eu --remote
+   jq -r '.objects[] | "\(.sha256)  \(.name)"' manifest.json | shasum -a 256 -c   # all three must be OK
    jq .taken_at_ms manifest.json   # the backup time for step 5
    ```
    A backup made for the nightly key only (see "Keys") doesn't open with the recovery
@@ -156,8 +159,8 @@ again.
    `main` in that environment can read it: add a job that decrypts the three files and
    encrypts them again for the recovery key, and go on with its result. Never print
    the key or upload a decrypted file.
-   The one complete set from before `manifest.json` existed (1 December 2026) can only be
-   restored by hand, with midnight UTC of its date as the time for step 5.
+   Check the backup's age now, before any writer is stopped: step 5 refuses a backup
+   older than 30 days less 2 hours, so leave enough time to get there.
 2. **Stop the writers.** In `/opt/tamma-brain/deploy`, stop the gateway and the
    cells, and leave the databases and Redis running:
    ```sh

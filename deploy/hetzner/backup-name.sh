@@ -37,27 +37,48 @@ check() {
     || die "a backup's name is YYYY-MM-DD-nightly, YYYY-MM-DDTHHMMZ-<run id>-<attempt>, or an old YYYY-MM-DD"
 }
 
-# Does Cloudflare's list say that no key begins with this? Only a whole, empty list is
-# a yes. The token and the account go in on standard input, never on the command line.
+# Reads Cloudflare's answer: is it one whole, clearly empty list? A field that is there
+# twice, an error, a further page or anything unexpected is not.
+clearly_empty() {
+  python3 -I -c '
+import json, sys
+
+def once(pairs):
+    fields = dict(pairs)
+    if len(fields) != len(pairs):
+        raise ValueError("a field is there twice")
+    return fields
+
+answer = json.loads(sys.stdin.read(), object_pairs_hook=once)
+info = answer.get("result_info")
+info = {} if info is None else info
+sys.exit(not (
+    answer["success"] is True
+    and answer.get("errors") in (None, "", [])
+    and answer["result"] == []
+    and info.get("is_truncated", False) is False
+    and info.get("cursor") in (None, "", [])
+    and info.get("delimited") in (None, "", [])
+))' 2>/dev/null
+}
+
+# Does Cloudflare's list say that no key begins with this? 0: yes. 1: no, or an odd
+# answer. 2: no answer; it may help to ask again. The token and the account go in on
+# standard input, never on the command line.
 # https://developers.cloudflare.com/api/resources/r2/subresources/buckets/subresources/objects/methods/list/
 nothing_at() {
-  local answer code body
+  local answer code
   : "${BUCKET:?}" "${CLOUDFLARE_ACCOUNT_ID:?}" "${CLOUDFLARE_API_TOKEN:?}"
-  answer="$(curl -q -s --max-time 60 -K - -G -H 'cf-r2-jurisdiction: eu' --data-urlencode "prefix=$1" \
+  answer="$(curl -q -s --max-time 20 -K - -G -H 'cf-r2-jurisdiction: eu' --data-urlencode "prefix=$1" \
     --data per_page=1000 -w '\n%{http_code}' <<EOF
 url = "https://api.cloudflare.com/client/v4/accounts/$CLOUDFLARE_ACCOUNT_ID/r2/buckets/$BUCKET/objects"
 header = "Authorization: Bearer $CLOUDFLARE_API_TOKEN"
 EOF
-)" || { echo "no list of $1" >&2; return 1; }
-  code="${answer##*$'\n'}" body="${answer%$'\n'*}"
-  # One whole answer, no error, no further page, and no "key" anywhere, not even in a
-  # field that a second one of the same name hides.
-  if [ "$code" = 200 ] && [[ "$body" != *'"key"'* ]] && jq -es 'length == 1 and (.[0]
-      | .success == true and (.errors // []) == [] and .result == []
-      and (.result_info.is_truncated // false) == false and (.result_info.cursor // "") == "")' \
-      <<<"$body" >/dev/null 2>&1; then return 0; fi
+)" || { echo "no list of $1" >&2; return 2; }
+  code="${answer##*$'\n'}"
+  if [ "$code" = 200 ] && clearly_empty <<<"${answer%$'\n'*}"; then return 0; fi
   echo "the list of $1 is not clearly empty (HTTP $code)" >&2
-  return 1
+  case "$code" in 000 | 429 | 5??) return 2 ;; *) return 1 ;; esac
 }
 
 get() {
@@ -75,8 +96,14 @@ get() {
 }
 
 free() {
+  local try rc
   check "$1"
-  nothing_at "brain/$1/" || die "brain/$1 is not clearly empty; nothing was uploaded. Start a new backup by hand."
+  for try in 1 2 3; do
+    [ "$try" = 1 ] || sleep 5
+    rc=0; nothing_at "brain/$1/" || rc=$?
+    [ "$rc" = 2 ] || break
+  done
+  [ "$rc" = 0 ] || die "brain/$1 is not clearly empty; nothing was uploaded. Start a new backup by hand."
 }
 
 case "${1:-}/$#" in

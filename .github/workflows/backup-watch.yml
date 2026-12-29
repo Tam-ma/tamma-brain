@@ -38,6 +38,10 @@ jobs:
           set -euo pipefail
           now=$(date -u +%s)
 
+          # No call takes longer than 14 seconds. At most 9 reads with 6 pauses of 10 seconds
+          # and 6 calls for issues: 270 seconds of the job's 300.
+          gh() { timeout -k 2 12 gh "$@"; }
+
           # The newest 02:30 UTC that is at least 4 hours ago: a nightly backup is due.
           due=$(( now - 4 * 3600 )); due=$(( due - (due - 9000) % 86400 ))
 
@@ -108,7 +112,7 @@ jobs:
           Opened by the Backup watch workflow; it closes this issue once a later ${event:+nightly }run succeeds. Restore steps: docs/BACKUPS.md."
               else
                 # One comment per failing run (or day without one), not per watch run.
-                if ! gh issue view "$open" --json body,comments -q '.body, .comments[].body' | grep -qF "$key"; then
+                if ! gh issue view "$open" --json body,comments -q '.body, .comments[].body' | grep -F "$key" >/dev/null; then
                   gh issue comment "$open" --body "$problem"
                 fi
               fi

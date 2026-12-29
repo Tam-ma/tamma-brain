@@ -3447,7 +3447,7 @@ src = open(sys.argv[1]).read()
 m_pos = src.find('for d in "${days[@]}"; do')
 assert m_pos != -1, "days loop not found"
 loop_chunk = src[m_pos:m_pos + 600]
-assert 'get "$d" manifest.json' in loop_chunk, "days loop does not check manifest.json first"
+assert 'take_manifest "$d"' in loop_chunk, "days loop does not check manifest.json first"
 assert 'elsa-desktop.pgdump.gz.age' not in loop_chunk.split("done", 1)[0], "days loop still picks day by elsa-desktop dump"
 assert 'for attempt in 1 2 3; do' in src, "missing retry loop for manifest hash verification"
 assert 'for obj in elsa-desktop.pgdump.gz.age elsa-saas.pgdump.gz.age redis.rdb.gz.age; do' in src, "missing all 3 objects in hash loop"
