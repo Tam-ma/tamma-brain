@@ -103,6 +103,17 @@ pool_image_ids() {
   done
 }
 
+# Whether a cell of this pool runs; an answer that can't be read counts as yes and is refused by the checks that follow.
+pool_runs() {
+  local entry cids
+  for entry in $CELLS_IN; do
+    if [ "${entry#*=}" != "$1" ]; then continue; fi
+    cids="$(run_bounded "$PIN_CMD_TIMEOUT" docker ps -q --no-trunc --filter "$PROJECT_LABEL" --filter "label=com.docker.compose.service=${entry%%=*}" --filter "label=com.docker.compose.oneoff=False" </dev/null)" || return 0
+    if [ -n "$cids" ]; then return 0; fi
+  done
+  return 1
+}
+
 # Prints the flow channel reported by each running cell container of this pool via /internal/brain/v1/health.
 pool_cell_channels() {
   local entry cids cid body ch
@@ -174,6 +185,8 @@ for pool in desktop saas; do
     fi
   fi
 
+  # First, because an upgrade is not possible then either, whatever image this deploy has.
+  pool_runs "$pool" || refuse_no_cells "running cell"
   old_img="$(get_kv "$OLD_ENV" "$img_k")"
   if [ -z "$old_img" ]; then old_img="$(get_kv "$OLD_ENV" TAMMA_ELSA_SERVER_IMAGE)"; fi
   new_img="$(get_kv "$NEW_ENV" "$img_k")"

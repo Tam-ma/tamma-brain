@@ -1339,6 +1339,33 @@ dc rm -f desktop-cell-1 >/dev/null
 again_out="$(run_wrapper "rehearsal-again-after" start_again "" 0 2>&1)"
 again_opened "after the refusals" "$again_out"
 section_done "A3. start_again refuses: cells run, another tag, no record, image gone, other build; then opens the pool"
+
+# The Compose file names another image for the database by the time a stopped upgrade goes on, and it is not on the host.
+again_begin
+kill_pg_at "after_stop" "rehearsal-again-db" upgrade "$NEW_TAG"
+AGAIN_RUNS="$(again_runs)"
+grep -q '^run ' <<<"$AGAIN_RUNS" || again_fail "database image" "no run is open"
+db_cid="$(dc ps -q elsa-desktop-db)"
+for db_image in "localhost:9/postgres:16-alpine" "postgres:16.9-alpine"; do
+  if docker image inspect "$db_image" >/dev/null 2>&1; then again_fail "database image" "${db_image} is on the host already"; fi
+  printf 'services:\n  elsa-desktop-db:\n    image: %s\n' "$db_image" > "${WORK_DIR}/again-db.yml"
+  snapshot_pool_state desktop "${WORK_DIR}/again.before"
+  rc=0; again_out="$(run_wrapper "rehearsal-again-db-${db_image##*:}" upgrade "$NEW_TAG" 0 EXTRA_COMPOSE_FILES="${EXTRA_FILES}:${WORK_DIR}/again-db.yml" 2>&1)" || rc=$?
+  if [[ "$db_image" == localhost:* ]]; then
+    if [ "$rc" -eq 0 ] || ! grep -qF "(pull_db_image)" <<<"$again_out" || ! grep -qF "$db_image" <<<"$again_out"; then again_fail "database image" "a failed pull did not stop the move (rc=${rc})"; fi
+    snapshot_pool_state desktop "${WORK_DIR}/again.after"
+    diff -u "${WORK_DIR}/again.before" "${WORK_DIR}/again.after" >&2 || again_fail "database image" "a failed pull changed something"
+    [ "$(dc ps -q elsa-desktop-db)" = "$db_cid" ] || again_fail "database image" "a failed pull touched the database"
+  fi
+done
+if [ "$rc" -ne 0 ] || ! grep -q "^POOL_MOVE_DONE action=upgrade pool=desktop tag=${NEW_TAG}$" <<<"$again_out"; then
+  tail -n 30 <<<"$again_out" >&2; again_fail "database image" "the repeated upgrade did not finish (rc=${rc})"
+fi
+[ "$(docker inspect --format '{{.Image}}' "$(dc ps -q elsa-desktop-db)")" = "$(docker image inspect --format '{{.Id}}' "$db_image")" ] || again_fail "database image" "the database does not run the pulled image"
+[ "$(again_runs)" = "$AGAIN_RUNS" ] || again_fail "database image" "the database does not have the same open runs"
+python3 tests/cell-upgrade/driver.py check-pool-open "$GATEWAY_URL" "$KEY_DIR"
+python3 tests/cell-upgrade/driver.py answer-question "$GATEWAY_URL" "$KEY_DIR" "${WORK_DIR}/question.json"
+section_done "A4. a stopped upgrade pulls the missing image of its database: refused unchanged while it can't, then finished with its data"
 exit 0  # the refusal summary below is for the other parts
 fi
 

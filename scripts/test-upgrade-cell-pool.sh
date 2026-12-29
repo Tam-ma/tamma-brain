@@ -340,6 +340,11 @@ for e in old none; do
   run_pins 3 "no cells at all ($e.env)" "$stub/pins/$e.env" PINS_IMAGES="$local_imgs"; no_cells desktop any
   run_pins 3 "no cells in one pool ($e.env)" "$stub/pins/$e.env" PINS_CELLS="desktop-cell-1=sha256:c desktop-cell-2=sha256:c saas-db=sha256:a" PINS_IMAGES="$local_imgs"; no_cells saas any
 done
+# The same when the deploy has another tag: an upgrade would be refused, too, and so would a deploy with the old tag.
+cp "$stub/pins/new.env" "$stub/pins/new.keep"
+printf 'TAMMA_ELSA_DESKTOP_IMAGE=ghcr.io/tam-ma/tamma-elsa:sha-ddddddd\nTAMMA_ELSA_SAAS_IMAGE=ghcr.io/tam-ma/tamma-elsa:sha-aaaaaaa\n' > "$stub/pins/new.env"
+run_pins 3 "no cells and another tag" "$stub/pins/old.env" PINS_IMAGES="$local_imgs"; no_cells desktop any
+cp "$stub/pins/new.keep" "$stub/pins/new.env"
 # No setting makes an exception.
 run_pins 3 "no cells, whatever is set" "$stub/pins/none.env" PINS_IMAGES="$local_imgs" FORCE=1 NEW_POOL=1 ACCEPT_NEW_POOL=1; no_cells desktop any
 # One stopped cell is started by the deploy. With both stopped nothing says which flow channel they use.
@@ -593,6 +598,7 @@ case "$cmd" in
   pull)
     printf 'docker_pull %s\n' "$*" >> "$STUB_LOG"
     if [ "${STUB_REGISTRY_DOWN:-0}" = "1" ]; then echo "registry unreachable" >&2; exit 1; fi
+    if [[ "$*" == postgres:* ]]; then : > "$STUB_DIR/db_image_pulled"; fi
     if [ -n "${STUB_PULL_REPUBLISH_ID:-}" ]; then
       pull_ref="${*: -1}"
       pull_key="$(printf '%s' "$pull_ref" | tr '/:@' '___')"
@@ -608,7 +614,7 @@ case "$cmd" in
     if [ "${STUB_MISSING_IMAGE:-0}" = "1" ]; then exit 1; fi
     img_arg="${*: -1}"
     if [[ "$img_arg" == postgres:* ]]; then
-      if [ -z "${STUB_DB_IMAGE_ID-sha256:stub-db}" ]; then exit 1; fi
+      if [ -z "${STUB_DB_IMAGE_ID-sha256:stub-db}" ] && [ ! -f "$STUB_DIR/db_image_pulled" ]; then exit 1; fi
       echo "${STUB_DB_IMAGE_ID:-sha256:stub-db}"; exit 0
     fi
     if [[ "$*" == *"{{.Id}}"* ]]; then
@@ -2578,6 +2584,7 @@ print(p.pid)
     fail "P7: the deadline and the final report after it (400s) are not below the job's ${job_move_min}m, or deploy-hetzner.yml does not name their sum"
   fi
   grep -q "^    # .*= ${p7_total}s " "$wf" || fail "P7: the time budget in deploy-hetzner.yml's comment is not the script's ${p7_total}s"
+  grep -q '^DB_PULL_LIMIT=300$' "$upgrade" || fail "P7: the pull of the database's image must be limited to 300s, below the trial dump that a begun move leaves out"
   : > "$stub/u/log"
   rc=0; out_p7="$(run_u op-p7-deadline upgrade TARGET_IMAGE="ghcr.io/tam-ma/tamma-elsa:sha-p7test" RUN_DEADLINE_SECONDS=120 2>&1)" || rc=$?
   if [ "$rc" -eq 0 ] || ! grep -q "nothing was changed" <<<"$out_p7" || grep -q '/offline' "$stub/u/log" || [ -f "$stub/u/state/move-desktop.env" ]; then
@@ -5109,6 +5116,39 @@ e["payload"] = base64.urlsafe_b64encode(json.dumps(d).encode()).decode().rstrip(
     o_open || fail "O13: the restore did not open the pool: $out"
   }
 
+  # O14: the database's image is missing in a move that has begun, or for start_again: it is pulled before any container is
+  # touched. If that fails nothing has changed, and the same action goes on later.
+  o_files() { { cat "$stub/u/state/"*.env "$stub/u/.env" "$stub/u/pool-desktop.env" "$stub/u/status.desktop-cell-"[12] 2>/dev/null || true; } | sha256sum; }
+  o_db_pull() {
+    local case="$1, then $2" from="$1" act="$2" out rc before args
+    if [ "$from" = "none" ]; then s_done; s_gone desktop-cell-1 desktop-cell-2; : > "$stub/u/log"; else o_arrive "$from"; fi
+    rm -f "$stub/u/db_image_pulled"
+    case "$act" in restore) args=(RESTORE_MOVE_ID=op-o) ;; start_again) args=() ;; *) args=(TARGET_IMAGE="$F_NEW") ;; esac
+    before="$(o_files)"
+    rc=0; out="$(o_u op-o-dp1 "$act" "${args[@]}" STUB_DB_IMAGE_ID= STUB_REGISTRY_DOWN=1 2>&1)" || rc=$?
+    if [ "$rc" -eq 0 ] || ! grep -q "failed (pull_db_image)::Could not pull postgres:16-alpine" <<<"$out" || ! grep -q "^Next action: .*Repeat the same action ($act)" <<<"$out"; then
+      fail "O14 ($case): a failed pull did not stop with what to do: $out"
+    fi
+    if grep -qE '/offline|/register|^compose (stop|up|start|rm) |^db_(dump|drop|restore|create)$' "$stub/u/log" \
+      || [ "$before" != "$(o_files)" ]; then
+      fail "O14 ($case): a failed pull changed something: $(cat "$stub/u/log")"
+    fi
+    : > "$stub/u/log"
+    out="$(o_u op-o-dp2 "$act" "${args[@]}" STUB_DB_IMAGE_ID= 2>&1)" || fail "O14 ($case): the repeat with the image pulled failed: $out"
+    o_open || fail "O14 ($case): the pool is not open: $out"
+    [ "$(grep -cE '^docker_pull postgres:16-alpine$' "$stub/u/log")" = "1" ] || fail "O14 ($case): the image was not pulled once: $(cat "$stub/u/log")"
+    [[ "$(grep -E '^docker_pull postgres|/offline|^compose (stop|up|start) ' "$stub/u/log" | head -n1)" == "docker_pull postgres"* ]] \
+      || fail "O14 ($case): a container was touched before the pull: $(cat "$stub/u/log")"
+    if [[ "$act" =~ ^(upgrade|start_again)$ ]] && grep -qE '^db_(drop|restore|create)$' "$stub/u/log"; then fail "O14 ($case): the database was emptied or loaded"; fi
+  }
+  o_db_no_pull() {
+    local out
+    o_arrive upgrade///yes
+    rm -f "$stub/u/db_image_pulled"
+    out="$(o_u op-o-dp3 upgrade TARGET_IMAGE="$F_NEW" 2>&1)" || fail "O14: the move with the image on the host failed: $out"
+    if grep -q '^docker_pull postgres' "$stub/u/log"; then fail "O14: an image that is on the host was pulled"; fi
+  }
+
   # O8: every state a stopped move can leave, and every next dispatch, while a run is open.
   #   open = finishes and opens the pool; back = refused, and the pool is open again on its old image;
   #   kept = refused, nothing changed, and the step it prints opens the pool.
@@ -5332,7 +5372,12 @@ TABLE
   o_run o2-backup o_sessions upgrade///yes sha-e300001
   o_run o2-forward o_sessions upgrade/reopening//yes sha-e300001
   for from in upgrade/reopening//yes reset_empty/reopening//yes upgrade/fix_forward//yes reset_empty/db_done//yes; do o_run "o6-${from//\//-}" o_moved_tag "$from"; done
-  o_run o1b o_restore_over; o_run o9 o_two_refusals; o_run o8b o_no_backup; o_run o10 o_no_way_out; o_run o11 o_cell_missing; o_run o13 o_db_image
+  o_run o1b o_restore_over; o_run o9 o_two_refusals; o_run o8b o_no_backup; o_run o10 o_no_way_out; o_run o11 o_cell_missing; o_run o13 o_db_image; o_run o14 o_db_no_pull
+  o14=0
+  for dp in "upgrade///no upgrade" "upgrade///yes upgrade" "upgrade///yes restore" "reset_empty///no reset_empty" \
+    "reset_empty/db_done//yes reset_empty" "upgrade/reopening//yes upgrade" "upgrade///no start_again" "none start_again"; do
+    o14=$((o14 + 1)); o_run "o14-$o14" o_db_pull "${dp% *}" "${dp#* }"
+  done
   o_run o12-opens o_again_opens; o_run o12-refuses o_again_refuses; o_run o12-killed o_again_killed
   o_run o3 o_missing; o_run o4 o_reset_back; o_run o5 o_failed_read; o_run o7 o_before
   while read -r from cols; do
@@ -5350,7 +5395,7 @@ TABLE
     grep -qE "^${state} +(open|back|kept) " <<<"$o_table" || fail "O8: the script wrote the state ${state}, which has no line of its own or counts as never written"
   done < <(sort -u "$stub/o.states")
   unset STUB_STATES
-  echo "PASS group: open runs and the step that opens the pool (O1-O13)"
+  echo "PASS group: open runs and the step that opens the pool (O1-O14)"
 
   rm -f "$stub/u/state/move-desktop.env" "$stub/u/state/done-desktop.env" "$stub/u/state/pin-desktop.env" "$stub/u/cell_state."* "$stub/u/running_img."*
   printf 'TAMMA_ELSA_DESKTOP_IMAGE=ghcr.io/tam-ma/tamma-elsa:sha-c9dc5e4\n' > "$stub/u/.env"

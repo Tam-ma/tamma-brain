@@ -111,6 +111,7 @@ STOP_LIMIT="${STOP_LIMIT:-$((STOP_TIMEOUT + 60))}"
 UP_LIMIT="${UP_LIMIT:-$((WAIT_TIMEOUT + 60))}"
 DUMP_LIMIT="${DUMP_LIMIT:-$((DUMP_TIMEOUT + 30))}"
 PULL_LIMIT="${PULL_LIMIT:-$PULL_TIMEOUT}"
+DB_PULL_LIMIT=300
 require_pos_int STOP_LIMIT "$STOP_LIMIT"
 require_pos_int UP_LIMIT "$UP_LIMIT"
 require_pos_int DUMP_LIMIT "$DUMP_LIMIT"
@@ -166,6 +167,8 @@ CLOSE_TO_END_BUDGET=$(( 27 * B_CMD + 4 * B_GROUP + DRAIN_WAIT + 4 + 2 * B_STOP +
 #   4 manifest reads with one shared limit (B_MANIFEST) + open runs (B_CMD) + way back and check_space (B_CMD + B_GROUP) +
 #   trial dump (B_DUMP_OP) + stuck/unexpected (B_CMD + B_UNEXP) + gateway and check_space (2*B_CMD + B_GROUP) +
 #   live checks of the other pool's cells (4*B_CMD) + the database's image (B_GROUP).
+# A move that has begun may have to pull the database's image, too (DB_PULL_LIMIT + KILL_GRACE + 3*B_CMD). It makes no trial
+#   dump (B_DUMP_OP), which takes longer, so it stays below this sum.
 # shellcheck disable=SC2034
 TOTAL_WORST_CASE_BUDGET=$(( 32 * B_CMD + 6 * B_GROUP + B_MANIFEST + B_PULL + B_DUMP_OP + B_UNEXP + CLOSE_TO_END_BUDGET ))
 
@@ -476,7 +479,7 @@ fail_stop() {
   # far it came. Only these name their own next step.
   case "$1" in
     preflight_backup|backup_verify|preflight_restore_image_mismatch|restore_flows_missing|post_move_flows_missing) BY_HAND=1 ;;
-    legacy_move_file|older_move_file|move_file_unreadable|done_file_unreadable|other_pool_*|restore_flows_stale|post_move_*) ;;
+    legacy_move_file|older_move_file|move_file_unreadable|done_file_unreadable|other_pool_*|restore_flows_stale|post_move_*|pull_db_image) ;;
     *) NEXT_BY_STATE=1 ;;
   esac
   echo "::error title=Pool ${POOL} ${ACTION} failed ($1)::$2" >&2
@@ -2059,12 +2062,17 @@ list_still_current() {
 
 image_id() { run_bounded "$CMD_TIMEOUT" docker image inspect --format '{{.Id}}' "$1" 2>>"$DETAIL_LOG" || true; }
 
+# The image that the compose file names for the pool's database.
+compose_db_image() {
+  run_bounded "$CMD_TIMEOUT" "${DC[@]}" config --format json 2>>"$DETAIL_LOG" \
+    | python3 -c 'import json, sys; print(json.load(sys.stdin)["services"][sys.argv[1]]["image"])' "$DB_SVC" 2>/dev/null
+}
+
 # Compose starts the database again together with the cells if the compose file names another image for it, and
 # without that image on the host the cells would not start in a pool that is closed by then.
 check_db_image() {
   local ref="" want="" have="" why="" GROUP_END=$((SECONDS + GROUP_TIMEOUT))
-  ref="$(run_bounded "$CMD_TIMEOUT" "${DC[@]}" config --format json 2>>"$DETAIL_LOG" \
-    | python3 -c 'import json, sys; print(json.load(sys.stdin)["services"][sys.argv[1]]["image"])' "$DB_SVC" 2>/dev/null)" || ref=""
+  ref="$(compose_db_image)" || ref=""
   have="$(run_bounded "$CMD_TIMEOUT" docker inspect --format '{{.Image}}' "$DB_CID" 2>>"$DETAIL_LOG")" || have=""
   if [ -n "$ref" ]; then want="$(image_id "$ref")"; fi
   if [ -z "$ref" ] || [ -z "$have" ]; then why="Could not read which image ${DB_SVC} runs, or which one the Compose file names"
@@ -2072,6 +2080,19 @@ check_db_image() {
   elif [ "$want" != "$have" ]; then why="The Compose file names another image (${ref}) for ${DB_SVC} than the one it runs"
   else return 0; fi
   fail_preflight "preflight_db_image" "${why}. The pool was not closed and no container was changed. Finish one normal deploy first (\"Deploy Hetzner Docker Compose\" without a pool action), then start the move again."
+}
+
+# A move that has begun, and start_again, can't be refused for that: the compose file may have become newer since the pool
+# was closed. They bring a missing image themselves, before they touch a container. If that fails the pool stays as it is.
+fetch_db_image() {
+  local ref=""
+  ref="$(compose_db_image)" || ref=""
+  # A compose file that can't be read is refused by the checks that follow.
+  if [ -z "$ref" ] || [ -n "$(image_id "$ref")" ]; then return 0; fi
+  echo ">>> [${POOL}] Pulling ${ref}, the image of ${DB_SVC}, which is not on the host"
+  if run_bounded --keep-lock "$DB_PULL_LIMIT" docker pull "$ref" >/dev/null 2>>"$DETAIL_LOG" && [ -n "$(image_id "$ref")" ]; then return 0; fi
+  CAN_GO_BACK=0
+  fail_preflight "pull_db_image" "Could not pull ${ref}, the image that the Compose file names for ${DB_SVC}. No container, setting or database was touched by this attempt, and the pool stays as it was. Repeat the same action (${ACTION}) once the image can be pulled."
 }
 
 # The compose file with the image this move is about to start.
@@ -2305,6 +2326,7 @@ if [ -n "$STAGE_DIR" ] && [ -d "$STAGE_DIR" ]; then
   done
   GROUP_END=""
 fi
+if [ "$FRESH_MOVE" = "0" ] || [ "$ACTION" = "start_again" ]; then fetch_db_image; fi
 if [ "$ACTION" = "start_again" ]; then start_again; fi
 TARGET_ENGINE=""
 if [ "$ACTION" != "restore" ]; then
