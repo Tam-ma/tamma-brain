@@ -239,6 +239,8 @@ jobs:
           scripts/test-backup-keys.sh
       - name: Backup names, and what counts as the nightly backup
         run: scripts/test-backup-names.sh
+      - name: Copies of a backup for the recovery key
+        run: scripts/test-recovery-copies.sh
 
   pool-move-script:
     name: Whole-pool cell move script

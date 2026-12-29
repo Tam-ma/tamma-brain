@@ -80,7 +80,8 @@ shift 3
 exec perl -e 'alarm 1; exec @ARGV' "$@"
 STUB
 # Runs from RUNS; what happens to issues goes to ISSUES. HANG: a pattern of calls that
-# answer too late, the first HANG_TIMES times. SAID: the text of the open issue.
+# answer too late, the first HANG_TIMES times. COMMENTS: the pages of comments of the open
+# issue. What the watch writes goes to SENT.
 cat > "$t/bin/gh" <<'STUB'
 #!/usr/bin/env bash
 set -eu
@@ -105,14 +106,23 @@ case "$1 $2" in
     echo "$id" >> "$ASKED"
     if [ "$(grep -c . "$ASKED")" -le "${NO_ANSWER:-0}" ]; then echo "HTTP 502" >&2; exit 1; fi
     jq -r --arg id "$id" '.[] | select(.databaseId == ($id | tonumber)) | .first' "$RUNS" ;;
-  "issue list") echo "${OPEN:-[]}" ;;
-  "issue view") echo "${SAID:-}" ;;
-  "issue "*) echo "$2" >> "$ISSUES" ;;
+  "issue list")
+    # Only the open issues that the watch itself opened, and only the fields asked for.
+    case " $* " in *" --state open --author app/github-actions "*) ;; *) echo "unexpected: gh $*" >&2; exit 1 ;; esac
+    while [ "$1" != --json ]; do shift; done
+    jq -c --arg f "$2" '[.[] | with_entries(select(.key as $k | $f | split(",") | index($k)))]' <<<"${OPEN:-[]}" ;;
+  "api --paginate"|"api repos/$GH_REPO/issues/"*)
+    all='.[0] // []'; [ "$2" != --paginate ] || { all='.[]'; shift; }
+    [ "$2 $3" = "repos/$GH_REPO/issues/7/comments?per_page=100 --jq" ] || { echo "unexpected: gh $*" >&2; exit 1; }
+    jq -r "$all | $4" <<<"${COMMENTS:-[]}" ;;
+  "issue "*)
+    echo "$2" >> "$ISSUES"
+    while [ $# -gt 0 ]; do case "$1" in --body) printf '%s\n' "$2" >> "$SENT" ;; esac; shift; done ;;
   *) echo "unexpected: gh $*" >&2; exit 1 ;;
 esac
 STUB
 chmod +x "$t/bin/"*
-export PATH="$t/bin:$PATH" STORE="$t/store" CALLS="$t/calls" RUNS="$t/runs" ISSUES="$t/issues" ASKED="$t/asked" LISTED="$t/listed" LEAKS="$t/leaks" HUNG="$t/hung" TMPDIR="$t/tmpdir"
+export PATH="$t/bin:$PATH" STORE="$t/store" CALLS="$t/calls" RUNS="$t/runs" ISSUES="$t/issues" ASKED="$t/asked" LISTED="$t/listed" LEAKS="$t/leaks" HUNG="$t/hung" SENT="$t/sent" TMPDIR="$t/tmpdir"
 mkdir "$TMPDIR"
 export CLOUDFLARE_API_TOKEN=a-token CLOUDFLARE_ACCOUNT_ID=an-account
 export BUCKET=a-bucket WRANGLER=wrangler RUNNER_TEMP="$t/tmp" GH_REPO=an/example NOW
@@ -422,7 +432,7 @@ watch() {
   done
   # Any run of the restore test counts, also one started by hand.
   jq -s . > "$RUNS" <<<"$runs"'{"file":"backup-restore-test.yml","event":"workflow_dispatch","createdAt":"'"${RESTORED:-2026-12-27T04:00:00Z}"'","status":"completed","conclusion":"'"${RESTORE:-success}"'","attempt":1,"databaseId":99,"url":"run/99"}'
-  : > "$ISSUES"; : > "$ASKED"; : > "$LISTED"; : > "$HUNG"
+  : > "$ISSUES"; : > "$ASKED"; : > "$LISTED"; : > "$HUNG"; : > "$SENT"
   ended=ok
   OPEN="$open" bash -e "$t/watch.sh" >"$t/log" 2>&1 || ended=failed
   [ "$ended" = "${ENDS:-ok}" ] || fail "the watch ended '$ended' for: $runs"
@@ -514,38 +524,50 @@ export HANG HANG_TIMES=1
 for HANG in 'issue list *Nightly*' 'issue create *Nightly*'; do watch "" "create" "$night failure"; done
 HANG='issue comment *'; watch "$opened" "comment" "$night failure"
 HANG='issue close *'; watch "$opened" "close" "$night success"
-# What the issue says already is not said again, also when it is read too late once.
+# What the watch has said about a run is not said again, also when it is read too late once.
+# It may stand in the issue itself, in a comment, or in a comment on a later page.
+unset HANG HANG_TIMES
+with_body() { jq -c --arg b "$1" '.[0].body = $b' <<<"$opened"; }
+by() { jq -nc --arg w "$1" --arg b "$2" '[{user: {login: $w}, body: $b}]'; } # one page with one comment
+bot="github-actions[bot]"
+watch "" "create" "$night failure"; failed="$(cat "$SENT")"
+grep -q 'run/1' <<<"$failed" || fail "the message does not name the run"
+export COMMENTS HANG="" HANG_TIMES=1
+for HANG in none 'api --paginate *'; do
+  COMMENTS='[]'; watch "$(with_body "$failed")" "" "$night failure"
+  COMMENTS="[$(by "$bot" "$failed")]"; watch "$(with_body other)" "" "$night failure"
+  COMMENTS="[$(by someone other),$(by "$bot" "$failed")]"; watch "$(with_body other)" "" "$night failure"
+  COMMENTS="[$(by "$bot" "another run")]"; watch "$(with_body other)" "comment" "$night failure"
+done
+unset HANG HANG_TIMES
+# The comment carries the mark itself: the next look finds it.
+COMMENTS="[$(by "$bot" "$(cat "$SENT")")]"; watch "$(with_body other)" "" "$night failure"
+# What a person writes does not count, not even a copy of the message.
+for person in someone github-actions "github-actions-bot"; do
+  COMMENTS="[$(by "$person" "$failed")]"; watch "$(with_body other)" "comment" "$night failure"
+done
+# "Could not be read" does not stand for "failed", nor one run for another, nor for a message
+# from before the marks. Each is said, once.
+COMMENTS='[]'
+NO_ANSWER=99 ENDS=failed watch "" "create" "$night failure 2 failure"; unreadable="$(cat "$SENT")"
+NO_ANSWER=99 ENDS=failed watch "$(with_body "$unreadable")" "" "$night failure 2 failure"
+watch "$(with_body "$unreadable")" "comment" "$night failure 2 failure"
+COMMENTS="[$(by "$bot" "$(cat "$SENT")")]"; watch "$(with_body "$unreadable")" "" "$night failure 2 failure"
+COMMENTS="[$(by "$bot" "$unreadable")]"; watch "$(with_body "$failed")" "" "$night failure 2 failure"
+COMMENTS='[]'
+watch "$(with_body "${failed//run\/1/run/12}")" "comment" "$night failure"
 # shellcheck disable=SC2016 # the backquotes are text
-export SAID='The last run ended `failure`: run/1.'
-for HANG in none 'issue view *'; do watch "$opened" "" "$night failure"; done
-SAID="another run"
-for HANG in none 'issue view *'; do watch "$opened" "comment" "$night failure"; done
+watch "$(with_body 'The last run ended `failure`: run/1.')" "comment" "$night failure"
+NO_LIST=99 ENDS=failed watch "" "create" "$night success"; unreadable="$(cat "$SENT")"
+watch "$(with_body "$unreadable")" "comment" "$before"; missing="$(cat "$SENT")"
+watch "$(with_body "$missing")" "" "$before"
+watch "$(with_body "$missing")" "comment" "$queued"
+watch "$(with_body "$(cat "$SENT")")" "" "$queued"
+export HANG='api --paginate *'
 # If it can't be read at all, the issue is open and the watch fails; the other check still runs.
 HANG_TIMES=99 RESTORE=failure ENDS=failed watch "$opened" "create" "$night failure"
 [ "$(grep -c . "$HUNG")" = 2 ] || fail "the issue was not read twice"
 grep -q '^::warning::Nightly backup is failing: ' "$t/log" || fail "a problem is not in the log when the issue can't be read"
-unset HANG HANG_TIMES SAID
-
-# --- The guide ---------------------------------------------------------------
-# The job for the recovery key looks at that key before it downloads anything.
-awk '/^   ```sh$/ { text = ""; on = 1; next } /^   ```$/ { if (text ~ /object\(\) \{/) printf "%s", text; on = 0 }
-  on { sub(/^   /, ""); text = text $0 "\n" }' docs/BACKUPS.md > "$t/again.sh"
-[ -s "$t/again.sh" ] || fail "the job for the recovery key is not where expected"
-printf '#!/bin/sh\nshift 2\nexec wrangler "$@"\n' > "$t/bin/npx"; chmod +x "$t/bin/npx"
-again() { # again <recovery key>: it always fails here, for the bucket is empty
-  clean
-  if (cd "$t/work" && RECOVERY="$1" SET=2026-12-29-nightly BACKUP_AGE_PRIVATE_KEY=none bash "$t/again.sh") >"$t/log" 2>&1; then
-    fail "the job for the recovery key ended well without a backup"
-  fi
-}
-public="age1$(printf 'q%.0s' {1..58})"
-again "$public"
-grep -q '^get ' "$CALLS" || fail "a good recovery key was refused"
-for bad in "" age1short "${public}q" "$public $public" "AGE-SECRET-KEY-1${public#age1}"; do
-  again "$bad"
-  [ ! -s "$CALLS" ] || fail "the recovery key '$bad' was accepted"
-  grep -q '^::error::' "$t/log" || fail "the recovery key '$bad': no clear error"
-  if [ -n "$bad" ] && grep -qF -- "$bad" "$t/log"; then fail "the job repeats the key it was given"; fi
-done
+unset HANG COMMENTS
 
 echo "backup names: all checks passed"
