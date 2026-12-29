@@ -1274,7 +1274,9 @@ assert_by_hand_done() {
   local what="$1" how="$2" c code
   pool_as_it_is "$now" "$how"
   diff -u "$before" "$now" >&2 || { echo "::error::${what}: not as it was before the move" >&2; exit 1; }
-  assert_claim_locks_only_rose "$what" "${before}.locks" "${now}.locks"
+  # No cell holds a claim on a run that only waits for its first step, so there may be none before. Then there is none now.
+  if [ -s "${before}.locks" ]; then assert_claim_locks_only_rose "$what" "${before}.locks" "${now}.locks"
+  elif [ -s "${now}.locks" ]; then echo "::error::${what}: a claim on a run that nobody has touched" >&2; exit 1; fi
   [ "$REFUSAL_FAILURES" -eq 0 ] || exit 1
   for c in desktop-cell-1 desktop-cell-2; do
     [ "$(docker inspect --format '{{.Image}} {{.State.Health.Status}}' "$(dc ps -q "$c")")" = "${old_img_id} healthy" ] \
