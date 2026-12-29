@@ -4,7 +4,7 @@
 # `--no-deps`, so Compose < 2.29.3 keeps `depends_on` in the config hash and
 # matches containers created by a full-project `up`):
 # - Unchanged running cells are left untouched (same container id and start
-#   time; gateway-only deploys and single-pool moves never restart them).
+#   time; gateway-only deploys and single-pool moves never restart them, except the stuck cell below).
 # - Changed cells are replaced with `-t 60` (SIGTERM + 60s grace, longer than
 #   .NET's 30s default ShutdownTimeout) and waited on until healthy before the
 #   next cell in that pool is touched.
@@ -26,8 +26,9 @@
 #   healthy any more.
 # - A cell that runs on without getting healthy doesn't end, so Docker never starts it again, and
 #   `up` leaves an unchanged container alone. It is started again once, in its own container, but
-#   only when it gave no good answer itself for CELL_STUCK_AFTER seconds while its database was
-#   healthy: Docker's "unhealthy" can be older than the cell's recovery.
+#   only when each look for CELL_STUCK_AFTER seconds found the same start of it without a good
+#   answer of its own and its database healthy: Docker's "unhealthy" can be older than the cell's
+#   recovery. A look that can't tell begins that time anew.
 # - Enforces one overall deadline (CELL_ROLL_BUDGET, default 900s) limiting
 #   waiting for health so post-rollout checks always fit inside the job limit.
 #
@@ -221,6 +222,35 @@ cell_answers() {
   esac
 }
 
+# One look at a cell that may be stuck: is it the one container from before, running and unhealthy
+# in the same start as at the last look, with a healthy database, and without a good answer? The
+# question to the cell comes last, so that nothing slow lies between its answer and what follows.
+# Returns 0 if it answers, 1 if all of that is so, 2 if it isn't or can't be told. LOOK_ASKED is when
+# it was asked, LOOK_STATE Docker's word with the start time.
+look_at_stuck() {
+  local cell="$1" cid="$2" db="$3" db_ok=0 rc=0
+  LOOK_STATE=""
+  if check_cell_healthy "$db"; then db_ok=1; fi
+  [ -n "$cid" ] && cell_cid "$cell" && [ "$CELL_CIDS" = "$cid" ] || return 2
+  cell_state "$cid" && [[ "$CELL_STATE" == "running unhealthy "* ]] || return 2
+  LOOK_STATE="$CELL_STATE" LOOK_ASKED=$SECONDS
+  cell_answers "$cid" || rc=$?
+  if [ "$rc" -eq 1 ] && [ "$db_ok" -ne 1 ]; then rc=2; fi
+  return "$rc"
+}
+
+# Starts a stuck cell again. A client that was cut off proves nothing: Docker goes on by itself. So
+# without a clean end only a new start time counts, looked for a little longer. Returns 1 without one.
+start_again() {
+  local cell="$1" cid="$2" before="${3##* }" look
+  if run_bounded --keep-lock "$((stop_timeout + 10))" docker restart -t "$stop_timeout" "$cid" </dev/null >/dev/null; then return 0; fi
+  for look in 1 2 3; do
+    if cell_state "$cid" && [[ "$CELL_STATE" == "running "* ]] && [ "${CELL_STATE##* }" != "$before" ]; then return 0; fi
+    [ "$look" -eq 3 ] || sleep "$retry_sleep"
+  done
+  return 1
+}
+
 # Limits a question to Docker to the time that is left until $until, at most $asked_for; fails if none is left.
 # For functions that have $until, $asked_for and $cmd_timeout as local variables.
 limit_question() {
@@ -363,7 +393,7 @@ roll_one_cell() {
   local cell="$1" pool="$2"
   local old_cid="" old_st="" old_sa="" was_running=0
   local since_ts reads_store=0 cell_start cell_deadline rem wt healthy=0 health_rc=0
-  local new_cid="" new_sa="" started_again=0 stuck_since="" stuck_state="" answer_rc said=""
+  local new_cid="" new_sa="" started_again=0 stuck_since="" stuck_state="" look_rc said=""
 
   if ! cell_cid "$cell"; then
     echo "::error title=Elsa cell rollout::Could not query Docker for $cell in pool $pool; stopping before touching $cell."
@@ -419,45 +449,42 @@ roll_one_cell() {
       fi
       [ "$health_rc" -ne 2 ] || break
     fi
-    # Only the one container from before: one that was just replaced fails for a reason of its own.
-    if [ -n "$old_cid" ] && cell_cid "$cell" && [ "$CELL_CIDS" = "$old_cid" ] \
-       && cell_state "$old_cid" && [[ "$CELL_STATE" == "running unhealthy "* ]]; then
-      if [ "$CELL_STATE" != "$stuck_state" ]; then stuck_state="$CELL_STATE" stuck_since=""; fi
-      answer_rc=0
-      cell_answers "$old_cid" || answer_rc=$?
-      if [ "$answer_rc" -eq 0 ]; then
-        stuck_since=""
-        [ "$said" = answers ] || echo "$cell answers; waiting for Docker to see it"
-        said=answers
-        sleep "$retry_sleep"
-        continue
-      fi
-      if [ "$started_again" -eq 0 ]; then
-        if [ "$answer_rc" -ne 1 ] || ! check_cell_healthy "elsa-${pool}-db"; then
-          stuck_since=""
-        elif [ -z "$stuck_since" ]; then
-          stuck_since=$SECONDS
-        fi
-        if [ -n "$stuck_since" ] && [ $((SECONDS - stuck_since)) -ge "$stuck_after" ] \
-           && cell_state "$old_cid" && [ "$CELL_STATE" = "$stuck_state" ]; then
-          # The last look at the time, right before the stop: it has to leave room for the start.
-          if [ "$SECONDS" -lt "$cell_deadline" ] \
-             && [ $((roll_deadline - SECONDS)) -ge $((stop_timeout + 20 + start_reserve)) ]; then
-            started_again=1
-            echo "::warning title=Elsa cell rollout::$cell runs but does not answer; starting it again once"
-            run_bounded --keep-lock "$((stop_timeout + 10))" docker restart -t "$stop_timeout" "$old_cid" </dev/null >/dev/null || true
-            # The new start gets the time any cell gets, inside the overall budget.
-            cell_deadline=$((SECONDS + wait_timeout))
-            if [ "$cell_deadline" -gt "$roll_deadline" ]; then cell_deadline=$roll_deadline; fi
-            continue
+    look_rc=0
+    look_at_stuck "$cell" "$old_cid" "elsa-${pool}-db" || look_rc=$?
+    if [ "$look_rc" -eq 0 ]; then
+      stuck_since=""
+      [ "$said" = answers ] || echo "$cell answers; waiting for Docker to see it"
+      said=answers
+      sleep "$retry_sleep"
+      continue
+    fi
+    if [ "$look_rc" -ne 1 ]; then
+      stuck_since=""
+    elif [ "$started_again" -eq 0 ]; then
+      if [ -z "$stuck_since" ] || [ "$LOOK_STATE" != "$stuck_state" ]; then
+        stuck_since=$SECONDS stuck_state="$LOOK_STATE"
+      elif [ $((LOOK_ASKED - stuck_since)) -ge "$stuck_after" ]; then
+        # The stop and the start have to fit into what is left.
+        if [ "$SECONDS" -lt "$cell_deadline" ] \
+           && [ $((roll_deadline - SECONDS)) -ge $((stop_timeout + 20 + start_reserve)) ]; then
+          started_again=1
+          echo "::warning title=Elsa cell rollout::$cell runs but does not answer; starting it again once"
+          if ! start_again "$cell" "$old_cid" "$stuck_state"; then
+            end_watch_events
+            echo "::error title=Elsa cell rollout::$cell was told to start again, but Docker does not show that it did; it can still happen. Remaining cells were left running. Look at $cell before the next deploy."
+            exit 1
           fi
-          [ "$said" = late ] || echo "$cell does not answer, but the time left is too short to start it again"
-          said=late
-        fi
-        if [ -n "$stuck_since" ] && [ "$SECONDS" -lt "$cell_deadline" ]; then
-          sleep "$retry_sleep"
+          # The new start gets the time any cell gets, inside the overall budget.
+          cell_deadline=$((SECONDS + wait_timeout))
+          if [ "$cell_deadline" -gt "$roll_deadline" ]; then cell_deadline=$roll_deadline; fi
           continue
         fi
+        [ "$said" = late ] || echo "$cell does not answer, but the time left is too short to start it again"
+        said=late
+      fi
+      if [ "$SECONDS" -lt "$cell_deadline" ]; then
+        sleep "$retry_sleep"
+        continue
       fi
     fi
     if [ "$reads_store" -eq 1 ] && [ "$SECONDS" -lt "$cell_deadline" ]; then
