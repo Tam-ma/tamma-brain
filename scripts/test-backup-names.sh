@@ -55,6 +55,7 @@ at="$NOW"
 if [ "$1" = -d ]; then
   case "$2" in
     -*" day") d="${2#-}"; at=$((NOW - ${d% day} * 86400)) ;;
+    @*) at="${2#@}" ;;
     *T*) at="$(jq -nr --arg d "$2" '$d | fromdate')" ;;
     *) at="$(jq -nr --arg d "$2" '$d + "T00:00:00Z" | fromdate')" ;;
   esac
@@ -79,7 +80,8 @@ shift 3
 [ -n "${HANG:-}" ] || exec "$@"
 exec perl -e 'alarm 1; exec @ARGV' "$@"
 STUB
-# Runs from RUNS; what happens to issues goes to ISSUES. HANG: a pattern of calls that
+# Runs from RUNS; what happens to issues goes to ISSUES, what is said there to SAID. COMMENTS:
+# the pages of comments on the open issue; NO_COMMENTS: reading them ends with an error. HANG: a pattern of calls that
 # answer too late, the first HANG_TIMES times.
 cat > "$t/bin/gh" <<'STUB'
 #!/usr/bin/env bash
@@ -105,14 +107,26 @@ case "$1 $2" in
     echo "$id" >> "$ASKED"
     if [ "$(grep -c . "$ASKED")" -le "${NO_ANSWER:-0}" ]; then echo "HTTP 502" >&2; exit 1; fi
     jq -r --arg id "$id" '.[] | select(.databaseId == ($id | tonumber)) | .first' "$RUNS" ;;
+  "api repos/$GH_REPO/issues/7/comments?per_page=100")
+    pages='.[0] // []' filter=.
+    while [ $# -gt 0 ]; do
+      case "$1" in --paginate) pages='.[]' ;; --jq) filter="$2" ;; esac
+      shift
+    done
+    jq -c "$pages" <<<"${COMMENTS:-[]}" | jq -r "$filter"
+    [ -z "${NO_COMMENTS:-}" ] || { echo "HTTP 502" >&2; exit 1; } ;;
   "issue list") echo "${OPEN:-[]}" ;;
-  "issue view") echo ;;
-  "issue "*) echo "$2" >> "$ISSUES" ;;
+  "issue "*)
+    echo "$2" >> "$ISSUES"
+    while [ $# -gt 0 ]; do
+      [ "$1" != --body ] || jq -nc --arg b "$2" '$b' >> "$SAID"
+      shift
+    done ;;
   *) echo "unexpected: gh $*" >&2; exit 1 ;;
 esac
 STUB
 chmod +x "$t/bin/"*
-export PATH="$t/bin:$PATH" STORE="$t/store" CALLS="$t/calls" RUNS="$t/runs" ISSUES="$t/issues" ASKED="$t/asked" LISTED="$t/listed" LEAKS="$t/leaks" HUNG="$t/hung" TMPDIR="$t/tmpdir"
+export PATH="$t/bin:$PATH" STORE="$t/store" CALLS="$t/calls" RUNS="$t/runs" ISSUES="$t/issues" SAID="$t/said" ASKED="$t/asked" LISTED="$t/listed" LEAKS="$t/leaks" HUNG="$t/hung" TMPDIR="$t/tmpdir"
 mkdir "$TMPDIR"
 export CLOUDFLARE_API_TOKEN=a-token CLOUDFLARE_ACCOUNT_ID=an-account
 export BUCKET=a-bucket WRANGLER=wrangler RUNNER_TEMP="$t/tmp" GH_REPO=an/example NOW
@@ -421,8 +435,8 @@ watch() {
       '{file: "backup.yml", event: $e, createdAt: $c, status: $s, conclusion: $r, attempt: $a, first: $f, databaseId: $id, url: "run/\($id)"}')"
   done
   # Any run of the restore test counts, also one started by hand.
-  jq -s . > "$RUNS" <<<"$runs"'{"file":"backup-restore-test.yml","event":"workflow_dispatch","createdAt":"'"${RESTORED:-2026-12-27T04:00:00Z}"'","status":"completed","conclusion":"'"${RESTORE:-success}"'","attempt":1,"databaseId":99,"url":"run/99"}'
-  : > "$ISSUES"; : > "$ASKED"; : > "$LISTED"; : > "$HUNG"
+  jq -s . > "$RUNS" <<<"$runs"'{"file":"backup-restore-test.yml","event":"workflow_dispatch","createdAt":"'"${RESTORED:-2026-12-27T04:00:00Z}"'","status":"completed","conclusion":"'"${RESTORE:-success}"'","attempt":'"${RESTORE_ATTEMPT:-1}"',"databaseId":99,"url":"run/99"}'
+  : > "$ISSUES"; : > "$SAID"; : > "$ASKED"; : > "$LISTED"; : > "$HUNG"
   ended=ok
   OPEN="$open" bash -e "$t/watch.sh" >"$t/log" 2>&1 || ended=failed
   [ "$ended" = "${ENDS:-ok}" ] || fail "the watch ended '$ended' for: $runs"
@@ -515,5 +529,76 @@ for HANG in 'issue list *Nightly*' 'issue create *Nightly*'; do watch "" "create
 HANG='issue comment *'; watch "$opened" "comment" "$night failure"
 HANG='issue close *'; watch "$opened" "close" "$night success"
 unset HANG HANG_TIMES
+
+# What was said before. Only what the watch wrote itself counts, and each case on its own.
+watch_itself='github-actions[bot]'
+said() { jq -r . "$SAID"; } # what the last watch said
+comments() { # comments <who> <text>...: a page of comments for each text
+  COMMENTS="$(jq -nc --arg who "$1" '[$ARGS.positional[] | [{user: {login: $who}, body: .}]]' --args "${@:2}")"
+}
+with_text() { jq -c --arg b "$2" '.[0].body = $b' <<<"$1"; } # with_text <open issue> <its text>
+restore_opened='[{"number":7,"title":"Backup restore test is failing","createdAt":"2026-12-28T07:15:00Z"}]'
+export COMMENTS="" NO_COMMENTS="" NO_ANSWER="" NO_LIST="" RESTORE=success RESTORE_ATTEMPT=1 RESTORED=2026-12-27T04:00:00Z
+# once <what> <open issue> <run>...: said once, whether it stands in the issue or in a comment.
+once() {
+  local what="$1" open="$2" text; shift 2
+  COMMENTS=""
+  watch "" "create" "$@"; text="$(said)"
+  watch "$(with_text "$open" "$text")" "" "$@"
+  watch "$open" "comment" "$@"; text="$(said)"
+  comments "$watch_itself" "$text" "something else"; watch "$open" "" "$@"
+  comments "$watch_itself" "something else" "$text"; watch "$open" "" "$@"
+  # If the comments can't be read, it is said again.
+  NO_COMMENTS=1 watch "$open" "comment" "$@"
+  [ "$(grep -c '^<!-- backup-watch: .* -->$' <<<"$text")" = 1 ] || fail "$what: not one mark"
+}
+once "a failure" "$opened" "$night failure" "$before"
+once "a missing night" "$opened" "$before"
+once "no run has ended" "$opened" "$queued"
+NO_ANSWER=99 ENDS=failed once "a result that can't be read" "$opened" "$night success 2 success" "$before"
+NO_LIST=99 ENDS=failed once "a list that can't be read" "$opened" "$night success"
+RESTORE=failure once "a failed restore test" "$restore_opened" "$night success"
+RESTORED=2026-12-20T04:00:00Z once "no restore test" "$restore_opened" "$night success"
+
+# The same words from anybody else don't count, nor does a mark inside another line.
+COMMENTS=""; watch "$opened" "comment" "$night failure" "$before"; failure="$(said)"
+for who in somebody github-actions 'another[bot]'; do
+  comments "$who" "see run/1" "$failure"; watch "$opened" "comment" "$night failure" "$before"
+done
+# shellcheck disable=SC2001 # every line
+comments "$watch_itself" "$(sed 's/^/> /' <<<"$failure")"; watch "$opened" "comment" "$night failure" "$before"
+# An issue from before the marks: said once more, then not again.
+COMMENTS=""
+# shellcheck disable=SC2016 # the backquotes are text
+old="$(with_text "$opened" 'The last run ended `failure`: run/1.')"
+watch "$old" "comment" "$night failure" "$before"
+comments "$watch_itself" "$(said)"; watch "$old" "" "$night failure" "$before"
+
+# One case never stands for another. First the result can't be read, then the run did fail.
+COMMENTS=""; NO_ANSWER=99 ENDS=failed watch "$opened" "comment" "$night failure 2 success" "$before"
+comments "$watch_itself" "$(said)"; watch "$opened" "comment" "$night failure 2 failure" "$before"
+# A nightly run that is repeated is still the same failure.
+comments "$watch_itself" "$failure"; watch "$opened" "" "$night success 2 failure" "$before"
+# Another run whose number begins the same way.
+comments "$watch_itself" "${failure//1/12}"; watch "$opened" "comment" "$night failure" "$before"
+# A restore test that was started again and failed again.
+COMMENTS=""; RESTORE=failure watch "$restore_opened" "comment" "$night success"
+comments "$watch_itself" "$(said)"; RESTORE=failure RESTORE_ATTEMPT=2 watch "$restore_opened" "comment" "$night success"
+# On one day: the night before is missing, then the night of the day itself.
+COMMENTS=""; NOW=1798513200; watch "$opened" "comment" "$two_before"
+grep -q 'the night of 2026-12-28' <<<"$(said)" || fail "the message does not name the night"
+comments "$watch_itself" "$(said)"; NOW=1798528500; watch "$opened" "comment" "$two_before"
+grep -q 'the night of 2026-12-29' <<<"$(said)" || fail "the message does not name the next night"
+COMMENTS=""; NOW=1798513200; watch "$opened" "comment" "$queued"
+comments "$watch_itself" "$(said)"; NOW=1798528500; watch "$opened" "comment" "$queued"
+# On one day: the list can't be read, no run has ended, the night is missing. In any order.
+COMMENTS=""; texts=()
+NO_LIST=99 ENDS=failed watch "$opened" "comment" "$before"; texts+=("$(said)")
+watch "$opened" "comment" "$queued"; texts+=("$(said)")
+watch "$opened" "comment" "$before"; texts+=("$(said)")
+comments "$watch_itself" "${texts[1]}" "${texts[2]}"; NO_LIST=99 ENDS=failed watch "$opened" "comment" "$before"
+comments "$watch_itself" "${texts[0]}" "${texts[2]}"; watch "$opened" "comment" "$queued"
+comments "$watch_itself" "${texts[0]}" "${texts[1]}"; watch "$opened" "comment" "$before"
+comments "$watch_itself" "${texts[@]}"; watch "$opened" "" "$before"
 
 echo "backup names: all checks passed"

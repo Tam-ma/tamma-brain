@@ -123,8 +123,10 @@ for o in "${objects[@]}"; do
   "$real_age" -d -i "$t/keys/recovery" "$copy" | cmp -s - "$t/plain/$o" || fail "the copy of $o does not open with the recovery key"
   if "$real_age" -d -i "$t/keys/nightly" "$copy" >/dev/null 2>&1; then fail "the copy of $o opens with the nightly key"; fi
 done
-tail -n 3 "$t/log" > "$t/copies.txt"
-(cd "$sets/recovery/$name" && shasum -a 256 -c "$t/copies.txt" >/dev/null) || fail "the log does not end with the hashes of the copies"
+# The log ends with the hash of each copy, worked out here again, and has each only once.
+want="$(for o in "${objects[@]}"; do python3 -I -c 'import hashlib, sys; print(hashlib.sha256(open(sys.argv[1], "rb").read()).hexdigest() + "  " + sys.argv[2])' "$sets/recovery/$name/$o" "$o"; done)"
+[ "$(tail -n 3 "$t/log")" = "$want" ] || fail "the log does not end with the hashes of the three copies"
+[ "$(grep -E '^[0-9a-f]{64} ' "$t/log")" = "$want" ] || fail "a hash is in the log more than once"
 [ "$(head -n 1 "$t/work/set.txt")" = 1798511459000 ] || fail "not the time of the original manifest"
 
 # A key that is wrong in any way stops the job before anything is read.
