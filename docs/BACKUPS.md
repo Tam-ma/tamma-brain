@@ -200,8 +200,12 @@ again.
    ```sh
    shasum -a 256 -c copies.txt   # all three must be OK
    ```
-   Then decrypt them with the recovery key. Delete `recovery/<name>/` and the workflow
-   once the restore is done.
+   Then decrypt them with the recovery key.
+
+   If the job fails, also in the middle of the upload, run the whole job again. Use only the
+   three hashes of the run that succeeded: each run makes new copies. The originals are not
+   changed. Delete `recovery/<name>/` and the workflow file once the restore is done, and
+   also if you give it up.
 2. **Stop the writers.** In `/opt/tamma-brain/deploy`, stop the gateway and the
    cells, and leave the databases and Redis running:
    ```sh

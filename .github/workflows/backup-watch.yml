@@ -55,35 +55,56 @@ jobs:
             return 1
           }
 
-          # Opens, comments on or closes the issue for the check that calls it. Each message
-          # ends with a hidden mark that says what it is about: the kind of problem, and the
-          # run or the day. Only a mark in the watch's own messages counts. On a failure
-          # it is called once more and looks again first. If GitHub's search does not show a
-          # new issue yet, there can be a second one; later good runs close both.
+          # Opens, comments on or closes the issue for the check that calls it. A message about
+          # a problem has a hidden mark as its last line: the kind of problem, and the run or
+          # the day. A mark counts only as the last line of a message whose author is
+          # github-actions[bot]; whether somebody edited the message later is not checked.
+          # On a failure it is called once more, as "tell last", and looks again first. If it
+          # still can't look, it says the problem anyway, with a note, and fails. So there can
+          # be a repeat or a second issue; each later good run closes one.
           tell() {
+            local open opened_at said blind="" text="$problem" mark="<!-- backup-watch: $key -->"
+            local last_line='(.body // "") | sub("\\s+$"; "") | split("\n") | last // ""'
             # Only issues this workflow opened.
-            local open opened_at said mark="<!-- backup-watch: $key -->"
-            open="$(gh issue list --state open --author app/github-actions \
+            if open="$(gh issue list --state open --author app/github-actions \
               --search "in:title \"$title\"" --json number,title,createdAt,body \
-              | jq -c --arg t "$title" '[.[] | select(.title == $t)][0] // {}')" || return 1
-            opened_at="$(jq -r '.createdAt // empty' <<<"$open")" || return 1
-            said="$(jq -r '.body // empty' <<<"$open")" || return 1
-            open="$(jq -r '.number // empty' <<<"$open")" || return 1
+              | jq -c --arg t "$title" '[.[] | select(.title == $t)][0] // {}')"; then
+              opened_at="$(jq -r '.createdAt // empty' <<<"$open")" || return 1
+              said="$(jq -r "$last_line" <<<"$open")" || return 1
+              open="$(jq -r '.number // empty' <<<"$open")" || return 1
+              known="$open"
+            elif [ -n "$problem" ] && [ "${1:-}" = last ]; then
+              blind=1 open="$known"
+            else
+              return 1
+            fi
             if [ -n "$problem" ]; then
-              if [ -z "$open" ]; then
-                gh issue create --title "$title" --body "$problem
+              # One message per kind of problem and run (or day), not per watch run.
+              if [ -n "$open" ] && [ -z "$blind" ]; then
+                if said="$said"$'\n'"$(gh api --paginate "repos/$GH_REPO/issues/$open/comments?per_page=100" \
+                  --jq ".[] | select(.user.login == \"github-actions[bot]\") | $last_line")"; then
+                  if grep -Fx -- "$mark" <<<"$said" >/dev/null; then return 0; fi
+                elif [ "${1:-}" = last ]; then
+                  blind=1
+                else
+                  return 1
+                fi
+              fi
+              [ -z "$blind" ] || text="$text
+
+          The watch could not check whether it said this before, so this may be a repeat."
+              if [ -n "$open" ]; then
+                gh issue comment "$open" --body "$text
+
+          $mark" || return 1
+              else
+                gh issue create --title "$title" --body "$text
 
           Opened by the Backup watch workflow; it closes this issue once a later ${event:+nightly }run succeeds. Restore steps: docs/BACKUPS.md.
 
-          $mark"
-              else
-                # One comment per kind of problem and run (or day), not per watch run.
-                said="$said $(gh api --paginate "repos/$GH_REPO/issues/$open/comments?per_page=100" \
-                  --jq '.[] | select(.user.login == "github-actions[bot]") | .body')" || return 1
-                grep -F -- "$mark" <<<"$said" >/dev/null || gh issue comment "$open" --body "$problem
-
-          $mark"
+          $mark" || return 1
               fi
+              [ -z "$blind" ]
             elif [ -n "$open" ] && [[ "$last_ok" > "$opened_at" ]]; then
               # Only a success that started after the issue was opened, so a
               # retry still running does not close it on an older success.
@@ -94,7 +115,7 @@ jobs:
           # check <workflow file> <nightly, or max hours since a success> <issue title>
           check() {
             local file="$1" rule="$2" title="$3" event="" runs id attempt status conclusion created url
-            local at=0 waiting="" last="" last_ok="" last_url="" unread="" problem="" key today
+            local at=0 waiting="" last="" last_ok="" last_url="" unread="" problem="" key today known=""
             [ "$rule" != nightly ] || event=schedule
             runs="$(ask gh run list --workflow "$file" --branch main ${event:+--event "$event"} --limit 20 \
               --json attempt,conclusion,createdAt,databaseId,status,url \
@@ -137,7 +158,7 @@ jobs:
 
             # In the log first, whatever happens to the issue.
             [ -z "$problem" ] || echo "::warning::$title: $problem"
-            tell || { sleep 10; tell; }
+            tell || { sleep 10; tell last; }
             [ -z "$unread" ]
           }
 

@@ -80,7 +80,7 @@ shift 3
 exec perl -e 'alarm 1; exec @ARGV' "$@"
 STUB
 # Runs from RUNS; what happens to issues goes to ISSUES. HANG: a pattern of calls that
-# answer too late, the first HANG_TIMES times. COMMENTS: the pages of comments of the open
+# answer too late, the first HANG_TIMES times, or those whose numbers are in HANG_AT. COMMENTS: the pages of comments of the open
 # issue. What the watch writes goes to SENT.
 cat > "$t/bin/gh" <<'STUB'
 #!/usr/bin/env bash
@@ -88,7 +88,8 @@ set -eu
 # shellcheck disable=SC2254 # a pattern, by design
 case "$*" in ${HANG:-none})
   echo hung >> "$HUNG"
-  [ "$(grep -c . "$HUNG")" -gt "${HANG_TIMES:-99}" ] || /bin/sleep 2 >/dev/null 2>&1 ;;
+  n="$(grep -c . "$HUNG")"
+  case " ${HANG_AT:-$n} " in *" $n "*) [ "$n" -gt "${HANG_TIMES:-99}" ] || /bin/sleep 2 >/dev/null 2>&1 ;; esac ;;
 esac
 case "$1 $2" in
   "run list")
@@ -515,13 +516,21 @@ grep -q "^    timeout-minutes: 10$" .github/workflows/backup-watch.yml || fail "
 export HANG='run list --workflow backup.yml *'
 RESTORE=failure ENDS=failed watch "" $'create\ncreate' "$night success"
 grep -q 'The list of runs .* could not be read' "$t/log" || fail "a list that hangs is not reported"
+# So is a search for the issue: after the second one it is opened without knowing.
+repeat="could not check whether it said this before, so this may be a repeat"
 HANG='issue list *Nightly*'
-RESTORE=failure ENDS=failed watch "" "create" "$night failure"
+RESTORE=failure ENDS=failed watch "" $'create\ncreate' "$night failure"
+[ "$(grep -c "$repeat" "$SENT")" = 1 ] || fail "not one message says that it may be a repeat"
 # shellcheck disable=SC2016 # the backquotes are text
 grep -q '^::warning::Nightly backup is failing: The last run ended `failure`: run/1' "$t/log" || fail "a problem is not in the log when the issues can't be read"
+# Without a problem there is nothing to say; a failed search is still a failure.
+ENDS=failed watch "" "" "$night success"
 # One late answer hides nothing: everything about the issue is done once more, after a new look.
 export HANG HANG_TIMES=1
-for HANG in 'issue list *Nightly*' 'issue create *Nightly*'; do watch "" "create" "$night failure"; done
+for HANG in 'issue list *Nightly*' 'issue create *Nightly*'; do
+  watch "" "create" "$night failure"
+  if grep -q "$repeat" "$SENT"; then fail "one late answer makes a message that may be a repeat"; fi
+done
 HANG='issue comment *'; watch "$opened" "comment" "$night failure"
 HANG='issue close *'; watch "$opened" "close" "$night success"
 # What the watch has said about a run is not said again, also when it is read too late once.
@@ -546,6 +555,15 @@ COMMENTS="[$(by "$bot" "$(cat "$SENT")")]"; watch "$(with_body other)" "" "$nigh
 for person in someone github-actions "github-actions-bot"; do
   COMMENTS="[$(by "$person" "$failed")]"; watch "$(with_body other)" "comment" "$night failure"
 done
+# A mark counts only as the last line, whatever ends that line.
+mark="$(tail -n 1 <<<"$failed")"
+for text in "$mark"$'\nmore' "> $mark" "$mark and more"; do
+  COMMENTS="[$(by "$bot" "$text")]"; watch "$(with_body other)" "comment" "$night failure"
+  COMMENTS='[]'; watch "$(with_body "$text")" "comment" "$night failure"
+done
+COMMENTS="[$(by "$bot" "text"$'\r\n'"$mark"$'\r\n')]"; watch "$(with_body other)" "" "$night failure"
+COMMENTS='[[{"user":{"login":"github-actions[bot]"},"body":null},{"user":{"login":"github-actions[bot]"},"body":""}]]'
+watch "$(with_body other)" "comment" "$night failure"
 # "Could not be read" does not stand for "failed", nor one run for another, nor for a message
 # from before the marks. Each is said, once.
 COMMENTS='[]'
@@ -564,10 +582,31 @@ watch "$(with_body "$missing")" "" "$before"
 watch "$(with_body "$missing")" "comment" "$queued"
 watch "$(with_body "$(cat "$SENT")")" "" "$queued"
 export HANG='api --paginate *'
-# If it can't be read at all, the issue is open and the watch fails; the other check still runs.
-HANG_TIMES=99 RESTORE=failure ENDS=failed watch "$opened" "create" "$night failure"
+# If it can't be read twice, the problem is said once and may be a repeat; the watch fails and
+# the other check still runs.
+RESTORE=failure ENDS=failed watch "$opened" $'comment\ncreate' "$night failure"
 [ "$(grep -c . "$HUNG")" = 2 ] || fail "the issue was not read twice"
 grep -q '^::warning::Nightly backup is failing: ' "$t/log" || fail "a problem is not in the log when the issue can't be read"
-unset HANG COMMENTS
+[ "$(grep -c "$repeat" "$SENT")" = 1 ] || fail "not one message says that it may be a repeat"
+ENDS=failed watch "$opened" "comment" "$night failure"; said="$(cat "$SENT")"
+unset HANG
+# The next look finds that message too, and the next good night closes the issue it stands in.
+COMMENTS="[$(by "$bot" "$said")]"
+watch "$opened" "" "$night failure"
+watch "$opened" "close" "schedule 2026-12-29T03:30:00Z completed success" "$night failure"
+# The issue found at first is still known when the second search fails, or when only the
+# comment itself failed before.
+COMMENTS='[]'
+for at in "2 3" "3 4"; do
+  export HANG='*issue*' HANG_AT="$at"
+  ENDS=failed watch "$opened" "comment" "$night failure"
+  grep -q "$repeat" "$SENT" || fail "the message does not say that it may be a repeat"
+done
+# One failed read, then a good one: no repeat.
+HANG_AT=2
+COMMENTS="[$(by "$bot" "$failed")]"; watch "$opened" "" "$night failure"
+COMMENTS='[]'; watch "$opened" "comment" "$night failure"
+if grep -q "$repeat" "$SENT"; then fail "one failed read makes a message that may be a repeat"; fi
+unset HANG HANG_AT COMMENTS
 
 echo "backup names: all checks passed"

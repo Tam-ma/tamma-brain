@@ -60,7 +60,10 @@ bucket=$'CLOUDFLARE_API_TOKEN secrets.CLOUDFLARE_API_TOKEN\nCLOUDFLARE_ACCOUNT_I
 [ "$(given "Encrypt again")" = "BACKUP_AGE_PRIVATE_KEY secrets.BACKUP_AGE_PRIVATE_KEY" ] || fail "encrypting is given something else than the private key"
 [ "$(given "Upload and print the hashes")" = "$bucket" ] || fail "the upload is given something else than access to the bucket"
 [ "$(grep -c 'secrets\.' "$job")" = 5 ] || fail "a secret is used somewhere else too"
-[ "$(top AGE_RECIPIENT)" = "$(sed -n 's/^  AGE_RECIPIENT: //p' .github/workflows/backup.yml)" ] || fail "not the nightly key of backup.yml"
+for var in AGE_RECIPIENT BUCKET WRANGLER; do
+  value="$(sed -n "s/^  $var: //p" .github/workflows/backup.yml)"
+  [ -n "$value" ] && [ "$(top "$var")" = "$value" ] || fail "$var is not the one of backup.yml"
+done
 grep -q "^    if: github.ref == 'refs/heads/main'$" "$job" || fail "another branch could run it"
 grep -q '^    environment: production$' "$job" || fail "it does not run where the key is"
 
