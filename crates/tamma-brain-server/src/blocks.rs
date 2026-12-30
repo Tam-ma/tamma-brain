@@ -4,15 +4,19 @@
 //! The gateway keeps nothing about such a run. It reads a message strictly,
 //! looks the run up at the cells by its id and its owner, and passes on only
 //! what a cell says clearly: an answer that has the whole form, or one of the
-//! codes the message can get. Anything else is `503`, never a yes or a no,
-//! and the app sends the same message again. `500` without a code: a cell
-//! can't read what it keeps of a run; then only `end` helps.
+//! codes the message can get, alone in its body. Anything else is `503`,
+//! never a yes or a no, and the app sends the same message again. The plain
+//! `500`, with no body or `{}`: a cell can't read what it keeps of a run;
+//! then only `end` helps.
 //!
 //! Only the cell knows a flow's fields, so it checks `inputs` and `state`.
 //! What can't be a name or a value of a flow by its form is replaced first:
 //! no free text leaves the gateway, and none is logged.
 
-use std::collections::BTreeSet;
+use std::{
+    borrow::Cow,
+    collections::{BTreeMap, BTreeSet},
+};
 
 use axum::{
     body::Bytes,
@@ -22,7 +26,7 @@ use axum::{
     Json,
 };
 use serde::{
-    de::{IgnoredAny, MapAccess, SeqAccess, Visitor},
+    de::{DeserializeOwned, IgnoredAny, MapAccess, SeqAccess, Visitor},
     Deserialize, Deserializer, Serialize,
 };
 use serde_json::{json, Map, Value};
@@ -105,8 +109,11 @@ impl What {
         matches!(self, What::Start | What::Report)
     }
 
-    /// The refusals a cell can give to this message.
-    fn refusal(self, status: u16, code: &str) -> Option<&'static str> {
+    /// The refusals a cell can give to this message. For somebody who doesn't
+    /// pay the subscription is refused before anything else is looked at but
+    /// whose run it is and on which computer: what can only come after that
+    /// is no answer.
+    fn refusal(self, paid: bool, status: u16, code: &str) -> Option<&'static str> {
         use What::{End, Report, Start, Where};
         const ALL: &[What] = &[Start, Report, Where, End];
         const OPEN: &[What] = &[Start, Report, Where];
@@ -130,10 +137,40 @@ impl What {
         .into_iter()
         .find(|(s, c, by)| *s == status && *c == code && by.contains(&self))
         .map(|(_, c, _)| c)
+        .filter(|c| match paid || !self.paid_only() {
+            true => *c != NOT_PAID,
+            false => [UNKNOWN_RUN, "other_computer", NOT_PAID].contains(c),
+        })
     }
 }
 
 // ---- Reading a message ----------------------------------------------------
+
+/// The JSON text with every whole number `-0` written as `0`. The parser
+/// reads it as the float `-0.0`, which is no whole number.
+fn plain_zeros(body: &[u8]) -> Cow<'_, [u8]> {
+    let mut out = Cow::Borrowed(body);
+    let (mut inside, mut escaped) = (false, false);
+    for (i, b) in body.iter().enumerate() {
+        match b {
+            _ if escaped => escaped = false,
+            b'\\' if inside => escaped = true,
+            b'"' => inside = !inside,
+            b'-' if !inside && body.get(i + 1) == Some(&b'0') => {
+                // Not `-0.5`, `-0e1`, `-01` or the end of `1e-0`.
+                let more = body
+                    .get(i + 2)
+                    .is_some_and(|c| c.is_ascii_alphanumeric() || *c == b'.');
+                let exponent = i > 0 && matches!(body[i - 1], b'e' | b'E');
+                if !more && !exponent {
+                    out.to_mut()[i] = b' ';
+                }
+            }
+            _ => {}
+        }
+    }
+    out
+}
 
 /// A JSON value as it was written: names in order and with repeats, which a
 /// map would drop, and a number only if it is a whole one.
@@ -291,7 +328,7 @@ fn field(kind: Kind, v: Node) -> Option<Value> {
 /// The message with exactly `fields`, each once, or its code. An unknown
 /// field comes before everything else.
 fn read(body: &[u8], fields: &[(&str, Kind)]) -> Result<Object, &'static str> {
-    let Ok(Node::Object(entries)) = serde_json::from_slice(body) else {
+    let Ok(Node::Object(entries)) = serde_json::from_slice(&plain_zeros(body)) else {
         return Err(INVALID);
     };
     if entries.iter().any(|(k, _)| fields.iter().all(|f| f.0 != k)) {
@@ -335,6 +372,39 @@ struct Answer {
     at_limit: Option<Vec<String>>,
 }
 
+/// A number a flow can declare: whole, not negative, 32 bit.
+fn is_count(v: &Value) -> bool {
+    v.as_i64()
+        .is_some_and(|n| (0..=i64::from(i32::MAX)).contains(&n))
+}
+
+/// Names, each once.
+fn are_names<'a>(names: impl IntoIterator<Item = &'a str>) -> bool {
+    let mut seen = BTreeSet::new();
+    names.into_iter().all(|n| is_name(n) && seen.insert(n))
+}
+
+/// The results of a block, if it has the shape every block has: its name, its
+/// results with a way for each, its fields and what is inside. Whether it is
+/// the right block and a good one is the cell's to know, which has the flow.
+fn results_of<'a>(definition: &'a Object, block: &str) -> Option<Vec<&'a str>> {
+    let object = |k: &str| definition.get(k).and_then(Value::as_object);
+    let options = definition.get("options")?.as_array()?;
+    let options: Vec<&str> = options.iter().map(Value::as_str).collect::<Option<_>>()?;
+    let routes = object("routes")?;
+    let state = object("state")?;
+    let stages = object("inside")?.get("stages")?.as_array()?;
+    let ok = definition.get("stage_id")? == block
+        && !options.is_empty()
+        && are_names(options.iter().copied())
+        && routes.len() == options.len()
+        && options.iter().all(|o| routes.contains_key(*o))
+        && state.iter().all(|(k, d)| is_name(k) && d.is_object())
+        && !stages.is_empty()
+        && stages.iter().all(Value::is_object);
+    ok.then_some(options)
+}
+
 /// The fields of an answer: `run_id`, `flow`, `version`, `number`, `state`
 /// and `ended`, or the first five and the ten of an open block.
 const ENDED_FIELDS: usize = 6;
@@ -351,7 +421,7 @@ impl Answer {
             is_name(k)
                 && match v {
                     Value::Null | Value::Bool(_) => true,
-                    Value::Number(n) => n.is_i64(),
+                    Value::Number(_) => is_count(v),
                     Value::String(s) => is_name(s) || is_id(s),
                     _ => false,
                 }
@@ -360,13 +430,17 @@ impl Answer {
         let form_ok = match (&a.ended, &a.block) {
             (Some(end), None) => is_name(end) && count == ENDED_FIELDS,
             (None, Some(block)) => {
+                let results = results_of(a.definition.as_ref()?, block)?;
+                let done = a.ends_as_done.as_ref()?;
                 is_name(block)
                     && count == OPEN_FIELDS
-                    && a.definition.as_ref()?.get("stage_id")? == block.as_str()
                     && is_form_version(a.form_version.as_ref()?)
                     && a.piece? > 0
-                    && a.ends_as_done.as_ref()?.iter().all(|w| is_name(w))
-                    && a.at_limit.as_ref()?.iter().all(|w| is_name(w))
+                    && are_names(done.iter().map(String::as_str))
+                    && done
+                        .iter()
+                        .all(|w| w != "stopped" && results.contains(&w.as_str()))
+                    && are_names(a.at_limit.as_ref()?.iter().map(String::as_str))
                     && [&a.app_parts, &a.parts, &a.settings, &a.texts]
                         .iter()
                         .all(|p| p.is_some())
@@ -391,8 +465,8 @@ impl Answer {
             && same("run_id", &a.run_id)
             && is_flow(&a.flow)
             && is_version(&a.version)
-            && a.number > 0)
-            .then_some(a)
+            && (1..=i64::from(i32::MAX)).contains(&a.number))
+        .then_some(a)
     }
 }
 
@@ -414,6 +488,24 @@ fn read_over(sent: &Object, bytes: &[u8]) -> Option<String> {
     (ok && is_name(&over.ended)).then_some(over.ended)
 }
 
+/// The code of a refusal: an object with the field `error`, once, and nothing
+/// else.
+fn read_code(bytes: &[u8]) -> Option<String> {
+    let Ok(Node::Object(mut fields)) = serde_json::from_slice(bytes) else {
+        return None;
+    };
+    match (fields.pop(), fields.is_empty()) {
+        (Some((name, Node::Text(code))), true) if name == "error" => Some(code),
+        _ => None,
+    }
+}
+
+/// Whether a `500` is the plain one: no body at all, or an empty object.
+fn is_plain(bytes: &[u8]) -> bool {
+    bytes.is_empty()
+        || matches!(serde_json::from_slice(bytes), Ok(Node::Object(fields)) if fields.is_empty())
+}
+
 /// What a cell said clearly.
 enum Said {
     /// The cell's own bytes, checked.
@@ -421,8 +513,9 @@ enum Said {
     /// The answer to `end`: the run is over, with this end.
     Over(Vec<u8>, String),
     No(u16, &'static str),
-    /// `500`: what it keeps of a run can't be read. That may be this one, so
-    /// nothing is guessed. The app asks again, and can still end the run.
+    /// The plain `500`: what it keeps of a run can't be read. That may be
+    /// this one, so nothing is guessed. The app asks again, and can still end
+    /// the run.
     CantRead,
     /// `404` with no code: a cell from before these messages.
     NoSuchPath,
@@ -475,7 +568,7 @@ impl ElsaCellBackend {
         // otherwise.
         let unpaid = what.paid_only() && !by.paid;
         let said = if status == 500 {
-            Some(Said::CantRead)
+            is_plain(&body).then_some(Said::CantRead)
         } else if status == 200 && what == What::End {
             read_over(message, &body).map(|ended| Said::Over(body, ended))
         } else if status == 200 {
@@ -483,13 +576,7 @@ impl ElsaCellBackend {
                 .filter(|_| !unpaid)
                 .map(|a| Said::Yes(body, Box::new(a)))
         } else {
-            let code = serde_json::from_slice::<Object>(&body).ok().and_then(|b| {
-                b.get("error")?
-                    .as_str()
-                    .and_then(|c| what.refusal(status, c))
-            });
-            match code {
-                Some(NOT_PAID) if !unpaid => None,
+            match read_code(&body).and_then(|c| what.refusal(by.paid, status, &c)) {
                 Some(code) => Some(Said::No(status, code)),
                 None if status == 404 && body.is_empty() => Some(Said::NoSuchPath),
                 None => None,
@@ -541,6 +628,12 @@ impl ElsaCellBackend {
 
     /// What a cell says to a start whose id something there names; `None` if
     /// the id is free at every one of them.
+    ///
+    /// Nothing is reserved here, so this alone doesn't make an id unique: two
+    /// starts at once can both hear that it is free. It is used only once
+    /// because all cells of a pool share one database, and the cell that
+    /// begins the run looks and saves there in one go. Cells with databases
+    /// of their own would need a reservation they share.
     async fn named(
         &self,
         by: &Asker<'_>,
@@ -558,21 +651,25 @@ impl ElsaCellBackend {
         Ok(None)
     }
 
-    /// A start. With `begin` it goes to the tenant's cell, after no other
-    /// cell knew the run; without, only to a cell that has the run already.
-    /// `None`: there is no such run, and none was begun.
+    /// A start. With `begin` a new run begins at the tenant's cell, if no
+    /// cell knows it yet; without, a start goes only to a cell that has the
+    /// run already. `None`: there is no such run, and none was begun.
     async fn run_start(
         &self,
         by: &Asker<'_>,
         message: &Object,
         begin: bool,
         old_cells_too: bool,
-    ) -> CoreResult<Option<Said>> {
+    ) -> CoreResult<Option<Started>> {
         let mut cells = self.cells_of(by.ctx.pool);
+        let mut others = cells.clone();
         let own = match begin {
             true => {
                 let own = self.cells.assign_tenant(by.ctx.pool, &by.ctx.tenant_id)?;
-                cells.retain(|c| c.cell_id != own.cell_id);
+                others.retain(|c| c.cell_id != own.cell_id);
+                // The tenant's cell is asked last.
+                cells.clone_from(&others);
+                cells.push(own.clone());
                 Some(own)
             }
             false if cells.is_empty() => return Err(unavailable()),
@@ -584,28 +681,40 @@ impl ElsaCellBackend {
             .map(|(k, v)| (k.clone(), v.clone()))
             .collect();
         let found = self
-            .find(What::Where, by, &look, cells.clone(), old_cells_too)
+            .find(What::Where, by, &look, cells, old_cells_too)
             .await?;
+        let new = found.is_none();
+        let only = |said| Some(Started { said, new: false });
         // To `where` an id is unknown too if it is somebody else's, or if
         // nobody can tell whose. Only what a cell says to a start tells them
-        // from a free one, so each is asked as for somebody who doesn't pay:
-        // that never begins a run. Switched off, no start goes out.
-        if found.is_none() && !old_cells_too {
-            if let Some(said) = self.named(by, message, cells).await? {
-                return Ok(Some(said));
+        // from a free one, so each other cell is asked as for somebody who
+        // doesn't pay: that never begins a run. Switched off, no start goes
+        // out.
+        if new && !old_cells_too {
+            if let Some(said) = self.named(by, message, others).await? {
+                return Ok(only(said));
             }
         }
         if matches!(found, Some((_, Said::CantRead))) {
-            return Ok(Some(Said::CantRead));
+            return Ok(only(Said::CantRead));
         }
         let Some(cell) = found.map(|(cell, _)| cell).or(own) else {
             return Ok(None);
         };
         match self.ask(&cell, What::Start, by, message).await? {
             Said::NoSuchPath => Err(unavailable()),
-            said => Ok(Some(said)),
+            said => Ok(Some(Started {
+                new: new && matches!(said, Said::Yes(..)),
+                said,
+            })),
         }
     }
+}
+
+/// What a cell said to a start, and whether it began the run with it.
+struct Started {
+    said: Said,
+    new: bool,
 }
 
 // ---- The routes -----------------------------------------------------------
@@ -735,10 +844,15 @@ async fn message(
     }
     let by = Asker { ctx, paid, now_ms };
     let said = if what == What::Start {
-        if begin {
-            signal(&st, &seat, Signal::RunStarted, now_ms)?;
+        let started = st.backend.run_start(&by, &sent, begin, !st.blocks_v1).await;
+        // Only a run that surely began counts, never a repeat, a refused start
+        // or one whose answer got lost: an app repeats a start until it hears.
+        // The answer goes out all the same; a block for too many runs holds
+        // from the next message on.
+        if matches!(started, Ok(Some(Started { new: true, .. }))) {
+            let _ = signal(&st, &seat, Signal::RunStarted, now_ms);
         }
-        st.backend.run_start(&by, &sent, begin, !st.blocks_v1).await
+        started.map(|s| s.map(|s| s.said))
     } else {
         st.backend.run_message(what, &by, &sent).await.map(Some)
     };
@@ -862,6 +976,7 @@ struct NewVersion {
     piece: u32,
     title: String,
     delivers_changes: bool,
+    #[serde(deserialize_with = "role_names")]
     roles: Vec<Role>,
     available: bool,
 }
@@ -879,34 +994,76 @@ pub(crate) struct NewVersions {
     withdrawn: Vec<Withdrawn>,
 }
 
+/// A list of objects, each read into a `T`. Without this a struct is also read
+/// from a list of its values.
+fn objects<T: DeserializeOwned>(list: Value) -> Option<Vec<T>> {
+    let Value::Array(items) = list else {
+        return None;
+    };
+    let read = |v: Value| match v.is_object() {
+        true => serde_json::from_value(v).ok(),
+        false => None,
+    };
+    items.into_iter().map(read).collect()
+}
+
+/// A field that is there, also if it is `null`.
+pub(crate) fn there<'de, D: Deserializer<'de>>(d: D) -> Result<Option<Value>, D::Error> {
+    Value::deserialize(d).map(Some)
+}
+
+/// Roles are texts; an enum is also read from `{"developer": null}`.
+fn role_names<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<Role>, D::Error> {
+    let names = Vec::<String>::deserialize(d)?;
+    let read = |n: String| serde_json::from_value(Value::String(n));
+    let roles: Result<_, _> = names.into_iter().map(read).collect();
+    roles.map_err(serde::de::Error::custom)
+}
+
+fn wrong() -> CoreError {
+    upstream("cell returned an invalid workflow catalog")
+}
+
 impl NewVersions {
-    /// Both lists right, each version named once and not in both, or both
-    /// not there (`None`: a cell from before them).
+    /// Both lists right, each version named once and not in both, and of a
+    /// flow at most the newest one listed available: a start takes no other.
+    /// None is if anything of the flow is damaged or it is switched off.
     /// With one fault the whole answer fails: an app must not take a version
     /// for one that is not withdrawn.
-    pub(crate) fn read(flows: Option<Value>, gone: Option<Value>) -> CoreResult<Option<Self>> {
+    /// Neither there: a cell from before them, which can't say.
+    pub(crate) fn read(flows: Option<Value>, gone: Option<Value>) -> CoreResult<Self> {
         if flows.is_none() && gone.is_none() {
-            return Ok(None);
+            return Err(unavailable());
         }
-        let wrong = || upstream("cell returned an invalid workflow catalog");
-        let list = |v: Option<Value>| v.filter(Value::is_array).ok_or_else(wrong);
-        let flows: Vec<NewVersion> = serde_json::from_value(list(flows)?).map_err(|_| wrong())?;
-        let withdrawn: Vec<Withdrawn> = serde_json::from_value(list(gone)?).map_err(|_| wrong())?;
-        let mut seen: BTreeSet<_> = withdrawn.iter().map(|w| (&w.flow, &w.version)).collect();
-        let ok = flows.iter().all(|f| {
-            is_flow(&f.flow)
+        let lists = || Some((objects(flows?)?, objects(gone?)?));
+        let (flows, withdrawn): (Vec<NewVersion>, Vec<Withdrawn>) = lists().ok_or_else(wrong)?;
+        let mut seen = BTreeSet::new();
+        let mut newest: BTreeMap<&str, (PlainVersion, bool)> = BTreeMap::new();
+        for w in &withdrawn {
+            if !(is_flow(&w.flow) && is_version(&w.version) && seen.insert((&w.flow, &w.version))) {
+                return Err(wrong());
+            }
+        }
+        for f in &flows {
+            let version = PlainVersion::parse(&f.version).ok_or_else(wrong)?;
+            let ok = is_flow(&f.flow)
                 && seen.insert((&f.flow, &f.version))
-                && is_version(&f.version)
                 && is_form_version(&f.form_version)
                 && f.piece > 0
-                && listed_text_ok(&f.title, &f.roles)
-        }) && withdrawn
-            .iter()
-            .all(|w| is_flow(&w.flow) && is_version(&w.version));
-        if !ok {
+                && listed_text_ok(&f.title, &f.roles);
+            if !ok {
+                return Err(wrong());
+            }
+            let best = newest.entry(&f.flow).or_insert((version, f.available));
+            if best.0 < version {
+                *best = (version, f.available);
+            }
+        }
+        let available = flows.iter().filter(|f| f.available).count();
+        if available != newest.values().filter(|n| n.1).count() {
             return Err(wrong());
         }
-        Ok(Some(Self { flows, withdrawn }))
+        Ok(Self { flows, withdrawn })
     }
 
     /// The list of today with an entry for each of these versions beside it.
@@ -1020,7 +1177,9 @@ impl OpenRuns {
             blocks_v1_more: bool,
         }
         let wrong = || upstream("cell did not list the runs of blocks.v1");
-        let wire: Wire = serde_json::from_slice(body).map_err(|_| wrong())?;
+        // From an object: a struct is also read from a list of its values.
+        let all: Object = serde_json::from_slice(body).map_err(|_| wrong())?;
+        let wire: Wire = serde_json::from_value(Value::Object(all)).map_err(|_| wrong())?;
         let runs = wire.blocks_v1_runs.into_iter().map(|v| {
             let id = v.get("run_id").and_then(Value::as_str);
             let id = id.filter(|s| is_id(s)).ok_or_else(wrong)?.to_string();

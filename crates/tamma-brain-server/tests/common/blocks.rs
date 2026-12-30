@@ -42,7 +42,7 @@ pub struct Store {
     flows: BTreeMap<(String, String), Flow>,
     pub withdrawn: BTreeSet<(String, String)>,
     pub runs: BTreeMap<String, Run>,
-    /// Runs whose record has a wrong value. Whose they are is known.
+    /// Runs whose record isn't the one that was saved. Whose they are is known.
     pub damaged: BTreeSet<String>,
     /// Damaged runs that were ended: their end stands apart, and they stay
     /// damaged.
@@ -307,18 +307,40 @@ impl Store {
     /// The same, for what needs the whole record.
     fn whole(&self, who: &str, id: &str) -> Result<Run, Refusal> {
         let r = self.mine(who, id)?;
-        match self.cannot_tell(id, &r) {
-            true => Err((500, "")),
-            false => Ok(r),
+        match self.is_whole(id, &r) {
+            true => Ok(r),
+            false => Err((500, "")),
         }
     }
 
-    /// The run or its version is damaged. Only `cancelled` can be trusted on
-    /// any run.
-    fn cannot_tell(&self, id: &str, r: &Run) -> bool {
+    /// The run and its version are as they were saved.
+    fn is_whole(&self, id: &str, r: &Run) -> bool {
         let version = (r.flow.clone(), r.version.clone());
-        (self.damaged.contains(id) || self.spoiled.contains(&version))
-            && r.ended.as_deref() != Some("cancelled")
+        !self.damaged.contains(id) && !self.spoiled.contains(&version)
+    }
+
+    /// How the run ended, if that can be shown. `cancelled` is the server's
+    /// own word: it counts if it stands apart, or in a record that is as it
+    /// was saved, whatever else is damaged. It makes nothing whole.
+    fn over(&self, id: &str, r: &Run) -> Option<String> {
+        if self.apart.contains(id) {
+            return Some("cancelled".into());
+        }
+        let end = r.ended.clone().filter(|_| !self.damaged.contains(id))?;
+        (self.is_whole(id, r) || end == "cancelled").then_some(end)
+    }
+
+    /// The check of a message's values against the fields. An id has to be a
+    /// run of this person that is whole.
+    fn values(&self, who: &str, declared: &Value, sent: &Object) -> Result<(), Refusal> {
+        if let Some(code) = why_refused(declared, sent) {
+            return Err((400, code));
+        }
+        let mut ids = sent.iter().filter(|(k, _)| declared[*k]["type"] == "id");
+        match ids.any(|(_, v)| v.as_str().is_some_and(|id| self.whole(who, id).is_err())) {
+            true => Err((400, "invalid_state")),
+            false => Ok(()),
+        }
     }
 
     /// The whole answer is there before anything is kept.
@@ -364,9 +386,7 @@ impl Store {
         if f.stages().len() == 1 {
             return Err((409, "other_way"));
         }
-        if let Some(code) = why_refused(&f.file["inputs"], inputs) {
-            return Err((400, code));
-        }
+        self.values(who, &f.file["inputs"], inputs)?;
         let mut state = Object::new();
         for b in f.stages() {
             for (n, d) in b["state"].as_object().expect("state") {
@@ -436,9 +456,7 @@ impl Store {
         } else {
             &block["state"]
         };
-        if let Some(code) = why_refused(declared, sent) {
-            return Err((400, code));
-        }
+        self.values(who, declared, sent)?;
         r.taken
             .insert(number, (r.block.clone(), result.into(), sent.clone()));
         r.state.extend(sent.clone());
@@ -466,6 +484,9 @@ impl Store {
                 }
                 *used += 1;
             }
+            for l in way["reset"].as_array().into_iter().flatten() {
+                r.loops.insert(l.as_str().expect("counter").into(), 0);
+            }
             break way.get("goto").cloned();
         };
         match to {
@@ -486,14 +507,15 @@ impl Store {
             "report" => self.report(who, m),
             "where" => self.whole(who, &id).and_then(|r| self.at(&id, &r)),
             _ => self.mine(who, &id).map(|mut r| {
-                let ended = if self.cannot_tell(&id, &r) {
-                    self.apart.insert(id.clone());
+                let ended = self.over(&id, &r).unwrap_or_else(|| {
+                    if self.damaged.contains(&id) {
+                        self.apart.insert(id.clone());
+                    } else {
+                        r.ended = Some("cancelled".into());
+                        self.runs.insert(id.clone(), r);
+                    }
                     "cancelled".into()
-                } else {
-                    let ended = r.ended.get_or_insert_with(|| "cancelled".into()).clone();
-                    self.runs.insert(id.clone(), r);
-                    ended
-                };
+                });
                 json!({ "run_id": id, "ended": ended })
             }),
         };
@@ -514,12 +536,11 @@ impl Store {
         let mine: Vec<Value> = self
             .runs
             .iter()
-            .filter(|(id, r)| r.person == who && !self.apart.contains(*id))
-            .filter(|(id, r)| r.ended.is_none() || self.cannot_tell(id, r))
-            .map(|(id, r)| match self.cannot_tell(id, r) {
-                true => json!({ "run_id": id }),
-                false => json!({"run_id": id, "flow": r.flow, "version": r.version,
-                                "block": r.block, "on_this_computer": computer == &r.computer}),
+            .filter(|(id, r)| r.person == who && self.over(id, r).is_none())
+            .map(|(id, r)| match self.is_whole(id, r) {
+                false => json!({ "run_id": id }),
+                true => json!({"run_id": id, "flow": r.flow, "version": r.version,
+                               "block": r.block, "on_this_computer": computer == &r.computer}),
             })
             .collect();
         let more = mine.len() > self.fits;

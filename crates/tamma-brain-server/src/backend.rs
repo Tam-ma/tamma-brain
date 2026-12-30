@@ -2356,9 +2356,9 @@ struct CellCatalogWire {
     #[serde(default)]
     start_without_text: bool,
     /// Only when asked, both ([`crate::blocks`]).
-    #[serde(default)]
+    #[serde(default, deserialize_with = "crate::blocks::there")]
     blocks_v1_workflows: Option<serde_json::Value>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "crate::blocks::there")]
     withdrawn_versions: Option<serde_json::Value>,
 }
 
@@ -3877,8 +3877,8 @@ impl ElsaCellBackend {
     /// The workflows a start from this client could pin, from the cell a
     /// start would go to. `probe` carries only the negotiated protocol and
     /// capabilities. A cell without the route lists nothing. `new_too`: also
-    /// what it lists of `blocks.v1` (`None`: nothing asked, or a cell from
-    /// before it).
+    /// what it lists of `blocks.v1`; a cell that can't say it gives an error,
+    /// never the list of today.
     pub(crate) async fn catalog(
         &self,
         ctx: &AuthContext,
@@ -3923,16 +3923,19 @@ impl ElsaCellBackend {
         {
             Ok(mut resp) => {
                 let new = match new_too {
-                    true => NewVersions::read(
+                    true => Some(NewVersions::read(
                         resp.blocks_v1_workflows.take(),
                         resp.withdrawn_versions.take(),
-                    )?,
+                    )?),
                     false => None,
                 };
                 let mut listed = public_catalog(resp, &cell.cell_id, negotiated)?;
                 // Elsewhere a start needs a title whatever the cell says.
                 listed.start_without_text &= ctx.pool == CellPool::Desktop;
                 Ok((listed, new))
+            }
+            Err(CoreError::NotFound(_) | CoreError::UnknownInstance) if new_too => {
+                Err(unavailable())
             }
             // An older cell image without the route lists nothing.
             Err(CoreError::NotFound(_) | CoreError::UnknownInstance) => {

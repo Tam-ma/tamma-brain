@@ -14,7 +14,7 @@ use axum::{
 use common::{blocks::shared, cell::MockCell, *};
 use futures_util::stream;
 use serde_json::{json, Value};
-use tamma_brain_core::limits::RateConfig;
+use tamma_brain_core::limits::{AnomalyConfig, RateConfig};
 use tamma_brain_protocol::{
     internal::PATH_ACTIVE, limits::MAX_BODY_BYTES, CellPool, SeatTier, CLIENT_CAPABILITIES_HEADER,
     DPOP_HEADER, GATEWAY_CAPABILITIES_HEADER,
@@ -47,6 +47,18 @@ fn path(message: &str) -> String {
     match message {
         "active" => "/v1/workflows/active".into(),
         m => format!("/v1/runs/{m}"),
+    }
+}
+
+/// The end of a message's path at a cell, for [`MockCell::aim`].
+fn cell_path(message: &str) -> &'static str {
+    match message {
+        "start" => "/runs/start",
+        "report" => "/runs/report",
+        "where" => "/runs/where",
+        "end" => "/runs/end",
+        "active" => PATH_ACTIVE,
+        m => panic!("no message of a run: {m}"),
     }
 }
 
@@ -284,8 +296,18 @@ async fn repeated_and_late_messages_move_a_run_once() {
     }
 }
 
+/// A block of a made-up flow for the reading of values and the counters. It
+/// has only what the stand-in needs: the form's checker would refuse such a
+/// flow, and nothing here says that it could be published.
+fn made_up_block(id: &str, routes: Value, state: &Value) -> Value {
+    let options: Vec<_> = routes.as_object().expect("routes").keys().collect();
+    json!({"stage_id": id, "options": options, "state": state, "routes": routes,
+           "inside": {"stages": [{"stage_id": "made_up"}]}})
+}
+
 /// The raw text of `state` and `inputs`: a doubled name or `1.0` is lost once
-/// it is parsed.
+/// it is parsed. The two flows are made up for the reader: see
+/// [`made_up_block`].
 #[tokio::test]
 async fn every_value_that_does_not_fit_is_refused() {
     let file = shared("state-values");
@@ -299,8 +321,8 @@ async fn every_value_that_does_not_fit_is_refused() {
         };
     }
     let block = |id: &str, next: Value, state: &Value| {
-        json!({"stage_id": id, "options": ["ready", "stopped"], "state": state, "inside": {"stages": []},
-               "routes": {"ready": next, "stopped": {"end": "stopped"}}})
+        let routes = json!({"ready": next, "stopped": {"end": "stopped"}});
+        made_up_block(id, routes, state)
     };
     let h = harness();
     cell(&h).blocks(|s| {
@@ -314,7 +336,37 @@ async fn every_value_that_does_not_fit_is_refused() {
         s.publish_file("by-inputs", "1.0.0", flow(plain, fields.clone()), 1);
     });
     let c = h.client("tenant-1", "seat-p").await;
-    for (n, case) in file["cases"].as_array().expect("cases").iter().enumerate() {
+    // An id has to be a run of this person that can be read.
+    assert_eq!(send(&c, "start", &start()).await.status, StatusCode::OK);
+    let q = h.client("tenant-1", "seat-q").await;
+    let [theirs, damaged, nobodys] = [1, 2, 3].map(|n| format!("30000000-0000-4000-8000-{n:012}"));
+    for (who, id) in [(&q, &theirs), (&c, &damaged)] {
+        let mut m = start();
+        m["run_id"] = json!(id);
+        assert_eq!(send(who, "start", &m).await.status, StatusCode::OK);
+    }
+    cell(&h).blocks(|s| s.damaged.insert(damaged.clone()));
+    let mut all = file["cases"].as_array().expect("cases").clone();
+    for (name, id) in [
+        ("somebody else's run", &theirs),
+        ("a damaged run", &damaged),
+        ("no run", &nobodys),
+    ] {
+        let state = format!(r#"{{"filed":true,"tracker":"there","tries":1,"child":"{id}"}}"#);
+        all.push(json!({"name": name, "state": state, "refused": "invalid_state"}));
+    }
+    // `-0` is the whole number 0 in another writing; with a point or an
+    // exponent it is no whole number.
+    for (tries, refused) in [
+        ("-0", None),
+        ("-0.0", Some("invalid_state")),
+        ("-0e0", Some("invalid_state")),
+        ("0e-0", Some("invalid_state")),
+    ] {
+        let state = format!(r#"{{"filed":true,"tracker":"there","child":null,"tries": {tries}}}"#);
+        all.push(json!({"name": tries, "state": state, "refused": refused}));
+    }
+    for (n, case) in all.iter().enumerate() {
         let (name, raw) = (text(case, "name"), text(case, "state"));
         let run = format!("00000000-0000-4000-8000-{n:012}");
         let begun = json!({"run_id": run, "computer": COMPUTER, "flow": "by-state", "inputs": {}});
@@ -333,7 +385,66 @@ async fn every_value_that_does_not_fit_is_refused() {
                 Some(code) => json!({"status": 400, "code": code}),
             };
             right(&format!("{name}, {message}"), &r, &want);
+            if name == "-0" {
+                let hits = cell(&h).hits();
+                let sent = &hits.last().expect("asked").body;
+                let of = if message == "report" {
+                    "state"
+                } else {
+                    "inputs"
+                };
+                assert_eq!(sent[of]["tries"].to_string(), "0", "{message}");
+            }
         }
+    }
+    // The number of a report; and a text keeps its `-0`.
+    for (from, to, code) in [
+        (r#""number":1"#, r#""number":-0"#, "not_this_step"),
+        (r#""number":1"#, r#""number":-0.0"#, "invalid_state"),
+        ("sample-flow", "flow-0", "not_this_step"),
+    ] {
+        let body = look().to_string().replace(from, to);
+        let r = c.post_text("/v1/runs/report", &body).await;
+        assert_eq!(r.body, json!({ "code": code }), "{to}");
+    }
+    let hits = cell(&h).hits();
+    assert_eq!(hits.last().expect("asked").body["flow"], "flow-0");
+}
+
+/// The stand-in counts as the form does: a way can set a counter back to 0.
+/// The flow is made up: see [`made_up_block`].
+#[tokio::test]
+async fn a_way_can_set_a_counter_back() {
+    let h = harness();
+    let first = json!({
+        "again": {"goto": "first", "loop": "rounds", "else": {"end": "completed"}},
+        "anew": {"goto": "first", "reset": ["rounds"]},
+        "stopped": {"end": "stopped"},
+    });
+    let last = json!({"done": {"end": "completed"}, "stopped": {"end": "stopped"}});
+    let flow = json!({
+        "form_version": "4.0", "inputs": {}, "settings": {"rounds": {"default": 1}},
+        "loops": {"rounds": {"max": {"setting": "rounds"}}},
+        "stages": [made_up_block("first", first, &json!({})),
+                   made_up_block("last", last, &json!({}))],
+    });
+    cell(&h).blocks(|s| s.publish_file("by-rounds", "1.0.0", flow, 1));
+    let c = h.client("tenant-1", "seat-p").await;
+    let begun = json!({"run_id": RUN, "computer": COMPUTER, "flow": "by-rounds", "inputs": {}});
+    assert_eq!(send(&c, "start", &begun).await.body["at_limit"], json!([]));
+    let steps = [
+        ("again", json!(["rounds"])),
+        ("anew", json!([])),
+        ("again", json!(["rounds"])),
+        ("again", Value::Null),
+    ];
+    for (n, (result, at_limit)) in steps.into_iter().enumerate() {
+        let m = json!({"run_id": RUN, "computer": COMPUTER, "flow": "by-rounds", "version": "1.0.0",
+                       "block": "first", "number": n + 1, "result": result, "state": {}});
+        let r = send(&c, "report", &m).await;
+        assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+        let got = r.body.get("at_limit").cloned().unwrap_or_default();
+        assert_eq!(got, at_limit, "{n}: {result}");
     }
 }
 
@@ -349,6 +460,8 @@ async fn two_messages_at_once_end_as_one_after_the_other() {
             for m in case["before"].as_array().expect("before") {
                 send(&c, text(m, "message"), &m["send"]).await;
             }
+            // The message itself, not the look-up before a start.
+            cell(&h).aim(cell_path(text(&case["first"], "message")));
             let gate = held.then(|| cell(&h).hold_next_request());
             let first = async {
                 let m = &case["first"];
@@ -431,6 +544,7 @@ async fn two_people_at_once_get_the_answers_they_would_get_alone() {
             for m in case["before"].as_array().expect("before") {
                 one(m.clone()).await;
             }
+            cell(&h).aim(cell_path(text(&case["first"], "message")));
             let gate = held.then(|| cell(&h).hold_next_request());
             let meanwhile = case["meanwhile"].as_array().expect("meanwhile");
             let others = async {
@@ -635,7 +749,8 @@ async fn free_text_never_reaches_the_cell() {
     let r = send(&c, "start", &m).await;
     assert_eq!(r.body, json!({"code": "no_block_version"}));
     let hits = cell(&h).hits();
-    assert_eq!(hits.len(), 2 + tried + 2, "they were asked");
+    // Each of the three starts looks first whether the run is there.
+    assert_eq!(hits.len(), 2 + tried + 2 + 3, "they were asked");
     assert!(!format!("{hits:?}").contains("private words"));
 }
 
@@ -647,8 +762,12 @@ async fn the_cell_is_told_who_asks_and_whether_they_pay() {
     let c = h.client("tenant-1", "seat-p").await;
     open(&c).await;
     send(&lapsed(&c), "where", &json!({"run_id": RUN})).await;
-    let hits = cell(&h).hits();
+    let mut hits = cell(&h).hits();
+    // Before a start the tenant's own cell is asked whether it has the run.
+    let looked = hits.remove(0);
     let caller = |tier| json!({"tenant_id": "tenant-1", "seat_id": "seat-p", "seat_tier": tier, "pool": "desktop"});
+    assert!(looked.path.ends_with("/runs/where"), "{}", looked.path);
+    assert_eq!(looked.body, json!({"caller": caller("pro"), "run_id": RUN}));
     let mut want = start();
     want["caller"] = caller("pro");
     want["paid"] = json!(true);
@@ -697,13 +816,56 @@ async fn an_answer_that_is_not_clear_lets_the_app_ask_again() {
         (200, json!({})),
         (200, json!([])),
         (200, json!({"error": "unknown_run"})),
+        // A refusal is one object with one field, a text.
+        (404, json!({"error": "unknown_run", "run_id": RUN})),
+        (404, json!({"error": "unknown_run", "code": "unknown_run"})),
+        (404, json!({"error": ["unknown_run"]})),
+        (404, json!({"error": {"unknown_run": null}})),
+        (404, json!({"error": null})),
+        (404, json!(["unknown_run"])),
+        (404, json!([{"error": "unknown_run"}])),
+        (404, json!("unknown_run")),
+        // Only the plain 500 says that something can't be read.
+        (500, json!({"error": "instance_unavailable"})),
+        (500, json!({"error": "unknown_run"})),
+        (500, json!({"error": null})),
+        (500, json!({"code": "canary words"})),
+        (500, json!([])),
+        (500, json!(null)),
+        (500, json!("canary words")),
     ] {
         for (message, m) in &messages {
+            cell(&h).aim(cell_path(message));
             cell(&h).fail_next_with_body(status, body.clone());
             let r = send(&c, message, m).await;
             unclear(&format!("{message}, {status} {body}"), &r);
             assert!(!r.body.to_string().contains("canary"));
         }
+    }
+    for (message, m) in &messages {
+        cell(&h).aim(cell_path(message));
+        for (status, body) in [
+            (404, r#"{"error":"unknown_run","error":"unknown_run"}"#),
+            (404, r#"{"error":"not_found","error":"unknown_run"}"#),
+            (404, r#"{"error":"unknown_run"} {}"#),
+            (404, r#"{"error":"unknown_run""#),
+            (404, " "),
+            (500, "canary words"),
+            (500, "{} {}"),
+            (500, " "),
+        ] {
+            cell(&h).fail_next_with_text(status, body.into());
+            let r = send(&c, message, m).await;
+            unclear(&format!("{message}, {status} {body}"), &r);
+        }
+        // No body at all, or an empty object, however it is written.
+        for body in ["", "{}", " {\n} "] {
+            cell(&h).fail_next_with_text(500, body.into());
+            cannot_read(message, &send(&c, message, m).await);
+        }
+        cell(&h).fail_next_with_text(404, r#" { "error" : "unknown_run" } "#.into());
+        let r = send(&c, message, m).await;
+        right(message, &r, &json!({"status": 404, "code": "unknown_run"}));
     }
     // A code of another message.
     for (message, status, code) in [
@@ -712,10 +874,13 @@ async fn an_answer_that_is_not_clear_lets_the_app_ask_again() {
         ("where", 409, "other_computer"),
         ("end", 409, "not_built_yet"),
     ] {
+        cell(&h).aim(cell_path(message));
         cell(&h).fail_next_with_error(status, code);
         let m = &messages.iter().find(|m| m.0 == message).expect("message").1;
         unclear(&format!("{message}, {code}"), &send(&c, message, m).await);
     }
+
+    cell(&h).aim("");
 
     // Answers that look right and aren't.
     let good = send(&c, "where", &json!({"run_id": RUN})).await.body;
@@ -740,12 +905,74 @@ async fn an_answer_that_is_not_clear_lets_the_app_ask_again() {
         with("block", json!("another")),
         with("piece", json!(null)),
         with("version", json!("2.0")),
+        with("number", json!(2_147_483_648_i64)),
+        // No flow declares such a number.
+        with("state", json!({"file_tries": -1})),
+        with("state", json!({"file_tries": 2_147_483_648_i64})),
+        with("state", json!({"file_tries": 1.0})),
+        // `stopped` never ends a run as done, and what does is a result of
+        // the block, named once.
+        with("ends_as_done", json!(["filed", "stopped"])),
+        with("ends_as_done", json!(["another"])),
+        with("ends_as_done", json!(["filed", "filed"])),
+        with("at_limit", json!(["rounds", "rounds"])),
         json!({"run_id": RUN, "flow": "sample-flow", "version": "2.0.0", "number": 2, "state": {}}),
         json!({"run_id": RUN, "flow": "sample-flow", "version": "2.0.0", "number": 2, "state": {},
                "ended": "completed", "piece": 1}),
     ];
     for k in good.as_object().expect("object").keys() {
         wrong.push(without(k));
+    }
+    // The block has the fields every block has, each of its kind.
+    let block = |k: &str, v: Option<Value>| {
+        let mut d = good["definition"].clone();
+        let d = d.as_object_mut().expect("object");
+        match v {
+            Some(v) => d.insert(k.into(), v),
+            None => d.remove(k),
+        };
+        with("definition", json!(d))
+    };
+    wrong.push(with("definition", json!({"stage_id": good["block"]})));
+    for k in ["stage_id", "options", "routes", "state", "inside"] {
+        for v in [
+            None,
+            Some(json!(null)),
+            Some(json!(7)),
+            Some(json!("canary")),
+        ] {
+            wrong.push(block(k, v));
+        }
+    }
+    let routes = &good["definition"]["routes"];
+    for (k, v) in [
+        ("options", json!({})),
+        ("options", json!([])),
+        ("options", json!(["filed", "stopped", "stopped"])),
+        ("options", json!(["filed", "stopped", 7])),
+        ("options", json!(["filed", "Canary words"])),
+        ("routes", json!([])),
+        ("routes", json!({"filed": routes["filed"]})),
+        ("state", json!([])),
+        ("state", json!({"filed": 7})),
+        ("inside", json!([])),
+        ("inside", json!({})),
+        ("inside", json!({"stages": {}})),
+        ("inside", json!({"stages": []})),
+        ("inside", json!({"stages": ["x"]})),
+    ] {
+        wrong.push(block(k, Some(v)));
+    }
+    // What it can be.
+    for right in [
+        with("state", json!({"file_tries": 0})),
+        with("state", json!({"file_tries": i32::MAX})),
+        with("ends_as_done", json!([])),
+        block("title", Some(json!("Made up"))),
+    ] {
+        cell(&h).fail_next_with_body(200, right.clone());
+        let r = send(&c, "where", &json!({"run_id": RUN})).await;
+        assert_eq!((r.status, &r.body), (StatusCode::OK, &right));
     }
     for body in wrong {
         cell(&h).fail_next_with_body(200, body.clone());
@@ -760,6 +987,7 @@ async fn an_answer_that_is_not_clear_lets_the_app_ask_again() {
     );
     // Whatever was asked, another run is no answer to it.
     for (message, m) in &messages {
+        cell(&h).aim(cell_path(message));
         let mut other = match *message {
             "end" => json!({"ended": "cancelled"}),
             _ => good.clone(),
@@ -768,6 +996,7 @@ async fn an_answer_that_is_not_clear_lets_the_app_ask_again() {
         cell(&h).fail_next_with_body(200, other);
         unclear(message, &send(&c, message, m).await);
     }
+    cell(&h).aim("");
     // An end that says more or less than the two fields.
     for body in [
         json!({"run_id": RUN}),
@@ -790,14 +1019,12 @@ async fn an_answer_that_is_not_clear_lets_the_app_ask_again() {
     cell(&h).fail_next_with_body(200, good.clone());
     let report = shared("messages")["report"]["send"].clone();
     unclear("report", &send(&c, "report", &report).await);
+    cell(&h).aim(cell_path("start"));
     cell(&h).fail_next_with_body(200, with("flow", json!("other-flow")));
     unclear("start", &send(&c, "start", &start()).await);
     // Nobody who doesn't pay gets a block.
     for (message, m) in &messages[..2] {
-        // Such a start asks first whether the run is there.
-        if *message == "start" {
-            cell(&h).fail_next_with_text(200, good.to_string());
-        }
+        cell(&h).aim(cell_path(message));
         cell(&h).fail_next_with_body(200, good.clone());
         unclear(message, &send(&lapsed(&c), message, m).await);
     }
@@ -817,6 +1044,7 @@ async fn a_lost_answer_is_given_again_and_the_run_moves_once() {
     let h = harness();
     let c = h.client("tenant-1", "seat-p").await;
     for (message, m, number) in [("start", start(), 1), ("report", look(), 2)] {
+        cell(&h).aim(cell_path(message));
         cell(&h).lose_next_reply();
         unclear(message, &send(&c, message, &m).await);
         for _ in 0..2 {
@@ -824,6 +1052,7 @@ async fn a_lost_answer_is_given_again_and_the_run_moves_once() {
             right(message, &r, &json!({"status": 200, "number": number}));
         }
     }
+    cell(&h).aim(cell_path("end"));
     cell(&h).lose_next_reply();
     unclear("end", &send(&c, "end", &json!({"run_id": RUN})).await);
     let r = send(&c, "end", &json!({"run_id": RUN})).await;
@@ -982,6 +1211,235 @@ async fn an_id_that_something_names_is_not_free() {
     }
 }
 
+/// Another person's run, at every cell and with every message: it is
+/// unknown, it isn't in their list, and nothing of it changes. Also for the
+/// seat of the same name in another tenant.
+#[tokio::test]
+async fn another_persons_run_is_unknown_to_every_message_at_every_cell() {
+    let h = harness();
+    let c = h.client("tenant-1", "seat-p").await;
+    let second = h.pools.as_ref().expect("pools").another_desktop("a-second");
+    second.set_clock(h.clock());
+    second.knows_blocks(3);
+    let more = second.registration();
+    h.state.cells.seed_cell(&more).expect("cell");
+    let theirs = [RUN, "00000000-0000-4000-8000-000000000002"];
+    for (at, id) in [cell(&h), &second].into_iter().zip(theirs) {
+        let mut begun = start();
+        begun["run_id"] = json!(id);
+        begun["paid"] = json!(true);
+        at.blocks(|s| s.message("start", "tenant-1/seat-p", &begun));
+    }
+    let kept = || [cell(&h), &second].map(|x| x.blocks(|s| s.runs.clone()));
+    let before = kept();
+    let unknown = json!({"status": 404, "code": "unknown_run"});
+    for (tenant, seat) in [("tenant-1", "seat-q"), ("tenant-2", "seat-p")] {
+        let other = h.client(tenant, seat).await;
+        for who in [&other, &lapsed(&other)] {
+            for id in theirs {
+                for (message, mut m) in messages().into_iter().take(4) {
+                    m["run_id"] = json!(id);
+                    let r = send(who, message, &m).await;
+                    right(&format!("{tenant}/{seat}, {message}, {id}"), &r, &unknown);
+                }
+            }
+            let list = json!({"blocks_v1": true, "computer": COMPUTER});
+            assert_eq!(ids_of(&send(who, "active", &list).await), json!([]));
+        }
+    }
+    assert_eq!(kept(), before);
+    for id in theirs {
+        let r = send(&c, "end", &json!({"run_id": id})).await;
+        assert_eq!(r.body, json!({"run_id": id, "ended": "cancelled"}));
+    }
+}
+
+/// The other cells are asked with a start that is never paid for. Whether
+/// the flow is there, and what the message says, is looked at only after
+/// the subscription: a cell that speaks of that has not answered this.
+#[tokio::test]
+async fn the_question_before_a_start_takes_only_what_can_be_its_answer() {
+    let h = harness();
+    let c = h.client("tenant-1", "seat-p").await;
+    let second = h.pools.as_ref().expect("pools").another_desktop("a-second");
+    second.set_clock(h.clock());
+    second.knows_blocks(3);
+    let more = second.registration();
+    h.state.cells.seed_cell(&more).expect("cell");
+    // Which of the two the tenant starts on.
+    assert_eq!(send(&c, "start", &start()).await.status, StatusCode::OK);
+    let first = cell(&h);
+    let (own, other) = match first.blocks(|s| s.runs.len()) {
+        1 => (first, &second),
+        _ => (&second, first),
+    };
+    other.aim(cell_path("start"));
+    let paid = || {
+        let hits = own.hits_on("/internal/brain/v1/runs/start");
+        hits.iter().filter(|x| x.body["paid"] == true).count()
+    };
+    let not_paid = "ENTITLEMENT.TAMMA_AI_REQUIRED";
+    let mut n = 0;
+    let mut free = || {
+        n += 1;
+        let mut m = start();
+        m["run_id"] = json!(format!("40000000-0000-4000-8000-{n:012}"));
+        m
+    };
+    let begun = paid();
+    for (status, code) in [
+        (404, "no_block_version"),
+        (409, "withdrawn"),
+        (409, "other_way"),
+        (409, "other_form_version"),
+        (409, "not_built_yet"),
+        (409, "run_id_taken"),
+        (400, "unknown_field"),
+        (400, "invalid_state"),
+    ] {
+        for who in [&c, &lapsed(&c)] {
+            other.fail_next_with_error(status, code);
+            unclear(code, &send(who, "start", &free()).await);
+            // Nor is it an answer to a person who doesn't pay, about a run
+            // that is there.
+            own.aim(cell_path("start"));
+            own.fail_next_with_error(status, code);
+            unclear(code, &send(&lapsed(&c), "start", &start()).await);
+            own.aim("");
+        }
+    }
+    // Two codes, of which the last one would let the start go on.
+    let twice = format!(r#"{{"error":"unknown_run","error":"{not_paid}"}}"#);
+    other.fail_next_with_text(403, twice);
+    unclear("two codes", &send(&c, "start", &free()).await);
+    // What can come before the subscription is passed on.
+    for (status, code) in [(404, "unknown_run"), (409, "other_computer")] {
+        other.fail_next_with_error(status, code);
+        let r = send(&c, "start", &free()).await;
+        right(code, &r, &json!({"status": status, "code": code}));
+    }
+    other.fail_next_with(500);
+    cannot_read("damaged", &send(&c, "start", &free()).await);
+    assert_eq!(paid(), begun, "no start went out");
+    assert_eq!(own.blocks(|s| s.runs.len()), 1);
+    // Only this one lets it go on.
+    other.fail_next_with_error(403, not_paid);
+    let r = send(&c, "start", &free()).await;
+    right(not_paid, &r, &json!({"status": 200, "number": 1}));
+    assert_eq!(own.blocks(|s| s.runs.len()), 2);
+
+    // The same for a report of a person who doesn't pay.
+    own.aim(cell_path("report"));
+    other.aim("");
+    for (status, code) in [
+        (409, "not_this_step"),
+        (409, "already_answered"),
+        (400, "invalid_result"),
+        (400, "unknown_field"),
+        (400, "invalid_state"),
+        (409, "other_way"),
+        (409, "other_form_version"),
+        (409, "not_built_yet"),
+    ] {
+        own.fail_next_with_error(status, code);
+        unclear(code, &send(&lapsed(&c), "report", &look()).await);
+    }
+}
+
+/// An app repeats a start until it hears, for hours if need be. Only runs
+/// that began count against the limit on them.
+#[tokio::test]
+async fn repeated_and_refused_starts_count_for_nothing() {
+    let h = Harness::with(Options {
+        anomaly: AnomalyConfig {
+            max_run_starts: 2,
+            ..AnomalyConfig::default()
+        },
+        ..on()
+    });
+    cell(&h).knows_blocks(3);
+    let q = h.client("tenant-1", "seat-q").await;
+    let theirs = "00000000-0000-4000-8000-000000000009";
+    let with_id = |id: &str| {
+        let mut m = start();
+        m["run_id"] = json!(id);
+        m
+    };
+    send(&q, "start", &with_id(theirs)).await;
+    let c = h.client("tenant-1", "seat-p").await;
+    // The run began, and every answer gets lost.
+    cell(&h).aim(cell_path("start"));
+    for _ in 0..10 {
+        cell(&h).lose_next_reply();
+        unclear("lost", &send(&c, "start", &start()).await);
+    }
+    assert_eq!(cell(&h).blocks(|s| s.runs.len()), 2);
+    for _ in 0..10 {
+        let r = send(&c, "start", &start()).await;
+        right("repeated", &r, &json!({"status": 200, "number": 1}));
+    }
+    // Refused, for one reason or another.
+    let mut elsewhere = start();
+    elsewhere["computer"] = json!(theirs);
+    let mut unknown = with_id("00000000-0000-4000-8000-000000000002");
+    unknown["flow"] = json!("no-such-flow");
+    for (m, status, code) in [
+        (elsewhere, 409, "other_computer"),
+        (unknown, 404, "no_block_version"),
+        (with_id(theirs), 404, "unknown_run"),
+    ] {
+        for _ in 0..5 {
+            let r = send(&c, "start", &m).await;
+            right(code, &r, &json!({"status": status, "code": code}));
+        }
+    }
+    // Runs that begin do count. The one too many is there, so its answer is
+    // too; what comes after it has to wait.
+    for n in 3..6 {
+        let id = format!("00000000-0000-4000-8000-00000000000{n}");
+        let r = send(&c, "start", &with_id(&id)).await;
+        right("begun", &r, &json!({"status": 200, "number": 1}));
+        if h.state.anomaly.check("tenant-1/seat-p", h.now()).is_err() {
+            break;
+        }
+    }
+    // Theirs, the first one, whose answer was lost, and three more.
+    assert_eq!(cell(&h).blocks(|s| s.runs.len()), 5);
+    let r = send(&c, "where", &json!({"run_id": RUN})).await;
+    assert_eq!(r.status, StatusCode::TOO_MANY_REQUESTS, "{}", r.body);
+    assert!(r.headers.contains_key("retry-after"));
+}
+
+/// A cancelled run is over, whatever is damaged later, and stays what it is:
+/// nothing is worked out from something damaged.
+#[tokio::test]
+async fn a_cancelled_run_is_over_and_a_damaged_one_stays_damaged() {
+    let h = harness();
+    let c = h.client("tenant-1", "seat-p").await;
+    open(&c).await;
+    let list = json!({"blocks_v1": true, "computer": COMPUTER});
+    let end = json!({"run_id": RUN});
+    let version = ("sample-flow".to_string(), "2.0.0".to_string());
+    send(&c, "end", &end).await;
+    // Its flow: the end can still be shown.
+    cell(&h).blocks(|s| s.spoiled.insert(version));
+    assert_eq!(ids_of(&send(&c, "active", &list).await), json!([]));
+    // The run itself: nobody can tell, until it is ended once more.
+    let listed = |r: Resp| r.body["blocks_v1_runs"].clone();
+    for (damage, open) in [(false, json!([])), (true, json!([{"run_id": RUN}]))] {
+        if damage {
+            cell(&h).blocks(|s| s.damaged.insert(RUN.into()));
+        }
+        assert_eq!(listed(send(&c, "active", &list).await), open);
+        for (message, m) in messages().into_iter().take(3) {
+            cannot_read(message, &send(&c, message, &m).await);
+        }
+        let r = send(&c, "end", &end).await;
+        assert_eq!(r.body, json!({"run_id": RUN, "ended": "cancelled"}));
+        assert_eq!(listed(send(&c, "active", &list).await), json!([]));
+    }
+}
+
 /// Any version of the flow is damaged: a new start is refused plainly and
 /// begins nothing, also not with another version that is whole. Open runs on
 /// the others and other flows aren't touched by it, and to withdraw the
@@ -1001,7 +1459,7 @@ async fn a_damaged_newest_version_refuses_a_new_start_plainly() {
     for _ in 0..2 {
         let asked = cell(&h).hit_count();
         cannot_read("start", &send(&c, "start", &m).await);
-        assert_eq!(cell(&h).hit_count(), asked + 1, "asked once");
+        assert_eq!(cell(&h).hit_count(), asked + 2, "`where`, then `start`");
     }
     assert_eq!(cell(&h).blocks(|s| s.runs.len()), 1);
     let r = send(&c, "where", &json!({"run_id": RUN})).await;
@@ -1574,12 +2032,30 @@ async fn a_list_of_flows_with_a_fault_in_the_new_fields_fails_as_a_whole() {
         a["withdrawn_versions"] = gone;
         a
     };
-    cell(&h).catalog_reply(Some((200, answer(json!([entry]), gone.clone()))));
-    let r = c.catalog_with(&NEW_APP).await;
-    assert_eq!(
-        (r.status, &r.body["withdrawn_versions"]),
-        (StatusCode::OK, &gone)
-    );
+    let versions = |all: &[(&str, bool)]| -> Value {
+        let one = |(version, available): &(&str, bool)| {
+            let mut e = entry.clone();
+            (e["version"], e["available"]) = (json!(version), json!(available));
+            e
+        };
+        all.iter().map(one).collect()
+    };
+    for right in [
+        json!([]),
+        json!([entry]),
+        with("available", json!(false)),
+        with("roles", json!(["developer"])),
+        versions(&[("10.0.0", true), ("9.0.0", false)]),
+        versions(&[("9.0.0", false), ("10.0.0", false)]),
+    ] {
+        cell(&h).catalog_reply(Some((200, answer(right.clone(), gone.clone()))));
+        let r = c.catalog_with(&NEW_APP).await;
+        assert_eq!(
+            (r.status, &r.body["withdrawn_versions"]),
+            (StatusCode::OK, &gone),
+            "{right}"
+        );
+    }
     for (flows, gone) in [
         (with("flow", json!("Private words")), gone.clone()),
         (with("version", json!("2.0")), gone.clone()),
@@ -1597,6 +2073,31 @@ async fn a_list_of_flows_with_a_fault_in_the_new_fields_fails_as_a_whole() {
             json!([{"flow": "sample-flow", "version": "new"}]),
         ),
         (json!([entry]), json!(null)),
+        (json!(null), gone.clone()),
+        (json!(null), json!(null)),
+        // Withdrawn twice.
+        (json!([entry]), json!([gone[0], gone[0]])),
+        // An entry is an object, never its values in their order.
+        (
+            json!([["sample-flow", "2.0.0", "4.0", 1, "Sample", false, [], true]]),
+            gone.clone(),
+        ),
+        (json!([entry]), json!([["sample-flow", "1.0.0"]])),
+        (with("roles", json!([{"developer": null}])), gone.clone()),
+        // A start takes only the newest, and 10 is more than 9.
+        (versions(&[("9.0.0", true), ("10.0.0", true)]), gone.clone()),
+        (
+            versions(&[("9.0.0", true), ("10.0.0", false)]),
+            gone.clone(),
+        ),
+        (
+            versions(&[("10.0.0", false), ("9.0.0", true)]),
+            gone.clone(),
+        ),
+        (
+            versions(&[("2.0.9", true), ("2.0.10", false)]),
+            gone.clone(),
+        ),
         // Offered and withdrawn.
         (
             json!([entry]),
@@ -1616,10 +2117,24 @@ async fn a_list_of_flows_with_a_fault_in_the_new_fields_fails_as_a_whole() {
     assert_eq!(c.catalog().await.status, StatusCode::BAD_GATEWAY);
     cell(&h).catalog_reply(Some((503, json!({}))));
     unclear("no answer", &c.catalog_with(&NEW_APP).await);
-    // A cell that doesn't know the form: the list of today.
-    cell(&h).catalog_reply(Some((200, cell_catalog())));
-    let (new, old) = (c.catalog_with(&NEW_APP).await, c.catalog().await);
-    assert_eq!(new.raw, old.raw);
+    // One of the two fields is missing.
+    for k in ["blocks_v1_workflows", "withdrawn_versions"] {
+        let mut a = answer(json!([entry]), gone.clone());
+        a.as_object_mut().expect("object").remove(k);
+        cell(&h).catalog_reply(Some((200, a)));
+        cannot_read(k, &c.catalog_with(&NEW_APP).await);
+        assert_eq!(c.catalog().await.status, StatusCode::OK);
+    }
+    // A cell that doesn't know the form, or has no list of flows, can't say
+    // what an app has to know of it. It is never told a list of today, or
+    // that there is nothing. An older app is, as before.
+    for (reply, today) in [(Some((200, cell_catalog())), 2), (None, 0)] {
+        cell(&h).catalog_reply(reply);
+        unclear("a cell from before", &c.catalog_with(&NEW_APP).await);
+        let old = c.catalog().await;
+        let flows = old.body["workflows"].as_array().map(Vec::len);
+        assert_eq!((old.status, flows), (StatusCode::OK, Some(today)));
+    }
 }
 
 #[tokio::test]
@@ -1822,6 +2337,32 @@ async fn an_open_run_the_gateway_cannot_read_is_named_or_the_list_fails() {
         cell(&h).fail_next_with_body(200, answer(runs.clone(), more.clone()));
         let r = c.post_with_headers(active, send.clone(), &NEW_APP).await;
         cannot_read(&format!("{runs} {more}"), &r);
+    }
+    // An answer is an object. A list of its values isn't one, also where the
+    // new runs are all that is asked for: after the subscription has ended,
+    // and by an app that is too old.
+    let old = Harness::with(Options {
+        min_desktop_version: Some(PlainVersion::new(0, 1, 87)),
+        ..on()
+    });
+    let o = old.client("tenant-1", "seat-p").await;
+    let agent = [("user-agent", "tamma-desktop/0.1.86"), NEW_APP[0]];
+    for body in [
+        json!([[], false]),
+        json!([[whole], false]),
+        json!([]),
+        json!(null),
+        json!({"blocks_v1_runs": []}),
+    ] {
+        for (h, who, headers) in [
+            (&h, &c, &NEW_APP[..]),
+            (&h, &lapsed(&c), &NEW_APP[..]),
+            (&old, &o, &agent[..]),
+        ] {
+            cell(h).fail_next_with_body(200, body.clone());
+            let r = who.post_with_headers(active, send.clone(), headers).await;
+            cannot_read(&body.to_string(), &r);
+        }
     }
     // A cell that doesn't know the form can't say that there are none.
     let h = Harness::with(on());

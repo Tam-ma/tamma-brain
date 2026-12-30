@@ -218,6 +218,7 @@ struct Inner {
     catalog_text: Mutex<Option<(u16, String)>>,
     /// The next request is done, and its answer lost on the way back.
     lose_reply: std::sync::atomic::AtomicBool,
+    aim: Mutex<&'static str>,
     /// Every start as it came, before the typed decode.
     start_bodies: Mutex<Vec<Value>>,
     /// Per tenant, before `catalog_reply`.
@@ -345,6 +346,7 @@ impl MockCell {
             catalog_by_tenant: Mutex::new(HashMap::new()),
             blocks: Mutex::new(None),
             lose_reply: std::sync::atomic::AtomicBool::new(false),
+            aim: Mutex::new(""),
         });
         let app = Router::new()
             .route(PATH_START, post(start))
@@ -673,6 +675,12 @@ impl MockCell {
         *self.inner.shared.lock().expect("lock") = Some(other.inner.clone());
     }
 
+    /// From now on a failure, a lost or a held reply waits for a request whose
+    /// path ends with this; the others pass it by.
+    pub fn aim(&self, path: &'static str) {
+        *self.inner.aim.lock().expect("lock") = path;
+    }
+
     /// The next request is done in the cell, and its answer gets lost.
     pub fn lose_next_reply(&self) {
         self.inner.lose_reply.store(true, Ordering::Relaxed);
@@ -814,9 +822,13 @@ async fn verify(State(inner): State<Arc<Inner>>, req: Request, next: Next) -> Re
         inner.start_bodies.lock().expect("lock").push(raw);
     }
     parts.extensions.insert(VerifiedTenant(tenant));
+    let aimed = parts.uri.path().ends_with(*inner.aim.lock().expect("lock"));
     let resp = next
         .run(Request::from_parts(parts, Body::from(bytes)))
         .await;
+    if !aimed {
+        return resp;
+    }
     let gate = inner.request_gate.lock().expect("lock").take();
     if let Some(gate) = gate {
         gate.held.notify_one();
@@ -840,6 +852,9 @@ fn record<T: serde::Serialize>(
         tenant_id: tenant.into(),
         body: serde_json::to_value(req).unwrap_or(Value::Null),
     });
+    if !path.ends_with(*inner.aim.lock().expect("lock")) {
+        return None;
+    }
     if let Some((code, text)) = inner.fail_text.lock().expect("lock").take() {
         return Some(
             (
