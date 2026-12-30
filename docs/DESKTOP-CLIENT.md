@@ -308,8 +308,9 @@ Tamma Desktop only.
   `{run_id, flow, version, block, on_this_computer}`, or `{run_id}` alone for one that can't be
   read whole. `more` stands for both lists. After the subscription has ended, and for a client
   below the minimum version, the request is answered too, but without `runs`: that says nothing
-  about them. Never take it for an empty list. Without the name in the header the two fields
-  aren't looked at, and the answer is the one of today.
+  about them. Never take it for an empty list. A server that can't say yet which of these runs
+  are open answers `503`. Without the name in the header the two fields aren't looked at, and the
+  answer is the one of today.
 
 ## Pause and resume (protocol v2)
 

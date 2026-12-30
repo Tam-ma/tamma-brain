@@ -934,11 +934,12 @@ fn cannot_read() -> Response {
 }
 
 /// A list with the fields of the form that failed: `500` if a cell gave one
-/// that can't be read, never a shorter or an empty one. No answer stays
-/// `503`.
+/// that can't be read, never a shorter or an empty one. No answer, or a cell
+/// that doesn't know the list, is `503`.
 pub(crate) fn list_failed(e: CoreError) -> Result<Response, ApiError> {
     match e {
         CoreError::CellUpstream(_) => Ok(cannot_read()),
+        CoreError::NotFound(_) | CoreError::UnknownInstance => Err(unavailable().into()),
         e => Err(e.into()),
     }
 }
@@ -1169,7 +1170,8 @@ pub(crate) struct OpenRuns {
 impl OpenRuns {
     /// From a cell's answer, or an error if a run could be missing. One that
     /// can't be read whole keeps its place, with its id alone: the app takes
-    /// a run that isn't in the list for one that is over.
+    /// a run that isn't in the list for one that is over. Neither field there:
+    /// a cell from before them, which can't say.
     pub(crate) fn read(body: &[u8]) -> CoreResult<Self> {
         #[derive(Deserialize)]
         struct Wire {
@@ -1179,6 +1181,9 @@ impl OpenRuns {
         let wrong = || upstream("cell did not list the runs of blocks.v1");
         // From an object: a struct is also read from a list of its values.
         let all: Object = serde_json::from_slice(body).map_err(|_| wrong())?;
+        if !all.contains_key("blocks_v1_runs") && !all.contains_key("blocks_v1_more") {
+            return Err(unavailable());
+        }
         let wire: Wire = serde_json::from_value(Value::Object(all)).map_err(|_| wrong())?;
         let runs = wire.blocks_v1_runs.into_iter().map(|v| {
             let id = v.get("run_id").and_then(Value::as_str);

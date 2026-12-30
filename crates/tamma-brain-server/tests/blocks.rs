@@ -2364,11 +2364,38 @@ async fn an_open_run_the_gateway_cannot_read_is_named_or_the_list_fails() {
             cannot_read(&body.to_string(), &r);
         }
     }
-    // A cell that doesn't know the form can't say that there are none.
+    // A cell from before the form, or without the list, can't say that there
+    // are none, whoever asks. An older app is answered as before.
     let h = Harness::with(on());
     let c = h.client("tenant-1", "seat-p").await;
+    let today = json!({"protocol_version": "v2", "runs": [{"x": 1}], "more": false});
+    for (h, who, headers) in [
+        (&h, &c, &NEW_APP[..]),
+        (&h, &lapsed(&c), &NEW_APP[..]),
+        (&old, &o, &agent[..]),
+    ] {
+        let ask = || who.post_with_headers(active, send.clone(), headers);
+        unclear("a cell from before the form", &ask().await);
+        cell(h).fail_next_with_body(200, today.clone());
+        unclear("only today's fields", &ask().await);
+        cell(h).fail_next_with(404);
+        unclear("no such path", &ask().await);
+        cell(h).fail_next_with_error(404, "unknown_instance");
+        unclear("404 with a code", &ask().await);
+        // What a cell can't read stays the plain 500.
+        cell(h).fail_next_with(500);
+        cannot_read("a fault", &ask().await);
+    }
+    let r = c.post(active, json!({})).await;
+    assert_eq!((r.status, &r.body["runs"]), (StatusCode::OK, &json!([])));
+    // One of two cells knows the form: the other one may have runs too.
+    let second = h.pools.as_ref().expect("pools").another_desktop("a-second");
+    second.set_clock(h.clock());
+    second.knows_blocks(3);
+    let more = second.registration();
+    h.state.cells.seed_cell(&more).expect("cell");
     let r = c.post_with_headers(active, send, &NEW_APP).await;
-    cannot_read("a cell from before the form", &r);
+    unclear("one of two", &r);
 }
 
 /// A person who doesn't pay any more still finds the runs that `where` and
