@@ -55,13 +55,13 @@ use tamma_brain_protocol::{
     admin::{CellInfo, CellStatus},
     internal::InternalCaller,
     json_keys::MAX_JSON_DEPTH,
-    limits::{MAX_ACTIVE_RUNS, MAX_PLAIN_RUN_MESSAGE_BYTES, MAX_RUN_ANSWER_BYTES},
+    limits::{MAX_ACTIVE_RUNS, MAX_PLAIN_RUN_MESSAGE_BYTES, MAX_RUN_ANSWER_BYTES, MAX_TITLE_CHARS},
     refuse_duplicate_keys, CellPool, ErrorCode, Role, WorkflowCatalogEntry,
     WorkflowCatalogResponse, WorkflowTier, CLIENT_CAPABILITIES_HEADER, WORKFLOW_UNAVAILABLE_REASON,
 };
 
 use crate::{
-    backend::{listed_text_ok, unavailable, upstream, ElsaCellBackend},
+    backend::{roles_ok, unavailable, upstream, ElsaCellBackend},
     client_version::{self, PlainVersion},
     error::ApiError,
     extract::{is_json, RunAuthed},
@@ -1464,19 +1464,44 @@ fn wrong() -> CoreError {
     upstream("cell returned an invalid workflow catalog")
 }
 
+/// The title a list shows for a flow. A longer one is cut, with "…" at the
+/// end, and each control character is a space; if nothing to read is left, it
+/// is the flow's name. No title hides the list.
+fn shown_title(flow: &str, title: &str) -> String {
+    let long = title.chars().nth(MAX_TITLE_CHARS).is_some();
+    let most = MAX_TITLE_CHARS - usize::from(long);
+    let plain = |c: char| if c.is_control() { ' ' } else { c };
+    let mut shown: String = title.chars().take(most).map(plain).collect();
+    if shown.trim().is_empty() {
+        shown = flow.into();
+    } else if long {
+        shown.push('…');
+    }
+    if shown != title {
+        tracing::warn!(
+            flow,
+            fault = "title",
+            "a listed flow is shown with another title"
+        );
+    }
+    shown
+}
+
 impl NewVersions {
     /// Both lists right, each version named once and not in both, and of a
     /// flow at most the newest one listed available: a start takes no other.
     /// None is if anything of the flow is damaged or it is switched off.
     /// With one fault the whole answer fails: an app must not take a version
-    /// for one that is not withdrawn.
+    /// for one that is not withdrawn. Only a title is put right instead:
+    /// [`shown_title`].
     /// Neither there: a cell from before them, which can't say.
     pub(crate) fn read(flows: Option<Value>, gone: Option<Value>) -> CoreResult<Self> {
         if flows.is_none() && gone.is_none() {
             return Err(unavailable());
         }
         let lists = || Some((objects(flows?)?, objects(gone?)?));
-        let (flows, withdrawn): (Vec<NewVersion>, Vec<Withdrawn>) = lists().ok_or_else(wrong)?;
+        let (mut flows, withdrawn): (Vec<NewVersion>, Vec<Withdrawn>) =
+            lists().ok_or_else(wrong)?;
         let mut seen = BTreeSet::new();
         let mut newest: BTreeMap<&str, (PlainVersion, bool)> = BTreeMap::new();
         for w in &withdrawn {
@@ -1490,7 +1515,7 @@ impl NewVersions {
                 && seen.insert((&f.flow, &f.version))
                 && is_form_version(&f.form_version)
                 && f.piece > 0
-                && listed_text_ok(&f.title, &f.roles);
+                && roles_ok(&f.roles);
             if !ok {
                 return Err(wrong());
             }
@@ -1502,6 +1527,9 @@ impl NewVersions {
         let available = flows.iter().filter(|f| f.available).count();
         if available != newest.values().filter(|n| n.1).count() {
             return Err(wrong());
+        }
+        for f in &mut flows {
+            f.title = shown_title(&f.flow, &f.title);
         }
         Ok(Self { flows, withdrawn })
     }

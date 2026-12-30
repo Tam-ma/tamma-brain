@@ -22,7 +22,7 @@ use tamma_brain_core::limits::{AnomalyConfig, RateConfig};
 use tamma_brain_protocol::{
     internal::PATH_ACTIVE,
     limits::{
-        MAX_BODY_BYTES, MAX_CELL_RUN_MESSAGE_BYTES, MAX_FLOW_FILE_BYTES,
+        MAX_BODY_BYTES, MAX_CELL_RUN_MESSAGE_BYTES, MAX_FLOW_FILE_BYTES, MAX_FLOW_LIST_BYTES,
         MAX_PLAIN_RUN_MESSAGE_BYTES, MAX_RUN_ANSWER_BYTES, MAX_RUN_MESSAGE_BYTES,
     },
     CellPool, SeatTier, CLIENT_CAPABILITIES_HEADER, DPOP_HEADER, GATEWAY_CAPABILITIES_HEADER,
@@ -4036,7 +4036,8 @@ async fn a_list_of_flows_with_a_fault_in_the_new_fields_fails_as_a_whole() {
         (with("form_version", json!("private words")), gone.clone()),
         (with("piece", json!("1")), gone.clone()),
         (with("piece", json!(0)), gone.clone()),
-        (with("title", json!("")), gone.clone()),
+        (with("title", json!(null)), gone.clone()),
+        (with("title", json!(1)), gone.clone()),
         (with("more", json!(1)), gone.clone()),
         (json!([entry, entry]), gone.clone()),
         (json!({}), gone.clone()),
@@ -4057,6 +4058,10 @@ async fn a_list_of_flows_with_a_fault_in_the_new_fields_fails_as_a_whole() {
         ),
         (json!([entry]), json!([["sample-flow", "1.0.0"]])),
         (with("roles", json!([{"developer": null}])), gone.clone()),
+        (
+            with("roles", json!(["developer", "developer"])),
+            gone.clone(),
+        ),
         // A start takes only the newest, and 10 is more than 9.
         (versions(&[("9.0.0", true), ("10.0.0", true)]), gone.clone()),
         (
@@ -4107,6 +4112,131 @@ async fn a_list_of_flows_with_a_fault_in_the_new_fields_fails_as_a_whole() {
         let old = c.catalog().await;
         let flows = old.body["workflows"].as_array().map(Vec::len);
         assert_eq!((old.status, flows), (StatusCode::OK, Some(today)));
+    }
+}
+
+/// A flow with a title that can't be shown as it is, between two others:
+/// all three are listed.
+#[tokio::test]
+async fn no_title_hides_the_list_of_flows() {
+    let h = Harness::with(on());
+    let c = h.client("tenant-1", "seat-p").await;
+    let entry = |flow: &str, title: &str| {
+        json!({"flow": flow, "version": "2.0.0", "form_version": "4.0", "piece": 1,
+               "title": title, "delivers_changes": false, "roles": [], "available": true})
+    };
+    let list = |title: &str| {
+        let mut a = cell_catalog();
+        let full = "é".repeat(256);
+        a["blocks_v1_workflows"] = json!([
+            entry("flow-a", " Good\u{a0}one "),
+            entry("flow-b", title),
+            entry("flow-c", &full)
+        ]);
+        a["withdrawn_versions"] = json!([]);
+        a
+    };
+    let cut = |c: &str| format!("{}…", c.repeat(255));
+    let same = |s: &str| (s.to_string(), s.to_string());
+    let cases = [
+        same("Sample"),
+        same(&"a".repeat(256)),
+        ("a".repeat(257), cut("a")),
+        ("a".repeat(5_000), cut("a")),
+        // Two, three and four bytes each.
+        same(&"é".repeat(256)),
+        ("é".repeat(257), cut("é")),
+        ("語".repeat(257), cut("語")),
+        same(&"🚀".repeat(256)),
+        ("🚀".repeat(5_000), cut("🚀")),
+        (
+            format!("{}é🚀語", "a".repeat(254)),
+            format!("{}é…", "a".repeat(254)),
+        ),
+        // Exactly so many, one of which is no longer there as it was.
+        (
+            format!("{}\n", "a".repeat(255)),
+            format!("{} ", "a".repeat(255)),
+        ),
+        (
+            "One\ttwo\r\nthree\u{0}\u{7f}\u{85}".into(),
+            "One two  three   ".into(),
+        ),
+        ("\u{1}\n".into(), "flow-b".into()),
+        ("\n".repeat(5_000), "flow-b".into()),
+        (String::new(), "flow-b".into()),
+        (" \u{3000}".into(), "flow-b".into()),
+        // Nothing to read in the part that is shown.
+        (format!("{}Sample", " ".repeat(300)), "flow-b".into()),
+    ];
+    for (title, shown) in cases {
+        let name = format!(
+            "{:?}, {}",
+            title.chars().take(20).collect::<String>(),
+            title.len()
+        );
+        cell(&h).catalog_reply(Some((200, list(&title))));
+        let r = c.catalog_with(&NEW_APP).await;
+        assert_eq!(r.status, StatusCode::OK, "{name}: {}", r.body);
+        assert!(shown.chars().count() <= 256);
+        let flows = r.body["workflows"].as_array().expect("flows");
+        let titles: Vec<_> = flows
+            .iter()
+            .filter(|w| w.get("flow").is_some())
+            .map(|w| {
+                (
+                    w["flow"].as_str().expect("flow"),
+                    w["title"].as_str().expect("title"),
+                )
+            })
+            .collect();
+        let full = "é".repeat(256);
+        let want = [
+            ("flow-a", " Good\u{a0}one "),
+            ("flow-b", &shown),
+            ("flow-c", &full),
+        ];
+        assert_eq!(titles, want, "{name}");
+    }
+}
+
+/// The list is read before a title is cut. Two of the longest a flow file can
+/// hold fit, each character written as six. Today's list has today's limit.
+#[tokio::test]
+async fn the_longest_titles_fit_into_the_list_of_flows() {
+    let h = Harness::with(on());
+    let c = h.client("tenant-1", "seat-p").await;
+    let mut a = cell_catalog();
+    let entry = |flow: &str| {
+        json!({"flow": flow, "version": "2.0.0", "form_version": "4.0", "piece": 1,
+               "title": "HERE", "delivers_changes": false, "roles": [], "available": true})
+    };
+    a["blocks_v1_workflows"] = json!([entry("flow-a"), entry("flow-b")]);
+    a["withdrawn_versions"] = json!([]);
+    let list = a
+        .to_string()
+        .replace("HERE", &"\\u003c".repeat(MAX_FLOW_FILE_BYTES));
+    let fill = |n: usize| format!("{list}{}", " ".repeat(n - list.len()));
+    let shown = format!("{}…", "<".repeat(255));
+    for (body, clear) in [
+        (list.clone(), true),
+        (fill(MAX_FLOW_LIST_BYTES), true),
+        (fill(MAX_FLOW_LIST_BYTES + 1), false),
+    ] {
+        cell(&h).catalog_reply_text(Some((200, body)));
+        let r = c.catalog_with(&NEW_APP).await;
+        if !clear {
+            unclear("too big", &r);
+            continue;
+        }
+        assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+        let flows = r.body["workflows"].as_array().expect("flows");
+        let cut = flows
+            .iter()
+            .filter(|w| w["title"] == shown.as_str())
+            .count();
+        assert_eq!((flows.len(), cut), (4, 2));
+        assert_eq!(c.catalog().await.status, StatusCode::BAD_GATEWAY);
     }
 }
 

@@ -123,6 +123,23 @@ fn no_word_of_a_client_reaches_a_log_an_event_or_a_refusal() {
                 assert!(!r.status.is_success());
             }
         }
+        // A title that isn't shown as it is: the log names only its flow.
+        let long = MARKS[0].repeat(300);
+        let flow = |name: &str, title: &str| {
+            json!({"flow": name, "version": "1.0.0", "form_version": "4.0", "piece": 1,
+                   "title": title, "delivers_changes": false, "roles": [], "available": true})
+        };
+        let listed = json!([
+            flow("flow-good", "Sample"),
+            flow("flow-long", &long),
+            flow("flow-odd", "Canary\nCxq")
+        ]);
+        let list = json!({"pack_version": "tamma-elsa@1.0.0", "workflows": [],
+                          "withdrawn_versions": [], "blocks_v1_workflows": listed});
+        cell.catalog_reply_text(Some((200, list.to_string())));
+        let r = c.catalog_with(&knows).await;
+        assert_eq!(r.status, 200, "{}", r.body);
+        assert_eq!(r.body["workflows"][2]["title"], "Canary Cxq");
         // The auditor writes behind.
         tokio::time::sleep(std::time::Duration::from_millis(600)).await;
         let events = format!("{:?}", h.audit.events()).to_lowercase();
@@ -132,6 +149,11 @@ fn no_word_of_a_client_reaches_a_log_an_event_or_a_refusal() {
     // Something was logged of it: the run, its block, number and result.
     assert!(log.contains(r#""block":"file_issue""#), "{log:.2000}");
     assert!(log.contains(r#""result":"ready""#));
+    for flow in ["flow-long", "flow-odd"] {
+        let named = format!(r#""flow":"{flow}","fault":"title""#);
+        assert_eq!(log.matches(&named).count(), 1, "{named}");
+    }
+    assert!(!log.contains("flow-good"), "nothing is wrong with it");
     let low = log.to_lowercase();
     assert!(!low.contains("canary"));
     for never in ["tracker", "there", "file_and_link", "7654321"] {

@@ -202,6 +202,10 @@ pub mod limits {
     /// state, the ends, the counters, the parts of the app). 24,004,096 bytes.
     pub const MAX_RUN_ANSWER_BYTES: usize =
         2 * MAX_FLOW_FILE_BYTES * FLOW_ESCAPE + RUN_MESSAGE_FRAME;
+    /// Biggest list of flows of a cell for an app that asks for `blocks.v1`
+    /// too: today's limit, and room for the two longest titles a flow file
+    /// can hold, before they are cut. 28,198,400 bytes.
+    pub const MAX_FLOW_LIST_BYTES: usize = super::MAX_CATALOG_RESPONSE_BYTES + MAX_RUN_ANSWER_BYTES;
     pub const MAX_CHILD_SUMMARIES: usize = 8;
     pub const MAX_EXACT_CALLS: usize = 16;
     /// Upper bound of an explicit `ExactCall::ProviderTurn::max_turns`; the lower bound is 1.

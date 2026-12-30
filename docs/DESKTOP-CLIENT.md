@@ -312,11 +312,13 @@ Tamma Desktop only.
   `/v1/workflows/catalog` has an entry of its own for every version in this form that isn't
   withdrawn, beside the entry the flow has today, so an `id` can be there more than once. Such
   an entry also has `flow`, `version`, `form_version` and `piece`, and no `workflow_version`.
-  `available` is true only for the version that a start takes. For about 5 minutes after a flow
-  gets its first version in this form that is false, and a new `start` of it gets `503`: send it
-  again as always. `withdrawn_versions` lists every withdrawn version. Without the name in the
-  header the list is as before. With it, a list that can't say this is an error (`500` with
-  `{}`, or `503`), never the list of before.
+  `available` is true only for the version that a start takes. For about 5 minutes after a
+  flow gets its first version in this form that is false, and a new `start` of it gets `503`:
+  send it again as always. `withdrawn_versions` lists every withdrawn version. A title of such
+  an entry has at most 256 characters: a longer one is cut and ends with `…`, a control
+  character in it is a space, and if nothing to read is left it is the flow's name. Without
+  the name in the header the list is as before. With it, a list that can't say this is an
+  error (`500` with `{}`, or `503`), never the list of before.
 - **The open runs.** `/v1/workflows/active` with `blocks_v1` in the same header and
   `{"blocks_v1": true, "computer": "…"}`, both or neither, adds `blocks_v1_runs`:
   `{run_id, flow, version, block, on_this_computer}`, or `{run_id}` alone for one that can't be

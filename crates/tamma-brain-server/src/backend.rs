@@ -2383,11 +2383,6 @@ struct CellCatalogWire {
     withdrawn_versions: Option<serde_json::Value>,
 }
 
-/// Whether a listed flow's title and roles are in bounds.
-pub(crate) fn listed_text_ok(title: &str, roles: &[tamma_brain_protocol::Role]) -> bool {
-    title_ok(title) && roles_ok(roles)
-}
-
 fn title_ok(title: &str) -> bool {
     !title.trim().is_empty()
         && title.chars().count() <= L::MAX_TITLE_CHARS
@@ -2395,7 +2390,7 @@ fn title_ok(title: &str) -> bool {
 }
 
 /// Each role once.
-fn roles_ok(roles: &[tamma_brain_protocol::Role]) -> bool {
+pub(crate) fn roles_ok(roles: &[tamma_brain_protocol::Role]) -> bool {
     !roles
         .iter()
         .enumerate()
@@ -2679,8 +2674,12 @@ impl ElsaCellBackend {
             .await
             .map_err(no_answer)?;
         let status = resp.status().as_u16();
+        let most = match path {
+            PATH_WORKFLOW_CATALOG => L::MAX_FLOW_LIST_BYTES,
+            _ => self.max_body(path),
+        };
         let buf = self
-            .read_body_max(resp, self.max_body(path))
+            .read_body_max(resp, most)
             .await
             .inspect_err(|e| log_unread_body(cell, path, status, e))
             .map_err(no_answer)?;
