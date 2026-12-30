@@ -1367,6 +1367,25 @@ reset_stub; sim 0 9 60 "${all_four[@]}"
 reset_stub; sim 1 9 150 "${all_four[@]}"
 grep -q 'The time of the rollout was over before saas-cell-1 could be checked after its start; it is not known' <<<"$OUT" || fail "too slow for four cells: not said: $OUT"
 [ "$(grep -c '^up ' "$stub/events")" = 3 ] || fail "too slow for four cells: wrong starts: $(cat "$stub/events")"
+# A deploy that ends there leaves one cell unknown and the last one as it was. The next one brings all four to the same
+# version by itself, whatever became of the unknown one, and starts none anew that has it already.
+for found in "running healthy" "running unhealthy" "exited none"; do
+  reset_stub
+  for cell in desktop-cell-1 desktop-cell-2 saas-cell-1 saas-cell-2; do printf '1' > "$stub/state/up-change.$cell"; done
+  sim 1 9 150 "${all_four[@]}"
+  printf '%s' "$found" > "$stub/state/status.saas-cell-1"
+  has="$(cat "$stub/state/cid."*)"
+  [ "$has" = "cid-desktop-cell-1-v2cid-desktop-cell-2-v2cid-saas-cell-1-v2" ] || fail "a deploy that ran out of time: new cells: $has"
+  # Compose leaves alone what has the new version.
+  for cell in desktop-cell-1 desktop-cell-2 saas-cell-1; do printf '0' > "$stub/state/up-change.$cell"; done
+  : > "$stub/events"
+  sim 0 1 40 "${all_four[@]}"
+  [ "$(sed -n 's/^up .* saas/saas/p' "$stub/events" | xargs)" = "saas-cell-1 saas-cell-2" ] || fail "the deploy after it ($found): wrong order: $(cat "$stub/events")"
+  [ "$(grep -v '^[a-z0-9-]*: unchanged$' <<<"$OUT")" = "saas-cell-2: stopped cleanly" ] || fail "the deploy after it ($found): not only the last cell is new: $OUT"
+  for cell in desktop-cell-1 desktop-cell-2 saas-cell-1 saas-cell-2; do
+    [ "$(cat "$stub/state/cid.$cell" "$stub/state/status.$cell")" = "cid-$cell-v2running healthy" ] || fail "the deploy after it ($found): $cell is not healthy on the new version"
+  done
+done
 # No start without the time for the questions after it, and none is asked for when the time is over.
 reset_stub; CELL_ROLL_BUDGET=130 sim 1 9 60 "${desktop[@]}"
 grep -q 'Overall rollout budget (130s) exhausted before desktop-cell-1; ' <<<"$OUT" || fail "no time for the questions after a start: not said: $OUT"

@@ -601,6 +601,7 @@ roll_one_cell() {
   # running and healthy from the step before `roll-cells.sh`.
   while [ "$SECONDS" -lt "$cell_deadline" ]; do
     # Before another `up` Docker has to name one container at most. Without an answer it is asked once more.
+    # None is no reason to stop: a start can't make two of none, and without one the cell would stay down.
     asked_ok=1
     if [ "$ups" -gt 0 ] && ! cell_cid "$cell"; then
       asked_ok=0 stuck_since=""
