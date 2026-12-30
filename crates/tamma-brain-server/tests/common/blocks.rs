@@ -367,6 +367,9 @@ impl Store {
             }
             return self.at(id, &r);
         }
+        if m["may_begin"] != true {
+            return Err((404, "unknown_run"));
+        }
         let flow = m["flow"].as_str().expect("flow");
         let there: Vec<_> = self.flows.keys().filter(|(n, _)| n == flow).collect();
         if there.is_empty() {
@@ -502,6 +505,9 @@ impl Store {
 
     /// One message as the gateway sends it, after its signature was checked.
     pub fn message(&mut self, what: &str, who: &str, m: &Value) -> (u16, Value) {
+        if what == "start" && !m["may_begin"].is_boolean() {
+            return (400, json!({"error": "invalid_body"}));
+        }
         let id = m["run_id"].as_str().unwrap_or_default().to_string();
         let answer = match what {
             "start" => self.start(who, m),

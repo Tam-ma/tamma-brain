@@ -19,7 +19,7 @@ use tamma_brain_protocol::{
     internal::PATH_ACTIVE, limits::MAX_BODY_BYTES, CellPool, SeatTier, CLIENT_CAPABILITIES_HEADER,
     DPOP_HEADER, GATEWAY_CAPABILITIES_HEADER,
 };
-use tamma_brain_server::client_version::PlainVersion;
+use tamma_brain_server::{client_version::PlainVersion, state::ClosedPoolWaitConfig};
 
 const RUN: &str = "3f0c8a52-1b7e-4a53-9f0e-2f6f5d0a7c11";
 const COMPUTER: &str = "7d1e4c90-52ab-4f6e-8a37-0c9b1f2d3e44";
@@ -771,6 +771,7 @@ async fn the_cell_is_told_who_asks_and_whether_they_pay() {
     let mut want = start();
     want["caller"] = caller("pro");
     want["paid"] = json!(true);
+    want["may_begin"] = json!(true);
     assert_eq!(hits[0].body, want);
     let mut want = look();
     want["caller"] = caller("pro");
@@ -780,8 +781,15 @@ async fn the_cell_is_told_who_asks_and_whether_they_pay() {
         hits[2].body,
         json!({"caller": caller("free"), "run_id": RUN})
     );
+    // A start of a run that is there may begin nothing.
+    send(&c, "start", &start()).await;
+    let again = cell(&h).hits().last().expect("asked").body.clone();
+    assert_eq!(
+        (&again["paid"], &again["may_begin"]),
+        (&json!(true), &json!(false))
+    );
     // No name of the hop is a name of the message.
-    for field in ["caller", "paid"] {
+    for field in ["caller", "paid", "may_begin"] {
         let mut m = start();
         m[field] = json!(true);
         let r = send(&c, "start", &m).await;
@@ -1104,6 +1112,7 @@ async fn a_damaged_run_can_only_be_ended() {
         let q = h.client("tenant-1", "seat-q").await;
         let mut begun = start();
         begun["paid"] = json!(true);
+        begun["may_begin"] = json!(true);
         cell(&h).blocks(|s| {
             s.message("start", "tenant-1/seat-p", &begun);
             s.damaged.insert(RUN.into());
@@ -1213,6 +1222,11 @@ async fn an_id_that_something_names_is_not_free() {
         let more = (after.0 - before.0, after.1 - before.1);
         assert_eq!(more, (cells - 1, 1));
         assert_eq!(runs(), cells + 1);
+        // What only asks may begin nothing.
+        let hits = first.hits().into_iter().chain(second.hits());
+        for x in hits.filter(|x| x.path.ends_with("/runs/start")) {
+            assert_eq!(x.body["may_begin"], x.body["paid"]);
+        }
     }
 }
 
@@ -1233,6 +1247,7 @@ async fn another_persons_run_is_unknown_to_every_message_at_every_cell() {
         let mut begun = start();
         begun["run_id"] = json!(id);
         begun["paid"] = json!(true);
+        begun["may_begin"] = json!(true);
         at.blocks(|s| s.message("start", "tenant-1/seat-p", &begun));
     }
     let kept = || [cell(&h), &second].map(|x| x.blocks(|s| s.runs.clone()));
@@ -1472,6 +1487,14 @@ async fn a_start_that_contradicts_the_look_before_it_is_not_clear() {
         json!({"run_id": RUN, "flow": "sample-flow", "version": "2.0.0", "number": number,
                "state": at_2["state"], "ended": ended})
     };
+    let may_end = with(&at_2, "ends_as_done", json!(["filed"]));
+    let goes_on = with(&at_2, "ends_as_done", json!([]));
+    let mut brief = at_2.clone();
+    brief["definition"]["inside"]["stages"][0]["brief"] = json!("Another one");
+    let mut route = at_2.clone();
+    route["definition"]["routes"]["filed"] = json!({"end": "completed"});
+    let moved = |ended: &str| with(&over(2, ended), "state", at_3["state"].clone());
+    assert_ne!(at_2["state"], at_3["state"]);
     let mut elsewhere = with(&at_2, "block", json!("elsewhere"));
     elsewhere["definition"]["stage_id"] = json!("elsewhere");
     let state = json!({"tracker": "none", "filed": false, "file_tries": 0});
@@ -1479,7 +1502,52 @@ async fn a_start_that_contradicts_the_look_before_it_is_not_clear() {
     for (name, before, after, right) in [
         ("the same", &at_2, at_2.clone(), true),
         ("gone on", &at_2, at_3.clone(), true),
-        ("ended", &at_2, over(2, "completed"), true),
+        ("ended", &may_end, over(2, "completed"), true),
+        ("ended with values", &may_end, moved("completed"), true),
+        ("no end of the block", &goes_on, over(2, "completed"), false),
+        ("stopped", &goes_on, over(2, "stopped"), true),
+        ("cancelled", &goes_on, over(2, "cancelled"), true),
+        ("stopped with values", &may_end, moved("stopped"), false),
+        ("cancelled with values", &may_end, moved("cancelled"), false),
+        ("another brief", &at_2, brief, false),
+        ("another route", &at_2, route, false),
+        ("other ends", &may_end, goes_on.clone(), false),
+        (
+            "at the limit",
+            &with(&at_2, "at_limit", json!([])),
+            with(&at_2, "at_limit", json!(["rounds"])),
+            false,
+        ),
+        (
+            "another piece",
+            &at_2,
+            with(&at_2, "piece", json!(9)),
+            false,
+        ),
+        (
+            "another piece, later",
+            &at_2,
+            with(&at_3, "piece", json!(9)),
+            false,
+        ),
+        (
+            "another form",
+            &at_2,
+            with(&at_2, "form_version", json!("4.1")),
+            false,
+        ),
+        (
+            "another form, later",
+            &at_2,
+            with(&at_3, "form_version", json!("4.1")),
+            false,
+        ),
+        (
+            "over with other values",
+            &over(2, "completed"),
+            moved("completed"),
+            false,
+        ),
         ("gone on and ended", &at_2, over(3, "completed"), true),
         (
             "still over",
@@ -1533,6 +1601,19 @@ async fn a_start_that_contradicts_the_look_before_it_is_not_clear() {
             unclear(name, &r);
         }
     }
+    // The order of the names says nothing.
+    let names: Vec<_> = at_2.as_object().expect("object").iter().collect();
+    let turned: Vec<_> = names
+        .iter()
+        .rev()
+        .map(|(k, v)| format!("{k:?}:{v}"))
+        .collect();
+    let turned = format!("{{{}}}", turned.join(","));
+    assert_ne!(turned, at_2.to_string());
+    cell(&h).fail_next_with_text(200, turned);
+    cell(&h).answer_after(200, at_2.clone());
+    let r = send(&c, "start", &start()).await;
+    assert_eq!((r.status, &r.body), (StatusCode::OK, &at_2));
     // Only a new run hears these, and this one is there.
     cell(&h).aim(cell_path("start"));
     for (status, code) in [
@@ -1607,11 +1688,239 @@ async fn a_report_that_cannot_have_been_taken_is_not_answered_with_a_block() {
     let mut m = look();
     m["result"] = json!("stopped");
     m["state"] = json!({});
-    cell(&h).fail_next_with_body(200, good);
+    cell(&h).fail_next_with_body(200, good.clone());
     unclear("stopped", &send(&c, "report", &m).await);
-    cell(&h).fail_next_with_body(200, over);
-    let r = send(&c, "report", &m).await;
-    right("over", &r, &json!({"status": 200, "ended": "completed"}));
+    // It ends the run where it is, if a person hasn't done that before.
+    for (number, ended, clear) in [
+        (1, "stopped", true),
+        (1, "cancelled", true),
+        (1, "completed", false),
+        (2, "stopped", false),
+        (2, "cancelled", false),
+        (2, "completed", false),
+    ] {
+        let mut body = over.clone();
+        body["number"] = json!(number);
+        body["ended"] = json!(ended);
+        cell(&h).fail_next_with_body(200, body);
+        let r = send(&c, "report", &m).await;
+        let name = format!("stopped, {number} {ended}");
+        match clear {
+            true => right(&name, &r, &json!({"status": 200, "ended": ended})),
+            false => unclear(&name, &r),
+        }
+    }
+    // The next block comes with the values that were reported; what comes
+    // later can have changed them.
+    let with = |number: i64, tracker: Option<Value>| {
+        let mut a = good.clone();
+        a["number"] = json!(number);
+        let state = a["state"].as_object_mut().expect("state");
+        state.remove("tracker");
+        state.extend(tracker.map(|v| ("tracker".to_string(), v)));
+        a
+    };
+    for (number, tracker, clear) in [
+        (2, Some(json!("there")), true),
+        (2, Some(json!("none")), false),
+        (2, Some(json!(true)), false),
+        (2, None, false),
+        (3, Some(json!("none")), true),
+    ] {
+        let body = with(number, tracker.clone());
+        cell(&h).fail_next_with_body(200, body.clone());
+        let r = send(&c, "report", &look()).await;
+        match clear {
+            true => assert_eq!((r.status, &r.body), (StatusCode::OK, &body)),
+            false => unclear(&format!("{number} {tracker:?}"), &r),
+        }
+    }
+    // Nor was it over before the block that was reported.
+    let m = shared("messages")["report"]["send"].clone();
+    for (number, clear) in [(1, false), (2, true), (3, true)] {
+        let mut body = over.clone();
+        body["number"] = json!(number);
+        cell(&h).fail_next_with_body(200, body);
+        let r = send(&c, "report", &m).await;
+        match clear {
+            true => right("over", &r, &json!({"status": 200, "ended": "completed"})),
+            false => unclear("over before it", &r),
+        }
+    }
+    assert_eq!(m["state"]["file_tries"], json!(1));
+    for (value, clear) in [(json!(1), true), (json!(true), false), (json!(2), false)] {
+        let mut body = good.clone();
+        body["number"] = json!(3);
+        body["state"]["filed"] = m["state"]["filed"].clone();
+        body["state"]["file_tries"] = value.clone();
+        cell(&h).fail_next_with_body(200, body);
+        let r = send(&c, "report", &m).await;
+        match clear {
+            true => assert_eq!(r.status, StatusCode::OK, "{}", r.body),
+            false => unclear(&value.to_string(), &r),
+        }
+    }
+}
+
+/// `where` finds the run, and then it is gone. Nothing begins in its place,
+/// switched on or off, and also for an app that may begin new runs.
+#[tokio::test]
+async fn a_run_that_is_gone_after_the_look_is_not_begun_again() {
+    let there = harness();
+    let c = there.client("tenant-1", "seat-p").await;
+    let at_1 = send(&c, "start", &start()).await.body;
+    for h in [harness(), Harness::new()] {
+        cell(&h).knows_blocks(3);
+        let c = h.client("tenant-1", "seat-p").await;
+        cell(&h).fail_next_with_body(200, at_1.clone());
+        unclear("gone", &send(&c, "start", &start()).await);
+        let hits = cell(&h).hits();
+        let last = hits.last().expect("asked");
+        assert!(last.path.ends_with("/runs/start"), "{}", last.path);
+        assert_eq!(last.body["may_begin"], false);
+        assert_eq!(cell(&h).blocks(|s| s.runs.len()), 0);
+    }
+}
+
+/// Two gateways on one store, one switched on and one off. While a start is
+/// on its way through the first, the second never lets the app begin the old
+/// way.
+#[tokio::test]
+async fn a_start_on_its_way_through_another_gateway_is_not_a_no() {
+    let first = harness();
+    let second = Harness::with(Options {
+        pools: first.pools.clone(),
+        ..Options::default()
+    });
+    assert!(first.state.blocks_v1 && !second.state.blocks_v1);
+    let a = first.client("tenant-1", "seat-p").await;
+    let b = second.client("tenant-1", "seat-p").await;
+    cell(&first).aim(cell_path("where"));
+    let gate = cell(&first).hold_next_request();
+    let m = start();
+    let (r, ()) = tokio::join!(send(&a, "start", &m), async {
+        gate.held().await;
+        // Its cell has said that there is no such run.
+        assert_eq!(cell(&first).blocks(|s| s.runs.len()), 0);
+        unclear("the other one", &send(&b, "start", &m).await);
+        let not_paid = json!({"status": 403, "code": "ENTITLEMENT.TAMMA_AI_REQUIRED"});
+        right("not paid", &send(&lapsed(&b), "start", &m).await, &not_paid);
+        gate.open();
+    });
+    right("the first one", &r, &json!({"status": 200, "number": 1}));
+    let r = send(&b, "start", &m).await;
+    right("again", &r, &json!({"status": 200, "number": 1}));
+    assert_eq!(cell(&first).blocks(|s| s.runs.len()), 1);
+}
+
+/// A pool that takes no new runs still answers a start whose run is there.
+/// Only a run that has to begin waits for a cell that takes it, and it is
+/// looked for once more after that.
+#[tokio::test]
+async fn a_repeated_start_needs_no_cell_that_takes_new_runs() {
+    let h = harness();
+    let c = h.client("tenant-1", "seat-p").await;
+    send(&c, "start", &start()).await;
+    let id = cell(&h).cell_id.clone();
+    h.state.cells.drain_cell(&id).expect("drain");
+    let r = send(&c, "start", &start()).await;
+    right("again", &r, &json!({"status": 200, "number": 1}));
+    let mut new = start();
+    new["run_id"] = json!("00000000-0000-4000-8000-000000000002");
+    unclear("a new one", &send(&c, "start", &new).await);
+    assert_eq!(cell(&h).blocks(|s| s.runs.len()), 1);
+
+    let h = Harness::with(Options {
+        closed_pool_wait: ClosedPoolWaitConfig {
+            max_wait: Duration::from_secs(20),
+            ..ClosedPoolWaitConfig::default()
+        },
+        ..on()
+    });
+    cell(&h).knows_blocks(3);
+    let c = h.client("tenant-1", "seat-p").await;
+    for begun in [false, true] {
+        let mut m = start();
+        m["run_id"] = json!(format!(
+            "00000000-0000-4000-8000-00000000001{}",
+            u8::from(begun)
+        ));
+        h.state.cells.drain_cell(&id).expect("drain");
+        let (r, ()) = tokio::join!(send(&c, "start", &m), async {
+            let waits = async {
+                while h.state.closed_pool_wait.active_waiters() == 0 {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            };
+            tokio::time::timeout(Duration::from_secs(5), waits)
+                .await
+                .expect("a new start waits for a cell that takes new runs");
+            if begun {
+                let mut other = m.clone();
+                other["paid"] = json!(true);
+                other["may_begin"] = json!(true);
+                cell(&h).blocks(|s| s.message("start", "tenant-1/seat-p", &other));
+            }
+            let open = cell(&h).registration();
+            h.state.cells.register_cell(&open).expect("open again");
+        });
+        right("waited", &r, &json!({"status": 200, "number": 1}));
+        let last = cell(&h).hits().last().expect("asked").body.clone();
+        assert_eq!(last["may_begin"], !begun);
+    }
+    assert_eq!(cell(&h).blocks(|s| s.runs.len()), 2);
+}
+
+/// Each cell's own list has to be right before the lists become one.
+#[tokio::test]
+async fn a_cell_that_lists_too_much_or_twice_is_not_clear() {
+    let h = harness();
+    let c = h.client("tenant-1", "seat-p").await;
+    let ask = json!({"blocks_v1": true, "computer": COMPUTER});
+    let ids = |n: usize| -> Vec<Value> {
+        let id = |i| json!({"run_id": format!("00000000-0000-4000-8000-{i:012}")});
+        (0..n).map(id).collect()
+    };
+    let twice = [ids(2), ids(1)].concat();
+    let mut differs = ids(2);
+    differs.push(
+        json!({"run_id": ids(1)[0]["run_id"], "flow": "sample-flow", "version": "2.0.0",
+               "block": "look", "on_this_computer": true}),
+    );
+    for (name, runs, more, clear) in [
+        ("none", ids(0), false, true),
+        ("all that fit", ids(50), false, true),
+        ("and more", ids(50), true, true),
+        ("too many", ids(51), false, false),
+        ("too many, and more", ids(51), true, false),
+        ("twice", twice, false, false),
+        ("twice, not alike", differs, false, false),
+        ("more after nothing", ids(0), true, false),
+    ] {
+        for who in [&c, &lapsed(&c)] {
+            let body = json!({"protocol_version": "v2", "runs": [], "more": false,
+                              "blocks_v1_runs": runs, "blocks_v1_more": more});
+            cell(&h).fail_next_with_body(200, body);
+            let r = send(who, "active", &ask).await;
+            match clear {
+                true => assert_eq!(
+                    (r.status, ids_of(&r).as_array().map(Vec::len)),
+                    (StatusCode::OK, Some(runs.len())),
+                    "{name}"
+                ),
+                false => unclear(name, &r),
+            }
+        }
+    }
+    // Two cells on one database both name the run, and it is there once.
+    open(&c).await;
+    let second = h.pools.as_ref().expect("pools").another_desktop("a-second");
+    second.set_clock(h.clock());
+    second.share_database_of(cell(&h));
+    let cell = second.registration();
+    h.state.cells.seed_cell(&cell).expect("cell");
+    assert_eq!(ids_of(&send(&c, "active", &ask).await), json!([RUN]));
+    assert_eq!(second.hits_on(PATH_ACTIVE).len(), 1);
 }
 
 /// Far more than a flow has, refused before a cell is asked.
@@ -1974,6 +2283,7 @@ async fn a_run_is_looked_up_at_every_cell() {
         // Begun at one of them, before the tenant had this choice.
         let mut begun = m.clone();
         begun["paid"] = json!(true);
+        begun["may_begin"] = json!(true);
         here.blocks(|s| s.message("start", "tenant-1/seat-p", &begun));
         for (message, body) in [("start", m), ("where", json!({"run_id": id}))] {
             let r = send(&c, message, &body).await;
@@ -2248,7 +2558,6 @@ async fn switched_off_nothing_can_start_and_what_is_open_can_be_ended() {
     assert!(!h.state.blocks_v1);
     // A cell from before the form can't say whether the run is there.
     let c = h.client("tenant-1", "seat-p").await;
-    let none = json!({"status": 404, "code": "no_block_version"});
     for who in [&c, &lapsed(&c)] {
         unclear("an older cell", &send(who, "start", &start()).await);
     }
@@ -2262,7 +2571,8 @@ async fn switched_off_nothing_can_start_and_what_is_open_can_be_ended() {
     ] {
         let mut m = start();
         m["flow"] = json!(flow);
-        right(flow, &send(&c, "start", &m).await, &none);
+        // It may still be on its way through another gateway.
+        unclear(flow, &send(&c, "start", &m).await);
     }
     let r = send(&lapsed(&c), "start", &start()).await;
     right(
@@ -2283,6 +2593,7 @@ async fn switched_off_nothing_can_start_and_what_is_open_can_be_ended() {
     // A run from before it was switched off.
     let mut begun = start();
     begun["paid"] = json!(true);
+    begun["may_begin"] = json!(true);
     cell(&h).blocks(|s| s.message("start", "tenant-1/seat-p", &begun));
     // One time its path isn't there: that says nothing of the run.
     for who in [&c, &lapsed(&c)] {
@@ -2299,7 +2610,7 @@ async fn switched_off_nothing_can_start_and_what_is_open_can_be_ended() {
     h.state.cells.seed_cell(&more).expect("cell");
     let mut free = start();
     free["run_id"] = json!("00000000-0000-4000-8000-000000000002");
-    right("both say no", &send(&c, "start", &free).await, &none);
+    unclear("both say no", &send(&c, "start", &free).await);
     for silent in [cell(&h), &second] {
         for status in [404, 503] {
             silent.fail_next_with(status);
@@ -2874,10 +3185,17 @@ async fn the_list_of_open_runs_after_the_subscription_has_ended() {
     a["blocks_v1_runs"] = want["blocks_v1_runs"].clone();
     cell(&h).fail_next_with_body(200, a);
     assert_eq!(ask(good.clone()).await.body, want);
-    cell(&h).blocks(|s| s.fits = 0);
+    let second = "9b2d7f10-6c3e-4f58-8a41-1e5a7c0d2b33";
+    let mut m = start();
+    m["run_id"] = json!(second);
+    send(&c, "start", &m).await;
+    cell(&h).blocks(|s| s.fits = 1);
     let r = ask(good.clone()).await;
-    assert_eq!((ids_of(&r), &r.body["more"]), (json!([]), &json!(true)));
-    cell(&h).blocks(|s| s.fits = 50);
+    assert_eq!((ids_of(&r), &r.body["more"]), (json!([RUN]), &json!(true)));
+    cell(&h).blocks(|s| {
+        s.fits = 50;
+        s.runs.remove(second);
+    });
     also_names(&h, RUN, "seat-x");
     cannot_read("named with somebody else", &ask(good.clone()).await);
     cell(&h).blocks(|s| s.two_people.clear());

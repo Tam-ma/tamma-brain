@@ -19,6 +19,13 @@
 //! act on for good. Each rests on a clear answer: that there is no run, on
 //! one of every cell of the pool that can be asked. A path that isn't there,
 //! no answer, an unclear one and one that contradicts another are `503`.
+//! Switched off, the gateway never says `no_block_version`: an earlier start
+//! of the same run may still be on its way through another gateway.
+//!
+//! Where this ends: the gateway checks the form of an answer and whether it
+//! fits what this same request already knows (what was sent, and what
+//! `where` just said). Whether the engine tells the truth otherwise is the
+//! engine's part, with its own tests and review.
 //!
 //! Only the cell knows a flow's fields, so it checks `inputs` and `state`.
 //! What can't be a name or a value of a flow by its form is replaced first:
@@ -476,12 +483,25 @@ impl Answer {
             What::Start => same("flow", &a.flow),
             What::Report => {
                 let reported = sent.get("number").and_then(Value::as_i64)?;
-                // The first number is 1, and `stopped` only ends a run.
-                same("flow", &a.flow)
-                    && same("version", &a.version)
-                    && reported > 0
-                    && a.number >= reported
-                    && (a.ended.is_some() || (a.number > reported && !same("result", "stopped")))
+                let stopped = same("result", "stopped");
+                let goes_with = match a.ended.as_deref() {
+                    // `stopped` ends the run where it is, if a person hasn't
+                    // done that before.
+                    Some(end) if stopped => {
+                        a.number == reported && ["stopped", "cancelled"].contains(&end)
+                    }
+                    Some(_) => a.number >= reported,
+                    None if stopped => false,
+                    // The block right after it still has the reported values.
+                    // Later ones can have changed them.
+                    None if a.number == reported + 1 => {
+                        let told = sent.get("state").and_then(Value::as_object)?;
+                        told.iter().all(|(k, v)| a.state.get(k) == Some(v))
+                    }
+                    None => a.number > reported,
+                };
+                // The first number is 1.
+                same("flow", &a.flow) && same("version", &a.version) && reported > 0 && goes_with
             }
             What::Where | What::End => true,
         };
@@ -532,6 +552,12 @@ pub(crate) fn is_plain(bytes: &[u8]) -> bool {
         || matches!(serde_json::from_slice(bytes), Ok(Node::Object(fields)) if fields.is_empty())
 }
 
+/// Whether two answers say the same. The order of names doesn't matter.
+fn same_json(a: &[u8], b: &[u8]) -> bool {
+    let read = |x| serde_json::from_slice::<Value>(x).ok();
+    read(a).is_some_and(|a| read(b) == Some(a))
+}
+
 /// What a cell said clearly.
 enum Said {
     /// The cell's own bytes, checked.
@@ -559,12 +585,22 @@ impl Said {
     fn can_follow(&self, before: &Said) -> bool {
         match (before, self) {
             (_, Said::CantRead) => true,
-            (Said::Yes(_, b), Said::Yes(_, a)) => {
-                let still = a.number == b.number && a.state == b.state;
-                let on = match (&b.ended, &a.ended) {
-                    (Some(was), now) => still && now.as_ref() == Some(was),
-                    (None, None) if a.number == b.number => still && a.block == b.block,
-                    (None, _) => a.number >= b.number,
+            (Said::Yes(was, b), Said::Yes(now, a)) => {
+                let still = a.number == b.number;
+                if b.ended.is_some() || (still && a.ended.is_none()) {
+                    // Nothing has happened to it.
+                    return same_json(was, now);
+                }
+                let on = match a.ended.as_deref() {
+                    // These two take no values.
+                    Some("cancelled" | "stopped") if still => a.state == b.state,
+                    Some(_) if still => b.ends_as_done.as_ref().is_some_and(|w| !w.is_empty()),
+                    Some(_) => a.number > b.number,
+                    None => {
+                        a.number > b.number
+                            && a.form_version == b.form_version
+                            && a.piece == b.piece
+                    }
                 };
                 on && a.flow == b.flow && a.version == b.version
             }
@@ -584,6 +620,8 @@ struct Hop<'a> {
     caller: InternalCaller,
     #[serde(skip_serializing_if = "Option::is_none")]
     paid: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    may_begin: Option<bool>,
     #[serde(flatten)]
     message: &'a Object,
 }
@@ -592,6 +630,9 @@ struct Hop<'a> {
 struct Asker<'a> {
     ctx: &'a AuthContext,
     paid: bool,
+    /// Only for a start: whether the cell may begin a new run. `false`: it
+    /// answers for a run that is there and never begins one.
+    may_begin: bool,
     now_ms: u64,
 }
 
@@ -607,6 +648,7 @@ impl ElsaCellBackend {
         let hop = Hop {
             caller: crate::backend::caller(by.ctx),
             paid: what.paid_only().then_some(by.paid),
+            may_begin: (what == What::Start).then_some(by.may_begin),
             message,
         };
         let bytes = serde_json::to_vec(&hop).map_err(|e| CoreError::Internal(e.to_string()))?;
@@ -700,58 +742,70 @@ impl ElsaCellBackend {
         Ok(None)
     }
 
-    /// A start. With `begin` a new run begins at the tenant's cell, if no
-    /// cell knows it yet; without, a start goes only to a cell that has the
-    /// run already. `None`: there is no such run, and none was begun. `on`:
-    /// the way is switched on.
-    async fn run_start(
+    /// The cell that knows the run of a start, and what it says of it. Every
+    /// one that can be reached is asked, also one that takes no new runs.
+    async fn look_for(
         &self,
         by: &Asker<'_>,
         message: &Object,
-        begin: bool,
-        on: bool,
-    ) -> CoreResult<Option<Started>> {
-        let mut cells = self.cells_of(by.ctx.pool);
-        let mut others = cells.clone();
-        let own = match begin {
-            true => {
-                let own = self.cells.assign_tenant(by.ctx.pool, &by.ctx.tenant_id)?;
-                others.retain(|c| c.cell_id != own.cell_id);
-                // The tenant's cell is asked last.
-                cells.clone_from(&others);
-                cells.push(own.clone());
-                Some(own)
-            }
-            false if cells.is_empty() => return Err(unavailable()),
-            false => None,
-        };
+    ) -> CoreResult<Option<(CellInfo, Said)>> {
+        let cells = self.cells_of(by.ctx.pool);
+        if cells.is_empty() {
+            return Err(unavailable());
+        }
         let look: Object = message
             .iter()
             .filter(|(k, _)| *k == "run_id")
             .map(|(k, v)| (k.clone(), v.clone()))
             .collect();
-        let found = self.find(What::Where, by, &look, cells).await?;
-        let new = found.is_none();
+        self.find(What::Where, by, &look, cells).await
+    }
+
+    /// A start, after [`Self::look_for`]. With `begin` a new run begins at the
+    /// tenant's cell, if no cell knows it yet; without, a start goes only to
+    /// the cell that has the run. `None`: there is no such run, and none was
+    /// begun. `on`: the way is switched on.
+    async fn run_start(
+        &self,
+        by: &Asker<'_>,
+        message: &Object,
+        found: Option<(CellInfo, Said)>,
+        begin: bool,
+        on: bool,
+    ) -> CoreResult<Option<Started>> {
         let only = |said| Some(Started { said, new: false });
-        // To `where` an id is unknown too if it is somebody else's, or if
-        // nobody can tell whose. Only what a cell says to a start tells them
-        // from a free one, so each other cell is asked as for somebody who
-        // doesn't pay: that never begins a run. Switched off, no start goes
-        // out.
-        if new && on {
-            if let Some(said) = self.named(by, message, others).await? {
-                return Ok(only(said));
+        let (cell, before) = match found {
+            Some((_, Said::CantRead)) => return Ok(only(Said::CantRead)),
+            Some((cell, before)) => (cell, Some(before)),
+            None => {
+                let own = match begin {
+                    true => Some(self.cells.assign_tenant(by.ctx.pool, &by.ctx.tenant_id)?),
+                    false => None,
+                };
+                // To `where` an id is unknown too if it is somebody else's,
+                // or if nobody can tell whose. Only what a cell says to a
+                // start tells them from a free one, so each other cell is
+                // asked with one that may begin nothing. Switched off, none
+                // goes out.
+                if on {
+                    let mut others = self.cells_of(by.ctx.pool);
+                    others.retain(|c| own.as_ref().map_or(true, |o| c.cell_id != o.cell_id));
+                    if let Some(said) = self.named(by, message, others).await? {
+                        return Ok(only(said));
+                    }
+                }
+                let Some(own) = own else {
+                    return Ok(None);
+                };
+                (own, None)
             }
-        }
-        if matches!(found, Some((_, Said::CantRead))) {
-            return Ok(only(Said::CantRead));
-        }
-        let (cell, before) = match (found, own) {
-            (Some((cell, before)), _) => (cell, Some(before)),
-            (None, Some(own)) => (own, None),
-            (None, None) => return Ok(None),
         };
-        let said = self.ask(&cell, What::Start, by, message).await?;
+        let new = before.is_none();
+        let by = Asker {
+            may_begin: new,
+            ..*by
+        };
+        let said = self.ask(&cell, What::Start, &by, message).await?;
         if matches!(said, Said::NoSuchPath) {
             return Err(unavailable());
         }
@@ -886,21 +940,38 @@ async fn message(
         _ => None,
     };
     let begin = what == What::Start && paid && st.blocks_v1 && too_old.is_none();
-    let need = if begin {
-        PoolNeed::Active
-    } else {
-        PoolNeed::Reachable
-    };
     let seat = ctx.seat_key();
     let deadline = deadline.as_ref().map(|Extension(d)| d);
-    let waited = wait_pool(&st, ctx.pool, need, &seat, deadline).await?;
+    let waited = wait_pool(&st, ctx.pool, PoolNeed::Reachable, &seat, deadline).await?;
     let now_ms = st.now();
     if waited {
         check_after_wait(&st, &auth, WaitTokenCheck::None, now_ms)?;
     }
-    let by = Asker { ctx, paid, now_ms };
+    let mut by = Asker {
+        ctx,
+        paid,
+        may_begin: false,
+        now_ms,
+    };
     let said = if what == What::Start {
-        let started = st.backend.run_start(&by, &sent, begin, st.blocks_v1).await;
+        let mut found = st.backend.look_for(&by, &sent).await;
+        // Only a run that has to begin needs a cell that takes new ones. It
+        // can have begun while this waited.
+        if begin
+            && matches!(found, Ok(None))
+            && wait_pool(&st, ctx.pool, PoolNeed::Active, &seat, deadline).await?
+        {
+            by.now_ms = st.now();
+            check_after_wait(&st, &auth, WaitTokenCheck::None, by.now_ms)?;
+            found = st.backend.look_for(&by, &sent).await;
+        }
+        let started = match found {
+            Ok(found) => {
+                let on = st.blocks_v1;
+                st.backend.run_start(&by, &sent, found, begin, on).await
+            }
+            Err(e) => Err(e),
+        };
         // This notices an app that runs away; it is no exact limit. A run
         // that began counts, once, and no repeat or refused start does: an
         // app repeats a start until it hears. One whose answer got lost
@@ -909,7 +980,7 @@ async fn message(
         // next message on. The limit on requests is another one.
         if matches!(started, Ok(Some(Started { new: true, .. }))) {
             let run_id = text(&sent, "run_id").unwrap_or_default();
-            if st.anomaly.record_run(&seat, run_id, now_ms).is_err() {
+            if st.anomaly.record_run(&seat, run_id, by.now_ms).is_err() {
                 st.metrics.anomaly_blocked();
             }
         }
@@ -950,7 +1021,9 @@ async fn message(
         ),
         Some(Said::NoSuchPath) => return Err(unavailable().into()),
         None if !paid => (StatusCode::FORBIDDEN, NOT_PAID),
-        None if !st.blocks_v1 => (StatusCode::NOT_FOUND, "no_block_version"),
+        // A start of the same run may still be on its way through a gateway
+        // where it is switched on, so this never lets it begin the old way.
+        None if !st.blocks_v1 => return Err(unavailable().into()),
         None => return Err(too_old.unwrap_or_else(|| unavailable().into())),
     };
     if code == NOT_PAID {
@@ -1245,6 +1318,12 @@ impl OpenRuns {
             return Err(unavailable());
         }
         let wire: Wire = serde_json::from_value(Value::Object(all)).map_err(|_| wrong())?;
+        // Before anything is merged: more than a cell lists, or more to come
+        // after nothing, isn't clear.
+        let listed = wire.blocks_v1_runs.len();
+        if listed > MAX_ACTIVE_RUNS || (wire.blocks_v1_more && listed == 0) {
+            return Err(unavailable());
+        }
         let runs = wire.blocks_v1_runs.into_iter().map(|v| {
             let id = v.get("run_id").and_then(Value::as_str);
             let id = id.filter(|s| is_id(s)).ok_or_else(wrong)?.to_string();
@@ -1253,8 +1332,14 @@ impl OpenRuns {
                 .filter(|r| is_flow(&r.flow) && is_version(&r.version) && is_name(&r.block));
             Ok((id, whole))
         });
+        let runs: Vec<(String, Option<OpenRun>)> = runs.collect::<CoreResult<_>>()?;
+        // Nor is one run twice.
+        let mut seen = BTreeSet::new();
+        if !runs.iter().all(|(id, _)| seen.insert(id)) {
+            return Err(unavailable());
+        }
         Ok(Self {
-            runs: runs.collect::<CoreResult<_>>()?,
+            runs,
             more: wire.blocks_v1_more,
         })
     }
