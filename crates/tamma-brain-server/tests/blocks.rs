@@ -865,7 +865,12 @@ async fn an_answer_that_is_not_clear_lets_the_app_ask_again() {
         }
         cell(&h).fail_next_with_text(404, r#" { "error" : "unknown_run" } "#.into());
         let r = send(&c, message, m).await;
-        right(message, &r, &json!({"status": 404, "code": "unknown_run"}));
+        if *message == "start" {
+            // Its cell has just said where the run is.
+            unclear(message, &r);
+        } else {
+            right(message, &r, &json!({"status": 404, "code": "unknown_run"}));
+        }
     }
     // A code of another message.
     for (message, status, code) in [
@@ -1241,6 +1246,9 @@ async fn another_persons_run_is_unknown_to_every_message_at_every_cell() {
                     m["run_id"] = json!(id);
                     let r = send(who, message, &m).await;
                     right(&format!("{tenant}/{seat}, {message}, {id}"), &r, &unknown);
+                    // The code and nothing else, whoever pays.
+                    let raw = String::from_utf8_lossy(&r.raw);
+                    assert_eq!(raw, r#"{"code":"unknown_run"}"#, "{message}");
                 }
             }
             let list = json!({"blocks_v1": true, "computer": COMPUTER});
@@ -1408,6 +1416,427 @@ async fn repeated_and_refused_starts_count_for_nothing() {
     let r = send(&c, "where", &json!({"run_id": RUN})).await;
     assert_eq!(r.status, StatusCode::TOO_MANY_REQUESTS, "{}", r.body);
     assert!(r.headers.contains_key("retry-after"));
+}
+
+/// Two equal starts at once both see that the run isn't there yet. One run
+/// begins, and it counts once.
+#[tokio::test]
+async fn two_equal_starts_at_once_count_once() {
+    let h = Harness::with(Options {
+        anomaly: AnomalyConfig {
+            max_run_starts: 1,
+            ..AnomalyConfig::default()
+        },
+        ..on()
+    });
+    cell(&h).knows_blocks(3);
+    let c = h.client("tenant-1", "seat-p").await;
+    // Both have looked before either of them begins.
+    cell(&h).rendezvous(2);
+    let m = start();
+    let (a, b) = tokio::join!(send(&c, "start", &m), send(&c, "start", &m));
+    for r in [a, b] {
+        right("at once", &r, &json!({"status": 200, "number": 1}));
+    }
+    let starts = cell(&h).hits_on("/internal/brain/v1/runs/start").len();
+    assert_eq!((starts, cell(&h).blocks(|s| s.runs.len())), (2, 1));
+    let look = json!({"run_id": RUN});
+    let r = send(&c, "where", &look).await;
+    right("not blocked", &r, &json!({"status": 200, "number": 1}));
+    // Another one is too many.
+    let mut m = start();
+    m["run_id"] = json!("00000000-0000-4000-8000-000000000002");
+    assert_eq!(send(&c, "start", &m).await.status, StatusCode::OK);
+    let r = send(&c, "where", &look).await;
+    assert_eq!(r.status, StatusCode::TOO_MANY_REQUESTS, "{}", r.body);
+}
+
+/// Before a start the cell says where the run is. What it then says to the
+/// start has to go with it: a run goes on, it never goes back.
+#[tokio::test]
+async fn a_start_that_contradicts_the_look_before_it_is_not_clear() {
+    let h = harness();
+    let c = h.client("tenant-1", "seat-p").await;
+    let at_1 = send(&c, "start", &start()).await.body;
+    let at_2 = send(&c, "report", &look()).await.body;
+    let at_3 = send(&c, "report", &shared("messages")["report"]["send"])
+        .await
+        .body;
+    assert_eq!((&at_2["number"], &at_3["number"]), (&json!(2), &json!(3)));
+    let with = |a: &Value, k: &str, v: Value| {
+        let mut a = a.clone();
+        a[k] = v;
+        a
+    };
+    let over = |number: i64, ended: &str| {
+        json!({"run_id": RUN, "flow": "sample-flow", "version": "2.0.0", "number": number,
+               "state": at_2["state"], "ended": ended})
+    };
+    let state = json!({"tracker": "none", "filed": false, "file_tries": 0});
+    // What `where` said, what the start says, and whether both can be true.
+    for (name, before, after, right) in [
+        ("the same", &at_2, at_2.clone(), true),
+        ("gone on", &at_2, at_3.clone(), true),
+        ("ended", &at_2, over(2, "completed"), true),
+        ("gone on and ended", &at_2, over(3, "completed"), true),
+        (
+            "still over",
+            &over(3, "completed"),
+            over(3, "completed"),
+            true,
+        ),
+        ("gone back", &at_2, at_1.clone(), false),
+        ("gone back and ended", &at_2, over(1, "completed"), false),
+        (
+            "another version",
+            &at_2,
+            with(&at_3, "version", json!("2.1.0")),
+            false,
+        ),
+        ("another state", &at_2, with(&at_2, "state", state), false),
+        (
+            "another block",
+            &at_3,
+            with(&at_2, "number", json!(3)),
+            false,
+        ),
+        ("open again", &over(2, "completed"), at_2.clone(), false),
+        (
+            "open again, later",
+            &over(2, "completed"),
+            at_3.clone(),
+            false,
+        ),
+        (
+            "another end",
+            &over(3, "completed"),
+            over(3, "cancelled"),
+            false,
+        ),
+        (
+            "another number",
+            &over(2, "completed"),
+            over(3, "completed"),
+            false,
+        ),
+        (
+            "another flow before",
+            &with(&at_2, "flow", json!("other-flow")),
+            at_2.clone(),
+            false,
+        ),
+    ] {
+        cell(&h).aim("");
+        cell(&h).fail_next_with_text(200, before.to_string());
+        cell(&h).answer_after(200, after.clone());
+        let r = send(&c, "start", &start()).await;
+        if right {
+            assert_eq!((r.status, &r.body), (StatusCode::OK, &after), "{name}");
+        } else {
+            unclear(name, &r);
+        }
+    }
+    // Only a new run hears these, and this one is there.
+    cell(&h).aim(cell_path("start"));
+    for (status, code) in [
+        (404, "no_block_version"),
+        (404, "unknown_run"),
+        (409, "withdrawn"),
+        (409, "not_built_yet"),
+        (409, "other_form_version"),
+        (409, "other_way"),
+        (400, "unknown_field"),
+        (400, "invalid_state"),
+    ] {
+        cell(&h).fail_next_with_error(status, code);
+        unclear(code, &send(&c, "start", &start()).await);
+    }
+    for (status, code) in [(409, "other_computer"), (409, "run_id_taken")] {
+        cell(&h).fail_next_with_error(status, code);
+        let r = send(&c, "start", &start()).await;
+        right(code, &r, &json!({"status": status, "code": code}));
+    }
+    cell(&h).fail_next_with(500);
+    cannot_read("damaged since", &send(&c, "start", &start()).await);
+    // It is there, and its block can't be handed out.
+    cell(&h).aim("");
+    for code in ["other_form_version", "not_built_yet", "other_way"] {
+        let refused = json!({ "error": code }).to_string();
+        for (status, after, clear) in [
+            (409, json!({ "error": code }), true),
+            (409, json!({"error": "other_computer"}), true),
+            (200, over(2, "cancelled"), true),
+            (404, json!({"error": "no_block_version"}), false),
+            (409, json!({"error": "withdrawn"}), false),
+            (200, at_2.clone(), false),
+        ] {
+            cell(&h).fail_next_with_text(409, refused.clone());
+            cell(&h).answer_after(status, after.clone());
+            let r = send(&c, "start", &start()).await;
+            if clear {
+                assert_eq!(r.status.as_u16(), status, "{code} {after}: {}", r.body);
+            } else {
+                unclear(&format!("{code} {after}"), &r);
+            }
+        }
+    }
+}
+
+/// No block was ever handed out with such a number, and `stopped` only ends
+/// a run: an answer that says otherwise is none.
+#[tokio::test]
+async fn a_report_that_cannot_have_been_taken_is_not_answered_with_a_block() {
+    let h = harness();
+    let c = h.client("tenant-1", "seat-p").await;
+    open(&c).await;
+    let good = send(&c, "where", &json!({"run_id": RUN})).await.body;
+    let over = json!({"run_id": RUN, "flow": "sample-flow", "version": "2.0.0", "number": 2,
+                      "state": good["state"], "ended": "completed"});
+    for number in [0, -1, i64::from(i32::MIN)] {
+        let mut m = look();
+        m["number"] = json!(number);
+        for body in [&good, &over] {
+            cell(&h).fail_next_with_body(200, body.clone());
+            unclear(&number.to_string(), &send(&c, "report", &m).await);
+        }
+        // The cell's own refusal is passed on as before.
+        let r = send(&c, "report", &m).await;
+        right(
+            "refused",
+            &r,
+            &json!({"status": 409, "code": "not_this_step"}),
+        );
+    }
+    let mut m = look();
+    m["result"] = json!("stopped");
+    m["state"] = json!({});
+    cell(&h).fail_next_with_body(200, good);
+    unclear("stopped", &send(&c, "report", &m).await);
+    cell(&h).fail_next_with_body(200, over);
+    let r = send(&c, "report", &m).await;
+    right("over", &r, &json!({"status": 200, "ended": "completed"}));
+}
+
+/// Far more than a flow has, refused before a cell is asked.
+#[tokio::test]
+async fn a_message_has_a_limit_on_its_depth_and_its_values() {
+    let h = harness();
+    let c = h.client("tenant-1", "seat-p").await;
+    open(&c).await;
+    let mut new = start();
+    new["run_id"] = json!("00000000-0000-4000-8000-000000000002");
+    let report = shared("messages")["report"]["send"].clone();
+    for (message, m, of) in [("start", new, "inputs"), ("report", report, "state")] {
+        let ask = |values: String| {
+            let mut m = m.clone();
+            m[of] = json!("HERE");
+            let body = m.to_string().replace("\"HERE\"", &values);
+            let c = &c;
+            async move {
+                let before = cell(c.h).hit_count();
+                let r = c.post_text(&path(message), &body).await;
+                (r, cell(c.h).hit_count() > before)
+            }
+        };
+        // Two levels are the message and its values.
+        let nested = |n: usize| format!(r#"{{"x":{}{}}}"#, "[".repeat(n), "]".repeat(n));
+        let many = |n: usize| {
+            let all: Vec<_> = (0..n).map(|i| format!(r#""x{i}":1"#)).collect();
+            format!("{{{}}}", all.join(","))
+        };
+        for (values, reaches) in [
+            (nested(62), true),
+            (nested(63), false),
+            (nested(20_000), false),
+            // Only in a text.
+            (format!(r#"{{"x":"{}"}}"#, "[{".repeat(100)), true),
+            (many(256), true),
+            (many(257), false),
+        ] {
+            let name = format!("{message}, {:.40}", values);
+            let (r, asked) = ask(values).await;
+            assert_eq!(r.status, StatusCode::BAD_REQUEST, "{name}: {}", r.body);
+            assert_eq!(asked, reaches, "{name}");
+            let code = if reaches {
+                "unknown_field"
+            } else {
+                "invalid_state"
+            };
+            assert_eq!(r.body, json!({ "code": code }), "{name}");
+        }
+    }
+}
+
+/// Only 200 is a list. An app that didn't ask for the form hears what it
+/// always did.
+#[tokio::test]
+async fn a_list_is_only_what_comes_with_200() {
+    let active = "/v1/workflows/active";
+    let good = json!({"blocks_v1": true, "computer": COMPUTER});
+    let h = harness();
+    let c = h.client("tenant-1", "seat-p").await;
+    open(&c).await;
+    let floor = Harness::with(Options {
+        min_desktop_version: Some(PlainVersion::new(0, 1, 87)),
+        ..on()
+    });
+    let o = floor.client("tenant-1", "seat-p").await;
+    let agent = [("user-agent", "tamma-desktop/0.1.86"), NEW_APP[0]];
+    let runs = json!({"protocol_version": "v2", "runs": [], "more": false,
+                      "blocks_v1_runs": [], "blocks_v1_more": false});
+    let mut flows = cell_catalog();
+    flows["blocks_v1_workflows"] = json!([]);
+    flows["withdrawn_versions"] = json!([]);
+    let code = |c: &str| json!({ "error": c });
+    let mut table = vec![
+        (400, code("needs_newer_cell")),
+        (400, code("invalid_body")),
+        (401, json!({})),
+        (403, code("ENTITLEMENT.TAMMA_AI_REQUIRED")),
+        (404, json!({})),
+        (404, code("unknown_instance")),
+        (409, code("needs_newer_cell")),
+        (410, json!({})),
+        (418, json!({})),
+        (422, json!({})),
+        (422, code("client_update_required")),
+        (429, json!({})),
+        (500, code("instance_unavailable")),
+        (500, json!([])),
+        (501, json!({})),
+        (502, json!({})),
+        (503, json!({})),
+        (503, code("flow_unavailable")),
+        (504, json!({})),
+    ];
+    // A list that would be right, under every other good status.
+    for status in [201, 202, 203, 206, 226, 299] {
+        table.push((status, Value::Null));
+    }
+    for (status, body) in table {
+        let of = |list: &Value| {
+            if body.is_null() {
+                list.clone()
+            } else {
+                body.clone()
+            }
+        };
+        for (h, who, headers) in [
+            (&h, &c, &NEW_APP[..]),
+            (&h, &lapsed(&c), &NEW_APP[..]),
+            (&floor, &o, &agent[..]),
+        ] {
+            cell(h).fail_next_with_body(status, of(&runs));
+            let r = who.post_with_headers(active, good.clone(), headers).await;
+            unclear(&format!("open runs, {status} {body}"), &r);
+        }
+        cell(&h).fail_next_with_body(status, of(&flows));
+        let r = c.catalog_with(&NEW_APP).await;
+        unclear(&format!("flows, {status} {body}"), &r);
+    }
+    // The plain 500, and an answer that breaks off or never comes.
+    for body in ["", "{}"] {
+        cell(&h).fail_next_with_text(500, body.into());
+        let r = send(&c, "active", &good).await;
+        cannot_read("open runs", &r);
+        cell(&h).fail_next_with_text(500, body.into());
+        cannot_read("flows", &c.catalog_with(&NEW_APP).await);
+    }
+}
+
+/// The two lists without the form: the same status and body for each answer
+/// of a cell, whether the form is switched on or not, and as they were.
+#[tokio::test]
+async fn an_old_list_is_answered_as_before_whatever_the_cell_says() {
+    let (on, off) = (harness(), Harness::new());
+    let (c, b) = (
+        on.client("tenant-1", "seat-p").await,
+        off.client("tenant-1", "seat-p").await,
+    );
+    let runs = json!({"protocol_version": "v2", "runs": [], "more": false});
+    let code = |c: &str| json!({ "error": c });
+    for (status, body, open, flows) in [
+        (200, Value::Null, 200, 200),
+        (202, Value::Null, 200, 200),
+        (206, Value::Null, 200, 200),
+        (400, code("needs_newer_cell"), 400, 400),
+        (404, json!({}), 503, 200),
+        (409, code("needs_newer_cell"), 409, 409),
+        (410, json!({}), 410, 410),
+        (418, json!({}), 502, 502),
+        (422, json!({}), 422, 422),
+        (500, json!({}), 502, 502),
+        (500, code("instance_unavailable"), 502, 502),
+        (503, json!({}), 503, 503),
+        (504, json!({}), 503, 503),
+    ] {
+        let mut said = Vec::new();
+        for (h, who) in [(&on, &c), (&off, &b)] {
+            let of = |list: Value| if body.is_null() { list } else { body.clone() };
+            cell(h).fail_next_with_body(status, of(runs.clone()));
+            let r = who.post("/v1/workflows/active", json!({})).await;
+            assert_eq!(r.status.as_u16(), open, "open runs, {status}: {}", r.body);
+            said.push(r.raw);
+            cell(h).fail_next_with_body(status, of(cell_catalog()));
+            let r = who.catalog().await;
+            assert_eq!(r.status.as_u16(), flows, "flows, {status}: {}", r.body);
+            said.push(r.raw);
+        }
+        assert_eq!(said[..2], said[2..], "{status} {body}");
+    }
+}
+
+/// A wrong request for the list with the form gets one fixed word, whatever
+/// it says. Without the form the refusal is the one of before.
+#[tokio::test]
+async fn a_wrong_request_for_the_new_list_is_not_repeated_to_the_app() {
+    let h = harness();
+    let c = h.client("tenant-1", "seat-p").await;
+    let wrong = json!({"status": 400, "code": "invalid_state"});
+    let mut asked = 0;
+    for more in [
+        json!({"canary_words": 1}),
+        json!({"thread_id": ["canary words"]}),
+        json!({"thread_id": 7}),
+    ] {
+        let mut m = more.clone();
+        m["blocks_v1"] = json!(true);
+        m["computer"] = json!(COMPUTER);
+        for who in [&c, &lapsed(&c)] {
+            let r = send(who, "active", &m).await;
+            right(&more.to_string(), &r, &wrong);
+            asked += 1;
+        }
+        let old = Harness::new();
+        let o = old.client("tenant-1", "seat-p").await;
+        let today = o.post("/v1/workflows/active", more.clone()).await;
+        let r = send(&c, "active", &more).await;
+        assert_eq!((r.status, &r.raw), (today.status, &today.raw), "{more}");
+    }
+    assert_eq!((asked, cell(&h).hit_count()), (6, 0));
+}
+
+/// The end of a damaged run stands apart. It holds also after the record is
+/// put right.
+#[tokio::test]
+async fn an_end_that_stands_apart_holds_when_the_record_is_put_right() {
+    let h = harness();
+    let c = h.client("tenant-1", "seat-p").await;
+    open(&c).await;
+    cell(&h).blocks(|s| s.damaged.insert(RUN.into()));
+    let end = json!({"run_id": RUN});
+    let over = json!({"run_id": RUN, "ended": "cancelled"});
+    assert_eq!(send(&c, "end", &end).await.body, over);
+    cell(&h).blocks(|s| s.damaged.clear());
+    let kept = cell(&h).blocks(|s| s.runs.clone());
+    let report = shared("messages")["report"]["send"].clone();
+    for (message, m) in [("where", &end), ("start", &start()), ("report", &report)] {
+        cannot_read(message, &send(&c, message, m).await);
+    }
+    let list = json!({"blocks_v1": true, "computer": COMPUTER});
+    assert_eq!(ids_of(&send(&c, "active", &list).await), json!([]));
+    assert_eq!(send(&c, "end", &end).await.body, over);
+    assert_eq!(cell(&h).blocks(|s| s.runs.clone()), kept);
 }
 
 /// A cancelled run is over, whatever is damaged later, and stays what it is:
@@ -1820,10 +2249,12 @@ async fn a_message_that_is_too_slow_is_408() {
 async fn switched_off_nothing_can_start_and_what_is_open_can_be_ended() {
     let h = Harness::new();
     assert!(!h.state.blocks_v1);
-    // A cell from before the form: a server without that way.
+    // A cell from before the form can't say whether the run is there.
     let c = h.client("tenant-1", "seat-p").await;
     let none = json!({"status": 404, "code": "no_block_version"});
-    right("an older cell", &send(&c, "start", &start()).await, &none);
+    for who in [&c, &lapsed(&c)] {
+        unclear("an older cell", &send(who, "start", &start()).await);
+    }
     cell(&h).knows_blocks(3);
     for flow in [
         "sample-flow",
@@ -1856,6 +2287,30 @@ async fn switched_off_nothing_can_start_and_what_is_open_can_be_ended() {
     let mut begun = start();
     begun["paid"] = json!(true);
     cell(&h).blocks(|s| s.message("start", "tenant-1/seat-p", &begun));
+    // One time its path isn't there: that says nothing of the run.
+    for who in [&c, &lapsed(&c)] {
+        for (message, m) in messages().into_iter().take(4) {
+            cell(&h).fail_next_with(404);
+            unclear(message, &send(who, message, &m).await);
+        }
+    }
+    // Nor does one of two cells speak for the other.
+    let second = h.pools.as_ref().expect("pools").another_desktop("a-second");
+    second.set_clock(h.clock());
+    second.share_database_of(cell(&h));
+    let more = second.registration();
+    h.state.cells.seed_cell(&more).expect("cell");
+    let mut free = start();
+    free["run_id"] = json!("00000000-0000-4000-8000-000000000002");
+    right("both say no", &send(&c, "start", &free).await, &none);
+    for silent in [cell(&h), &second] {
+        for status in [404, 503] {
+            silent.fail_next_with(status);
+            unclear("one is silent", &send(&c, "start", &free).await);
+        }
+        silent.fail_next_with(500);
+        cannot_read("one can't read", &send(&c, "start", &free).await);
+    }
     for (message, m) in messages().into_iter().take(4) {
         let r = send(&c, message, &m).await;
         assert_eq!(r.status, StatusCode::OK, "{message}: {}", r.body);

@@ -832,6 +832,27 @@ pub(crate) fn unknown_call_type(v: &serde_json::Value) -> Option<String> {
         })
 }
 
+/// A key named twice inside a free-form value (a call's `params`, such as two
+/// `from`) passes the typed decode, which keeps the last; the cell's checker
+/// never makes one, so the answer is refused whole. Only a repeat is refused
+/// here: a body that is not JSON fails the typed decode.
+fn no_key_twice(cell: &CellInfo, path: &'static str, status: u16, buf: &[u8]) -> CoreResult<()> {
+    if tamma_brain_protocol::refuse_duplicate_keys(buf)
+        != Err(tamma_brain_protocol::ERROR_DUPLICATE_KEY)
+    {
+        return Ok(());
+    }
+    tracing::warn!(
+        cell_id = %cell.cell_id,
+        endpoint = path,
+        status,
+        body_bytes = buf.len(),
+        decode_kind = "duplicate_key",
+        "elsa cell response did not decode"
+    );
+    Err(decode_error(buf))
+}
+
 /// The typed decode of a cell's success body ([`ElsaCellBackend::call`]).
 /// A `not_delivered` body is typed (Tamma #803), so it decodes as it is and
 /// one out of bounds is malformed: no retry without it. A field named twice
@@ -2628,36 +2649,60 @@ impl ElsaCellBackend {
                 return Err(upstream("cell returned an error status"));
             }
         }
-        // A catalog answer may list 512 workflows: it has its own bound.
-        // Every other answer keeps `max_response_bytes`.
-        let max = if path == PATH_WORKFLOW_CATALOG {
+        let buf = self
+            .read_body_max(resp, self.max_body(path))
+            .await
+            .inspect_err(|e| log_unread_body(cell, path, status, e))?;
+        no_key_twice(cell, path, status, &buf)?;
+        Ok((buf, status))
+    }
+
+    /// The answer to a request for a list with the fields of `blocks.v1`. An
+    /// app acts on what such a list says and leaves out, so only a `200` is
+    /// one. `CellUpstream`: the cell can't read what it keeps, or its answer
+    /// can't be read. Whatever else it says, it isn't clear.
+    async fn list_body<Req: Serialize>(
+        &self,
+        cell: &CellInfo,
+        path: &'static str,
+        tenant_id: &str,
+        body: &Req,
+        now_ms: u64,
+    ) -> CoreResult<Vec<u8>> {
+        let no_answer = |e| match e {
+            CoreError::CellUpstream(_) => unavailable(),
+            e => e,
+        };
+        let bytes = serde_json::to_vec(body).map_err(|e| CoreError::Internal(e.to_string()))?;
+        let resp = self
+            .send(cell, path, tenant_id, bytes, now_ms, None)
+            .await
+            .map_err(no_answer)?;
+        let status = resp.status().as_u16();
+        let buf = self
+            .read_body_max(resp, self.max_body(path))
+            .await
+            .inspect_err(|e| log_unread_body(cell, path, status, e))
+            .map_err(no_answer)?;
+        if status == 200 {
+            no_key_twice(cell, path, status, &buf)?;
+            return Ok(buf);
+        }
+        tracing::warn!(cell_id = %cell.cell_id, endpoint = path, status, "elsa cell gave no list");
+        match status == 500 && crate::blocks::is_plain(&buf) {
+            true => Err(upstream("cell can't read what it keeps")),
+            false => Err(unavailable()),
+        }
+    }
+
+    /// A catalog answer may list 512 workflows: it has its own bound. Every
+    /// other answer keeps `max_response_bytes`.
+    fn max_body(&self, path: &str) -> usize {
+        if path == PATH_WORKFLOW_CATALOG {
             MAX_CATALOG_RESPONSE_BYTES
         } else {
             self.s.max_response_bytes
-        };
-        let buf = self
-            .read_body_max(resp, max)
-            .await
-            .inspect_err(|e| log_unread_body(cell, path, status, e))?;
-        // A key named twice inside a free-form value (a call's `params`,
-        // such as two `from`) passes the typed decode, which keeps the last;
-        // the cell's checker never makes one, so the answer is refused
-        // whole. Only a repeat is refused here: a body that is not JSON
-        // fails the typed decode below, as before.
-        if tamma_brain_protocol::refuse_duplicate_keys(&buf)
-            == Err(tamma_brain_protocol::ERROR_DUPLICATE_KEY)
-        {
-            tracing::warn!(
-                cell_id = %cell.cell_id,
-                endpoint = path,
-                status,
-                body_bytes = buf.len(),
-                decode_kind = "duplicate_key",
-                "elsa cell response did not decode"
-            );
-            return Err(decode_error(&buf));
         }
-        Ok((buf, status))
     }
 
     /// Sign `bytes` for `cell` and POST them. Transport failures map to
@@ -3910,17 +3955,18 @@ impl ElsaCellBackend {
             blocks_v1: new_too.then_some(true),
             computer: None,
         };
-        match self
-            .call::<_, CellCatalogWire>(
-                &cell,
-                ctx.pool,
-                PATH_WORKFLOW_CATALOG,
-                &ctx.tenant_id,
-                &body,
-                now_ms,
-            )
-            .await
-        {
+        let (path, tenant) = (PATH_WORKFLOW_CATALOG, &ctx.tenant_id);
+        let answer: CoreResult<CellCatalogWire> = match new_too {
+            true => {
+                let buf = self.list_body(&cell, path, tenant, &body, now_ms).await?;
+                decode_body(&cell, path, 200, &buf)
+            }
+            false => {
+                self.call(&cell, ctx.pool, path, tenant, &body, now_ms)
+                    .await
+            }
+        };
+        match answer {
             Ok(mut resp) => {
                 let new = match new_too {
                     true => Some(NewVersions::read(
@@ -3933,9 +3979,6 @@ impl ElsaCellBackend {
                 // Elsewhere a start needs a title whatever the cell says.
                 listed.start_without_text &= ctx.pool == CellPool::Desktop;
                 Ok((listed, new))
-            }
-            Err(CoreError::NotFound(_) | CoreError::UnknownInstance) if new_too => {
-                Err(unavailable())
             }
             // An older cell image without the route lists nothing.
             Err(CoreError::NotFound(_) | CoreError::UnknownInstance) => {
@@ -4573,9 +4616,14 @@ impl ElsaCellBackend {
         // Each answer's drops are counted in its own call, so the count
         // holds when another cell's call fails the request.
         let answers = futures_util::future::join_all(cells.iter().map(|cell| async move {
-            let (buf, status) = self
-                .call_body(cell, ctx.pool, PATH_ACTIVE, &ctx.tenant_id, body, now_ms)
-                .await?;
+            let (path, tenant) = (PATH_ACTIVE, &ctx.tenant_id);
+            let (buf, status) = match new {
+                Some(_) => (self.list_body(cell, path, tenant, body, now_ms).await?, 200),
+                None => {
+                    self.call_body(cell, ctx.pool, path, tenant, body, now_ms)
+                        .await?
+                }
+            };
             let listed = new.map(|_| OpenRuns::read(&buf)).transpose()?;
             if new.is_some_and(|n| n.alone) {
                 return Ok((Vec::new(), false, false, listed));

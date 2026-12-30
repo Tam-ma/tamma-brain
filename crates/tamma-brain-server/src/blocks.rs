@@ -9,6 +9,17 @@
 //! `500`, with no body or `{}`: a cell can't read what it keeps of a run;
 //! then only `end` helps.
 //!
+//! The id of another person's run is `unknown_run` in every message, and to
+//! `where`, `end` and `report` that is also the answer for an id nobody has.
+//! `start` can't hide that an id is taken, since a free one begins a run: it
+//! says `unknown_run` and nothing about whose run it is or what it does. The
+//! ids are random UUIDs that the app makes.
+//!
+//! `no_block_version`, `unknown_run`, an end and a list are what an app may
+//! act on for good. Each rests on a clear answer: that there is no run, on
+//! one of every cell of the pool that can be asked. A path that isn't there,
+//! no answer, an unclear one and one that contradicts another are `503`.
+//!
 //! Only the cell knows a flow's fields, so it checks `inputs` and `state`.
 //! What can't be a name or a value of a flow by its form is replaced first:
 //! no free text leaves the gateway, and none is logged.
@@ -30,11 +41,11 @@ use serde::{
     Deserialize, Deserializer, Serialize,
 };
 use serde_json::{json, Map, Value};
-use tamma_brain_core::{auth::AuthContext, cells::PoolNeed, limits::Signal, CoreError, CoreResult};
+use tamma_brain_core::{auth::AuthContext, cells::PoolNeed, CoreError, CoreResult};
 use tamma_brain_protocol::{
-    admin::CellInfo, internal::InternalCaller, limits::MAX_ACTIVE_RUNS, refuse_duplicate_keys,
-    CellPool, ErrorCode, Role, WorkflowCatalogEntry, WorkflowCatalogResponse, WorkflowTier,
-    CLIENT_CAPABILITIES_HEADER, WORKFLOW_UNAVAILABLE_REASON,
+    admin::CellInfo, internal::InternalCaller, json_keys::MAX_JSON_DEPTH, limits::MAX_ACTIVE_RUNS,
+    refuse_duplicate_keys, CellPool, ErrorCode, Role, WorkflowCatalogEntry,
+    WorkflowCatalogResponse, WorkflowTier, CLIENT_CAPABILITIES_HEADER, WORKFLOW_UNAVAILABLE_REASON,
 };
 
 use crate::{
@@ -42,7 +53,7 @@ use crate::{
     client_version::{self, PlainVersion},
     error::ApiError,
     extract::{is_json, RunAuthed},
-    routes::{cell_failure, check_after_wait, json_bytes, signal, wait_pool, WaitTokenCheck},
+    routes::{cell_failure, check_after_wait, json_bytes, wait_pool, WaitTokenCheck},
     state::{AppState, WaitDeadline},
 };
 
@@ -51,7 +62,10 @@ pub const CAPABILITY: &str = "blocks_v1";
 
 const UNKNOWN_RUN: &str = "unknown_run";
 const NOT_PAID: &str = "ENTITLEMENT.TAMMA_AI_REQUIRED";
-const INVALID: &str = "invalid_state";
+pub(crate) const INVALID: &str = "invalid_state";
+
+/// Most members of `inputs` and of `state`. A real flow has a handful.
+const MAX_VALUES: usize = 256;
 
 type Object = Map<String, Value>;
 
@@ -146,16 +160,24 @@ impl What {
 
 // ---- Reading a message ----------------------------------------------------
 
-/// The JSON text with every whole number `-0` written as `0`. The parser
-/// reads it as the float `-0.0`, which is no whole number.
-fn plain_zeros(body: &[u8]) -> Cow<'_, [u8]> {
+/// The JSON text of a message, or `None` if it is nested deeper than the
+/// protocol allows. A whole number `-0` is written as `0`: the parser reads
+/// it as the float `-0.0`, which is no whole number.
+fn plain(body: &[u8]) -> Option<Cow<'_, [u8]>> {
     let mut out = Cow::Borrowed(body);
-    let (mut inside, mut escaped) = (false, false);
+    let (mut inside, mut escaped, mut depth) = (false, false, 0_usize);
     for (i, b) in body.iter().enumerate() {
         match b {
             _ if escaped => escaped = false,
             b'\\' if inside => escaped = true,
             b'"' => inside = !inside,
+            b'{' | b'[' if !inside => {
+                depth += 1;
+                if depth > MAX_JSON_DEPTH {
+                    return None;
+                }
+            }
+            b'}' | b']' if !inside => depth = depth.saturating_sub(1),
             b'-' if !inside && body.get(i + 1) == Some(&b'0') => {
                 // Not `-0.5`, `-0e1`, `-01` or the end of `1e-0`.
                 let more = body
@@ -169,7 +191,7 @@ fn plain_zeros(body: &[u8]) -> Cow<'_, [u8]> {
             _ => {}
         }
     }
-    out
+    Some(out)
 }
 
 /// A JSON value as it was written: names in order and with repeats, which a
@@ -312,7 +334,8 @@ fn field(kind: Kind, v: Node) -> Option<Value> {
         (Kind::Number, Node::Int(n)) => i32::try_from(n).ok()?.into(),
         (Kind::Values, Node::Object(entries)) => {
             let mut names = BTreeSet::new();
-            if !entries.iter().all(|(k, _)| names.insert(k.as_str())) {
+            let once = |(k, _): &(String, Node)| names.insert(k.clone());
+            if entries.len() > MAX_VALUES || !entries.iter().all(once) {
                 return None;
             }
             entries
@@ -328,7 +351,8 @@ fn field(kind: Kind, v: Node) -> Option<Value> {
 /// The message with exactly `fields`, each once, or its code. An unknown
 /// field comes before everything else.
 fn read(body: &[u8], fields: &[(&str, Kind)]) -> Result<Object, &'static str> {
-    let Ok(Node::Object(entries)) = serde_json::from_slice(&plain_zeros(body)) else {
+    let text = plain(body).ok_or(INVALID)?;
+    let Ok(Node::Object(entries)) = serde_json::from_slice(&text) else {
         return Err(INVALID);
     };
     if entries.iter().any(|(k, _)| fields.iter().all(|f| f.0 != k)) {
@@ -452,10 +476,12 @@ impl Answer {
             What::Start => same("flow", &a.flow),
             What::Report => {
                 let reported = sent.get("number").and_then(Value::as_i64)?;
+                // The first number is 1, and `stopped` only ends a run.
                 same("flow", &a.flow)
                     && same("version", &a.version)
+                    && reported > 0
                     && a.number >= reported
-                    && (a.ended.is_some() || a.number > reported)
+                    && (a.ended.is_some() || (a.number > reported && !same("result", "stopped")))
             }
             What::Where | What::End => true,
         };
@@ -501,7 +527,7 @@ fn read_code(bytes: &[u8]) -> Option<String> {
 }
 
 /// Whether a `500` is the plain one: no body at all, or an empty object.
-fn is_plain(bytes: &[u8]) -> bool {
+pub(crate) fn is_plain(bytes: &[u8]) -> bool {
     bytes.is_empty()
         || matches!(serde_json::from_slice(bytes), Ok(Node::Object(fields)) if fields.is_empty())
 }
@@ -524,6 +550,32 @@ enum Said {
 impl Said {
     fn is_unknown(&self) -> bool {
         matches!(self, Said::No(_, UNKNOWN_RUN))
+    }
+
+    /// Whether a cell can say this to a start after `before` to `where`. The
+    /// run may have gone on or ended in between. It never goes back, changes
+    /// its version or its end, and never becomes a new one, so what is only
+    /// said to a new run can't be said of it.
+    fn can_follow(&self, before: &Said) -> bool {
+        match (before, self) {
+            (_, Said::CantRead) => true,
+            (Said::Yes(_, b), Said::Yes(_, a)) => {
+                let still = a.number == b.number && a.state == b.state;
+                let on = match (&b.ended, &a.ended) {
+                    (Some(was), now) => still && now.as_ref() == Some(was),
+                    (None, None) if a.number == b.number => still && a.block == b.block,
+                    (None, _) => a.number >= b.number,
+                };
+                on && a.flow == b.flow && a.version == b.version
+            }
+            // Its block couldn't be handed out. Its end can.
+            (Said::No(..), Said::Yes(_, a)) => a.ended.is_some(),
+            (_, Said::No(_, code)) => {
+                ["other_computer", "run_id_taken", NOT_PAID].contains(code)
+                    || matches!(before, Said::No(_, was) if was == code)
+            }
+            _ => false,
+        }
     }
 }
 
@@ -589,23 +641,20 @@ impl ElsaCellBackend {
     }
 
     /// Asks every reachable cell of the pool until one knows the run, and
-    /// says which. Nobody knows it only if each of them says so. A cell from
-    /// before these messages has no such run if `old_cells_too`; else it
-    /// can't say. What a cell can't read may be this run, so that is the
-    /// answer if no other cell knows it.
+    /// says which. Nobody knows it only if each of them says so; a cell from
+    /// before these messages can't say. What a cell can't read may be this
+    /// run, so that is the answer if no other cell knows it.
     async fn find(
         &self,
         what: What,
         by: &Asker<'_>,
         message: &Object,
         cells: Vec<CellInfo>,
-        old_cells_too: bool,
     ) -> CoreResult<Option<(CellInfo, Said)>> {
         let (mut unclear, mut cant_read) = (false, None);
         for cell in cells {
             match self.ask(&cell, what, by, message).await {
                 Ok(said) if said.is_unknown() => {}
-                Ok(Said::NoSuchPath) if old_cells_too => {}
                 Ok(Said::NoSuchPath) | Err(_) => unclear = true,
                 Ok(Said::CantRead) => cant_read = Some((cell, Said::CantRead)),
                 Ok(said) => return Ok(Some((cell, said))),
@@ -622,7 +671,7 @@ impl ElsaCellBackend {
         if cells.is_empty() {
             return Err(unavailable());
         }
-        let found = self.find(what, by, message, cells, false).await?;
+        let found = self.find(what, by, message, cells).await?;
         Ok(found.map_or(Said::No(404, UNKNOWN_RUN), |(_, said)| said))
     }
 
@@ -653,13 +702,14 @@ impl ElsaCellBackend {
 
     /// A start. With `begin` a new run begins at the tenant's cell, if no
     /// cell knows it yet; without, a start goes only to a cell that has the
-    /// run already. `None`: there is no such run, and none was begun.
+    /// run already. `None`: there is no such run, and none was begun. `on`:
+    /// the way is switched on.
     async fn run_start(
         &self,
         by: &Asker<'_>,
         message: &Object,
         begin: bool,
-        old_cells_too: bool,
+        on: bool,
     ) -> CoreResult<Option<Started>> {
         let mut cells = self.cells_of(by.ctx.pool);
         let mut others = cells.clone();
@@ -680,9 +730,7 @@ impl ElsaCellBackend {
             .filter(|(k, _)| *k == "run_id")
             .map(|(k, v)| (k.clone(), v.clone()))
             .collect();
-        let found = self
-            .find(What::Where, by, &look, cells, old_cells_too)
-            .await?;
+        let found = self.find(What::Where, by, &look, cells).await?;
         let new = found.is_none();
         let only = |said| Some(Started { said, new: false });
         // To `where` an id is unknown too if it is somebody else's, or if
@@ -690,7 +738,7 @@ impl ElsaCellBackend {
         // from a free one, so each other cell is asked as for somebody who
         // doesn't pay: that never begins a run. Switched off, no start goes
         // out.
-        if new && !old_cells_too {
+        if new && on {
             if let Some(said) = self.named(by, message, others).await? {
                 return Ok(only(said));
             }
@@ -698,20 +746,28 @@ impl ElsaCellBackend {
         if matches!(found, Some((_, Said::CantRead))) {
             return Ok(only(Said::CantRead));
         }
-        let Some(cell) = found.map(|(cell, _)| cell).or(own) else {
-            return Ok(None);
+        let (cell, before) = match (found, own) {
+            (Some((cell, before)), _) => (cell, Some(before)),
+            (None, Some(own)) => (own, None),
+            (None, None) => return Ok(None),
         };
-        match self.ask(&cell, What::Start, by, message).await? {
-            Said::NoSuchPath => Err(unavailable()),
-            said => Ok(Some(Started {
-                new: new && matches!(said, Said::Yes(..)),
-                said,
-            })),
+        let said = self.ask(&cell, What::Start, by, message).await?;
+        if matches!(said, Said::NoSuchPath) {
+            return Err(unavailable());
         }
+        if before.is_some_and(|b| !said.can_follow(&b)) {
+            tracing::warn!(cell_id = %cell.cell_id, "elsa cell contradicts what it said of a run");
+            return Err(unavailable());
+        }
+        Ok(Some(Started {
+            new: new && matches!(said, Said::Yes(..)),
+            said,
+        }))
     }
 }
 
-/// What a cell said to a start, and whether it began the run with it.
+/// What a cell said to a start, and whether the run wasn't there before it:
+/// two equal starts at once can both see that.
 struct Started {
     said: Said,
     new: bool,
@@ -844,13 +900,18 @@ async fn message(
     }
     let by = Asker { ctx, paid, now_ms };
     let said = if what == What::Start {
-        let started = st.backend.run_start(&by, &sent, begin, !st.blocks_v1).await;
-        // Only a run that surely began counts, never a repeat, a refused start
-        // or one whose answer got lost: an app repeats a start until it hears.
-        // The answer goes out all the same; a block for too many runs holds
-        // from the next message on.
+        let started = st.backend.run_start(&by, &sent, begin, st.blocks_v1).await;
+        // This notices an app that runs away; it is no exact limit. A run
+        // that began counts, once, and no repeat or refused start does: an
+        // app repeats a start until it hears. One whose answer got lost
+        // isn't counted, and starts already on their way can pass the
+        // border. The answer goes out all the same; a block holds from the
+        // next message on. The limit on requests is another one.
         if matches!(started, Ok(Some(Started { new: true, .. }))) {
-            let _ = signal(&st, &seat, Signal::RunStarted, now_ms);
+            let run_id = text(&sent, "run_id").unwrap_or_default();
+            if st.anomaly.record_run(&seat, run_id, now_ms).is_err() {
+                st.metrics.anomaly_blocked();
+            }
         }
         started.map(|s| s.map(|s| s.said))
     } else {
@@ -934,12 +995,11 @@ fn cannot_read() -> Response {
 }
 
 /// A list with the fields of the form that failed: `500` if a cell gave one
-/// that can't be read, never a shorter or an empty one. No answer, or a cell
-/// that doesn't know the list, is `503`.
+/// that can't be read, never a shorter or an empty one. What isn't clear is
+/// `503`.
 pub(crate) fn list_failed(e: CoreError) -> Result<Response, ApiError> {
     match e {
         CoreError::CellUpstream(_) => Ok(cannot_read()),
-        CoreError::NotFound(_) | CoreError::UnknownInstance => Err(unavailable().into()),
         e => Err(e.into()),
     }
 }

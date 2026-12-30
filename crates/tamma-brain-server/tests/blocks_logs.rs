@@ -98,10 +98,7 @@ fn no_word_of_a_client_reaches_a_log_an_event_or_a_refusal() {
                     let r = c.post_with_headers(path, wrong.clone(), &knows).await;
                     assert!(!r.status.is_success(), "{path} {wrong}");
                     let said = String::from_utf8_lossy(&r.raw).to_lowercase();
-                    // Today's refusal of `active` names an unknown field.
-                    if path != "/v1/workflows/active" {
-                        assert!(!said.contains("canary"), "{path}: {said}");
-                    }
+                    assert!(!said.contains("canary"), "{path}: {said}");
                 }
             }
             let r = c.post_with_headers(path, m.clone(), &knows).await;

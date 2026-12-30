@@ -44,8 +44,8 @@ pub struct Store {
     pub runs: BTreeMap<String, Run>,
     /// Runs whose record isn't the one that was saved. Whose they are is known.
     pub damaged: BTreeSet<String>,
-    /// Damaged runs that were ended: their end stands apart, and they stay
-    /// damaged.
+    /// Damaged runs that were ended: their end stands apart. They stay
+    /// damaged and over, also if the record is put right.
     apart: BTreeSet<String>,
     /// Versions whose stored files are damaged.
     pub spoiled: BTreeSet<(String, String)>,
@@ -313,10 +313,11 @@ impl Store {
         }
     }
 
-    /// The run and its version are as they were saved.
+    /// The run and its version are as they were saved, and no end stands
+    /// apart.
     fn is_whole(&self, id: &str, r: &Run) -> bool {
         let version = (r.flow.clone(), r.version.clone());
-        !self.damaged.contains(id) && !self.spoiled.contains(&version)
+        !self.damaged.contains(id) && !self.apart.contains(id) && !self.spoiled.contains(&version)
     }
 
     /// How the run ended, if that can be shown. `cancelled` is the server's

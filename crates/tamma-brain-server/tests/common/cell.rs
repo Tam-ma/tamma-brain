@@ -219,6 +219,7 @@ struct Inner {
     /// The next request is done, and its answer lost on the way back.
     lose_reply: std::sync::atomic::AtomicBool,
     aim: Mutex<&'static str>,
+    fail_after: Mutex<Option<(u16, Value)>>,
     /// Every start as it came, before the typed decode.
     start_bodies: Mutex<Vec<Value>>,
     /// Per tenant, before `catalog_reply`.
@@ -347,6 +348,7 @@ impl MockCell {
             blocks: Mutex::new(None),
             lose_reply: std::sync::atomic::AtomicBool::new(false),
             aim: Mutex::new(""),
+            fail_after: Mutex::new(None),
         });
         let app = Router::new()
             .route(PATH_START, post(start))
@@ -681,6 +683,12 @@ impl MockCell {
         *self.inner.aim.lock().expect("lock") = path;
     }
 
+    /// After a [`Self::fail_next_with_text`] the answer to the request after
+    /// it.
+    pub fn answer_after(&self, status: u16, body: Value) {
+        *self.inner.fail_after.lock().expect("lock") = Some((status, body));
+    }
+
     /// The next request is done in the cell, and its answer gets lost.
     pub fn lose_next_reply(&self) {
         self.inner.lose_reply.store(true, Ordering::Relaxed);
@@ -856,6 +864,7 @@ fn record<T: serde::Serialize>(
         return None;
     }
     if let Some((code, text)) = inner.fail_text.lock().expect("lock").take() {
+        *inner.fail_error.lock().expect("lock") = inner.fail_after.lock().expect("lock").take();
         return Some(
             (
                 StatusCode::from_u16(code).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR),

@@ -280,6 +280,7 @@ Tamma Desktop only.
 | `/v1/runs/copy` | `{flow}`; answers `409 not_built_yet` for now |
 
 - Every field is needed, once, and no other is taken. The ids are UUIDs in small letters.
+  `inputs` and `state` have at most 256 members, and a message is nested at most 64 deep.
 - A refusal of the message is its status and `{"code": "…"}`, nothing else. What is refused for
   every call (`401`, `426`, `429`, `503`) has the usual error body.
 - **`503`, `408` or no answer: send the same message again.** It isn't known whether it was
@@ -288,13 +289,16 @@ Tamma Desktop only.
   `where` says so again and again, the run can only be ended: `end` still works. A list (below)
   that can't be read gets the same; keep what you knew before.
 - `end` answers `{run_id, ended}`, nothing else.
+- Take a run as ended only from an answer with `ended`, and start the old way only after
+  `404 no_block_version`. No other refusal, no error and no missing entry of a list says so.
 - `where`, `end` and the list of open runs (below) also answer after the subscription has ended;
   `start` and `report` then get `403` with `ENTITLEMENT.TAMMA_AI_REQUIRED`.
 - `start` and `report` of a client below the minimum version get `426`, after the sign-in and
   before the message is read. Nothing else gets it: `where`, `end` and the list still answer.
   Keep the report and send it after the update.
-- While it is switched off, `start` of a run that isn't there gets `404 no_block_version`;
-  a run that is there still answers every message. The five paths exist then too, on purpose,
+- While it is switched off, `start` of a run that isn't there gets `404 no_block_version`,
+  and `503` as long as a server can't say that it isn't; a run that is there still answers
+  every message. The five paths exist then too, on purpose,
   so that nobody loses a run that is open.
 - **The list of flows.** With `blocks_v1` in the request's `x-tamma-client-capabilities`,
   `/v1/workflows/catalog` has an entry of its own for every version in this form that isn't

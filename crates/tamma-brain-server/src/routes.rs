@@ -527,7 +527,7 @@ fn event(kind: AuditKind, tenant: &str, seat: &str, now: u64, detail: &'static s
 }
 
 /// Record an anomaly signal; converts a resulting block into a 429.
-pub(crate) fn signal(st: &AppState, seat: &str, s: Signal, now: u64) -> Result<(), ApiError> {
+fn signal(st: &AppState, seat: &str, s: Signal, now: u64) -> Result<(), ApiError> {
     st.anomaly.record(seat, s, now).map_err(|ms| {
         st.metrics.anomaly_blocked();
         ApiError::rate_limited(ms)
@@ -1909,7 +1909,12 @@ async fn active_runs(
             Err(code) => return Ok(blocks::invalid(code)),
         };
     }
-    let req: ActiveRunsRequest = decode_wire(&body)?;
+    let req: ActiveRunsRequest = match decode_wire(&body) {
+        Ok(req) => req,
+        // Today's refusal can repeat a name out of the request.
+        Err(_) if computer.is_some() => return Ok(blocks::invalid(blocks::INVALID)),
+        Err(e) => return Err(e),
+    };
     let declared = declared_capabilities(&headers)?;
     let seat = ctx.seat_key();
     let waited = wait_pool(
