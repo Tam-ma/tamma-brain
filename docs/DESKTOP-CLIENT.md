@@ -294,13 +294,15 @@ Tamma Desktop only.
   before the message is read. Nothing else gets it: `where`, `end` and the list still answer.
   Keep the report and send it after the update.
 - While it is switched off, `start` of a run that isn't there gets `404 no_block_version`;
-  a run that is there still answers every message.
+  a run that is there still answers every message. The five paths exist then too, on purpose,
+  so that nobody loses a run that is open.
 - **The list of flows.** With `blocks_v1` in the request's `x-tamma-client-capabilities`,
   `/v1/workflows/catalog` has an entry of its own for every version in this form that isn't
   withdrawn, beside the entry the flow has today, so an `id` can be there more than once. Such
   an entry also has `flow`, `version`, `form_version` and `piece`, and no `workflow_version`.
   `available` is true only for the version that a start takes. `withdrawn_versions` lists every
-  withdrawn version. Without the name in the header the list is as before.
+  withdrawn version. Without the name in the header the list is as before. With it, a list
+  that can't say this is an error (`500` with `{}`, or `503`), never the list of before.
 - **The open runs.** `/v1/workflows/active` with `blocks_v1` in the same header and
   `{"blocks_v1": true, "computer": "…"}`, both or neither, adds `blocks_v1_runs`:
   `{run_id, flow, version, block, on_this_computer}`, or `{run_id}` alone for one that can't be
