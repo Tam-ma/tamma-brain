@@ -176,6 +176,32 @@ pub mod limits {
     pub const MAX_PROVIDERS: usize = 16;
     pub const MAX_MODELS_PER_PROVIDER: usize = 32;
     pub const MAX_BODY_BYTES: usize = 256 * 1024;
+    /// Biggest flow file of `blocks.v1`; its publication takes no bigger one.
+    pub const MAX_FLOW_FILE_BYTES: usize = 2_000_000;
+    /// Most bytes one byte of a flow file takes in a message: a JSON writer
+    /// may write a character of one byte as `\u00XX`. Longer characters
+    /// grow less (2 to 6, 3 to 6, 4 to 12).
+    const FLOW_ESCAPE: usize = 6;
+    /// What a run message or its answer has beside what stands in the flow
+    /// file: its own field names, ids, numbers and names.
+    const RUN_MESSAGE_FRAME: usize = 4 * 1024;
+    /// Biggest `/v1/runs/start` and `/v1/runs/report`. Each input or field
+    /// is declared in the flow file, and its declaration there is longer than
+    /// any value it can have, so written plainly all of them together are
+    /// shorter than the file. 12,004,096 bytes.
+    pub const MAX_RUN_MESSAGE_BYTES: usize = MAX_FLOW_FILE_BYTES * FLOW_ESCAPE + RUN_MESSAGE_FRAME;
+    /// The same message as the gateway writes it for a cell, without who asks:
+    /// plainly, and nothing in it has a character to escape. One that is
+    /// bigger belongs to no flow.
+    pub const MAX_PLAIN_RUN_MESSAGE_BYTES: usize = MAX_FLOW_FILE_BYTES + RUN_MESSAGE_FRAME;
+    /// Biggest `start` and `report` a cell takes, with who asks.
+    pub const MAX_CELL_RUN_MESSAGE_BYTES: usize = MAX_FLOW_FILE_BYTES + MAX_BODY_BYTES;
+    /// Biggest answer to a run message. No part of the flow file is in it
+    /// more than twice: once in what is handed out (the block, its parts,
+    /// settings and texts), and once as a value or a name beside it (the
+    /// state, the ends, the counters, the parts of the app). 24,004,096 bytes.
+    pub const MAX_RUN_ANSWER_BYTES: usize =
+        2 * MAX_FLOW_FILE_BYTES * FLOW_ESCAPE + RUN_MESSAGE_FRAME;
     pub const MAX_CHILD_SUMMARIES: usize = 8;
     pub const MAX_EXACT_CALLS: usize = 16;
     /// Upper bound of an explicit `ExactCall::ProviderTurn::max_turns`; the lower bound is 1.

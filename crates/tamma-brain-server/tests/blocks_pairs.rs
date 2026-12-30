@@ -87,7 +87,7 @@ const CANT_KNOW: &[Entry] = &[
     ),
     (
         "A report doesn't know what other fields the flow has, nor of what kind.",
-        &["report, further on, another block", "report, further on, same block", "report, next number, another block", "report, same number, cancelled", "report, same number, cancelled, stopped reported", "report, same number, ended", "report, same number, stopped, stopped reported", "report, two on, same block"],
+        &["report, further on, another block", "report, further on, cancelled", "report, further on, ended", "report, further on, same block", "report, further on, stopped", "report, next number, another block", "report, next number, cancelled", "report, next number, stopped", "report, same number, cancelled", "report, same number, cancelled, stopped reported", "report, same number, ended", "report, same number, stopped, stopped reported", "report, two on, another block", "report, two on, cancelled", "report, two on, ended", "report, two on, same block", "report, two on, stopped"],
         &[("state", &[VALUE])],
     ),
     (
@@ -104,6 +104,11 @@ const CANT_KNOW: &[Entry] = &[
         "It follows from the ways and the counters. The gateway works out no way.",
         &["report, further on, another block", "report, further on, same block", "report, next number, another block", "report, two on, another block", "report, two on, same block", "start, further on, another block", "start, next number, another block", "start, two on, another block"],
         &[("ends_as_done", &[VALUE])],
+    ),
+    (
+        "It follows from the ways and the counters. The gateway works out no way.",
+        &["report, further on, another block", "report, further on, same block", "start, further on, same block"],
+        &[("at_limit", &[VALUE]), ("at_limit.*", &[VALUE])],
     ),
     (
         "It follows from the ways and the counters. The gateway works out no way.",
@@ -571,6 +576,141 @@ fn every_genuine_pair_passes() {
     assert_eq!(lanes.len(), LANES);
     println!("{} genuine pairs", pairs.len());
     assert!(pairs.len() > 700);
+}
+
+/// Answers the changes above don't come to, and one like each that can be.
+#[tokio::test]
+async fn the_judge_says_no_to_these_too() {
+    let (pairs, _) = pairs();
+    let h = harness();
+    let c = h.client("tenant-1", "seat-p").await;
+    let of = |flow: &str, message: &str, now: &str| {
+        let p = pairs.iter().find(|p| {
+            let before = p
+                .before
+                .as_ref()
+                .map_or(1, |b| b["number"].as_i64().expect("n"));
+            p.after["flow"] == flow
+                && p.message == message
+                && p.after["block"] == now
+                && p.after["number"] == 2
+                && before == 1
+        });
+        p.expect("a pair")
+    };
+    let report = of("ends-with-a-field", "report", "work");
+    let sent = |k: &str, v: Value| {
+        let mut m = report.send.clone();
+        m[k] = v;
+        m
+    };
+    let got = |path: &[&str], v: Value| {
+        let path: Vec<_> = path.iter().map(ToString::to_string).collect();
+        changed(&report.after, &path, Some(&v))
+    };
+    let words = |values: Value| {
+        let declared = json!({"type": "word", "values": values});
+        let after = got(&["definition", "state", "told"], declared);
+        changed(
+            &after,
+            &["state".into(), "told".into()],
+            Some(&json!("yes")),
+        )
+    };
+    let mut no_word = words(json!([false]));
+    no_word["state"]["told"] = json!(false);
+    let over = |ended: &str, number: i64| {
+        json!({"run_id": report.after["run_id"], "flow": report.after["flow"],
+               "version": report.after["version"], "state": report.after["state"],
+               "number": number, "ended": ended})
+    };
+    let good = report.after.clone();
+    let long = |n: usize| json!(format!("4.{}", "1".repeat(n - 2)));
+    for (send, after, can_be) in [
+        (sent("number", json!(1)), good.clone(), true),
+        (sent("number", json!(0)), good.clone(), false),
+        (sent("number", json!(-1)), good.clone(), false),
+        (report.send.clone(), words(json!(["yes"])), true),
+        (report.send.clone(), no_word, false),
+        (report.send.clone(), got(&["form_version"], long(20)), true),
+        (report.send.clone(), got(&["form_version"], long(21)), false),
+        (report.send.clone(), got(&["piece"], json!(u32::MAX)), true),
+        (
+            report.send.clone(),
+            got(&["piece"], json!(1_u64 << 32)),
+            false,
+        ),
+        // Nobody has the server's own word as a result.
+        (sent("result", json!("cancelled")), good.clone(), false),
+        (
+            sent("result", json!("cancelled")),
+            over("completed", 1),
+            false,
+        ),
+        (
+            sent("result", json!("cancelled")),
+            over("stopped", 1),
+            false,
+        ),
+        (
+            sent("result", json!("cancelled")),
+            over("cancelled", 2),
+            false,
+        ),
+        (
+            sent("result", json!("cancelled")),
+            over("cancelled", 1),
+            true,
+        ),
+    ] {
+        let p = Pair {
+            message: "report".into(),
+            send,
+            before: None,
+            after: after.clone(),
+            change: false,
+        };
+        assert_eq!(
+            as_judged(&c, &p, None, &after).await,
+            can_be,
+            "{} {after}",
+            p.send
+        );
+    }
+}
+
+/// `names.json` comes from the shapes the form allows. Whatever a block names
+/// has to come with it, and a word of the flow is never taken for a name.
+#[tokio::test]
+async fn what_the_shapes_name_comes_with_a_block() {
+    let (pairs, _) = pairs();
+    let report = pairs.iter().find(|p| {
+        p.message == "report" && p.after["number"] == 2 && p.after.get("block").is_some()
+    });
+    let report = report.expect("a report");
+    let h = harness();
+    let c = h.client("tenant-1", "seat-p").await;
+    let cases = shared("names");
+    let mut left_out = 0;
+    for case in cases.as_array().expect("cases") {
+        let mut after = report.after.clone();
+        for (k, v) in case["answer"].as_object().expect("answer") {
+            after[k] = v.clone();
+        }
+        after["block"] = json!("look");
+        after["at_limit"] = json!([]);
+        let name = &case["name"];
+        assert!(as_judged(&c, report, None, &after).await, "{name}");
+        for k in ["parts", "settings", "texts"] {
+            for needed in case["answer"][k].as_object().expect("names").keys() {
+                let less = changed(&after, &[k.into(), needed.clone()], None);
+                let passed = as_judged(&c, report, None, &less).await;
+                assert!(!passed, "{name}, without {needed}");
+                left_out += 1;
+            }
+        }
+    }
+    assert!(left_out > 100, "{left_out}");
 }
 
 #[test]

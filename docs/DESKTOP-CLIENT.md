@@ -280,7 +280,12 @@ Tamma Desktop only.
 | `/v1/runs/copy` | `{flow}`; answers `409 not_built_yet` for now |
 
 - Every field is needed, once, and no other is taken. The ids are UUIDs in small letters.
-  `inputs` and `state` have at most 256 members, and a message is nested at most 64 deep.
+  `inputs` and `state` have as many members as the flow declares; there is no other limit on
+  them. A `start` or a `report` has at most 12,004,096 bytes, which is more than the biggest
+  flow file (2,000,000 bytes) can need, however its report is written; written plainly (no
+  escapes, no spaces) that is at most 2,004,096 bytes. The other three have at most 256 KiB. A
+  message is nested at most 64 deep. A bigger or deeper one gets `400` with `invalid_state`,
+  or `413` from the router in front.
 - A refusal of the message is its status and `{"code": "…"}`, nothing else. What is refused for
   every call (`401`, `426`, `429`, `503`) has the usual error body.
 - **`503`, `408` or no answer: send the same message again.** It isn't known whether it was

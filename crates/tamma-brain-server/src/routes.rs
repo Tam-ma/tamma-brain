@@ -22,14 +22,15 @@ use tamma_brain_core::{
     CoreError,
 };
 use tamma_brain_protocol::{
-    limits::MAX_BODY_BYTES, ActiveRunsRequest, CancelOpenRunOutcome, CancelOpenRunRequest,
-    CancelRunRequest, CellPool, ContinueRunOutcome, ContinueRunRequest, Decision, EraseSeatRequest,
-    EraseSeatResponse, ErrorCode, EvaluateRequest, NextStepRequest, ObjectOnly, OpenRunsRequest,
-    OrcDecideRequest, RegisterDeviceRequest, RespondRequest, RevokeDeviceRequest,
-    RevokeDeviceResponse, RunEventsRequest, StartRunRequest, CLIENT_CAPABILITIES_HEADER,
-    DPOP_AUTHORIZER_HEADER, DPOP_HEADER, GATEWAY_CAPABILITIES, GATEWAY_CAPABILITIES_HEADER,
-    IDEMPOTENT_REPLAY_HEADER, PROTOCOL_VERSION, PROTOCOL_VERSION_HEADER, PROTOCOL_VERSION_V2,
-    PROTOCOL_VERSION_V3, WORKFLOW_CATALOG_PATH,
+    limits::{MAX_BODY_BYTES, MAX_RUN_MESSAGE_BYTES},
+    ActiveRunsRequest, CancelOpenRunOutcome, CancelOpenRunRequest, CancelRunRequest, CellPool,
+    ContinueRunOutcome, ContinueRunRequest, Decision, EraseSeatRequest, EraseSeatResponse,
+    ErrorCode, EvaluateRequest, NextStepRequest, ObjectOnly, OpenRunsRequest, OrcDecideRequest,
+    RegisterDeviceRequest, RespondRequest, RevokeDeviceRequest, RevokeDeviceResponse,
+    RunEventsRequest, StartRunRequest, CLIENT_CAPABILITIES_HEADER, DPOP_AUTHORIZER_HEADER,
+    DPOP_HEADER, GATEWAY_CAPABILITIES, GATEWAY_CAPABILITIES_HEADER, IDEMPOTENT_REPLAY_HEADER,
+    PROTOCOL_VERSION, PROTOCOL_VERSION_HEADER, PROTOCOL_VERSION_V2, PROTOCOL_VERSION_V3,
+    WORKFLOW_CATALOG_PATH,
 };
 use tower::ServiceBuilder;
 use tower_http::{
@@ -67,8 +68,15 @@ pub fn build_router(state: AppState) -> Router {
         .route("/v1/workflows/open/cancel", post(cancel_open_run))
         .route("/v1/workflows/continue", post(continue_run))
         .route("/v1/workflows/cancel", post(cancel_run))
-        .route("/v1/runs/start", post(blocks::start))
-        .route("/v1/runs/report", post(blocks::report))
+        // These two hold what a flow declares, so they have their own limit.
+        .route(
+            "/v1/runs/start",
+            post(blocks::start).layer(DefaultBodyLimit::max(MAX_RUN_MESSAGE_BYTES)),
+        )
+        .route(
+            "/v1/runs/report",
+            post(blocks::report).layer(DefaultBodyLimit::max(MAX_RUN_MESSAGE_BYTES)),
+        )
         .route("/v1/runs/where", post(blocks::where_is))
         .route("/v1/runs/end", post(blocks::end))
         .route("/v1/runs/copy", post(blocks::copy))

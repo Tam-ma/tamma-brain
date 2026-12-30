@@ -55,8 +55,18 @@ pub const ERASE_PATH: &str = "/v1/seats/erase";
 /// without it is the admin bearer.
 pub const DPOP_HEADER: &str = "x-tamma-dpop";
 /// Bodies above this are refused by the router with 413, as both backends
-/// would (they cap at 256 KiB), without reading them.
+/// would (they cap at 256 KiB), without reading them. [`max_body`] has the
+/// two paths with more.
 pub const MAX_ROUTED_BODY: usize = 256 * 1024;
+
+/// The biggest body the router takes for a path: the limit the Full gateway
+/// has for it.
+pub fn max_body(path: &str) -> usize {
+    match path {
+        "/v1/runs/start" | "/v1/runs/report" => tamma_brain_protocol::limits::MAX_RUN_MESSAGE_BYTES,
+        _ => MAX_ROUTED_BODY,
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Target {
@@ -611,6 +621,25 @@ mod tests {
             Some("Bearer a.!!!.c"),
         ] {
             assert_eq!(route_by_tier(junk), Target::Hetzner, "{junk:?}");
+        }
+    }
+
+    #[test]
+    fn only_two_paths_take_more() {
+        use tamma_brain_protocol::limits::{MAX_BODY_BYTES, MAX_RUN_MESSAGE_BYTES};
+        assert_eq!(MAX_ROUTED_BODY, MAX_BODY_BYTES);
+        for path in ["/v1/runs/start", "/v1/runs/report"] {
+            assert_eq!(max_body(path), MAX_RUN_MESSAGE_BYTES);
+        }
+        for path in [
+            "/v1/runs/where",
+            "/v1/runs/end",
+            "/v1/runs/copy",
+            "/v1/runs/start/",
+            "/v1/workflows/start",
+            "/",
+        ] {
+            assert_eq!(max_body(path), MAX_BODY_BYTES, "{path}");
         }
     }
 

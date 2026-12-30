@@ -2770,7 +2770,11 @@ impl ElsaCellBackend {
     }
 
     /// Read a success body of at most `max` bytes.
-    async fn read_body_max(&self, mut resp: reqwest::Response, max: usize) -> CoreResult<Vec<u8>> {
+    pub(crate) async fn read_body_max(
+        &self,
+        mut resp: reqwest::Response,
+        max: usize,
+    ) -> CoreResult<Vec<u8>> {
         if resp.content_length().is_some_and(|n| n > max as u64) {
             return Err(upstream("cell response too large"));
         }

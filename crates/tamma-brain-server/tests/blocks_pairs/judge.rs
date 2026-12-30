@@ -5,10 +5,25 @@
 //! It is given what the request knows (the message, and for a start what
 //! `where` said just before) and an answer, and looks for a row of reports
 //! that leads from the one to the other: by the blocks that are known here
-//! and by blocks nobody has seen. What it leaves open: where the ways of a
-//! block lead and what a counter stands at (so also which word a run ends
-//! with, `ends_as_done` and `at_limit`), that a field begins with its default,
-//! and what is inside a flow and only handed on to the app.
+//! and by blocks nobody has seen.
+//!
+//! What it doesn't look at:
+//! - Whether what was sent and what `where` said are genuine. It takes both
+//!   as they are, and looks at them only for the number, the result and the
+//!   fields of a report.
+//! - Where the ways of a block lead, though they stand in its `routes`: so
+//!   which block comes next, with which word a run ends, `ends_as_done` beyond
+//!   its words, and what a counter stands at (`at_limit`).
+//! - That a field begins with its default.
+//! - That a block that asks never comes back. The app looks at that.
+//! - What is inside a flow and only handed on: texts, steps, tools, actions,
+//!   and of a declaration all but whether the values at hand fit it.
+//! - Whether every part, setting and text that came is needed.
+//! - The size of an answer, and how its JSON is written (a name twice, the
+//!   depth): it is given a value.
+//!
+//! Two lengths aren't in the form. They are agreed between server and cell:
+//! 20 characters for a form version, 32 bits for a piece.
 
 use std::collections::BTreeSet;
 
@@ -101,7 +116,7 @@ fn allowed(declared: &Value, v: &Value) -> bool {
         }
         Some("word") => declared["values"]
             .as_array()
-            .is_some_and(|words| words.contains(v)),
+            .is_some_and(|words| is_name(v) && words.contains(v)),
         Some(t @ ("bool" | "id")) => kind(v) == Some(t),
         // Of a later form: nobody here can say.
         _ => is_name(&declared["type"]),
@@ -189,8 +204,16 @@ fn whole(a: &Value) -> Verdict {
     // What comes with it.
     let version = a["form_version"].as_str().unwrap_or_default();
     let digits = |n: &str| !n.is_empty() && n.chars().all(|c| c.is_ascii_digit());
-    must(version.split('.').all(digits), "no version of a form")?;
-    must(a["piece"].as_u64().is_some_and(|p| p > 0), "no piece")?;
+    must(
+        version.len() <= 20 && version.split('.').all(digits),
+        "no version of a form",
+    )?;
+    let piece = a["piece"].as_u64().unwrap_or_default();
+    must((1..1 << 32).contains(&piece), "no piece")?;
+    must(
+        version != "4.0" || options.contains("stopped") && !options.contains("cancelled"),
+        "every block has `stopped`, and none has the server's own word",
+    )?;
     let done = names(&a["ends_as_done"]).ok_or("no list of ends")?;
     must(
         !done.contains("stopped") && done.is_subset(&options),
@@ -233,9 +256,17 @@ fn whole(a: &Value) -> Verdict {
 enum Who {
     /// The first report since then is its.
     First,
-    /// The block that is open in the answer, if it is another one.
+    /// The block that is open in the answer, if it is another one and its
+    /// report can have let the run go on.
     Now,
     Unseen,
+}
+
+/// Whether the run can go on after a report of this block. `stopped` only
+/// ends it, and changes no field.
+fn goes_on(block: &Value) -> bool {
+    let results = names(&block["definition"]["options"]).unwrap_or_default();
+    results.iter().any(|r| *r != "stopped")
 }
 
 /// Every row of `n` reports. Which ways lead from one to the next, nobody
@@ -334,14 +365,26 @@ pub fn possible(message: &str, send: &Value, before: Option<&Value>, after: &Val
                 one_version(known, after)?;
             }
             fit(&fields_of(known), state)?;
+            if !goes_on(known) {
+                return must(
+                    ahead == 0 && (ended == Some("stopped") || by_person) && state == values,
+                    "its only result ends the run there and changes nothing",
+                );
+            }
             fields_of(known)
         }
         "report" => {
+            let number = send["number"].as_i64().unwrap_or_default();
+            must(number > 0, "no block was handed out with that number")?;
             // The end came first: nobody looked at the report.
             if by_person && ahead == 0 {
                 return Ok(());
             }
             must(reports > 0, "the report was taken, so it isn't open there")?;
+            must(
+                send["result"] != "cancelled",
+                "the server's own word: no block has that result",
+            )?;
             if send["result"] == "stopped" {
                 return must(
                     ended == Some("stopped") && ahead == 0 && values.is_empty(),
@@ -396,7 +439,7 @@ pub fn possible(message: &str, send: &Value, before: Option<&Value>, after: &Val
         );
     }
     must(
-        reachable(&changed, reports - 1, another),
+        reachable(&changed, reports - 1, another && goes_on(after)),
         "changed by nobody who can have reported since",
     )
 }

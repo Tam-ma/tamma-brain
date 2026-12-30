@@ -55,7 +55,7 @@ use tamma_brain_protocol::{
     admin::{CellInfo, CellStatus},
     internal::InternalCaller,
     json_keys::MAX_JSON_DEPTH,
-    limits::MAX_ACTIVE_RUNS,
+    limits::{MAX_ACTIVE_RUNS, MAX_PLAIN_RUN_MESSAGE_BYTES, MAX_RUN_ANSWER_BYTES},
     refuse_duplicate_keys, CellPool, ErrorCode, Role, WorkflowCatalogEntry,
     WorkflowCatalogResponse, WorkflowTier, CLIENT_CAPABILITIES_HEADER, WORKFLOW_UNAVAILABLE_REASON,
 };
@@ -73,11 +73,12 @@ use crate::{
 pub const CAPABILITY: &str = "blocks_v1";
 
 const UNKNOWN_RUN: &str = "unknown_run";
+/// The result every block has: it ends the run, and nothing else.
+const STOPPED: &str = "stopped";
+/// How a run ends that a person ended. No block has it as a result.
+const CANCELLED: &str = "cancelled";
 const NOT_PAID: &str = "ENTITLEMENT.TAMMA_AI_REQUIRED";
 pub(crate) const INVALID: &str = "invalid_state";
-
-/// Most members of `inputs` and of `state`. A real flow has a handful.
-const MAX_VALUES: usize = 256;
 
 /// How long after the gateway took a start it can still go to a cell. When a
 /// flow gets its first version of this form, a cell begins no run of it for
@@ -178,12 +179,18 @@ impl What {
 
 // ---- Reading a message ----------------------------------------------------
 
+/// Most entries of all objects in a message: the shortest, `"a":0,`, has 6
+/// bytes, and no message is longer than [`MAX_PLAIN_RUN_MESSAGE_BYTES`] when
+/// it is written plainly.
+const MAX_ENTRIES: usize = MAX_PLAIN_RUN_MESSAGE_BYTES / 6;
+
 /// The JSON text of a message, or `None` if it is nested deeper than the
-/// protocol allows. A whole number `-0` is written as `0`: the parser reads
+/// protocol allows, or has more entries than fit in any message. That is
+/// found before anything of it is built. A whole number `-0` is written as `0`: the parser reads
 /// it as the float `-0.0`, which is no whole number.
 fn plain(body: &[u8]) -> Option<Cow<'_, [u8]>> {
     let mut out = Cow::Borrowed(body);
-    let (mut inside, mut escaped, mut depth) = (false, false, 0_usize);
+    let (mut inside, mut escaped, mut depth, mut entries) = (false, false, 0_usize, 0_usize);
     for (i, b) in body.iter().enumerate() {
         match b {
             _ if escaped => escaped = false,
@@ -196,6 +203,12 @@ fn plain(body: &[u8]) -> Option<Cow<'_, [u8]>> {
                 }
             }
             b'}' | b']' if !inside => depth = depth.saturating_sub(1),
+            b':' if !inside => {
+                entries += 1;
+                if entries > MAX_ENTRIES {
+                    return None;
+                }
+            }
             b'-' if !inside && body.get(i + 1) == Some(&b'0') => {
                 // Not `-0.5`, `-0e1`, `-01` or the end of `1e-0`.
                 let more = body
@@ -353,7 +366,7 @@ fn field(kind: Kind, v: Node) -> Option<Value> {
         (Kind::Values, Node::Object(entries)) => {
             let mut names = BTreeSet::new();
             let once = |(k, _): &(String, Node)| names.insert(k.clone());
-            if entries.len() > MAX_VALUES || !entries.iter().all(once) {
+            if !entries.iter().all(once) {
                 return None;
             }
             entries
@@ -386,6 +399,12 @@ fn read(body: &[u8], fields: &[(&str, Kind)]) -> Result<Object, &'static str> {
         if out.insert(k, field(kind, v).ok_or(INVALID)?).is_some() {
             return Err(INVALID);
         }
+    }
+    // Written plainly, as it goes to a cell. No flow needs more, and a cell
+    // doesn't take it.
+    let written = serde_json::to_vec(&out).map_err(|_| INVALID)?;
+    if written.len() > MAX_PLAIN_RUN_MESSAGE_BYTES {
+        return Err(INVALID);
     }
     Ok(out)
 }
@@ -495,7 +514,7 @@ fn are_names<'a>(names: impl IntoIterator<Item = &'a str>) -> bool {
 /// The results of a block, if it has the shape every block has: its name, its
 /// results with a way for each, its fields and what is inside. Whether it is
 /// the right block and a good one is the cell's to know, which has the flow.
-fn results_of<'a>(definition: &'a Object, block: &str) -> Option<Vec<&'a str>> {
+fn results_of<'a>(definition: &'a Object, block: &str) -> Option<BTreeSet<&'a str>> {
     let object = |k: &str| definition.get(k).and_then(Value::as_object);
     let options = definition.get("options")?.as_array()?;
     let options: Vec<&str> = options.iter().map(Value::as_str).collect::<Option<_>>()?;
@@ -510,7 +529,7 @@ fn results_of<'a>(definition: &'a Object, block: &str) -> Option<Vec<&'a str>> {
         && state.iter().all(|(k, d)| is_name(k) && d.is_object())
         && !stages.is_empty()
         && stages.iter().all(Value::is_object);
-    ok.then_some(options)
+    ok.then(|| options.into_iter().collect())
 }
 
 /// The fields of an answer: `run_id`, `flow`, `version`, `number`, `state`
@@ -540,14 +559,18 @@ impl Answer {
             (None, Some(block)) => {
                 let results = results_of(a.definition.as_ref()?, block)?;
                 let done = a.ends_as_done.as_ref()?;
+                let known = a.form_version.as_deref() == Some(KNOWN_FORM);
                 is_name(block)
+                    // Every block can end the run, and only a person's end
+                    // is called `cancelled`.
+                    && (!known || results.contains(STOPPED) && !results.contains(CANCELLED))
                     && count == OPEN_FIELDS
                     && is_form_version(a.form_version.as_ref()?)
                     && a.piece? > 0
                     && are_names(done.iter().map(String::as_str))
                     && done
                         .iter()
-                        .all(|w| w != "stopped" && results.contains(&w.as_str()))
+                        .all(|w| w != STOPPED && results.contains(w.as_str()))
                     && are_names(a.at_limit.as_ref()?.iter().map(String::as_str))
                     && [&a.app_parts, &a.parts, &a.settings, &a.texts]
                         .iter()
@@ -566,19 +589,21 @@ impl Answer {
             }
             What::Report => {
                 let reported = sent.get("number").and_then(Value::as_i64)?;
-                let stopped = same("result", "stopped");
+                let stopped = same("result", STOPPED);
                 let told = sent.get("state").and_then(Value::as_object)?;
                 let kept = told.iter().all(|(k, v)| a.state.get(k) == Some(v));
                 let goes_with = match a.ended.as_deref() {
                     // A person ended it before this report came, so nobody
                     // looked at what it says.
-                    Some("cancelled") if a.number == reported => true,
+                    Some(CANCELLED) if a.number == reported => true,
                     // `stopped` ends the run there, and has no values.
-                    Some("stopped") if stopped => a.number == reported && told.is_empty(),
-                    _ if stopped => false,
+                    Some(STOPPED) if stopped => a.number == reported && told.is_empty(),
+                    // The other word is the server's own: no block has it as
+                    // a result, so no report with it was taken.
+                    _ if stopped || same("result", CANCELLED) => false,
                     // Over with this report, at the block right after it, or
                     // ended there by a person: the reported values are there.
-                    None | Some("cancelled") if a.number == reported + 1 => kept,
+                    None | Some(CANCELLED) if a.number == reported + 1 => kept,
                     Some(_) if a.number == reported => kept,
                     // Later blocks can have changed them. The state still has
                     // each of them, with a value of the same kind.
@@ -613,6 +638,24 @@ impl Answer {
     /// has one of them.
     fn declared(&self) -> Option<&Object> {
         self.definition.as_ref()?.get("state")?.as_object()
+    }
+
+    /// Whether a report of its block can let the run go on, and change its
+    /// fields: it has a result besides `stopped`. That one only ends the
+    /// run, and has no values.
+    fn can_go_on(&self) -> bool {
+        let options = self.definition.as_ref().and_then(|d| d.get("options"));
+        let mut options = options.and_then(Value::as_array).into_iter().flatten();
+        options.any(|o| o != STOPPED)
+    }
+
+    /// Whether its block can have reported since `before`, or its fields are
+    /// as they were.
+    fn can_have_reported_since(&self, before: &Answer) -> bool {
+        let mut fields = self.declared().into_iter().flat_map(Object::keys);
+        self.ended.is_some()
+            || self.can_go_on()
+            || fields.all(|k| self.state.get(k) == before.state.get(k))
     }
 
     /// Whether each field of its block has a value in the state of `other`
@@ -817,18 +860,21 @@ impl Said {
                 // blocks nobody knows here, so any other field can be theirs.
                 let on = match a.ended.as_deref() {
                     // A person ended it, without a report.
-                    Some("cancelled") if still => a.state == b.state,
+                    Some(CANCELLED) if still => a.state == b.state,
+                    // The first one can only have been `stopped`.
+                    Some(STOPPED) if still && !b.can_go_on() => a.state == b.state,
+                    _ if !b.can_go_on() => false,
                     // One. A way of any result can end it as `stopped`.
                     Some(end) if still => {
                         let done = b.ends_as_done.as_ref().is_some_and(|w| !w.is_empty());
-                        (done || end == "stopped") && a.keeps_what_others_said(b)
+                        (done || end == STOPPED) && a.keeps_what_others_said(b)
                     }
-                    None | Some("cancelled") if ahead == 1 => a.keeps_what_others_said(b),
+                    None | Some(CANCELLED) if ahead == 1 => a.keeps_what_others_said(b),
                     // Two, and which block is open now is known.
                     None if ahead == 2 => a.has_one_other_report_since(b),
                     _ => ahead > 0,
                 };
-                on && a.same_version(b)
+                on && a.can_have_reported_since(b) && a.same_version(b)
             }
             // Its block couldn't be handed out. Its end can. A run of the
             // other way never becomes one of this.
@@ -891,7 +937,7 @@ impl ElsaCellBackend {
             .send(cell, path, &by.ctx.tenant_id, bytes, by.now_ms, None)
             .await?;
         let status = resp.status().as_u16();
-        let body = self.read_body(resp).await?;
+        let body = self.read_body_max(resp, MAX_RUN_ANSWER_BYTES).await?;
         // Who doesn't pay never gets a block, and who pays is never told
         // otherwise.
         let unpaid = what.paid_only() && !by.paid;
@@ -1305,7 +1351,7 @@ fn text<'a>(m: &'a Object, k: &str) -> Option<&'a str> {
 /// Run, block, number and result; never the state or the computer.
 fn log_answer(what: What, sent: &Object, a: &Answer) {
     // A run ended by a person takes no result, so nobody has checked it.
-    let checked = a.ended.as_deref() != Some("cancelled");
+    let checked = a.ended.as_deref() != Some(CANCELLED);
     let number = sent.get("number").and_then(Value::as_i64);
     tracing::info!(
         what = what.name(),
