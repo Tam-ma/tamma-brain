@@ -1472,6 +1472,8 @@ async fn a_start_that_contradicts_the_look_before_it_is_not_clear() {
         json!({"run_id": RUN, "flow": "sample-flow", "version": "2.0.0", "number": number,
                "state": at_2["state"], "ended": ended})
     };
+    let mut elsewhere = with(&at_2, "block", json!("elsewhere"));
+    elsewhere["definition"]["stage_id"] = json!("elsewhere");
     let state = json!({"tracker": "none", "filed": false, "file_tries": 0});
     // What `where` said, what the start says, and whether both can be true.
     for (name, before, after, right) in [
@@ -1494,12 +1496,7 @@ async fn a_start_that_contradicts_the_look_before_it_is_not_clear() {
             false,
         ),
         ("another state", &at_2, with(&at_2, "state", state), false),
-        (
-            "another block",
-            &at_3,
-            with(&at_2, "number", json!(3)),
-            false,
-        ),
+        ("another block", &at_2, elsewhere, false),
         ("open again", &over(2, "completed"), at_2.clone(), false),
         (
             "open again, later",
