@@ -2,11 +2,17 @@
 //! machine. `tests/blocks-v1/pairs.json` has genuine pairs of the form's
 //! reference server: what `where` said and what the same start gets after
 //! it, or a report and what it gets. All of them pass. Then ONE thing in the
-//! second answer is changed at a time, everywhere the gateway reads. Each
-//! change is refused or stands in [`CANT_KNOW`], with the reason, and no
-//! entry of that list is there for nothing.
+//! second answer is changed at a time, everywhere the gateway reads.
+//!
+//! `judge` says of each CHANGED answer whether the server could have said it.
+//! If not, the gateway has to refuse it. If so, the gateway has to let it
+//! through, or it would stop a healthy run; and why it can't know better
+//! stands in [`CANT_KNOW`], where no line is there for nothing. The same for
+//! two changes at once and for any two answers about one flow.
 
 mod common;
+#[path = "blocks_pairs/judge.rs"]
+mod judge;
 
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -24,7 +30,7 @@ const ANOTHER_ID: &str = "0a1b2c3d-1111-4222-8333-444455556666";
 /// So many threads, each with a gateway of its own.
 const LANES: usize = 4;
 
-/// Reason, and for which pairs (`*` at the end: all that begin so), at which
+/// Reason, and in which answers (as they are after the change), at which
 /// place, by which change the gateway can't know better.
 type Entry = (
     &'static str,
@@ -34,8 +40,6 @@ type Entry = (
 
 const VALUE: &str = "another value";
 const KIND: &str = "another kind";
-/// Whatever the change is: see [`contradicts`].
-const NEVER: &str = "against a declaration";
 const LESS: &str = "left out";
 const MORE: &str = "added";
 const FROM: &str = "from another";
@@ -43,47 +47,47 @@ const FROM: &str = "from another";
 const CANT_KNOW: &[Entry] = &[
     (
         "The run can have gone on further, and a way can lead back to the same block.",
-        &["report, later, cancelled", "report, later, completed", "report, later, open, another block", "report, later, open, same block", "report, later, stopped", "report, next number, cancelled", "report, next number, completed", "report, next number, open", "report, next number, stopped", "report, same number, completed", "report, same number, stopped", "start, later, cancelled", "start, later, completed", "start, later, open, another block", "start, later, open, same block", "start, later, stopped", "start, next number, cancelled", "start, next number, completed", "start, next number, open", "start, next number, stopped", "start, same number, cancelled", "start, same number, completed", "start, same number, open", "start, same number, stopped"],
+        &["report, further on, another block", "report, further on, cancelled", "report, further on, ended", "report, further on, same block", "report, further on, stopped", "report, next number, another block", "report, next number, cancelled", "report, next number, ended", "report, next number, same block", "report, next number, stopped", "report, same number, cancelled", "report, same number, ended", "report, same number, stopped", "report, two on, another block", "report, two on, cancelled", "report, two on, ended", "report, two on, same block", "report, two on, stopped", "start, further on, another block", "start, further on, cancelled", "start, further on, ended", "start, further on, same block", "start, further on, stopped", "start, next number, another block", "start, next number, cancelled", "start, next number, ended", "start, next number, same block", "start, next number, stopped", "start, same number, same block", "start, same number, stopped", "start, two on, another block", "start, two on, cancelled", "start, two on, ended", "start, two on, same block", "start, two on, stopped"],
         &[("number", &[VALUE])],
     ),
     (
         "How it ended follows from the ways and the report before it. The gateway works out no way.",
-        &["report, later, cancelled", "report, later, completed", "report, later, stopped", "report, next number, cancelled", "report, next number, completed", "report, next number, stopped", "report, same number, cancelled, stopped reported", "report, same number, completed", "report, same number, stopped", "report, same number, stopped, stopped reported", "start, later, cancelled", "start, later, completed", "start, later, stopped", "start, next number, cancelled", "start, next number, completed", "start, next number, stopped", "start, same number, cancelled", "start, same number, completed", "start, same number, stopped"],
+        &["report, further on, cancelled", "report, further on, ended", "report, further on, stopped", "report, next number, cancelled", "report, next number, ended", "report, next number, stopped", "report, same number, cancelled", "report, same number, cancelled, stopped reported", "report, same number, ended", "report, same number, stopped", "report, same number, stopped, stopped reported", "report, two on, cancelled", "report, two on, ended", "report, two on, stopped", "start, further on, cancelled", "start, further on, ended", "start, further on, stopped", "start, next number, cancelled", "start, next number, ended", "start, next number, stopped", "start, same number, cancelled", "start, same number, ended", "start, same number, stopped", "start, two on, cancelled", "start, two on, ended", "start, two on, stopped"],
         &[("ended", &[VALUE])],
     ),
     (
         "A report of its own block since then can have changed it, within what it is declared to hold.",
-        &["report, later, cancelled", "report, later, completed", "report, later, open, another block", "report, later, open, same block", "report, later, stopped", "report, next number, cancelled", "report, next number, completed", "report, next number, open", "report, next number, stopped", "report, same number, cancelled", "report, same number, cancelled, stopped reported", "report, same number, completed", "report, same number, stopped", "report, same number, stopped, stopped reported", "start, later, cancelled", "start, later, completed", "start, later, open, another block", "start, later, open, same block", "start, later, stopped", "start, next number, cancelled", "start, next number, completed", "start, next number, open", "start, next number, stopped", "start, same number, completed"],
+        &["report, further on, another block", "report, further on, cancelled", "report, further on, ended", "report, further on, same block", "report, further on, stopped", "report, next number, another block", "report, next number, cancelled", "report, next number, ended", "report, next number, stopped", "report, same number, cancelled", "report, same number, cancelled, stopped reported", "report, same number, ended", "report, same number, stopped, stopped reported", "report, two on, another block", "report, two on, cancelled", "report, two on, ended", "report, two on, same block", "report, two on, stopped", "start, further on, another block", "start, further on, cancelled", "start, further on, ended", "start, further on, same block", "start, further on, stopped", "start, next number, another block", "start, next number, cancelled", "start, next number, ended", "start, next number, stopped", "start, same number, ended", "start, same number, stopped", "start, two on, another block", "start, two on, cancelled", "start, two on, ended", "start, two on, same block", "start, two on, stopped"],
         &[("state", &[FROM])],
     ),
     (
         "A report of its own block since then can have changed it, within what it is declared to hold.",
-        &["report, later, cancelled", "report, later, completed", "report, later, open, another block", "report, later, open, same block", "report, later, stopped", "report, next number, completed", "report, next number, stopped"],
+        &["report, further on, another block", "report, further on, cancelled", "report, further on, ended", "report, further on, same block", "report, further on, stopped", "report, next number, ended", "report, next number, stopped", "report, two on, another block", "report, two on, cancelled", "report, two on, ended", "report, two on, same block", "report, two on, stopped"],
         &[("state, a reported one", &[VALUE])],
     ),
     (
         "A report of its own block since then can have changed it, within what it is declared to hold.",
-        &["report, later, open, another block", "report, next number, open", "start, later, open, another block"],
+        &["report, further on, another block", "report, next number, another block", "report, two on, another block", "start, further on, another block", "start, two on, another block"],
         &[("state, of the block after", &[VALUE])],
     ),
     (
         "A report of its own block since then can have changed it, within what it is declared to hold.",
-        &["start, later, cancelled", "start, later, completed", "start, later, open, another block", "start, later, open, same block", "start, later, stopped", "start, next number, cancelled", "start, next number, completed", "start, next number, open", "start, next number, stopped", "start, same number, completed"],
+        &["start, further on, another block", "start, further on, cancelled", "start, further on, ended", "start, further on, same block", "start, further on, stopped", "start, next number, another block", "start, next number, cancelled", "start, next number, ended", "start, next number, stopped", "start, same number, ended", "start, same number, stopped", "start, two on, another block", "start, two on, cancelled", "start, two on, ended", "start, two on, same block", "start, two on, stopped"],
         &[("state, of the block before", &[VALUE])],
     ),
     (
         "A report of its own block since then can have changed it, within what it is declared to hold.",
-        &["start, later, cancelled", "start, later, completed", "start, later, open, another block", "start, later, open, same block", "start, later, stopped", "start, next number, completed", "start, next number, stopped"],
+        &["start, further on, another block", "start, further on, cancelled", "start, further on, ended", "start, further on, same block", "start, further on, stopped", "start, next number, ended", "start, next number, stopped", "start, two on, another block", "start, two on, cancelled", "start, two on, ended", "start, two on, same block", "start, two on, stopped"],
         &[("state, of no block at hand", &[VALUE])],
     ),
     (
         "A report doesn't know what other fields the flow has, nor of what kind.",
-        &["report, later, cancelled", "report, later, completed", "report, later, open, another block", "report, later, open, same block", "report, later, stopped", "report, next number, cancelled", "report, next number, completed", "report, next number, open", "report, next number, stopped", "report, same number, cancelled", "report, same number, cancelled, stopped reported", "report, same number, completed", "report, same number, stopped", "report, same number, stopped, stopped reported"],
+        &["report, further on, another block", "report, further on, cancelled", "report, further on, ended", "report, further on, same block", "report, further on, stopped", "report, next number, another block", "report, next number, cancelled", "report, next number, ended", "report, next number, stopped", "report, same number, cancelled", "report, same number, cancelled, stopped reported", "report, same number, ended", "report, same number, stopped", "report, same number, stopped, stopped reported", "report, two on, another block", "report, two on, cancelled", "report, two on, ended", "report, two on, same block", "report, two on, stopped"],
         &[("state, of no block at hand", &[MORE, KIND, VALUE, LESS])],
     ),
     (
         "A report doesn't know what other fields the flow has, nor of what kind.",
-        &["report, later, open, another block", "report, later, open, same block", "report, next number, open", "report, same number, cancelled", "report, same number, cancelled, stopped reported", "report, same number, completed", "report, same number, stopped, stopped reported"],
+        &["report, further on, another block", "report, further on, same block", "report, next number, another block", "report, same number, cancelled", "report, same number, cancelled, stopped reported", "report, same number, ended", "report, same number, stopped, stopped reported", "report, two on, same block"],
         &[("state", &[VALUE])],
     ),
     (
@@ -93,63 +97,83 @@ const CANT_KNOW: &[Entry] = &[
     ),
     (
         "It follows from the ways and the counters. The gateway works out no way.",
-        &["report, later, open, another block", "report, later, open, same block", "report, next number, open", "start, later, open, another block", "start, later, open, same block", "start, next number, open"],
+        &["report, further on, another block", "report, further on, same block", "report, next number, another block", "report, two on, another block", "report, two on, same block", "start, further on, another block", "start, further on, same block", "start, next number, another block", "start, two on, another block", "start, two on, same block"],
         &[("at_limit", &[FROM]), ("at_limit.*", &[MORE])],
     ),
     (
         "It follows from the ways and the counters. The gateway works out no way.",
-        &["report, later, open, another block", "report, later, open, same block", "report, next number, open", "start, later, open, another block", "start, next number, open"],
+        &["report, further on, another block", "report, further on, same block", "report, next number, another block", "report, two on, another block", "report, two on, same block", "start, further on, another block", "start, next number, another block", "start, two on, another block"],
         &[("ends_as_done", &[VALUE])],
     ),
     (
         "It follows from the ways and the counters. The gateway works out no way.",
-        &["report, later, open, another block", "report, later, open, same block", "start, later, open, same block"],
-        &[("at_limit", &[VALUE]), ("at_limit.*", &[VALUE])],
-    ),
-    (
-        "It follows from the ways and the counters. The gateway works out no way.",
-        &["report, later, open, same block", "start, later, open, another block", "start, next number, open"],
+        &["report, further on, same block", "report, two on, same block", "start, further on, another block"],
         &[("ends_as_done", &[FROM])],
     ),
     (
         "A report doesn't know what belongs to the version. An answer before it would, and there it is compared.",
-        &["report, later, open, another block", "report, later, open, same block", "report, next number, open"],
-        &[("app_parts", &[VALUE]), ("app_parts.*", &[MORE, VALUE]), ("definition.state.*.max", &[VALUE]), ("definition.state.*.min", &[VALUE]), ("definition.state.*.values.*", &[MORE, VALUE, LESS]), ("form_version", &[VALUE]), ("parts", &[VALUE]), ("parts.*", &[MORE, VALUE]), ("piece", &[VALUE]), ("settings", &[VALUE, FROM]), ("settings.*", &[MORE, VALUE]), ("texts", &[VALUE, FROM]), ("texts.*", &[MORE, VALUE, LESS])],
+        &["report, further on, another block", "report, further on, same block", "report, next number, another block", "report, two on, another block", "report, two on, same block"],
+        &[("app_parts", &[VALUE]), ("definition.state.*.max", &[VALUE]), ("definition.state.*.min", &[VALUE]), ("form_version", &[VALUE]), ("parts.*", &[MORE, VALUE]), ("piece", &[VALUE]), ("settings.*", &[MORE, VALUE]), ("texts.*", &[MORE, VALUE])],
     ),
     (
         "A report doesn't know what belongs to the version. An answer before it would, and there it is compared.",
-        &["report, later, open, another block", "report, next number, open"],
-        &[("definition.state", &[VALUE]), ("definition.state.*", &[MORE, LESS])],
+        &["report, further on, another block", "report, next number, another block"],
+        &[("definition.state.*", &[LESS]), ("definition.state.*.values.*", &[MORE, VALUE, LESS])],
+    ),
+    (
+        "A report doesn't know what belongs to the version. An answer before it would, and there it is compared.",
+        &["report, further on, another block", "report, next number, another block", "report, two on, another block"],
+        &[("definition.state", &[VALUE]), ("definition.state.*", &[MORE])],
+    ),
+    (
+        "A report doesn't know what belongs to the version. An answer before it would, and there it is compared.",
+        &["report, next number, another block", "report, two on, another block"],
+        &[("settings", &[FROM]), ("texts", &[FROM])],
     ),
     (
         "Another block than before has its own.",
-        &["start, later, open, another block", "start, next number, open"],
-        &[("definition.state", &[VALUE]), ("definition.state.*", &[MORE, LESS]), ("definition.state.*.max", &[VALUE]), ("definition.state.*.min", &[VALUE]), ("definition.state.*.values.*", &[MORE, VALUE, LESS]), ("parts", &[VALUE]), ("parts.*", &[MORE]), ("settings", &[VALUE, FROM]), ("settings.*", &[MORE, VALUE]), ("texts", &[VALUE, FROM]), ("texts.*", &[MORE, VALUE, LESS])],
+        &["start, further on, another block", "start, next number, another block"],
+        &[("definition.state.*", &[MORE])],
+    ),
+    (
+        "Another block than before has its own.",
+        &["start, further on, another block", "start, next number, another block", "start, two on, another block"],
+        &[("definition.state", &[VALUE]), ("definition.state.*.max", &[VALUE]), ("definition.state.*.min", &[VALUE]), ("parts.*", &[MORE]), ("settings.*", &[MORE, VALUE]), ("texts.*", &[MORE, VALUE])],
+    ),
+    (
+        "Another block than before has its own.",
+        &["start, next number, another block"],
+        &[("definition.state.*", &[LESS])],
+    ),
+    (
+        "Another block than before has its own.",
+        &["start, next number, another block", "start, two on, another block"],
+        &[("settings", &[FROM]), ("texts", &[FROM])],
     ),
     (
         "A later form can have a type this gateway doesn't know. No run may stop because of it.",
-        &["report, later, open, another block", "report, later, open, same block", "report, next number, open", "start, later, open, another block", "start, next number, open"],
+        &["report, further on, another block", "report, further on, same block", "report, next number, another block", "report, two on, another block", "report, two on, same block", "start, further on, another block", "start, next number, another block", "start, two on, another block"],
         &[("definition.state.*.type", &[VALUE])],
     ),
     (
         "Only handed on to the app. Its form was checked when the flow was published.",
-        &["report, later, open, another block", "report, later, open, same block", "report, next number, open"],
-        &[("app_parts.*", &[KIND]), ("parts.*", &[KIND]), ("parts.*, inside", &[MORE, VALUE])],
+        &["report, further on, another block", "report, further on, same block", "report, next number, another block", "report, two on, another block", "report, two on, same block"],
+        &[("parts.*", &[KIND]), ("parts.*, inside", &[MORE, VALUE])],
     ),
     (
         "Only handed on to the app. Its form was checked when the flow was published.",
-        &["report, later, open, another block", "report, later, open, same block", "report, next number, open", "start, later, open, another block", "start, next number, open"],
-        &[("definition.inside.loops", &[KIND, VALUE, LESS]), ("definition.inside.loops, inside", &[MORE, VALUE]), ("definition.inside.made_up", &[MORE]), ("definition.inside.on_message", &[KIND, VALUE, LESS]), ("definition.inside.on_message, inside", &[MORE, VALUE]), ("definition.inside.stages", &[VALUE]), ("definition.inside.stages.*", &[MORE, VALUE, LESS]), ("definition.inside.stages.*, inside", &[MORE, VALUE]), ("definition.made_up", &[MORE]), ("definition.options", &[VALUE]), ("definition.routes.*", &[KIND, VALUE]), ("definition.routes.*, inside", &[MORE, VALUE]), ("definition.state.*.default", &[KIND, VALUE, LESS]), ("definition.state.*.made_up", &[MORE]), ("definition.state.*.used_by", &[KIND, VALUE, LESS]), ("definition.state.*.used_by.*", &[MORE, KIND, VALUE]), ("definition.state.*.values", &[VALUE]), ("definition.state.*.values.*", &[KIND]), ("definition.state.*.why", &[KIND, VALUE, LESS]), ("definition.title", &[KIND, VALUE, LESS]), ("settings.*", &[KIND]), ("settings.*, inside", &[MORE, VALUE]), ("texts.*", &[KIND]), ("texts.*, inside", &[MORE, VALUE])],
+        &["report, further on, another block", "report, further on, same block", "report, next number, another block", "report, two on, another block", "report, two on, same block", "start, further on, another block", "start, next number, another block", "start, two on, another block"],
+        &[("definition.inside.loops", &[KIND, VALUE, LESS]), ("definition.inside.loops, inside", &[MORE, VALUE]), ("definition.inside.made_up", &[MORE]), ("definition.inside.on_message", &[KIND, VALUE, LESS]), ("definition.inside.on_message, inside", &[MORE, VALUE]), ("definition.inside.stages", &[VALUE]), ("definition.inside.stages.*", &[MORE, VALUE, LESS]), ("definition.inside.stages.*, inside", &[MORE, VALUE]), ("definition.made_up", &[MORE]), ("definition.options", &[VALUE]), ("definition.routes.*", &[KIND, VALUE]), ("definition.routes.*, inside", &[MORE, VALUE]), ("definition.state.*.default", &[KIND, VALUE, LESS]), ("definition.state.*.made_up", &[MORE]), ("definition.state.*.used_by", &[KIND, VALUE, LESS]), ("definition.state.*.used_by.*", &[MORE, KIND, VALUE]), ("definition.state.*.why", &[KIND, VALUE, LESS]), ("definition.title", &[KIND, VALUE, LESS]), ("settings.*", &[KIND]), ("settings.*, inside", &[MORE, VALUE]), ("texts.*", &[KIND]), ("texts.*, inside", &[MORE, VALUE])],
     ),
     (
         "Only handed on to the app. Its form was checked when the flow was published.",
-        &["start, later, open, another block", "start, next number, open"],
+        &["report, further on, another block", "report, next number, another block"],
+        &[("definition.state.*.values", &[VALUE]), ("definition.state.*.values.*", &[KIND])],
+    ),
+    (
+        "Only handed on to the app. Its form was checked when the flow was published.",
+        &["report, next number, another block", "start, next number, another block"],
         &[("definition.state.*.of", &[KIND, VALUE, LESS])],
-    ),
-    (
-        "Only handed on to the app. Its form was checked when the flow was published.",
-        &["start, next number, open"],
-        &[("definition.state.*.action", &[KIND, VALUE, LESS])],
     ),
 ];
 
@@ -257,26 +281,24 @@ fn in_lanes<T: Send, F: Future<Output = T>>(work: impl Fn(usize) -> F + Sync) ->
     })
 }
 
-/// What kind of pair it is, in words.
-fn situation(p: &Pair) -> String {
-    let end = |a: &Value| a["ended"].as_str().unwrap_or("open").to_string();
+/// What kind of answer it is to what is known, in words.
+fn situation(p: &Pair, after: &Value) -> String {
     let was = p.before.as_ref().unwrap_or(&p.send);
-    let ahead = p.after["number"].as_i64().expect("number") - was["number"].as_i64().expect("n");
-    let ahead = ["same number", "next number", "later"][usize::try_from(ahead.min(2)).expect("up")];
-    let mut s = format!("{}, {ahead}, {}", p.message, end(&p.after));
+    let ahead = after["number"].as_i64().expect("number") - was["number"].as_i64().expect("n");
+    let ahead = ["same number", "next number", "two on", "further on"]
+        [usize::try_from(ahead.min(3)).expect("not back")];
+    let end = match after["ended"].as_str() {
+        Some(end @ ("stopped" | "cancelled")) => end,
+        Some(_) => "ended",
+        None if was["block"] == after["block"] => "same block",
+        None => "another block",
+    };
+    let mut s = format!("{}, {ahead}, {end}", p.message);
     if was.get("ended").is_some() {
         s += ", ended before";
     }
     if p.send["result"] == "stopped" {
         s += ", stopped reported";
-    }
-    if ahead == "later" && p.after.get("block").is_some() {
-        let same = was["block"] == p.after["block"];
-        s += if same {
-            ", same block"
-        } else {
-            ", another block"
-        };
     }
     s
 }
@@ -357,49 +379,6 @@ fn place(p: &Pair, path: &[String]) -> String {
         _ => return path.join("."),
     };
     format!("{first}{}", if deep { ", inside" } else { "" })
-}
-
-/// Whether a declared field can have the value. Nothing is said of a type of
-/// a later form.
-fn can_have(d: &Value, v: &Value) -> bool {
-    match d["type"].as_str() {
-        Some("number") => {
-            v.is_i64() && v.as_i64() >= d["min"].as_i64() && v.as_i64() <= d["max"].as_i64()
-        }
-        Some("word") => d["values"].as_array().is_some_and(|w| w.contains(v)),
-        Some(t @ ("bool" | "id")) => t == kind(v),
-        t => t.is_some(),
-    }
-}
-
-/// Whether `after` contradicts what is declared: a value at hand that its
-/// field can't have, or a field that isn't the one of its block alone. No
-/// such answer may pass, so [`CANT_KNOW`] never has it.
-fn contradicts(p: &Pair, after: &Value) -> bool {
-    let none = Map::new();
-    let map = |v: &Value| v.as_object().unwrap_or(&none).clone();
-    let fields = |a: &Value| map(&a["definition"]["state"]);
-    let (now, state) = (fields(after), map(&after["state"]));
-    let cant = |fields: &Map<String, Value>, values: &Map<String, Value>| {
-        let mut both = fields.iter().filter_map(|(k, d)| Some((d, values.get(k)?)));
-        both.any(|(d, v)| !can_have(d, v))
-    };
-    let shared =
-        |a: &Map<String, Value>, b: &Map<String, Value>| a.keys().any(|k| b.contains_key(k));
-    let with_before = p.before.as_ref().is_some_and(|b| {
-        let (was, had) = (fields(b), map(&b["state"]));
-        let two = b["block"] != after["block"] && shared(&was, &now);
-        two || cant(&now, &had) || cant(&was, &state)
-    });
-    let told = map(&p.send["state"]);
-    let with_report = after
-        .get("block")
-        .is_some_and(|block| match p.send.get("block") {
-            Some(b) if b == block => !told.keys().eq(now.keys()) || cant(&now, &told),
-            Some(_) => shared(&told, &now),
-            None => false,
-        });
-    with_before || with_report || cant(&now, &state)
 }
 
 /// Every way to change one thing at or below `path`: the path, the change,
@@ -541,7 +520,6 @@ fn all_changes(p: &Pair, flow: &[Value]) -> Vec<(String, &'static str, Value)> {
     made.into_iter()
         .map(|(path, how, to)| {
             let after = changed(&p.after, &path, to.as_ref());
-            let how = if contradicts(p, &after) { NEVER } else { how };
             (place(p, &path), how, after)
         })
         .filter(|(_, _, a)| seen.insert(a.to_string()))
@@ -551,29 +529,29 @@ fn all_changes(p: &Pair, flow: &[Value]) -> Vec<(String, &'static str, Value)> {
 fn listed(when: &str, place: &str, how: &str) -> Vec<(usize, String, String, String)> {
     let mut out = Vec::new();
     for (i, (_, whens, places)) in CANT_KNOW.iter().enumerate() {
-        for w in whens.iter().filter(|w| match w.strip_suffix('*') {
-            Some(begin) => when.starts_with(begin),
-            None => when == **w,
-        }) {
-            for (pl, hows) in places.iter().filter(|(pl, _)| *pl == place) {
-                for h in hows.iter().filter(|h| **h == how) {
-                    out.push((i, (*w).into(), (*pl).into(), (*h).into()));
-                }
-            }
+        let here = places
+            .iter()
+            .any(|(pl, hows)| *pl == place && hows.contains(&how));
+        if whens.contains(&when) && here {
+            out.push((i, when.into(), place.into(), how.into()));
         }
     }
     out
 }
 
-/// A run that ended as `stopped` by a report with values between the look
-/// and the start: refused once. The same start sent again hears the end.
-fn refused_once(p: &Pair) -> bool {
-    p.before.as_ref().is_some_and(|b| {
-        b.get("ended").is_none()
-            && b["number"] == p.after["number"]
-            && p.after["ended"] == "stopped"
-            && b["state"] != p.after["state"]
-    })
+/// Whether the gateway let `after` through, when it had to do what the judge
+/// says.
+async fn as_judged(c: &Client<'_>, p: &Pair, before: Option<&Value>, after: &Value) -> bool {
+    let verdict = judge::possible(&p.message, &p.send, before, after);
+    let passed = passes(c, p, before, after).await;
+    assert_eq!(
+        passed,
+        verdict.is_ok(),
+        "{verdict:?}: {} {}, {before:?} -> {after}",
+        p.message,
+        p.send
+    );
+    passed
 }
 
 #[test]
@@ -584,22 +562,15 @@ fn every_genuine_pair_passes() {
         async move {
             let h = harness();
             let c = h.client("tenant-1", "seat-p").await;
-            let mut once = 0;
             for p in mine {
-                let name = || format!("{}: {} -> {}", situation(p), p.send, p.after);
-                let passed = passes(&c, p, p.before.as_ref(), &p.after).await;
-                assert_eq!(passed, !refused_once(p), "{}", name());
-                if !passed {
-                    once += 1;
-                    assert!(passes(&c, p, Some(&p.after), &p.after).await, "{}", name());
-                }
+                let passed = as_judged(&c, p, p.before.as_ref(), &p.after).await;
+                assert!(passed, "{} -> {}", p.send, p.after);
             }
-            once
         }
     });
-    let once: usize = lanes.into_iter().sum();
-    println!("{} genuine pairs, {once} refused once", pairs.len());
-    assert!(once > 0 && pairs.len() > 700);
+    assert_eq!(lanes.len(), LANES);
+    println!("{} genuine pairs", pairs.len());
+    assert!(pairs.len() > 700);
 }
 
 #[test]
@@ -616,8 +587,8 @@ fn every_change_is_refused_or_can_not_be_known() {
             for p in mine {
                 let flow = p.after["flow"].as_str().expect("flow");
                 for (place, how, after) in all_changes(p, &flows[flow]) {
-                    if passes(&c, p, p.before.as_ref(), &after).await {
-                        known.push((situation(p), place, how));
+                    if as_judged(&c, p, p.before.as_ref(), &after).await {
+                        known.push((situation(p, &after), place, how));
                     } else {
                         refused += 1;
                     }
@@ -669,4 +640,96 @@ fn every_change_is_refused_or_can_not_be_known() {
         "in the list for nothing:\n{}",
         idle.join("\n")
     );
+}
+
+/// How many pass and how many are refused; all as the judge says.
+fn all_as_judged(cases: &[(&Pair, Option<&Value>, Value)]) -> (usize, usize) {
+    let lanes = in_lanes(|lane| {
+        let mine = cases.iter().skip(lane).step_by(LANES);
+        async move {
+            let h = harness();
+            let c = h.client("tenant-1", "seat-p").await;
+            let mut passed = (0, 0);
+            for (p, before, after) in mine {
+                match as_judged(&c, p, *before, after).await {
+                    true => passed.0 += 1,
+                    false => passed.1 += 1,
+                }
+            }
+            passed
+        }
+    });
+    lanes.iter().fold((0, 0), |a, b| (a.0 + b.0, a.1 + b.1))
+}
+
+/// Not only what follows one another: any answer after any other one about
+/// the same flow, and to any report.
+#[test]
+fn any_two_answers_are_taken_as_the_judge_says() {
+    let (pairs, flows) = pairs();
+    let mut firsts = BTreeMap::new();
+    for p in &pairs {
+        let first = p.before.as_ref().unwrap_or(&p.send).to_string();
+        firsts.entry((p.message.clone(), first)).or_insert(p);
+    }
+    let mut cases = Vec::new();
+    for p in firsts.values() {
+        for after in &flows[p.after["flow"].as_str().expect("flow")] {
+            cases.push((*p, p.before.as_ref(), after.clone()));
+        }
+    }
+    let all = cases.len();
+    let step = all.div_ceil(8_000);
+    let some: Vec<_> = cases.into_iter().step_by(step).collect();
+    let (passed, refused) = all_as_judged(&some);
+    println!(
+        "{all} of any two answers, {} played: {passed} passed, {refused} refused",
+        some.len()
+    );
+    assert!(passed > 100 && refused > 100);
+}
+
+/// Two things at once, in what a run moves: its number, its state, its end.
+#[test]
+fn two_changes_at_once_are_taken_as_the_judge_says() {
+    let (pairs, flows) = pairs();
+    let mut cases = Vec::new();
+    for p in pairs.iter().filter(|p| p.change) {
+        let mut made = Vec::new();
+        changes(p, &Path::new(), &p.after, &mut made);
+        // Values of other answers at the same place.
+        for a in &flows[p.after["flow"].as_str().expect("flow")] {
+            for (f, v) in a["state"].as_object().expect("state") {
+                made.push((vec!["state".into(), f.clone()], VALUE, Some(v.clone())));
+            }
+            made.push((vec!["number".into()], VALUE, Some(a["number"].clone())));
+        }
+        made.retain(|(path, how, _)| {
+            let moves = path[0] == "number" || path[0] == "ended" || path[0] == "state";
+            moves && *how == VALUE && path[..] != ["state"]
+        });
+        let mut seen = BTreeSet::new();
+        made.retain(|(path, _, v)| seen.insert(format!("{path:?} {v:?}")));
+        let mut seen = BTreeSet::new();
+        for (i, (one, _, v)) in made.iter().enumerate() {
+            for (two, _, w) in &made[i + 1..] {
+                if one != two {
+                    let first = changed(&p.after, one, v.as_ref());
+                    let after = changed(&first, two, w.as_ref());
+                    if seen.insert(after.to_string()) {
+                        cases.push((p, p.before.as_ref(), after));
+                    }
+                }
+            }
+        }
+    }
+    let all = cases.len();
+    let step = all.div_ceil(8_000);
+    let some: Vec<_> = cases.into_iter().step_by(step).collect();
+    let (passed, refused) = all_as_judged(&some);
+    println!(
+        "{all} double changes, {} played: {passed} passed, {refused} refused",
+        some.len()
+    );
+    assert!(passed > 100 && refused > 100);
 }

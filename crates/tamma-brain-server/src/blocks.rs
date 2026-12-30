@@ -452,6 +452,40 @@ fn can_have(declared: &Value, v: &Value) -> bool {
     }
 }
 
+/// The form whose names inside a block this gateway knows.
+const KNOWN_FORM: &str = "4.0";
+
+/// Everything that a field called `key` names in `v`, at any depth. Below
+/// some fields the keys are words the flow chose, never fields.
+fn named<'a>(v: &'a Value, key: &str, words: bool, out: &mut BTreeSet<&'a str>) {
+    const WORDS: [&str; 10] = [
+        "routes",
+        "loops",
+        "set",
+        "means",
+        "opens",
+        "takes_words",
+        "needs",
+        "options",
+        "words",
+        "lines",
+    ];
+    match v {
+        Value::Array(l) => l.iter().for_each(|v| named(v, key, false, out)),
+        Value::Object(o) => {
+            for (k, v) in o {
+                match v {
+                    Value::String(s) if !words && k == key => {
+                        out.insert(s);
+                    }
+                    v => named(v, key, !words && WORDS.contains(&k.as_str()), out),
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
 /// Names, each once.
 fn are_names<'a>(names: impl IntoIterator<Item = &'a str>) -> bool {
     let mut seen = BTreeSet::new();
@@ -519,6 +553,7 @@ impl Answer {
                         .iter()
                         .all(|p| p.is_some())
                     && a.has_values_for(&a)
+                    && a.has_what_it_names()
             }
             _ => false,
         };
@@ -538,7 +573,8 @@ impl Answer {
                     // A person ended it before this report came, so nobody
                     // looked at what it says.
                     Some("cancelled") if a.number == reported => true,
-                    Some("stopped") if stopped => a.number == reported,
+                    // `stopped` ends the run there, and has no values.
+                    Some("stopped") if stopped => a.number == reported && told.is_empty(),
                     _ if stopped => false,
                     // Over with this report, at the block right after it, or
                     // ended there by a person: the reported values are there.
@@ -588,6 +624,36 @@ impl Answer {
         })
     }
 
+    /// Whether the parts, settings and texts that the app needs for its block
+    /// came with it: what `app_parts` and the block name, and what those
+    /// parts name. Where a way leads doesn't matter for it. Of a later form
+    /// only `app_parts` is known.
+    fn has_what_it_names(&self) -> bool {
+        let there = |all: &Option<Object>, k: &str| all.as_ref().is_some_and(|a| a.contains_key(k));
+        // The form's own words for "no part of this flow".
+        let part = |k: &str| ["beside", "none"].contains(&k) || there(&self.parts, k);
+        let mut app_parts = self.app_parts.iter().flat_map(Object::values);
+        if !app_parts.all(|p| p.as_str().is_some_and(part)) {
+            return false;
+        }
+        if self.form_version.as_deref() != Some(KNOWN_FORM) {
+            return true;
+        }
+        // Each part that came is needed, so all of them are looked through.
+        let inside = self.definition.iter().filter_map(|d| d.get("inside"));
+        let all = inside.chain(self.parts.iter().flat_map(Object::values));
+        let [mut parts, mut settings, mut texts] = [(); 3].map(|()| BTreeSet::new());
+        for v in all {
+            named(v, "part", false, &mut parts);
+            named(v, "on_failed", false, &mut parts);
+            named(v, "setting", false, &mut settings);
+            named(v, "question", false, &mut texts);
+        }
+        parts.into_iter().all(part)
+            && settings.into_iter().all(|k| there(&self.settings, k))
+            && texts.into_iter().all(|k| there(&self.texts, k))
+    }
+
     /// Whether its block can come after this report. If it is the same block,
     /// it has the reported result and exactly the reported fields; if not,
     /// it has none of them.
@@ -611,6 +677,18 @@ impl Answer {
         let own = |k| before.declared().is_some_and(|d| d.contains_key(k));
         let mut state = self.state.iter();
         state.all(|(k, v)| own(k) || before.state.get(k) == Some(v))
+    }
+
+    /// The same for an open block two numbers on. The block of `before`
+    /// reported, and one more: what else has changed is all of that one. If
+    /// a field of the block handed out is among it, that one was this block.
+    fn has_one_other_report_since(&self, before: &Answer) -> bool {
+        let of = |a: &Answer, k: &str| a.declared().is_some_and(|d| d.contains_key(k));
+        let state = self.state.iter();
+        let mut others = state
+            .filter(|(k, v)| before.state.get(*k) != Some(*v) && !of(before, k))
+            .map(|(k, _)| of(self, k));
+        others.next().map_or(true, |own| others.all(|o| o == own))
     }
 
     /// Whether two answers about one run agree in what never changes: flow
@@ -728,22 +806,27 @@ impl Said {
             (_, Said::CantRead) => true,
             (Said::Yes(was, b), Said::Yes(now, a)) => {
                 let still = a.number == b.number;
+                let ahead = a.number.saturating_sub(b.number);
                 if b.ended.is_some() || (still && a.ended.is_none()) {
                     // Nothing has happened to it.
                     return same_json(was, now);
                 }
+                // How many reports came since: one for each number, and one
+                // more if the last one ended the run. The first was the one
+                // of the block of `before`. From three on, two or more are of
+                // blocks nobody knows here, so any other field can be theirs.
                 let on = match a.ended.as_deref() {
-                    // These two take no values.
-                    Some("cancelled" | "stopped") if still => a.state == b.state,
-                    Some(_) if still => {
-                        b.ends_as_done.as_ref().is_some_and(|w| !w.is_empty())
-                            && a.keeps_what_others_said(b)
+                    // A person ended it, without a report.
+                    Some("cancelled") if still => a.state == b.state,
+                    // One. A way of any result can end it as `stopped`.
+                    Some(end) if still => {
+                        let done = b.ends_as_done.as_ref().is_some_and(|w| !w.is_empty());
+                        (done || end == "stopped") && a.keeps_what_others_said(b)
                     }
-                    // Only one report came in between.
-                    None | Some("cancelled") if a.number == b.number + 1 => {
-                        a.keeps_what_others_said(b)
-                    }
-                    _ => a.number > b.number,
+                    None | Some("cancelled") if ahead == 1 => a.keeps_what_others_said(b),
+                    // Two, and which block is open now is known.
+                    None if ahead == 2 => a.has_one_other_report_since(b),
+                    _ => ahead > 0,
                 };
                 on && a.same_version(b)
             }

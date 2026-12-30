@@ -1577,7 +1577,18 @@ async fn a_start_that_contradicts_the_look_before_it_is_not_clear() {
         ("no end of the block", &goes_on, over(2, "completed"), false),
         ("stopped", &goes_on, over(2, "stopped"), true),
         ("cancelled", &goes_on, over(2, "cancelled"), true),
-        ("stopped with values", &may_end, moved("stopped"), false),
+        // A way of any result can end it as `stopped`, with its values.
+        ("stopped with values", &goes_on, moved("stopped"), true),
+        (
+            "stopped with another block's value",
+            &may_end,
+            {
+                let mut a = moved("stopped");
+                a["state"]["tracker"] = json!("none");
+                a
+            },
+            false,
+        ),
         ("cancelled with values", &may_end, moved("cancelled"), false),
         ("another brief", &at_2, brief, false),
         ("another route", &at_2, route, false),
@@ -1788,6 +1799,14 @@ async fn a_report_that_cannot_have_been_taken_is_not_answered_with_a_block() {
             false => unclear(&name, &r),
         }
     }
+    // And it has no values.
+    let mut told = m.clone();
+    told["state"] = json!({"tracker": good["state"]["tracker"]});
+    let mut body = over.clone();
+    body["number"] = json!(1);
+    body["ended"] = json!("stopped");
+    cell(&h).fail_next_with_body(200, body);
+    unclear("stopped with values", &send(&c, "report", &told).await);
     // The next block comes with the values that were reported; what comes
     // later can have changed them.
     let with = |number: i64, tracker: Option<Value>| {
@@ -1981,16 +2000,22 @@ async fn a_block_that_comes_up_again_is_the_same_one() {
         a[k] = v;
         a
     };
+    // All that it needs, and one more.
+    let more = |k: &str| {
+        let mut a = third.clone();
+        a[k]["made_up"] = json!({});
+        a
+    };
     let mut brief = third.clone();
     brief["definition"]["inside"]["stages"][0]["brief"] = json!("Another one");
     for (name, after) in [
         ("brief", brief),
-        ("parts", changed("parts", json!({"made_up": {}}))),
-        ("settings", changed("settings", json!({"made_up": {}}))),
-        ("texts", changed("texts", json!({"made_up": {}}))),
+        ("parts", more("parts")),
+        ("settings", more("settings")),
+        ("texts", more("texts")),
         (
             "app parts",
-            changed("app_parts", json!({"on_failed": "made_up"})),
+            changed("app_parts", json!({"made_up": "none"})),
         ),
         ("ends", changed("ends_as_done", json!(["written"]))),
     ] {
@@ -2023,6 +2048,124 @@ async fn a_block_that_comes_up_again_is_the_same_one() {
     cell(&h).fail_next_with_text(200, second.to_string());
     let r = send(&c, "start", &again).await;
     assert_eq!((r.status, &r.body), (StatusCode::OK, &last));
+}
+
+/// Two reports came between the look and the start: one of the first block,
+/// one more. So all that is not the first one's was changed by one block; if
+/// that is the block handed out, it is all its own.
+#[tokio::test]
+async fn two_numbers_on_one_other_block_has_reported() {
+    let h = harness();
+    let c = h.client("tenant-1", "seat-p").await;
+    let mut before = send(&c, "start", &start()).await.body;
+    let mut open = send(&c, "report", &look()).await.body;
+    // `tracker` is the first block's, `filed` and `file_tries` are those of
+    // the one handed out, and whose this one is nobody says.
+    before["state"]["other"] = json!(0);
+    open["state"]["other"] = json!(0);
+    let mut over = json!({"run_id": RUN, "flow": "sample-flow", "version": "2.0.0"});
+    over["ended"] = json!("completed");
+    let mut cancelled = over.clone();
+    cancelled["ended"] = json!("cancelled");
+    let own = json!({"filed": true, "file_tries": 1});
+    let other = json!({"other": 1});
+    let both = json!({"filed": true, "other": 1});
+    let none = json!({});
+    for (name, after, number, values, clear) in [
+        ("the first alone", &open, 3, &none, true),
+        ("the one handed out", &open, 3, &own, true),
+        ("one nobody knows", &open, 3, &other, true),
+        ("two of them", &open, 3, &both, false),
+        ("two of them, later", &open, 4, &both, true),
+        // Which block the second one was, nobody says.
+        ("cancelled", &cancelled, 3, &both, true),
+        // One report more.
+        ("over", &over, 3, &both, true),
+        ("over, one number on", &over, 2, &both, true),
+        ("cancelled, one number on", &cancelled, 2, &both, false),
+    ] {
+        let mut after = after.clone();
+        after["number"] = json!(number);
+        after["state"] = open["state"].clone();
+        for (k, v) in values.as_object().expect("object") {
+            after["state"][k] = v.clone();
+        }
+        cell(&h).fail_next_with_text(200, before.to_string());
+        cell(&h).answer_after(200, after.clone());
+        let r = send(&c, "start", &start()).await;
+        match clear {
+            true => assert_eq!((r.status, &r.body), (StatusCode::OK, &after), "{name}"),
+            false => unclear(name, &r),
+        }
+    }
+}
+
+/// The parts, settings and texts that the app needs for its block come with
+/// it. An answer that names one and doesn't bring it is none.
+#[tokio::test]
+async fn what_a_block_names_comes_with_it() {
+    let h = harness();
+    let c = h.client("tenant-1", "seat-p").await;
+    open(&c).await;
+    let ask = json!({"run_id": RUN});
+    let good = send(&c, "where", &ask).await.body;
+    let inside = |step: Value| {
+        let mut a = good.clone();
+        let stages = a["definition"]["inside"]["stages"].as_array_mut();
+        stages.expect("stages").push(step);
+        a
+    };
+    let of_app = |part: &str| {
+        let mut a = good.clone();
+        a["app_parts"]["on_failed"] = json!(part);
+        a
+    };
+    let in_part = |step: Value| {
+        let mut a = good.clone();
+        a["parts"]["outer"] = json!({ "stages": [step] });
+        a
+    };
+    let mut cases = vec![(of_app("made_up"), Some("parts"))];
+    for (key, comes) in [
+        ("part", "parts"),
+        ("on_failed", "parts"),
+        ("setting", "settings"),
+        ("question", "texts"),
+    ] {
+        let step = json!({ "deeper": [{ key: "made_up" }] });
+        cases.push((inside(step.clone()), Some(comes)));
+        cases.push((in_part(step), Some(comes)));
+        // Here the names are words of the flow.
+        for k in ["routes", "means", "words", "lines"] {
+            cases.push((inside(json!({ k: { key: "made_up" } })), None));
+        }
+        // What a later form means by it, nobody here knows.
+        let mut newer = inside(json!({ key: "made_up" }));
+        newer["form_version"] = json!("4.1");
+        cases.push((newer, None));
+    }
+    // The form's own words.
+    for word in ["beside", "none"] {
+        cases.push((of_app(word), None));
+        cases.push((inside(json!({ "on_failed": word })), None));
+    }
+    let mut newer = of_app("made_up");
+    newer["form_version"] = json!("4.1");
+    cases.push((newer, Some("parts")));
+    for (body, needs) in cases {
+        cell(&h).fail_next_with_body(200, body.clone());
+        let r = send(&c, "where", &ask).await;
+        let Some(comes) = needs else {
+            assert_eq!((r.status, &r.body), (StatusCode::OK, &body));
+            continue;
+        };
+        unclear(&body.to_string(), &r);
+        let mut whole = body;
+        whole[comes]["made_up"] = json!({});
+        cell(&h).fail_next_with_body(200, whole.clone());
+        let r = send(&c, "where", &ask).await;
+        assert_eq!((r.status, &r.body), (StatusCode::OK, &whole));
+    }
 }
 
 /// Only the block that declares a field reports it, one report changes no
