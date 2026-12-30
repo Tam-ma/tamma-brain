@@ -10,6 +10,9 @@ use serde_json::{json, Map, Value};
 type Object = Map<String, Value>;
 type Refusal = (u16, &'static str);
 
+/// How long a flow takes no start after its first version of this form.
+pub const PAUSE_MS: u64 = 5 * 60 * 1000;
+
 /// One of the shared files.
 pub fn shared(name: &str) -> Value {
     let path = format!("{}/tests/blocks-v1/{name}.json", env!("CARGO_MANIFEST_DIR"));
@@ -41,6 +44,10 @@ pub struct Store {
     pub piece: u32,
     flows: BTreeMap<(String, String), Flow>,
     pub withdrawn: BTreeSet<(String, String)>,
+    /// When a flow got its first version of this form. One that isn't here
+    /// has had it for long.
+    first: BTreeMap<String, u64>,
+    pub now_ms: u64,
     pub runs: BTreeMap<String, Run>,
     /// Runs whose record isn't the one that was saved. Whose they are is known.
     pub damaged: BTreeSet<String>,
@@ -211,6 +218,8 @@ impl Store {
             piece,
             flows: BTreeMap::new(),
             withdrawn: BTreeSet::new(),
+            first: BTreeMap::new(),
+            now_ms: 0,
             runs: BTreeMap::new(),
             damaged: BTreeSet::new(),
             spoiled: BTreeSet::new(),
@@ -233,6 +242,18 @@ impl Store {
     pub fn publish_file(&mut self, flow: &str, version: &str, file: Value, piece: u32) {
         self.flows
             .insert((flow.into(), version.into()), Flow { file, piece });
+    }
+
+    /// The first version of a flow in this form, published at `now_ms`.
+    pub fn publish_first(&mut self, flow: &str, file: Value, piece: u32, now_ms: u64) {
+        self.publish_file(flow, "1.0.0", file, piece);
+        self.first.insert(flow.into(), now_ms);
+    }
+
+    /// Whether a new run of this flow has to wait.
+    fn pauses(&self, flow: &str) -> bool {
+        let first = self.first.get(flow);
+        first.is_some_and(|at| self.now_ms < at + PAUSE_MS)
     }
 
     /// An older thing in the store.
@@ -374,6 +395,9 @@ impl Store {
         let there: Vec<_> = self.flows.keys().filter(|(n, _)| n == flow).collect();
         if there.is_empty() {
             return Err((404, "no_block_version"));
+        }
+        if self.pauses(flow) {
+            return Err((503, "instance_unavailable"));
         }
         // Whichever version it is, also a withdrawn one.
         if there.iter().any(|k| self.spoiled.contains(*k)) {
@@ -574,7 +598,7 @@ impl Store {
                 json!({"flow": flow, "version": version, "piece": f.piece,
                        "form_version": f.file["form_version"], "title": format!("Made up: {flow}"),
                        "delivers_changes": false, "roles": [],
-                       "available": newest[flow.as_str()] == version
+                       "available": newest[flow.as_str()] == version && !self.pauses(flow)
                                     && !self.spoiled.iter().any(|(f, _)| f == flow)})
             })
             .collect();

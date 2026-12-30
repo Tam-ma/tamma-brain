@@ -1173,7 +1173,8 @@ async fn workflow_catalog(
         .cloned();
     let mut reply = own.or_else(|| inner.catalog_reply.lock().expect("lock").clone());
     if let (Some((200, body)), true) = (&mut reply, raw["blocks_v1"] == true) {
-        if let Some(store) = database_of(&inner).blocks.lock().expect("lock").as_ref() {
+        if let Some(store) = database_of(&inner).blocks.lock().expect("lock").as_mut() {
+            store.now_ms = inner.clock.get().map(|c| c()).unwrap_or(BASE_MS);
             (body["blocks_v1_workflows"], body["withdrawn_versions"]) = store.listed();
         }
     }
@@ -2515,13 +2516,12 @@ async fn run_message(
         "{tenant}/{}",
         raw["caller"]["seat_id"].as_str().expect("seat")
     );
-    let (status, body) = db
-        .blocks
-        .lock()
-        .expect("lock")
-        .as_mut()
-        .expect("store")
-        .message(&what, &who, &raw);
+    let (status, body) = {
+        let mut store = db.blocks.lock().expect("lock");
+        let store = store.as_mut().expect("store");
+        store.now_ms = inner.clock.get().map(|c| c()).unwrap_or(BASE_MS);
+        store.message(&what, &who, &raw)
+    };
     (StatusCode::from_u16(status).expect("status"), Json(body)).into_response()
 }
 

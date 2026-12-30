@@ -24,7 +24,8 @@
 //!
 //! Where this ends: the gateway checks the form of an answer and whether it
 //! fits what this same request already knows (what was sent, and what
-//! `where` just said). Whether the engine tells the truth otherwise is the
+//! `where` just said). What has to be equal is compared; nothing is worked
+//! out from a flow. Whether the engine tells the truth otherwise is the
 //! engine's part, with its own tests and review.
 //!
 //! Only the cell knows a flow's fields, so it checks `inputs` and `state`.
@@ -34,12 +35,13 @@
 use std::{
     borrow::Cow,
     collections::{BTreeMap, BTreeSet},
+    convert::Infallible,
 };
 
 use axum::{
     body::Bytes,
-    extract::{Extension, FromRequest, Request, State},
-    http::{HeaderMap, StatusCode},
+    extract::{Extension, FromRequest, FromRequestParts, Request, State},
+    http::{request::Parts, HeaderMap, StatusCode},
     response::{IntoResponse, Response},
     Json,
 };
@@ -50,7 +52,10 @@ use serde::{
 use serde_json::{json, Map, Value};
 use tamma_brain_core::{auth::AuthContext, cells::PoolNeed, CoreError, CoreResult};
 use tamma_brain_protocol::{
-    admin::CellInfo, internal::InternalCaller, json_keys::MAX_JSON_DEPTH, limits::MAX_ACTIVE_RUNS,
+    admin::{CellInfo, CellStatus},
+    internal::InternalCaller,
+    json_keys::MAX_JSON_DEPTH,
+    limits::MAX_ACTIVE_RUNS,
     refuse_duplicate_keys, CellPool, ErrorCode, Role, WorkflowCatalogEntry,
     WorkflowCatalogResponse, WorkflowTier, CLIENT_CAPABILITIES_HEADER, WORKFLOW_UNAVAILABLE_REASON,
 };
@@ -73,6 +78,12 @@ pub(crate) const INVALID: &str = "invalid_state";
 
 /// Most members of `inputs` and of `state`. A real flow has a handful.
 const MAX_VALUES: usize = 256;
+
+/// How long after the gateway took a start it can still go to a cell. When a
+/// flow gets its first version of this form, a cell begins no run of it for
+/// 5 minutes: until every start is over that was on its way while the
+/// answer still was `no_block_version`.
+const START_LIMIT_MS: u64 = 2 * 60 * 1000;
 
 type Object = Map<String, Value>;
 
@@ -484,21 +495,20 @@ impl Answer {
             What::Report => {
                 let reported = sent.get("number").and_then(Value::as_i64)?;
                 let stopped = same("result", "stopped");
+                let told = sent.get("state").and_then(Value::as_object)?;
+                let kept = told.iter().all(|(k, v)| a.state.get(k) == Some(v));
                 let goes_with = match a.ended.as_deref() {
-                    // `stopped` ends the run where it is, if a person hasn't
-                    // done that before.
-                    Some(end) if stopped => {
-                        a.number == reported && ["stopped", "cancelled"].contains(&end)
-                    }
-                    Some(_) => a.number >= reported,
-                    None if stopped => false,
-                    // The block right after it still has the reported values.
-                    // Later ones can have changed them.
-                    None if a.number == reported + 1 => {
-                        let told = sent.get("state").and_then(Value::as_object)?;
-                        told.iter().all(|(k, v)| a.state.get(k) == Some(v))
-                    }
-                    None => a.number > reported,
+                    // It ends the run where it is, if a person hasn't done
+                    // that before.
+                    Some("stopped" | "cancelled") if a.number == reported => true,
+                    _ if stopped => false,
+                    // Over with this report, at the block right after it, or
+                    // ended there by a person: the reported values are there.
+                    None | Some("cancelled") if a.number == reported + 1 => kept,
+                    Some(_) if a.number == reported => kept,
+                    // Later blocks can have changed them. The state still has
+                    // each of them.
+                    _ => a.number > reported && told.keys().all(|k| a.state.contains_key(k)),
                 };
                 // The first number is 1.
                 same("flow", &a.flow) && same("version", &a.version) && reported > 0 && goes_with
@@ -513,6 +523,39 @@ impl Answer {
             && is_version(&a.version)
             && (1..=i64::from(i32::MAX)).contains(&a.number))
         .then_some(a)
+    }
+
+    /// Whether two answers about one run agree in what never changes: flow
+    /// and version, the names in the state and, if both have a block, all
+    /// that belongs to the version. A block that comes up again is the same
+    /// block, and a part, a setting or a text of the same name is the same.
+    fn same_version(&self, other: &Answer) -> bool {
+        let names = |a: &Answer| a.state.keys().cloned().collect::<BTreeSet<_>>();
+        let parts = [
+            (&self.parts, &other.parts),
+            (&self.settings, &other.settings),
+            (&self.texts, &other.texts),
+        ];
+        let alike = |a: &Option<Object>, b: &Option<Object>| {
+            let (Some(a), Some(b)) = (a, b) else {
+                return false;
+            };
+            a.iter().all(|(k, v)| b.get(k).map_or(true, |w| w == v))
+        };
+        let block = self.ended.is_some()
+            || other.ended.is_some()
+            || (self.form_version == other.form_version
+                && self.piece == other.piece
+                && self.app_parts == other.app_parts
+                && parts.iter().all(|(a, b)| alike(a, b))
+                && (self.block != other.block
+                    || (self.definition == other.definition
+                        && self.ends_as_done == other.ends_as_done
+                        && parts.iter().all(|(a, b)| a == b))));
+        self.flow == other.flow
+            && self.version == other.version
+            && names(self) == names(other)
+            && block
     }
 }
 
@@ -595,14 +638,9 @@ impl Said {
                     // These two take no values.
                     Some("cancelled" | "stopped") if still => a.state == b.state,
                     Some(_) if still => b.ends_as_done.as_ref().is_some_and(|w| !w.is_empty()),
-                    Some(_) => a.number > b.number,
-                    None => {
-                        a.number > b.number
-                            && a.form_version == b.form_version
-                            && a.piece == b.piece
-                    }
+                    _ => a.number > b.number,
                 };
-                on && a.flow == b.flow && a.version == b.version
+                on && a.same_version(b)
             }
             // Its block couldn't be handed out. Its end can.
             (Said::No(..), Said::Yes(_, a)) => a.ended.is_some(),
@@ -634,6 +672,9 @@ struct Asker<'a> {
     /// answers for a run that is there and never begins one.
     may_begin: bool,
     now_ms: u64,
+    clock: &'a (dyn Fn() -> u64 + Send + Sync),
+    /// No start goes to a cell after this.
+    start_until_ms: u64,
 }
 
 impl ElsaCellBackend {
@@ -653,6 +694,10 @@ impl ElsaCellBackend {
         };
         let bytes = serde_json::to_vec(&hop).map_err(|e| CoreError::Internal(e.to_string()))?;
         let path = what.cell_path();
+        if what == What::Start && (by.clock)() > by.start_until_ms {
+            tracing::warn!(cell_id = %cell.cell_id, "a start took too long to go to a cell");
+            return Err(unavailable());
+        }
         let resp = self
             .send(cell, path, &by.ctx.tenant_id, bytes, by.now_ms, None)
             .await?;
@@ -801,6 +846,12 @@ impl ElsaCellBackend {
             }
         };
         let new = before.is_none();
+        // It was chosen before the other cells were asked. If it takes no new
+        // runs any more, the app's next start chooses again.
+        let takes = |c: CellInfo| c.pool == by.ctx.pool && c.status == CellStatus::Active;
+        if new && !self.cells.get(&cell.cell_id).is_some_and(takes) {
+            return Err(unavailable());
+        }
         let by = Asker {
             may_begin: new,
             ..*by
@@ -859,44 +910,60 @@ fn desktop_only(ctx: &AuthContext) -> Result<(), ApiError> {
 
 type Deadline = Option<Extension<WaitDeadline>>;
 
+/// When the gateway took a message. It stands first in a handler, so that
+/// everything after it counts.
+pub(crate) struct Taken(u64);
+
+impl FromRequestParts<AppState> for Taken {
+    type Rejection = Infallible;
+
+    async fn from_request_parts(_: &mut Parts, st: &AppState) -> Result<Self, Infallible> {
+        Ok(Self(st.now()))
+    }
+}
+
 pub(crate) async fn start(
     State(st): State<AppState>,
+    taken: Taken,
     auth: RunAuthed,
     deadline: Deadline,
     headers: HeaderMap,
     req: Request,
 ) -> Result<Response, ApiError> {
-    message(What::Start, st, auth, deadline, headers, req).await
+    message(What::Start, st, taken, auth, deadline, headers, req).await
 }
 
 pub(crate) async fn report(
     State(st): State<AppState>,
+    taken: Taken,
     auth: RunAuthed,
     deadline: Deadline,
     headers: HeaderMap,
     req: Request,
 ) -> Result<Response, ApiError> {
-    message(What::Report, st, auth, deadline, headers, req).await
+    message(What::Report, st, taken, auth, deadline, headers, req).await
 }
 
 pub(crate) async fn where_is(
     State(st): State<AppState>,
+    taken: Taken,
     auth: RunAuthed,
     deadline: Deadline,
     headers: HeaderMap,
     req: Request,
 ) -> Result<Response, ApiError> {
-    message(What::Where, st, auth, deadline, headers, req).await
+    message(What::Where, st, taken, auth, deadline, headers, req).await
 }
 
 pub(crate) async fn end(
     State(st): State<AppState>,
+    taken: Taken,
     auth: RunAuthed,
     deadline: Deadline,
     headers: HeaderMap,
     req: Request,
 ) -> Result<Response, ApiError> {
-    message(What::End, st, auth, deadline, headers, req).await
+    message(What::End, st, taken, auth, deadline, headers, req).await
 }
 
 /// A copy of a flow for the computer: a later piece. No cell is asked.
@@ -916,6 +983,7 @@ pub(crate) async fn copy(
 async fn message(
     what: What,
     st: AppState,
+    Taken(taken_ms): Taken,
     RunAuthed { auth, paid }: RunAuthed,
     deadline: Deadline,
     headers: HeaderMap,
@@ -947,11 +1015,14 @@ async fn message(
     if waited {
         check_after_wait(&st, &auth, WaitTokenCheck::None, now_ms)?;
     }
+    let clock = || st.now();
     let mut by = Asker {
         ctx,
         paid,
         may_begin: false,
         now_ms,
+        clock: &clock,
+        start_until_ms: taken_ms.saturating_add(START_LIMIT_MS),
     };
     let said = if what == What::Start {
         let mut found = st.backend.look_for(&by, &sent).await;
