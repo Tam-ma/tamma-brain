@@ -420,6 +420,38 @@ fn is_count(v: &Value) -> bool {
         .is_some_and(|n| (0..=i64::from(i32::MAX)).contains(&n))
 }
 
+/// What kind of value a field has. A run id can be empty.
+fn kind_of(v: &Value) -> &'static str {
+    match v {
+        Value::Null => "id",
+        Value::Bool(_) => "bool",
+        Value::Number(_) => "number",
+        Value::String(s) if is_id(s) => "id",
+        Value::String(_) => "word",
+        Value::Array(_) | Value::Object(_) => "",
+    }
+}
+
+/// Whether a field declared as `declared` can have the value. A type this
+/// gateway doesn't know is a later form's: nothing can be said of it, and a
+/// run must not stop here because of it.
+fn can_have(declared: &Value, v: &Value) -> bool {
+    let limit = |k: &str| declared.get(k).and_then(Value::as_i64);
+    match declared.get("type").and_then(Value::as_str) {
+        Some(t @ ("bool" | "id")) => kind_of(v) == t,
+        Some("number") => match (v.as_i64(), limit("min"), limit("max")) {
+            (Some(v), Some(min), Some(max)) => (min..=max).contains(&v),
+            _ => false,
+        },
+        Some("word") => {
+            let words = declared.get("values").and_then(Value::as_array);
+            v.is_string() && words.is_some_and(|w| w.contains(v))
+        }
+        Some(t) => is_name(t),
+        None => false,
+    }
+}
+
 /// Names, each once.
 fn are_names<'a>(names: impl IntoIterator<Item = &'a str>) -> bool {
     let mut seen = BTreeSet::new();
@@ -486,32 +518,48 @@ impl Answer {
                     && [&a.app_parts, &a.parts, &a.settings, &a.texts]
                         .iter()
                         .all(|p| p.is_some())
+                    && a.has_values_for(&a)
             }
             _ => false,
         };
         let same = |k: &str, v: &str| sent.get(k).is_some_and(|s| s == v);
         let fits = match what {
-            What::Start => same("flow", &a.flow),
+            // An input and a field of the state never have the same name.
+            What::Start => {
+                let inputs = sent.get("inputs").and_then(Value::as_object)?;
+                same("flow", &a.flow) && !inputs.keys().any(|k| a.state.contains_key(k))
+            }
             What::Report => {
                 let reported = sent.get("number").and_then(Value::as_i64)?;
                 let stopped = same("result", "stopped");
                 let told = sent.get("state").and_then(Value::as_object)?;
                 let kept = told.iter().all(|(k, v)| a.state.get(k) == Some(v));
                 let goes_with = match a.ended.as_deref() {
-                    // It ends the run where it is, if a person hasn't done
-                    // that before.
-                    Some("stopped" | "cancelled") if a.number == reported => true,
+                    // A person ended it before this report came, so nobody
+                    // looked at what it says.
+                    Some("cancelled") if a.number == reported => true,
+                    Some("stopped") if stopped => a.number == reported,
                     _ if stopped => false,
                     // Over with this report, at the block right after it, or
                     // ended there by a person: the reported values are there.
                     None | Some("cancelled") if a.number == reported + 1 => kept,
                     Some(_) if a.number == reported => kept,
                     // Later blocks can have changed them. The state still has
-                    // each of them.
-                    _ => a.number > reported && told.keys().all(|k| a.state.contains_key(k)),
+                    // each of them, with a value of the same kind.
+                    _ => {
+                        let still = |(k, v)| {
+                            let now = a.state.get(k);
+                            now.is_some_and(|w| kind_of(w) == kind_of(v))
+                        };
+                        a.number > reported && told.iter().all(still)
+                    }
                 };
                 // The first number is 1.
-                same("flow", &a.flow) && same("version", &a.version) && reported > 0 && goes_with
+                same("flow", &a.flow)
+                    && same("version", &a.version)
+                    && reported > 0
+                    && goes_with
+                    && (a.ended.is_some() || a.can_follow_report(sent, told))
             }
             What::Where | What::End => true,
         };
@@ -525,12 +573,60 @@ impl Answer {
         .then_some(a)
     }
 
+    /// The fields its block reports, as they are declared. No other block
+    /// has one of them.
+    fn declared(&self) -> Option<&Object> {
+        self.definition.as_ref()?.get("state")?.as_object()
+    }
+
+    /// Whether each field of its block has a value in the state of `other`
+    /// that it can have.
+    fn has_values_for(&self, other: &Answer) -> bool {
+        self.declared().map_or(true, |fields| {
+            let has = |(k, d)| other.state.get(k).is_some_and(|v| can_have(d, v));
+            fields.iter().all(has)
+        })
+    }
+
+    /// Whether its block can come after this report. If it is the same block,
+    /// it has the reported result and exactly the reported fields; if not,
+    /// it has none of them.
+    fn can_follow_report(&self, sent: &Object, told: &Object) -> bool {
+        let (Some(definition), Some(fields)) = (&self.definition, self.declared()) else {
+            return false;
+        };
+        if sent.get("block").and_then(Value::as_str) != self.block.as_deref() {
+            return !told.keys().any(|k| fields.contains_key(k));
+        }
+        let options = definition.get("options").and_then(Value::as_array);
+        let has = |(k, v)| fields.get(k).is_some_and(|d| can_have(d, v));
+        options.is_some_and(|o| sent.get("result").is_some_and(|r| o.contains(r)))
+            && told.len() == fields.len()
+            && told.iter().all(has)
+    }
+
+    /// Whether only fields of the block of `before` have another value than
+    /// there: one report changes no others.
+    fn keeps_what_others_said(&self, before: &Answer) -> bool {
+        let own = |k| before.declared().is_some_and(|d| d.contains_key(k));
+        let mut state = self.state.iter();
+        state.all(|(k, v)| own(k) || before.state.get(k) == Some(v))
+    }
+
     /// Whether two answers about one run agree in what never changes: flow
-    /// and version, the names in the state and, if both have a block, all
-    /// that belongs to the version. A block that comes up again is the same
-    /// block, and a part, a setting or a text of the same name is the same.
+    /// and version, the names in the state and the kind of each value and, if
+    /// both have a block, all that belongs to the version. A block that comes
+    /// up again is the same block, and a part, a setting or a text of the
+    /// same name is the same.
     fn same_version(&self, other: &Answer) -> bool {
-        let names = |a: &Answer| a.state.keys().cloned().collect::<BTreeSet<_>>();
+        let mut state = self.state.iter();
+        let kinds = self.state.len() == other.state.len()
+            && state.all(|(k, v)| {
+                let there = other.state.get(k);
+                there.is_some_and(|w| kind_of(v) == kind_of(w))
+            })
+            && self.has_values_for(other)
+            && other.has_values_for(self);
         let parts = [
             (&self.parts, &other.parts),
             (&self.settings, &other.settings),
@@ -548,14 +644,16 @@ impl Answer {
                 && self.piece == other.piece
                 && self.app_parts == other.app_parts
                 && parts.iter().all(|(a, b)| alike(a, b))
-                && (self.block != other.block
-                    || (self.definition == other.definition
+                && if self.block == other.block {
+                    self.definition == other.definition
                         && self.ends_as_done == other.ends_as_done
-                        && parts.iter().all(|(a, b)| a == b))));
-        self.flow == other.flow
-            && self.version == other.version
-            && names(self) == names(other)
-            && block
+                        && parts.iter().all(|(a, b)| a == b)
+                } else {
+                    let (a, b) = (self.declared(), other.declared());
+                    a.zip(b)
+                        .is_some_and(|(a, b)| !a.keys().any(|k| b.contains_key(k)))
+                });
+        self.flow == other.flow && self.version == other.version && kinds && block
     }
 }
 
@@ -637,13 +735,21 @@ impl Said {
                 let on = match a.ended.as_deref() {
                     // These two take no values.
                     Some("cancelled" | "stopped") if still => a.state == b.state,
-                    Some(_) if still => b.ends_as_done.as_ref().is_some_and(|w| !w.is_empty()),
+                    Some(_) if still => {
+                        b.ends_as_done.as_ref().is_some_and(|w| !w.is_empty())
+                            && a.keeps_what_others_said(b)
+                    }
+                    // Only one report came in between.
+                    None | Some("cancelled") if a.number == b.number + 1 => {
+                        a.keeps_what_others_said(b)
+                    }
                     _ => a.number > b.number,
                 };
                 on && a.same_version(b)
             }
-            // Its block couldn't be handed out. Its end can.
-            (Said::No(..), Said::Yes(_, a)) => a.ended.is_some(),
+            // Its block couldn't be handed out. Its end can. A run of the
+            // other way never becomes one of this.
+            (Said::No(_, was), Said::Yes(_, a)) => a.ended.is_some() && *was != "other_way",
             (_, Said::No(_, code)) => {
                 ["other_computer", "run_id_taken", NOT_PAID].contains(code)
                     || matches!(before, Said::No(_, was) if was == code)

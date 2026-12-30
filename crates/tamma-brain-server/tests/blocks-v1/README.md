@@ -7,3 +7,9 @@ They are copied as they are; a change is made in the form, not here.
 - `flow-*.json`: the flows the cases name (`sample-flow` is `flow-state.json`,
   `other-flow` is `flow-step-failed.json`, `read-project` is
   `flow-read-project.json`).
+- `pairs.json`: what the form's reference server says one after the other about
+  one run: to `where` and to the same start after it, and to a report, also
+  sent again later. Out of 20,337 different pairs of 19 flows, those that differ
+  in kind; `change` marks the ones `blocks_pairs.rs` makes its changes on. The
+  flow `outer-runs` exists only here: the checker takes no field for a run id
+  that no step fills.

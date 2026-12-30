@@ -916,24 +916,40 @@ async fn an_answer_that_is_not_clear_lets_the_app_ask_again() {
         with("run_id", json!("00000000-0000-4000-8000-000000000002")),
         with("number", json!("2")),
         with("number", json!(0)),
-        with("state", json!({"filed": "canary words"})),
-        with("state", json!({"filed": [1]})),
+        with(
+            "state",
+            json!({"filed": false, "file_tries": 0, "made_up": "canary words"}),
+        ),
+        with(
+            "state",
+            json!({"filed": false, "file_tries": 0, "made_up": [1]}),
+        ),
         with("note", json!("canary words")),
         with("block", json!("another")),
         with("piece", json!(null)),
         with("version", json!("2.0")),
         with("number", json!(2_147_483_648_i64)),
         // No flow declares such a number.
-        with("state", json!({"file_tries": -1})),
-        with("state", json!({"file_tries": 2_147_483_648_i64})),
-        with("state", json!({"file_tries": 1.0})),
+        with(
+            "state",
+            json!({"filed": false, "file_tries": 0, "made_up": -1}),
+        ),
+        with(
+            "state",
+            json!({"filed": false, "file_tries": 0, "made_up": 2_147_483_648_i64}),
+        ),
+        with(
+            "state",
+            json!({"filed": false, "file_tries": 0, "made_up": 1.0}),
+        ),
         // `stopped` never ends a run as done, and what does is a result of
         // the block, named once.
         with("ends_as_done", json!(["filed", "stopped"])),
         with("ends_as_done", json!(["another"])),
         with("ends_as_done", json!(["filed", "filed"])),
         with("at_limit", json!(["rounds", "rounds"])),
-        json!({"run_id": RUN, "flow": "sample-flow", "version": "2.0.0", "number": 2, "state": {}}),
+        json!({"run_id": RUN, "flow": "sample-flow", "version": "2.0.0", "number": 2,
+               "state": good["state"]}),
         json!({"run_id": RUN, "flow": "sample-flow", "version": "2.0.0", "number": 2, "state": {},
                "ended": "completed", "piece": 1}),
     ];
@@ -982,8 +998,12 @@ async fn an_answer_that_is_not_clear_lets_the_app_ask_again() {
     }
     // What it can be.
     for right in [
-        with("state", json!({"file_tries": 0})),
-        with("state", json!({"file_tries": i32::MAX})),
+        with("state", json!({"filed": true, "file_tries": 9})),
+        // Whose the other one is, `where` doesn't say.
+        with(
+            "state",
+            json!({"filed": false, "file_tries": 0, "made_up": i32::MAX}),
+        ),
         with("ends_as_done", json!([])),
         block("title", Some(json!("Made up"))),
     ] {
@@ -1699,7 +1719,9 @@ async fn a_start_that_contradicts_the_look_before_it_is_not_clear() {
         for (status, after, clear) in [
             (409, json!({ "error": code }), true),
             (409, json!({"error": "other_computer"}), true),
-            (200, over(2, "cancelled"), true),
+            // A run of the other way never becomes one of this.
+            (200, over(2, "cancelled"), code != "other_way"),
+            (409, json!({"error": "run_id_taken"}), true),
             (404, json!({"error": "no_block_version"}), false),
             (409, json!({"error": "withdrawn"}), false),
             (200, at_2.clone(), false),
@@ -1827,15 +1849,17 @@ async fn a_report_that_cannot_have_been_taken_is_not_answered_with_a_block() {
     let mut less = all.clone();
     less.as_object_mut().expect("state").remove("filed");
     // Over with this report, it has the reported values; later they can have
-    // changed, but each is there. `stopped` and `cancelled` take none.
+    // changed, but each is there. A person's end can have come before it.
     for (number, ended, state, clear) in [
         (1, "completed", all.clone(), false),
-        (2, "completed", all, true),
+        (2, "completed", all.clone(), true),
         (2, "completed", good["state"].clone(), false),
         (2, "completed", told("filed", json!(false)), false),
         (2, "completed", told("file_tries", json!(true)), false),
         (2, "completed", less.clone(), false),
-        (2, "stopped", good["state"].clone(), true),
+        // A way of another result can end it as `stopped`, with the values.
+        (2, "stopped", all, true),
+        (2, "stopped", good["state"].clone(), false),
         (2, "cancelled", good["state"].clone(), true),
         (3, "completed", good["state"].clone(), true),
         (3, "completed", less.clone(), false),
@@ -1999,6 +2023,129 @@ async fn a_block_that_comes_up_again_is_the_same_one() {
     cell(&h).fail_next_with_text(200, second.to_string());
     let r = send(&c, "start", &again).await;
     assert_eq!((r.status, &r.body), (StatusCode::OK, &last));
+}
+
+/// Only the block that declares a field reports it, one report changes no
+/// other field, and a field keeps its kind of value. The machine-made test in
+/// `blocks_pairs.rs` goes through all of it; these are the plain cases.
+#[tokio::test]
+async fn a_value_belongs_to_one_block_and_keeps_its_kind() {
+    let h = harness();
+    let c = h.client("tenant-1", "seat-p").await;
+    let at_1 = send(&c, "start", &start()).await.body;
+    let at_2 = send(&c, "report", &look()).await.body;
+    let filed = shared("messages")["report"]["send"].clone();
+    let at_3 = send(&c, "report", &filed).await.body;
+    let with = |a: &Value, k: &str, v: Value| {
+        let mut a = a.clone();
+        a["state"][k] = v;
+        a
+    };
+    let later = |a: &Value, number: i64| {
+        let mut a = a.clone();
+        a["number"] = json!(number);
+        a
+    };
+    for (name, before, after, clear) in [
+        ("its own", &at_1, at_2.clone(), true),
+        (
+            "another block's",
+            &at_2,
+            with(&at_3, "tracker", json!("none")),
+            false,
+        ),
+        (
+            "later",
+            &at_2,
+            later(&with(&at_3, "tracker", json!("none")), 5),
+            true,
+        ),
+        (
+            "another kind",
+            &at_2,
+            later(&with(&at_3, "tracker", json!(true)), 5),
+            false,
+        ),
+        (
+            "no such word",
+            &at_2,
+            later(&with(&at_1, "tracker", json!("made_up")), 5),
+            false,
+        ),
+        (
+            "true is no number",
+            &at_2,
+            later(&with(&at_3, "file_tries", json!(true)), 5),
+            false,
+        ),
+        (
+            "over the limit",
+            &at_1,
+            later(&with(&at_2, "file_tries", json!(99)), 5),
+            false,
+        ),
+    ] {
+        cell(&h).fail_next_with_text(200, before.to_string());
+        cell(&h).answer_after(200, after.clone());
+        let r = send(&c, "start", &start()).await;
+        match clear {
+            true => assert_eq!((r.status, &r.body), (StatusCode::OK, &after), "{name}"),
+            false => unclear(name, &r),
+        }
+    }
+
+    // The block that comes after a report has to go with it.
+    let mut same = later(&at_1, 3);
+    same["state"] = at_2["state"].clone();
+    let mut other_results = same.clone();
+    other_results["definition"]["options"] = json!(["different", "stopped"]);
+    other_results["definition"]["routes"] =
+        json!({"different": "next", "stopped": {"end": "stopped"}});
+    let mut other_fields = same.clone();
+    other_fields["definition"]["state"] = json!({});
+    let mut claims = at_2.clone();
+    claims["definition"]["state"]["tracker"] = at_1["definition"]["state"]["tracker"].clone();
+    let mut lacks = at_2.clone();
+    lacks["state"]
+        .as_object_mut()
+        .expect("state")
+        .remove("filed");
+    for (name, after, clear) in [
+        ("the same block", same, true),
+        ("without the reported result", other_results, false),
+        ("without the reported field", other_fields, false),
+        ("another block with the reported field", claims, false),
+        ("a field without a value", lacks, false),
+    ] {
+        cell(&h).fail_next_with_body(200, after.clone());
+        let r = send(&c, "report", &look()).await;
+        match clear {
+            true => assert_eq!((r.status, &r.body), (StatusCode::OK, &after), "{name}"),
+            false => unclear(name, &r),
+        }
+    }
+
+    // A type of a later form says nothing to this gateway.
+    let mut newer = at_2.clone();
+    newer["definition"]["state"]["filed"] = json!({"type": "made_up"});
+    cell(&h).fail_next_with_body(200, newer.clone());
+    let r = send(&c, "report", &look()).await;
+    assert_eq!((r.status, &r.body), (StatusCode::OK, &newer));
+
+    // An input is no field of the state, also in the answer to a new start.
+    for (after, clear) in [
+        (at_1.clone(), true),
+        (with(&at_1, "mode", json!("none")), false),
+    ] {
+        assert!(start()["inputs"].get("mode").is_some());
+        cell(&h).fail_next_with_text(404, json!({"error": "unknown_run"}).to_string());
+        cell(&h).answer_after(200, after.clone());
+        let r = send(&c, "start", &start()).await;
+        match clear {
+            true => assert_eq!((r.status, &r.body), (StatusCode::OK, &after)),
+            false => unclear("an input in the state", &r),
+        }
+    }
 }
 
 /// A flow gets its first version of this form while a start is on its way.
