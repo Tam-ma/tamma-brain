@@ -1,13 +1,14 @@
-//! How much memory the biggest messages of `blocks.v1` take when one person
-//! sends all at once that a person may. Its own test binary: it looks at the
+//! How much memory the biggest messages of `blocks.v1` take when many people
+//! send them at once. Its own test binary: it looks at the
 //! memory of the whole process. So the cell here only hands out bytes that
 //! are ready, and the app drops an answer while it reads it.
 
 mod common;
 
 use std::{
+    convert::Infallible,
     sync::{
-        atomic::{AtomicBool, AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
         Arc,
     },
     time::Duration,
@@ -23,16 +24,19 @@ use common::{
     blocks::{big_flow, escaped},
     *,
 };
-use futures_util::future::join_all;
+use futures_util::{future::join_all, stream};
 use http_body_util::BodyExt;
 use serde_json::{json, Value};
 use tamma_brain_protocol::{internal::PATH_WORKFLOW_CATALOG, limits::MAX_BODY_BYTES, DPOP_HEADER};
-use tamma_brain_server::backend::build_cell_http_client;
+use tamma_brain_server::{backend::build_cell_http_client, state::RUN_PLACES};
 use tower::ServiceExt;
 
-/// As many as a person can send before the rate limit.
-const AT_ONCE: usize = 60;
-/// What all of them together may take; one gateway has 512 MiB. Each holds
+/// So many people send so many each at once: four times as many as there are
+/// places. Who gets none sends the same again.
+const SEATS: usize = 16;
+const EACH: usize = 15;
+/// What all of them together may take; one gateway has 512 MiB. One that
+/// waits for a place has nothing of its body yet. Each of the 60 at work holds
 /// its request (256 KiB, and under 1 MiB as values), what the cell said to
 /// `where` and to `start` (786,432 bytes each, in a buffer of 1 MiB) and about
 /// 1 MiB on its way in and out: 4 MiB, so 240 for all. An answer is read into
@@ -52,16 +56,22 @@ fn in_memory() -> u64 {
     said.trim().parse::<u64>().expect("a number") / 1024
 }
 
-/// What `work` gives, and how many MiB the process had at most meanwhile.
-async fn at_most<T>(work: impl std::future::Future<Output = T>) -> (T, u64) {
+/// What `work` gives, and at most how many MiB the process had and how many
+/// places were taken meanwhile.
+async fn at_most<T>(
+    h: &'static Harness,
+    work: impl std::future::Future<Output = T>,
+) -> (T, u64, usize) {
     let (over, most) = (
         Arc::new(AtomicBool::new(false)),
         Arc::new(AtomicU64::new(0)),
     );
-    let (o, m) = (over.clone(), most.clone());
+    let places = Arc::new(AtomicUsize::new(0));
+    let (o, m, p) = (over.clone(), most.clone(), places.clone());
     let look = std::thread::spawn(move || {
         while !o.load(Ordering::Relaxed) {
             m.fetch_max(in_memory(), Ordering::Relaxed);
+            p.fetch_max(h.state.run_places.taken(), Ordering::Relaxed);
             std::thread::sleep(Duration::from_millis(5));
         }
     });
@@ -69,7 +79,8 @@ async fn at_most<T>(work: impl std::future::Future<Output = T>) -> (T, u64) {
     most.fetch_max(in_memory(), Ordering::Relaxed);
     over.store(true, Ordering::Relaxed);
     look.join().expect("look");
-    (done, most.load(Ordering::Relaxed))
+    let places = places.load(Ordering::Relaxed);
+    (done, most.load(Ordering::Relaxed), places)
 }
 
 /// A cell with the run [`RUN`] and the run [`OTHER`], which says the same of
@@ -113,16 +124,30 @@ async fn small_cell(run: Bytes, other: Bytes) -> String {
     format!("http://{at}")
 }
 
-/// Sends a start and counts the bytes of its answer.
-async fn sent(c: &Client<'_>, body: Bytes) -> (StatusCode, usize) {
+/// Sends a start until it gets a place, and counts the bytes of its answer
+/// and how often it was sent.
+async fn sent(c: &Client<'_>, body: Bytes) -> (StatusCode, usize, usize) {
+    let mut times = 1;
+    loop {
+        let (status, size) = once(c, body.clone()).await;
+        if status != StatusCode::SERVICE_UNAVAILABLE || times == 30 {
+            return (status, size, times);
+        }
+        times += 1;
+    }
+}
+
+async fn once(c: &Client<'_>, body: Bytes) -> (StatusCode, usize) {
     let path = "/v1/runs/start";
+    // Each has bytes of its own, as from a network, once somebody reads them.
+    let body = stream::once(async move { Ok::<_, Infallible>(Bytes::copy_from_slice(&body)) });
     let req = Request::builder()
         .method(Method::POST)
         .uri(path)
         .header(header::AUTHORIZATION, format!("Bearer {}", c.bearer))
         .header(header::CONTENT_TYPE, "application/json")
         .header(DPOP_HEADER, c.proof("POST", path))
-        .body(Body::from(body));
+        .body(Body::from_stream(body));
     let answer =
         c.h.router
             .clone()
@@ -208,7 +233,11 @@ async fn the_biggest_messages_leave_room_for_the_others() {
         cell_settings: Some(settings),
         ..Options::default()
     })));
-    let c: &'static Client<'static> = Box::leak(Box::new(h.client("tenant-1", "seat-p").await));
+    let mut people = Vec::new();
+    for k in 0..SEATS {
+        people.push(h.client("tenant-1", &format!("seat-{k}")).await);
+    }
+    let people: &'static [Client<'static>] = Box::leak(people.into());
     let old = h.client("tenant-2", "seat-old").await;
 
     let (before, mut top) = (in_memory(), 0);
@@ -220,24 +249,25 @@ async fn the_biggest_messages_leave_room_for_the_others() {
         // So that all of them are let in again.
         h.advance(10_000);
         let body = Bytes::from(body);
-        // Each has bytes of its own, as from a network.
-        let big = join_all((0..AT_ONCE).map(|_| {
-            let body = Bytes::copy_from_slice(&body);
-            tokio::spawn(async move { sent(c, body).await })
+        let big = join_all((0..SEATS * EACH).map(|k| {
+            let body = body.clone();
+            tokio::spawn(async move { sent(&people[k % SEATS], body).await })
         }));
         let small = async {
             tokio::time::sleep(Duration::from_millis(200)).await;
             old.catalog().await
         };
-        let ((big, small), most) = at_most(async { tokio::join!(big, small) }).await;
+        let ((big, small), most, places) = at_most(h, async { tokio::join!(big, small) }).await;
+        assert_eq!(places, RUN_PLACES, "{name}: all places are in use");
         assert_eq!(small.status, StatusCode::OK, "{name}: {}", small.body);
-        let mut said = 0;
+        let (mut said, mut again) = (0, 0);
         for r in big {
-            let (got, size) = r.expect("an answer");
+            let (got, size, times) = r.expect("an answer");
             assert_eq!(got, status, "{name}");
             said += size;
+            again += times - 1;
         }
-        println!("{name}: {before} MiB before, at most {most} MiB; {said} bytes of answers");
+        println!("{name}: {before} MiB before, at most {most} MiB; {said} bytes of answers, {again} sent again");
         top = top.max(most - before);
     }
     assert!(top < BUDGET_MIB, "{top} MiB more");

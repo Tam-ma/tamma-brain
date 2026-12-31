@@ -31,6 +31,11 @@
 //! Only the cell knows a flow's fields, so it checks `inputs` and `state`.
 //! What can't be a name or a value of a flow by its form is replaced first:
 //! no free text leaves the gateway, and none is logged.
+//!
+//! One gateway works on a limited number of these messages at once
+//! ([`crate::state::RunPlaces`]). One takes its place after the sign-in and
+//! the limit on requests and before any of its body is read, and has it until
+//! the answer is out. Without a place it is `503`, and the app sends it again.
 
 use std::{
     borrow::Cow,
@@ -41,7 +46,7 @@ use std::{
 use axum::{
     body::Bytes,
     extract::{Extension, FromRequest, FromRequestParts, Request, State},
-    http::{request::Parts, HeaderMap, StatusCode},
+    http::{header::CONTENT_TYPE, request::Parts, HeaderMap, StatusCode},
     response::{IntoResponse, Response},
     Json,
 };
@@ -65,8 +70,8 @@ use crate::{
     client_version::{self, PlainVersion},
     error::ApiError,
     extract::{is_json, RunAuthed},
-    routes::{cell_failure, check_after_wait, json_bytes, wait_pool, WaitTokenCheck},
-    state::{AppState, WaitDeadline},
+    routes::{cell_failure, check_after_wait, wait_pool, WaitTokenCheck},
+    state::{AppState, RunPlace, WaitDeadline},
 };
 
 /// The name in both lists of capabilities.
@@ -1141,6 +1146,37 @@ fn desktop_only(ctx: &AuthContext) -> Result<(), ApiError> {
     ))
 }
 
+/// A place for one message, or the `503` that lets the app send it again.
+async fn place(what: &'static str, st: &AppState, seat: &str) -> Result<RunPlace, ApiError> {
+    st.run_places.take(seat).await.ok_or_else(|| {
+        tracing::warn!(what, "no place for a run message");
+        unavailable().into()
+    })
+}
+
+/// A cell's own bytes on their way to the app, with the place they keep.
+struct Outgoing {
+    bytes: Vec<u8>,
+    _place: RunPlace,
+}
+
+impl AsRef<[u8]> for Outgoing {
+    fn as_ref(&self) -> &[u8] {
+        &self.bytes
+    }
+}
+
+/// The place is given back when the connection has let go of the bytes, not
+/// already when the handler is done.
+fn answered(bytes: Vec<u8>, place: RunPlace) -> Response {
+    let out = Outgoing {
+        bytes,
+        _place: place,
+    };
+    let json = [(CONTENT_TYPE, "application/json")];
+    (json, Bytes::from_owner(out)).into_response()
+}
+
 type Deadline = Option<Extension<WaitDeadline>>;
 
 /// When the gateway took a message. It stands first in a handler, so that
@@ -1205,7 +1241,9 @@ pub(crate) async fn copy(
     auth: RunAuthed,
     req: Request,
 ) -> Result<Response, ApiError> {
-    desktop_only(&auth.auth.ctx)?;
+    let ctx = &auth.auth.ctx;
+    desktop_only(ctx)?;
+    let _place = place("copy", &st, &ctx.seat_key()).await?;
     let body = body_of(req, &st).await.unwrap_or_default();
     Ok(match read(&body, &[("flow", Kind::Flow)]) {
         Ok(_) => refusal(StatusCode::CONFLICT, "not_built_yet"),
@@ -1229,6 +1267,8 @@ async fn message(
     if let Some(too_old) = req.extensions().get::<client_version::TooOld>().copied() {
         return Ok(too_old.refuse(&st));
     }
+    let seat = ctx.seat_key();
+    let place = place(what.name(), &st, &seat).await?;
     let body = body_of(req, &st).await.unwrap_or_default();
     let sent = match read(&body, what.fields()) {
         Ok(sent) => sent,
@@ -1241,7 +1281,6 @@ async fn message(
         _ => None,
     };
     let begin = what == What::Start && paid && st.blocks_v1 && too_old.is_none();
-    let seat = ctx.seat_key();
     let deadline = deadline.as_ref().map(|Extension(d)| d);
     let waited = wait_pool(&st, ctx.pool, PoolNeed::Reachable, &seat, deadline).await?;
     let now_ms = st.now();
@@ -1299,7 +1338,7 @@ async fn message(
     let (status, code) = match said {
         Some(Said::Yes(bytes)) => {
             log_answer(what, &sent, &bytes);
-            return Ok(json_bytes(bytes.into(), false));
+            return Ok(answered(bytes, place));
         }
         Some(Said::Over(bytes, ended)) => {
             tracing::info!(
@@ -1308,7 +1347,7 @@ async fn message(
                 ended,
                 "run message answered"
             );
-            return Ok(json_bytes(bytes.into(), false));
+            return Ok(answered(bytes, place));
         }
         Some(Said::CantRead) => {
             st.metrics.cell_failure();
