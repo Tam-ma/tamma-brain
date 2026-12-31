@@ -673,7 +673,7 @@ lose_desktop_db() {
       [[ "$silent" != *" $c "* ]] || continue
       dc exec -T "$c" curl --http2-prior-knowledge -sS --max-time 5 http://localhost:8080/internal/brain/v1/health </dev/null >/dev/null 2>&1 || silent+="$c "
     done
-    [ "$silent" != " desktop-cell-1 desktop-cell-2 " ] && [ "$silent" != " desktop-cell-2 desktop-cell-1 " ] || break
+    if [[ "$silent" == *" desktop-cell-1 "* && "$silent" == *" desktop-cell-2 "* ]]; then break; fi
     [ "$SECONDS" -lt "$deadline" ] || return 1
     sleep 2
   done
