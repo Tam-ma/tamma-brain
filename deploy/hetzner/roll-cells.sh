@@ -330,7 +330,7 @@ pool_keeps_image() {
   image="$(awk -v p="$1" '$2 == p { print $3 }' <<<"$compose_cells" | sort -u)"
   cells="$(awk -v p="$1" '$2 == p { print $1 "=" $2 }' <<<"$compose_cells" | tr '\n' ' ')"
   [ -n "$image" ] && [ "$(wc -l <<<"$image")" -eq 1 ] || return 1
-  COMPOSE_PROJECT="$compose_project" PIN_CMD_TIMEOUT="$secs" bash "$(dirname "$0")/apply-pool-pins.sh" --check-image "$1" "$image" "$cells" </dev/null
+  COMPOSE_PROJECT="$compose_project" PIN_CMD_TIMEOUT="$secs" PIN_BUDGET="$left" bash "$(dirname "$0")/apply-pool-pins.sh" --check-image "$1" "$image" "$cells" </dev/null
 }
 
 is_healthy_state() {

@@ -30,6 +30,10 @@
 #   SAVED_ELSA_TAG_DESKTOP=<tag> SAVED_ELSA_TAG_SAAS=<tag> \
 #     apply-pool-pins.sh <old_env> <new_env> <state_dir> <cells_list>
 #   apply-pool-pins.sh --check-image <pool> <new_image> <cells_list>    (only rule 3's look at the containers; exit 3 = refused)
+#   apply-pool-pins.sh --check-volume <compose_file> <env_file> <cells_list>    (before a deploy starts the databases of these
+#     cells' pools: the volume that the compose file names is there, and a database container has its data on it; exit 3 = refused)
+# All questions of one call together take at most PIN_BUDGET seconds, and 10 more to end the last one. What gets no answer
+# by then counts as unreadable, which refuses.
 set -euo pipefail
 umask 077
 
@@ -40,9 +44,12 @@ STATE_DIR="$3"
 CELLS_IN="$4"
 PROJECT_LABEL="label=com.docker.compose.project=${COMPOSE_PROJECT:-${COMPOSE_PROJECT_NAME:-tamma-cells}}"
 PIN_CMD_TIMEOUT="${PIN_CMD_TIMEOUT:-30}"
+PIN_BUDGET="${PIN_BUDGET:-240}"
 
 run_bounded() {
-  local secs="$1"; shift
+  local secs="$1" left=$((PIN_BUDGET - SECONDS)); shift
+  if [ "$left" -lt 1 ]; then return 124; fi
+  if [ "$secs" -gt "$left" ]; then secs="$left"; fi
   timeout -k 10 "$secs" "$@" 9>&-
 }
 
@@ -115,12 +122,22 @@ pool_image_ids() {
   done <<<"$1"
 }
 
-# Whether a cell of this pool runs; an answer that can't be read counts as yes and is refused by the checks that follow.
+refuse_unread() {
+  echo "::error title=Running cells unknown::Pool ${pool} could not be asked which of its cells run, so it is not known whether it needs start_again. Start the deploy again.${UNCHANGED}" >&2
+  exit 3
+}
+
+refuse_volume() {
+  echo "::error title=Database volume refused::Pool ${pool}: $1. A deploy never makes a new volume for a pool that is there. No container, setting or pin was changed. Do nothing by hand and tell the coordinator." >&2
+  exit 3
+}
+
+# Whether a cell of this pool runs. Returns 2 if that can't be read: the containers that the checks below look at can be stopped ones.
 pool_runs() {
   local entry cids
   for entry in $CELLS_IN; do
     if [ "${entry#*=}" != "$1" ]; then continue; fi
-    cids="$(run_bounded "$PIN_CMD_TIMEOUT" docker ps -q --no-trunc --filter "$PROJECT_LABEL" --filter "label=com.docker.compose.service=${entry%%=*}" --filter "label=com.docker.compose.oneoff=False" </dev/null)" || return 0
+    cids="$(run_bounded "$PIN_CMD_TIMEOUT" docker ps -q --no-trunc --filter "$PROJECT_LABEL" --filter "label=com.docker.compose.service=${entry%%=*}" --filter "label=com.docker.compose.oneoff=False" </dev/null)" || return 2
     if [ -n "$cids" ]; then return 0; fi
   done
   return 1
@@ -179,6 +196,38 @@ if [ "$1" = "--check-image" ]; then
   exit 0
 fi
 
+# Refuses unless the volume that the compose file names for the data of pool $pool is there, and every container of its
+# database, running or not, has that volume and nothing else where its data is.
+check_pool_volume() {
+  local db="elsa-${pool}-db" vol cids cid mounts
+  vol="$(python3 -c '
+import json, sys
+c = json.load(sys.stdin)
+vol, = [c["volumes"][v["source"]]["name"] for v in c["services"][sys.argv[1]]["volumes"] if v["type"] == "volume" and v["target"] == "/var/lib/postgresql/data"]
+print(vol)' "$db" <<<"$1" 2>/dev/null)" || refuse_volume "the compose file could not be read, or does not name one volume for the data of ${db}"
+  [ -n "$vol" ] && [ "$(run_bounded "$PIN_CMD_TIMEOUT" docker volume inspect --format '{{.Name}}' "$vol" </dev/null 2>/dev/null)" = "$vol" ] \
+    || refuse_volume "the volume with the data of ${db} (${vol}) is not there, or that could not be read"
+  cids="$(run_bounded "$PIN_CMD_TIMEOUT" docker ps -aq --no-trunc --filter "$PROJECT_LABEL" --filter "label=com.docker.compose.service=${db}" --filter "label=com.docker.compose.oneoff=False" </dev/null)" \
+    || refuse_volume "the containers of ${db} could not be read"
+  for cid in $cids; do
+    mounts="$(run_bounded "$PIN_CMD_TIMEOUT" docker inspect --format '{{json .Mounts}}' "$cid" </dev/null 2>/dev/null)" || mounts=""
+    python3 -c '
+import json, sys
+data = "/var/lib/postgresql/data/"
+at = [m for m in json.load(sys.stdin) if (m["Destination"].rstrip("/") + "/").startswith(data) or data.startswith(m["Destination"].rstrip("/") + "/")]
+assert [(m["Type"], m["Name"], m["Destination"] + "/") for m in at] == [("volume", sys.argv[1], data)]' "$vol" <<<"$mounts" 2>/dev/null \
+      || refuse_volume "the data of ${db} is not on the volume that the compose file names (${vol}) and on that alone, or that could not be read"
+  done
+}
+
+if [ "$1" = "--check-volume" ]; then
+  conf="$(run_bounded "$PIN_CMD_TIMEOUT" docker compose -f "$2" --env-file "$3" --profile shared-stores config --format json </dev/null 2>/dev/null)" || conf=""
+  for pool in desktop saas; do
+    if [[ " ${CELLS_IN} " == *"=${pool} "* ]]; then check_pool_volume "$conf"; fi
+  done
+  exit 0
+fi
+
 SKIP_POOLS=()
 CLEAR_PINS=()
 CHECKED_POOLS=()
@@ -221,7 +270,8 @@ for pool in desktop saas; do
   fi
 
   # First, because an upgrade is not possible then either, whatever image this deploy has.
-  pool_runs "$pool" || refuse_no_cells "running cell"
+  runs=0; pool_runs "$pool" || runs=$?
+  if [ "$runs" -eq 2 ]; then refuse_unread; elif [ "$runs" -ne 0 ]; then refuse_no_cells "running cell"; fi
   old_img="$(get_kv "$OLD_ENV" "$img_k")"
   if [ -z "$old_img" ]; then old_img="$(get_kv "$OLD_ENV" TAMMA_ELSA_SERVER_IMAGE)"; fi
   new_img="$(get_kv "$NEW_ENV" "$img_k")"

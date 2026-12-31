@@ -713,6 +713,14 @@ reset_stub
 ( script="$stub/alone/roll-cells.sh"; failures=0; run_roll 1 "$stub/docker-compose.cells.yml" -- desktop-cell-1=desktop desktop-cell-2=desktop; [ "$failures" -eq 0 ] ) || fail "8e: rolled without apply-pool-pins.sh"
 [ ! -s "$stub/events" ] || fail "8e: cells were touched: [$(cat "$stub/events")]"
 
+# 8f. All questions of the comparison together get the time the rollout has left, not a time of their own.
+mkdir -p "$stub/timed"; cp "$script" "$stub/timed/"
+# shellcheck disable=SC2016 # expanded by the stub
+printf '#!/usr/bin/env bash\necho "${PIN_BUDGET:-none}" >> "$STUB_DIR/pin-budget"\nexec bash "$STUB_DIR/deploy/apply-pool-pins.sh" "$@"\n' > "$stub/timed/apply-pool-pins.sh"
+reset_stub; rm -f "$stub/pin-budget"
+( script="$stub/timed/roll-cells.sh"; failures=0; CELL_ROLL_BUDGET=170 run_roll 0 "$stub/docker-compose.cells.yml" -- desktop-cell-1=desktop desktop-cell-2=desktop; [ "$failures" -eq 0 ] ) || fail "8f: cells not rolled"
+awk '!/^[0-9]+$/ || $1 < 1 || $1 > 170 { exit 1 } END { if (!NR) exit 1 }' "$stub/pin-budget" || fail "8f: time for the comparison: [$(cat "$stub/pin-budget" 2>&1)], want at most the 170s of the rollout"
+
 # 10. Overall deadline (CELL_ROLL_BUDGET) clamps --wait-timeout.
 reset_stub
 CELL_ROLL_BUDGET=90 CELL_WAIT_TIMEOUT=240 run_roll 0 "$stub/docker-compose.cells.yml" -- desktop-cell-1=desktop

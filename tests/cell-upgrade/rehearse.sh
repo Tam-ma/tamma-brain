@@ -1707,6 +1707,60 @@ for again_case in removed stopped; do
 done
 section_done "A4. a stopped upgrade starts its removed or stopped database on its volume and finishes; without the volume it is refused"
 
+# A second real volume of the pool: a copy of its database with a run that waits. In the database that the cells use the
+# same run has ended, so only the volume that nobody asks about has an open run. The Compose file names that second volume.
+again_begin
+second="${PROJ}-second"
+second_db() { docker exec -i "$second" psql -X -q -v ON_ERROR_STOP=1 -U elsa -d elsa "$@"; }
+docker volume create "$second" >/dev/null
+docker run -d --name "$second" --network none -v "${second}:/var/lib/postgresql/data" -e POSTGRES_USER=elsa -e POSTGRES_DB=elsa -e POSTGRES_HOST_AUTH_METHOD=trust \
+  "$(docker inspect --format '{{.Config.Image}}' "$(dc ps -q elsa-desktop-db)")" >/dev/null
+# With an address the server answers only once its own first start, which has none, is over.
+for _ in $(seq 1 60); do if docker exec "$second" pg_isready -q -h 127.0.0.1 -U elsa -d elsa; then break; fi; sleep 1; done
+dc exec -T elsa-desktop-db pg_dump -U elsa -d elsa | second_db >/dev/null
+python3 tests/cell-upgrade/driver.py answer-question "$GATEWAY_URL" "$KEY_DIR" "${WORK_DIR}/question.json"
+if grep -q '^run ' <<<"$(again_runs)"; then again_fail "second volume" "the database of the cells still has an open run"; fi
+second_runs() { second_db -t -A -c "SELECT \"Id\" FROM \"Elsa\".\"WorkflowInstances\" WHERE \"Status\" IS DISTINCT FROM 'Finished' ORDER BY 1;"; }
+SECOND_RUNS="$(second_runs)"
+[ -n "$SECOND_RUNS" ] || again_fail "second volume" "no run is open on it"
+docker stop -t 60 "$second" >/dev/null
+printf 'volumes:\n  elsa-desktop-pg:\n    name: %s\n' "$second" > "${WORK_DIR}/again-second.yml"
+again_all() { docker ps -a --no-trunc --filter "label=com.docker.compose.project=${PROJ}" --format '{{.ID}} {{.State}}' | sort; }
+second_refused() { # <what> <code> <arguments of run_wrapper>...
+  local what="$1" code="$2" rc=0 out; shift 2
+  again_all > "${WORK_DIR}/again.before"; again_files >> "${WORK_DIR}/again.before"
+  out="$(run_wrapper "$@" TEST_ALLOW_OPEN_RUNS= EXTRA_COMPOSE_FILES="${EXTRA_FILES}:${WORK_DIR}/again-second.yml" 2>&1)" || rc=$?
+  if [ "$rc" -eq 0 ] || ! grep -qF "(${code})" <<<"$out" || ! grep -qF "$second" <<<"$out"; then tail -n 30 <<<"$out" >&2; again_fail "second volume, ${what}" "expected (${code}), got rc=${rc}"; fi
+  again_all > "${WORK_DIR}/again.after"; again_files >> "${WORK_DIR}/again.after"
+  diff -u "${WORK_DIR}/again.before" "${WORK_DIR}/again.after" >&2 || again_fail "second volume, ${what}" "the refusal changed something"
+  [ "$(docker ps -aq --filter "volume=${second}")" = "$(docker ps -aq --filter "name=^${second}\$")" ] || again_fail "second volume, ${what}" "a container of the pool got it"
+}
+snapshot_pool_state desktop "${WORK_DIR}/again.state"
+second_refused "new move" preflight_db_volume "rehearsal-again-second" upgrade "$NEW_TAG" 0
+snapshot_pool_state desktop "${WORK_DIR}/again.after"
+diff -u "${WORK_DIR}/again.state" "${WORK_DIR}/again.after" >&2 || again_fail "second volume" "the refused move changed the pool, its database or its registrations"
+python3 tests/cell-upgrade/driver.py check-pool-open "$GATEWAY_URL" "$KEY_DIR"
+# The normal deploy asks the same, about the same file and with the volume that is right.
+again_deploy_volume() { COMPOSE_PROJECT="$PROJ" COMPOSE_PROJECT_NAME="$PROJ" bash deploy/hetzner/apply-pool-pins.sh --check-volume "$1" "${WORK_DIR}/.env" "desktop-cell-1=desktop desktop-cell-2=desktop saas-cell-1=saas saas-cell-2=saas" 2>&1; }
+sed "s|^  elsa-desktop-pg: {}\$|  elsa-desktop-pg: {name: ${second}}|" "${WORK_DIR}/docker-compose.cells.yml" > "${WORK_DIR}/again-deploy.yml"
+again_out="$(again_deploy_volume "${WORK_DIR}/docker-compose.cells.yml")" || again_fail "second volume" "the normal deploy refuses the right volume: ${again_out}"
+rc=0; again_out="$(again_deploy_volume "${WORK_DIR}/again-deploy.yml")" || rc=$?
+if [ "$rc" -ne 3 ] || ! grep -qF "$second" <<<"$again_out"; then again_fail "second volume" "the normal deploy does not refuse it (rc=${rc}): ${again_out}"; fi
+# The same for a move that has begun: its own action stops, and with the right file it goes on.
+kill_pg_at "after_stop" "rehearsal-again-second-begun" upgrade "$NEW_TAG"
+second_refused "begun move" database_volume "rehearsal-again-second-2" upgrade "$NEW_TAG" 0
+assert_desktop_offline "a move that was stopped because of its volume leaves the pool closed"
+rc=0; again_out="$(run_wrapper "rehearsal-again-second-3" upgrade "$NEW_TAG" 0 2>&1)" || rc=$?
+if [ "$rc" -ne 0 ] || ! grep -q "^POOL_MOVE_DONE action=upgrade pool=desktop tag=${NEW_TAG}$" <<<"$again_out"; then
+  tail -n 30 <<<"$again_out" >&2; again_fail "second volume" "the move did not go on with the right volume (rc=${rc})"
+fi
+python3 tests/cell-upgrade/driver.py check-pool-open "$GATEWAY_URL" "$KEY_DIR"
+docker start "$second" >/dev/null
+for _ in $(seq 1 60); do if docker exec "$second" pg_isready -q -h 127.0.0.1 -U elsa -d elsa; then break; fi; sleep 1; done
+[ "$(second_runs)" = "$SECOND_RUNS" ] || again_fail "second volume" "its open run is not as it was"
+docker rm -f "$second" >/dev/null; docker volume rm "$second" >/dev/null
+section_done "A4b. a second real volume that alone has an open run: a new move, a begun one and the normal deploy refuse it with nothing changed; with the right volume the move goes on"
+
 # The Compose file names another image for the database by the time a stopped upgrade goes on, and it is not on the host.
 again_begin
 kill_pg_at "after_stop" "rehearsal-again-db" upgrade "$NEW_TAG"
