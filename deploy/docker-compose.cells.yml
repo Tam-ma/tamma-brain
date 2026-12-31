@@ -119,13 +119,17 @@ x-cell: &cell
     TAMMA_BRAIN_CELL_MAX_SKEW_SECONDS: "30"
     TAMMA_BRAIN_FLOWS_CHANNEL: ${FLOWS_CHANNEL:-production}
 
+# Public images are pinned by digest, so a deploy never brings in another build of
+# them by itself. A new one comes with a change of the digest here: the next deploy
+# then starts these containers again. scripts/test-image-pins.sh checks it.
+
 # Lets one pool's cells reach the flow-store relay and nothing else. On the
 # pool's `store-*` network it answers to the relay's host name and passes the TLS connection on
 # unopened, so the cell still checks the store's certificate. It asks public
 # DNS, because Docker's would return its own address for that name.
 x-flow-store: &flow-store
   logging: *logging
-  image: haproxy:3.2-alpine
+  image: haproxy:3.2-alpine@sha256:8599e41b8a250dbec0e12c70f3a824cd3e447354aacc0083c27cfbec8cd0bcf5
   restart: unless-stopped
   read_only: true
   security_opt: ["no-new-privileges:true"]
@@ -229,7 +233,7 @@ services:
   # ports on the Hetzner firewall. Enable with `--profile tunnel`.
   cloudflared:
     logging: *logging
-    image: cloudflare/cloudflared:2026.11.2
+    image: cloudflare/cloudflared:2026.11.2@sha256:55c7e3e8d89d5e8d20b75a82f3602cbf98e06db406e73e282073cfdc5a9a3af6
     profiles: [tunnel]
     restart: unless-stopped
     read_only: true
@@ -246,7 +250,7 @@ services:
   # revocation tombstone would weaken security); AOF keeps devices durable.
   redis:
     logging: *logging
-    image: redis:7.4-alpine
+    image: redis:7.4-alpine@sha256:7f7d30b7fdd09467bac58198a1f166dd69789d348d4fe859cccb20e0cf287fbe
     profiles: [shared-stores]
     restart: unless-stopped
     read_only: true
@@ -274,7 +278,7 @@ services:
   # failure is retried after an hour.
   redis-aof-compactor:
     logging: *logging
-    image: redis:7.4-alpine
+    image: redis:7.4-alpine@sha256:7f7d30b7fdd09467bac58198a1f166dd69789d348d4fe859cccb20e0cf287fbe
     profiles: [shared-stores]
     restart: unless-stopped
     read_only: true
@@ -361,7 +365,7 @@ services:
 
   elsa-desktop-db:
     logging: *logging
-    image: postgres:16-alpine
+    image: postgres:16-alpine@sha256:e7642ac3e515e24afb33f63eb6a21f3326e4c0ae6110129f5ef206ee48502c93
     healthcheck:
       test: ["CMD", "pg_isready", "-h", "127.0.0.1", "-U", "elsa", "-d", "elsa"]
       interval: 2s
@@ -438,7 +442,7 @@ services:
 
   elsa-saas-db:
     logging: *logging
-    image: postgres:16-alpine
+    image: postgres:16-alpine@sha256:e7642ac3e515e24afb33f63eb6a21f3326e4c0ae6110129f5ef206ee48502c93
     healthcheck:
       test: ["CMD", "pg_isready", "-h", "127.0.0.1", "-U", "elsa", "-d", "elsa"]
       interval: 2s
@@ -484,7 +488,7 @@ services:
   # configure `originRequest.http2Origin: true` for `/elsa/*` -> cell:8080.
   cloudflared-studio-desktop:
     logging: *logging
-    image: cloudflare/cloudflared:2026.11.2
+    image: cloudflare/cloudflared:2026.11.2@sha256:55c7e3e8d89d5e8d20b75a82f3602cbf98e06db406e73e282073cfdc5a9a3af6
     profiles: [studio-tunnel]
     restart: unless-stopped
     read_only: true
@@ -497,7 +501,7 @@ services:
 
   cloudflared-studio-saas:
     logging: *logging
-    image: cloudflare/cloudflared:2026.11.2
+    image: cloudflare/cloudflared:2026.11.2@sha256:55c7e3e8d89d5e8d20b75a82f3602cbf98e06db406e73e282073cfdc5a9a3af6
     profiles: [studio-tunnel]
     restart: unless-stopped
     read_only: true

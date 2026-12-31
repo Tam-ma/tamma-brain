@@ -12,6 +12,10 @@
       "description": "The pack version (`pack_id@version`) a new run pins. Required; missing or null, the answer is refused whole.",
       "type": "string"
     },
+    "start_without_text": {
+      "description": "The cell starts a run without a title, summary or original request. Left out when `false`, as by an older cell.",
+      "type": "boolean"
+    },
     "workflows": {
       "description": "At most [`super::MAX_CATALOG_WORKFLOWS`].",
       "type": "array",

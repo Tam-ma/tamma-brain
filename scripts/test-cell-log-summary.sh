@@ -343,13 +343,13 @@ printf -- '--- awk fails (exit %s)\n%s\n' "$status" "$OUT"
 [ "$status" -eq 0 ] && [ "$OUT" = "log summary: c unknown" ] || fail "awk fails: $OUT"
 rm -f "$tmp/bin/awk"
 
-# The deploy workflow's own runner block, from reading the health rows up to
+# The deploy workflow's own runner block, from asking whose files are on the host up to
 # and including the health decision, run with stub ssh and health check: the
 # summary must print for every cell before the health check runs, on the
 # success and the failure path, whatever ssh does.
 wf=".github/workflows/deploy-hetzner.yml"
 block="$(awk '
-  /^          read -r -a CELL_LIST <<<"\$CELLS"$/ { on = 1 }
+  /^          HOST_FILES_OURS=""$/ { on = 1 }
   on { print substr($0, 11) }
   on && /^              ssh .*timeout --kill-after=5s 30s bash -s"$/ { wait_seen = 1 }
   wait_seen && /^          fi$/ { exit }
@@ -360,6 +360,8 @@ cat > "$tmp/bin/ssh" <<'STUB'
 #!/usr/bin/env bash
 cmd="${*: -1}"
 case "$cmd" in
+  *"/deploy-attempt.txt") printf '%s\n' "$STUB_ATTEMPT" ;;
+  *"/deploy-cells.txt" | *"/deploy-cells.txt 2>/dev/null") printf 'desktop-cell-1=desktop saas-cell-1=saas \n' ;;
   "cat "*) printf 'rows\n' ;;
   *" logs --no-color --since 30m --tail 20000 "*)
     case "$STUB_SSH" in
@@ -398,7 +400,7 @@ for mode in ok hang fail; do
     status=0
     OUT="$(cd "$tmp/wf" && PATH="$tmp/bin:$PATH" STUB_SSH="$mode" STUB_FIXTURE="$root/$fixtures/skip.txt" \
       CELL_LOG_TIMEOUT=2s CELLS="desktop-cell-1=desktop saas-cell-1=saas " DEPLOY_STATUS="$deploy_status" \
-      TARGET=host SSH_DIR="$tmp/ssh-dir" bash -eo pipefail -c "SSH_OPTS=(); $block")" || status=$?
+      STAGE_DIR=this-attempt STUB_ATTEMPT=this-attempt TARGET=host SSH_DIR="$tmp/ssh-dir" bash -eo pipefail -c "SSH_OPTS=(); $block")" || status=$?
     name="workflow block, ssh $mode, deploy status $deploy_status"
     printf -- '--- %s (exit %s)\n%s\n' "$name" "$status" "$OUT"
     [ "$status" -eq "$deploy_status" ] || fail "$name: exit $status"
@@ -412,6 +414,13 @@ for mode in ok hang fail; do
     done
   done
 done
+
+# Files that an earlier deploy left on the host: their health rows don't reach the health check.
+status=0
+OUT="$(cd "$tmp/wf" && PATH="$tmp/bin:$PATH" STUB_SSH=ok STUB_FIXTURE="$root/$fixtures/skip.txt" \
+  CELL_LOG_TIMEOUT=2s CELLS="desktop-cell-1=desktop saas-cell-1=saas " DEPLOY_STATUS=0 \
+  STAGE_DIR=this-attempt STUB_ATTEMPT=earlier-attempt TARGET=host SSH_DIR="$tmp/ssh-dir" bash -eo pipefail -c "SSH_OPTS=(); $block")" || status=$?
+[ "$status" -eq 9 ] && grep -qx 'wait: rows ' <<<"$OUT" || fail "rows of an earlier deploy were used (exit $status): $OUT"
 
 if [ "$failures" -ne 0 ]; then echo "$failures check(s) failed"; exit 1; fi
 echo "all cell log summary checks passed"

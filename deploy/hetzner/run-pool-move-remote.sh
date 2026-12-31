@@ -23,7 +23,7 @@ RUN_ATTEMPT="${7:-}"
 RESTORE_MOVE_ID="${8:-}"
 
 [[ "$OP_ID" =~ ^[A-Za-z0-9._-]+$ ]] || { echo "invalid op_id" >&2; exit 2; }
-[[ "$ACTION" =~ ^(upgrade|restore|reset_empty)$ ]] || { echo "invalid action" >&2; exit 2; }
+[[ "$ACTION" =~ ^(upgrade|restore|reset_empty|start_again)$ ]] || { echo "invalid action" >&2; exit 2; }
 [[ "$POOL" =~ ^(desktop|saas)$ ]] || { echo "invalid pool" >&2; exit 2; }
 [[ "$ACCEPT_UNCLEAN" =~ ^(0|1)$ ]] || { echo "invalid accept_unclean_stop" >&2; exit 2; }
 [[ "$ACCEPT_UNEXPECTED" =~ ^(0|1)$ ]] || { echo "invalid accept_unexpected_runs" >&2; exit 2; }
@@ -55,6 +55,12 @@ if [ "$ACTION" = "restore" ]; then
     || { echo "::error::pool_upgrade_restore_move_id is required for restore." >&2; exit 2; }
   # upgrade-cell-pool.sh checks the local image ID and pulls by immutable digest (if needed)
   # only after taking deploy.lock.
+  if [ "${SKIP_DOCKER_PULL:-0}" != "1" ]; then PULL_TARGET=1; fi
+elif [ "$ACTION" = "start_again" ]; then
+  if [ -n "$IMAGE_TAG$RESTORE_MOVE_ID" ]; then
+    echo "::error::start_again takes only the pool: it uses the image the pool last ran." >&2
+    exit 2
+  fi
   if [ "${SKIP_DOCKER_PULL:-0}" != "1" ]; then PULL_TARGET=1; fi
 else
   if [ -n "$RESTORE_MOVE_ID" ]; then

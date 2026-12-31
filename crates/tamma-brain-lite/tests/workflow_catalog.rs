@@ -557,3 +557,42 @@ fn the_catalog_counts_against_the_starts_rate_limit() {
     }
     limited(&b.catalog());
 }
+
+/// Lite starts nothing without a title, counts no such start, and takes no
+/// issue without one to evaluate.
+#[test]
+fn an_issue_without_a_title_is_refused() {
+    let t = demo();
+    let s = Seat::new(&t, &t.fixture.keys, "tenant-c", "seat-1");
+    assert_eq!(s.register().status, 201);
+    let start = |issue: Option<Value>| {
+        let mut body = json!({"workflow_id": "sample-quick", "protocol_version": "v2"});
+        if let Some(issue) = issue {
+            body["issue"] = issue;
+        }
+        s.post(LITE_START_PATH, body)
+    };
+    // Each form alone more often than the limit on starts (30).
+    for issue in [
+        None,
+        Some(json!({"title": " "})),
+        Some(json!({"title": "\u{200b}"})),
+    ] {
+        for n in 0..31 {
+            let r = start(issue.clone());
+            assert_eq!(r.status, 400, "{issue:?} {n}: {}", r.body);
+        }
+    }
+    let r = start(Some(json!(["Fix the login"])));
+    assert_eq!(r.status, 400, "{}", r.body);
+    let r = start(Some(json!({"title": "Fix the login"})));
+    assert_eq!(r.status, 200, "{}", r.body);
+    for kind in ["ambiguity", "plan_critique", "gate"] {
+        let r = s.post(
+            "/v1/workflows/evaluate",
+            json!({"run_token": r.body["run_token"], "kind": kind, "autonomy": "guided",
+                   "issue": {}, "receipt": {"status": "succeeded"}}),
+        );
+        assert_eq!(r.status, 400, "{kind}: {}", r.body);
+    }
+}

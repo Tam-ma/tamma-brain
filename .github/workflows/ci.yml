@@ -198,6 +198,8 @@ jobs:
       - uses: actions/checkout@v4
       - name: Mapping, what each pool gets, and the only way out
         run: scripts/test-flow-store-env.sh --network
+      - name: Public images pinned by digest
+        run: scripts/test-image-pins.sh
       - name: Relay key rotation, failed at every step
         run: scripts/test-flow-relay-keys.sh
       - name: Elsa cell health check after a deploy
@@ -214,20 +216,6 @@ jobs:
         run: scripts/test-run-one-test.sh
       - name: Paused-run count before the cells are recreated
         run: scripts/test-paused-runs.sh --postgres
-      - name: Clean rolling cell stop (stub and runner Docker Compose)
-        run: scripts/test-roll-cells.sh --docker
-      - name: Clean rolling cell stop (pinned Docker Compose v2.29.2, pre-2.29.3 hash)
-        run: |
-          set -euo pipefail
-          dir="$RUNNER_TEMP/compose-2.29.2"
-          mkdir -p "$dir/cli-plugins"
-          curl -fsSL -o "$dir/cli-plugins/docker-compose" \
-            https://github.com/docker/compose/releases/download/v2.29.2/docker-compose-linux-x86_64
-          echo "d037bd4937bf18fba67cff4366e084ee125a3e15c25657ee1aeceff8db3672b4  $dir/cli-plugins/docker-compose" | sha256sum -c -
-          chmod +x "$dir/cli-plugins/docker-compose"
-          ver="$(DOCKER_CONFIG="$dir" docker compose version --short)"
-          test "$ver" = "2.29.2" || { echo "::error::Expected Compose 2.29.2, got $ver"; exit 1; }
-          DOCKER_CONFIG="$dir" scripts/test-roll-cells.sh --docker --no-database
       - name: Stuck-run check after new cells are healthy
         run: scripts/test-stuck-runs.sh --postgres
       - name: Unexpected unfinished runs check (non-brain & disabled-brain)
@@ -238,20 +226,64 @@ jobs:
           scripts/test-move-backups.sh --postgres
           scripts/test-backup-keys.sh
 
-  pool-move-script:
-    name: Whole-pool cell move script
+  cell-roller:
+    name: Clean rolling cell stop (${{ matrix.compose }} Docker Compose)
+    # Its own job: it waits for real time limits, once with each Compose, side by side.
     # Pinned to ubuntu-24.04 for GNU timeout (ubuntu-26.04 ships uutils timeout).
     runs-on: ubuntu-24.04
-    # Its own job: it waits for real time limits and signals, beside the store checks above.
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        # v2.29.2: the config hash from before 2.29.3.
+        compose: [runner, v2.29.2]
+    steps:
+      - uses: actions/checkout@v4
+      - name: Stub and the runner's Docker Compose
+        if: matrix.compose == 'runner'
+        run: scripts/test-roll-cells.sh --docker
+      - name: Stub and pinned Docker Compose v2.29.2
+        if: matrix.compose == 'v2.29.2'
+        run: |
+          set -euo pipefail
+          dir="$RUNNER_TEMP/compose-2.29.2"
+          mkdir -p "$dir/cli-plugins"
+          curl -fsSL -o "$dir/cli-plugins/docker-compose" \
+            https://github.com/docker/compose/releases/download/v2.29.2/docker-compose-linux-x86_64
+          echo "d037bd4937bf18fba67cff4366e084ee125a3e15c25657ee1aeceff8db3672b4  $dir/cli-plugins/docker-compose" | sha256sum -c -
+          chmod +x "$dir/cli-plugins/docker-compose"
+          ver="$(DOCKER_CONFIG="$dir" docker compose version --short)"
+          test "$ver" = "2.29.2" || { echo "::error::Expected Compose 2.29.2, got $ver"; exit 1; }
+          DOCKER_CONFIG="$dir" scripts/test-roll-cells.sh --docker
+
+  pool-move-script-part:
+    name: Whole-pool cell move script (${{ matrix.part }})
+    # Pinned to ubuntu-24.04 for GNU timeout (ubuntu-26.04 ships uutils timeout).
+    runs-on: ubuntu-24.04
+    # Its own job: it waits for real time limits and signals, beside the store checks above. Two parts, side by side.
     timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [moves, open-runs]
     steps:
       - uses: actions/checkout@v4
       - name: Move script & wiring (stub + structural)
-        run: scripts/test-upgrade-cell-pool.sh
+        run: scripts/test-upgrade-cell-pool.sh ${{ matrix.part }}
       - name: The guide's steps for a move that GitHub can't finish (stand-ins)
+        if: matrix.part == 'moves'
         run: scripts/test-pool-move-by-hand.sh
       - name: Rehearsal flow-store & run-seeding self-test
+        if: matrix.part == 'moves'
         run: python3 -B tests/cell-upgrade/seed.py self-test .
+
+  pool-move-script:
+    name: Whole-pool cell move script
+    needs: pool-move-script-part
+    if: always()
+    runs-on: ubuntu-latest
+    steps:
+      - run: test "${{ needs.pool-move-script-part.result }}" = success
 
   guard:
     name: no-secret / no-instance guard
@@ -498,9 +530,12 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # studio: a real Studio through moves that go back; it has no section or refusal in the summary below.
-        # by_hand: the steps of the guide for a move that GitHub can't finish; the same goes for it.
-        part: [part1, part2, part3, studio, by_hand]
+        # stores: the first deploy with this compose file, on the engine that is live, also there and back.
+        # studio: a real Studio through moves that go back; again: a pool without running cells;
+        # silent: a cell that runs and doesn't answer.
+        # by_hand: the steps of the guide for a move that GitHub can't finish.
+        # These five check their own cases and have no section or refusal in the summary below.
+        part: [part1, part2, part3, stores, studio, again, silent, by_hand]
     env:
       # Single place to pin the release/engine-29 commit for the rehearsal.
       ELSA_NEXT_REF: "a9aad36f6abba0a01efd943c667fa50d15798d24"

@@ -12,8 +12,8 @@ recipients=(-r "$AGE_RECIPIENT")
 
 lock_dir="${TAMMA_STATE_DIR:-/opt/tamma-brain/upgrade-state}"
 mkdir -p "$lock_dir" && chmod 700 "$lock_dir"
-# Longer than upgrade-cell-pool.sh RUN_DEADLINE_SECONDS and its final report (11040s + 400s) plus reserve.
-lock_wait="${BACKUP_LOCK_WAIT:-11700}"
+# Longer than upgrade-cell-pool.sh RUN_DEADLINE_SECONDS and its final report (11470s + 400s) plus reserve.
+lock_wait="${BACKUP_LOCK_WAIT:-12180}"
 exec 9>"${lock_dir}/deploy.lock"
 if ! flock -w "$lock_wait" 9; then
   echo "::error::Backup could not acquire deploy.lock within ${lock_wait}s; another deploy or pool move is still running." >&2

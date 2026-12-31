@@ -50,8 +50,9 @@ on:
           - upgrade
           - restore
           - reset_empty
+          - start_again
       pool_upgrade_pool:
-        description: "Pool to move, restore, or reset empty (either may go first; the other must be healthy)"
+        description: "Pool to move, restore, reset empty or start again (either may go first; the other must be healthy, except for start_again)"
         required: false
         default: ""
         type: choice
@@ -60,12 +61,12 @@ on:
           - desktop
           - saas
       pool_upgrade_image_tag:
-        description: "Approved tamma-elsa tag (sha-<commit>, listed in deploy/hetzner/paused-runs.sh) for upgrade or reset_empty (leave empty for restore)"
+        description: "Approved tamma-elsa tag (sha-<commit>, listed in deploy/hetzner/paused-runs.sh) for upgrade or reset_empty (leave empty for restore and start_again)"
         required: false
         default: ""
         type: string
       pool_upgrade_restore_move_id:
-        description: "Move ID to restore (required for restore; must match the current unfinished move's backup; leave empty for upgrade/reset_empty)"
+        description: "Move ID to restore (required for restore; must match the current unfinished move's backup; leave empty for every other action)"
         required: false
         default: ""
         type: string
@@ -99,26 +100,27 @@ jobs:
       contents: read
       packages: read
     runs-on: ubuntu-latest
-    # Normal deploy: 120m, above the bounded lock wait (15m = 900s) plus all bounded deploy & check steps:
-    #   lock wait (900s) + cloudflared pull+up (310s+130s=440s) + shared/DB/gw/flow-store pull (610s)
-    #   + cells pull (610s) + flow-store up x2 (380s) + build-info inspect x2 (80s) + shared/DB/gw up (610s)
-    #   + roll-cells (900s) + gateway remove-orphans up (610s) + flow-store rm x2 (140s) + /readyz (120s)
-    #   + collect_cell health/manifest polling for 4 cells (4 x [15 x (5s+30s) + 14 x 2s] = 2212s)
-    #   + post-deploy log summaries x4 (180s) + cell-health-wait (95s) + stuck-runs (95s) + unexpected-runs (50s)
-    #   = 8032s (~133.9m) + ~11m checkout/SSH/upload/relay margin -> 145m.
-    # Whole-pool move/restore/reset_empty: 195m, above RUN_DEADLINE_SECONDS, which upgrade-cell-pool.sh gives no call
+    # Normal deploy: 157m, above the limits of all its steps, each with the time that its last call gets to end:
+    #   900s lock wait + 40s project name + 250s pin checks (PIN_BUDGET) + 70s volume check
+    #   + 440s cloudflared pull and up + 610s shared pull + 610s cells pull + 380s flow-store up x2 + 80s build-info inspect x2
+    #   + 120s paused runs + 610s shared/DB/gateway up + 80s roll-cells.sh before its budget starts + 900s its budget
+    #   + 130s its last start beyond that + 40s diagnostics + 610s gateway remove-orphans up + 140s flow-store rm x2 + 120s /readyz
+    #   + 2212s collect_cell for 4 cells (4 x [15 x (5s+30s) + 14 x 2s]) + 180s log summaries x4 + 95s cell-health-wait
+    #   + 95s stuck runs + 50s unexpected runs
+    #   = 8762s (~146m). The other 10m are for checkout, SSH, upload, the relay key and the short local reads without a limit.
+    # Whole-pool move/restore/reset_empty: 203m, above RUN_DEADLINE_SECONDS, which upgrade-cell-pool.sh gives no call
     # more than what is left of, except to its final report, which gets up to 400s of its own after it. What a fresh
     # upgrade that goes back at the last moment needs at most is added up there,
     # with the +10s timeout -k grace of every limited call and one shared limit for calls that belong together:
-    #   pre-close 4135s (done file/sessions/stage 300s + pull 910s + image/settings/gateway checks and space 1010s
+    #   pre-close 4345s (done file/sessions/stage 300s + pull 980s + image/volume/settings/gateway checks and space 1150s
     #     + flow health/index reads 240s + 4 manifest reads with one shared limit 165s + trial dump 1360s + run checks 150s)
-    #   + close-to-new 3628s (sessions/close/drain 604s + stop/studio/inspect 530s + sessions/open runs 604s + backup/space 1470s
-    #     + second stopped/post-stop checks 340s + settings/move writes 80s)
-    #   + go-back 2544s (re-stop 130s + checks 300s + up 310s + wait_ready 310s + flow list 230s
-    #     + move file/studio 120s + open/live/fallback/report 1144s)
-    #   = 10307s (~171.8m) <= RUN_DEADLINE_SECONDS=11040s (184m); with the final report after the deadline at most
-    #   = 11440s (~190.7m), which leaves 4m for checkout/SSH/upload even then -> 195m.
-    timeout-minutes: ${{ inputs.pool_upgrade_action != '' && 195 || 145 }}
+    #   + close-to-new 3698s (sessions/close/drain 604s + stop/studio/inspect 530s + sessions/open runs 604s + backup/space 1470s
+    #     + second stopped/post-stop checks 340s + database volume/settings/move writes 150s)
+    #   + go-back 3338s (re-stop 130s + database/cells/close before it 614s + checks 370s + up and database volume 380s + wait_ready 310s + flow list 230s
+    #     + move file/studio 160s + open/live/fallback/report 1144s)
+    #   = 11381s (~189.7m) <= RUN_DEADLINE_SECONDS=11470s (191.2m); with the final report after the deadline at most
+    #   = 11870s (~197.8m), which leaves 5m for checkout/SSH/upload even then -> 203m.
+    timeout-minutes: ${{ inputs.pool_upgrade_action != '' && 203 || 157 }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
@@ -324,7 +326,7 @@ jobs:
             if [ "$EVENT_NAME" != "workflow_dispatch" ]; then
               echo "::error::pool_upgrade_action is allowed only on manual workflow_dispatch runs."; exit 1
             fi
-            if [[ ! "$POOL_UPGRADE_ACTION" =~ ^(upgrade|restore|reset_empty)$ ]]; then
+            if [[ ! "$POOL_UPGRADE_ACTION" =~ ^(upgrade|restore|reset_empty|start_again)$ ]]; then
               echo "::error::Invalid pool_upgrade_action."; exit 1
             fi
             if [[ ! "$POOL_UPGRADE_POOL" =~ ^(desktop|saas)$ ]]; then
@@ -336,6 +338,10 @@ jobs:
               fi
               if [[ ! "$POOL_UPGRADE_RESTORE_MOVE_ID" =~ ^[A-Za-z0-9._-]+$ ]]; then
                 echo "::error::pool_upgrade_restore_move_id is required for restore and must match the unfinished move's id."; exit 1
+              fi
+            elif [ "$POOL_UPGRADE_ACTION" = "start_again" ]; then
+              if [ -n "$POOL_UPGRADE_IMAGE_TAG$POOL_UPGRADE_RESTORE_MOVE_ID" ]; then
+                echo "::error::Set only pool_upgrade_pool for start_again: it uses the image the pool last ran."; exit 1
               fi
             else
               if [ -n "$POOL_UPGRADE_RESTORE_MOVE_ID" ]; then
@@ -419,15 +425,15 @@ jobs:
           REMOTE_PREFLIGHT
 
           # Optional GHCR auth for private images (e.g. tamma-elsa) over stdin.
-          # A restore goes on without it: its image is normally on the host already, and
+          # A restore or start_again goes on without it: its image is normally on the host already, and
           # run-pool-move-remote.sh stops before touching the pool if it is not.
           if [ -n "$GHCR_PULL_TOKEN" ]; then
             if ! printf '%s' "$GHCR_PULL_TOKEN" | ssh "${SSH_OPTS[@]}" "$TARGET" "docker login ghcr.io -u '$GHCR_PULL_USER' --password-stdin >/dev/null"; then
-              if [ "$POOL_UPGRADE_ACTION" != "restore" ]; then
+              if [[ ! "$POOL_UPGRADE_ACTION" =~ ^(restore|start_again)$ ]]; then
                 echo "::error title=Registry login::Could not log in to ghcr.io on the host."
                 exit 1
               fi
-              echo "::warning title=Registry login::Could not log in to ghcr.io on the host; the restore goes on with the image on the host."
+              echo "::warning title=Registry login::Could not log in to ghcr.io on the host; ${POOL_UPGRADE_ACTION} goes on with the image on the host."
             fi
           fi
 
@@ -653,6 +659,19 @@ jobs:
             exit 75
           fi
 
+          # The Compose project's name, found once: for apply-pool-pins.sh, roll-cells.sh and every docker compose below.
+          COMPOSE_PROJECT_NAME="$(timeout -k 10 30 docker compose -f "${STAGE_DIR}/docker-compose.cells.yml" --env-file "${STAGE_DIR}/.env.incoming" --profile shared-stores config --format json </dev/null 2>/dev/null \
+            | python3 -c 'import json, sys; print(json.load(sys.stdin)["name"])' 2>/dev/null)" || {
+            echo "::error title=Compose project::Could not read the project's name from the compose file of this deploy; no container, setting or pin was changed." >&2
+            exit 1
+          }
+          export COMPOSE_PROJECT_NAME
+          # First of all: a deploy that is refused here has installed nothing and left .env and the pins as they were. With the
+          # compose file it looks at the databases' volumes, too: a start would make an empty one if the one it names is gone.
+          CELLS="$(SAVED_ELSA_TAG_DESKTOP="$SAVED_ELSA_TAG_DESKTOP" SAVED_ELSA_TAG_SAAS="$SAVED_ELSA_TAG_SAAS" \
+            bash "${STAGE_DIR}/apply-pool-pins.sh" \
+              /opt/tamma-brain/deploy/.env "${STAGE_DIR}/.env.incoming" "$STATE_DIR" "$CELLS" \
+              "${STAGE_DIR}/docker-compose.cells.yml")"
           # Install staged files into shared /opt/tamma-brain/deploy only while holding deploy.lock.
           for sf in docker-compose.cells.yml roll-cells.sh apply-pool-pins.sh paused-runs.sh stuck-runs.sh; do
             if [ -f "${STAGE_DIR}/${sf}" ]; then
@@ -676,9 +695,8 @@ jobs:
           fi
 
           rm -f cell-health.tsv cell-collect.sh deploy-cells.txt
-          CELLS="$(SAVED_ELSA_TAG_DESKTOP="$SAVED_ELSA_TAG_DESKTOP" SAVED_ELSA_TAG_SAAS="$SAVED_ELSA_TAG_SAAS" \
-            bash /opt/tamma-brain/deploy/apply-pool-pins.sh \
-              /opt/tamma-brain/deploy/.env "${STAGE_DIR}/.env.incoming" "$STATE_DIR" "$CELLS")"
+          # From here on those files are this attempt's. Until then the runner doesn't read them.
+          printf '%s\n' "$STAGE_DIR" > deploy-attempt.txt
           mv "${STAGE_DIR}/.env.incoming" /opt/tamma-brain/deploy/.env
           rm -rf "$STAGE_DIR"
           if [ -n "${CELLS// /}" ]; then
@@ -822,7 +840,7 @@ jobs:
           # grace and must be healthy before the next cell in that pool is
           # touched. Any down cell is repaired before touching a healthy
           # neighbour. Bounded by one 15-minute overall budget so post-rollout
-          # checks still fit inside the 30-minute job timeout.
+          # checks still fit inside the job's timeout (added up at the top of this job).
           #
           # NOTE: This rolling order is for normal releases with an unchanged
           # database schema. The later Elsa upgrade (e.g. 3.5.3 -> 3.11.x)
@@ -831,7 +849,7 @@ jobs:
           FLOWS_ON_STR="${FLOWS_ON[*]:-}"
           if [ -n "${CELLS// /}" ]; then
             if ! CELL_FLOWS_ON="$FLOWS_ON_STR" CELL_ROLL_BUDGET=900 bash roll-cells.sh docker-compose.cells.yml "${PROFILES[@]}" -- $CELLS </dev/null; then
-              docker compose -f docker-compose.cells.yml "${PROFILES[@]}" ps
+              timeout -k 10 30 docker compose -f docker-compose.cells.yml "${PROFILES[@]}" ps || true
               # A cell without flows answers 503 and says why: the runner prints
               # each cell's known fields (collect_cell, above).
               rm -f cell-health.tsv
@@ -868,12 +886,12 @@ jobs:
 
           if [ "$ready" != "true" ]; then
             echo "::error::Gateway did not become ready within 60s"
-            docker compose -f docker-compose.cells.yml "${PROFILES[@]}" ps
-            docker compose -f docker-compose.cells.yml "${PROFILES[@]}" logs --tail=50 gateway
+            timeout -k 10 30 docker compose -f docker-compose.cells.yml "${PROFILES[@]}" ps || true
+            timeout -k 10 30 docker compose -f docker-compose.cells.yml "${PROFILES[@]}" logs --tail=50 gateway || true
             exit 1
           fi
 
-          docker compose -f docker-compose.cells.yml "${PROFILES[@]}" ps
+          timeout -k 10 30 docker compose -f docker-compose.cells.yml "${PROFILES[@]}" ps || true
 
           # Every cell's health, with its image (collect_cell, above). A cell
           # starts even when it could not read the store, so it gets time to.
@@ -889,6 +907,9 @@ jobs:
 
           ALL_CELLS="$CELLS"
           POOLS_SKIPPED=""
+          # The cell list and the health rows on the host can be an earlier deploy's: they count only once this one has begun to write them.
+          HOST_FILES_OURS=""
+          if [ "$(ssh "${SSH_OPTS[@]}" "$TARGET" "cat /opt/tamma-brain/deploy/deploy-attempt.txt" 2>/dev/null || true)" = "$STAGE_DIR" ]; then HOST_FILES_OURS=1; fi
           if [ "$DEPLOY_STATUS" -eq 0 ]; then
             DEPLOYED_CELLS="$(ssh "${SSH_OPTS[@]}" "$TARGET" "cat /opt/tamma-brain/deploy/deploy-cells.txt")" \
               || { echo "::error::Could not read deployed cells list from host; refusing to skip health check."; exit 1; }
@@ -900,7 +921,7 @@ jobs:
               echo "::error::Invalid or empty deploy-cells.txt from host; refusing to skip health check."
               exit 1
             fi
-          else
+          elif [ -n "$HOST_FILES_OURS" ]; then
             if DEPLOYED_CELLS="$(ssh "${SSH_OPTS[@]}" "$TARGET" "cat /opt/tamma-brain/deploy/deploy-cells.txt" 2>/dev/null)"; then
               if [ "$DEPLOYED_CELLS" = "NONE" ]; then
                 CELLS=""
@@ -919,7 +940,8 @@ jobs:
           # last read or (after up to 60s, below) no checked_at yet. After a
           # failed rollout, the rows (if any) say why.
           read -r -a CELL_LIST <<<"$CELLS"
-          ROWS="$(ssh "${SSH_OPTS[@]}" "$TARGET" "cat /opt/tamma-brain/deploy/cell-health.tsv 2>/dev/null" || true)"
+          ROWS=""
+          if [ -n "$HOST_FILES_OURS" ]; then ROWS="$(ssh "${SSH_OPTS[@]}" "$TARGET" "cat /opt/tamma-brain/deploy/cell-health.tsv 2>/dev/null" || true)"; fi
 
           # Each cell's last 30 minutes of logs (at most 20000 lines, 30s on
           # the host, 45s in all), summarized on the runner by

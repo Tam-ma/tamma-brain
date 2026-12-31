@@ -443,7 +443,7 @@ pub enum ModelTier {
 }
 
 /// Compact, client-supplied description of the work item.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct IssueContext {
     pub title: String,
     #[serde(default)]
@@ -535,6 +535,71 @@ pub struct EraseSeatResponse {
 // Runs & steps
 // ---------------------------------------------------------------------------
 
+/// The [`IssueContext`] of a start: its title may be missing. Whether a start
+/// without one is accepted is the pool's to say, and the cell's.
+#[derive(Default, Deserialize, JsonSchema)]
+struct StartIssue {
+    /// Left out only where the catalog says
+    /// [`WorkflowCatalogResponse::start_without_text`].
+    #[serde(default)]
+    title: String,
+    #[serde(default)]
+    summary: String,
+    #[serde(default)]
+    labels: Vec<String>,
+    /// Primary language of the repository, e.g. `rust`, `typescript`.
+    #[serde(default)]
+    language: Option<String>,
+    /// What the client chose where nobody stated a preference. Passed to the
+    /// cell as sent, whatever its shape; only its size is capped
+    /// ([`limits::MAX_CLIENT_ASSUMPTIONS_BYTES`]).
+    #[serde(default)]
+    assumptions: Option<serde_json::Value>,
+}
+
+/// Reads a `T` from an object only: a derived reader also takes a list of the
+/// fields in order, where every field left out is a default.
+#[derive(Debug)]
+pub struct ObjectOnly<T>(pub T);
+
+impl<'de, T: Deserialize<'de>> Deserialize<'de> for ObjectOnly<T> {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        struct Object<T>(std::marker::PhantomData<T>);
+
+        impl<'de, T: Deserialize<'de>> serde::de::Visitor<'de> for Object<T> {
+            type Value = T;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                f.write_str("an object")
+            }
+
+            fn visit_map<A: serde::de::MapAccess<'de>>(self, map: A) -> Result<T, A::Error> {
+                T::deserialize(serde::de::value::MapAccessDeserializer::new(map))
+            }
+        }
+
+        d.deserialize_map(Object(std::marker::PhantomData))
+            .map(ObjectOnly)
+    }
+}
+
+fn start_issue<'de, D: serde::Deserializer<'de>>(d: D) -> Result<IssueContext, D::Error> {
+    let ObjectOnly(StartIssue {
+        title,
+        summary,
+        labels,
+        language,
+        assumptions,
+    }) = ObjectOnly::deserialize(d)?;
+    Ok(IssueContext {
+        title,
+        summary,
+        labels,
+        language,
+        assumptions,
+    })
+}
+
 /// Start a run of a **server-side** playbook. Only `workflow_id` selects the
 /// workflow; user-authored workflow definitions are not accepted (unknown
 /// fields are rejected).
@@ -542,6 +607,10 @@ pub struct EraseSeatResponse {
 #[serde(deny_unknown_fields)]
 pub struct StartRunRequest {
     pub workflow_id: String,
+    /// Left out, or without a title, only where the catalog says
+    /// [`WorkflowCatalogResponse::start_without_text`].
+    #[serde(default, deserialize_with = "start_issue")]
+    #[schemars(with = "StartIssue")]
     pub issue: IssueContext,
     /// Optional client idempotency key; retries with the same key return the
     /// original response.
@@ -1264,6 +1333,10 @@ pub struct WorkflowCatalogResponse {
     /// as it would be without the catalog.
     #[schemars(length(max = 512))]
     pub workflows: Vec<WorkflowCatalogEntry>,
+    /// A start here needs no title, summary or original request: the client
+    /// keeps them and adds them to the steps itself. Left out when `false`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub start_without_text: bool,
 }
 
 /// One workflow in a [`WorkflowCatalogResponse`].
@@ -4701,6 +4774,10 @@ pub mod internal {
         /// At most [`super::MAX_CATALOG_WORKFLOWS`].
         #[schemars(length(max = 512))]
         pub workflows: Vec<InternalCatalogWorkflow>,
+        /// The cell starts a run without a title, summary or original
+        /// request. Left out when `false`, as by an older cell.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        pub start_without_text: bool,
     }
 
     /// One workflow in an [`InternalCellCatalogResponse`].

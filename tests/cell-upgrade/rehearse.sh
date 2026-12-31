@@ -57,11 +57,14 @@ dc() {
 
 LAST_SECTION="init"
 REHEARSAL_PART="${REHEARSAL_PART:-all}"
+STUDIO_IMAGE=""
+unset TAMMA_STUDIO_IMAGE  # .env has it, as on the host
 case "$REHEARSAL_PART" in
-  all|part1|part2|part3) ;;
-  by_hand) ;;  # like studio: a machine of its own
-  studio) STUDIO_IMAGE="ghcr.io/tam-ma/tamma-studio:main" ;;  # not in "all": it has a machine of its own
-  *) echo "::error::Invalid REHEARSAL_PART='${REHEARSAL_PART}' (expected all, part1, part2, part3, studio, or by_hand)" >&2; exit 2 ;;
+  all|part1|part2|part3|stores) ;;
+  # Not in "all": each has a machine of its own.
+  studio) STUDIO_IMAGE="tamma-studio-rehearsal:${PROJ}" ;;  # a name only this run has, so it can remove it afterwards
+  again|silent|by_hand) ;;
+  *) echo "::error::Invalid REHEARSAL_PART='${REHEARSAL_PART}' (expected all, part1, part2, part3, stores, studio, again, silent, or by_hand)" >&2; exit 2 ;;
 esac
 REHEARSAL_SUMMARY_DIR="${REHEARSAL_SUMMARY_DIR:-}"
 if [ -n "$REHEARSAL_SUMMARY_DIR" ]; then
@@ -76,6 +79,18 @@ section_done() {
   fi
 }
 
+# What Docker says of each cell, and its last lines: a cell that stays unhealthy tells nobody else.
+say_cells() {
+  local cell cid
+  for cell in desktop-cell-1 desktop-cell-2 saas-cell-1 saas-cell-2; do
+    echo "--- ${cell} ---"
+    cid="$(timeout -k 5 20 docker ps -a -q --no-trunc --filter "label=com.docker.compose.project=${PROJ}" \
+      --filter "label=com.docker.compose.service=${cell}" </dev/null 2>/dev/null | head -n1)" || true
+    [ -n "$cid" ] || continue
+    timeout -k 5 20 docker inspect --format '{{.State.Status}} {{if .State.Health}}{{.State.Health.Status}}{{end}} restarts={{.RestartCount}} started={{.State.StartedAt}} ended={{.State.FinishedAt}} exit={{.State.ExitCode}}' "$cid" </dev/null 2>&1 || true
+    timeout -k 5 20 docker logs --timestamps --tail 80 "$cid" </dev/null 2>&1 | cut -c1-400 || true
+  done
+}
 HELD_PGID=""  # process group of the move that kill_pg_at has started and not ended yet
 cleanup() {
   local rc=$?
@@ -86,6 +101,7 @@ cleanup() {
       tail -n 40 "${WORK_DIR}/last-move-output.log" >&2 || true
     fi
     echo "=== REHEARSAL FAILED after section '${LAST_SECTION}' (exit $rc) ===" >&2
+    say_cells >&2
     for dlog in "${STATE_DIR}/detail-desktop.log" "${STATE_DIR}/detail-saas.log"; do
       if [ -f "$dlog" ]; then
         echo "--- tail of $(basename "$dlog") ---" >&2
@@ -95,6 +111,7 @@ cleanup() {
   fi
   dc --profile studio down -v --remove-orphans >/dev/null 2>&1 || true
   docker image rm "$NEW2_IMAGE" "$NEW_IMAGE" "$OLD_IMAGE" ${STUDIO_IMAGE:+"$STUDIO_IMAGE"} >/dev/null 2>&1 || true
+  for ((step = 1; step <= ${GATEWAY_STEP:-0}; step++)); do docker image rm "${PROJ}-gateway:${step}" >/dev/null 2>&1 || true; done
   rm -rf "$WORK_DIR" "$STORE_DIR"
 }
 trap cleanup EXIT
@@ -368,7 +385,7 @@ docker build -q -t "$OLD_IMAGE" \
   -f "${ELSA_LIVE_DIR}/apps/tamma-elsa/src/Tamma.ElsaServer/Dockerfile" \
   "${ELSA_LIVE_DIR}/apps/tamma-elsa"
 if [ "$REHEARSAL_PART" = "studio" ]; then
-  # The Studio of the released commit, built as its own workflow does, under the name the compose file has for it.
+  # The Studio of the released commit, built as its own workflow does.
   # No new cell starts in this part, so the image to move to only has to be another one.
   docker build -q -t "$STUDIO_IMAGE" -f "${ELSA_LIVE_DIR}/apps/tamma-elsa/src/Tamma.Studio/Dockerfile" "${ELSA_LIVE_DIR}/apps/tamma-elsa/src"
   printf 'FROM %s\nLABEL rehearsal.step=next\n' "$OLD_IMAGE" | docker build -q -t "$NEW_IMAGE" - >/dev/null
@@ -388,6 +405,28 @@ if [ "$new2_img_id" = "$old_img_id" ] || [ "$new2_img_id" = "$new_img_id" ]; the
   exit 1
 fi
 
+# The gateway image: the binary from above with the user, health check and entrypoint of our own
+# Dockerfile, so it starts and is watched as in production. One image per deploy, as every release has its own.
+gateway_dir="${WORK_DIR}/gateway-image"
+mkdir "$gateway_dir"
+install -m 0555 "$TAMMA_BRAIN_SERVER_BIN" "${gateway_dir}/tamma-brain-server"
+{
+  # shellcheck disable=SC2016
+  printf 'FROM ubuntu:24.04\nARG STEP\nLABEL rehearsal.step=$STEP\nCOPY --chown=0:0 --chmod=0555 tamma-brain-server /usr/local/bin/tamma-brain-server\n'
+  awk '/^FROM / { on = 0 } /^FROM \$\{RUNTIME_IMAGE\}/ { on = 1 } on && /^(USER|ENV TAMMA_BRAIN_ADDR|HEALTHCHECK|  CMD|ENTRYPOINT)/' Dockerfile
+} > "${gateway_dir}/Dockerfile"
+for want in USER HEALTHCHECK '  CMD' ENTRYPOINT; do
+  grep -q "^${want} " "${gateway_dir}/Dockerfile" || { echo "::error::could not take ${want} of the gateway from the Dockerfile" >&2; exit 1; }
+done
+# Builds the gateway image of one deploy and names it in .env, as the deploy does with its tag.
+next_gateway_image() {
+  GATEWAY_STEP=$((${GATEWAY_STEP:-0} + 1))
+  docker build -q -t "${PROJ}-gateway:${GATEWAY_STEP}" --build-arg "STEP=${GATEWAY_STEP}" "$gateway_dir" >/dev/null || return 1
+  sed -i.bak '/^TAMMA_BRAIN_IMAGE=/d' "${WORK_DIR}/.env" || return 1
+  rm -f "${WORK_DIR}/.env.bak"
+  echo "TAMMA_BRAIN_IMAGE=${PROJ}-gateway:${GATEWAY_STEP}" >> "${WORK_DIR}/.env"
+}
+
 git fetch -q --depth=1 origin main 2>/dev/null || true
 if git cat-file -e origin/main:deploy/docker-compose.cells.yml 2>/dev/null; then
   git show origin/main:deploy/docker-compose.cells.yml > "${WORK_DIR}/docker-compose.cells.yml"
@@ -405,8 +444,10 @@ ADMIN_TOK="$(openssl rand -hex 32)"
 ADMIN_SHA="$(printf '%s' "$ADMIN_TOK" | sha256sum | cut -d' ' -f1)"
 REDIS_PASS="$(openssl rand -hex 16)"
 
+# Part "stores" is only about the first deploy, with the engine that is live. The others begin with the one before a move.
+START_IMAGE="$OLD_IMAGE"
+if [ "$REHEARSAL_PART" = "stores" ]; then START_IMAGE="$NEW_IMAGE"; fi
 cat > "${WORK_DIR}/.env" <<ENV
-TAMMA_BRAIN_SERVER_BIN=${TAMMA_BRAIN_SERVER_BIN}
 TAMMA_BRAIN_BUILD_INFO_HOST_DIR=${WORK_DIR}/build-info
 TAMMA_BRAIN_HOST_BIND=127.0.0.1:${GW_PORT}
 TAMMA_BRAIN_SEAT_ISSUER=tamma-desktop-id
@@ -435,12 +476,15 @@ FLOWS_DESKTOP_RELAY_KEY=$(openssl rand -base64 32 | tr '/+' '_-' | tr -d =)
 FLOWS_SAAS_RELAY_URL=http://flow-relay-saas:8080/v1/lite/flow-store
 FLOWS_SAAS_RELAY_KEY_ID=rehearsal-saas
 FLOWS_SAAS_RELAY_KEY=$(openssl rand -base64 32 | tr '/+' '_-' | tr -d =)
-TAMMA_ELSA_DESKTOP_IMAGE=${OLD_IMAGE}
-TAMMA_ELSA_SAAS_IMAGE=${OLD_IMAGE}
+TAMMA_ELSA_DESKTOP_IMAGE=${START_IMAGE}
+TAMMA_ELSA_SAAS_IMAGE=${START_IMAGE}
 STUDIO_DESKTOP_SERVER_URL=http://desktop-cell-1:8080/elsa/api
+TAMMA_STUDIO_IMAGE=${STUDIO_IMAGE}
 ENV
 chmod 600 "${WORK_DIR}/.env"
+next_gateway_image || { echo "::error::could not build the gateway image" >&2; exit 1; }
 
+dc up -d --wait --wait-timeout 60 redis
 dc up -d --wait --wait-timeout 240 \
   redis elsa-desktop-db elsa-saas-db flow-relay-desktop flow-relay-saas dispatch-observer \
   gateway desktop-cell-1 desktop-cell-2 saas-cell-1 saas-cell-2
@@ -474,19 +518,316 @@ for c in desktop-cell-1 desktop-cell-2 saas-cell-1 saas-cell-2; do
   MAIN_CIDS+=("$cid")
   MAIN_STARTS+=("$(docker inspect --format '{{.State.StartedAt}}' "$cid")")
 done
+store_images() { dc config --format json | jq -r '.services | to_entries[] | select(.key == "redis" or (.key | endswith("-db"))) | .key + " " + .value.image'; }
+db_ids() {
+  local pool
+  for pool in desktop saas; do
+    run_rehearsal_psql "elsa-${pool}-db" -A -t -c "SELECT '${pool}', (SELECT system_identifier FROM pg_control_system()),
+      (SELECT count(*) FROM information_schema.tables WHERE table_schema NOT IN ('pg_catalog', 'information_schema'))" </dev/null || return 1
+  done
+}
+CELL_ENTRIES=(desktop-cell-1=desktop desktop-cell-2=desktop saas-cell-1=saas saas-cell-2=saas)
+# Docker as the deploy calls it, with one compose file; here the project has more.
+as_deployed() { (cd "$WORK_DIR" && PATH="${WORK_DIR}/roll-bin:$PATH" "$@" </dev/null); }
+prepare_as_deployed() {
+  mkdir "${WORK_DIR}/roll-bin"
+  {
+    printf '#!/usr/bin/env bash\nset -euo pipefail\n'
+    # shellcheck disable=SC2016
+    printf 'if [ "${1:-}" = compose ] && [ "${2:-}" = -f ]; then shift 3; exec %q compose -p %q -f %q -f %q -f %q "$@"; fi\n' \
+      "$(command -v docker)" "$PROJ" "${WORK_DIR}/docker-compose.cells.yml" \
+      "${REPO_ROOT}/tests/cell-upgrade/compose.yml" "${REPO_ROOT}/tests/cell-contract/flow-store.yml"
+    printf 'exec %q "$@"\n' "$(command -v docker)"
+  } > "${WORK_DIR}/roll-bin/docker"
+  chmod 700 "${WORK_DIR}/roll-bin/docker"
+  # The rollout runs only under the deploy's lock. Here it is a copy that knows the state folder of this rehearsal.
+  mkdir "${WORK_DIR}/roll-deploy"
+  cp deploy/hetzner/apply-pool-pins.sh "${WORK_DIR}/roll-deploy/"
+  sed "s|^state_dir=/opt/tamma-brain/upgrade-state\$|state_dir='${STATE_DIR}'|" deploy/hetzner/roll-cells.sh > "${WORK_DIR}/roll-deploy/roll-cells.sh"
+  grep -qxF "state_dir='${STATE_DIR}'" "${WORK_DIR}/roll-deploy/roll-cells.sh" || { echo "::error::could not give roll-cells.sh the state folder of this rehearsal" >&2; exit 1; }
+  # The deploy's own way to ask each cell, taken from its workflow, and its script that asks again.
+  {
+    printf 'PROFILES=(--profile shared-stores)\nFLOWS_ON=(desktop saas)\n'
+    awk '/^          b64\(\) \{/ { on = 1 } on { sub(/^          /, ""); print } on && /^}$/ { exit }' .github/workflows/deploy-hetzner.yml
+  } > "${WORK_DIR}/cell-collect.sh"
+  if ! grep -q '^collect_cell() {$' "${WORK_DIR}/cell-collect.sh" || ! bash -n "${WORK_DIR}/cell-collect.sh"; then
+    echo "::error::could not take collect_cell from the deploy workflow" >&2; exit 1
+  fi
+  sed "s|^cd /opt/tamma-brain/deploy$|cd '${WORK_DIR}'|" deploy/hetzner/cell-collect-again.sh > "${WORK_DIR}/cell-collect-again.sh"
+  # The deploy asks up to 15 times for the first rows and once for the later ones.
+  # shellcheck disable=SC2016
+  sed 's|^  collect_cell "\$entry" 1$|  collect_cell "$entry" 15|' "${WORK_DIR}/cell-collect-again.sh" > "${WORK_DIR}/cell-collect-first.sh"
+  # shellcheck disable=SC2016
+  if ! grep -qF "cd '${WORK_DIR}'" "${WORK_DIR}/cell-collect-again.sh" || \
+     ! grep -qF 'collect_cell "$entry" 15' "${WORK_DIR}/cell-collect-first.sh" || \
+     ! grep -qF 'collect_cell "$entry" 15' .github/workflows/deploy-hetzner.yml; then
+    echo "::error::could not prepare the deploy's check of the cells" >&2; exit 1
+  fi
+}
+# Reads each cell in turn into CELL_STATES: always the container from before. Fails while one isn't running and healthy.
+read_cells() {
+  local label="$1" idx c cid state healthy=0
+  CELL_STATES=""
+  for idx in 0 1 2 3; do
+    c="${CELL_ENTRIES[$idx]%%=*}"
+    cid="$(dc ps -a -q "$c")" || { echo "::error::${label}: could not read ${c}" >&2; exit 1; }
+    [ "$cid" = "${MAIN_CIDS[$idx]}" ] || { echo "::error::${label}: ${c} is not the container from before" >&2; exit 1; }
+    state="$(docker inspect --format '{{.State.Status}} {{.State.Health.Status}} restarts={{.RestartCount}} started={{.State.StartedAt}}' "$cid")" \
+      || { echo "::error::${label}: could not inspect ${c}" >&2; exit 1; }
+    [[ "$state" == "running healthy "* ]] || healthy=1
+    CELL_STATES+=">>> [stores ${label}] ${c}: ${state}"$'\n'
+  done
+  return "$healthy"
+}
+# Is the only thing wrong in this output of the deploy's check, which ended with status $2, that a cell's last read of its
+# flows met the change of its database? The cell keeps its flows then and reads again a minute later: the deploy sets that
+# (deploy/hetzner/flow-store-env.sh), and so does the rehearsal. The check has to have ended by itself: status 1, a line for
+# each cell, and an error for each cell_error in them.
+only_a_late_read() {
+  local errors entry
+  [ "$2" -eq 1 ] || return 1
+  for entry in "${CELL_ENTRIES[@]}"; do [ "$(grep -c "^${entry%%=*} cell_id=" "$1")" -eq 1 ] || return 1; done
+  errors="$(grep '^::error' "$1")" || return 1
+  if grep -qvE '^::error title=Elsa cell health::[a-z0-9-]+: last read of the flow store failed: cell_error\. To go back ' <<<"$errors"; then return 1; fi
+  [ "$(grep -c '"last_failure":"cell_error"' "$1")" -eq "$(wc -l <<<"$errors")" ]
+}
+# Says each cell_error in this output of the deploy's check, also one that is gone at the next look.
+say_late_reads() {
+  sed -n 's/^::error title=Elsa cell health::/deploy check: /p' "$2"
+  echo ">>> [stores $1] a real deploy would be red here, $((SECONDS - STORES_START))s after the stores began to start again: a cell's last read of its flows failed, possibly because its database was just being replaced. A clean read has to follow."
+}
+# Did the last read of every cell in these rows end after the stores were up again? The cells run on this host and have
+# its clock. Whole seconds are compared, so a read that ended in the very second of STORES_AT doesn't count.
+read_after_the_stores() {
+  jq -Rse --argjson since "$STORES_AT" --argjson cells "${#CELL_ENTRIES[@]}" '
+    def body: if . == "-" then {} else @base64d | fromjson end;
+    [split("\n")[] | select(. != "") | split("\t") | (.[5] | body | .flows) // (.[6] | body | .flow_store) | .checked_at
+      | capture("^(?<s>[0-9-]{10}T[0-9:]{8})([.][0-9]+)?([+]00:00|Z)$") | .s + "Z" | fromdateiso8601]
+    | length == $cells and all(.[]; . > $since)' "$1" >/dev/null 2>&1
+}
+# The deploy's own check of the cells, which also fails a cell whose last read of the flow store failed. That one failure
+# makes a real deploy red too; here it is said each time, and a clean read of every cell from after the stores were up
+# again has to follow. A cell can notice only after the roll that its database went, so then all four have to get healthy and stay
+# as they are for 30s.
+all_cells_as_before() {
+  local label="$1" before="" since=0 healthy left asked status=0 out="${WORK_DIR}/cell-check.txt" deadline=$((SECONDS + 180))
+  as_deployed env CELLS="${CELL_ENTRIES[*]}" bash "${WORK_DIR}/cell-collect-first.sh" > "${WORK_DIR}/cell-rows.tsv" \
+    || { echo "::error::${label}: could not ask the cells" >&2; exit 1; }
+  PATH="${WORK_DIR}/roll-bin:$PATH" bash deploy/hetzner/cell-health-wait.sh "${WORK_DIR}/cell-rows.tsv" "${WORK_DIR}/cell-collect-again.sh" "${CELL_ENTRIES[@]}" -- \
+    env CELLS="${CELL_ENTRIES[*]}" timeout --kill-after=5s 30s bash -s > "$out" 2>&1 || status=$?
+  if [ "$status" -eq 0 ]; then
+    cat "$out"
+    echo ">>> [stores ${label}] the deploy's own checks passed $((SECONDS - STORES_START))s after the stores began to start again"
+  elif only_a_late_read "$out" "$status"; then
+    grep -v '^::error' "$out" || true
+    say_late_reads "$label" "$out"
+  else
+    cat "$out"; echo "::error::${label}: the deploy's check of the cells failed" >&2; exit 1
+  fi
+  while :; do
+    healthy=0; read_cells "$label" || healthy=1
+    left=$((deadline - SECONDS))
+    if [ "$left" -le 0 ]; then
+      printf '%s' "$CELL_STATES"; cat "$out"
+      echo "::error::${label}: the cells did not get healthy and stay so, each with a clean read of its flows from after the stores were up again" >&2; exit 1
+    fi
+    if [ "$healthy" -ne 0 ]; then before=""
+    elif [ "$CELL_STATES" != "$before" ]; then before="$CELL_STATES"; since=$SECONDS
+    elif [ $((SECONDS - since)) -ge 30 ]; then
+      # A cell that started late has read its flows anew: ask all once more, strictly, and nothing may have changed meanwhile.
+      # They get the time that is left. What comes later doesn't count: the next look then ends this.
+      asked=0
+      as_deployed timeout -k 5 "$left" env CELLS="${CELL_ENTRIES[*]}" bash "${WORK_DIR}/cell-collect-again.sh" > "${WORK_DIR}/cell-rows.tsv" || asked=1
+      if [ "$SECONDS" -lt "$deadline" ]; then
+        [ "$asked" -eq 0 ] || { echo "::error::${label}: could not ask the cells again" >&2; exit 1; }
+        status=0; bash deploy/hetzner/cell-health-check.sh "${CELL_ENTRIES[@]}" < "${WORK_DIR}/cell-rows.tsv" > "$out" 2>&1 || status=$?
+        if [ "$status" -eq 0 ]; then
+          if read_after_the_stores "${WORK_DIR}/cell-rows.tsv" && [ "$SECONDS" -lt "$deadline" ]; then break; fi
+        elif only_a_late_read "$out" "$status"; then say_late_reads "$label" "$out"
+        else cat "$out"; echo "::error::${label}: a cell is not all right after all were healthy for 30s" >&2; exit 1
+        fi
+      fi
+    fi
+    sleep 2
+  done
+  printf '%s' "$CELL_STATES"
+  cat "$out"
+  curl -fsS --max-time 5 "${GATEWAY_URL}/readyz" 2>/dev/null | grep -q '"status":"ready"' \
+    || { echo "::error::${label}: the gateway is not ready any more" >&2; exit 1; }
+  if ! read_cells "$label" || [ "$CELL_STATES" != "$before" ]; then
+    echo "::error::${label}: a cell started again during the last check" >&2; exit 1
+  fi
+  if [ "$SECONDS" -ge "$deadline" ]; then
+    echo "::error::${label}: the cells did not get healthy and stay so within three minutes, with the last questions" >&2; exit 1
+  fi
+  echo ">>> [stores ${label}] healthy together for 30s from second $((since - STORES_START)), all with a clean read from after the stores were up again at second $((SECONDS - STORES_START)) after they began to start"
+}
+# Our own check before a deploy, on the real containers: it must let the deploy through with every cell. Without its
+# database a cell starts again and again and answers for a moment each time, so then it is asked up to ten times, must let
+# the deploy through each time, and has to have met a cell without an answer at least once.
+preflight() {
+  local label="$1" out tries=1
+  mkdir -p "${WORK_DIR}/pins-state"
+  if [ "$label" = "back without a database" ]; then tries=10; fi
+  while :; do
+    cp "${WORK_DIR}/.env" "${WORK_DIR}/env.incoming"
+    out="$(COMPOSE_PROJECT="$PROJ" SAVED_ELSA_TAG_DESKTOP="" SAVED_ELSA_TAG_SAAS="" bash deploy/hetzner/apply-pool-pins.sh \
+      "${WORK_DIR}/.env" "${WORK_DIR}/env.incoming" "${WORK_DIR}/pins-state" "${CELL_ENTRIES[*]}" 2>"${WORK_DIR}/preflight.err")" \
+      || { cat "${WORK_DIR}/preflight.err" >&2; echo "::error::${label}: the check before a deploy refused it" >&2; exit 1; }
+    cat "${WORK_DIR}/preflight.err" >&2
+    [ "$out" = "${CELL_ENTRIES[*]}" ] || { echo "::error::${label}: the check before a deploy left out a cell" >&2; exit 1; }
+    if [ "$label" != "back without a database" ] || grep -q '^Cell desktop-cell-[12] does not answer; ' "${WORK_DIR}/preflight.err"; then return 0; fi
+    tries=$((tries - 1))
+    if [ "$tries" -eq 0 ]; then echo "::error::${label}: the check before a deploy never met a cell without an answer" >&2; exit 1; fi
+    sleep 2
+  done
+}
+# The case in which the way back is needed: a database that is gone. Ends when each cell of its pool was found without an
+# answer once. Not both at the same moment: without its database a cell starts again and again and answers in between.
+lose_desktop_db() {
+  local c silent=" " deadline=$((SECONDS + 120))
+  docker stop -t 30 "$(dc ps -q elsa-desktop-db)" >/dev/null || return 1
+  while :; do
+    for c in desktop-cell-1 desktop-cell-2; do
+      [[ "$silent" != *" $c "* ]] || continue
+      dc exec -T "$c" curl --http2-prior-knowledge -sS --max-time 5 http://localhost:8080/internal/brain/v1/health </dev/null >/dev/null 2>&1 || silent+="$c "
+    done
+    if [[ "$silent" == *" desktop-cell-1 "* && "$silent" == *" desktop-cell-2 "* ]]; then break; fi
+    [ "$SECONDS" -lt "$deadline" ] || return 1
+    sleep 2
+  done
+  echo ">>> [stores] the desktop database is stopped, and each of its cells was found without an answer"
+}
+# Marks in part "stores": a row in each database and a key in Redis have to be there after each deploy.
+marks() {
+  local pool
+  for pool in desktop saas; do
+    run_rehearsal_psql "elsa-${pool}-db" -A -t -c "SELECT '${pool}', mark FROM rehearsal_mark" </dev/null || return 1
+  done
+  # shellcheck disable=SC2016
+  dc exec -T redis sh -c 'REDISCLI_AUTH="$REDIS_PASSWORD" redis-cli GET rehearsal:mark' </dev/null || return 1
+}
+set_marks() {
+  local pool
+  for pool in desktop saas; do
+    run_rehearsal_psql "elsa-${pool}-db" -c "CREATE TABLE rehearsal_mark (mark text); INSERT INTO rehearsal_mark VALUES ('kept')" </dev/null || return 1
+  done
+  # shellcheck disable=SC2016
+  dc exec -T redis sh -c 'REDISCLI_AUTH="$REDIS_PASSWORD" redis-cli SET rehearsal:mark kept' </dev/null >/dev/null || return 1
+  [ "$(marks)" = $'desktop|kept\nsaas|kept\nkept' ]
+}
+store_containers() {
+  local c id
+  for c in redis elsa-desktop-db elsa-saas-db; do
+    id="$(dc ps -a -q "$c")" || return 1
+    [[ "$id" =~ ^[0-9a-f]+$ ]] || return 1
+    echo "$c $id"
+  done
+}
+# The deploy's own steps, in its order and with its limits, when the compose file names another
+# image of a database or of Redis: pull, stores and the release's new gateway side by side, then
+# roll-cells.sh, the gateway again, its /readyz and every cell. A cell ends when its database goes and Docker starts it again: its
+# container has to stay the same, not its start time.
+deploy_changed_stores() {
+  local label="$1" ready=0 gateway_before gateway_after stores_before stores_after wanted c
+  local compose=(docker compose -f docker-compose.cells.yml --profile shared-stores)
+  gateway_before="$(dc ps -a -q gateway)"
+  next_gateway_image || { echo "::error::could not build the gateway image: ${label}" >&2; exit 1; }
+  preflight "$label"
+  as_deployed timeout -k 10 600 "${compose[@]}" pull -q redis elsa-desktop-db elsa-saas-db
+  stores_before="$(store_containers)" || { echo "::error::${label}: could not read the stores' containers" >&2; exit 1; }
+  wanted="$(store_images)"
+  if [ -z "$wanted" ] || [ "$(wc -l <<<"$wanted")" -ne 3 ]; then echo "::error::${label}: could not read the stores' images" >&2; exit 1; fi
+  STORES_START=$SECONDS
+  as_deployed timeout -k 10 600 "${compose[@]}" up --pull never -d --wait --wait-timeout 60 redis elsa-desktop-db elsa-saas-db gateway >/dev/null
+  STORES_AT="$(date +%s)" # until here a cell can have read its flows from the database before
+  gateway_after="$(dc ps -a -q gateway)"
+  if [ -z "$gateway_before" ] || [ -z "$gateway_after" ] || [ "$gateway_after" = "$gateway_before" ]; then
+    echo "::error::the gateway was not replaced together with the stores: ${label}" >&2; exit 1
+  fi
+  stores_after="$(store_containers)" || { echo "::error::${label}: could not read the stores' containers" >&2; exit 1; }
+  for c in $(diff <(echo "$STORES_NOW") <(echo "$wanted") | sed -n 's/^> \([^ ]*\) .*/\1/p'); do
+    if [ "$(grep "^$c " <<<"$stores_after")" = "$(grep "^$c " <<<"$stores_before")" ]; then
+      echo "::error::${label}: ${c} has another image now, but is the container from before" >&2; exit 1
+    fi
+    echo ">>> [stores ${label}] ${c}: a new container"
+  done
+  STORES_NOW="$wanted"
+  echo ">>> [stores ${label}] the deploy's first wait is over after $((SECONDS - STORES_START))s, $(docker inspect --format 'gateway restarts={{.RestartCount}}' "$gateway_after")"
+  ( exec 9>"${STATE_DIR}/deploy.lock"; flock -n 9 || { echo "::error::the deploy lock is taken" >&2; exit 1; }
+    as_deployed env CELL_FLOWS_ON="desktop saas" CELL_ROLL_BUDGET=900 \
+      bash "${WORK_DIR}/roll-deploy/roll-cells.sh" docker-compose.cells.yml --profile shared-stores -- "${CELL_ENTRIES[@]}" ) \
+    2>&1 | tee "${WORK_DIR}/roll.log" \
+    || { echo "::error::roll-cells.sh did not get every cell healthy after the stores started again: ${label}" >&2; exit 1; }
+  as_deployed timeout -k 10 600 "${compose[@]}" up --pull never -d --remove-orphans --wait --wait-timeout 60 gateway >/dev/null
+  for _ in $(seq 1 30); do
+    if curl -fsS --max-time 2 "${GATEWAY_URL}/readyz" 2>/dev/null | grep -q '"status":"ready"'; then ready=1; break; fi
+    sleep 2
+  done
+  [ "$ready" -eq 1 ] || { echo "::error::gateway did not become ready after the stores started again: ${label}" >&2; exit 1; }
+  all_cells_as_before "$label"
+  # Only now: reading the logs takes time that a real deploy doesn't give the cells.
+  if grep -q 'starting it again once' "${WORK_DIR}/roll.log"; then say_cells; fi
+  # The same databases on their volumes, not new, empty ones.
+  [ "$(db_ids)" = "$MAIN_DBS" ] || { echo "::error::a database is not the one from before the deploy: ${label}" >&2; exit 1; }
+  if [ "$REHEARSAL_PART" = "stores" ]; then
+    [ "$(marks)" = "$MAIN_MARKS" ] || { echo "::error::${label}: a mark set before the deploy is gone" >&2; exit 1; }
+  fi
+}
+MAIN_STORES="$(store_images)"
+STORES_NOW="$MAIN_STORES"
+MAIN_MARKS=""
+if [ "$REHEARSAL_PART" = "stores" ]; then
+  set_marks || { echo "::error::could not set the marks before the first deploy" >&2; exit 1; }
+  MAIN_MARKS="$(marks)"
+fi
+MAIN_DBS="$(db_ids)"
+cp "${WORK_DIR}/docker-compose.cells.yml" "${WORK_DIR}/main.cells.yml"
 cp deploy/docker-compose.cells.yml "${WORK_DIR}/docker-compose.cells.yml"
-for c in desktop-cell-1 desktop-cell-2 saas-cell-1 saas-cell-2; do
-  dc up -d -t 60 --wait --wait-timeout 180 "$c" </dev/null >/dev/null
-done
+NEW_STORES="$(store_images)"
+if [ -z "$MAIN_STORES" ] || [ -z "$NEW_STORES" ] || [ -z "$MAIN_DBS" ]; then
+  echo "::error::could not read the stores before the first deploy" >&2; exit 1
+fi
+if [ "$NEW_STORES" = "$MAIN_STORES" ]; then
+  STORES_CHANGE=0
+  for c in desktop-cell-1 desktop-cell-2 saas-cell-1 saas-cell-2; do
+    dc up -d -t 60 --wait --wait-timeout 180 "$c" </dev/null >/dev/null
+  done
+else
+  # This branch names another image of a database or of Redis, so the deploy starts that
+  # store again, and its cells may start again, too.
+  STORES_CHANGE=1
+  echo ">>> [stores] this branch changes: $(diff <(echo "$MAIN_STORES") <(echo "$NEW_STORES") | sed -n 's/^> //p' | tr '\n' ' ')"
+  prepare_as_deployed
+  deploy_changed_stores "there"
+  if [ "$REHEARSAL_PART" = "stores" ] || [ "$REHEARSAL_PART" = "all" ]; then
+    # The way back is the same deploy with the compose file from before. Then there again, for the rest.
+    cp "${WORK_DIR}/main.cells.yml" "${WORK_DIR}/docker-compose.cells.yml"
+    [ "$(store_images)" = "$MAIN_STORES" ] || { echo "::error::the way back does not name the images from before" >&2; exit 1; }
+    deploy_changed_stores "back"
+    cp deploy/docker-compose.cells.yml "${WORK_DIR}/docker-compose.cells.yml"
+    deploy_changed_stores "there again"
+    # And the way back when it is really needed: a database is gone, and its cells don't answer.
+    lose_desktop_db || { echo "::error::could not take the desktop database away" >&2; exit 1; }
+    cp "${WORK_DIR}/main.cells.yml" "${WORK_DIR}/docker-compose.cells.yml"
+    deploy_changed_stores "back without a database"
+    cp deploy/docker-compose.cells.yml "${WORK_DIR}/docker-compose.cells.yml"
+    deploy_changed_stores "there at the end"
+  fi
+fi
 idx=0
 for c in desktop-cell-1 desktop-cell-2 saas-cell-1 saas-cell-2; do
   cid_after="$(dc ps -q "$c" | head -n1)"
   st_after="$(docker inspect --format '{{.State.StartedAt}}' "$cid_after")"
-  if [ "$cid_after" != "${MAIN_CIDS[$idx]}" ] || [ "$st_after" != "${MAIN_STARTS[$idx]}" ]; then
+  if [ "$cid_after" != "${MAIN_CIDS[$idx]}" ] || { [ "$STORES_CHANGE" -eq 0 ] && [ "$st_after" != "${MAIN_STARTS[$idx]}" ]; }; then
     echo "::error::first normal deploy with new compose file recreated/restarted ${c}!" >&2; exit 1
   fi
   idx=$((idx + 1))
 done
+if [ "$REHEARSAL_PART" = "stores" ]; then
+  echo "=== SECTION PASSED: first deploy with this branch's compose file on ${NEW_TAG} ==="
+  exit 0
+fi
 
 check_resume_env() {
   local svc="$1" want="$2" cid got
@@ -593,7 +934,7 @@ echo ">>> [proof] Elsa.KeyValuePairs columns=${kv_cols} flow_index_row=${kv_has}
 [ "$kv_has" = "yes" ] || { echo "::error::flow index row missing in Elsa.KeyValuePairs" >&2; exit 1; }
 section_done "1. booted on main compose, applied new compose: all 4 container IDs unchanged, switch unset"
 
-if [ "$REHEARSAL_PART" != "studio" ] && [ "$REHEARSAL_PART" != "by_hand" ]; then
+if [[ ! "$REHEARSAL_PART" =~ ^(studio|again|silent|by_hand)$ ]]; then
 # 2. Seed Desktop runs (step, question, an interrupted resume, fan-out issue cycle,
 #    nested sub-flow, read-notes, cancel parent/wide, time-limit parity, plus restore set) & SaaS live probe.
 python3 tests/cell-upgrade/driver.py seed       "$GATEWAY_URL" "$KEY_DIR" "$RUNS_JSON"
@@ -1345,6 +1686,373 @@ section_done "H4. killed after the first new cell: restore from a checkout with 
 exit 0  # the refusal summary below is for the other parts
 fi
 
+if [ "$REHEARSAL_PART" = "again" ] || [ "$REHEARSAL_PART" = "silent" ]; then
+# A. A pool without running cells: the normal deploy refuses it, start_again brings it back on the image it last ran. In
+#    each case one run waits for a person: it is still there afterwards, takes its answer and goes to its end.
+publish_flow_list 6
+python3 tests/cell-upgrade/driver.py register-devices "$GATEWAY_URL" "$KEY_DIR"
+prepare_move_to_new desktop "rehearsal-again-prepare"
+again_done="${STATE_DIR}/done-desktop.env"
+again_fail() { echo "::error::start_again ($1): $2" >&2; exit 1; }
+# What must stay as it is: settings, pin, the record of the last finished move.
+again_files() { sha256sum "${WORK_DIR}/.env" "${STATE_DIR}/pin-desktop.env" "${WORK_DIR}/pool-desktop.env" "$again_done"; }
+# The database itself and its unfinished runs, by id.
+again_runs() { run_rehearsal_psql elsa-desktop-db -t -A -c "SELECT 'db ' || oid FROM pg_database WHERE datname = current_database() UNION ALL SELECT 'run ' || \"Id\" FROM \"Elsa\".\"WorkflowInstances\" WHERE \"Status\" IS DISTINCT FROM 'Finished' ORDER BY 1;"; }
+AGAIN_FILES="" AGAIN_RUNS=""
+again_begin() {
+  python3 tests/cell-upgrade/driver.py start-question "$GATEWAY_URL" "$KEY_DIR" "${WORK_DIR}/question.json"
+  AGAIN_FILES="$(again_files)"
+}
+again_take_away() {
+  case "$1" in
+    removed) dc rm -sf desktop-cell-1 desktop-cell-2 >/dev/null ;;
+    stopped) dc stop -t 60 desktop-cell-1 desktop-cell-2 >/dev/null ;;
+    mixed) dc stop -t 60 desktop-cell-1 desktop-cell-2 >/dev/null; dc rm -f desktop-cell-2 >/dev/null ;;
+  esac
+  [ -z "$(dc ps -q desktop-cell-1 desktop-cell-2)" ] || again_fail "$1" "a cell still runs"
+  AGAIN_RUNS="$(again_runs)"
+  grep -q '^run ' <<<"$AGAIN_RUNS" || again_fail "$1" "no run is open"
+}
+# The pool is open on the recorded image with nothing lost, and the waiting run goes on to its end.
+again_opened() {
+  local what="$1" out="$2" c cid
+  grep -q "^POOL_MOVE_DONE action=start_again pool=desktop tag=${NEW_TAG}$" <<<"$out" || again_fail "$what" "did not finish"
+  [ ! -e "${STATE_DIR}/move-desktop.env" ] || again_fail "$what" "left a move file"
+  for c in desktop-cell-1 desktop-cell-2; do
+    cid="$(dc ps -q "$c")"
+    [ -n "$cid" ] || again_fail "$what" "${c} does not run"
+    [ "$(docker inspect --format '{{.Image}} {{.State.Health.Status}}' "$cid")" = "${new_img_id} healthy" ] || again_fail "$what" "${c} is not healthy on the recorded image"
+  done
+  [ "$(again_files)" = "$AGAIN_FILES" ] || again_fail "$what" "changed a setting, the pin or the record"
+  [ "$(again_runs)" = "$AGAIN_RUNS" ] || again_fail "$what" "the database does not have the same open runs"
+  python3 tests/cell-upgrade/driver.py check-pool-open "$GATEWAY_URL" "$KEY_DIR"
+  python3 tests/cell-upgrade/driver.py answer-question "$GATEWAY_URL" "$KEY_DIR" "${WORK_DIR}/question.json"
+  python3 tests/cell-upgrade/driver.py check-saas "$GATEWAY_URL" "$KEY_DIR" "$RUNS_JSON"
+  echo ">>> [start-again] ${what}: open on the recorded image, the waiting run was answered and ended"
+}
+# The normal deploy's own check, with the settings the pool has.
+again_deploy_refuses() {
+  local what="$1" rc=0 out
+  cp "${WORK_DIR}/.env" "${WORK_DIR}/again-new.env"
+  snapshot_pool_state desktop "${WORK_DIR}/again.before"
+  out="$(COMPOSE_PROJECT="$PROJ" SAVED_ELSA_TAG_DESKTOP="$NEW_TAG" SAVED_ELSA_TAG_SAAS="$OLD_TAG" \
+    bash deploy/hetzner/apply-pool-pins.sh "${WORK_DIR}/.env" "${WORK_DIR}/again-new.env" "$STATE_DIR" \
+    "desktop-cell-1=desktop desktop-cell-2=desktop saas-cell-1=saas saas-cell-2=saas" 2>&1)" || rc=$?
+  if [ "$rc" -ne 3 ] || ! grep -q "Pool without cells.*pool_upgrade_action=start_again, pool_upgrade_pool=desktop" <<<"$out"; then again_fail "$what" "the normal deploy did not refuse (rc=${rc}): ${out}"; fi
+  snapshot_pool_state desktop "${WORK_DIR}/again.after"
+  diff -u "${WORK_DIR}/again.before" "${WORK_DIR}/again.after" >&2 || again_fail "$what" "the refused deploy changed something"
+}
+again_refused() {
+  local what="$1" code="$2" rc=0 out
+  snapshot_pool_state desktop "${WORK_DIR}/again.before"
+  out="$(run_wrapper "rehearsal-again-refused" start_again "" 0 2>&1)" || rc=$?
+  if [ "$rc" -eq 0 ] || ! grep -qF "(${code})" <<<"$out"; then again_fail "$what" "expected (${code}), got rc=${rc}"; fi
+  snapshot_pool_state desktop "${WORK_DIR}/again.after"
+  diff -u "${WORK_DIR}/again.before" "${WORK_DIR}/again.after" >&2 || again_fail "$what" "the refused start_again changed something"
+  echo ">>> [start-again] ${what}: refused (${code}), nothing touched"
+}
+
+again_both_run() { [ "$(dc ps -q desktop-cell-1 desktop-cell-2 | grep -c .)" = "2" ] || again_fail "$1" "not both cells run after the kill"; }
+
+if [ "$REHEARSAL_PART" = "again" ]; then
+for again_case in removed stopped mixed; do
+  again_begin
+  again_take_away "$again_case"
+  again_deploy_refuses "$again_case"
+  again_out="$(run_wrapper "rehearsal-again-${again_case}" start_again "" 0 2>&1)"
+  again_opened "$again_case" "$again_out"
+done
+section_done "A1. both cells removed, both stopped, one of each: the deploy refuses, start_again opens the pool with its open run"
+
+again_begin
+again_take_away removed
+kill_pg_at "after_stop" "rehearsal-again-kill-1" start_again ""
+kill_pg_at "after_one_registered" "rehearsal-again-kill-2" start_again ""
+again_out="$(run_wrapper "rehearsal-again-kill-3" start_again "" 0 2>&1)"
+again_opened "killed twice" "$again_out"
+section_done "A2. start_again killed before the first cell starts and between the two registrations, then repeated"
+
+again_refused "the cells run" start_again_cell_runs
+again_begin
+again_take_away removed
+cp "${WORK_DIR}/.env" "${WORK_DIR}/again.env.keep"; cp "$again_done" "${WORK_DIR}/again.done.keep"
+sed -i "s|^TAMMA_ELSA_DESKTOP_IMAGE=.*|TAMMA_ELSA_DESKTOP_IMAGE=${OLD_IMAGE}|" "${WORK_DIR}/.env"
+again_refused "another tag in .env" start_again_other_tag
+cp "${WORK_DIR}/again.env.keep" "${WORK_DIR}/.env"
+rm "$again_done"
+again_refused "no record" start_again_no_record
+sed "s|${new_img_id}|sha256:$(printf '0%.0s' $(seq 1 64))|" "${WORK_DIR}/again.done.keep" > "$again_done"
+again_refused "the recorded image is not on the host" start_again_image_gone
+cp "${WORK_DIR}/again.done.keep" "$again_done"
+# The same tag, published again: a container that was made from the other build, but never started.
+docker tag "$NEW2_IMAGE" "$NEW_IMAGE"
+dc create --pull never --no-recreate desktop-cell-1 >/dev/null
+docker tag "$new_img_id" "$NEW_IMAGE"
+[ "$(docker inspect --format '{{.Image}}' "$(dc ps -aq desktop-cell-1)")" = "$new2_img_id" ] || again_fail "other build" "the container was not made from the other build"
+again_refused "a cell has another image under the same tag" start_again_other_image
+dc rm -f desktop-cell-1 >/dev/null
+again_out="$(run_wrapper "rehearsal-again-after" start_again "" 0 2>&1)"
+again_opened "after the refusals" "$again_out"
+section_done "A3. start_again refuses: cells run, another tag, no record, image gone, other build; then opens the pool"
+
+# A stopped upgrade whose database container is gone, or stopped, as after a kill while Compose replaced it.
+again_containers() { docker ps -a --no-trunc --filter "label=com.docker.compose.project=${PROJ}" --format '{{.ID}} {{.State}}' | sort; sha256sum "${STATE_DIR}/move-desktop.env" "${WORK_DIR}/.env"; }
+printf 'volumes:\n  elsa-desktop-pg:\n    name: %s-not-there\n' "$PROJ" > "${WORK_DIR}/again-volume.yml"
+for again_case in removed stopped; do
+  again_begin
+  kill_pg_at "after_stop" "rehearsal-again-down-${again_case}" upgrade "$NEW_TAG"
+  AGAIN_RUNS="$(again_runs)"
+  grep -q '^run ' <<<"$AGAIN_RUNS" || again_fail "database ${again_case}" "no run is open"
+  dc stop -t 60 elsa-desktop-db >/dev/null
+  if [ "$again_case" = "removed" ]; then dc rm -f elsa-desktop-db >/dev/null; fi
+  [ -z "$(dc ps -q elsa-desktop-db)" ] || again_fail "database ${again_case}" "it still runs"
+  again_containers > "${WORK_DIR}/again.before"
+  rc=0; again_out="$(run_wrapper "rehearsal-again-volume-${again_case}" upgrade "$NEW_TAG" 0 EXTRA_COMPOSE_FILES="${EXTRA_FILES}:${WORK_DIR}/again-volume.yml" 2>&1)" || rc=$?
+  if [ "$rc" -eq 0 ] || ! grep -qF "(database_volume)" <<<"$again_out"; then tail -n 30 <<<"$again_out" >&2; again_fail "database ${again_case}" "a missing volume was not refused (rc=${rc})"; fi
+  again_containers > "${WORK_DIR}/again.after"
+  diff -u "${WORK_DIR}/again.before" "${WORK_DIR}/again.after" >&2 || again_fail "database ${again_case}" "the refusal changed something"
+  if docker volume inspect "${PROJ}-not-there" >/dev/null 2>&1; then again_fail "database ${again_case}" "a new volume was made"; fi
+  rc=0; again_out="$(run_wrapper "rehearsal-again-up-${again_case}" upgrade "$NEW_TAG" 0 2>&1)" || rc=$?
+  if [ "$rc" -ne 0 ] || ! grep -q "^POOL_MOVE_DONE action=upgrade pool=desktop tag=${NEW_TAG}$" <<<"$again_out"; then
+    tail -n 30 <<<"$again_out" >&2; again_fail "database ${again_case}" "the same action did not go on (rc=${rc})"
+  fi
+  [ "$(again_runs)" = "$AGAIN_RUNS" ] || again_fail "database ${again_case}" "the database does not have the same open runs"
+  python3 tests/cell-upgrade/driver.py check-pool-open "$GATEWAY_URL" "$KEY_DIR"
+  python3 tests/cell-upgrade/driver.py answer-question "$GATEWAY_URL" "$KEY_DIR" "${WORK_DIR}/question.json"
+done
+section_done "A4. a stopped upgrade starts its removed or stopped database on its volume and finishes; without the volume it is refused"
+
+# A second real volume of the pool: a copy of its database with a run that waits. In the database that the cells use the
+# same run has ended, so only the volume that nobody asks about has an open run. The Compose file names that second volume.
+again_begin
+second="${PROJ}-second"
+second_db() { docker exec -i "$second" psql -X -q -v ON_ERROR_STOP=1 -U elsa -d elsa "$@"; }
+docker volume create "$second" >/dev/null
+docker run -d --name "$second" --network none -v "${second}:/var/lib/postgresql/data" -e POSTGRES_USER=elsa -e POSTGRES_DB=elsa -e POSTGRES_HOST_AUTH_METHOD=trust \
+  "$(docker inspect --format '{{.Config.Image}}' "$(dc ps -q elsa-desktop-db)")" >/dev/null
+# With an address the server answers only once its own first start, which has none, is over.
+for _ in $(seq 1 60); do if docker exec "$second" pg_isready -q -h 127.0.0.1 -U elsa -d elsa; then break; fi; sleep 1; done
+dc exec -T elsa-desktop-db pg_dump -U elsa -d elsa | second_db >/dev/null
+python3 tests/cell-upgrade/driver.py answer-question "$GATEWAY_URL" "$KEY_DIR" "${WORK_DIR}/question.json"
+if grep -q '^run ' <<<"$(again_runs)"; then again_fail "second volume" "the database of the cells still has an open run"; fi
+second_runs() { second_db -t -A -c "SELECT \"Id\" FROM \"Elsa\".\"WorkflowInstances\" WHERE \"Status\" IS DISTINCT FROM 'Finished' ORDER BY 1;"; }
+SECOND_RUNS="$(second_runs)"
+[ -n "$SECOND_RUNS" ] || again_fail "second volume" "no run is open on it"
+docker stop -t 60 "$second" >/dev/null
+printf 'volumes:\n  elsa-desktop-pg:\n    name: %s\n' "$second" > "${WORK_DIR}/again-second.yml"
+again_all() { docker ps -a --no-trunc --filter "label=com.docker.compose.project=${PROJ}" --format '{{.ID}} {{.State}}' | sort; }
+second_refused() { # <what> <code> <arguments of run_wrapper>...
+  local what="$1" code="$2" rc=0 out; shift 2
+  again_all > "${WORK_DIR}/again.before"; again_files >> "${WORK_DIR}/again.before"
+  out="$(run_wrapper "$@" TEST_ALLOW_OPEN_RUNS= EXTRA_COMPOSE_FILES="${EXTRA_FILES}:${WORK_DIR}/again-second.yml" 2>&1)" || rc=$?
+  if [ "$rc" -eq 0 ] || ! grep -qF "(${code})" <<<"$out" || ! grep -qF "$second" <<<"$out"; then tail -n 30 <<<"$out" >&2; again_fail "second volume, ${what}" "expected (${code}), got rc=${rc}"; fi
+  again_all > "${WORK_DIR}/again.after"; again_files >> "${WORK_DIR}/again.after"
+  diff -u "${WORK_DIR}/again.before" "${WORK_DIR}/again.after" >&2 || again_fail "second volume, ${what}" "the refusal changed something"
+  [ "$(docker ps -aq --filter "volume=${second}")" = "$(docker ps -aq --filter "name=^${second}\$")" ] || again_fail "second volume, ${what}" "a container of the pool got it"
+}
+snapshot_pool_state desktop "${WORK_DIR}/again.state"
+second_refused "new move" preflight_db_volume "rehearsal-again-second" upgrade "$NEW_TAG" 0
+snapshot_pool_state desktop "${WORK_DIR}/again.after"
+diff -u "${WORK_DIR}/again.state" "${WORK_DIR}/again.after" >&2 || again_fail "second volume" "the refused move changed the pool, its database or its registrations"
+python3 tests/cell-upgrade/driver.py check-pool-open "$GATEWAY_URL" "$KEY_DIR"
+# The normal deploy asks the same, about the same file and with the volume that is right.
+again_deploy_volume() { COMPOSE_PROJECT="$PROJ" COMPOSE_PROJECT_NAME="$PROJ" bash deploy/hetzner/apply-pool-pins.sh --check-volume "$1" "${WORK_DIR}/.env" "desktop-cell-1=desktop desktop-cell-2=desktop saas-cell-1=saas saas-cell-2=saas" 2>&1; }
+sed "s|^  elsa-desktop-pg: {}\$|  elsa-desktop-pg: {name: ${second}}|" "${WORK_DIR}/docker-compose.cells.yml" > "${WORK_DIR}/again-deploy.yml"
+again_out="$(again_deploy_volume "${WORK_DIR}/docker-compose.cells.yml")" || again_fail "second volume" "the normal deploy refuses the right volume: ${again_out}"
+rc=0; again_out="$(again_deploy_volume "${WORK_DIR}/again-deploy.yml")" || rc=$?
+if [ "$rc" -ne 3 ] || ! grep -qF "$second" <<<"$again_out"; then again_fail "second volume" "the normal deploy does not refuse it (rc=${rc}): ${again_out}"; fi
+# The same for a move that has begun: its own action stops, and with the right file it goes on.
+kill_pg_at "after_stop" "rehearsal-again-second-begun" upgrade "$NEW_TAG"
+second_refused "begun move" database_volume "rehearsal-again-second-2" upgrade "$NEW_TAG" 0
+assert_desktop_offline "a move that was stopped because of its volume leaves the pool closed"
+rc=0; again_out="$(run_wrapper "rehearsal-again-second-3" upgrade "$NEW_TAG" 0 2>&1)" || rc=$?
+if [ "$rc" -ne 0 ] || ! grep -q "^POOL_MOVE_DONE action=upgrade pool=desktop tag=${NEW_TAG}$" <<<"$again_out"; then
+  tail -n 30 <<<"$again_out" >&2; again_fail "second volume" "the move did not go on with the right volume (rc=${rc})"
+fi
+python3 tests/cell-upgrade/driver.py check-pool-open "$GATEWAY_URL" "$KEY_DIR"
+docker start "$second" >/dev/null
+for _ in $(seq 1 60); do if docker exec "$second" pg_isready -q -h 127.0.0.1 -U elsa -d elsa; then break; fi; sleep 1; done
+[ "$(second_runs)" = "$SECOND_RUNS" ] || again_fail "second volume" "its open run is not as it was"
+docker rm -f "$second" >/dev/null; docker volume rm "$second" >/dev/null
+section_done "A4b. a second real volume that alone has an open run: a new move, a begun one and the normal deploy refuse it with nothing changed; with the right volume the move goes on"
+
+# The Compose file names another image for the database by the time a stopped upgrade goes on, and it is not on the host.
+again_begin
+kill_pg_at "after_stop" "rehearsal-again-db" upgrade "$NEW_TAG"
+AGAIN_RUNS="$(again_runs)"
+grep -q '^run ' <<<"$AGAIN_RUNS" || again_fail "database image" "no run is open"
+db_cid="$(dc ps -q elsa-desktop-db)"
+for db_image in "localhost:9/postgres:16-alpine" "postgres:16.9-alpine"; do
+  if docker image inspect "$db_image" >/dev/null 2>&1; then again_fail "database image" "${db_image} is on the host already"; fi
+  printf 'services:\n  elsa-desktop-db:\n    image: %s\n' "$db_image" > "${WORK_DIR}/again-db.yml"
+  if [[ "$db_image" != localhost:* ]]; then
+    # Killed when Compose has replaced the database and one cell has started: the same action goes on.
+    kill_pg_at "after_one_started" "rehearsal-again-db-kill" upgrade "$NEW_TAG" EXTRA_COMPOSE_FILES="${EXTRA_FILES}:${WORK_DIR}/again-db.yml"
+    grep -qF "Pulling ${db_image}, the image of elsa-desktop-db" "${WORK_DIR}/bg-after_one_started.log" || again_fail "database image" "the image was not pulled"
+    if [ "$(dc ps -q elsa-desktop-db)" = "$db_cid" ]; then again_fail "database image" "the database was not replaced before the kill"; fi
+  fi
+  snapshot_pool_state desktop "${WORK_DIR}/again.before"
+  rc=0; again_out="$(run_wrapper "rehearsal-again-db-${db_image##*:}" upgrade "$NEW_TAG" 0 EXTRA_COMPOSE_FILES="${EXTRA_FILES}:${WORK_DIR}/again-db.yml" 2>&1)" || rc=$?
+  if [[ "$db_image" == localhost:* ]]; then
+    if [ "$rc" -eq 0 ] || ! grep -qF "(pull_db_image)" <<<"$again_out" || ! grep -qF "$db_image" <<<"$again_out"; then again_fail "database image" "a failed pull did not stop the move (rc=${rc})"; fi
+    snapshot_pool_state desktop "${WORK_DIR}/again.after"
+    diff -u "${WORK_DIR}/again.before" "${WORK_DIR}/again.after" >&2 || again_fail "database image" "a failed pull changed something"
+    [ "$(dc ps -q elsa-desktop-db)" = "$db_cid" ] || again_fail "database image" "a failed pull touched the database"
+  fi
+done
+if [ "$rc" -ne 0 ] || ! grep -q "^POOL_MOVE_DONE action=upgrade pool=desktop tag=${NEW_TAG}$" <<<"$again_out"; then
+  tail -n 30 <<<"$again_out" >&2; again_fail "database image" "the repeated upgrade did not finish (rc=${rc})"
+fi
+[ "$(docker inspect --format '{{.Image}}' "$(dc ps -q elsa-desktop-db)")" = "$(docker image inspect --format '{{.Id}}' "$db_image")" ] || again_fail "database image" "the database does not run the pulled image"
+[ "$(again_runs)" = "$AGAIN_RUNS" ] || again_fail "database image" "the database does not have the same open runs"
+python3 tests/cell-upgrade/driver.py check-pool-open "$GATEWAY_URL" "$KEY_DIR"
+python3 tests/cell-upgrade/driver.py answer-question "$GATEWAY_URL" "$KEY_DIR" "${WORK_DIR}/question.json"
+section_done "A5. a stopped upgrade pulls the missing image of its database: refused unchanged while it can't, killed after the database was replaced, then finished with its data"
+
+# The same kill, then restore. The database runs the image of A5; the Compose file goes back to its own in the middle of the move.
+again_begin
+db_cid="$(dc ps -q elsa-desktop-db)"
+kill_pg_at "after_stop" "rehearsal-again-db-back" upgrade "$NEW_TAG" EXTRA_COMPOSE_FILES="${EXTRA_FILES}:${WORK_DIR}/again-db.yml"
+AGAIN_RUNS="$(again_runs)"
+grep -q '^run ' <<<"$AGAIN_RUNS" || again_fail "database image, restore" "no run is open"
+kill_pg_at "after_one_started" "rehearsal-again-db-back-kill" upgrade "$NEW_TAG"
+db_new_cid="$(dc ps -q elsa-desktop-db)"
+if [ -z "$db_new_cid" ] || [ "$db_new_cid" = "$db_cid" ]; then again_fail "database image, restore" "the database was not replaced before the kill"; fi
+rc=0; again_out="$(RESTORE_MOVE_ID="rehearsal-again-db-back" run_wrapper "rehearsal-again-db-restore" restore "" 0 2>&1)" || rc=$?
+if [ "$rc" -ne 0 ] || ! grep -q "^POOL_MOVE_DONE action=restore pool=desktop tag=${NEW_TAG}$" <<<"$again_out"; then
+  tail -n 30 <<<"$again_out" >&2; again_fail "database image, restore" "the restore did not finish (rc=${rc})"
+fi
+[ "$(docker inspect --format '{{.Image}}' "$(dc ps -q elsa-desktop-db)")" != "$(docker image inspect --format '{{.Id}}' "$db_image")" ] || again_fail "database image, restore" "the database still runs the other image"
+# The backup is loaded into a new database (another number), with the same open runs.
+again_after="$(again_runs)"
+[ "$(grep '^db ' <<<"$again_after")" != "$(grep '^db ' <<<"$AGAIN_RUNS")" ] || again_fail "database image, restore" "the backup was not loaded"
+[ "$(grep '^run ' <<<"$again_after")" = "$(grep '^run ' <<<"$AGAIN_RUNS")" ] || again_fail "database image, restore" "the database does not have the same open runs"
+python3 tests/cell-upgrade/driver.py check-pool-open "$GATEWAY_URL" "$KEY_DIR"
+python3 tests/cell-upgrade/driver.py answer-question "$GATEWAY_URL" "$KEY_DIR" "${WORK_DIR}/question.json"
+section_done "A6. killed after the database was replaced with another image, then restored from the backup: the waiting run is there and is answered"
+
+# Both cells run, and their database has to be started or replaced when a killed attempt is repeated: the cells are stopped
+# first, in a pool that is closed, so that none goes on that is older than its database.
+again_started() { docker inspect --format '{{.State.StartedAt}}' "$(dc ps -q "$1")" | cut -c1-19; }
+again_newer_cells() {
+  local c db
+  db="$(again_started elsa-desktop-db)"
+  for c in desktop-cell-1 desktop-cell-2; do
+    if [ -z "$db" ] || ! [[ "$(again_started "$c")" > "$db" ]]; then again_fail "$1" "${c} started before its database"; fi
+  done
+}
+again_begin
+again_take_away removed
+kill_pg_at "after_one_registered" "rehearsal-again-old-db-1" start_again ""
+again_both_run "database gone"
+dc stop -t 60 elsa-desktop-db >/dev/null; dc rm -f elsa-desktop-db >/dev/null
+kill_pg_at "after_stop_for_database" "rehearsal-again-old-db-2" start_again ""
+if [ -n "$(dc ps -q desktop-cell-1 desktop-cell-2)" ] || [ -n "$(dc ps -q elsa-desktop-db)" ]; then again_fail "database gone" "the cells were not stopped before the database starts"; fi
+assert_desktop_offline "both cells were stopped before their database starts"
+again_out="$(run_wrapper "rehearsal-again-old-db-3" start_again "" 0 2>&1)"
+again_opened "database gone while both cells run" "$again_out"
+again_newer_cells "database gone"
+
+# The database goes away and comes back without the script.
+again_begin
+again_take_away removed
+kill_pg_at "after_one_registered" "rehearsal-again-old-db-6" start_again ""
+again_both_run "database came back"
+dc stop -t 60 elsa-desktop-db >/dev/null; dc start elsa-desktop-db >/dev/null
+again_out="$(run_wrapper "rehearsal-again-old-db-7" start_again "" 0 2>&1)"
+again_opened "database came back while both cells run" "$again_out"
+again_newer_cells "database came back"
+
+again_begin
+AGAIN_RUNS="$(again_runs)"
+grep -q '^run ' <<<"$AGAIN_RUNS" || again_fail "database replaced" "no run is open"
+kill_pg_at "after_one_registered" "rehearsal-again-old-db-4" upgrade "$NEW_TAG"
+again_both_run "database replaced"
+db_cid="$(dc ps -q elsa-desktop-db)"
+rc=0; again_out="$(run_wrapper "rehearsal-again-old-db-5" upgrade "$NEW_TAG" 0 EXTRA_COMPOSE_FILES="${EXTRA_FILES}:${WORK_DIR}/again-db.yml" 2>&1)" || rc=$?
+if [ "$rc" -ne 0 ] || ! grep -q "^POOL_MOVE_DONE action=upgrade pool=desktop tag=${NEW_TAG}$" <<<"$again_out"; then
+  tail -n 30 <<<"$again_out" >&2; again_fail "database replaced" "the reopening did not finish (rc=${rc})"
+fi
+[ "$(dc ps -q elsa-desktop-db)" != "$db_cid" ] || again_fail "database replaced" "the database was not replaced"
+again_newer_cells "database replaced"
+[ "$(again_runs)" = "$AGAIN_RUNS" ] || again_fail "database replaced" "the database does not have the same open runs"
+python3 tests/cell-upgrade/driver.py check-pool-open "$GATEWAY_URL" "$KEY_DIR"
+python3 tests/cell-upgrade/driver.py answer-question "$GATEWAY_URL" "$KEY_DIR" "${WORK_DIR}/question.json"
+section_done "A7. both cells run and their database is gone, came back or gets another image: none runs on that is older than it, also after one more kill, and the waiting run is answered"
+fi
+
+if [ "$REHEARSAL_PART" = "silent" ]; then
+# A cell that runs and doesn't answer, and doesn't end by itself: its process is held, so Docker calls it unhealthy, and a
+# stop needs its whole time limit and then ends it hard.
+again_state() { docker inspect --format '{{.State.Status}} {{.State.Health.Status}}' "$1"; }
+again_hold() {
+  local cid deadline=$((SECONDS + 300))
+  cid="$(dc ps -q "$2")"
+  docker kill --signal STOP "$cid" >/dev/null
+  until [ "$(again_state "$cid")" = "running unhealthy" ]; do
+    [ "$SECONDS" -lt "$deadline" ] || again_fail "$1" "Docker says '$(again_state "$cid")' of the held cell"
+    sleep 2
+  done
+  if dc exec -T "$2" curl --http2-prior-knowledge -sS --max-time 5 http://localhost:8080/internal/brain/v1/health </dev/null >/dev/null 2>&1; then again_fail "$1" "the held cell answers"; fi
+}
+# Holds the next start of service $1 as well, as soon as it runs.
+again_hold_next() {
+  local old="$2" cid now
+  for _ in $(seq 1 1500); do
+    cid="$(dc ps -q "$1" 2>/dev/null)" || cid=""
+    now=""; [ -z "$cid" ] || now="$(docker inspect --format '{{.State.StartedAt}}' "$cid" 2>/dev/null)" || now=""
+    if [ -n "$now" ] && [ "$now" != "$old" ]; then docker kill --signal STOP "$cid" >/dev/null; return 0; fi
+    sleep 0.2
+  done
+  return 1
+}
+again_was_stuck() {
+  local cell="$2"
+  if ! grep -q "${cell}: runs, but gave no good answer" <<<"$again_out" || ! grep -q "Stopping desktop-cell-1 and desktop-cell-2 cleanly" <<<"$again_out"; then
+    tail -n 30 <<<"$again_out" >&2; again_fail "$1" "the script did not stop the held cell"
+  fi
+}
+again_begin
+again_take_away removed
+kill_pg_at "after_one_registered" "rehearsal-again-held-1" start_again ""
+again_both_run "held cell"
+again_hold "held cell" desktop-cell-1
+again_out="$(run_wrapper "rehearsal-again-held-2" start_again "" 0 2>&1)"
+again_was_stuck "held cell" desktop-cell-1
+wait_pool_flow_seq desktop 6
+again_opened "one cell runs and doesn't answer" "$again_out"
+
+# It doesn't answer after the new start either: the pool stays closed, and the same action brings it back.
+again_begin
+AGAIN_RUNS="$(again_runs)"
+grep -q '^run ' <<<"$AGAIN_RUNS" || again_fail "held again" "no run is open"
+kill_pg_at "after_one_registered" "rehearsal-again-held-3" upgrade "$NEW_TAG"
+again_both_run "held again"
+again_hold "held again" desktop-cell-2
+again_hold_next desktop-cell-2 "$(docker inspect --format '{{.State.StartedAt}}' "$(dc ps -q desktop-cell-2)")" & hold_pid=$!
+rc=0; again_out="$(run_wrapper "rehearsal-again-held-4" upgrade "$NEW_TAG" 0 2>&1)" || rc=$?
+wait "$hold_pid" || again_fail "held again" "the cell was not started again"
+again_was_stuck "held again" desktop-cell-2
+if [ "$rc" -eq 0 ] || ! grep -q "^Pool 'desktop' remains CLOSED" <<<"$again_out" || ! grep -q "^- Next step: .*pool_upgrade_action=upgrade, pool_upgrade_pool=desktop, pool_upgrade_image_tag=${NEW_TAG}" <<<"$again_out"; then
+  tail -n 30 <<<"$again_out" >&2; again_fail "held again" "did not stop with the closed pool and the same action named (rc=${rc})"
+fi
+assert_desktop_offline "a cell did not answer after its new start"
+[ "$(again_runs)" = "$AGAIN_RUNS" ] || again_fail "held again" "the database does not have the same open runs"
+rc=0; again_out="$(run_wrapper "rehearsal-again-held-5" upgrade "$NEW_TAG" 0 2>&1)" || rc=$?
+if [ "$rc" -ne 0 ] || ! grep -q "^POOL_MOVE_DONE action=upgrade pool=desktop tag=${NEW_TAG}$" <<<"$again_out"; then
+  tail -n 30 <<<"$again_out" >&2; again_fail "held again" "the same action did not open the pool (rc=${rc})"
+fi
+again_was_stuck "held again, repeated" desktop-cell-2
+wait_pool_flow_seq desktop 6
+for c in desktop-cell-1 desktop-cell-2; do [ "$(again_state "$(dc ps -q "$c")")" = "running healthy" ] || again_fail "held again" "${c} is not healthy"; done
+[ "$(again_runs)" = "$AGAIN_RUNS" ] || again_fail "held again" "the database does not have the same open runs"
+python3 tests/cell-upgrade/driver.py check-pool-open "$GATEWAY_URL" "$KEY_DIR"
+python3 tests/cell-upgrade/driver.py answer-question "$GATEWAY_URL" "$KEY_DIR" "${WORK_DIR}/question.json"
+section_done "A8. a cell runs and doesn't answer: the script stops and starts it; if it still doesn't answer the pool stays closed, and the same action opens it with the waiting run"
+fi
+exit 0  # the refusal summary below is for the other parts
+fi
+
 if [ "$REHEARSAL_PART" = "all" ] || [ "$REHEARSAL_PART" = "part1" ]; then
 # 2b. Real-cell pre-move refusal checks (while desktop is open on OLD_TAG=27, no pin):
 #   - Refusal 1a: normal deploy (apply-pool-pins.sh) with newer engine image (29)
@@ -1489,7 +2197,7 @@ kill_pg_at "between_drop_and_create" "$OP_REST" restore "" RESTORE_MOVE_ID="$OP_
 section_done "3a. restore kill #1 between_drop_and_create (named move_id=${OP_PRE_REST}): PGID & lock gone, SaaS OK"
 
 kill_pg_at "during_load" "$OP_REST" restore "" RESTORE_MOVE_ID="$OP_PRE_REST"
-refused db_unfinished db_unfinished desktop outline "rehearsal-upg-mid-restore" upgrade "$NEW_TAG" 0
+refused db_unfinished other_action desktop outline "rehearsal-upg-mid-restore" upgrade "$NEW_TAG" 0
 section_done "3b. restore kill #2 during_load: PGID & lock gone, upgrade refused, SaaS OK"
 
 kill_pg_at "after_one_started" "$OP_REST" restore "" RESTORE_MOVE_ID="$OP_PRE_REST"
@@ -1546,12 +2254,12 @@ record_refusal "5_blocked_store" "restore_flows_stale" "closed"
 kill_pg_at "after_one_registered" "$OP_REST" restore "" RESTORE_MOVE_ID="$OP_PRE_REST"
 snapshot_pool_state desktop "${WORK_DIR}/ref-5-reop.before"
 rc=0; reopen_out="$(run_wrapper "rehearsal-reopen-refuse" reset_empty "$NEW_TAG" 0 2>&1)" || rc=$?
-if [ "$rc" -eq 0 ] || ! grep -q "reopening_locked" <<<"$reopen_out"; then
-  echo "::error::reset_empty was not refused with reopening_locked once phase=reopening was set (rc=${rc}): ${reopen_out}" >&2; exit 1
+if [ "$rc" -eq 0 ] || ! grep -qF "(other_action)" <<<"$reopen_out"; then
+  echo "::error::reset_empty was not refused with other_action once phase=reopening was set (rc=${rc}): ${reopen_out}" >&2; exit 1
 fi
 snapshot_pool_state desktop "${WORK_DIR}/ref-5-reop.after"
 assert_pool_state_unchanged "refusal-5 (reset while a restore reopens)" "${WORK_DIR}/ref-5-reop.before" "${WORK_DIR}/ref-5-reop.after"
-record_refusal "5_reopening" "reopening_locked"
+record_refusal "5_reopening" "other_action"
 dc stop -t 10 desktop-cell-2 >/dev/null
 rest_out="$(RUN_ATTEMPT=2 RESTORE_MOVE_ID="$OP_PRE_REST" run_wrapper "$OP_REST" restore "" 0 2>&1)"
 grep -q "^POOL_MOVE_DONE action=restore pool=desktop tag=${OLD_TAG}$" <<<"$rest_out" \
@@ -1593,6 +2301,12 @@ fi
 snapshot_pool_state desktop "${WORK_DIR}/ref-5-fin.after"
 assert_pool_state_unchanged "refusal-5 (restore after pool opened)" "${WORK_DIR}/ref-5-fin.before" "${WORK_DIR}/ref-5-fin.after"
 record_refusal "5_post_open" "restore_no_unfinished_move"
+# The Compose file names another image for the database than the one it runs, or one that is not on the host.
+for db_image in "$OLD_IMAGE" "postgres:not-on-this-host"; do
+  db_case="db_image"; if [ "$db_image" != "$OLD_IMAGE" ]; then db_case="db_image_missing"; fi
+  printf 'services:\n  elsa-desktop-db:\n    image: %s\n' "$db_image" > "${WORK_DIR}/db-image.yml"
+  refused "$db_case" preflight_db_image desktop full "rehearsal-${db_case}" upgrade "$NEW_TAG" 0 EXTRA_COMPOSE_FILES="${EXTRA_FILES}:${WORK_DIR}/db-image.yml"
+done
 refused low_disk preflight_disk desktop full "rehearsal-preflight-fail" upgrade "$NEW_TAG" 0 MIN_FREE_MIB=999999999
 RESTORE_MOVE_ID="$OP_PRE_REST" refused 5_after_low_disk restore_no_unfinished_move desktop full "rehearsal-rest-after-pf" restore "" 0
 section_done "3d. restore finished on real backup (${OLD_TAG}), saved runs advanced, finished & preflight-fail restores refused"

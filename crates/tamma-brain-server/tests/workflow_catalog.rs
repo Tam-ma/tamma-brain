@@ -7,7 +7,7 @@ mod common;
 use axum::http::StatusCode;
 use common::{cell::MockCell, *};
 use serde_json::{json, Value};
-use tamma_brain_core::limits::RateConfig;
+use tamma_brain_core::limits::{AnomalyConfig, RateConfig};
 use tamma_brain_protocol::{
     internal::PATH_WORKFLOW_CATALOG, CellPool, SeatTier, CAPABILITY_OPTIONAL_MAX_TURNS,
     MAX_CATALOG_RESPONSE_BYTES, MAX_CATALOG_WORKFLOWS, WORKFLOW_CATALOG_PATH,
@@ -115,6 +115,142 @@ async fn the_catalog_lists_what_the_cell_says_in_lites_shape_with_tier_full() {
             "capabilities": [CAPABILITY_OPTIONAL_MAX_TURNS, "for_each", "calls_and_fill"],
         })
     );
+}
+
+/// A cell that starts a run without its text says so, and the client reads
+/// it; the start then reaches the cell without a title, with or without the
+/// issue. On the SaaS pool a title stays required, whatever its cell says.
+#[tokio::test]
+async fn a_start_needs_no_text_where_the_catalog_says_so() {
+    let h = Harness::new();
+    let c = h.client("tenant-1", "seat-1").await;
+    let mut announced = cell_catalog();
+    announced["workflows"][0]["id"] = json!("desktop-issue-cycle");
+    desktop(&h).catalog_reply(Some((200, announced.clone())));
+    let listed = c.catalog().await;
+    assert_eq!(listed.status, StatusCode::OK, "{}", listed.body);
+    assert_eq!(listed.body.get("start_without_text"), None);
+    announced["start_without_text"] = json!(true);
+    desktop(&h).catalog_reply(Some((200, announced.clone())));
+    let listed = c.catalog().await;
+    assert_eq!(listed.status, StatusCode::OK, "{}", listed.body);
+    assert_eq!(listed.body["start_without_text"], json!(true));
+    let offered = &listed.body["workflows"][0];
+    assert_eq!(offered["available"], json!(true));
+    let id = offered["id"].clone();
+    assert_eq!(id, "desktop-issue-cycle");
+
+    let cases = [
+        (None, json!([])),
+        (Some(json!({})), json!([])),
+        (
+            Some(json!({"title": "", "summary": "", "labels": ["tamma:bug"]})),
+            json!(["tamma:bug"]),
+        ),
+    ];
+    for (n, (issue, labels)) in cases.into_iter().enumerate() {
+        let mut body = json!({"workflow_id": id, "protocol_version": "v2"});
+        if let Some(issue) = issue {
+            body["issue"] = issue;
+        }
+        let r = c.post("/v1/workflows/start", body).await;
+        assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+        let sent = desktop(&h).start_bodies();
+        assert_eq!(sent.len(), n + 1);
+        assert_eq!(
+            sent[n]["issue"],
+            json!({"title": "", "summary": "", "labels": labels})
+        );
+    }
+
+    let long = json!({"workflow_id": "desktop-issue-cycle", "issue": {"title": "x".repeat(257)}});
+    let r = c.post("/v1/workflows/start", long).await;
+    assert_eq!(r.status, StatusCode::BAD_REQUEST, "{}", r.body);
+    assert!(
+        r.body.to_string().contains("at most 256"),
+        "none at all is fine here: {}",
+        r.body
+    );
+    // A list is not an object with everything left out.
+    for body in [
+        json!(["desktop-issue-cycle"]),
+        json!({"workflow_id": "desktop-issue-cycle", "issue": []}),
+        json!({"workflow_id": "desktop-issue-cycle", "issue": ["Fix"]}),
+    ] {
+        let r = c.post("/v1/workflows/start", body).await;
+        assert_eq!(r.status, StatusCode::BAD_REQUEST, "{}", r.body);
+    }
+    assert_eq!(desktop(&h).start_bodies().len(), 3);
+
+    let s = h.client_on("tenant-2", "seat-2", CellPool::Saas).await;
+    saas(&h).catalog_reply(Some((200, announced)));
+    let listed = s.catalog().await;
+    assert_eq!(listed.status, StatusCode::OK, "{}", listed.body);
+    assert_eq!(listed.body.get("start_without_text"), None);
+    for body in [
+        json!({"workflow_id": "desktop-issue-cycle"}),
+        json!({"workflow_id": "desktop-issue-cycle", "issue": {"title": " "}}),
+    ] {
+        let r = s.post("/v1/workflows/start", body).await;
+        assert_eq!(r.status, StatusCode::BAD_REQUEST, "{}", r.body);
+    }
+    assert!(saas(&h).start_bodies().is_empty());
+}
+
+/// The answer to a start without a title is replayed on the Desktop pool
+/// only: the same request on the SaaS pool is refused as any other there.
+#[tokio::test]
+async fn a_start_without_a_title_is_replayed_on_its_own_pool_only() {
+    let h = Harness::new();
+    let c = h.client("tenant-1", "seat-1").await;
+    let none = json!({"workflow_id": "desktop-issue-cycle", "client_request_id": "start-1"});
+    // Nothing is left of this one once it is cleaned up.
+    let invisible = json!({"workflow_id": "desktop-issue-cycle", "client_request_id": "start-2",
+                           "issue": {"title": "\u{200b}"}});
+    let on_saas = c.on_surface(CellPool::Saas);
+    for (n, body) in [none, invisible].into_iter().enumerate() {
+        let first = c.post("/v1/workflows/start", body.clone()).await;
+        assert_eq!(first.status, StatusCode::OK, "{}", first.body);
+        let again = c.post("/v1/workflows/start", body.clone()).await;
+        assert_eq!(again.status, StatusCode::OK, "{}", again.body);
+        assert_eq!(again.body["run_id"], first.body["run_id"]);
+        let sent = desktop(&h).start_bodies();
+        assert_eq!(sent.len(), n + 1);
+        assert_eq!(sent[n]["issue"]["title"], "");
+
+        let r = on_saas.post("/v1/workflows/start", body).await;
+        assert_eq!(r.status, StatusCode::BAD_REQUEST, "{}", r.body);
+    }
+    assert!(saas(&h).start_bodies().is_empty());
+}
+
+/// On the SaaS pool a start refused for its title does not count toward the
+/// seat's limit on starts. On the Desktop pool the cell decides, so a start
+/// it refuses counts like any other that reaches it.
+#[tokio::test]
+async fn a_start_the_saas_pool_refuses_for_its_title_is_not_counted() {
+    let h = Harness::with(Options {
+        anomaly: AnomalyConfig {
+            max_run_starts: 2,
+            ..AnomalyConfig::default()
+        },
+        ..Options::default()
+    });
+    let s = h.client_on("tenant-2", "seat-2", CellPool::Saas).await;
+    for issue in [
+        json!({}),
+        json!({"title": " "}),
+        json!({"title": "x".repeat(257)}),
+    ] {
+        for _ in 0..3 {
+            let body = json!({"workflow_id": "desktop-issue-cycle", "issue": issue});
+            let r = s.post("/v1/workflows/start", body).await;
+            assert_eq!(r.status, StatusCode::BAD_REQUEST, "{}", r.body);
+        }
+    }
+    let titled = json!({"workflow_id": "desktop-issue-cycle", "issue": {"title": "Fix"}});
+    let r = s.post("/v1/workflows/start", titled).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
 }
 
 #[tokio::test]
@@ -262,6 +398,7 @@ async fn an_invalid_cell_catalog_answer_is_refused_whole() {
             json!({"pack_version": pack, "workflows": {"a": entry("a")}}),
         ),
         ("not an object", json!([secret])),
+        ("the fields as a list", json!([pack, [], true])),
     ];
     for (what, body) in bad {
         desktop(&h).catalog_reply(Some((200, body)));

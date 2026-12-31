@@ -498,6 +498,8 @@ def catalog_delivers_changes(d: SeatClient, workflow_id: str, label: str) -> boo
 # The gateway keeps the answer to a start this long (IDEMPOTENCY_TTL_MS in tamma-brain-server). Only until then
 # does the same start again give the same run.
 START_ANSWER_KEPT_S = 15 * 60
+# The rehearsal has to send it again within this time, so that a slow machine is never taken for a fault.
+START_REPEAT_WITHIN_S = 14 * 60
 
 
 def start_read_notes(d: SeatClient, label: str, issue: dict[str, Any], request_id: str | None = None) -> dict[str, Any]:
@@ -516,10 +518,11 @@ def start_read_notes(d: SeatClient, label: str, issue: dict[str, Any], request_i
 
 def repeated_start_fault(same_run: bool, delivers_changes: Any, age_s: float) -> str | None:
     """What is wrong with the answer to a start sent again age_s seconds after the first one, or None."""
-    if not same_run and age_s >= START_ANSWER_KEPT_S:
+    if age_s > START_REPEAT_WITHIN_S:
         return (
             f"came {age_s / 60:.1f} min after the first one, but the gateway keeps the answer to a start for "
-            f"{START_ANSWER_KEPT_S // 60} min only: the rehearsal was too slow for this check"
+            f"{START_ANSWER_KEPT_S // 60} min only: the rehearsal was too slow for this check (it allows "
+            f"{START_REPEAT_WITHIN_S // 60} min), which says nothing about the gateway or the cells"
         )
     if not same_run:
         return "returned a different run_id"
@@ -558,6 +561,7 @@ def cmd_verify_repeat(gateway_url: str, key_dir: Path, state_path: Path, name: s
     )
     assert_ok(f"[{name}] read-notes repeated start", st, body)
     age_s = time.time() - rn["started_at"]
+    print(f">>> [{name}] read-notes start sent again after {age_s / 60:.1f} min, limit {START_REPEAT_WITHIN_S // 60} min")
     fault = repeated_start_fault(body.get("run_id") == rn["run_id"], body.get("delivers_changes"), age_s)
     if fault:
         raise RuntimeError(f"[{name}] read-notes repeated start {fault}")
@@ -576,7 +580,7 @@ def cmd_verify_repeat(gateway_url: str, key_dir: Path, state_path: Path, name: s
     assert_ok(f"[{name}] repeated read-notes finish", st, body)
     if body["decision"]["kind"] != "complete":
         raise RuntimeError(f"[{name}] repeated read-notes expected complete, got {err_code(body)}")
-    print(f">>> [{name}] read-notes start sent again after {age_s / 60:.1f} min: same run, delivers_changes=True")
+    print(f">>> [{name}] read-notes start sent again: same run, delivers_changes=True")
 
 
 def cmd_seed(gateway_url: str, key_dir: Path, state_path: Path) -> None:
@@ -2089,6 +2093,53 @@ def cmd_start_waiting(gateway_url: str, key_dir: Path) -> None:
     print(">>> [start-waiting] one run waits")
 
 
+def cmd_start_question(gateway_url: str, key_dir: Path, state_path: Path) -> None:
+    """Start one run on desktop that waits for a person, and keep what is needed to answer it."""
+    d = build_clients(gateway_url, key_dir)["desktop"]
+    st, _, body = d.request(
+        "POST",
+        "/v1/workflows/start",
+        {"workflow_id": "desktop-issue-cycle", "issue": make_issue("Waits for a person", ["docs", "plan-approval"]), "protocol_version": "v2"},
+        caps=CAP_BY_RUN_ID,
+        retries=5,
+    )
+    assert_ok("[start-question] start", st, body)
+    cur = cursor_from_start(body)
+    st, _, body = d.request(
+        "POST",
+        "/v1/workflows/next-step",
+        {"run_token": cur["run_token"], "step_seq": cur["step_seq"], "stage_id": cur["stage_id"], "receipt": make_receipt(["plan"])},
+        caps=CAP_BY_RUN_ID,
+        retries=5,
+    )
+    assert_ok("[start-question] first step", st, body)
+    if body["decision"]["kind"] != "await_human":
+        raise RuntimeError(f"[start-question] expected await_human, got {err_code(body)}")
+    waits = {"run_token": body["run_token"], "wait_id": body["decision"]["body"]["wait_id"]}
+    state_path.write_text(json.dumps(waits), encoding="utf-8")
+    os.chmod(state_path, 0o600)
+    print(">>> [start-question] one run waits for a person")
+
+
+def cmd_answer_question(gateway_url: str, key_dir: Path, state_path: Path) -> None:
+    """Answer the run of start-question and take it to its end."""
+    d = build_clients(gateway_url, key_dir)["desktop"]
+    waits = json.loads(state_path.read_text(encoding="utf-8"))
+    st, _, body = d.request(
+        "POST",
+        "/v1/workflows/respond",
+        {**waits, "choice": "approve", "answered_by": "user"},
+        caps=CAP_BY_RUN_ID,
+        retries=5,
+    )
+    assert_ok("[answer-question] respond", st, body)
+    if body["decision"]["kind"] != "execute":
+        raise RuntimeError(f"[answer-question] expected execute, got {err_code(body)}")
+    step = body["decision"]["body"]
+    stages = drive_cycle_to_complete(d, body["run_token"], step["step_seq"], step["stage_id"], "[answer-question]")
+    print(f">>> [answer-question] answered and finished: approve -> {' -> '.join(stages)}")
+
+
 def cmd_verify_empty(gateway_url: str, key_dir: Path, state_path: Path) -> None:
     state = json.loads(state_path.read_text(encoding="utf-8"))
     d = build_clients(gateway_url, key_dir)["desktop"]
@@ -2388,7 +2439,7 @@ def cmd_verify_run_expired(gateway_url: str, key_dir: Path, runs_path: Path, run
 
 def main() -> None:
     if len(sys.argv) < 3:
-        raise SystemExit("usage: driver.py <gen-keys|seed|seed-timer|seed-engine28|verify-before-move|verify-timer|verify-finished-cell|verify-run-expired|verify-engine28-after-restore|verify-engine28-on-old-cell|cancel-wide|start-repeat|verify-repeat|check-saas|check-closed-pool|check-pool-offline|check-pool-open|check-hold-succeeds|verify-reopened|register-devices|start-waiting|verify-empty|verify-post-empty-survived> ...")
+        raise SystemExit("usage: driver.py <gen-keys|seed|seed-timer|seed-engine28|verify-before-move|verify-timer|verify-finished-cell|verify-run-expired|verify-engine28-after-restore|verify-engine28-on-old-cell|cancel-wide|start-repeat|verify-repeat|check-saas|check-closed-pool|check-pool-offline|check-pool-open|check-hold-succeeds|verify-reopened|register-devices|start-waiting|start-question|answer-question|verify-empty|verify-post-empty-survived> ...")
     cmd = sys.argv[1]
     if cmd == "gen-keys":
         cmd_gen_keys(Path(sys.argv[2]))
@@ -2438,6 +2489,10 @@ def main() -> None:
         cmd_register_devices(sys.argv[2], Path(sys.argv[3]))
     elif cmd == "start-waiting":
         cmd_start_waiting(sys.argv[2], Path(sys.argv[3]))
+    elif cmd == "start-question":
+        cmd_start_question(sys.argv[2], Path(sys.argv[3]), Path(sys.argv[4]))
+    elif cmd == "answer-question":
+        cmd_answer_question(sys.argv[2], Path(sys.argv[3]), Path(sys.argv[4]))
     elif cmd == "verify-empty":
         cmd_verify_empty(sys.argv[2], Path(sys.argv[3]), Path(sys.argv[4]))
     elif cmd == "verify-post-empty-survived":
