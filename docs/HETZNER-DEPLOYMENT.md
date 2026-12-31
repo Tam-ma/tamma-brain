@@ -398,9 +398,9 @@ First look at what can wait:
 
 | State | What still works | Can it wait? |
 |---|---|---|
-| Before closing | everything | Yes, as long as you like. Leave the pool alone. |
-| Closed, no new cell started, also when old cells still run | the other pool | Nothing is lost by waiting, but this pool gives no service. `start_again` opens it on its old image. |
-| Database work not finished, or a new cell started | the other pool | Nothing is lost by waiting: the checked backup is there. `restore` opens the pool with it. After a `reset_empty` whose database work is finished (`PHASE=db_done`) there is no way by hand: wait for GitHub. |
+| Before closing: both cells are open | everything | Yes, as long as you like. Leave the pool alone. |
+| One or both cells offline, nothing changed yet, also when old cells still run | the other pool, and an old cell that is still open | Nothing is lost by waiting, but this pool gives no service, or only half. `start_again` opens it on its old image. |
+| The move file says that database work or the start of new cells has begun (it says so just before) | the other pool | Nothing is lost by waiting: the checked backup is there. `restore` opens the pool with it. After a `reset_empty` whose database work is finished (`PHASE=db_done`) there is no way by hand: wait for GitHub. |
 | Reopening had begun | the pool, if one of its cells is active | Yes. There is no way back to the old cells, because the new ones may have taken runs that the backup does not have. Wait for GitHub, then start the same action with the same tag. |
 
 Rules for all steps:
@@ -423,7 +423,7 @@ POOL='<pool>'   # desktop or saas
 S=/opt/tamma-brain/upgrade-state
 H=TAMMA_BRAIN_ADMIN_TOKEN_SHA256
 umask 077
-DC=(docker compose -f docker-compose.cells.yml --profile shared-stores)
+DC=(env -i PATH="$PATH" HOME="$HOME" docker compose -f docker-compose.cells.yml --profile shared-stores)   # only .env counts, no variable of this window
 # What the steps on the server use. Nothing of it runs yet.
 none_kept() {   # only reads: no earlier try has left its emergency token in place
   if [ -e "$S/admin-hash.before" ]; then echo "STOP: the gateway may still accept an emergency token, nothing was changed; do step 6 now, then begin again at step 1"; return 1; fi
@@ -435,7 +435,7 @@ alone() {   # this is the server, nothing else runs, and this window takes the l
   if ! flock -n 9; then exec 9>&-; echo "STOP: a deploy, a backup or a part of the move still runs; wait and paste this step again"; return 1; fi
 }
 look() (   # only reads: what the move file says now, and which action belongs to that
-  M="$S/move-$POOL.env" DB_VOLUME=
+  M="$S/move-$POOL.env" DB_VOLUME= FLOW_CHANNEL= FLOW_SEQ=
   if [ ! -f "$M" ]; then echo "STOP: there is no unfinished move of $POOL; close the window"; exit 1; fi
   if grep -Evq "^[A-Z0-9_]+=(''|([A-Za-z0-9_./:@=+,%~-]|\\\\.)+)$" "$M" || [ "$(grep -Ec '^(MOVE_ID|MOVE_ACTION|OLD_IMAGE|OLD_IMAGE_ID|PHASE|DB_STATE|CELLS_STARTED|BACKUP_FILE)=' "$M")" != 8 ]; then
     echo "STOP: the move file can't be read; leave it as it is, close the window and tell the coordinator"; exit 1
@@ -448,20 +448,24 @@ look() (   # only reads: what the move file says now, and which action belongs t
     *) echo "STOP: this is not a state these steps are for; close the window, wait for GitHub and tell the coordinator"; exit 1 ;;
   esac
   if [[ ! "$DB_VOLUME" =~ ^[A-Za-z0-9][A-Za-z0-9_.-]*/[0-9]+$ ]]; then echo "STOP: the move file does not say which volume the database is on; close the window and tell the coordinator"; exit 1; fi
+  if [ -z "$FLOW_CHANNEL" ] || [[ ! "$FLOW_SEQ" =~ ^[0-9]+$ ]]; then echo "STOP: the move file does not say which flow list the cells had; close the window and tell the coordinator"; exit 1; fi
   if [ "$DO" = restore ] && [ ! -f "$BACKUP_FILE" ]; then echo "STOP: the move file names no backup that is there; close the window and tell the coordinator"; exit 1; fi
   echo "OK: $POOL $DO $MOVE_ID"
 )
-one_hash() { [ "$(grep -c '' "$1")" = 1 ] && grep -Eqx "$H=[0-9A-Fa-f]{64}" "$1"; }   # only reads: the file is one whole line with a check sum
+whole() { [ "$(grep -c '' "$1")" = 2 ] && grep -Eqx "$H=[0-9A-Fa-f]{64}" "$1" && grep -Eqx "emergency=[0-9a-f]{64}" "$1"; }   # only reads: the file has the usual line and the emergency check sum
 put_hash() {   # writes this check sum into .env and keeps all other lines
   { grep -v "^$H=" .env; printf '%s=%s\n' "$H" "$1"; } > .env.by-hand && [ "$(grep -vc "^$H=" .env)" = "$(grep -vc "^$H=" .env.by-hand)" ] && mv .env.by-hand .env
 }
-restart_gateway() {   # with the settings of .env, on the image that is there
-  "${DC[@]}" up --pull never -d --no-deps --wait --wait-timeout 60 gateway </dev/null || return 1
+gateway_runs() {   # only reads: the gateway runs with this check sum, and is ready
+  docker inspect --format '{{range .Config.Env}}{{println .}}{{end}}' "$("${DC[@]}" ps -q gateway)" | grep -Fx "$H=$1" >/dev/null || return 1
   for i in {1..30}; do
     if curl -fsS --max-time 2 http://127.0.0.1:8080/readyz 2>/dev/null | grep -q '"status":"ready"'; then return 0; fi
     sleep 2
   done
   return 1
+}
+restart_gateway() {   # with the settings of .env, on the image that is there; then it has to run with this check sum
+  "${DC[@]}" up --pull never -d --no-deps --wait --wait-timeout 60 gateway </dev/null && gateway_runs "$1"
 }
 if ! alone; then :
 elif ! none_kept; then :
@@ -477,7 +481,7 @@ if ! type look >/dev/null 2>&1; then echo "STOP: this window has not done step 1
 elif none_kept; then look; fi
 ```
 
-- `OK` names the pool, the action to begin with, and the move. You need this line in step 3. If the pool still works, it was never closed or is open again: leave it alone and close the window.
+- `OK` names the pool, the action to begin with, and the move. You need this line in step 3. If both cells of the pool are open, it was never closed or is open again: leave it alone and close the window. Step 5 looks at that, too.
 - `there is only the way forward`: see the last row of the table above. Close the window.
 - Any other `STOP`: close the window, leave everything as it is, and tell the coordinator.
 
@@ -497,12 +501,15 @@ ADMIN_TOKEN="$(openssl rand -hex 32)"
 SUM="$(printf %s "$ADMIN_TOKEN" | openssl dgst -sha256 | sed 's/.* //')"
 api() { printf 'header = "Authorization: Bearer %s"\n' "$ADMIN_TOKEN" | curl -sS --max-time 15 -K - "$@"; }
 code() { api -o /dev/null -w '%{http_code}' "$A"; }
+server() { ssh -p "$PORT" -i "$KEY" -o BatchMode=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile="$HOSTS" -o ConnectTimeout=15 "$SERVER" "$@" </dev/null; }
+place() { pwd; git rev-parse HEAD; git status --porcelain -uno -- deploy scripts; }   # two lines, and one more for each file that was changed
 cells() { api -f "$A" | python3 -c 'import json,sys; print(" ".join(sorted(c["cell_id"] + "=" + c["status"] for c in json.load(sys.stdin)["cells"])))' 2>/dev/null; }
 if type alone >/dev/null 2>&1; then echo "STOP: this is the window of the server; paste this step into the one of your computer"
 elif [ -z "$DO" ]; then echo "STOP: that is not the OK line of step 2; fill it in and paste this step again"
 elif ! bash -c '[ "${BASH_VERSINFO[0]}" -ge 4 ]' || [ ! -f deploy/hetzner/invoke-pool-move.sh ]; then echo "STOP: this needs bash 4 or newer, and the folder of the checkout; change to them and paste this step again"
 elif ! grep -q STOP_GIVEN deploy/hetzner/upgrade-cell-pool.sh; then echo "STOP: this checkout is older than the move; take the commit of its last attempt and paste this step again"
-elif [ ! -f "$KEY" ] || [ ! -f "$HOSTS" ] || ! ssh -p "$PORT" -i "$KEY" -o BatchMode=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile="$HOSTS" -o ConnectTimeout=15 "$SERVER" true </dev/null; then
+elif PLACE="$(place)"; [ "$(grep -c '' <<<"$PLACE")" != 2 ]; then echo "STOP: this is no git checkout, or deploy or scripts have local changes; put that right and paste this step again"
+elif [ ! -f "$KEY" ] || [ ! -f "$HOSTS" ] || ! server true; then
   echo "STOP: could not log in on the server with this key and this known-hosts file; put that right and paste this step again"
 elif [ "$(code)" != 401 ]; then echo "STOP: the gateway does not answer at this address as it should; put that right and paste this step again"
 elif [ "${#ADMIN_TOKEN}" != 64 ] || [ "${#SUM}" != 64 ]; then echo "STOP: could not make a token; paste this step again"
@@ -521,10 +528,10 @@ elif ! grep -q '^TAMMA_BRAIN_REDIS_URL=redis' .env; then echo "STOP: without Red
 elif GW="$("${DC[@]}" ps -q gateway)"; [ -z "$GW" ] || [ "$(docker inspect --format '{{.Image}}' "$GW")" != "$(docker image inspect --format '{{.Id}}' "$(sed -n 's/^TAMMA_BRAIN_IMAGE=//p' .env)")" ]; then
   echo "STOP: the gateway does not run, or .env names another image than it runs on; nothing was changed, close the window and tell the coordinator"
 # Keeps the old line aside: first under another name, so that the kept file is always whole.
-elif grep "^$H=" .env > "$S/admin-hash.new"; ! one_hash "$S/admin-hash.new" || ! mv "$S/admin-hash.new" "$S/admin-hash.before"; then
+elif { grep "^$H=" .env; echo "emergency=$NEW_SUM"; } > "$S/admin-hash.new"; ! whole "$S/admin-hash.new" || ! mv "$S/admin-hash.new" "$S/admin-hash.before"; then
   rm -f "$S/admin-hash.new"; echo "STOP: .env does not have one whole line $H; nothing was changed, close the window and tell the coordinator"
 # Writes the new line into .env, starts the gateway again, and frees the lock.
-elif put_hash "$NEW_SUM" && restart_gateway; then exec 9>&-; echo "OK: the gateway is ready, and the lock is free"
+elif put_hash "$NEW_SUM" && restart_gateway "$NEW_SUM"; then exec 9>&-; echo "OK: the gateway is ready, and the lock is free"
 else echo "STOP: the gateway did not start again; do step 6 now"; fi
 ```
 
@@ -535,14 +542,18 @@ else echo "STOP: the gateway did not start again; do step 6 now"; fi
 UNCLEAN=0   # 1 only after (unclean_stop), see below
 C=
 if [ -n "${DO:-}" ] && [ -n "${ADMIN_TOKEN:-}" ]; then C="$(cells)"; echo "$C"; fi
-if [ -z "${DO:-}" ] || [ -z "${ADMIN_TOKEN:-}" ] || [ ! -f deploy/hetzner/invoke-pool-move.sh ]; then echo "STOP: this window has not done step 3, or is in another folder; nothing was changed. Do step 3 here first"
+if [ -z "${DO:-}" ] || [ -z "${ADMIN_TOKEN:-}" ]; then echo "STOP: this window has not done step 3; nothing was changed. Do step 3 here first"
+elif [ "$(place)" != "$PLACE" ]; then echo "STOP: this is not the folder of step 3 with the same commit and files; nothing was changed. Go back to them and paste this step again"
 elif [[ " $C " != *" $POOL-cell-1="*" $POOL-cell-2="* ]]; then echo "STOP: the gateway did not show the cells of $POOL to the emergency token; nothing was changed. Do step 4 if it is not done, else paste this step again; if it says so again, do step 6"
 elif [[ " $C " == *" $POOL-cell-1=active $POOL-cell-2=active "* ]]; then echo "STOP: the pool is open, nothing was changed; do steps 6 and 7"
 elif [ "$DO" = restore ] && [[ " $C " != *" $POOL-cell-1=offline $POOL-cell-2=offline "* ]]; then echo "STOP: a cell is open and may have taken runs that restore would lose; nothing was changed. Do steps 6 and 7, and tell the coordinator"
-elif ! KEYS="${KEYS:-$(mktemp -d)}" || ! ln -sf "$KEY" "$KEYS/id" || ! ln -sf "$HOSTS" "$KEYS/known_hosts"; then echo "STOP: could not make a folder for the names of the two files; nothing was changed. Paste this step again"
-# Starts the action on the server.
-elif ADMIN_TOKEN="$ADMIN_TOKEN" RUN_ATTEMPT=1 RESTORE_MOVE_ID="$(if [ "$DO" = restore ]; then echo "$ID"; fi)" \
-  bash deploy/hetzner/invoke-pool-move.sh "by-hand-$(date +%s)" "$DO" "$POOL" '' "$UNCLEAN" "$SERVER" "$PORT" "$KEYS" </dev/null; then echo "OK: the pool is open on its old cells"
+elif ! server "grep -Fqx 'MOVE_ID=$ID' '/opt/tamma-brain/upgrade-state/move-$POOL.env'"; then echo "STOP: $POOL does not have the unfinished move $ID, or the server could not be asked; nothing was changed. Do step 6 and begin again at step 1"
+# Names the two files in a folder of its own, as the script expects them, and starts the action on the server.
+elif (
+  KEYS="$(mktemp -d)" && trap 'rm -rf "$KEYS"' EXIT && ln -s "$KEY" "$KEYS/id" && ln -s "$HOSTS" "$KEYS/known_hosts" || exit 1
+  ADMIN_TOKEN="$ADMIN_TOKEN" RUN_ATTEMPT=1 RESTORE_MOVE_ID="$(if [ "$DO" = restore ]; then echo "$ID"; fi)" \
+    bash deploy/hetzner/invoke-pool-move.sh "by-hand-$(date +%s)" "$DO" "$POOL" '' "$UNCLEAN" "$SERVER" "$PORT" "$KEYS" </dev/null
+); then echo "OK: the pool is open on its old cells"
 else echo "STOP: the pool may still be closed; read the lines above and the text after this step. In doubt do steps 6 and 7, and tell the coordinator"; fi
 ```
 
@@ -555,25 +566,27 @@ After a `STOP` the script's own lines say what it found. Where they tell you to 
 - The lock is held: wait and paste step 5 again. After a lost connection the script may still run; steps 1 and 6 say so.
 - "do nothing by hand and tell the coordinator": do steps 6 and 7, and nothing else.
 
-**Put the usual admin token back.** This writes the kept line into `.env` and starts the gateway again.
+**Put the usual admin token back.** This writes the kept line into `.env` and starts the gateway again. If a deploy has written a newer line in the meantime, that one stays.
 
 ```sh
 # step 6, on the server
 if ! type alone >/dev/null 2>&1; then echo "STOP: this window has not done step 1; do step 1 first"
 elif ! alone; then :
 elif [ ! -e "$S/admin-hash.before" ]; then echo "STOP: no line is kept, so there is nothing to put back and nothing was changed; close the window"
-elif ! one_hash "$S/admin-hash.before"; then echo "STOP: the kept line is not whole, nothing was changed; leave the window open, tell the coordinator and wait. A normal deploy writes the usual line, too"
-# Writes the old line into .env, starts the gateway again, and removes the kept line.
-elif put_hash "$(sed 's/^[^=]*=//' "$S/admin-hash.before")" && restart_gateway && rm "$S/admin-hash.before"; then echo "OK: the gateway accepts the usual token again"
+elif ! whole "$S/admin-hash.before"; then echo "STOP: the kept line is not whole, nothing was changed; leave the window open, tell the coordinator and wait. A normal deploy writes the usual line, too"
+elif NOW="$(sed -n "s/^$H=//p" .env)"; OLD="$(sed -n "s/^$H=//p" "$S/admin-hash.before")"; [[ ! "$NOW" =~ ^[0-9A-Fa-f]{64}$ ]]; then echo "STOP: .env does not have one whole line $H, nothing was changed; leave the window open, tell the coordinator and wait"
+# Writes the old line into .env if the emergency one is there. Then starts the gateway again if it runs with another one, and removes the kept line.
+elif { ! grep -qx "emergency=$NOW" "$S/admin-hash.before" || { put_hash "$OLD" && NOW="$OLD"; }; } && { gateway_runs "$NOW" || restart_gateway "$NOW"; } && rm "$S/admin-hash.before"; then
+  if [ "$NOW" = "$OLD" ]; then echo "OK: the gateway accepts the usual token again"; else echo "OK: a deploy has written a newer usual token; it stays, and the gateway accepts it"; fi
 else echo "STOP: the old line is not back; paste this step again. If it says so again, leave the window open and tell the coordinator"; fi
 ```
 
-**The emergency token must be refused now.**
+**The emergency token must be refused now.** This asks the gateway for its cells with that token. The answer has to be 401.
 
 ```sh
 # step 7, on your computer
 if [ -z "${ADMIN_TOKEN:-}" ]; then echo "STOP: this window has no emergency token; the OK of step 6 is enough, close the window"
-elif CODE="$(code)"; [ "$CODE" = 401 ]; then unset ADMIN_TOKEN; rm -rf "${KEYS:-}"; echo "OK: the emergency token is worthless"
+elif CODE="$(code)"; [ "$CODE" = 401 ]; then unset ADMIN_TOKEN; echo "OK: the emergency token is worthless"
 else echo "STOP: got $CODE instead of 401; do step 6 again, then this one"; fi
 ```
 

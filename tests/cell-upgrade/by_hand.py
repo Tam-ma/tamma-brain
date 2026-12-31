@@ -9,6 +9,7 @@ last one must say STOP, and TEXT.
   --set NAME=VALUE       what a person fills in for <NAME>. <what step 2 said> and <check sum> come from steps 2 and 3.
   --also-before WINDOW:N=COMMAND   (tests only) something that happens in between: runs in that window before step N
   --first-may-stop       the first step may say STOP (tests only): the person goes on with what it names
+  --shows TEXT           the last step's output has this text, too
   --replace OLD=NEW      what is different here from a server (its folders, the address, the Compose files)
   --computer-dir DIR     where the computer's window begins
   --token-file FILE      gets the token that step 3 made (tests only), so that the caller can look for it
@@ -80,6 +81,7 @@ def main() -> None:
     p.add_argument("--computer-dir")
     p.add_argument("--token-file")
     p.add_argument("--stops-at")
+    p.add_argument("--shows")
     p.add_argument("--list", action="store_true")
     p.add_argument("steps", nargs="*")
     a = p.parse_args()
@@ -125,6 +127,8 @@ def main() -> None:
                 sys.exit(f"step {number} should have said STOP and '{a.stops_at}':\n{out}")
             if not want_stop and not (i == 0 and a.first_may_stop) and not last.startswith("OK: "):
                 sys.exit(f"step {number} did not say OK:\n{out}")
+            if a.shows is not None and i == len(a.steps) - 1 and a.shows not in out:
+                sys.exit(f"step {number} does not show '{a.shows}':\n{out}")
             if number == "2":
                 values["what step 2 said"] = last
             if found := re.search(r"check sum is ([0-9a-f]{64})$", last):

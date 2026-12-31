@@ -1584,6 +1584,7 @@ python3 tests/cell-upgrade/driver.py start-waiting "$GATEWAY_URL" "$KEY_DIR"
 checkout="${WORK_DIR}/checkout"
 mkdir -p "$checkout"; cp -R deploy "$checkout/"
 cp "${MOVE_SCRIPTS_DIR}/paused-runs.sh" "$checkout/deploy/hetzner/"  # it knows the engines of the images built here
+( cd "$checkout"; git init -q .; git add -A; git -c user.name=rehearsal -c user.email=rehearsal@example.invalid -c commit.gpgsign=false commit -q -m rehearsal )
 token_file="$(mktemp)"; before="${WORK_DIR}/by-hand.before"; now="${WORK_DIR}/by-hand.now"
 
 by_hand() {
@@ -1656,12 +1657,9 @@ section_done "H1. the move file says reopening: the steps stop at the first look
 by_hand_steps=(server:1 server:2 computer:3 server:4 computer:5 server:6 computer:7)
 #    The action that this state does not allow: the script refuses it, the usual token comes back, and that is all.
 by_hand_refused() {
-  local said="$1" code="$2" rc=0 out
+  local said="$1" code="$2"
   snapshot_pool_state desktop "${WORK_DIR}/refused.before"; LC_ALL=C sort "${WORK_DIR}/.env" > "${WORK_DIR}/refused.env"
-  by_hand --set "what step 2 said=OK: desktop ${said}" --stops-at "the pool may still be closed" "${by_hand_steps[@]:0:5}"
-  # Why it refuses is asked once more, without the guide.
-  out="$(RESTORE_MOVE_ID="$(sed -n 's/^restore //p' <<<"$said")" run_wrapper "rehearsal-by-hand-refused" "${said%% *}" "" 0 ADMIN_TOKEN="$(cat "$token_file")" 2>&1)" || rc=$?
-  if [ "$rc" -eq 0 ] || ! grep -qF "(${code})" <<<"$out"; then echo "::error::${said}: rc=${rc}, want (${code})" >&2; exit 1; fi
+  by_hand --set "what step 2 said=OK: desktop ${said}" --stops-at "the pool may still be closed" --shows "(${code})" "${by_hand_steps[@]:0:5}"
   by_hand --first-may-stop server:1 server:6
   snapshot_pool_state desktop "${WORK_DIR}/refused.after"
   diff -u <(grep -v '^\.env ' "${WORK_DIR}/refused.before") <(grep -v '^\.env ' "${WORK_DIR}/refused.after") >&2 || { echo "::error::a refused ${said%% *} has changed something" >&2; exit 1; }
@@ -1670,6 +1668,9 @@ by_hand_refused() {
   echo ">>> [by hand] ${said%% *} refused: ${code}, nothing changed"
 }
 by_hand_refused "restore rehearsal-by-hand-closed" restore_no_backup
+#    Step 7 looks at the real gateway: it says STOP as long as that takes the emergency token.
+by_hand --stops-at "got 200 instead of 401" "${by_hand_steps[@]:0:4}" computer:7
+by_hand --first-may-stop server:1 server:6
 #    With the database's container gone: it comes back on its own volume, before the cells.
 hand_volume="$(docker inspect --format '{{range .Mounts}}{{.Name}}{{end}}' "$(dc ps -q elsa-desktop-db)")"
 if [ -z "$hand_volume" ] || ! grep -q "^DB_VOLUME=${hand_volume}/[0-9]*\$" "$move_file"; then echo "::error::the move file does not name the volume of the database" >&2; exit 1; fi

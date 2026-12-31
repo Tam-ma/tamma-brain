@@ -18,13 +18,13 @@ cat > "$t/bin/docker" <<'STUB'
 #!/usr/bin/env python3
 import hashlib, json, os, re, sys
 from pathlib import Path
-box = Path(os.environ["BOX"]); args = sys.argv[1:]; me = Path(sys.argv[0]).name
+box = Path(os.environ["HOME"]); args = sys.argv[1:]; me = Path(sys.argv[0]).name
 world = json.loads((box / "world.json").read_text())
 def save(): (box / "world.json").write_text(json.dumps(world))
 def env(key):
     found = re.findall(rf"^{key}=(.*)$", (box / "deploy/.env").read_text(), flags=re.M)
     assert len(found) == 1, f"{key} is there {len(found)} times"
-    return found[0]
+    return os.environ.get(key, found[0])  # as in Compose: a variable of the window counts more than .env
 with open(box / "calls", "a") as f: f.write(me + " " + " ".join(args) + "\n")
 if me == "curl":
     url = [x for x in args if x.startswith("http")][0]
@@ -41,10 +41,14 @@ if "up" in args:  # else it would read the lines that the person pastes next
     assert os.fstat(0).st_rdev == os.stat("/dev/null").st_rdev, "reads from the window"
     assert args[-1] == "gateway" and "--no-deps" in args and "never" in args, "only the gateway, on the image that is there"
     if world["gateway_fails"]: world["gateway_fails"] -= 1; save(); sys.exit(1)
-    world["gateway_hash"] = env("TAMMA_BRAIN_ADMIN_TOKEN_SHA256"); world["gateway_starts"] += 1; save()
+    world["gateway_starts"] += 1
+    if not world["gateway_stays"]: world["gateway_hash"] = env("TAMMA_BRAIN_ADMIN_TOKEN_SHA256")
+    if env("TAMMA_BRAIN_REDIS_URL") != "redis://redis": world["gateway"] = {k: "active" for k in world["gateway"]}  # it knows of no closed pool
+    save()
 elif args[0] == "compose" and "ps" in args: print("gateway")
 elif args[:2] == ["image", "inspect"]: print(world["images"][args[-1]])
-elif args[0] == "inspect" and args[-1] == "gateway": print(world["gateway_image"])
+elif args[0] == "inspect" and args[-1] == "gateway":
+    print("TAMMA_BRAIN_ADMIN_TOKEN_SHA256=" + world["gateway_hash"] if ".Config.Env" in args[2] else world["gateway_image"])
 else: sys.exit("not a command of these steps: " + " ".join(args))
 STUB
 cp "$t/bin/docker" "$t/bin/curl"
@@ -75,10 +79,10 @@ chmod +x "$t/bin/"*
 export PATH="$t/bin:$PATH"
 
 old_id="sha256:$(printf 'a%.0s' {1..64})"; new_id="sha256:$(printf 'b%.0s' {1..64})"
-old_hash="$(printf 'c%.0s' {1..64})"
+old_hash="$(printf 'c%.0s' {1..64})"; third="$(printf 'd%.0s' {1..64})"
 # A pool that was closed by a move and left there. Arguments: lines of the move file that are different.
 new_box() {
-  export BOX="$d/box"
+  export BOX="$d/box" HOME="$d/box"  # HOME: what Docker's stand-in still knows if a step takes all other variables away
   export REMOTE_DEPLOY_DIR="$BOX/deploy" TAMMA_DEPLOY_DIR="$BOX/deploy" TAMMA_STATE_DIR="$BOX/state"
   rm -rf "$BOX"; mkdir -p "$BOX/deploy" "$BOX/state" "$BOX/checkout/deploy/hetzner"
   printf '%s\n' "TAMMA_BRAIN_IMAGE=brain:1" "TAMMA_BRAIN_ADMIN_TOKEN_SHA256=$old_hash" "TAMMA_BRAIN_REDIS_URL=redis://redis" "OTHER=a b=c" > "$BOX/deploy/.env"
@@ -91,7 +95,7 @@ new_box() {
   local line
   for line in "$@"; do move_line "$line"; done
   cat > "$BOX/world.json" <<JSON
-{"gateway_hash": "$old_hash", "gateway_image": "$old_id", "gateway_starts": 0, "gateway_fails": 0, "no_list": 0, "images": {"brain:1": "$old_id"},
+{"gateway_hash": "$old_hash", "gateway_image": "$old_id", "gateway_starts": 0, "gateway_fails": 0, "gateway_stays": 0, "no_list": 0, "images": {"brain:1": "$old_id"},
  "gateway": {"desktop-cell-1": "offline", "desktop-cell-2": "offline", "saas-cell-1": "active", "saas-cell-2": "active"}}
 JSON
   cp deploy/hetzner/{invoke-pool-move,run-pool-move-remote,paused-runs,stuck-runs,unexpected-runs}.sh "$BOX/checkout/deploy/hetzner/"
@@ -104,8 +108,11 @@ no() { echo "Move failed ($1): $2" >&2; exit 1; }
 echo "$1 ${!#} id=$RESTORE_MOVE_ID attempt=$RUN_ATTEMPT unclean=$ACCEPT_UNCLEAN_STOP tag=$TARGET_IMAGE pull=$PULL_TARGET" >> "$BOX/moves"
 exec 9>>"$STATE_DIR/deploy.lock"; flock -n 9 || no deploy_lock "a deploy, a backup or a move holds the lock"
 [ "$(printf %s "$token" | openssl dgst -sha256 | sed 's/.* //')" = "$(sed -n 's/^TAMMA_BRAIN_ADMIN_TOKEN_SHA256=//p' .env)" ] || no admin_token "the token is not the one of .env"
-[ -f "$file" ] || no no_unfinished_move "nothing to end"
-. "$file"
+if [ -f "$file" ]; then . "$file"
+elif [ "$1" = restore ]; then no restore_no_unfinished_move "nothing to go back from"
+# Without an unfinished move, start_again starts a pool whose last move has a record.
+elif [ ! -f "$STATE_DIR/done-${!#}.env" ]; then no start_again_no_record "no record"
+else PHASE='' DB_STATE='' CELLS_STARTED=no; fi
 case "$1/$PHASE/$DB_STATE/$CELLS_STARTED" in
   start_again///no) ;;
   start_again/*) no other_action "this move may have changed the database already" ;;
@@ -114,11 +121,13 @@ case "$1/$PHASE/$DB_STATE/$CELLS_STARTED" in
 esac
 if [ -e "$BOX/unclean" ] && [ "$ACCEPT_UNCLEAN_STOP" != 1 ]; then no unclean_stop "a cell did not stop cleanly"; fi
 python3 -c 'import json,sys; p,pool=sys.argv[1:]; w=json.load(open(p)); w["gateway"].update({pool+"-cell-1":"active",pool+"-cell-2":"active"}); json.dump(w,open(p,"w"))' "$BOX/world.json" "${!#}"
-rm "$file"
+rm -f "$file"
 echo "POOL_MOVE_DONE action=$1 pool=${!#} tag=old"
 STUB
   echo key > "$BOX/key"; echo hosts > "$BOX/hosts"
+  commit first
 }
+commit() { ( cd "$BOX/checkout"; git init -q .; git add -A; git -c user.name=test -c user.email=test@example.invalid -c commit.gpgsign=false commit -q --allow-empty -m "$1" ); }
 move_line() { { grep -v "^${1%%=*}=" "$BOX/state/move-desktop.env"; echo "$1"; } > "$BOX/m"; mv "$BOX/m" "$BOX/state/move-desktop.env"; }
 set_world() { python3 -c 'import json,sys; p=sys.argv[1]; w=json.load(open(p)); exec(sys.argv[2]); json.dump(w,open(p,"w"))' "$BOX/world.json" "$1"; }
 steps() {
@@ -136,8 +145,11 @@ stops() {
   if ! cmp -s "$BOX/before" "$BOX/after"; then fail "$1: something was changed"; diff "$BOX/before" "$BOX/after" || true; fi
 }
 usual_token() { # and the emergency token is nowhere
+  local key_dir
   if grep -rqF -f "$BOX/token" --exclude=token "$BOX"; then fail "$1: the token is in a file or a command line"; fi
   if ! grep -qx "TAMMA_BRAIN_ADMIN_TOKEN_SHA256=$old_hash" "$BOX/deploy/.env" || [ -e "$BOX/state/admin-hash.before" ]; then fail "$1: the old hash is not back"; fi
+  key_dir="$(sed -n 's/^ssh .*-i \(.*\)\/id .*mkdir -p.*/\1/p' "$BOX/calls" | tail -n 1)"
+  if [ -n "$key_dir" ] && [ -e "$key_dir" ]; then fail "$1: the folder for the key's name is still there"; fi
   want "$1: the gateway takes the old hash" grep -q "\"gateway_hash\": \"$old_hash\"" "$BOX/world.json"
   grep -qx "OTHER=a b=c" "$BOX/deploy/.env" || fail "$1: another line of .env is gone"
 }
@@ -166,7 +178,7 @@ restore MOVE_ACTION=restore PHASE=db_done CELLS_STARTED=yes
 CASES
 new_box; set_world "w['gateway']['desktop-cell-2']='active'"; want "start_again with one open cell" steps "${all[@]}"; pool_open "one open cell"
 new_box CELLS_STARTED=yes; : > "$BOX/unclean"
-want "a cell did not stop cleanly: stops" steps --stops-at "may still be closed" "${all[@]:0:5}"
+want "a cell did not stop cleanly: stops" steps --shows "(unclean_stop)" --stops-at "may still be closed" "${all[@]:0:5}"
 want "a cell did not stop cleanly: accepted" steps --first-may-stop --replace "0   # 1 only after=1   # 1 only after" server:1 server:6 "${all[@]}"
 usual_token "unclean"; pool_open "unclean"
 asked_for "unclean" "$(for w in 0 1; do echo "restore desktop id=move-1 attempt=1 unclean=$w tag= pull=1"; done)"
@@ -201,6 +213,9 @@ can't be read|NEW_IMAGE=$(touch
 no backup|CELLS_STARTED=yes BACKUP_FILE=''
 which volume|DB_VOLUME=''
 which volume|CELLS_STARTED=yes DB_VOLUME=vol-desktop
+flow list|FLOW_SEQ=''
+flow list|FLOW_CHANNEL=''
+flow list|CELLS_STARTED=yes FLOW_SEQ=''
 CASES
 new_box; head -c 60 "$BOX/state/move-desktop.env" > "$BOX/m"; mv "$BOX/m" "$BOX/state/move-desktop.env"
 stops "half a move file" "can't be read" server:1 server:2
@@ -216,12 +231,13 @@ new_box; set_world "w['images']['brain:1']='$new_id'"; stops "another gateway im
 # The usual token can't be lost, and the emergency token doesn't stay by accident.
 tokens() {
   local how
-  for how in half two empty; do
+  for how in half two empty alone; do
     new_box
     case "$how" in
       half) printf 'TAMMA_BRAIN_ADMIN_TOKEN_SHA256=ccccc' ;;
       two) printf 'TAMMA_BRAIN_ADMIN_TOKEN_SHA256=%s\n' "$old_hash" "$old_hash" ;;
       empty) : ;;
+      alone) echo "TAMMA_BRAIN_ADMIN_TOKEN_SHA256=$old_hash" ;;
     esac > "$BOX/kept"
     stops "a kept line that is $how, step 4" "do step 6" --also-before "server:4=cp '$BOX/kept' '$BOX/state/admin-hash.before'" "${all[@]:0:4}"
     stops "a kept line that is $how, step 6" "not whole" --first-may-stop server:1 server:6
@@ -241,6 +257,25 @@ tokens() {
     stops "a new window, $how: the token first" "do step 6" server:1
     want "a new window, $how: the token back" steps --first-may-stop server:1 server:6; usual_token "a new window, $how"
   done
+  # Only .env counts for the gateway, not what the window has.
+  new_box; want "variables of the window" steps --also-before "server:1=export TAMMA_BRAIN_REDIS_URL= TAMMA_BRAIN_IMAGE=brain:2 TAMMA_BRAIN_ADMIN_TOKEN_SHA256=$third" "${all[@]:0:4}"
+  grep -qF '"desktop-cell-1": "offline", "desktop-cell-2": "offline"' "$BOX/world.json" || fail "variables of the window: the gateway has forgotten that the pool is closed"
+  want "variables of the window, step 6" steps --first-may-stop --also-before "server:1=export TAMMA_BRAIN_ADMIN_TOKEN_SHA256=$third" server:1 server:6; usual_token "variables of the window"
+  # The kept line stays until the gateway runs with the usual one.
+  new_box; want "up to step 4" steps "${all[@]:0:4}"; set_world "w['gateway_stays']=1"
+  want "the gateway keeps the emergency token: stops" steps --first-may-stop --stops-at "not back" server:1 server:6
+  [ -e "$BOX/state/admin-hash.before" ] || fail "the gateway keeps the emergency token: the kept line is gone"
+  set_world "w['gateway_stays']=0"; want "then step 6 again" steps --first-may-stop server:1 server:6; usual_token "the gateway kept the emergency token"
+  # A deploy has written a newer usual token between steps 4 and 6; its gateway runs with that one, or did not start.
+  for how in 1 0; do
+    new_box; want "up to step 5" steps "${all[@]:0:5}"
+    sed "s/^\(TAMMA_BRAIN_ADMIN_TOKEN_SHA256=\).*/\1$third/" "$BOX/deploy/.env" > "$BOX/m"; mv "$BOX/m" "$BOX/deploy/.env"
+    if [ "$how" = 1 ]; then set_world "w['gateway_hash']='$third'"; fi
+    want "a newer usual token ($how)" steps --first-may-stop server:1 server:6
+    if ! grep -qx "TAMMA_BRAIN_ADMIN_TOKEN_SHA256=$third" "$BOX/deploy/.env" || ! grep -qF "\"gateway_hash\": \"$third\"" "$BOX/world.json"; then fail "a newer usual token ($how): it is not there any more"; fi
+    [ ! -e "$BOX/state/admin-hash.before" ] || fail "a newer usual token ($how): the kept line is still there"
+  done
+  new_box; stops "step 7 while the token works" "got 200" "${all[@]:0:4}" computer:7
   new_box; set_world "w['gateway_fails']=1"
   want "the gateway does not start in step 4: stops" steps --stops-at "do step 6 now" "${all[@]:0:4}"
   want "then step 6" steps --first-may-stop server:1 server:6; usual_token "the gateway did not start"
@@ -261,6 +296,18 @@ computer() {
   new_box; grep -v STOP_GIVEN "$BOX/checkout/deploy/hetzner/upgrade-cell-pool.sh" > "$BOX/m"; mv "$BOX/m" "$BOX/checkout/deploy/hetzner/upgrade-cell-pool.sh"
   stops "an older checkout" "older than the move" "${all[@]:0:3}"
   new_box; rm "$BOX/checkout/deploy/hetzner/invoke-pool-move.sh"; stops "another folder" "folder of the checkout" "${all[@]:0:3}"
+  new_box; echo >> "$BOX/checkout/deploy/docker-compose.cells.yml"; stops "local changes" "local changes" "${all[@]:0:3}"
+  # The same folder, commit and files in step 5 as in step 3.
+  for what in "echo >> deploy/docker-compose.cells.yml" "git -c user.name=test -c user.email=test@example.invalid -c commit.gpgsign=false commit -q --allow-empty -m second" "cp -R '$BOX/checkout' '$BOX/second'; cd '$BOX/second'"; do
+    new_box; stops "another checkout in step 5 (${what%% -*})" "of step 3" --also-before "computer:5=$what" "${all[@]:0:5}"; asked_for "another checkout in step 5" ""
+  done
+  # A folder that the window's KEYS names is none of the steps' business.
+  for what in 5 3; do
+    new_box; mkdir "$BOX/mine"; : > "$BOX/mine/file"
+    if [ "$what" = 5 ]; then want "KEYS in the window" steps --also-before "computer:3=export KEYS='$BOX/mine'" "${all[@]}"; usual_token "KEYS in the window"
+    else want "KEYS in the window, step 7 after step 3" steps --also-before "computer:3=export KEYS='$BOX/mine'" "${all[@]:0:3}" computer:7; fi
+    [ "$(ls "$BOX/mine")" = file ] || fail "KEYS in the window, up to step $what: a folder of someone else was changed"
+  done
   for what in CELLS_STARTED=no CELLS_STARTED=yes; do
     new_box "$what"; stops "the list can't be read, $what" "nothing was changed" --also-before "server:4=python3 -c 'import json; p=\"$BOX/world.json\"; w=json.load(open(p)); w[\"no_list\"]=1; json.dump(w,open(p,\"w\"))'" "${all[@]:0:5}"
     asked_for "the list can't be read" ""
@@ -303,21 +350,21 @@ wrong_place() {
   new_box; stops "step 4 for the other pool" "no unfinished move of saas" --set pool=saas --set "check sum=$old_hash" server:1 server:4
   for w in "start_again" "restore"; do
     new_box; stops "step 5 for the other pool, $w" "is open" --set "what step 2 said=OK: saas $w move-1" "${all[@]:0:5}"; asked_for "the other pool, $w" ""
-    new_box; set_world "w['gateway']['saas-cell-1']=w['gateway']['saas-cell-2']='offline'"
-    stops "step 5 for the other pool, offline, $w" "may still be closed" --set "what step 2 said=OK: saas $w move-1" "${all[@]:0:5}"
+    new_box; : > "$BOX/state/done-saas.env"; set_world "w['gateway']['saas-cell-1']=w['gateway']['saas-cell-2']='offline'"
+    stops "step 5 for the other pool, offline, $w" "does not have the unfinished move" --set "what step 2 said=OK: saas $w move-1" "${all[@]:0:5}"
   done
   # The other action, and a move file that has become another one: the script decides.
-  new_box CELLS_STARTED=yes; stops "start_again after a new cell" "may still be closed" --set "what step 2 said=OK: desktop start_again move-1" "${all[@]:0:5}"
-  new_box "BACKUP_FILE=''"; stops "restore without a backup" "may still be closed" --set "what step 2 said=OK: desktop restore move-1" "${all[@]:0:5}"
-  new_box CELLS_STARTED=yes; stops "restore of another move" "may still be closed" --set "what step 2 said=OK: desktop restore move-2" "${all[@]:0:5}"
+  new_box CELLS_STARTED=yes; stops "start_again after a new cell" "may still be closed" --shows "(other_action)" --set "what step 2 said=OK: desktop start_again move-1" "${all[@]:0:5}"
+  new_box "BACKUP_FILE=''"; stops "restore without a backup" "may still be closed" --shows "(restore_no_backup)" --set "what step 2 said=OK: desktop restore move-1" "${all[@]:0:5}"
+  for w in start_again restore; do new_box; stops "$w of another move" "does not have the unfinished move" --set "what step 2 said=OK: desktop $w move-2" "${all[@]:0:5}"; done
   for w in PHASE=reopening DB_STATE=restore PHASE=db_done CELLS_STARTED=yes gone; do
     new_box; echo "$w" > "$BOX/line"
     if [ "$w" = gone ]; then w="rm '$BOX/state/$file'"; else w="sed -i.bak 's/^${w%%=*}=.*/$w/' '$BOX/state/$file'"; fi
     case "$(cat "$BOX/line")" in PHASE=reopening | gone) stops "step 4, by then $(cat "$BOX/line")" "close the window" --also-before "server:4=$w" "${all[@]:0:4}" ;; esac
-    new_box; stops "step 5, by then $w" "may still be closed" --also-before "computer:5=$w" "${all[@]:0:5}"
+    new_box; stops "step 5, by then $w" "$(case "$w" in rm*) echo "does not have the unfinished move" ;; *) echo "may still be closed" ;; esac)" --also-before "computer:5=$w" "${all[@]:0:5}"
   done
   # While something else holds the lock, or the script still runs after a lost connection.
-  new_box; stops "step 5 while a backup runs" "may still be closed" --also-before "computer:5=exec 8>>'$BOX/state/deploy.lock'; flock -n 8" "${all[@]:0:5}"
+  new_box; stops "step 5 while a backup runs" "may still be closed" --shows "(deploy_lock)" --also-before "computer:5=exec 8>>'$BOX/state/deploy.lock'; flock -n 8" "${all[@]:0:5}"
   new_box; stops "step 6 while the script runs" "still runs" --also-before "server:6=: > '$BOX/script-runs'" "${all[@]:0:4}" server:6
 }
 
