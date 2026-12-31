@@ -682,20 +682,21 @@ preflight() {
     sleep 2
   done
 }
-# The case in which the way back is needed: a database that is gone. Ends when both cells of its pool have given up.
+# The case in which the way back is needed: a database that is gone. Ends when each cell of its pool was found without an
+# answer once. Not both at the same moment: without its database a cell starts again and again and answers in between.
 lose_desktop_db() {
-  local c down deadline=$((SECONDS + 120))
+  local c silent=" " deadline=$((SECONDS + 120))
   docker stop -t 30 "$(dc ps -q elsa-desktop-db)" >/dev/null || return 1
   while :; do
-    down=0
     for c in desktop-cell-1 desktop-cell-2; do
-      dc exec -T "$c" curl --http2-prior-knowledge -sS --max-time 5 http://localhost:8080/internal/brain/v1/health </dev/null >/dev/null 2>&1 || down=$((down + 1))
+      [[ "$silent" != *" $c "* ]] || continue
+      dc exec -T "$c" curl --http2-prior-knowledge -sS --max-time 5 http://localhost:8080/internal/brain/v1/health </dev/null >/dev/null 2>&1 || silent+="$c "
     done
-    [ "$down" -lt 2 ] || break
+    if [[ "$silent" == *" desktop-cell-1 "* && "$silent" == *" desktop-cell-2 "* ]]; then break; fi
     [ "$SECONDS" -lt "$deadline" ] || return 1
     sleep 2
   done
-  echo ">>> [stores] the desktop database is stopped, and neither of its cells answers"
+  echo ">>> [stores] the desktop database is stopped, and each of its cells was found without an answer"
 }
 # Marks in part "stores": a row in each database and a key in Redis have to be there after each deploy.
 marks() {
