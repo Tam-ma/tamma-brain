@@ -4,9 +4,7 @@ use std::{sync::Arc, time::Duration};
 
 use axum::{
     extract::{DefaultBodyLimit, Extension, Request, State},
-    http::{
-        header, Extensions, HeaderMap, HeaderName, HeaderValue, Method, StatusCode, Uri, Version,
-    },
+    http::{header, HeaderMap, HeaderName, HeaderValue, Method, StatusCode, Uri},
     middleware,
     response::{IntoResponse, Response},
     routing::{get, post},
@@ -35,10 +33,7 @@ use tamma_brain_protocol::{
 };
 use tower::ServiceBuilder;
 use tower_http::{
-    compression::{
-        predicate::{DefaultPredicate, Predicate},
-        CompressionLayer,
-    },
+    compression::CompressionLayer,
     request_id::{MakeRequestUuid, PropagateRequestIdLayer, SetRequestIdLayer},
     sensitive_headers::SetSensitiveRequestHeadersLayer,
     timeout::TimeoutLayer,
@@ -63,15 +58,6 @@ use crate::{
 pub const ERASE_ROUTE_TIMEOUT: Duration = Duration::from_secs(20);
 
 pub fn build_router(state: AppState) -> Router {
-    // As gzip or as they are. zstd takes 5 MiB for each answer that is being
-    // read, and many are on their way at once ([`crate::state::RunPlaces`]).
-    let runs = Router::new()
-        .route("/v1/runs/start", post(blocks::start))
-        .route("/v1/runs/report", post(blocks::report))
-        .route("/v1/runs/where", post(blocks::where_is))
-        .route("/v1/runs/end", post(blocks::end))
-        .route("/v1/runs/copy", post(blocks::copy))
-        .layer(CompressionLayer::new().no_zstd());
     let pool_wait_api = Router::new()
         .route("/v1/workflows/start", post(start_run))
         .route("/v1/workflows/next-step", post(next_step))
@@ -81,7 +67,11 @@ pub fn build_router(state: AppState) -> Router {
         .route("/v1/workflows/open/cancel", post(cancel_open_run))
         .route("/v1/workflows/continue", post(continue_run))
         .route("/v1/workflows/cancel", post(cancel_run))
-        .merge(runs)
+        .route("/v1/runs/start", post(blocks::start))
+        .route("/v1/runs/report", post(blocks::report))
+        .route("/v1/runs/where", post(blocks::where_is))
+        .route("/v1/runs/end", post(blocks::end))
+        .route("/v1/runs/copy", post(blocks::copy))
         .layer(DefaultBodyLimit::max(MAX_BODY_BYTES))
         .layer(middleware::from_fn_with_state(
             state.clone(),
@@ -195,19 +185,40 @@ pub fn build_router(state: AppState) -> Router {
                     // Path only (no query, no headers, no body).
                     tracing::info_span!("http", method = %req.method(), path = %req.uri().path(), request_id = %rid)
                 }))
-                .layer(CompressionLayer::new().gzip(true).zstd(true).compress_when(
-                    DefaultPredicate::new().and(
-                        |_: StatusCode, _: Version, _: &HeaderMap, about: &Extensions| {
-                            about.get::<blocks::OfRun>().is_none()
-                        },
-                    ),
-                )),
+                .map_request(no_zstd_for_runs)
+                .layer(CompressionLayer::new().gzip(true).zstd(true)),
         )
         // The outermost layer: add nothing outside it. A layer there could
         // answer under /v1/workflows/ without the header, which is contract
         // on every answer (tests/gateway_capabilities.rs).
         .layer(middleware::from_fn_with_state(takes, list_capabilities))
         .with_state(state)
+}
+
+/// Under `/v1/runs/` every answer goes out as gzip or as it is, an error too:
+/// `zstd` is taken out of what the app says it reads. It takes 5 MiB for each
+/// answer that is being read, and many of these are on their way at once
+/// ([`crate::state::RunPlaces`]).
+fn no_zstd_for_runs(mut req: Request) -> Request {
+    if !req.uri().path().starts_with("/v1/runs/") {
+        return req;
+    }
+    let named = req.headers().get_all(header::ACCEPT_ENCODING);
+    let others: Vec<_> = named
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .flat_map(|v| v.split(','))
+        .filter(|one| {
+            let name = one.split(';').next().unwrap_or_default();
+            !name.trim().eq_ignore_ascii_case("zstd")
+        })
+        .collect();
+    let others = HeaderValue::from_str(&others.join(","));
+    req.headers_mut().remove(header::ACCEPT_ENCODING);
+    if let Ok(others) = others {
+        req.headers_mut().insert(header::ACCEPT_ENCODING, others);
+    }
+    req
 }
 
 /// Keeps the 10 s execution timeout for normal traffic and adds only the time

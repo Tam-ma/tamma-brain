@@ -4131,7 +4131,9 @@ async fn an_answer_of_a_run_is_gzip_or_plain() {
     assert!(plain.raw.len() > 200);
     for (takes, gets) in [
         ("zstd", None),
+        ("ZSTD;q=1, identity;q=0.5", None),
         ("gzip", Some("gzip")),
+        ("zstd;q=1.0,gzip;q=0.5", Some("gzip")),
         ("gzip, deflate, br, zstd", Some("gzip")),
         ("identity", None),
     ] {
@@ -4147,8 +4149,66 @@ async fn an_answer_of_a_run_is_gzip_or_plain() {
             None => assert_eq!(r.raw, plain.raw, "{takes:?}"),
         }
     }
+    // Nor is an error, whoever says it: the route, the sign-in or a layer.
+    let zstd = [("accept-encoding", "zstd")];
+    let old = [zstd[0], ("user-agent", "tamma-desktop/0.1.86")];
+    let mut other = start();
+    other["run_id"] = json!("00000000-0000-4000-8000-000000000002");
+    let gone = lapsed(&c);
+    let unpaid = gone
+        .post_with_headers(&path("start"), other.clone(), &zstd)
+        .await;
+    let signed_out = Client {
+        h: &h,
+        bearer: "nobody".into(),
+        device: c.device.clone(),
+        device_id: c.device_id.clone(),
+    };
+    let unknown = signed_out
+        .post_with_headers(&path("where"), run.clone(), &zstd)
+        .await;
+    let no_path = c
+        .post_with_headers("/v1/runs/other", run.clone(), &zstd)
+        .await;
+    let mut answers = vec![
+        (unpaid, StatusCode::FORBIDDEN),
+        (unknown, StatusCode::UNAUTHORIZED),
+        (no_path, StatusCode::NOT_FOUND),
+    ];
+    cell(&h).fail_next_with(503);
+    let r = c
+        .post_with_headers(&path("where"), run.clone(), &zstd)
+        .await;
+    answers.push((r, StatusCode::SERVICE_UNAVAILABLE));
+    let strict = Harness::with(Options {
+        min_desktop_version: Some(PlainVersion::new(0, 1, 87)),
+        rate: RateConfig {
+            // One is for the sign-up of the computer.
+            burst: 2,
+            per_second: 0.001,
+        },
+        ..on()
+    });
+    let s = strict.client("tenant-1", "seat-s").await;
+    let r = s.post_with_headers(&path("start"), start(), &old).await;
+    answers.push((r, StatusCode::UPGRADE_REQUIRED));
+    let r = s
+        .post_with_headers(&path("where"), run.clone(), &zstd)
+        .await;
+    answers.push((r, StatusCode::TOO_MANY_REQUESTS));
+    for (r, status) in answers {
+        assert_eq!(r.status, status, "{}", r.body);
+        assert!(r.raw.len() > 32, "long enough to be compressed: {}", r.body);
+        assert_eq!(r.headers.get("content-encoding"), None, "{status}");
+    }
+
+    // Every other path has it as before, errors too.
     cell(&h).catalog_reply(Some((200, cell_catalog())));
-    let r = c.catalog_with(&[("accept-encoding", "zstd")]).await;
+    let r = c.catalog_with(&zstd).await;
+    assert_eq!(r.headers["content-encoding"], "zstd");
+    let today = "/v1/workflows/active";
+    let r = signed_out.post_with_headers(today, json!({}), &zstd).await;
+    assert_eq!(r.status, StatusCode::UNAUTHORIZED);
     assert_eq!(r.headers["content-encoding"], "zstd");
 }
 

@@ -1170,10 +1170,6 @@ impl AsRef<[u8]> for Outgoing {
     }
 }
 
-/// Marks an answer that keeps a place: only the routes themselves compress it.
-#[derive(Clone, Copy)]
-pub(crate) struct OfRun;
-
 /// The place is given back when the connection has let go of the bytes, not
 /// already when the handler is done.
 fn answered(bytes: Vec<u8>, place: RunPlace) -> Response {
@@ -1182,7 +1178,7 @@ fn answered(bytes: Vec<u8>, place: RunPlace) -> Response {
         _place: place,
     };
     let json = [(CONTENT_TYPE, "application/json")];
-    (json, Extension(OfRun), Bytes::from_owner(out)).into_response()
+    (json, Bytes::from_owner(out)).into_response()
 }
 
 type Deadline = Option<Extension<WaitDeadline>>;
