@@ -19,7 +19,8 @@ rehearse="tests/cell-upgrade/rehearse.sh"
 wf=".github/workflows/deploy-hetzner.yml"
 compose="deploy/docker-compose.cells.yml"
 failures=0
-fail() { echo "FAIL: $1" >&2; failures=$((failures + 1)); }
+failed="$(mktemp)" # a line for each failure, so one inside $(...) counts, too
+fail() { echo "FAIL: $1" >&2; echo x >> "$failed"; failures=$((failures + 1)); }
 
 # 1. Syntax, shellcheck & embedded Python compile checks
 for f in "$upgrade" "$remote" "$invoke" "$pins" "$roll" "$rehearse" deploy/hetzner/backup-stores.sh; do
@@ -80,7 +81,7 @@ fi
 grep -q '\.stage-\${OP_ID}-\${STAGE_ATTEMPT}' "$invoke" || fail "invoke-pool-move.sh missing per-run staging dir"
 
 stub="$(mktemp -d)"
-trap 'rm -rf "$stub"' EXIT
+trap 'rm -rf "$stub" "$failed"' EXIT
 
 # Point 5 test: extract deploy-cells.txt read block from deploy-hetzner.yml and run with stub ssh.
 # Fails before fix because `|| true` turned a failed ssh cat into an empty list!
@@ -189,6 +190,7 @@ run_login 1 '::error title=Registry login::' 1 ''
 # 3. apply-pool-pins.sh: unfinished move, one-off tag keeps pin, saved var clears pin
 mkdir -p "$stub/pins/state" "$stub/pins/bin"
 # Volumes of the project: PINS_VOLUMES="<name> ...". PINS_PROJECT is the only project there is.
+# After PINS_LISTS lists of containers each one is a new container (PINS_THEN=new), or docker is gone (PINS_THEN=down).
 # Containers: PINS_CELLS="<service>=<image id> ...". Local images: PINS_IMAGES="<tag>=<image id> ...".
 cat > "$stub/pins/bin/docker" <<'STUB'
 #!/usr/bin/env bash
@@ -203,19 +205,37 @@ case "${1:-}" in
       if [[ "$*" == *"label=com.docker.compose.volume=${v}" ]]; then echo "$v"; fi
     done ;;
   ps)
+    new=""
+    if [ -n "${PINS_THEN:-}" ]; then
+      printf 'listed\n' >> "$PINS_LISTED"
+      if [ "$(wc -l < "$PINS_LISTED")" -gt "$PINS_LISTS" ]; then
+        [ "$PINS_THEN" = "new" ] || exit 1
+        new="-new"
+      fi
+    fi
     for c in ${PINS_CELLS:-}; do
-      if [[ "$*" == *"label=com.docker.compose.service=${c%%=*}"* ]]; then echo "cid-${c%%=*}"; fi
+      if [[ "$*" == *"label=com.docker.compose.service=${c%%=*}"* ]]; then echo "cid-${c%%=*}${new}"; fi
     done ;;
   inspect)
+    if [[ "$*" == *".Config.Env"* ]]; then
+      if [ "${PINS_ENV_BAD:-0}" = "1" ]; then exit 1; fi
+      printf 'ASPNETCORE_URLS=http://0.0.0.0:8080\n'
+      if [ -n "${PINS_ENV_CHANNEL:-}" ]; then printf 'TAMMA_BRAIN_FLOWS_CHANNEL=%s\n' "$PINS_ENV_CHANNEL"; fi
+      exit 0
+    fi
     for c in ${PINS_CELLS:-}; do
-      if [ "${!#}" = "cid-${c%%=*}" ]; then echo "${c#*=}"; exit 0; fi
+      if [[ "${!#}" =~ ^"cid-${c%%=*}"(-new)?$ ]]; then echo "${c#*=}"; exit 0; fi
     done; exit 1 ;;
   image)
     for i in ${PINS_IMAGES:-}; do
       if [[ "${!#}" == *":${i%%=*}" ]]; then echo "${i#*=}"; exit 0; fi
     done; exit 1 ;;
   exec)
-    if [ "${PINS_HEALTH_BAD:-0}" = "1" ]; then exit 1; fi
+    if [ -n "${PINS_BREAKS_OFF:-}" ]; then
+      printf 'asked\n' >> "${PINS_ASKED:-/dev/null}"
+      if [ "${PINS_BREAKS_ONCE:-0}" != "1" ] || [ "$(wc -l < "$PINS_ASKED")" -eq 1 ]; then printf '%s' "$PINS_BREAKS_OFF"; exit "${PINS_BREAKS_CODE:-18}"; fi
+    fi
+    if [ "${PINS_HEALTH_BAD:-0}" = "1" ] || [[ " ${PINS_DOWN:-} " == *" ${2#cid-} "* ]]; then exit 1; fi
     if [ "${PINS_HEALTH_NO_FLOWS:-0}" = "1" ]; then printf '{"ready":true}\n'; exit 0; fi
     printf '{"ready":true,"flows":{"channel":"%s","seq":1,"checked_at":"2026-01-01T00:00:00Z","last_failure":null}}\n' "${PINS_FLOW_CHANNEL:-production}" ;;
   *) exit 1 ;;
@@ -4688,12 +4708,18 @@ run_pins_b1() {
   local rc=0 out=""
   out="$(PATH="$stub/pins/bin:$PATH" env "$@" \
     SAVED_ELSA_TAG_DESKTOP="sha-7b9904a" SAVED_ELSA_TAG_SAAS="sha-7b9904a" \
-    bash "$pins" "$stub/b1/old.env" "$stub/b1/new.env" "$stub/b1/state" "desktop-cell-1=desktop saas-cell-1=saas" 2>&1)" || rc=$?
+    bash "$pins" "$stub/b1/old.env" "$stub/b1/new.env" "$stub/b1/state" "${b1_entries:-desktop-cell-1=desktop saas-cell-1=saas}" 2>&1)" || rc=$?
   [ "$rc" -eq "$want_rc" ] || fail "B1 ($what): rc=$rc, want $want_rc ($out)"
   printf '%s' "$out"
 }
 b1_cells="desktop-cell-1=sha256:c saas-cell-1=sha256:c"
 b1_imgs="sha-7b9904a=sha256:c"
+# A wrong exit code counts, also when the output is taken.
+cp "$failed" "$stub/b1/failed"
+out_b1_wrong="$(run_pins_b1 3 "wrong on purpose" "production" PINS_CELLS="$b1_cells" PINS_IMAGES="$b1_imgs" 2>&1)"
+counted=$(($(wc -l < "$failed") - $(wc -l < "$stub/b1/failed")))
+cp "$stub/b1/failed" "$failed"
+if [ "$counted" -ne 1 ] || ! grep -q "rc=0, want 3" <<<"$out_b1_wrong"; then fail "B1: a wrong exit code inside \$(...) counted $counted times: $out_b1_wrong"; fi
 run_pins_b1 0 "same channel" "production" PINS_CELLS="$b1_cells" PINS_IMAGES="$b1_imgs" PINS_FLOW_CHANNEL="production" >/dev/null
 printf 'PIN_IMAGE=ghcr.io/tam-ma/tamma-elsa:sha-7b9904a\nPIN_TAG=sha-7b9904a\n' > "$stub/b1/state/pin-desktop.env"
 out_b1_chg="$(run_pins_b1 3 "changed channel" "staging" PINS_CELLS="$b1_cells" PINS_IMAGES="$b1_imgs" PINS_FLOW_CHANNEL="production")"
@@ -4703,7 +4729,170 @@ fi
 rm -f "$stub/b1/state/pin-desktop.env"
 run_pins_b1 0 "first installation (no cells)" "staging" PINS_CELLS="" PINS_IMAGES="" PINS_VOLUMES="" >/dev/null
 run_pins_b1 3 "unreadable health" "production" PINS_CELLS="$b1_cells" PINS_IMAGES="$b1_imgs" PINS_HEALTH_BAD=1 >/dev/null
+run_pins_b1 3 "unreadable health and container" "production" PINS_CELLS="$b1_cells" PINS_IMAGES="$b1_imgs" PINS_HEALTH_BAD=1 PINS_ENV_BAD=1 PINS_ENV_CHANNEL=production >/dev/null
+# A cell that is down counts with the channel of its container, so a deploy can repair it.
+out_b1_down="$(run_pins_b1 0 "one cell down" "production" PINS_CELLS="$b1_cells" PINS_IMAGES="$b1_imgs" PINS_DOWN="desktop-cell-1" PINS_ENV_CHANNEL=production)"
+if ! grep -q "Cell desktop-cell-1 does not answer; its container is set to flow channel production" <<<"$out_b1_down" || grep -q "Cell saas-cell-1" <<<"$out_b1_down" || grep -q "ASPNETCORE" <<<"$out_b1_down"; then
+  fail "B1 (one cell down): must name only that cell and print no other setting: $out_b1_down"
+fi
+run_pins_b1 0 "every cell down" "production" PINS_CELLS="$b1_cells" PINS_IMAGES="$b1_imgs" PINS_HEALTH_BAD=1 PINS_ENV_CHANNEL=production >/dev/null
+run_pins_b1 3 "cell down, changed channel" "staging" PINS_CELLS="$b1_cells" PINS_IMAGES="$b1_imgs" PINS_HEALTH_BAD=1 PINS_ENV_CHANNEL=production >/dev/null
+b1_entries="desktop-cell-1=desktop desktop-cell-2=desktop saas-cell-1=saas" run_pins_b1 3 "cell down on another channel than the others" "production" PINS_CELLS="desktop-cell-1=sha256:c desktop-cell-2=sha256:c saas-cell-1=sha256:c" PINS_IMAGES="$b1_imgs" PINS_DOWN="desktop-cell-1" PINS_ENV_CHANNEL=staging >/dev/null
+run_pins_b1 3 "cell down, another image" "production" PINS_CELLS="desktop-cell-1=sha256:other saas-cell-1=sha256:c" PINS_IMAGES="$b1_imgs" PINS_DOWN="desktop-cell-1" PINS_ENV_CHANNEL=production >/dev/null
+run_pins_b1 3 "an answer without a channel, whatever the container says" "production" PINS_CELLS="$b1_cells" PINS_IMAGES="$b1_imgs" PINS_HEALTH_NO_FLOWS=1 PINS_ENV_CHANNEL=production >/dev/null
+# An answer that breaks off is asked for once more and then refused; the container's settings don't stand in for it.
+run_pins_b1 3 "half an answer" "production" PINS_CELLS="$b1_cells" PINS_IMAGES="$b1_imgs" PINS_BREAKS_OFF='{"flows":{"chan' PINS_ENV_CHANNEL=production >/dev/null
+run_pins_b1 3 "another channel, then broken off" "production" PINS_CELLS="$b1_cells" PINS_IMAGES="$b1_imgs" PINS_BREAKS_OFF='{"flows":{"channel":"staging"}}' PINS_BREAKS_CODE=28 PINS_ENV_CHANNEL=production >/dev/null
+: > "$stub/b1/asked"
+run_pins_b1 0 "broken off once" "production" PINS_CELLS="$b1_cells" PINS_IMAGES="$b1_imgs" PINS_BREAKS_OFF='{"flows":{"chan' PINS_BREAKS_ONCE=1 PINS_ASKED="$stub/b1/asked" PINS_FLOW_CHANNEL=production >/dev/null
+: > "$stub/b1/asked"
+out_b1_half="$(run_pins_b1 0 "half an answer, then none at all" "production" PINS_CELLS="$b1_cells" PINS_IMAGES="$b1_imgs" PINS_BREAKS_OFF='{"flows":{"chan' PINS_BREAKS_ONCE=1 PINS_ASKED="$stub/b1/asked" PINS_HEALTH_BAD=1 PINS_ENV_CHANNEL=production)"
+grep -q "Cell desktop-cell-1 does not answer; its container is set to flow channel production" <<<"$out_b1_half" || fail "B1 (half an answer, then none at all): must say that the container's setting counts: $out_b1_half"
+: > "$stub/b1/asked"
+run_pins_b1 3 "half an answer, then none at all, changed channel" "production" PINS_CELLS="$b1_cells" PINS_IMAGES="$b1_imgs" PINS_BREAKS_OFF='{"flows":{"chan' PINS_BREAKS_ONCE=1 PINS_ASKED="$stub/b1/asked" PINS_HEALTH_BAD=1 PINS_ENV_CHANNEL=staging >/dev/null
+run_pins_b1 0 "docker could not run the command" "production" PINS_CELLS="$b1_cells" PINS_IMAGES="$b1_imgs" PINS_BREAKS_OFF='OCI runtime exec failed' PINS_BREAKS_CODE=126 PINS_ENV_CHANNEL=production >/dev/null
+out_b1_odd="$(run_pins_b1 3 "a channel nobody knows" "production" PINS_CELLS="$b1_cells" PINS_IMAGES="$b1_imgs" PINS_HEALTH_BAD=1 PINS_ENV_CHANNEL=not-a-channel)"
+if grep -q "not-a-channel" <<<"$out_b1_odd"; then fail "B1 (a channel nobody knows): must not print the value: $out_b1_odd"; fi
 run_pins_b1 3 "missing flows.channel" "production" PINS_CELLS="$b1_cells" PINS_IMAGES="$b1_imgs" PINS_HEALTH_NO_FLOWS=1 >/dev/null
 
+# B2: apply-pool-pins.sh checks images and channels of the same containers, and they have to be there at the end, too.
+#     Two pools with one cell each: the containers are listed twice for each pool, once before the checks and once after.
+for lists in 1 2 3; do
+  : > "$stub/b1/listed"
+  out_b2="$(run_pins_b1 3 "new containers after list $lists" "production" PINS_CELLS="$b1_cells" PINS_IMAGES="$b1_imgs" PINS_THEN=new PINS_LISTS="$lists" PINS_LISTED="$stub/b1/listed")"
+  grep -q "got other cell containers while it was checked" <<<"$out_b2" || fail "B2 (new containers after list $lists): no clear refusal: $out_b2"
+done
+: > "$stub/b1/listed"
+run_pins_b1 0 "new containers after the last look" "production" PINS_CELLS="$b1_cells" PINS_IMAGES="$b1_imgs" PINS_THEN=new PINS_LISTS=4 PINS_LISTED="$stub/b1/listed" >/dev/null
+: > "$stub/b1/listed"
+printf 'PIN_IMAGE=ghcr.io/tam-ma/tamma-elsa:sha-7b9904a\nPIN_TAG=sha-7b9904a\n' > "$stub/b1/state/pin-desktop.env"
+run_pins_b1 3 "no answer at the last look" "production" PINS_CELLS="$b1_cells" PINS_IMAGES="$b1_imgs" PINS_THEN=down PINS_LISTS=2 PINS_LISTED="$stub/b1/listed" >/dev/null
+[ -f "$stub/b1/state/pin-desktop.env" ] || fail "B2 (no answer at the last look): a refused deploy cleared a pin"
+rm -f "$stub/b1/state/pin-desktop.env"
+# The rollout lists the containers of a cell as this check does; its own tests refuse a second one, too.
+for f in com.docker.compose.project= com.docker.compose.service= com.docker.compose.oneoff=False; do
+  for list in "$pins" "$roll"; do
+    grep -A1 'docker ps -aq --no-trunc' "$list" | sed 's/\$PROJECT_LABEL/com.docker.compose.project=/' | grep -qF "$f" || fail "B2: $list lists containers without $f"
+  done
+done
+out_b2="$(run_pins_b1 3 "two containers of one cell" "production" PINS_CELLS="$b1_cells saas-cell-1=sha256:c" PINS_IMAGES="$b1_imgs")"
+grep -q "Pool saas has more than one container of saas-cell-1" <<<"$out_b2" || fail "B2 (two containers of one cell): no clear refusal: $out_b2"
+
+# B3: rehearse.sh, the wait for all cells after a deploy, with a clock of its own: only sleep and a slow collection move it.
+# shellcheck disable=SC2030,SC2031,SC2034,SC2329 # called and read by the code taken from rehearse.sh; a subshell's clock is its own
+{
+b3_start=1798531200
+b3_code="$(awk '/^(only_a_late_read|say_late_reads|read_after_the_stores|all_cells_as_before)\(\) \{$/ { on = 1 } on { print } /^}$/ { on = 0 }' "$rehearse")"
+# b3_rows <last_failure of saas-cell-2> <seconds after the stores were up again, for each cell>...
+b3_rows() {
+  local failure="$1" c failed at; shift
+  for c in desktop-cell-1 desktop-cell-2 saas-cell-1 saas-cell-2; do
+    failed=null; if [ "$c" = "saas-cell-2" ]; then failed="$failure"; fi
+    at="$(jq -rn --argjson at "$((b3_start + $1))" '$at | todate | sub("Z$"; ".9876543+00:00")')"; shift
+    printf '%s\t%s\timage\t-\t1\t%s\t-\n' "$c" "${c%%-*}" "$(printf '{"ready":true,"pool":"%s","cell_id":"%s","flows":{"channel":"production","seq":1,"checked_at":"%s","last_failure":%s}}' \
+      "${c%%-*}" "$c" "$at" "$failed" | base64 | tr -d '\n')"
+  done
+}
+# run_b3 <pass, or the reason of the refusal> <what>: b3_answer <n> prints the rows of the n-th collection. Leaves the log in $out_b3.
+run_b3() {
+  local rc=0
+  mkdir -p "$stub/b3"; : > "$stub/b3/left"; rm -f "$stub/b3/last"
+  out_b3="$(
+    set -euo pipefail
+    eval "$b3_code"
+    WORK_DIR="$stub/b3" GATEWAY_URL=http://gateway STORES_AT="$b3_start" n=0
+    CELL_ENTRIES=(desktop-cell-1=desktop desktop-cell-2=desktop saas-cell-1=saas saas-cell-2=saas)
+    sleep() { SECONDS=$((SECONDS + $1)); }
+    curl() { : > "$stub/b3/last"; printf '{"status":"ready"}\n'; }
+    # b3_slow_end: the look at the cells after the gateway takes this long.
+    read_cells() { CELL_STATES="the same"; if [ -f "$stub/b3/last" ]; then SECONDS=$((SECONDS + ${b3_slow_end:-0})); fi; }
+    # b3_ends: a check that finds something ends with this status, as if it had been stopped.
+    bash() { local status=0; command bash "$@" || status=$?; [ "$status" -eq 0 ] || status="${b3_ends:-$status}"; return "$status"; }
+    as_deployed() {
+      n=$((n + 1))
+      if [ "$1" = "timeout" ]; then echo "$SECONDS $4" >> "$stub/b3/left"; fi
+      b3_answer "$n"
+    }
+    SECONDS=0 STORES_START=0
+    all_cells_as_before "leg" 2>&1
+  )" || rc=$?
+  if [ "$1" = "pass" ]; then
+    [ "$rc" -eq 0 ] || fail "B3 ($2): refused: $out_b3"
+  elif [ "$rc" -eq 0 ] || ! grep -qF "$1" <<<"$out_b3"; then
+    fail "B3 ($2): rc=$rc, want a refusal with '$1': $out_b3"
+  fi
+}
+b3_not_in_time="the cells did not get healthy and stay so"
+b3_late="saas-cell-2: last read of the flow store failed: cell_error"
+b3_answer() { b3_rows null 5 5 5 5; }
+run_b3 pass "each cell with a new read"
+if grep -q "cell_error" <<<"$out_b3"; then fail "B3 (each cell with a new read): names an error: $out_b3"; fi
+# The last collection gets what is left of the three minutes.
+awk '{ if ($1 + $2 < 180 || $1 + $2 > 182) bad = 1 } END { exit bad || !NR }' "$stub/b3/left" || fail "B3: the last collection may take longer than the time that is left: $(cat "$stub/b3/left")"
+b3_answer() { b3_rows null 5 5 -60 5; }
+run_b3 "$b3_not_in_time" "one cell shows a read from before"
+b3_answer() { b3_rows null 5 5 0 5; }
+run_b3 "$b3_not_in_time" "a read in the very second the stores were up"
+b3_answer() { if [ "$1" -lt 4 ]; then b3_rows null -9 -9 -9 -9; else b3_rows null 50 50 50 50; fi; }
+run_b3 pass "new reads after a while"
+b3_answer() { if [ "$1" -eq 2 ]; then b3_rows '"cell_error"' 9 9 9 9; else b3_rows null 5 5 5 70; fi; }
+run_b3 pass "cell_error after a clean first check"
+[ "$(grep -c "$b3_late" <<<"$out_b3")" -eq 1 ] || fail "B3 (cell_error after a clean first check): not in the log once: $out_b3"
+b3_answer() { if [ "$1" -le 2 ]; then b3_rows '"cell_error"' 9 9 9 9; else b3_rows null 5 5 5 70; fi; }
+run_b3 pass "cell_error twice"
+[ "$(grep -c "$b3_late" <<<"$out_b3")" -eq 2 ] || fail "B3 (cell_error twice): not in the log twice: $out_b3"
+b3_answer() { b3_rows '"cell_error"' 9 9 9 9; }
+run_b3 "$b3_not_in_time" "cell_error that stays"
+# Only a check that ended by itself may be let pass: its status, a line for each cell and an error for each cell_error.
+b3_ends=137 run_b3 "the deploy's check of the cells failed" "a first check that was stopped"
+b3_answer() { if [ "$1" -eq 2 ]; then b3_rows '"cell_error"' 9 9 9 9; else b3_rows null 5 5 5 70; fi; }
+b3_ends=137 run_b3 "a cell is not all right" "a later check that was stopped"
+b3_finished() {
+  ( eval "$b3_code"
+    CELL_ENTRIES=(desktop-cell-1=desktop desktop-cell-2=desktop saas-cell-1=saas saas-cell-2=saas)
+    only_a_late_read "$stub/b3/check" 1 )
+}
+b3_rows '"cell_error"' 9 9 9 9 > "$stub/b3/rows"
+bash deploy/hetzner/cell-health-check.sh desktop-cell-1=desktop desktop-cell-2=desktop saas-cell-1=saas saas-cell-2=saas < "$stub/b3/rows" > "$stub/b3/whole" 2>&1 || true
+cp "$stub/b3/whole" "$stub/b3/check"
+b3_finished || fail "B3: a finished check with one cell_error isn't let pass: $(cat "$stub/b3/check")"
+grep -v '^desktop-cell-2 ' "$stub/b3/whole" > "$stub/b3/check"
+if b3_finished; then fail "B3: a check without a line for each cell is let pass"; fi
+sed 's/^\(saas-cell-1 .*"last_failure":\)null/\1"cell_error"/' "$stub/b3/whole" > "$stub/b3/check"
+if b3_finished; then fail "B3: a check without an error for each cell_error is let pass"; fi
+b3_answer() { if [ "$1" -gt 1 ]; then b3_rows '"other"' 9 9 9 9; else b3_rows null 5 5 5 5; fi; }
+run_b3 "a cell is not all right" "another failure after a clean first check"
+b3_answer() { if [ "$1" -gt 1 ]; then SECONDS=$((SECONDS + 160)); fi; b3_rows null 5 5 5 5; }
+run_b3 "$b3_not_in_time" "the last collection ends too late"
+b3_answer() { if [ "$1" -gt 1 ]; then SECONDS=180; return 124; fi; b3_rows null 5 5 5 5; }
+run_b3 "$b3_not_in_time" "the last collection runs out of time"
+b3_answer() { b3_rows null 5 5 5 5; }
+b3_slow_end=160 run_b3 "$b3_not_in_time" "the very last look ends too late"
+# A read counts only from after the stores were up again: here they need 55 seconds, and until then a cell can still read
+# from the database before. b3_cutoff prints that limit, in seconds after the stores were told to start.
+b3_deploy="$(awk '/^deploy_changed_stores\(\) \{$/ { on = 1 } on { print } /^}$/ { on = 0 }' "$rehearse")"
+b3_cutoff() {
+  ( set -euo pipefail
+    eval "$b3_deploy"
+    up=0 WORK_DIR="$stub/b3" REPO_ROOT="$PWD" GATEWAY_URL=http://gateway STORES_NOW="" MAIN_DBS=ids REHEARSAL_PART=part1 CELL_ENTRIES=(desktop-cell-1=desktop)
+    date() { echo "$((b3_start + SECONDS))"; }
+    dc() { echo "gateway-$up"; }
+    curl() { printf '{"status":"ready"}\n'; }
+    docker() { :; }
+    next_gateway_image() { :; }
+    preflight() { :; }
+    store_containers() { printf "%s $up\n" redis elsa-desktop-db elsa-saas-db; }
+    store_images() { printf 'redis a\nelsa-desktop-db b\nelsa-saas-db c\n'; }
+    db_ids() { echo ids; }
+    as_deployed() { if [[ "$*" == *" --wait-timeout 60 redis elsa-desktop-db elsa-saas-db gateway" ]]; then SECONDS=$((SECONDS + 55)) up=1; fi; }
+    all_cells_as_before() { echo "$((STORES_AT - b3_start))" >&3; }
+    SECONDS=0
+    deploy_changed_stores "leg" 3>&1 >/dev/null 2>&1 )
+}
+b3_limit="$(b3_cutoff)" || fail "B3: the limit for a read could not be taken: $b3_limit"
+if ! [[ "$b3_limit" =~ ^[0-9]+$ ]] || [ "$b3_limit" -lt 55 ]; then fail "B3: a read counts from second $b3_limit, but the stores were up again only at second 55"; fi
+}
+
+failures="$(($(wc -l < "$failed")))"
 if [ "$failures" -gt 0 ]; then echo "test-upgrade-cell-pool.sh: $failures failure(s)" >&2; exit 1; fi
 echo "test-upgrade-cell-pool.sh: all checks passed"
