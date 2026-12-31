@@ -3,9 +3,12 @@
 
   by_hand.py [options] <window>:<step> ...
 
-A window is one bash that stays open, as a person's terminal does: "server" or "computer". Every step's last line says
-OK or STOP. All steps must say OK, except that with --stops-at TEXT the last one must say STOP, and TEXT.
-  --set NAME=VALUE       what a person fills in for <NAME>. <check sum> and <move id> come from what steps 3 and 2 say.
+A window is one bash that stays open, as a person's terminal does: "server" or "computer", and with a number behind it
+one more of them. Every step's last line says OK or STOP. All steps must say OK, except that with --stops-at TEXT the
+last one must say STOP, and TEXT.
+  --set NAME=VALUE       what a person fills in for <NAME>. <what step 2 said> and <check sum> come from steps 2 and 3.
+  --also-before WINDOW:N=COMMAND   (tests only) something that happens in between: runs in that window before step N
+  --first-may-stop       the first step may say STOP (tests only): the person goes on with what it names
   --replace OLD=NEW      what is different here from a server (its folders, the address, the Compose files)
   --computer-dir DIR     where the computer's window begins
   --token-file FILE      gets the token that step 3 made (tests only), so that the caller can look for it
@@ -71,6 +74,8 @@ def too_long(*_: object) -> None:
 def main() -> None:
     p = argparse.ArgumentParser()
     p.add_argument("--set", action="append", default=[])
+    p.add_argument("--also-before", action="append", default=[])
+    p.add_argument("--first-may-stop", action="store_true")
     p.add_argument("--replace", action="append", default=[])
     p.add_argument("--computer-dir")
     p.add_argument("--token-file")
@@ -82,7 +87,8 @@ def main() -> None:
     if a.list:
         print("\n".join(steps))
         return
-    values = dict(s.split("=", 1) for s in a.set)
+    values: dict[str, str] = {}  # what the steps say; what the caller gives goes first
+    given = dict(s.split("=", 1) for s in a.set)
     signal.signal(signal.SIGALRM, too_long)
     windows: dict[str, Window] = {}
     token = ""
@@ -91,18 +97,21 @@ def main() -> None:
         for i, name in enumerate(a.steps):
             where, number = name.split(":")
             block = steps[number]
-            for key, value in values.items():
+            for key, value in {**values, **given}.items():
                 block = block.replace(f"<{key}>", value)
             for pair in a.replace:
                 old, new = pair.split("=", 1)
                 block = block.replace(old, new)
-            if left := re.findall(r"<[a-z][a-z ]*>|/opt/tamma-brain", block):
+            if left := re.findall(r"<[a-z][a-z 0-9]*>|/opt/tamma-brain", block):
                 sys.exit(f"step {number}: not filled in: {left}")
             if where not in windows:
-                windows[where] = Window(a.computer_dir if where == "computer" else None)
+                windows[where] = Window(a.computer_dir if where.startswith("computer") else None)
             signal.alarm(STEP_LIMIT)
+            for extra in a.also_before:
+                if extra.split("=", 1)[0] == name:
+                    windows[where].paste(extra.split("=", 1)[1] + "\n")
             out = windows[where].paste(block)
-            if number == "3":
+            if number == "3" and where.startswith("computer"):
                 token = windows[where].paste("printf '%s' \"$ADMIN_TOKEN\"\n").strip()
                 if a.token_file:
                     with open(os.open(a.token_file, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "w") as f:
@@ -114,11 +123,12 @@ def main() -> None:
             want_stop = a.stops_at is not None and i == len(a.steps) - 1
             if want_stop and not (last.startswith("STOP: ") and a.stops_at in last):
                 sys.exit(f"step {number} should have said STOP and '{a.stops_at}':\n{out}")
-            if not want_stop and not last.startswith("OK: "):
+            if not want_stop and not (i == 0 and a.first_may_stop) and not last.startswith("OK: "):
                 sys.exit(f"step {number} did not say OK:\n{out}")
-            for key, pattern in (("check sum", r"check sum is ([0-9a-f]{64})$"), ("move id", r"move id is (\S+)$")):
-                if found := re.search(pattern, last):
-                    values[key] = found[1]
+            if number == "2":
+                values["what step 2 said"] = last
+            if found := re.search(r"check sum is ([0-9a-f]{64})$", last):
+                values["check sum"] = found[1]
         if token and any(token in out for out in said):
             sys.exit("a step showed the token")
     finally:

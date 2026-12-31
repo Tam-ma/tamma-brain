@@ -1581,15 +1581,13 @@ publish_flow_list 6
 python3 tests/cell-upgrade/driver.py register-devices "$GATEWAY_URL" "$KEY_DIR"
 python3 tests/cell-upgrade/driver.py start-waiting "$GATEWAY_URL" "$KEY_DIR"
 [ -n "$(open_run_ids)" ] || { echo "::error::no open run to look after" >&2; exit 1; }
-echo "TAMMA_BRAIN_IMAGE=ubuntu:24.04" >> "${WORK_DIR}/.env"  # what tests/cell-upgrade/compose.yml runs the gateway on
 checkout="${WORK_DIR}/checkout"
 mkdir -p "$checkout"; cp -R deploy "$checkout/"
 cp "${MOVE_SCRIPTS_DIR}/paused-runs.sh" "$checkout/deploy/hetzner/"  # it knows the engines of the images built here
-cp deploy/hetzner/apply-pool-pins.sh "${WORK_DIR}/"  # a normal deploy puts it there
 token_file="$(mktemp)"; before="${WORK_DIR}/by-hand.before"; now="${WORK_DIR}/by-hand.now"
 
 by_hand() {
-  env SSH_BIN="${BIN_DIR}/ssh" SCP_BIN="${BIN_DIR}/scp" REMOTE_DEPLOY_DIR="$WORK_DIR" TAMMA_DEPLOY_DIR="$WORK_DIR" \
+  env PATH="${BIN_DIR}:${PATH}" REMOTE_DEPLOY_DIR="$WORK_DIR" TAMMA_DEPLOY_DIR="$WORK_DIR" \
     TAMMA_STATE_DIR="$STATE_DIR" TAMMA_ELSA_IMAGE_REPO="$IMAGE_REPO" SKIP_DOCKER_PULL=1 GATEWAY_URL="$GATEWAY_URL" \
     COMPOSE_PROJECT="$PROJ" COMPOSE_PROJECT_NAME="$PROJ" EXTRA_COMPOSE_FILES="$EXTRA_FILES" STUCK_RUNS_SCRIPT="${WORK_DIR}/stuck-runs.sh" MIN_FREE_MIB=1 WAIT_TIMEOUT=180 \
     python3 -B tests/cell-upgrade/by_hand.py --computer-dir "$checkout" --token-file "$token_file" \
@@ -1648,34 +1646,47 @@ sed -i 's/^PHASE=.*/PHASE=reopening/' "$move_file"
 snapshot_pool_state desktop "${WORK_DIR}/reopening.before"
 gateway_was="$(docker inspect --format '{{.Id}} {{.State.StartedAt}}' "$(dc ps -q gateway)")"
 by_hand --stops-at "there is only the way forward" server:1 server:2
-by_hand --set "check sum=${ADMIN_SHA}" --stops-at "step 2 did not name a way" server:1 server:4
+by_hand --set "check sum=${ADMIN_SHA}" --stops-at "there is only the way forward" server:1 server:4
 snapshot_pool_state desktop "${WORK_DIR}/reopening.after"
 diff -u "${WORK_DIR}/reopening.before" "${WORK_DIR}/reopening.after" >&2 || { echo "::error::a step that stopped has changed something" >&2; exit 1; }
 [ "$(docker inspect --format '{{.Id}} {{.State.StartedAt}}' "$(dc ps -q gateway)")" = "$gateway_was" ] || { echo "::error::a step that stopped has restarted the gateway" >&2; exit 1; }
 cp "$kept" "$move_file"
 section_done "H1. the move file says reopening: the steps stop at the first look, nothing changed"
 
-way_a=(server:1 server:2 server:3 server:4 server:5 server:6 server:7 server:8 server:9 server:10 server:11 server:15 server:16)
-#    The database's container is gone, and the Compose file names another volume: the steps stop before anything starts,
-#    and no volume is made. Then the right Compose file, from step 1 again: the database comes back on its own volume.
+by_hand_steps=(server:1 server:2 computer:3 server:4 computer:5 server:6 computer:7)
+#    The action that this state does not allow: the script refuses it, the usual token comes back, and that is all.
+by_hand_refused() {
+  local said="$1" code="$2" rc=0 out
+  snapshot_pool_state desktop "${WORK_DIR}/refused.before"; LC_ALL=C sort "${WORK_DIR}/.env" > "${WORK_DIR}/refused.env"
+  by_hand --set "what step 2 said=OK: desktop ${said}" --stops-at "the pool may still be closed" "${by_hand_steps[@]:0:5}"
+  # Why it refuses is asked once more, without the guide.
+  out="$(RESTORE_MOVE_ID="$(sed -n 's/^restore //p' <<<"$said")" run_wrapper "rehearsal-by-hand-refused" "${said%% *}" "" 0 ADMIN_TOKEN="$(cat "$token_file")" 2>&1)" || rc=$?
+  if [ "$rc" -eq 0 ] || ! grep -qF "(${code})" <<<"$out"; then echo "::error::${said}: rc=${rc}, want (${code})" >&2; exit 1; fi
+  by_hand --first-may-stop server:1 server:6
+  snapshot_pool_state desktop "${WORK_DIR}/refused.after"
+  diff -u <(grep -v '^\.env ' "${WORK_DIR}/refused.before") <(grep -v '^\.env ' "${WORK_DIR}/refused.after") >&2 || { echo "::error::a refused ${said%% *} has changed something" >&2; exit 1; }
+  LC_ALL=C sort "${WORK_DIR}/.env" | cmp - "${WORK_DIR}/refused.env" || { echo "::error::a refused ${said%% *} has changed .env" >&2; exit 1; }
+  rm -f "${WORK_DIR}/refused.env"
+  echo ">>> [by hand] ${said%% *} refused: ${code}, nothing changed"
+}
+by_hand_refused "restore rehearsal-by-hand-closed" restore_no_backup
+#    With the database's container gone: it comes back on its own volume, before the cells.
 hand_volume="$(docker inspect --format '{{range .Mounts}}{{.Name}}{{end}}' "$(dc ps -q elsa-desktop-db)")"
 if [ -z "$hand_volume" ] || ! grep -q "^DB_VOLUME=${hand_volume}/[0-9]*\$" "$move_file"; then echo "::error::the move file does not name the volume of the database" >&2; exit 1; fi
-hand_second="${PROJ}-by-hand-second"
 dc stop -t 60 elsa-desktop-db >/dev/null; dc rm -f elsa-desktop-db >/dev/null
-cp "${WORK_DIR}/docker-compose.cells.yml" "${WORK_DIR}/by-hand.cells.yml"
-sed -i "s|^  elsa-desktop-pg: {}\$|  elsa-desktop-pg: {name: ${hand_second}}|" "${WORK_DIR}/docker-compose.cells.yml"
-grep -q "name: ${hand_second}" "${WORK_DIR}/docker-compose.cells.yml" || { echo "::error::could not name another volume" >&2; exit 1; }
-by_hand --stops-at "volume is not the one of the move file" "${way_a[@]:0:8}"
-if docker volume inspect "$hand_second" >/dev/null 2>&1 || [ -n "$(dc ps -aq elsa-desktop-db)" ] || [ -n "$(dc ps -q desktop-cell-1 desktop-cell-2)" ]; then
-  echo "::error::a step that stopped has made a volume, or started the database or a cell" >&2; exit 1
-fi
-cp "${WORK_DIR}/by-hand.cells.yml" "${WORK_DIR}/docker-compose.cells.yml"
-section_done "H2a. another volume in the Compose file: the steps stop, no volume is made, nothing is started"
-
-by_hand "${way_a[@]}"
+by_hand "${by_hand_steps[@]}"
 [ "$(docker inspect --format '{{range .Mounts}}{{.Name}}{{end}}' "$(dc ps -q elsa-desktop-db)")" = "$hand_volume" ] || { echo "::error::the database is not back on its volume" >&2; exit 1; }
-assert_by_hand_done "way A" same_containers
-section_done "H2. killed after closing, before a new cell, the database's container gone: by hand back on the old cells, runs and flow list as before"
+assert_by_hand_done "killed after the stop" same_containers
+section_done "H2. killed after both cells stopped: restore refused with nothing changed, then start_again opens the old cells, also with the database's container gone"
+
+#    Killed earlier: one cell offline and both running, and in the middle of the stop.
+for at in after_one_offline during_stop; do
+  kill_pg_at "$at" "rehearsal-by-hand-${at//_/-}" upgrade "$NEW_TAG"
+  if [ "$at" = after_one_offline ] && [ "$(dc ps -q desktop-cell-1 desktop-cell-2 | grep -c .)" != "2" ]; then echo "::error::not both cells run after the kill" >&2; exit 1; fi
+  by_hand "${by_hand_steps[@]}"
+  assert_by_hand_done "killed at ${at}" same_containers
+done
+section_done "H3. killed with cells that still run: start_again opens the pool, runs and flow list as before"
 
 pool_as_it_is "$before" new_containers
 kill_pg_at "after_one_started" "rehearsal-by-hand-started" upgrade "$NEW_TAG"
@@ -1696,12 +1707,13 @@ for case_ in reopening:reopening_locked fix_forward:reopening_locked unreadable:
   diff -u "${WORK_DIR}/no-restore.before" "${WORK_DIR}/no-restore.after" >&2 || { echo "::error::a refused restore has changed something" >&2; exit 1; }
   echo ">>> [by hand] restore refused, move file ${case_%%:*}: ${case_#*:}"
 done
-section_done "H3. restore refused when reopening had begun, or the move file can't be read or is gone"
+by_hand_refused "start_again rehearsal-by-hand-started" other_action
+section_done "H4. a new cell was started: start_again refused; restore refused when reopening had begun, or the move file can't be read or is gone"
 
-by_hand server:1 server:2 computer:3 server:4 computer:12 server:13 computer:14 server:15 computer:16
-assert_by_hand_done "way B" new_containers
+by_hand "${by_hand_steps[@]}"
+assert_by_hand_done "killed after the first new cell" new_containers
 rm -f "$token_file"
-section_done "H4. killed after the first new cell: restore from a checkout with the emergency token, runs and flow list as before"
+section_done "H5. killed after the first new cell: restore opens the old cells, runs and flow list as before"
 exit 0  # the refusal summary below is for the other parts
 fi
 

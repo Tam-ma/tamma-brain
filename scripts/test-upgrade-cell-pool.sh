@@ -5995,6 +5995,40 @@ e["payload"] = base64.urlsafe_b64encode(json.dumps(d).encode()).decode().rstrip(
     out="$(o_step "$out")" || fail "O25 ($from): the printed step stopped: $out"
     o_open || fail "O25 ($from): the printed step did not open the pool: $out"
   }
+  # O27: whatever point a move is killed at before anything has changed, with its cells running, offline or stopped:
+  # start_again opens the pool on its old image and leaves the database alone. $3: what the cells are like by then.
+  o_kill_ends() {
+    local act="$1" at="$2" how="${3:-}" args=() more=() c
+    case "$act" in
+      restore) o_arrive restore///no; args=(RESTORE_MOVE_ID=op-o) ;;
+      *) f_reset; args=(TARGET_IMAGE="$F_NEW") ;;
+    esac
+    if [ "$at" = after_one_registered ]; then more=(STUB_UNEXP_LATE=1 STUB_UNEXP_NB=some); fi
+    o_run_killed "$act" "$at" "${args[@]}" "${more[@]}"
+    grep -qx 'CELLS_STARTED=no' "$stub/u/state/move-desktop.env" || fail "O27 ($act, $at): the move file does not say that no cell was started"
+    if grep -qE '^(PHASE|DB_STATE)=[a-z]' "$stub/u/state/move-desktop.env"; then fail "O27 ($act, $at): the move file says that something was changed"; fi
+    if [ "$act/$at" = "upgrade/after_one_offline" ]; then
+      for c in 1 2; do if grep -q '^exited' "$stub/u/cell_state.desktop-cell-$c" 2>/dev/null; then fail "O27 ($act, $at): cell $c does not run"; fi; done
+    fi
+    # Right after the move file was written both cells still take runs.
+    if [ "$how" = open ]; then for c in 1 2; do echo active > "$stub/u/status.desktop-cell-$c"; done; fi
+    S_TAG=sha-7b9904a s_opens "$act killed at $at${how:+, $how}"
+    grep -qx 'TAMMA_ELSA_DESKTOP_IMAGE=.*:sha-7b9904a' "$stub/u/.env" || fail "O27 ($act, $at): .env does not name the old image: $(cat "$stub/u/.env")"
+  }
+  # Once the database work has begun it refuses, and nothing is any different than before; so does a restore without a backup.
+  o_kill_refuses() {
+    local act="$1" at="$2" word="$3" why="$4" args=(TARGET_IMAGE="$F_NEW") more=() before="" after="" out="" rc=0
+    if [ "$act" = restore ]; then o_arrive upgrade///yes; args=(RESTORE_MOVE_ID=op-o); else f_reset; fi
+    o_run_killed "$act" "$at" "${args[@]}"
+    if [ "$word" = restore ]; then more=(RESTORE_MOVE_ID=op-o-kill); fi
+    before="$(cat "$stub/u/state/move-desktop.env" "$stub/u/.env" "$stub/u"/status.*)"
+    out="$(run_u op-o-other "$word" "${more[@]}" 2>&1)" || rc=$?
+    after="$(cat "$stub/u/state/move-desktop.env" "$stub/u/.env" "$stub/u"/status.*)"
+    if [ "$rc" -eq 0 ] || ! grep -q "failed ($why)" <<<"$out"; then fail "O27 ($act killed at $at, then $word): not refused with $why: $out"; fi
+    [ "$before" = "$after" ] || fail "O27 ($act killed at $at, then $word): a file or a cell's state changed: $(diff <(echo "$before") <(echo "$after"))"
+    o_vol_untouched "$act killed at $at, then $word"
+  }
+
   # O26: a tag that the other pool has for another image stays as it is: this move refuses and says so. If the other pool has the
   # recorded image, too, or doesn't have the tag, the tag is pointed to that image.
   o_others_tag() {
@@ -6141,11 +6175,11 @@ TABLE
   # O12: start_again. The pool has no running cell, no move is open, and the database has a run that waits.
   s_state() { cat "$stub/u/.env" "$stub/u/state/done-desktop.env" "$stub/u/pool-desktop.env"; ls "$stub/u/state"; }
   s_opens() {
-    local what="$1" out; shift
+    local what="$1" tag="${S_TAG:-sha-e290001}" out; shift
     out="$(run_u op-s-again start_again STUB_OPEN_RUNS=some "$@" 2>&1)" || fail "O12 ($what): failed: $out"
-    grep -q '^POOL_MOVE_DONE action=start_again pool=desktop tag=sha-e290001$' <<<"$out" || fail "O12 ($what): no POOL_MOVE_DONE: $out"
+    grep -q "^POOL_MOVE_DONE action=start_again pool=desktop tag=${tag}\$" <<<"$out" || fail "O12 ($what): no POOL_MOVE_DONE: $out"
     o_open || fail "O12 ($what): the pool is not open"
-    [ "$(cat "$stub/u/running_img.desktop-cell-"[12] | sort -u)" = "sha256:stub-sha-e290001" ] || fail "O12 ($what): the cells do not have the recorded image"
+    [ "$(cat "$stub/u/running_img.desktop-cell-"[12] | sort -u)" = "sha256:stub-${tag}" ] || fail "O12 ($what): the cells do not have the recorded image"
     if grep -qE '^db_(drop|restore|dump)$' "$stub/u/log"; then fail "O12 ($what): the database was emptied, loaded or dumped"; fi
     if grep '^compose up ' "$stub/u/log" | grep -qv -- '--no-recreate'; then fail "O12 ($what): a container could have been replaced"; fi
   }
@@ -6253,6 +6287,13 @@ TABLE
   for from in back upgrade/reopening//yes; do o_run "o24-unnoted-${from//\//-}" o_stop_unnoted "$from"; done
   for from in upgrade///no upgrade/reopening//yes; do o_run "o25-${from//\//-}" o_file_cut "$from"; done
   for from in back reopening; do for w in other unread same none; do o_run "o26-$from-$w" o_others_tag "$from" "$w"; done; done
+  o27=0
+  for w in "ends upgrade after_one_offline" "ends upgrade after_one_offline open" "ends upgrade during_stop" "ends upgrade after_stop" "ends upgrade during_write_settings" "ends upgrade after_one_registered" \
+    "ends reset_empty after_one_offline" "ends reset_empty during_stop" "ends reset_empty after_stop" "ends restore during_stop" "ends restore after_stop" \
+    "refuses reset_empty between_drop_and_create start_again other_action" "refuses restore between_drop_and_create start_again other_action" \
+    "refuses restore during_load start_again other_action" "refuses upgrade after_one_offline restore restore_no_backup"; do
+    o27=$((o27 + 1)); read -r -a ke_args <<<"$w"; o_run "o27-$o27" "o_kill_${ke_args[0]}" "${ke_args[@]:1}"
+  done
   o18=0
   for vb in "upgrade///no upgrade named" "upgrade///no upgrade down" "upgrade///yes restore both-other" "upgrade///yes upgrade unread" "restore//restore/yes restore both-other" \
     "reset_empty/db_done//yes reset_empty named" "upgrade/reopening//yes upgrade on-other" "upgrade/reopening//yes upgrade new-data" "none start_again named" "none start_again down"; do

@@ -352,7 +352,7 @@ In both cases it may start what the cells depend on before it touches a cell: th
 
 **Known limit.** In two states there is no other way than repeating the saved action: a `restore` whose backup is loaded (`PHASE=db_done` or `reopening`), and a `reset_empty` that is reopening. If the saved image does not start there, the pool stays closed and nothing is lost. The message then says "tell the coordinator", with the state it found and the ID of the image. There is no dispatch for this case, by design.
 
-**Known limit: changes by hand.** While a move or a deploy runs, nobody changes files, volumes or containers on the host by hand. The script compares what it can, but it doesn't protect against that. The steps under "If GitHub fails in the middle of a move" hold the deploy lock, so no move or deploy runs next to them.
+**Known limit: changes by hand.** While a move or a deploy runs, nobody changes files, volumes or containers on the host by hand. The script compares what it can, but it doesn't protect against that. The steps under "If GitHub fails in the middle of a move" change containers only through the move script, which holds the deploy lock, and take the same lock for the gateway's restart.
 
 **Going back by itself.** If an `upgrade` fails after closing but before it starts the first new cell, or a `reset_empty` before it touches the database (or its connection is lost, or it is stopped by a signal), it starts the old cells again, checks them, and opens the pool: `Pool '<pool>' is OPEN again on its old image; nothing was changed`. A Studio of the pool, or its tunnel, that runs is stopped with the cells, and the move goes on only when neither runs any more (`stop_studio`), because everything that uses the pool's cells has to be stopped first. What the move stopped is started again when it goes back; if that fails, the log has the command to start it by hand, because no normal deploy starts it. The dispatch still fails, and that move has ended. The old cells open again only with the list the store has now; if the store cannot be read, with the newest list this move has seen, and the log says so. The newest answer of each cell counts for this. A newer list number that any attempt of this move has seen (in the store, in a cell, or in the check of unfinished runs) counts from then on, also when the store cannot be read later; both cells must hold the same list, else the pool stays closed and the next step is to repeat the `upgrade`. From the first new cell on, the database may have changed, so the way back is `restore`. `restore` is not checked for open runs, because it puts back what the check has already seen. Going back to an older image once reopening has begun, or after the pool is open again, follows the same rule: with an open run it is refused. A `SIGKILL` or a host that goes down can't be handled by the script: use the table below.
 
@@ -384,52 +384,76 @@ The K3s reference in section 6 has no such forwarder, and its network policies b
 
 Use this only when a move has stopped half-way **and** GitHub Actions can't be used. If GitHub works, use the table above.
 
-**Which version the steps belong to:** the move script as of #192 and #205, which writes the database's volume (`DB_VOLUME`) and a stop that it gave (`STOP_GIVEN`) into its move file. They also need one normal deploy with both of these before the move, because that puts the volume check (`apply-pool-pins.sh`) on the server. Step 2 looks for the volume in the move file and, for way A, for that check on the server. It says `STOP` if one is missing.
+**What you need. Get all of it before you begin:**
+
+- a login on the server as the deploy user;
+- a computer with bash 4 or newer (`bash --version`) and a checkout of this repository, at the commit that the move's last attempt ran from (its workflow run names it);
+- from that computer, SSH to the server as the deploy user with a key that asks for no password, and a known-hosts file with the server's key.
+
+The steps start the same move script that the workflow starts, with `start_again` or `restore`. The script makes all its checks, and it decides whether that is possible: when it refuses, everything stays as it was. The steps only give it what else comes from GitHub: an admin token, the SSH data and the files of the checkout.
+
+**Which version the steps belong to:** the move script as of #192 and #205, which writes the database's volume (`DB_VOLUME`) and a stop that it gave (`STOP_GIVEN`) into its move file. Step 2 looks for the first in the move file, step 3 for the second in the checkout.
 
 First look at what can wait:
 
 | State | What still works | Can it wait? |
 |---|---|---|
-| Before closing | everything | Yes, as long as you like. |
-| Closed, no new cell started | the other pool | Nothing is lost by waiting, but this pool gives no service. Way A opens it again. |
-| Database work not finished, or a new cell started | the other pool | Nothing is lost by waiting: the checked backup is there. Never start a cell by hand here. Way B opens the pool again. After a `reset_empty` whose database work is finished (`PHASE=db_done`) there is no way by hand: wait for GitHub. |
+| Before closing | everything | Yes, as long as you like. Leave the pool alone. |
+| Closed, no new cell started, also when old cells still run | the other pool | Nothing is lost by waiting, but this pool gives no service. `start_again` opens it on its old image. |
+| Database work not finished, or a new cell started | the other pool | Nothing is lost by waiting: the checked backup is there. `restore` opens the pool with it. After a `reset_empty` whose database work is finished (`PHASE=db_done`) there is no way by hand: wait for GitHub. |
 | Reopening had begun | the pool, if one of its cells is active | Yes. There is no way back to the old cells, because the new ones may have taken runs that the backup does not have. Wait for GitHub, then start the same action with the same tag. |
 
 Rules for all steps:
 
-- Way B (`restore`) needs the word of whoever coordinates the move. So does everything after a `STOP` that you can't explain. "The coordinator" in the steps is this person.
+- `restore` needs the word of whoever coordinates the move. So does everything after a `STOP` that you can't explain. "The coordinator" in the steps is this person.
 - If the last message of the move says "do nothing by hand and tell the coordinator" (`database_volume`, `database_after_start`), do that, and don't begin with these steps.
-- These steps are for a move that no longer runs. Step 1 checks that and holds the lock, so no move or deploy runs next to them.
-- You need a login on the server as the deploy user. Way B also needs a checkout of the commit that the last attempt of the move ran from (its workflow run names it), on a computer with bash 4 or newer that can log in there.
-- Type `bash` first. Use the same window for all steps on the server, and another one for all steps on your computer. Keep both open to the end.
+- Type `bash` first. Use one window for all steps on the server, and another one for all steps on your computer. Keep both open to the end.
 - Fill in what stands in `<…>`, paste one block, and read its last line. `OK` means: go on. **`STOP` means: do not go on,** and do what it says instead.
-- The text above a block and the lines with `#` in it say what it changes.
-- From step 4 on, always finish with steps 15 and 16, also after a `STOP`.
-- A window was closed by mistake? Begin again at step 1. If the pool is open already, do steps 1 and 15.
-- Steps 4 and 15 restart the gateway. Both pools are interrupted for some seconds each time. Between them the gateway refuses the usual admin token, so other callers of the admin API get an error until step 15 is done.
-- **There is no way by hand for a pool that stopped while reopening, also when none of its cells is active.** Don't start or register a cell, don't change the move file, and don't restore. Wait for GitHub.
-- Never put an older copy of the move file back. The steps trust what it says.
+- The text above a block and the lines with `#` in it say what it changes. A block in the wrong place says `STOP` and changes nothing.
+- From step 4 on, always finish with steps 6 and 7, also after a `STOP`. Until then don't start a deploy.
+- A window was closed by mistake? Begin again at step 1. It says so if step 6 has to be done first.
+- Steps 4 and 6 restart the gateway. Both pools are interrupted for some seconds each time. Between them the gateway refuses the usual admin token, so other callers of the admin API get an error until step 6 is done.
+- **There is no way by hand for a pool that stopped while reopening, also when none of its cells is active.** Don't stop, start or register a cell by hand, in no state. Don't change the move file, and never put an older copy of it back. The script trusts what it says.
 
-**Is it still running?** A lost connection does not always end the move. It can go on for up to 198 minutes, and it opens the pool again by itself where it can. If this says `STOP`, wait and paste it again. Do not end the script.
+**Is it still running?** A lost connection does not always end the move. It can go on for up to 198 minutes, and it opens the pool again by itself where it can. If this says that something runs, wait and paste it again. Do not end the script.
 
 ```sh
 # step 1, on the server
-POOL=<pool>   # desktop or saas
-cd /opt/tamma-brain/deploy
+POOL='<pool>'   # desktop or saas
 S=/opt/tamma-brain/upgrade-state
-M="$S/move-$POOL.env"
 H=TAMMA_BRAIN_ADMIN_TOKEN_SHA256
-WAY=
 umask 077
-unset TAMMA_ELSA_DESKTOP_IMAGE TAMMA_ELSA_SAAS_IMAGE TAMMA_ELSA_SERVER_IMAGE
 DC=(docker compose -f docker-compose.cells.yml --profile shared-stores)
-if grep -q '^CLOUDFLARE_TUNNEL_TOKEN=.' .env; then DC+=(--profile tunnel); fi
-if grep -q '^FLOWS_DESKTOP_RELAY_HOST=.' .env; then DC+=(--profile flows-desktop); fi
-if grep -q '^FLOWS_SAAS_RELAY_HOST=.' .env; then DC+=(--profile flows-saas); fi
-# These two only change something when a later step uses them.
-put() {   # file, name, value: writes this one line, keeps all others
-  { grep -v "^$2=" "$1"; printf '%s=%s\n' "$2" "$3"; } > "$1.by-hand" || return 1
-  [ "$(grep -vc "^$2=" "$1")" = "$(grep -vc "^$2=" "$1.by-hand")" ] && mv "$1.by-hand" "$1"
+# What the steps on the server use. Nothing of it runs yet.
+none_kept() {   # only reads: no earlier try has left its emergency token in place
+  if [ -e "$S/admin-hash.before" ]; then echo "STOP: the gateway may still accept an emergency token, nothing was changed; do step 6 now, then begin again at step 1"; return 1; fi
+}
+alone() {   # this is the server, nothing else runs, and this window takes the lock, so that no deploy, backup or move starts
+  if ! cd /opt/tamma-brain/deploy || [ ! -w .env ] || [ ! -f docker-compose.cells.yml ]; then echo "STOP: this is not the deploy user, or not the server; log in there as the deploy user and paste this step again"; return 1; fi
+  if pgrep -f 'upgrade-cell-pool[.]sh' >/dev/null; then echo "STOP: the move still runs; wait and paste this step again"; return 1; fi
+  exec 9>>"$S/deploy.lock"
+  if ! flock -n 9; then exec 9>&-; echo "STOP: a deploy, a backup or a part of the move still runs; wait and paste this step again"; return 1; fi
+}
+look() (   # only reads: what the move file says now, and which action belongs to that
+  M="$S/move-$POOL.env" DB_VOLUME=
+  if [ ! -f "$M" ]; then echo "STOP: there is no unfinished move of $POOL; close the window"; exit 1; fi
+  if grep -Evq "^[A-Z0-9_]+=(''|([A-Za-z0-9_./:@=+,%~-]|\\\\.)+)$" "$M" || [ "$(grep -Ec '^(MOVE_ID|MOVE_ACTION|OLD_IMAGE|OLD_IMAGE_ID|PHASE|DB_STATE|CELLS_STARTED|BACKUP_FILE)=' "$M")" != 8 ]; then
+    echo "STOP: the move file can't be read; leave it as it is, close the window and tell the coordinator"; exit 1
+  fi
+  . "$M"
+  case "$PHASE/$DB_STATE/$CELLS_STARTED/$MOVE_ACTION" in
+    //no/*) DO=start_again ;;
+    /restore/* | /reset_empty/* | //yes/* | db_done//*/restore) DO=restore ;;
+    reopening/* | fix_forward/*) echo "STOP: reopening had begun, there is only the way forward; close the window and wait for GitHub"; exit 1 ;;
+    *) echo "STOP: this is not a state these steps are for; close the window, wait for GitHub and tell the coordinator"; exit 1 ;;
+  esac
+  if [[ ! "$DB_VOLUME" =~ ^[A-Za-z0-9][A-Za-z0-9_.-]*/[0-9]+$ ]]; then echo "STOP: the move file does not say which volume the database is on; close the window and tell the coordinator"; exit 1; fi
+  if [ "$DO" = restore ] && [ ! -f "$BACKUP_FILE" ]; then echo "STOP: the move file names no backup that is there; close the window and tell the coordinator"; exit 1; fi
+  echo "OK: $POOL $DO $MOVE_ID"
+)
+one_hash() { [ "$(grep -c '' "$1")" = 1 ] && grep -Eqx "$H=[0-9A-Fa-f]{64}" "$1"; }   # only reads: the file is one whole line with a check sum
+put_hash() {   # writes this check sum into .env and keeps all other lines
+  { grep -v "^$H=" .env; printf '%s=%s\n' "$H" "$1"; } > .env.by-hand && [ "$(grep -vc "^$H=" .env)" = "$(grep -vc "^$H=" .env.by-hand)" ] && mv .env.by-hand .env
 }
 restart_gateway() {   # with the settings of .env, on the image that is there
   "${DC[@]}" up --pull never -d --no-deps --wait --wait-timeout 60 gateway </dev/null || return 1
@@ -439,11 +463,9 @@ restart_gateway() {   # with the settings of .env, on the image that is there
   done
   return 1
 }
-# Takes the lock, so that no deploy, backup or move starts while this window is open.
-exec 9>>"$S/deploy.lock"
-if [ ! -w .env ] || [ ! -f docker-compose.cells.yml ]; then echo "STOP: this is not the deploy user, or not the server; log in there as the deploy user and paste this step again"
-elif pgrep -f 'upgrade-cell-pool[.]sh' >/dev/null; then echo "STOP: the move still runs; wait and paste this step again"
-elif ! flock -n 9; then echo "STOP: a deploy, a backup or a part of the move still runs; wait and paste this step again"
+if ! alone; then :
+elif ! none_kept; then :
+elif [[ ! "$POOL" =~ ^(desktop|saas)$ ]]; then echo "STOP: the pool is desktop or saas; fill it in and paste this step again"
 else echo "OK: nothing runs, and this window holds the lock"; fi
 ```
 
@@ -451,264 +473,111 @@ else echo "OK: nothing runs, and this window holds the lock"; fi
 
 ```sh
 # step 2, on the server
-if [ ! -f "$M" ]; then echo "STOP: there is no unfinished move of $POOL; if you came from a later step, do step 15, else close the window"
-elif [ ! -r "$M" ] || grep -Evq "^[A-Z0-9_]+=(''|([A-Za-z0-9_./:@=+,%~-]|\\\\.)+)$" "$M" \
-  || [ "$(grep -Ec '^(MOVE_ID|MOVE_ACTION|OLD_IMAGE|OLD_IMAGE_ID|PHASE|DB_STATE|CELLS_STARTED|STUDIO_STOPPED)=' "$M")" != 8 ]; then
-  echo "STOP: the move file can't be read; leave it as it is, close the window and tell the coordinator"
-else
-  WAY= DB_VOLUME=
-  . "$M"
-  case "$PHASE/$DB_STATE/$CELLS_STARTED/$MOVE_ACTION" in
-    //no/*) FOUND=A ;;
-    /restore/* | /reset_empty/* | //yes/* | db_done//*/restore) FOUND=B ;;
-    reopening/* | fix_forward/*) FOUND=forward ;;
-    *) FOUND= ;;
-  esac
-  if [ "$FOUND" = forward ]; then echo "STOP: reopening had begun, there is only the way forward; close the window and wait for GitHub"
-  elif [ -z "$FOUND" ]; then echo "STOP: this is not a state these steps are for; close the window, wait for GitHub and tell the coordinator"
-  elif [[ ! "$DB_VOLUME" =~ ^[A-Za-z0-9][A-Za-z0-9_.-]*/[0-9]+$ ]]; then
-    echo "STOP: the move file does not say which volume the database is on; close the window and tell the coordinator"
-  elif [ "$FOUND" = B ] && [ ! -f "$BACKUP_FILE" ]; then
-    echo "STOP: the move file names no backup that is there; close the window and tell the coordinator"
-  elif [ "$FOUND" = A ] && ! grep -qF '[compose_file]' apply-pool-pins.sh; then
-    echo "STOP: the scripts on this server are older than these steps; close the window, wait for GitHub and tell the coordinator"
-  elif [ "$FOUND" = A ]; then WAY=A; echo "OK: way A, no new cell was started"
-  else WAY=B; echo "OK: way B, the move id is $MOVE_ID"; fi
-fi
+if ! type look >/dev/null 2>&1; then echo "STOP: this window has not done step 1; do step 1 first"
+elif none_kept; then look; fi
 ```
 
-- `way A`: steps 3 to 11, then 15 and 16. If the pool still works, it was never closed or is open again: leave it alone and close the window.
-- `way B`: steps 3 and 4, steps 12 to 14, then 15 and 16.
+- `OK` names the pool, the action to begin with, and the move. You need this line in step 3. If the pool still works, it was never closed or is open again: leave it alone and close the window.
 - `there is only the way forward`: see the last row of the table above. Close the window.
 - Any other `STOP`: close the window, leave everything as it is, and tell the coordinator.
-- A `STOP` in way A from step 6 on leaves the pool closed. Once GitHub works again and the database is the right one, `start_again` for this pool opens it on its old image.
 
-**A token for the emergency.** No one needs to know the usual admin token. This makes a new one that works until step 15. It stays in the window that made it: do not print it, and do not copy it anywhere. Only its check sum is shown, and that is no secret.
-
-Way A: do this on the server, and the gateway address is `http://127.0.0.1:8080`. Way B: do this on your computer, and it is the public address of the gateway, with `https://`.
+**A token for the emergency.** No one needs to know the usual admin token. This makes a new one that works from step 4 to step 6. It stays in this window: do not print it, and do not copy it anywhere. Only its check sum is shown, and that is no secret. The gateway address is the public one, with `https://`. The key file and the known-hosts file need their full paths. Nothing on the server is changed.
 
 ```sh
-# step 3, way A: on the server; way B: on your computer
-POOL=<pool>
-A=<gateway address>/v1/admin/cells
+# step 3, on your computer, in the folder of the checkout
+SAID='<what step 2 said>'   # the whole line, with OK
+A='<gateway address>/v1/admin/cells'
+KEY='<key file>'
+HOSTS='<known hosts file>'
+SERVER='<user and server>'
+PORT='<port>'
+POOL= DO= ID=
+if [[ "$SAID" =~ ^OK:\ (desktop|saas)\ (start_again|restore)\ ([A-Za-z0-9._-]+)$ ]]; then POOL="${BASH_REMATCH[1]}" DO="${BASH_REMATCH[2]}" ID="${BASH_REMATCH[3]}"; fi
 ADMIN_TOKEN="$(openssl rand -hex 32)"
 SUM="$(printf %s "$ADMIN_TOKEN" | openssl dgst -sha256 | sed 's/.* //')"
-api() { printf 'header = "Authorization: Bearer %s"\n' "$ADMIN_TOKEN" | curl -fsS --max-time 15 -K - "$@"; }
-cells() { api "$A" | python3 -c 'import json,sys; print(" ".join(sorted(c["cell_id"] + "=" + c["status"] for c in json.load(sys.stdin)["cells"])))'; }
-if [ "${#ADMIN_TOKEN}" = 64 ] && [ "${#SUM}" = 64 ]; then echo "OK: the check sum is $SUM"
-else echo "STOP: could not make a token; paste this step again"; fi
+api() { printf 'header = "Authorization: Bearer %s"\n' "$ADMIN_TOKEN" | curl -sS --max-time 15 -K - "$@"; }
+code() { api -o /dev/null -w '%{http_code}' "$A"; }
+cells() { api -f "$A" | python3 -c 'import json,sys; print(" ".join(sorted(c["cell_id"] + "=" + c["status"] for c in json.load(sys.stdin)["cells"])))' 2>/dev/null; }
+if type alone >/dev/null 2>&1; then echo "STOP: this is the window of the server; paste this step into the one of your computer"
+elif [ -z "$DO" ]; then echo "STOP: that is not the OK line of step 2; fill it in and paste this step again"
+elif ! bash -c '[ "${BASH_VERSINFO[0]}" -ge 4 ]' || [ ! -f deploy/hetzner/invoke-pool-move.sh ]; then echo "STOP: this needs bash 4 or newer, and the folder of the checkout; change to them and paste this step again"
+elif ! grep -q STOP_GIVEN deploy/hetzner/upgrade-cell-pool.sh; then echo "STOP: this checkout is older than the move; take the commit of its last attempt and paste this step again"
+elif [ ! -f "$KEY" ] || [ ! -f "$HOSTS" ] || ! ssh -p "$PORT" -i "$KEY" -o BatchMode=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile="$HOSTS" -o ConnectTimeout=15 "$SERVER" true </dev/null; then
+  echo "STOP: could not log in on the server with this key and this known-hosts file; put that right and paste this step again"
+elif [ "$(code)" != 401 ]; then echo "STOP: the gateway does not answer at this address as it should; put that right and paste this step again"
+elif [ "${#ADMIN_TOKEN}" != 64 ] || [ "${#SUM}" != 64 ]; then echo "STOP: could not make a token; paste this step again"
+else echo "OK: the check sum is $SUM"; fi
 ```
 
-**Let the gateway accept it.** The old line of `.env` is kept aside, and the gateway starts again from the image it runs on. The closed cells stay closed.
+**Let the gateway accept it.** This keeps the old line of `.env` aside, writes the new one, and starts the gateway again from the image it runs on. Closed cells stay closed. Then it frees the lock, because the move script takes it itself.
 
 ```sh
 # step 4, on the server
-NEW_SUM=<check sum>
-GW="$("${DC[@]}" ps -q gateway)"
-IMAGE="$(sed -n 's/^TAMMA_BRAIN_IMAGE=//p' .env)"
-if [ -z "$WAY" ]; then echo "STOP: step 2 did not name a way; do nothing here and close the window"
+NEW_SUM='<check sum>'
+if ! type alone >/dev/null 2>&1; then echo "STOP: this window has not done step 1; do step 1 first"
+elif ! alone || ! none_kept || ! look; then :
+elif [[ ! "$NEW_SUM" =~ ^[0-9a-f]{64}$ ]]; then echo "STOP: that is not the check sum of step 3, nothing was changed; fill it in and paste this step again"
 elif ! grep -q '^TAMMA_BRAIN_REDIS_URL=redis' .env; then echo "STOP: without Redis the gateway would forget that the pool is closed; nothing was changed, close the window and tell the coordinator"
-elif [ -z "$GW" ] || [ "$(docker inspect --format '{{.Image}}' "$GW")" != "$(docker image inspect --format '{{.Id}}' "$IMAGE")" ]; then
+elif GW="$("${DC[@]}" ps -q gateway)"; [ -z "$GW" ] || [ "$(docker inspect --format '{{.Image}}' "$GW")" != "$(docker image inspect --format '{{.Id}}' "$(sed -n 's/^TAMMA_BRAIN_IMAGE=//p' .env)")" ]; then
   echo "STOP: the gateway does not run, or .env names another image than it runs on; nothing was changed, close the window and tell the coordinator"
-else
-  # Keeps the old line aside, writes the new one into .env, and starts the gateway again.
-  if [ ! -s "$S/admin-hash.before" ]; then grep "^$H=" .env > "$S/admin-hash.before"; fi
-  if [ -s "$S/admin-hash.before" ] && put .env "$H" "$NEW_SUM" && restart_gateway; then echo "OK: the gateway is ready"
-  else echo "STOP: the gateway did not start again; do step 15 now"; fi
-fi
+# Keeps the old line aside: first under another name, so that the kept file is always whole.
+elif grep "^$H=" .env > "$S/admin-hash.new"; ! one_hash "$S/admin-hash.new" || ! mv "$S/admin-hash.new" "$S/admin-hash.before"; then
+  rm -f "$S/admin-hash.new"; echo "STOP: .env does not have one whole line $H; nothing was changed, close the window and tell the coordinator"
+# Writes the new line into .env, starts the gateway again, and frees the lock.
+elif put_hash "$NEW_SUM" && restart_gateway; then exec 9>&-; echo "OK: the gateway is ready, and the lock is free"
+else echo "STOP: the gateway did not start again; do step 6 now"; fi
 ```
 
-##### Way A: no new cell was started
-
-**Close the pool.** This takes both cells offline in the gateway, so that nothing new reaches them. It shows every cell with its state. If it says that the pool is open, there is nothing to go back to: do steps 15 and 16.
+**Open the pool on its old cells.** This starts the move script on the server with the action of step 2. `start_again` takes both cells offline, stops and starts what has to be, and opens the pool; the database stays as it is. `restore` stops the cells, loads the checked backup in place of the pool's database, starts the old cells and opens the pool. This can take many minutes, at the very most 198: keep the computer awake.
 
 ```sh
-# step 5, way A, on the server
-C="$(cells)"; echo "$C"
-if [[ " $C " == *" $POOL-cell-1=active $POOL-cell-2=active "* ]]; then echo "STOP: the pool is open, there is nothing to go back to; do steps 15 and 16"
-else
-  # Takes both cells offline in the gateway.
-  for n in 1 2; do api -X POST "$A/offline" -H 'content-type: application/json' --data-binary "{\"cell_id\":\"$POOL-cell-$n\"}" >/dev/null; done
-  C="$(cells)"; echo "$C"
-  if [[ " $C " == *" $POOL-cell-1=offline $POOL-cell-2=offline "* ]]; then echo "OK: both cells are offline"
-  else echo "STOP: could not take both cells offline; paste this step again. If it says so again, do steps 15 and 16, and tell the coordinator"; fi
-fi
+# step 5, on your computer, in the folder of the checkout
+UNCLEAN=0   # 1 only after (unclean_stop), see below
+C=
+if [ -n "${DO:-}" ] && [ -n "${ADMIN_TOKEN:-}" ]; then C="$(cells)"; echo "$C"; fi
+if [ -z "${DO:-}" ] || [ -z "${ADMIN_TOKEN:-}" ] || [ ! -f deploy/hetzner/invoke-pool-move.sh ]; then echo "STOP: this window has not done step 3, or is in another folder; nothing was changed. Do step 3 here first"
+elif [[ " $C " != *" $POOL-cell-1="*" $POOL-cell-2="* ]]; then echo "STOP: the gateway did not show the cells of $POOL to the emergency token; nothing was changed. Do step 4 if it is not done, else paste this step again; if it says so again, do step 6"
+elif [[ " $C " == *" $POOL-cell-1=active $POOL-cell-2=active "* ]]; then echo "STOP: the pool is open, nothing was changed; do steps 6 and 7"
+elif [ "$DO" = restore ] && [[ " $C " != *" $POOL-cell-1=offline $POOL-cell-2=offline "* ]]; then echo "STOP: a cell is open and may have taken runs that restore would lose; nothing was changed. Do steps 6 and 7, and tell the coordinator"
+elif ! KEYS="${KEYS:-$(mktemp -d)}" || ! ln -sf "$KEY" "$KEYS/id" || ! ln -sf "$HOSTS" "$KEYS/known_hosts"; then echo "STOP: could not make a folder for the names of the two files; nothing was changed. Paste this step again"
+# Starts the action on the server.
+elif ADMIN_TOKEN="$ADMIN_TOKEN" RUN_ATTEMPT=1 RESTORE_MOVE_ID="$(if [ "$DO" = restore ]; then echo "$ID"; fi)" \
+  bash deploy/hetzner/invoke-pool-move.sh "by-hand-$(date +%s)" "$DO" "$POOL" '' "$UNCLEAN" "$SERVER" "$PORT" "$KEYS" </dev/null; then echo "OK: the pool is open on its old cells"
+else echo "STOP: the pool may still be closed; read the lines above and the text after this step. In doubt do steps 6 and 7, and tell the coordinator"; fi
 ```
 
-**Stop both cells,** and check that they are the old ones. If the container of a cell is gone, this says `STOP`: then only `start_again` opens the pool, and that needs GitHub.
+After a `STOP` the script's own lines say what it found. Where they tell you to run the workflow, this is what stands for it here:
+
+- `pool_upgrade_action=start_again` or `restore`: paste step 5 again if that is the action of step 2. If it is the other one, do step 6 and begin again at step 1.
+- Any other action: there is no way by hand. Do steps 6 and 7, and wait for GitHub.
+- `(unclean_stop)`: a cell did not stop cleanly. Read its log, ask the coordinator, then paste step 5 with `UNCLEAN=1`.
+- `(start_again_image_gone)`: the old image is not on the server. Someone who may read the images has to log in there with `docker login ghcr.io`. Then paste step 5 again.
+- The lock is held: wait and paste step 5 again. After a lost connection the script may still run; steps 1 and 6 say so.
+- "do nothing by hand and tell the coordinator": do steps 6 and 7, and nothing else.
+
+**Put the usual admin token back.** This writes the kept line into `.env` and starts the gateway again.
 
 ```sh
-# step 6, way A, on the server
-# Stops both cells. Each gets up to a minute to end what it does.
-"${DC[@]}" stop -t 60 "$POOL-cell-1" "$POOL-cell-2" </dev/null
-FOUND="$(docker inspect --format '{{.State.Status}} {{.Image}}' $("${DC[@]}" ps -aq "$POOL-cell-1" "$POOL-cell-2"))"; echo "$FOUND"
-if [ "$FOUND" = "exited $OLD_IMAGE_ID"$'\n'"exited $OLD_IMAGE_ID" ]; then echo "OK: both cells are stopped and have the old image"
-else echo "STOP: not two stopped cells with the old image; do steps 15 and 16, and tell the coordinator"; fi
-```
-
-**Put the old settings back.** This also takes the backup out of the move file: once the old cells write again, it is out of date. And it notes that no stop is pending any more, because step 6 has confirmed it. The tag is only moved if the other pool does not use it for another image.
-
-```sh
-# step 7, way A, on the server
-OTHER=saas; if [ "$POOL" = saas ]; then OTHER=desktop; fi
-tag_is_free() {   # only reads: the other pool does not have the old tag for another image
-  local ids used= named
-  if [ "$(docker image inspect --format '{{.Id}}' "$OLD_IMAGE" 2>/dev/null)" = "$OLD_IMAGE_ID" ]; then return 0; fi
-  ids="$("${DC[@]}" ps -aq "$OTHER-cell-1" "$OTHER-cell-2")" || return 1
-  if [ -n "$ids" ]; then used="$(docker inspect --format '{{.Config.Image}} {{.Image}}' $ids)" || return 1; fi
-  used="$(awk -v tag="$OLD_IMAGE" '$1 == tag { print $2 }' <<<"$used" | sort -u)"   # what the other pool's cells have under this tag
-  if [ -n "$used" ] && [ "$used" != "$OLD_IMAGE_ID" ]; then return 1; fi
-  named="$(sed -n "s/^TAMMA_ELSA_${OTHER^^}_IMAGE=//p" .env)"
-  if [ -z "$named" ]; then named="$(sed -n 's/^TAMMA_ELSA_SERVER_IMAGE=//p' .env)"; fi
-  if [ "$named" = "$OLD_IMAGE" ] && [ -z "$used" ] && docker image inspect "$OLD_IMAGE" >/dev/null 2>&1; then return 1; fi
-}
-old_settings() {
-  # Lets the old tag name the old image again.
-  if [ "$(docker image inspect --format '{{.Id}}' "$OLD_IMAGE")" != "$OLD_IMAGE_ID" ]; then docker tag "$OLD_IMAGE_ID" "$OLD_IMAGE" || return 1; fi
-  # Writes the old image into .env, and the old resume setting into the pool's own file.
-  put .env "TAMMA_ELSA_${POOL^^}_IMAGE" "$OLD_IMAGE" || return 1
-  if [ -n "$OLD_RESUME" ]; then echo "TAMMA_BRAIN_CELL_RESUME_UNCLAIMED=$OLD_RESUME" > "pool-$POOL.env" || return 1
-  else rm -f "pool-$POOL.env"; fi
-  # Takes the backup, the time of closing and the stop out of the move file. The backup itself stays where it is.
-  if [ "$MOVE_ACTION" = restore ]; then put "$M" MOVE_ACTION upgrade || return 1; fi
-  put "$M" BACKUP_FILE "''" && put "$M" BACKUP_SHA256 "''" && put "$M" CLOSED_AT "''" && put "$M" STOP_GIVEN "''"
-}
-if ! tag_is_free; then echo "STOP: the other pool uses the old tag for another image, or that can't be read; nothing was changed here. Do steps 15 and 16, and tell the coordinator"
-elif old_settings; then echo "OK: the old settings are back"
-else echo "STOP: could not write the old settings; paste this step again. If it says so again, do steps 15 and 16, and tell the coordinator"; fi
-```
-
-**Start the database, then the old cells.** The cells only start on the data the move began with: the volume and PostgreSQL's own number for the data on it have to be those of the move file. If this says that they are not, do nothing more by hand on this pool. The database and the cells can take up to 4 minutes each.
-
-```sh
-# step 8, way A, on the server
-DB="elsa-$POOL-db"
-volume_fits() {   # only reads: the Compose file names the volume of the move file, it is there, and the database has its data on it alone
-  [ "$("${DC[@]}" config --format json | python3 -c 'import json,sys; c=json.load(sys.stdin); print(*[c["volumes"][v["source"]]["name"] for v in c["services"][sys.argv[1]]["volumes"] if v["type"] == "volume" and v["target"] == "/var/lib/postgresql/data"])' "$DB")" = "${DB_VOLUME%/*}" ] \
-    && bash ./apply-pool-pins.sh --check-volume docker-compose.cells.yml .env "$POOL-cell-1=$POOL $POOL-cell-2=$POOL" </dev/null
-}
-data_fits() {   # only reads: PostgreSQL's own number for its data
-  [ "$("${DC[@]}" exec -T "$DB" sh -c 'psql -X -U "$POSTGRES_USER" -d postgres -tAc "SELECT system_identifier FROM pg_control_system()"' </dev/null)" = "${DB_VOLUME##*/}" ]
-}
-if ! volume_fits; then echo "STOP: the database's volume is not the one of the move file, or that can't be read; nothing was started. Do steps 15 and 16, and tell the coordinator"
-# Starts the database if it does not run. One that is there is not replaced.
-elif ! "${DC[@]}" up --pull never -d --no-recreate --wait --wait-timeout 240 "$DB" </dev/null; then
-  echo "STOP: the database did not start healthy; paste this step again. If it says so again, do steps 15 and 16, and tell the coordinator"
-elif ! data_fits; then echo "STOP: the database has other data than the move began with, or can't be asked; no cell was started. Do steps 15 and 16, and tell the coordinator"
-# Starts both old cells on this database.
-elif "${DC[@]}" up --pull never -d --no-recreate --wait --wait-timeout 240 "$POOL-cell-1" "$POOL-cell-2" </dev/null; then echo "OK: both cells are healthy"
-else echo "STOP: the old cells did not start healthy; the pool stays closed. Do steps 15 and 16, and tell the coordinator"; fi
-```
-
-**Do both have the same flow list?** It waits up to a minute for that.
-
-```sh
-# step 9, way A, on the server
-flows() { "${DC[@]}" exec -T "$1" curl --http2-prior-knowledge -sS --max-time 5 http://localhost:8080/internal/brain/v1/health </dev/null \
-  | python3 -c 'import json,sys; h=json.load(sys.stdin); print(h["ready"], h["flows"]["channel"], h["flows"]["seq"])' 2>/dev/null; }
-SAME=
-for i in {1..30}; do
-  L1="$(flows "$POOL-cell-1")"; L2="$(flows "$POOL-cell-2")"
-  if [ "$L1" = "$L2" ] && [[ "$L1" =~ ^True\ "$FLOW_CHANNEL"\ [0-9]+$ ]] && [ "${L1##* }" -ge "$FLOW_SEQ" ]; then SAME=yes; break; fi
-  sleep 2
-done
-echo "$L1 / $L2"
-if [ "$SAME" = yes ]; then echo "OK: both cells are ready with the same list"
-else echo "STOP: a cell is not ready, or does not have the flow list it needs; the pool stays closed. Do steps 15 and 16, and tell the coordinator"; fi
-```
-
-**Open the pool.** This registers both cells in the gateway as they were before the move. First it looks whether the saved registrations are exactly these two.
-
-```sh
-# step 10, way A, on the server
-if ! python3 -c 'import json,sys; p=sys.argv[2]; assert sorted(c["cell_id"] for c in json.load(open(sys.argv[1]))) == [p + "-cell-1", p + "-cell-2"]' "$S/cells-$POOL.json" "$POOL" 2>/dev/null; then
-  echo "STOP: the saved registrations are not both cells of the pool, each once; nothing was registered. Do steps 15 and 16, and tell the coordinator"
-else
-  # Registers both cells: from here the pool takes work again.
-  python3 -c 'import json,sys; [print(json.dumps(c)) for c in json.load(open(sys.argv[1]))]' "$S/cells-$POOL.json" \
-    | while IFS= read -r c; do api -X POST "$A/register" -H 'content-type: application/json' --data-binary "$c" >/dev/null; done
-  C="$(cells)"; echo "$C"
-  if [[ " $C " == *" $POOL-cell-1=active $POOL-cell-2=active "* ]]; then echo "OK: the pool is open on its old cells"
-  else echo "STOP: not both cells are active; paste this step again. If it says so again, do steps 15 and 16, and tell the coordinator"; fi
-fi
-```
-
-**End the move.** This starts the Studio again if the move had stopped it, and puts the move file aside.
-
-```sh
-# step 11, way A, on the server
-# Starts what the move had stopped of the Studio, then gives the move file another name.
-if [ -n "$STUDIO_STOPPED" ]; then "${DC[@]}" --profile studio --profile studio-tunnel start ${STUDIO_STOPPED//,/ } </dev/null || echo "the Studio did not start; go on"; fi
-if mv "$M" "$S/by-hand-$POOL.ended"; then echo "OK: the move has ended"; else echo "STOP: the move file is still there; paste this step again. If it says so again, do steps 15 and 16, and tell the coordinator"; fi
-```
-
-Go on with step 15.
-
-##### Way B: the database changed, or a new cell was started
-
-`restore` loads the checked backup and starts the old cells on it. This is the same script the workflow runs, with the same checks.
-
-**Is the pool surely still closed?** If a cell was open, the new cells may have taken runs, and `restore` would lose them.
-
-```sh
-# step 12, way B, on your computer, in the folder of the checkout
-C="$(cells)"; echo "$C"
-if ! bash -c '[ "${BASH_VERSINFO[0]}" -ge 4 ]' || [ ! -f deploy/hetzner/invoke-pool-move.sh ]; then echo "STOP: this needs bash 4 or newer, and the folder of the checkout; change to them and paste this step again"
-elif ! grep -q STOP_GIVEN deploy/hetzner/upgrade-cell-pool.sh; then echo "STOP: this checkout is older than the move; take the commit of its last attempt and paste this step again"
-elif [[ " $C " == *" $POOL-cell-1=offline $POOL-cell-2=offline "* ]]; then echo "OK: both cells are offline"
-else echo "STOP: the cells are not both offline; don't restore. Do steps 15 and 16, and tell the coordinator"; fi
-```
-
-After a `STOP` about the cells: leave the pool as it is.
-
-**Free the lock,** because `restore` takes it itself.
-
-```sh
-# step 13, way B, on the server
-# Gives the lock back.
-exec 9>&-
-echo "OK: the lock is free"
-```
-
-**Restore.** This stops the cells, loads the backup in place of the pool's database, starts the old cells and opens the pool. The key file and the known-hosts file need their full paths, and `ssh` must not have to ask for a password. This can take many minutes, at the very most 198: keep the computer awake. `(database_volume)` in the output means: do nothing more by hand on this pool. `(unclean_stop)` in the output means that a new cell did not stop cleanly: read its log first, then ask whether to repeat the step with `1` in place of `0`.
-
-```sh
-# step 14, way B, on your computer, in the folder of the checkout
-KEYS="$(mktemp -d)"
-# Names the two files as the script expects them; they stay where they are.
-ln -s <key file> "$KEYS/id"
-ln -s <known hosts file> "$KEYS/known_hosts"
-# Starts the restore on the server.
-if ADMIN_TOKEN="$ADMIN_TOKEN" RUN_ATTEMPT=1 RESTORE_MOVE_ID=<move id> bash deploy/hetzner/invoke-pool-move.sh \
-  "by-hand-$(date +%s)" restore "$POOL" '' 0 <user and server> <port> "$KEYS" </dev/null
-then echo "OK: the pool is open on its old cells"; else echo "STOP: restore did not finish; read the lines above and the text before this step. Then do steps 15 and 16, and tell the coordinator"; fi
-```
-
-##### Both ways: the usual admin token again
-
-**Put the old line back.** This writes the kept line into `.env` and starts the gateway again. If this says that something still runs, wait and paste it again.
-
-```sh
-# step 15, on the server
-# Takes the lock, writes the old line into .env, and starts the gateway again.
-exec 9>>"$S/deploy.lock"
-OLD_SUM="$(sed -n "s/^$H=//p" "$S/admin-hash.before")"
-if ! flock -n 9; then echo "STOP: a deploy, a backup or a move still runs; wait and paste this step again"
-elif [[ "$OLD_SUM" =~ ^[0-9A-Fa-f]{64}$ ]] && put .env "$H" "$OLD_SUM" && restart_gateway; then
-  rm -f "$S/admin-hash.before"; echo "OK: the gateway accepts the usual token again"
+# step 6, on the server
+if ! type alone >/dev/null 2>&1; then echo "STOP: this window has not done step 1; do step 1 first"
+elif ! alone; then :
+elif [ ! -e "$S/admin-hash.before" ]; then echo "STOP: no line is kept, so there is nothing to put back and nothing was changed; close the window"
+elif ! one_hash "$S/admin-hash.before"; then echo "STOP: the kept line is not whole, nothing was changed; leave the window open, tell the coordinator and wait. A normal deploy writes the usual line, too"
+# Writes the old line into .env, starts the gateway again, and removes the kept line.
+elif put_hash "$(sed 's/^[^=]*=//' "$S/admin-hash.before")" && restart_gateway && rm "$S/admin-hash.before"; then echo "OK: the gateway accepts the usual token again"
 else echo "STOP: the old line is not back; paste this step again. If it says so again, leave the window open and tell the coordinator"; fi
 ```
 
 **The emergency token must be refused now.**
 
 ```sh
-# step 16, in the window of step 3
-CODE="$(api -o /dev/null -w '%{http_code}' "$A" 2>/dev/null)"
-if [ "$CODE" = 401 ]; then unset ADMIN_TOKEN; echo "OK: the emergency token is worthless"
-else echo "STOP: got $CODE instead of 401; do step 15 again, then this one"; fi
+# step 7, on your computer
+if [ -z "${ADMIN_TOKEN:-}" ]; then echo "STOP: this window has no emergency token; the OK of step 6 is enough, close the window"
+elif CODE="$(code)"; [ "$CODE" = 401 ]; then unset ADMIN_TOKEN; rm -rf "${KEYS:-}"; echo "OK: the emergency token is worthless"
+else echo "STOP: got $CODE instead of 401; do step 6 again, then this one"; fi
 ```
 
-Close both windows. That also frees the lock. A normal deploy writes the usual line of `.env`, too, so nothing on GitHub has to be changed.
+Close both windows. That also frees the lock.
 
 ### Step 3 — Create the Cloudflare Tunnel (one-time)
 
