@@ -610,3 +610,89 @@ impl Store {
         (flows, withdrawn)
     }
 }
+
+// ---- Flows as big as they can be --------------------------------------------
+
+/// The result every block has.
+pub const ENDS: &str = "stopped";
+
+fn made_up_step(id: &str, more: Value) -> Value {
+    let mut step = json!({"stage_id": id, "kind": "look", "options": ["done"],
+                          "routes": {"done": {"end": "done"}}});
+    for (k, v) in more.as_object().expect("object") {
+        step[k] = v.clone();
+    }
+    step
+}
+
+/// A flow the form's checker accepts: `begin` sets `fields` values, so many
+/// of them from inputs, and `use` reads them. `text` is a brief. With the
+/// folder `BLOCKS_BIG` set, it is written there for the checker.
+pub fn big_flow(
+    (fields, inputs): (usize, usize),
+    (of_fields, of_inputs): (usize, usize),
+    text: &str,
+) -> Value {
+    // So many characters more, shared out over all of the names.
+    let more = |k: usize, all: usize, of: usize| "x".repeat(all / of + usize::from(k < all % of));
+    let field = |k: usize| format!("f{k}{}", more(k, of_fields, fields));
+    let (mut declared, mut taken, mut set) = (json!({}), json!({}), json!({}));
+    for k in 0..fields {
+        let f = field(k);
+        declared[&f] =
+            json!({"type": "bool", "default": false, "used_by": ["use"], "why": "made up"});
+        set[&f] = json!(true);
+        if k < inputs {
+            let i = format!("i{k}{}", more(k, of_inputs, inputs));
+            taken[&i] = json!({"type": "bool", "used_by": ["begin"], "why": "made up"});
+            set[&f] = json!({ "input": i });
+        }
+    }
+    let mut routes = json!({"done": {"end": "done"}});
+    let mut reads = json!({});
+    if fields > 0 {
+        routes["done"]["set"] = set;
+        reads["reads_state"] = (0..fields).map(field).collect();
+    }
+    let outer = |id: &str, on: Value, state: Value, step: Value| {
+        json!({"stage_id": id, "options": ["done", ENDS],
+               "routes": {"done": on, ENDS: {"end": ENDS}},
+               "state": state, "inside": {"stages": [step]}})
+    };
+    let mut begin = json!({ "routes": routes });
+    if !text.is_empty() {
+        begin["brief"] = json!(text);
+    }
+    let flow = json!({
+        "form": "blocks.v1", "form_version": "4.0", "workflow_id": "big-flow",
+        "outcomes": ["completed", ENDS], "says_done": ["completed"], "on_message": "beside",
+        "settings": {}, "inputs": taken,
+        "stages": [
+            outer("begin", json!("next"), declared, made_up_step("read", begin)),
+            outer("use", json!({"end": "completed"}), json!({}), made_up_step("look", reads)),
+        ],
+    });
+    if let Ok(dir) = std::env::var("BLOCKS_BIG") {
+        let name = format!("{dir}/{fields}-{inputs}-{of_fields}-{}.json", text.len());
+        std::fs::write(name, flow.to_string()).expect("write");
+    }
+    flow
+}
+
+/// The same JSON with each letter and digit of its texts written as `\u00XX`.
+pub fn escaped(v: &Value) -> String {
+    let (mut out, mut inside) = (String::new(), false);
+    for c in v.to_string().chars() {
+        assert!(c != '\\', "nothing is escaped yet");
+        match c {
+            '"' => inside = !inside,
+            c if inside => {
+                out += &format!("\\u{:04x}", u32::from(c));
+                continue;
+            }
+            _ => {}
+        }
+        out.push(c);
+    }
+    out
+}

@@ -76,8 +76,6 @@ pub const MOCK_BRIEF_MARKER: &str = "Elsa activity brief";
 
 /// Same bound the gateway applies to client bodies.
 const MAX_BODY_BYTES: usize = tamma_brain_protocol::limits::MAX_BODY_BYTES;
-/// What a cell takes of a `start` or a `report`.
-const MAX_RUN_BYTES: usize = tamma_brain_protocol::limits::MAX_CELL_RUN_MESSAGE_BYTES;
 
 /// Tenant id whose HMAC signature the middleware has verified.
 #[derive(Debug, Clone)]
@@ -365,10 +363,7 @@ impl MockCell {
             .route(PATH_CONTINUE, post(continue_run))
             .route(PATH_ERASE_SEAT, post(erase_seat))
             .route(PATH_WORKFLOW_CATALOG, post(workflow_catalog))
-            .route(
-                "/internal/brain/v1/runs/{what}",
-                post(run_message).layer(DefaultBodyLimit::max(MAX_RUN_BYTES)),
-            )
+            .route("/internal/brain/v1/runs/{what}", post(run_message))
             .layer(middleware::from_fn_with_state(inner.clone(), verify))
             .layer(DefaultBodyLimit::max(MAX_BODY_BYTES))
             .with_state(inner.clone());
@@ -814,12 +809,7 @@ async fn verify(State(inner): State<Arc<Inner>>, req: Request, next: Next) -> Re
     let Ok(ts) = h(HEADER_TS).parse::<u64>() else {
         return reject(&inner, StatusCode::UNAUTHORIZED);
     };
-    let path = parts.uri.path();
-    let most = match path.ends_with("/runs/start") || path.ends_with("/runs/report") {
-        true => MAX_RUN_BYTES,
-        false => MAX_BODY_BYTES,
-    };
-    let Ok(bytes) = to_bytes(body, most).await else {
+    let Ok(bytes) = to_bytes(body, MAX_BODY_BYTES).await else {
         return reject(&inner, StatusCode::PAYLOAD_TOO_LARGE);
     };
     let now = inner.clock.get().map(|c| c()).unwrap_or(BASE_MS);

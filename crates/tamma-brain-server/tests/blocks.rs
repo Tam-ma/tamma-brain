@@ -12,7 +12,7 @@ use axum::{
     http::{Method, Request, StatusCode},
 };
 use common::{
-    blocks::{shared, PAUSE_MS},
+    blocks::{big_flow, escaped, shared, ENDS, PAUSE_MS},
     cell::MockCell,
     *,
 };
@@ -20,14 +20,12 @@ use futures_util::stream;
 use serde_json::{json, Value};
 use tamma_brain_core::limits::{AnomalyConfig, RateConfig};
 use tamma_brain_protocol::{
-    internal::PATH_ACTIVE,
-    limits::{
-        MAX_BODY_BYTES, MAX_CELL_RUN_MESSAGE_BYTES, MAX_FLOW_FILE_BYTES, MAX_FLOW_LIST_BYTES,
-        MAX_PLAIN_RUN_MESSAGE_BYTES, MAX_RUN_ANSWER_BYTES, MAX_RUN_MESSAGE_BYTES,
-    },
-    CellPool, SeatTier, CLIENT_CAPABILITIES_HEADER, DPOP_HEADER, GATEWAY_CAPABILITIES_HEADER,
+    internal::PATH_ACTIVE, limits::MAX_BODY_BYTES, CellPool, SeatTier, CLIENT_CAPABILITIES_HEADER,
+    DPOP_HEADER, GATEWAY_CAPABILITIES_HEADER, MAX_CATALOG_RESPONSE_BYTES,
 };
-use tamma_brain_server::{client_version::PlainVersion, state::ClosedPoolWaitConfig};
+use tamma_brain_server::{
+    backend::MAX_CELL_ANSWER_BYTES, client_version::PlainVersion, state::ClosedPoolWaitConfig,
+};
 
 const RUN: &str = "3f0c8a52-1b7e-4a53-9f0e-2f6f5d0a7c11";
 const COMPUTER: &str = "7d1e4c90-52ab-4f6e-8a37-0c9b1f2d3e44";
@@ -55,14 +53,6 @@ fn path(message: &str) -> String {
     match message {
         "active" => "/v1/workflows/active".into(),
         m => format!("/v1/runs/{m}"),
-    }
-}
-
-/// The biggest message.
-fn most(message: &str) -> usize {
-    match message {
-        "start" | "report" => MAX_RUN_MESSAGE_BYTES,
-        _ => MAX_BODY_BYTES,
     }
 }
 
@@ -678,7 +668,7 @@ async fn a_message_is_read_strictly_and_never_reaches_the_cell_otherwise() {
                 "too big",
                 format!(
                     "{good}{}",
-                    " ".repeat(most(message) + 1 - good.to_string().len())
+                    " ".repeat(MAX_BODY_BYTES + 1 - good.to_string().len())
                 ),
             ),
         ] {
@@ -2851,289 +2841,182 @@ async fn a_message_has_a_limit_on_its_depth_and_none_on_its_values() {
     }
 }
 
-/// The cell takes less than the longest way to write a message. What the
-/// gateway writes for it is plain, and is never more than the cell takes.
+/// The most a flow can need to be published, worked out from the flow: its
+/// biggest `start` or `report`, written plainly, and its biggest answer with
+/// a block.
+const PUBLISHED_MESSAGE: usize = 32_768;
+const PUBLISHED_ANSWER: usize = 786_432;
+
+/// From the start to the end: whatever can be published, its messages and
+/// answers go through, however they are written.
 #[tokio::test]
-async fn a_cell_gets_no_message_it_does_not_take() {
+async fn a_flow_of_any_size_goes_through() {
+    let of = |declared: &Value| -> Value {
+        let names = declared.as_object().expect("object").keys();
+        let all: serde_json::Map<_, _> = names.map(|k| (k.clone(), json!(false))).collect();
+        all.into()
+    };
+    let begin = |flow: &Value| {
+        let mut m = start_of("big-flow");
+        m["inputs"] = of(&flow["inputs"]);
+        m
+    };
+    let report = |flow: &Value| {
+        let mut m = outer("big-flow", 1, "begin", "done");
+        m["state"] = of(&flow["stages"][0]["state"]);
+        m
+    };
+    let size = |v: &Value| v.to_string().len();
+    // Names so long that both messages are as big as they can be.
+    let bare = big_flow((600, 600), (0, 0), "");
+    let names = (
+        PUBLISHED_MESSAGE - size(&report(&bare)),
+        PUBLISHED_MESSAGE - size(&begin(&bare)),
+    );
+    let first_of = |text: usize| {
+        let flow = big_flow((600, 600), names, &"a".repeat(text));
+        async move {
+            let h = harness();
+            cell(&h).blocks(|s| s.publish_file("big-flow", "1.0.0", flow.clone(), 1));
+            let c = h.client("tenant-1", "seat-p").await;
+            let r = send(&c, "start", &begin(&flow)).await;
+            assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+            size(&r.body)
+        }
+    };
+    let text = 1 + PUBLISHED_ANSWER - first_of(1).await;
+    for (counts, names, text, full) in [
+        ((256, 0), (0, 0), 0, false),
+        ((257, 0), (0, 0), 0, false),
+        ((257, 257), (0, 0), 0, false),
+        ((2_200, 2_200), (0, 0), 0, false),
+        ((600, 600), names, text, true),
+    ] {
+        for plainly in [true, false] {
+            let name = format!("{counts:?}, full {full}, plainly {plainly}");
+            let flow = big_flow(counts, names, &"a".repeat(text));
+            let h = harness();
+            cell(&h).blocks(|s| s.publish_file("big-flow", "1.0.0", flow.clone(), 1));
+            let c = h.client("tenant-1", "seat-p").await;
+            let write = |v: &Value| match plainly {
+                true => v.to_string(),
+                false => escaped(v),
+            };
+            let (begin, report) = (begin(&flow), report(&flow));
+            assert!(size(&begin) <= PUBLISHED_MESSAGE && size(&report) <= PUBLISHED_MESSAGE);
+            assert!(write(&begin).len().max(write(&report).len()) <= MAX_BODY_BYTES);
+            let first = c.post_text("/v1/runs/start", &write(&begin)).await;
+            assert_eq!(first.status, StatusCode::OK, "{name}: {}", first.body);
+            assert_eq!(first.body["number"], 1, "{name}");
+            if full {
+                let sizes = (size(&begin), size(&report), size(&first.body));
+                assert_eq!(
+                    sizes,
+                    (PUBLISHED_MESSAGE, PUBLISHED_MESSAGE, PUBLISHED_ANSWER)
+                );
+            }
+            let again = c.post_text("/v1/runs/start", &write(&begin)).await;
+            assert_eq!(again.body, first.body, "{name}, again");
+            // The cell may write its answer in the longest way too.
+            cell(&h).fail_next_with_text(200, write(&first.body));
+            let r = send(&c, "where", &json!({"run_id": RUN})).await;
+            assert_eq!((r.status, &r.body), (StatusCode::OK, &first.body), "{name}");
+            let begun = std::time::Instant::now();
+            let second = c.post_text("/v1/runs/report", &write(&report)).await;
+            println!("{name}: its report took {:?}", begun.elapsed());
+            assert_eq!(second.status, StatusCode::OK, "{name}: {}", second.body);
+            assert_eq!(second.body["number"], 2, "{name}");
+            assert_eq!(second.body["state"], report["state"], "{name}");
+            // The start again, after a look that said the same.
+            let again = c.post_text("/v1/runs/start", &write(&begin)).await;
+            assert_eq!(again.body, second.body, "{name}, after the report");
+            let r = send(&c, "report", &outer("big-flow", 2, "use", "done")).await;
+            right(&name, &r, &json!({"status": 200, "ended": "completed"}));
+        }
+    }
+}
+
+/// The gateway has its old limits for this form too: one byte more is
+/// refused, before a cell is asked or as an answer that isn't clear.
+#[tokio::test]
+async fn messages_and_answers_have_the_limits_of_every_other() {
     let h = harness();
     let c = h.client("tenant-1", "seat-p").await;
     open(&c).await;
     let mut new = start();
     new["run_id"] = json!("00000000-0000-4000-8000-000000000002");
-    let report = shared("messages")["report"]["send"].clone();
-    for (message, m, of) in [("start", new, "inputs"), ("report", report, "state")] {
-        // Names and words, with exactly so many bytes in all.
-        let of_size = |size: usize| {
-            let mut m = m.clone();
-            let all: serde_json::Map<_, _> = (0..30_000)
-                .map(|k| (format!("x{k:05}"), json!("a")))
-                .collect();
-            m[of] = all.into();
-            let mut missing = size - m.to_string().len();
-            for v in m[of].as_object_mut().expect("values").values_mut() {
-                let more = missing.min(63);
-                *v = json!("a".repeat(1 + more));
-                missing -= more;
-            }
-            assert_eq!((missing, m.to_string().len()), (0, size));
-            m
-        };
-        for (size, reaches) in [
-            (MAX_FLOW_FILE_BYTES, true),
-            (MAX_PLAIN_RUN_MESSAGE_BYTES, true),
-            (MAX_PLAIN_RUN_MESSAGE_BYTES + 1, false),
-            (MAX_CELL_RUN_MESSAGE_BYTES, false),
-        ] {
-            let name = format!("{message}, {size}");
+    for (message, m) in [("start", new), ("report", look())] {
+        let m = m.to_string();
+        for (size, reaches) in [(MAX_BODY_BYTES + 1, false), (MAX_BODY_BYTES, true)] {
+            let body = format!("{m}{}", " ".repeat(size - m.len()));
             let before = cell(&h).hit_count();
-            let r = send(&c, message, &of_size(size)).await;
-            assert_eq!(cell(&h).hit_count() > before, reaches, "{name}");
-            // The cell read it, and knows none of the names.
-            let code = if reaches {
-                "unknown_field"
-            } else {
-                "invalid_state"
-            };
-            assert_eq!(r.status, StatusCode::BAD_REQUEST, "{name}: {}", r.body);
-            assert_eq!(r.body, json!({ "code": code }), "{name}");
+            let r = c.post_text(&path(message), &body).await;
+            assert_eq!(cell(&h).hit_count() > before, reaches, "{message}, {size}");
+            match reaches {
+                true => assert_eq!(r.status, StatusCode::OK, "{message}: {}", r.body),
+                false => {
+                    assert_eq!(r.status, StatusCode::BAD_REQUEST, "{message}");
+                    assert_eq!(r.body, json!({"code": "invalid_state"}), "{message}");
+                }
+            }
+        }
+    }
+    let now = send(&c, "where", &json!({"run_id": RUN})).await.body;
+    let said = now.to_string();
+    for (size, clear) in [
+        (MAX_CELL_ANSWER_BYTES, true),
+        (MAX_CELL_ANSWER_BYTES + 1, false),
+    ] {
+        cell(&h).fail_next_with_text(200, format!("{said}{}", " ".repeat(size - said.len())));
+        let r = send(&c, "where", &json!({"run_id": RUN})).await;
+        match clear {
+            true => assert_eq!((r.status, &r.body), (StatusCode::OK, &now)),
+            false => unclear("too big", &r),
         }
     }
 }
 
-/// Each entry has at least 6 bytes when it is written plainly. A message with
-/// more entries than fit in that way is refused before it is taken apart.
+/// As many entries as fit into a message are looked through once, and not
+/// once for each other.
 #[tokio::test]
-async fn a_message_has_no_more_entries_than_fit() {
+async fn many_entries_are_read_in_one_go() {
     let h = harness();
     let c = h.client("tenant-1", "seat-p").await;
     open(&c).await;
-    let report = shared("messages")["report"]["send"].clone();
-    let own = report.as_object().expect("message").len() + 1;
-    let fit = MAX_PLAIN_RUN_MESSAGE_BYTES / 6 - own;
-    // A colon in a text is no entry.
-    let text = format!(r#""{}""#, ":".repeat(1_000_000));
-    for (value, reaches) in [
-        (format!("{{{}}}", vec![r#""a":0"#; fit].join(",")), true),
-        (
-            format!("{{{}}}", vec![r#""a":0"#; fit + 1].join(",")),
-            false,
-        ),
-        (text, true),
-    ] {
-        let mut m = report.clone();
-        m["state"] = json!({"x": "HERE"});
-        let body = m.to_string().replace("\"HERE\"", &value);
-        assert!(body.len() < MAX_RUN_MESSAGE_BYTES);
-        let before = cell(&h).hit_count();
-        let r = c.post_text(&path("report"), &body).await;
-        let name = format!("{value:.20}, {}", value.len());
-        assert_eq!(cell(&h).hit_count() > before, reaches, "{name}");
-        let code = if reaches {
-            "unknown_field"
-        } else {
-            "invalid_state"
-        };
-        assert_eq!(r.body, json!({ "code": code }), "{name}");
-    }
-}
-
-const ENDS: &str = "stopped";
-
-fn made_up_step(id: &str, more: Value) -> Value {
-    let mut step = json!({"stage_id": id, "kind": "look", "options": ["done"],
-                          "routes": {"done": {"end": "done"}}});
-    for (k, v) in more.as_object().expect("object") {
-        step[k] = v.clone();
-    }
-    step
-}
-
-/// A flow the form's checker accepts: `begin` sets `fields` values, so many
-/// of them from inputs, and `use` reads them. `text` is in both. With the
-/// folder `BLOCKS_BIG` set, it is written there for the checker.
-fn big_flow(fields: usize, inputs: usize, long: usize, text: &str) -> Value {
-    let field = |k: usize| format!("f{k}{}", "x".repeat(long));
-    let (mut declared, mut taken, mut set) = (json!({}), json!({}), json!({}));
-    for k in 0..fields {
-        let f = field(k);
-        declared[&f] =
-            json!({"type": "bool", "default": false, "used_by": ["use"], "why": "made up"});
-        set[&f] = json!(true);
-        if k < inputs {
-            let i = format!("i{k}");
-            taken[&i] = json!({"type": "bool", "used_by": ["begin"], "why": "made up"});
-            set[&f] = json!({ "input": i });
-        }
-    }
-    let mut routes = json!({"done": {"end": "done"}});
-    let mut reads = json!({});
-    if fields > 0 {
-        routes["done"]["set"] = set;
-        reads["reads_state"] = (0..fields).map(field).collect();
-    }
-    let outer = |id: &str, on: Value, state: Value, step: Value| {
-        json!({"stage_id": id, "options": ["done", ENDS],
-               "routes": {"done": on, ENDS: {"end": ENDS}},
-               "state": state, "inside": {"stages": [step]}})
-    };
-    let mut begin = json!({ "routes": routes });
-    if !text.is_empty() {
-        begin["brief"] = json!(text);
-    }
-    let flow = json!({
-        "form": "blocks.v1", "form_version": "4.0", "workflow_id": "big-flow",
-        "outcomes": ["completed", ENDS], "says_done": ["completed"], "on_message": "beside",
-        "settings": {}, "inputs": taken,
-        "stages": [
-            outer("begin", json!("next"), declared, made_up_step("read", begin)),
-            outer("use", json!({"end": "completed"}), json!({}), made_up_step("look", reads)),
-        ],
-    });
-    if let Ok(dir) = std::env::var("BLOCKS_BIG") {
-        let name = format!("{dir}/{fields}-{inputs}-{long}-{}.json", text.len());
-        std::fs::write(name, flow.to_string()).expect("write");
-    }
-    flow
-}
-
-/// The same JSON with each letter and digit of its texts written as `\u00XX`.
-fn escaped(v: &Value) -> String {
-    let (mut out, mut inside) = (String::new(), false);
-    for c in v.to_string().chars() {
-        assert!(c != '\\', "nothing is escaped yet");
-        match c {
-            '"' => inside = !inside,
-            c if inside => {
-                out += &format!("\\u{:04x}", u32::from(c));
-                continue;
+    let mut m = look();
+    m["state"] = json!("HERE");
+    let list = |one: &dyn Fn(usize) -> String| {
+        let (mut all, mut k) = (String::new(), 0);
+        while all.len() < MAX_BODY_BYTES - 1_000 {
+            if k > 0 {
+                all.push(',');
             }
-            _ => {}
+            all += &one(k);
+            k += 1;
         }
-        out.push(c);
-    }
-    out
-}
-
-/// From the publication to the end: whatever the checker takes, its reports
-/// and answers go through.
-#[tokio::test]
-async fn a_flow_of_any_size_goes_through() {
-    // About as many as the biggest file can hold, with short and long names.
-    for (fields, inputs, long, near) in [
-        (256, 0, 0, false),
-        (257, 0, 0, false),
-        (257, 257, 0, false),
-        (5_000, 5_000, 0, false),
-        (20_500, 0, 0, true),
-        (7_200, 0, 57, true),
+        (m.to_string().replace("\"HERE\"", &format!("{{{all}}}")), k)
+    };
+    for (name, (body, entries)) in [
+        ("short names", list(&|k| format!(r#""{k:x}":0"#))),
+        ("names of a field", list(&|k| format!(r#""a{k:x}":0"#))),
+        ("objects", list(&|k| format!(r#""a{k:x}":{{"b":{{}}}}"#))),
+        ("one name", list(&|_| r#""a":0"#.into())),
     ] {
-        let name = format!("{fields} fields, {inputs} inputs, names longer by {long}");
-        let flow = big_flow(fields, inputs, long, "");
-        let size = flow.to_string().len();
-        assert!(size <= MAX_FLOW_FILE_BYTES, "{name}: {size}");
-        assert!(
-            !near || size > MAX_FLOW_FILE_BYTES * 9 / 10,
-            "{name}: {size}"
-        );
-        let mut h = harness();
-        cell(&h).blocks(|s| s.publish_file("big-flow", "1.0.0", flow.clone(), 1));
-        let c = h.client("tenant-1", "seat-p").await;
-        let yes = |declared: &Value| -> Value {
-            let names = declared.as_object().expect("object").keys();
-            names
-                .map(|k| (k.clone(), json!(true)))
-                .collect::<serde_json::Map<_, _>>()
-                .into()
-        };
-        let mut m = start_of("big-flow");
-        m["inputs"] = yes(&flow["inputs"]);
-        let first = send(&c, "start", &m).await;
-        assert_eq!(
-            (first.status, &first.body["number"]),
-            (StatusCode::OK, &json!(1)),
-            "{name}"
-        );
-        assert_eq!(
-            send(&c, "start", &m).await.body,
-            first.body,
-            "{name}, again"
-        );
-        assert_eq!(
-            send(&c, "where", &json!({"run_id": RUN})).await.body,
-            first.body
-        );
-        let mut report = outer("big-flow", 1, "begin", "done");
-        report["state"] = yes(&flow["stages"][0]["state"]);
-        assert_eq!(report["state"].as_object().expect("state").len(), fields);
-        assert!(
-            report.to_string().len() < size + 1_000,
-            "{name}: as the limit takes it"
-        );
+        assert!(body.len() <= MAX_BODY_BYTES, "{name}: {}", body.len());
         let begun = std::time::Instant::now();
-        // Written as long as JSON lets it be.
-        let r = c.post_text("/v1/runs/report", &escaped(&report)).await;
-        println!(
-            "{name}: {size} bytes, its report took {:?}",
-            begun.elapsed()
-        );
-        assert_eq!(
-            (r.status, &r.body["number"]),
-            (StatusCode::OK, &json!(2)),
-            "{name}"
-        );
-        assert_eq!(r.body["state"], report["state"], "{name}");
-        // The start again, after a look that said the same.
-        assert_eq!(
-            send(&c, "start", &m).await.body,
-            r.body,
-            "{name}, after the report"
-        );
-        let r = send(&c, "report", &outer("big-flow", 2, "use", "done")).await;
-        right(&name, &r, &json!({"status": 200, "ended": "completed"}));
-        // Nothing of it is left for the next one.
-        h.pools = None;
-    }
-}
-
-/// The biggest answer: one text fills the file, and the cell writes each
-/// character of it as six. And the biggest that is read at all.
-#[tokio::test]
-async fn the_biggest_answer_is_read() {
-    let empty = big_flow(0, 0, 0, "a").to_string().len() - 1;
-    let flow = big_flow(0, 0, 0, &"<".repeat(MAX_FLOW_FILE_BYTES - empty));
-    assert_eq!(flow.to_string().len(), MAX_FLOW_FILE_BYTES);
-    let h = harness();
-    cell(&h).blocks(|s| s.publish_file("big-flow", "1.0.0", flow, 1));
-    let c = h.client("tenant-1", "seat-p").await;
-    let first = send(&c, "start", &start_of("big-flow")).await;
-    assert_eq!(first.status, StatusCode::OK);
-    let long = first.body.to_string().replace('<', "\\u003c");
-    let fill = |n: usize| format!("{long}{}", " ".repeat(n - long.len()));
-    assert!(
-        long.len() > 6 * MAX_FLOW_FILE_BYTES - 10_000,
-        "{}",
-        long.len()
-    );
-    for (body, clear) in [
-        (long.clone(), true),
-        (fill(MAX_RUN_ANSWER_BYTES), true),
-        (fill(MAX_RUN_ANSWER_BYTES + 1), false),
-    ] {
-        cell(&h).fail_next_with_text(200, body);
-        let begun = std::time::Instant::now();
-        let r = send(&c, "where", &json!({"run_id": RUN})).await;
-        println!("the biggest answer took {:?}", begun.elapsed());
-        match clear {
-            true => assert_eq!((r.status, &r.body), (StatusCode::OK, &first.body)),
-            false => unclear("too big", &r),
-        }
+        let r = c.post_text("/v1/runs/report", &body).await;
+        let took = begun.elapsed();
+        println!("{name}, {entries} entries took {took:?}");
+        // Read, and then refused by the cell or here.
+        assert!(r.status.is_client_error(), "{name}: {}", r.body);
+        assert!(took.as_secs() < 3, "{name}: {took:?}");
     }
 }
 
 /// The deepest block: 40 ways inside one another, the most the form allows.
 #[tokio::test]
 async fn the_deepest_block_is_read() {
-    let mut flow = big_flow(1, 0, 0, "");
+    let mut flow = big_flow((1, 0), (0, 0), "");
     let last = json!({"end": "done", "set": {"f0": true}});
     flow["settings"] = json!({"tries": {"default": 1}});
     let mut loops = json!({});
@@ -4200,43 +4083,39 @@ async fn no_title_hides_the_list_of_flows() {
     }
 }
 
-/// The list is read before a title is cut. Two of the longest a flow file can
-/// hold fit, each character written as six. Today's list has today's limit.
+/// The list of flows has today's limit for every app. A long title counts as
+/// the cell sends it, before it is cut.
 #[tokio::test]
-async fn the_longest_titles_fit_into_the_list_of_flows() {
+async fn the_list_of_flows_has_one_limit() {
     let h = Harness::with(on());
     let c = h.client("tenant-1", "seat-p").await;
     let mut a = cell_catalog();
-    let entry = |flow: &str| {
-        json!({"flow": flow, "version": "2.0.0", "form_version": "4.0", "piece": 1,
-               "title": "HERE", "delivers_changes": false, "roles": [], "available": true})
-    };
-    a["blocks_v1_workflows"] = json!([entry("flow-a"), entry("flow-b")]);
+    a["blocks_v1_workflows"] = json!([
+        {"flow": "flow-a", "version": "2.0.0", "form_version": "4.0", "piece": 1,
+         "title": "a".repeat(1_000_000), "delivers_changes": false, "roles": [],
+         "available": true}
+    ]);
     a["withdrawn_versions"] = json!([]);
-    let list = a
-        .to_string()
-        .replace("HERE", &"\\u003c".repeat(MAX_FLOW_FILE_BYTES));
-    let fill = |n: usize| format!("{list}{}", " ".repeat(n - list.len()));
-    let shown = format!("{}…", "<".repeat(255));
-    for (body, clear) in [
-        (list.clone(), true),
-        (fill(MAX_FLOW_LIST_BYTES), true),
-        (fill(MAX_FLOW_LIST_BYTES + 1), false),
+    let list = a.to_string();
+    for (size, clear) in [
+        (MAX_CATALOG_RESPONSE_BYTES, true),
+        (MAX_CATALOG_RESPONSE_BYTES + 1, false),
     ] {
+        let body = format!("{list}{}", " ".repeat(size - list.len()));
         cell(&h).catalog_reply_text(Some((200, body)));
         let r = c.catalog_with(&NEW_APP).await;
-        if !clear {
-            unclear("too big", &r);
-            continue;
+        let old = c.catalog().await;
+        match clear {
+            true => {
+                assert_eq!((r.status, old.status), (StatusCode::OK, StatusCode::OK));
+                let title = r.body["workflows"][0]["title"].as_str().expect("title");
+                assert_eq!(title, format!("{}…", "a".repeat(255)));
+            }
+            false => {
+                unclear("too big", &r);
+                assert_eq!(old.status, StatusCode::BAD_GATEWAY);
+            }
         }
-        assert_eq!(r.status, StatusCode::OK, "{}", r.body);
-        let flows = r.body["workflows"].as_array().expect("flows");
-        let cut = flows
-            .iter()
-            .filter(|w| w["title"] == shown.as_str())
-            .count();
-        assert_eq!((flows.len(), cut), (4, 2));
-        assert_eq!(c.catalog().await.status, StatusCode::BAD_GATEWAY);
     }
 }
 

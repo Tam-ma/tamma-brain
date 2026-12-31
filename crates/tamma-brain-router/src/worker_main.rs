@@ -11,10 +11,10 @@ use worker::{
 };
 
 use crate::{
-    after_lite, is_flow_relay, logged_erase_body, max_body, need, on_router_error, pick_revoke,
+    after_lite, is_flow_relay, logged_erase_body, need, on_router_error, pick_revoke,
     route_by_tier, route_by_token, settle_disconnect, settle_erase, AfterLite, EraseOutcome,
     LiteReason, Need, OnRouterError, RevokeAnswer, Target, DISCONNECT_INCOMPLETE_BODY, DPOP_HEADER,
-    ERASE_INCOMPLETE_BODY, ERASE_PATH, ERASURE_LOG_BINDING, LITE_UNAVAILABLE_BODY,
+    ERASE_INCOMPLETE_BODY, ERASE_PATH, ERASURE_LOG_BINDING, LITE_UNAVAILABLE_BODY, MAX_ROUTED_BODY,
     PAYLOAD_TOO_LARGE_BODY, REVOKE_INCOMPLETE_BODY,
 };
 
@@ -352,7 +352,7 @@ async fn fetch(mut req: Request, env: Env, _ctx: Context) -> Result<Response> {
         .ok()
         .flatten()
         .and_then(|l| l.parse::<usize>().ok())
-        .is_some_and(|l| l > max_body(&path));
+        .is_some_and(|l| l > MAX_ROUTED_BODY);
     if too_big {
         // Refused unread, as either backend would.
         return too_large();
@@ -370,7 +370,7 @@ async fn fetch(mut req: Request, env: Env, _ctx: Context) -> Result<Response> {
         }
         Err(e) => return Err(e),
     };
-    if body.len() > max_body(&path) {
+    if body.len() > MAX_ROUTED_BODY {
         // No (or a wrong) content-length.
         return too_large();
     }

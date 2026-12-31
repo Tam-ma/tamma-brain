@@ -2674,12 +2674,8 @@ impl ElsaCellBackend {
             .await
             .map_err(no_answer)?;
         let status = resp.status().as_u16();
-        let most = match path {
-            PATH_WORKFLOW_CATALOG => L::MAX_FLOW_LIST_BYTES,
-            _ => self.max_body(path),
-        };
         let buf = self
-            .read_body_max(resp, most)
+            .read_body_max(resp, self.max_body(path))
             .await
             .inspect_err(|e| log_unread_body(cell, path, status, e))
             .map_err(no_answer)?;
@@ -2769,11 +2765,7 @@ impl ElsaCellBackend {
     }
 
     /// Read a success body of at most `max` bytes.
-    pub(crate) async fn read_body_max(
-        &self,
-        mut resp: reqwest::Response,
-        max: usize,
-    ) -> CoreResult<Vec<u8>> {
+    async fn read_body_max(&self, mut resp: reqwest::Response, max: usize) -> CoreResult<Vec<u8>> {
         if resp.content_length().is_some_and(|n| n > max as u64) {
             return Err(upstream("cell response too large"));
         }

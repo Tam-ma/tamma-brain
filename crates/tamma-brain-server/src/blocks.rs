@@ -55,7 +55,7 @@ use tamma_brain_protocol::{
     admin::{CellInfo, CellStatus},
     internal::InternalCaller,
     json_keys::MAX_JSON_DEPTH,
-    limits::{MAX_ACTIVE_RUNS, MAX_PLAIN_RUN_MESSAGE_BYTES, MAX_RUN_ANSWER_BYTES, MAX_TITLE_CHARS},
+    limits::{MAX_ACTIVE_RUNS, MAX_TITLE_CHARS},
     refuse_duplicate_keys, CellPool, ErrorCode, Role, WorkflowCatalogEntry,
     WorkflowCatalogResponse, WorkflowTier, CLIENT_CAPABILITIES_HEADER, WORKFLOW_UNAVAILABLE_REASON,
 };
@@ -179,18 +179,12 @@ impl What {
 
 // ---- Reading a message ----------------------------------------------------
 
-/// Most entries of all objects in a message: the shortest, `"a":0,`, has 6
-/// bytes, and no message is longer than [`MAX_PLAIN_RUN_MESSAGE_BYTES`] when
-/// it is written plainly.
-const MAX_ENTRIES: usize = MAX_PLAIN_RUN_MESSAGE_BYTES / 6;
-
 /// The JSON text of a message, or `None` if it is nested deeper than the
-/// protocol allows, or has more entries than fit in any message. That is
-/// found before anything of it is built. A whole number `-0` is written as `0`: the parser reads
+/// protocol allows. A whole number `-0` is written as `0`: the parser reads
 /// it as the float `-0.0`, which is no whole number.
 fn plain(body: &[u8]) -> Option<Cow<'_, [u8]>> {
     let mut out = Cow::Borrowed(body);
-    let (mut inside, mut escaped, mut depth, mut entries) = (false, false, 0_usize, 0_usize);
+    let (mut inside, mut escaped, mut depth) = (false, false, 0_usize);
     for (i, b) in body.iter().enumerate() {
         match b {
             _ if escaped => escaped = false,
@@ -203,12 +197,6 @@ fn plain(body: &[u8]) -> Option<Cow<'_, [u8]>> {
                 }
             }
             b'}' | b']' if !inside => depth = depth.saturating_sub(1),
-            b':' if !inside => {
-                entries += 1;
-                if entries > MAX_ENTRIES {
-                    return None;
-                }
-            }
             b'-' if !inside && body.get(i + 1) == Some(&b'0') => {
                 // Not `-0.5`, `-0e1`, `-01` or the end of `1e-0`.
                 let more = body
@@ -400,12 +388,6 @@ fn read(body: &[u8], fields: &[(&str, Kind)]) -> Result<Object, &'static str> {
             return Err(INVALID);
         }
     }
-    // Written plainly, as it goes to a cell. No flow needs more, and a cell
-    // doesn't take it.
-    let written = serde_json::to_vec(&out).map_err(|_| INVALID)?;
-    if written.len() > MAX_PLAIN_RUN_MESSAGE_BYTES {
-        return Err(INVALID);
-    }
     Ok(out)
 }
 
@@ -464,7 +446,8 @@ fn can_have(declared: &Value, v: &Value) -> bool {
         },
         Some("word") => {
             let words = declared.get("values").and_then(Value::as_array);
-            v.is_string() && words.is_some_and(|w| w.contains(v))
+            let name = |w: &Value| w.as_str().is_some_and(is_name);
+            words.is_some_and(|w| w.iter().all(name) && w.contains(v))
         }
         Some(t) => is_name(t),
         None => false,
@@ -538,6 +521,11 @@ const ENDED_FIELDS: usize = 6;
 const OPEN_FIELDS: usize = 15;
 
 impl Answer {
+    /// The values of an answer that was checked before.
+    fn of(bytes: &[u8]) -> Option<Self> {
+        serde_json::from_slice(bytes).ok()
+    }
+
     /// The answer to `sent`, if it has the whole form and can be its answer.
     fn read(what: What, sent: &Object, bytes: &[u8]) -> Option<Self> {
         refuse_duplicate_keys(bytes).ok()?;
@@ -822,8 +810,10 @@ fn same_json(a: &[u8], b: &[u8]) -> bool {
 
 /// What a cell said clearly.
 enum Said {
-    /// The cell's own bytes, checked.
-    Yes(Vec<u8>, Box<Answer>),
+    /// The cell's own bytes, checked by [`Answer::read`]. Only the bytes:
+    /// as values they can take many times the memory, and a start waits for
+    /// a cell with what `where` said in its hands.
+    Yes(Vec<u8>),
     /// The answer to `end`: the run is over, with this end.
     Over(Vec<u8>, String),
     No(u16, &'static str),
@@ -847,11 +837,17 @@ impl Said {
     fn can_follow(&self, before: &Said) -> bool {
         match (before, self) {
             (_, Said::CantRead) => true,
-            (Said::Yes(was, b), Said::Yes(now, a)) => {
+            // Nothing has happened to it.
+            (Said::Yes(was), Said::Yes(now)) if was == now => true,
+            (Said::Yes(was), Said::Yes(now)) => {
+                let (Some(b), Some(a)) = (Answer::of(was), Answer::of(now)) else {
+                    return false;
+                };
+                let (b, a) = (&b, &a);
                 let still = a.number == b.number;
                 let ahead = a.number.saturating_sub(b.number);
                 if b.ended.is_some() || (still && a.ended.is_none()) {
-                    // Nothing has happened to it.
+                    // Nor here, whatever order the names have.
                     return same_json(was, now);
                 }
                 // How many reports came since: one for each number, and one
@@ -878,7 +874,9 @@ impl Said {
             }
             // Its block couldn't be handed out. Its end can. A run of the
             // other way never becomes one of this.
-            (Said::No(_, was), Said::Yes(_, a)) => a.ended.is_some() && *was != "other_way",
+            (Said::No(_, was), Said::Yes(now)) => {
+                Answer::of(now).is_some_and(|a| a.ended.is_some()) && *was != "other_way"
+            }
             (_, Said::No(_, code)) => {
                 ["other_computer", "run_id_taken", NOT_PAID].contains(code)
                     || matches!(before, Said::No(_, was) if was == code)
@@ -937,7 +935,7 @@ impl ElsaCellBackend {
             .send(cell, path, &by.ctx.tenant_id, bytes, by.now_ms, None)
             .await?;
         let status = resp.status().as_u16();
-        let body = self.read_body_max(resp, MAX_RUN_ANSWER_BYTES).await?;
+        let body = self.read_body(resp).await?;
         // Who doesn't pay never gets a block, and who pays is never told
         // otherwise.
         let unpaid = what.paid_only() && !by.paid;
@@ -947,8 +945,8 @@ impl ElsaCellBackend {
             read_over(message, &body).map(|ended| Said::Over(body, ended))
         } else if status == 200 {
             Answer::read(what, message, &body)
-                .filter(|_| !unpaid)
-                .map(|a| Said::Yes(body, Box::new(a)))
+                .is_some_and(|_| !unpaid)
+                .then_some(Said::Yes(body))
         } else {
             match read_code(&body).and_then(|c| what.refusal(by.paid, status, &c)) {
                 Some(code) => Some(Said::No(status, code)),
@@ -1299,8 +1297,8 @@ async fn message(
         cell_failure(&st, e);
     })?;
     let (status, code) = match said {
-        Some(Said::Yes(bytes, answer)) => {
-            log_answer(what, &sent, &answer);
+        Some(Said::Yes(bytes)) => {
+            log_answer(what, &sent, &bytes);
             return Ok(json_bytes(bytes.into(), false));
         }
         Some(Said::Over(bytes, ended)) => {
@@ -1349,7 +1347,8 @@ fn text<'a>(m: &'a Object, k: &str) -> Option<&'a str> {
 }
 
 /// Run, block, number and result; never the state or the computer.
-fn log_answer(what: What, sent: &Object, a: &Answer) {
+fn log_answer(what: What, sent: &Object, answer: &[u8]) {
+    let Some(a) = Answer::of(answer) else { return };
     // A run ended by a person takes no result, so nobody has checked it.
     let checked = a.ended.as_deref() != Some(CANCELLED);
     let number = sent.get("number").and_then(Value::as_i64);

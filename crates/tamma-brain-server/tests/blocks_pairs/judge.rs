@@ -9,8 +9,15 @@
 //!
 //! What it doesn't look at:
 //! - Whether what was sent and what `where` said are genuine. It takes both
-//!   as they are, and looks at them only for the number, the result and the
-//!   fields of a report.
+//!   as they are, and measures the answer by them: by the run, flow, version
+//!   and number, by the result and the fields of a report, and by what
+//!   `where` said of the version (form version, piece, app parts, parts,
+//!   settings, texts), of its block (the definition, its results and ends)
+//!   and of which fields are that block's.
+//! - For what the app uses one of its parts: any name may stand there, as
+//!   long as the part it names is there.
+//! - Which kinds of fields a form has. A declaration of a kind it doesn't
+//!   know fits every value, also in form 4.0.
 //! - Where the ways of a block lead, though they stand in its `routes`: so
 //!   which block comes next, with which word a run ends, `ends_as_done` beyond
 //!   its words, and what a counter stands at (`at_limit`).
@@ -116,7 +123,7 @@ fn allowed(declared: &Value, v: &Value) -> bool {
         }
         Some("word") => declared["values"]
             .as_array()
-            .is_some_and(|words| is_name(v) && words.contains(v)),
+            .is_some_and(|words| words.iter().all(is_name) && words.contains(v)),
         Some(t @ ("bool" | "id")) => kind(v) == Some(t),
         // Of a later form: nobody here can say.
         _ => is_name(&declared["type"]),

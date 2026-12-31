@@ -173,7 +173,7 @@ const CANT_KNOW: &[Entry] = &[
     (
         "Only handed on to the app. Its form was checked when the flow was published.",
         &["report, further on, another block", "report, next number, another block"],
-        &[("definition.state.*.values", &[VALUE]), ("definition.state.*.values.*", &[KIND])],
+        &[("definition.state.*.values", &[VALUE])],
     ),
     (
         "Only handed on to the app. Its form was checked when the flow was published.",
@@ -619,6 +619,9 @@ async fn the_judge_says_no_to_these_too() {
     };
     let mut no_word = words(json!([false]));
     no_word["state"]["told"] = json!(false);
+    const RUN: &str = "3f0c8a52-1b7e-4a53-9f0e-2f6f5d0a7c11";
+    let mut an_id = words(json!([RUN]));
+    an_id["state"]["told"] = json!(RUN);
     let over = |ended: &str, number: i64| {
         json!({"run_id": report.after["run_id"], "flow": report.after["flow"],
                "version": report.after["version"], "state": report.after["state"],
@@ -632,6 +635,10 @@ async fn the_judge_says_no_to_these_too() {
         (sent("number", json!(-1)), good.clone(), false),
         (report.send.clone(), words(json!(["yes"])), true),
         (report.send.clone(), no_word, false),
+        (report.send.clone(), an_id, false),
+        (report.send.clone(), words(json!(["yes", "no"])), true),
+        (report.send.clone(), words(json!(["yes", RUN])), false),
+        (report.send.clone(), words(json!(["yes", "No"])), false),
         (report.send.clone(), got(&["form_version"], long(20)), true),
         (report.send.clone(), got(&["form_version"], long(21)), false),
         (report.send.clone(), got(&["piece"], json!(u32::MAX)), true),
