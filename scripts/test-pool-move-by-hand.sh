@@ -26,6 +26,7 @@ def env(key):
     assert len(found) == 1, f"{key} is there {len(found)} times"
     return os.environ.get(key, found[0])  # as in Compose: a variable of the window counts more than .env
 with open(box / "calls", "a") as f: f.write(me + " " + " ".join(args) + "\n")
+if me == "docker" and {"DOCKER_HOST", "DOCKER_CONTEXT"} & set(os.environ): sys.exit("another Docker, which knows nothing of this")
 if me == "curl":
     url = [x for x in args if x.startswith("http")][0]
     if url.endswith("/readyz"):
@@ -226,6 +227,10 @@ new_box; stops "not a pool" "desktop or saas" --set pool=nothing server:1
 new_box; sed "s/^TAMMA_BRAIN_REDIS_URL=.*/TAMMA_BRAIN_REDIS_URL=/" "$BOX/deploy/.env" > "$BOX/m"; mv "$BOX/m" "$BOX/deploy/.env"
 stops "no Redis" "forget" "${all[@]:0:4}"
 new_box; set_world "w['images']['brain:1']='$new_id'"; stops "another gateway image" "another image" "${all[@]:0:4}"
+new_box; set_world "w['images']={}; w['gateway_image']=''"; stops "neither image can be read" "another image" "${all[@]:0:4}"
+for line in DOCKER_HOST=tcp://127.0.0.1:1 DOCKER_CONTEXT=other; do
+  new_box; want "$line in the window" steps --also-before "server:1=export $line" "${all[@]}"; usual_token "$line in the window"; pool_open "$line in the window"
+done
 }
 
 # The usual token can't be lost, and the emergency token doesn't stay by accident.
@@ -250,6 +255,9 @@ tokens() {
     esac
     stops "$how whole line in .env" "nothing was changed" "${all[@]:0:4}"
   done
+  # A second line without a value would be the one that counts.
+  new_box; echo "TAMMA_BRAIN_ADMIN_TOKEN_SHA256=" >> "$BOX/deploy/.env"; stops "a second, empty line, step 4" "one whole line" "${all[@]:0:4}"
+  new_box; stops "a second, empty line, step 6" "one whole line" --also-before "server:6=echo TAMMA_BRAIN_ADMIN_TOKEN_SHA256= >> .env" "${all[@]:0:5}" server:6
   # A new window leads to the token first, whatever became of the move in between.
   for how in PHASE=reopening CELLS_STARTED=yes gone; do
     new_box; want "up to step 4" steps "${all[@]:0:4}"
@@ -301,6 +309,9 @@ computer() {
   for what in "echo >> deploy/docker-compose.cells.yml" "git -c user.name=test -c user.email=test@example.invalid -c commit.gpgsign=false commit -q --allow-empty -m second" "cp -R '$BOX/checkout' '$BOX/second'; cd '$BOX/second'"; do
     new_box; stops "another checkout in step 5 (${what%% -*})" "of step 3" --also-before "computer:5=$what" "${all[@]:0:5}"; asked_for "another checkout in step 5" ""
   done
+  # Git can't say whether files were changed: that is no "no".
+  new_box; stops "no answer from git in step 3" "no git checkout" --also-before "computer:3=echo > .git/index" "${all[@]:0:3}"
+  new_box; stops "no answer from git in step 5" "of step 3" --also-before "computer:5=echo > .git/index" "${all[@]:0:5}"; asked_for "no answer from git in step 5" ""
   # A folder that the window's KEYS names is none of the steps' business.
   for what in 5 3; do
     new_box; mkdir "$BOX/mine"; : > "$BOX/mine/file"

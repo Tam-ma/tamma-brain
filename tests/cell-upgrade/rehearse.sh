@@ -1596,7 +1596,7 @@ by_hand() {
       --set "known hosts file=${SSH_DIR}/known_hosts" --set "user and server=rehearsal@local" --set port=22 \
       --replace "/opt/tamma-brain/deploy=${WORK_DIR}" --replace "/opt/tamma-brain/upgrade-state=${STATE_DIR}" \
       --replace "http://127.0.0.1:8080=${GATEWAY_URL}" \
-      --replace "docker compose -f docker-compose.cells.yml=docker compose -p ${PROJ} -f docker-compose.cells.yml -f ${EXTRA_FILES/:/ -f }" \
+      --replace "compose -f docker-compose.cells.yml=compose -p ${PROJ} -f docker-compose.cells.yml -f ${EXTRA_FILES/:/ -f }" \
       "$@"
 }
 # What must be as before: the open runs, the database, the gateway's cells, the settings, and the list of both cells. The
