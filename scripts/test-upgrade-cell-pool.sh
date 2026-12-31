@@ -4769,9 +4769,12 @@ printf 'PIN_IMAGE=ghcr.io/tam-ma/tamma-elsa:sha-7b9904a\nPIN_TAG=sha-7b9904a\n' 
 run_pins_b1 3 "no answer at the last look" "production" PINS_CELLS="$b1_cells" PINS_IMAGES="$b1_imgs" PINS_THEN=down PINS_LISTS=2 PINS_LISTED="$stub/b1/listed" >/dev/null
 [ -f "$stub/b1/state/pin-desktop.env" ] || fail "B2 (no answer at the last look): a refused deploy cleared a pin"
 rm -f "$stub/b1/state/pin-desktop.env"
-# roll-cells.sh takes the first container of a service, so a second one would go by unseen.
-# shellcheck disable=SC2016 # the text as the file has it
-grep -qF 'CELL_CID="$(head -n1 <<<"$out")"' "$roll" || fail "B2: roll-cells.sh no longer takes the first container; look at the refusal of two again"
+# The rollout lists the containers of a cell as this check does; its own tests refuse a second one, too.
+for f in com.docker.compose.project= com.docker.compose.service= com.docker.compose.oneoff=False; do
+  for list in "$pins" "$roll"; do
+    grep -A1 'docker ps -aq --no-trunc' "$list" | sed 's/\$PROJECT_LABEL/com.docker.compose.project=/' | grep -qF "$f" || fail "B2: $list lists containers without $f"
+  done
+done
 out_b2="$(run_pins_b1 3 "two containers of one cell" "production" PINS_CELLS="$b1_cells saas-cell-1=sha256:c" PINS_IMAGES="$b1_imgs")"
 grep -q "Pool saas has more than one container of saas-cell-1" <<<"$out_b2" || fail "B2 (two containers of one cell): no clear refusal: $out_b2"
 
@@ -4779,8 +4782,8 @@ grep -q "Pool saas has more than one container of saas-cell-1" <<<"$out_b2" || f
 # shellcheck disable=SC2030,SC2031,SC2034,SC2329 # called and read by the code taken from rehearse.sh; a subshell's clock is its own
 {
 b3_start=1798531200
-b3_code="$(awk '/^(only_a_late_read|say_late_reads|read_after_the_start|all_cells_as_before)\(\) \{$/ { on = 1 } on { print } /^}$/ { on = 0 }' "$rehearse")"
-# b3_rows <last_failure of saas-cell-2> <seconds after the start of the stores, for each cell>...
+b3_code="$(awk '/^(only_a_late_read|say_late_reads|read_after_the_stores|all_cells_as_before)\(\) \{$/ { on = 1 } on { print } /^}$/ { on = 0 }' "$rehearse")"
+# b3_rows <last_failure of saas-cell-2> <seconds after the stores were up again, for each cell>...
 b3_rows() {
   local failure="$1" c failed at; shift
   for c in desktop-cell-1 desktop-cell-2 saas-cell-1 saas-cell-2; do
@@ -4829,7 +4832,7 @@ awk '{ if ($1 + $2 < 180 || $1 + $2 > 182) bad = 1 } END { exit bad || !NR }' "$
 b3_answer() { b3_rows null 5 5 -60 5; }
 run_b3 "$b3_not_in_time" "one cell shows a read from before"
 b3_answer() { b3_rows null 5 5 0 5; }
-run_b3 "$b3_not_in_time" "a read in the second of the start"
+run_b3 "$b3_not_in_time" "a read in the very second the stores were up"
 b3_answer() { if [ "$1" -lt 4 ]; then b3_rows null -9 -9 -9 -9; else b3_rows null 50 50 50 50; fi; }
 run_b3 pass "new reads after a while"
 b3_answer() { if [ "$1" -eq 2 ]; then b3_rows '"cell_error"' 9 9 9 9; else b3_rows null 5 5 5 70; fi; }
@@ -4865,6 +4868,29 @@ b3_answer() { if [ "$1" -gt 1 ]; then SECONDS=180; return 124; fi; b3_rows null 
 run_b3 "$b3_not_in_time" "the last collection runs out of time"
 b3_answer() { b3_rows null 5 5 5 5; }
 b3_slow_end=160 run_b3 "$b3_not_in_time" "the very last look ends too late"
+# A read counts only from after the stores were up again: here they need 55 seconds, and until then a cell can still read
+# from the database before. b3_cutoff prints that limit, in seconds after the stores were told to start.
+b3_deploy="$(awk '/^deploy_changed_stores\(\) \{$/ { on = 1 } on { print } /^}$/ { on = 0 }' "$rehearse")"
+b3_cutoff() {
+  ( set -euo pipefail
+    eval "$b3_deploy"
+    up=0 WORK_DIR="$stub/b3" REPO_ROOT="$PWD" GATEWAY_URL=http://gateway STORES_NOW="" MAIN_DBS=ids REHEARSAL_PART=part1 CELL_ENTRIES=(desktop-cell-1=desktop)
+    date() { echo "$((b3_start + SECONDS))"; }
+    dc() { echo "gateway-$up"; }
+    curl() { printf '{"status":"ready"}\n'; }
+    docker() { :; }
+    next_gateway_image() { :; }
+    preflight() { :; }
+    store_containers() { printf "%s $up\n" redis elsa-desktop-db elsa-saas-db; }
+    store_images() { printf 'redis a\nelsa-desktop-db b\nelsa-saas-db c\n'; }
+    db_ids() { echo ids; }
+    as_deployed() { if [[ "$*" == *" --wait-timeout 60 redis elsa-desktop-db elsa-saas-db gateway" ]]; then SECONDS=$((SECONDS + 55)) up=1; fi; }
+    all_cells_as_before() { echo "$((STORES_AT - b3_start))" >&3; }
+    SECONDS=0
+    deploy_changed_stores "leg" 3>&1 >/dev/null 2>&1 )
+}
+b3_limit="$(b3_cutoff)" || fail "B3: the limit for a read could not be taken: $b3_limit"
+if ! [[ "$b3_limit" =~ ^[0-9]+$ ]] || [ "$b3_limit" -lt 55 ]; then fail "B3: a read counts from second $b3_limit, but the stores were up again only at second 55"; fi
 }
 
 failures="$(($(wc -l < "$failed")))"
