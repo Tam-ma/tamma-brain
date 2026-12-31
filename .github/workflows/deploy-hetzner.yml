@@ -116,9 +116,9 @@ jobs:
     #     + flow health/index reads 240s + 4 manifest reads with one shared limit 165s + trial dump 1360s + run checks 150s)
     #   + close-to-new 3698s (sessions/close/drain 604s + stop/studio/inspect 530s + sessions/open runs 604s + backup/space 1470s
     #     + second stopped/post-stop checks 340s + database volume/settings/move writes 150s)
-    #   + go-back 3298s (re-stop 130s + database/cells/close before it 614s + checks 370s + up and database volume 380s + wait_ready 310s + flow list 230s
-    #     + move file/studio 120s + open/live/fallback/report 1144s)
-    #   = 11341s (~189.0m) <= RUN_DEADLINE_SECONDS=11470s (191.2m); with the final report after the deadline at most
+    #   + go-back 3338s (re-stop 130s + database/cells/close before it 614s + checks 370s + up and database volume 380s + wait_ready 310s + flow list 230s
+    #     + move file/studio 160s + open/live/fallback/report 1144s)
+    #   = 11381s (~189.7m) <= RUN_DEADLINE_SECONDS=11470s (191.2m); with the final report after the deadline at most
     #   = 11870s (~197.8m), which leaves 5m for checkout/SSH/upload even then -> 203m.
     timeout-minutes: ${{ inputs.pool_upgrade_action != '' && 203 || 157 }}
     steps:
@@ -666,12 +666,12 @@ jobs:
             exit 1
           }
           export COMPOSE_PROJECT_NAME
-          # First of all: a deploy that is refused here has installed nothing and left .env as it was.
+          # First of all: a deploy that is refused here has installed nothing and left .env and the pins as they were. With the
+          # compose file it looks at the databases' volumes, too: a start would make an empty one if the one it names is gone.
           CELLS="$(SAVED_ELSA_TAG_DESKTOP="$SAVED_ELSA_TAG_DESKTOP" SAVED_ELSA_TAG_SAAS="$SAVED_ELSA_TAG_SAAS" \
             bash "${STAGE_DIR}/apply-pool-pins.sh" \
-              /opt/tamma-brain/deploy/.env "${STAGE_DIR}/.env.incoming" "$STATE_DIR" "$CELLS")"
-          # The start of a database makes an empty volume if the one it names is gone.
-          PIN_BUDGET=60 bash "${STAGE_DIR}/apply-pool-pins.sh" --check-volume "${STAGE_DIR}/docker-compose.cells.yml" "${STAGE_DIR}/.env.incoming" "$CELLS"
+              /opt/tamma-brain/deploy/.env "${STAGE_DIR}/.env.incoming" "$STATE_DIR" "$CELLS" \
+              "${STAGE_DIR}/docker-compose.cells.yml")"
           # Install staged files into shared /opt/tamma-brain/deploy only while holding deploy.lock.
           for sf in docker-compose.cells.yml roll-cells.sh apply-pool-pins.sh paused-runs.sh stuck-runs.sh; do
             if [ -f "${STAGE_DIR}/${sf}" ]; then

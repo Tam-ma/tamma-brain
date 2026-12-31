@@ -133,8 +133,8 @@ RUN_DEADLINE_SECONDS="${RUN_DEADLINE_SECONDS:-11470}"
 #   B_STOP=130s, B_UP=310s, B_DUMP=340s, B_PULL=910s,
 #   B_SESSIONS=564s (4 address lookups + 5 tries x 2 psql + 4s), B_DUMP_OP=1360s (dump + sha + verify sha + restore -f /dev/null),
 #   B_UNEXP=70s, FINAL_REPORT_BUDGET=400s (2 pool + 6 cells + 2 move file = 10*B_CMD),
-#   B_LIST=230s, GO_BACK_BUDGET=3298s (55.0m), CLOSE_TO_END_BUDGET=6996s (116.6m),
-#   TOTAL_WORST_CASE_BUDGET=11341s (189.0m) <= RUN_DEADLINE_SECONDS=11470s (191.2m).
+#   B_LIST=230s, GO_BACK_BUDGET=3338s (55.6m), CLOSE_TO_END_BUDGET=7036s (117.3m),
+#   TOTAL_WORST_CASE_BUDGET=11381s (189.7m) <= RUN_DEADLINE_SECONDS=11470s (191.2m).
 # The final report is the one exception: it always gets its own time, so that a move that ran out of time still says
 # what state it left. At most that is RUN_DEADLINE_SECONDS + FINAL_REPORT_BUDGET = 11870s (197.8m) < 203m job timeout.
 B_CMD=$((CMD_TIMEOUT + KILL_GRACE))
@@ -155,11 +155,11 @@ FINAL_REPORT_BUDGET=$((10 * B_CMD))
 B_LIST=$((2 * GO_BACK_LIST_WAIT + KILL_GRACE + 4 * B_CMD))
 # Go-back worst case: re-stop (B_STOP) + confirm stopped (B_GROUP) + start times (B_GROUP) +
 #   do they answer (STUCK_AFTER + KILL_GRACE) + are the cells stopped (B_GROUP) + is the pool closed (2*B_CMD) and if not close_pool (8*B_CMD + 4) + container checks (B_GROUP) +
-#   image/tag checks (4*B_CMD) + database volume before and after the start (2*B_GROUP) + settings and move file writes (2*B_CMD) + up (B_UP) + parallel wait_cell_ready
+#   image/tag checks (4*B_CMD) + database volume before and after the start (2*B_GROUP) + settings and move file writes (3*B_CMD) + up (B_UP) + parallel wait_cell_ready
 #   (WAIT_TIMEOUT + B_GROUP) + flow list (B_LIST) + open_pool (5*B_CMD) + check_cell_live x2 (2*B_GROUP) +
 #   Studio start (B_CMD) + fallback close_pool (8*B_CMD + 4) + pool state (2*B_CMD) + FINAL_REPORT_BUDGET.
 #   Stopping the cells again because their database is on other data takes the place of everything after the start.
-GO_BACK_BUDGET=$(( STUCK_AFTER + KILL_GRACE + B_STOP + B_UP + WAIT_TIMEOUT + 32 * B_CMD + 9 * B_GROUP + B_LIST + FINAL_REPORT_BUDGET + 8 ))
+GO_BACK_BUDGET=$(( STUCK_AFTER + KILL_GRACE + B_STOP + B_UP + WAIT_TIMEOUT + 33 * B_CMD + 9 * B_GROUP + B_LIST + FINAL_REPORT_BUDGET + 8 ))
 # Close-to-end (upgrade): foreign sessions (B_GROUP) + saved flow list, Studio lookup and write_move (3*B_CMD) +
 #   close_pool (8*B_CMD+4) + write_move (B_CMD) + drain (B_CMD+DRAIN_WAIT) + stop + studio_stop (2*B_STOP) +
 #   Studio stopped (B_CMD) + first assert_stopped (B_GROUP) + unclean (4*B_CMD) + clear_sessions (B_SESSIONS) + open runs (B_CMD) +
@@ -556,14 +556,20 @@ bind_tag() {
 # runs now. So every start goes through here. Returns 1 if they did not start, 2 if there is not exactly one
 # running database container then (DB_CID is empty in that case), 3 if that one is not on the pool's volume and data. A start
 # that failed may have replaced the database, too, and begun a cell: 3 then also means that this did not end with the pool's own.
+# The caller stops the cells on 3. That stop is noted before their start (STOP_GIVEN), so that it never waits for a write that may
+# fail by then, and the note goes when the start needs no stop. If it can't be written no cell is started (1).
 DB_CID=""
 up_services() {
-  local flag=()
+  local flag=() cells=0 rc=0
   if [[ "$1" == --* ]]; then flag=("$1"); shift; fi
-  run_bounded --keep-lock "$UP_LIMIT" "${DC[@]}" up --pull never -d "${flag[@]}" --wait --wait-timeout "$WAIT_TIMEOUT" "$@" </dev/null >>"$DETAIL_LOG" 2>&1 \
-    || { check_db_volume "$(db_is_down || echo running)" || return 3; return 1; }
-  find_db || return 2
-  check_db_volume running || return 3
+  if [[ " $* " == *" $CELL1 "* ]]; then cells=1; fi
+  if [ "$cells" = "1" ] && [ "$STOP_GIVEN" != "yes" ]; then note_stop yes || return 1; fi
+  if ! run_bounded --keep-lock "$UP_LIMIT" "${DC[@]}" up --pull never -d "${flag[@]}" --wait --wait-timeout "$WAIT_TIMEOUT" "$@" </dev/null >>"$DETAIL_LOG" 2>&1; then
+    rc=1; check_db_volume || rc=3
+  elif ! find_db; then rc=2
+  elif ! check_db_volume running; then rc=3; fi
+  if [ "$cells" = "1" ] && [ "$rc" -ne 3 ]; then note_stop "" || true; fi
+  return "$rc"
 }
 find_db() { DB_CID=""; DB_CID="$(single_running_cid "$DB_SVC")"; }
 
@@ -662,7 +668,7 @@ go_back() {
     return 1
   fi
   # A database that does not run comes back with the cells: on this volume, and it is asked once it runs.
-  if ! check_db_volume "$(db_is_down || echo running)"; then
+  if ! check_db_volume; then
     echo "${DB_WHY}; not starting old cells." >&2 || true
     STEP_FIRST="$VOLUME_FIRST"
     return 1
@@ -671,6 +677,7 @@ go_back() {
   # The old cells go on writing from here, so this move's backup is out of date: a later
   # attempt must make its own, and never restore this one.
   old_bak="$BACKUP_FILE"; BACKUP_FILE="" BACKUP_SHA256="" CLOSED_AT="" CELLS_STARTED="no" STOP_GIVEN=""
+  if [ "$gb_touch" = "1" ]; then STOP_GIVEN="yes"; fi  # for the start below (up_services)
   write_move_file_raw || return 1
   if [ -n "$old_bak" ]; then rm -f "$old_bak"; fi
   if [ "$gb_touch" = "1" ]; then up_services --no-recreate "$CELL1" "$CELL2" || gb_up=$?; fi
@@ -988,13 +995,17 @@ write_move_file_raw() {
   atomic_write "$MOVE_FILE" "$c"
 }
 
-# STOP_GIVEN=yes is in the move file before a stop of both cells is given, and goes out of it once that is confirmed. Docker goes on
+# STOP_GIVEN=yes is in the move file before a stop of both cells is given, or before a start of them that may have to be stopped
+# again, and goes out of it once the stop is confirmed or that start turned out right. Docker goes on
 # with a stop when the script is killed: cells that still run and answer are no sign that they stay. This changes that line only.
 note_stop() {
   local rest=""
+  if [ -z "$1" ]; then STOP_GIVEN=""; fi
+  if [ -f "$MOVE_FILE" ]; then
+    rest="$(grep -v '^STOP_GIVEN=' "$MOVE_FILE")" || return 1
+    atomic_write "$MOVE_FILE" "${rest}"$'\n'"$(printf 'STOP_GIVEN=%q' "$1")" || return 1
+  fi
   STOP_GIVEN="$1"
-  if [ ! -f "$MOVE_FILE" ]; then return 0; fi
-  rest="$(grep -v '^STOP_GIVEN=' "$MOVE_FILE")" && atomic_write "$MOVE_FILE" "${rest}"$'\n'"$(printf 'STOP_GIVEN=%q' "$1")"
 }
 
 write_move_file() {
@@ -2192,8 +2203,9 @@ fetch_db_image() {
 
 # The pool's data is on the one volume that the Compose file names, and every container of its database has that volume,
 # and nothing else, where its data is. DB_VOLUME keeps the volume's name and PostgreSQL's own number for the data on it, so
-# that another volume, or other data under the same name, shows. With $1 = running the database has to run and is asked
-# for that number, and DB_CID is the container that was looked at; without it the database may be down.
+# that another volume, or other data under the same name, shows. A database that runs is asked for that number, and DB_CID is
+# then the container that was looked at. With $1 = running it has to run; without it, it may be down. With $1 = before-start it is
+# about to be started, which waits until it answers: the number is compared after that.
 # What can't be read does not fit. DB_WHY says what doesn't.
 DB_WHY="" VOLUME_FIRST="do nothing by hand and tell the coordinator; once the database has its own volume and data again, "
 check_db_volume() {
@@ -2221,7 +2233,7 @@ print(run)' "$vol" 2>>"$DETAIL_LOG")" || return 1
     n=$((n + 1))
     if [ "$run" = "true" ]; then up=$((up + 1)) up_cid="$cid"; fi
   done <<<"$cids"
-  if [ "${1:-}" != "running" ]; then
+  if [ "${1:-}" = "before-start" ] || { [ "${1:-}" != "running" ] && [ "$up" -eq 0 ]; }; then
     DB_WHY="Nothing shows which volume the data of ${POOL} is on: no saved move names it, and ${DB_SVC} has no container"
     [ -n "$DB_VOLUME" ] || [ "$n" -gt 0 ] || return 1
     DB_WHY=""; return 0
@@ -2244,9 +2256,9 @@ require_db_volume() {
   fail_stop "database_volume" "${DB_WHY}. $1"
 }
 
-# Cells that came up with another database: nothing opens, and they don't go on working on it. Prints how that ended.
+# Cells that came up with another database: nothing opens, and they don't go on working on it. up_services has noted this stop
+# before their start. Prints how that ended.
 stop_cells_again() {
-  note_stop yes || true
   if run_bounded --keep-lock "$STOP_LIMIT" "${DC[@]}" stop -t "$STOP_TIMEOUT" "$CELL1" "$CELL2" </dev/null >>"$DETAIL_LOG" 2>&1 && inspect_pool_stopped; then
     note_stop "" || true
     echo "both cells were stopped again"
@@ -2355,7 +2367,7 @@ db_stays() {
 # has to be there and the right one: Compose would make a new, empty one. If the database does not run, cells that do are stopped first.
 start_pool_db() {
   local stop_rc=0 up_rc=0
-  check_db_volume || fail_same_action "database_volume" "${DB_WHY}. Nothing was started, and no new volume was made." "$VOLUME_FIRST"
+  check_db_volume before-start || fail_same_action "database_volume" "${DB_WHY}. Nothing was started, and no new volume was made." "$VOLUME_FIRST"
   if ! single_running_cid "$DB_SVC" >/dev/null; then
     stop_cells_before_db || stop_rc=$?
     case "$stop_rc" in
@@ -3120,39 +3132,32 @@ echo ">>> [${POOL}] Starting ${CELL1} and ${CELL2} together"
 # Go-back stays armed until CELLS_STARTED=yes is durably saved on disk; a failed write goes back.
 # Also record NEW_IMAGE_ID in STARTED_IMAGE_IDS and LAST_UPGRADE_IMAGE_ID before starting
 # upgrade cells so an interrupted target is remembered across fix-forward and aborted restores.
-need_start_write=0
 prev_cs="$CELLS_STARTED"
 prev_started="$STARTED_IMAGE_IDS"
 prev_last_upg="$LAST_UPGRADE_IMAGE_ID"
 prev_max_eng="$MAX_STARTED_ENGINE"
 if [ "$CELLS_STARTED" != "yes" ] || [ -n "${HELD[0]:-}" ]; then
   CELLS_STARTED="yes" HELD=()
-  need_start_write=1
 fi
 if [ "$MOVE_ACTION" != "restore" ] && [[ "${TARGET_ENGINE:-}" =~ ^[1-9][0-9]*$ ]]; then
   if [ "$TARGET_ENGINE" -gt "${MAX_STARTED_ENGINE:-0}" ]; then
     MAX_STARTED_ENGINE="$TARGET_ENGINE"
-    need_start_write=1
   fi
 fi
 if [ "$MOVE_ACTION" = "upgrade" ] && [ -n "$NEW_IMAGE_ID" ]; then
   if ! has_prior_id "$STARTED_IMAGE_IDS" "$NEW_IMAGE_ID"; then
     STARTED_IMAGE_IDS="$(add_prior_id "$STARTED_IMAGE_IDS" "$NEW_IMAGE_ID")"
-    need_start_write=1
   fi
-  if [ "$LAST_UPGRADE_IMAGE_ID" != "$NEW_IMAGE_ID" ]; then
-    LAST_UPGRADE_IMAGE_ID="$NEW_IMAGE_ID"
-    need_start_write=1
-  fi
+  LAST_UPGRADE_IMAGE_ID="$NEW_IMAGE_ID"
 fi
-if [ "$need_start_write" -eq 1 ]; then
-  if ! write_move_file_raw; then
-    CELLS_STARTED="$prev_cs"
-    STARTED_IMAGE_IDS="$prev_started"
-    LAST_UPGRADE_IMAGE_ID="$prev_last_upg"
-    MAX_STARTED_ENGINE="$prev_max_eng"
-    fail_stop "write_move_file" "Could not record CELLS_STARTED=yes before starting new cells."
-  fi
+STOP_GIVEN="yes"  # for the start below (up_services)
+if ! write_move_file_raw; then
+  CELLS_STARTED="$prev_cs"
+  STARTED_IMAGE_IDS="$prev_started"
+  LAST_UPGRADE_IMAGE_ID="$prev_last_upg"
+  MAX_STARTED_ENGINE="$prev_max_eng"
+  STOP_GIVEN=""
+  fail_stop "write_move_file" "Could not record in the move file that the cells are about to be started; none was started."
 fi
 # From here on the new cells may start and write to the database: the way back is restore.
 CAN_GO_BACK=0

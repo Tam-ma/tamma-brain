@@ -28,7 +28,8 @@
 #
 # Usage:
 #   SAVED_ELSA_TAG_DESKTOP=<tag> SAVED_ELSA_TAG_SAAS=<tag> \
-#     apply-pool-pins.sh <old_env> <new_env> <state_dir> <cells_list>
+#     apply-pool-pins.sh <old_env> <new_env> <state_dir> <cells_list> [compose_file]    (with it, --check-volume for the printed
+#     cells comes last, with 60 seconds of its own; a pin is only cleared after that)
 #   apply-pool-pins.sh --check-image <pool> <new_image> <cells_list>    (only rule 3's look at the containers; exit 3 = refused)
 #   apply-pool-pins.sh --check-volume <compose_file> <env_file> <cells_list>    (before a deploy starts the databases of these
 #     cells' pools: the volume that the compose file names is there, and a database container has its data on it; exit 3 = refused)
@@ -37,7 +38,7 @@
 set -euo pipefail
 umask 077
 
-[ "$#" -eq 4 ] || { echo "usage: apply-pool-pins.sh <old_env> <new_env> <state_dir> <cells_list>" >&2; exit 2; }
+[ "$#" -eq 4 ] || [ "$#" -eq 5 ] || { echo "usage: apply-pool-pins.sh <old_env> <new_env> <state_dir> <cells_list> [compose_file]" >&2; exit 2; }
 OLD_ENV="$1"
 NEW_ENV="$2"
 STATE_DIR="$3"
@@ -302,11 +303,6 @@ for i in ${CHECKED_POOLS[@]+"${!CHECKED_POOLS[@]}"}; do
   cells="$(pool_containers "$pool")" || refuse_cells "could not be asked for its cell containers once more"
   if [ "$cells" != "${CHECKED_CELLS[$i]}" ]; then refuse_cells "got other cell containers while it was checked; start the deploy again"; fi
 done
-for f in "${CLEAR_PINS[@]+"${CLEAR_PINS[@]}"}"; do
-  rm -f "$f"
-  echo "Cleared $(basename "$f" .env)." >&2
-done
-
 out_cells=()
 for entry in $CELLS_IN; do
   p="${entry#*=}"
@@ -315,5 +311,10 @@ for entry in $CELLS_IN; do
     [ "$p" = "$sp" ] && skip=1
   done
   [ "$skip" -eq 0 ] && out_cells+=("$entry")
+done
+if [ -n "${5:-}" ]; then PIN_BUDGET=60 bash "$0" --check-volume "$5" "$NEW_ENV" "${out_cells[*]:-}" >&2; fi
+for f in "${CLEAR_PINS[@]+"${CLEAR_PINS[@]}"}"; do
+  rm -f "$f"
+  echo "Cleared $(basename "$f" .env)." >&2
 done
 printf '%s\n' "${out_cells[*]:-}"
