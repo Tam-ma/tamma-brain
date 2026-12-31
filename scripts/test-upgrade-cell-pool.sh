@@ -33,7 +33,7 @@ for f in "$upgrade" "$remote" "$invoke" "$pins" "$roll" "$rehearse" deploy/hetzn
   bash -n "$f" || fail "bash -n failed on $f"
   if command -v shellcheck >/dev/null 2>&1; then
     shellcheck -s bash "$f" || fail "shellcheck failed on $f"
-  fi
+  elif [ -n "${CI:-}" ]; then fail "shellcheck is not installed: in CI it has to check $f"; fi
 done
 python3 - "$upgrade" "$rehearse" <<'PY' || fail "embedded Python syntax check failed"
 import re, sys
@@ -280,8 +280,9 @@ case "${1:-}" in
   compose) printf '%s' "${PINS_CONFIG-$PINS_CONFIG_ALL}" ;;
   volume)
     if [[ " ${PINS_VOLUMES:-} " != *" ${!#} "* ]]; then exit 1; fi
-    echo "${!#}" ;;
+    echo "${!#}"; exit "${PINS_VOLUME_RC:-0}" ;;
   inspect)
+    if [[ "$*" == *".Mounts"* ]] && [ "${!#}" = cid-elsa-saas-db ]; then printf '[{"Type":"volume","Name":"vol-saas","Destination":"/var/lib/postgresql/data"}]\n'; exit 0; fi
     if [[ "$*" == *".Mounts"* ]]; then printf '%s\n' "${PINS_MOUNTS:-}"; exit 0; fi
     if [[ "$*" == *".Config.Env"* ]]; then
       if [ "${PINS_ENV_BAD:-0}" = "1" ]; then exit 1; fi
@@ -488,8 +489,8 @@ PINS_CONFIG_ALL='{"name":"tamma-cells","services":{'
 for pool in desktop saas; do PINS_CONFIG_ALL+='"elsa-'"$pool"'-db":{"volumes":[{"type":"volume","source":"'"$pool"'","target":"/var/lib/postgresql/data"}]},'; done
 export PINS_CONFIG_ALL="${PINS_CONFIG_ALL%,}}"',"volumes":{"desktop":{"name":"vol-desktop"},"saas":{"name":"vol-saas"}}}'
 mnt() { printf '[{"Type":"%s","Name":"%s","Destination":"%s"}%s]' "$1" "$2" "$3" "${4:-}"; }
-data=/var/lib/postgresql/data db_too="$same elsa-desktop-db=sha256:db"
-# <exit code>|<cells in the deploy: all, or those of saas, with an unfinished move of the other pool>|<volumes on the host>|<containers>|<mounts of the database's container>
+data=/var/lib/postgresql/data db_too="$same elsa-desktop-db=sha256:db elsa-saas-db=sha256:db"
+# <exit code>|<cells in the deploy: all, or those of saas, with an unfinished move of the other pool>|<volumes on the host>|<containers>|<mounts of desktop's database container>
 while IFS='|' read -r want cells vols conts mounts conf; do
   rm -f "$stub/pins/state/move-desktop.env"; if [ "$cells" = saas ]; then echo MOVE_ACTION=upgrade > "$stub/pins/state/move-desktop.env"; fi
   rm -rf "$stub/pins/deploy" "$stub/pins/stage"; mkdir -p "$stub/pins/deploy" "$stub/pins/stage"
@@ -502,7 +503,8 @@ while IFS='|' read -r want cells vols conts mounts conf; do
   elif [ "$(ls -A "$stub/pins/deploy")" != ".env" ] || [ "$(cat "$stub/pins/deploy/.env")" != "OLD" ]; then fail "$what: something was installed ($out)"
   elif ! grep -q 'title=Database volume refused::.*never makes a new volume.*No container, setting or pin was changed' <<<"$out"; then fail "$what: does not say why ($out)"; fi
 done <<CASES
-0|all|vol-desktop vol-saas|$same|
+3|all|vol-desktop vol-saas|$same|
+3|all|vol-desktop vol-saas|$same elsa-desktop-db=sha256:db|$(mnt volume vol-desktop $data)
 0|all|vol-desktop vol-saas|$db_too|$(mnt volume vol-desktop $data)
 3|all|vol-saas|$same|
 3|all|vol-desktop vol-saas|$db_too|$(mnt volume vol-earlier $data)
@@ -511,11 +513,30 @@ done <<CASES
 3|all|vol-desktop vol-saas|$db_too|[]
 3|all|vol-desktop vol-saas|$db_too|
 3|all|vol-desktop vol-saas|$same||nothing
-0|saas|vol-saas|$same|
+0|saas|vol-saas|$same elsa-saas-db=sha256:db|
 CASES
-rm -f "$stub/pins/state/move-desktop.env"; unset PINS_CONFIG_ALL
+rm -f "$stub/pins/state/move-desktop.env"
+# The check by itself: without a container of the database only a pool whose cells don't run is left to the other checks, and
+# an answer about a volume counts only if the command also ended well.
+# <exit code>|<containers>|<stopped cells>|<more>|<what it says>
+while IFS='|' read -r want conts stopped more says; do
+  rm -f "$stub/pins/cut"
+  rc=0; out="$(env ${more:+"$more"} PINS_CELLS="$conts" PINS_STOPPED="$stopped" PINS_VOLUMES="vol-desktop vol-saas" PINS_MOUNTS="$(mnt volume vol-desktop $data)" PATH="$stub/pins/bin:$PATH" \
+    bash "$pins" --check-volume "$compose" "$stub/pins/new.env" "desktop-cell-1=desktop desktop-cell-2=desktop" 2>&1)" || rc=$?
+  if [ "$rc" -ne "$want" ] || { [ -n "$says" ] && ! grep -q "title=Database volume refused::.*$says.*tell the coordinator" <<<"$out"; }; then
+    fail "the volume check by itself (containers: $conts, stopped: $stopped${more:+, $more}): rc=$rc, want $want ($out)"
+  fi
+done <<CASES
+0|$db_too|||
+3|$same|||the cells of desktop run, but elsa-desktop-db has no container
+3|$same|desktop-cell-1||the cells of desktop run, but elsa-desktop-db has no container
+0|$same|desktop-cell-1 desktop-cell-2||
+3|$same|desktop-cell-1 desktop-cell-2|PINS_RUNNING_CUT=$stub/pins/cut|could not be read
+3|$db_too||PINS_VOLUME_RC=124|could not be read
+CASES
+unset PINS_CONFIG_ALL
 # The time that the job has for a normal deploy: the numbers in its comment add up, and 10 minutes are left.
-norm_sum="$(python3 - "$wf" "$pins" <<'PY'
+norm_sum="$(python3 - "$wf" "$pins" deploy/hetzner/paused-runs.sh <<'PY'
 import re, sys
 text = open(sys.argv[1]).read()
 block = re.search(r"(?s)    # Normal deploy: (\d+)m,.*?    #   = (\d+)s ", text)
@@ -525,6 +546,12 @@ budget = int(re.search(r"PIN_BUDGET:-(\d+)", open(sys.argv[2]).read()).group(1))
 if sum(items) != int(block.group(2)): print(f"the parts are {sum(items)}s, the comment says {block.group(2)}s")
 if job != int(block.group(1)) or job * 60 < sum(items) + 600: print(f"{job}m do not leave 10m after {sum(items)}s")
 if f"{budget + 10}s pin checks" not in block.group(0): print(f"the pin checks' {budget + 10}s are not in it")
+# Each question of the count may use its whole time, and each pool named in the workflow gets all of them.
+paused = open(sys.argv[3]).read()
+one = sum(int(re.search(name + r":-(\d+)s\}", paused).group(1)) for name in ("PAUSED_RUNS_TIMEOUT", "PAUSED_RUNS_KILL_AFTER"))
+pools = re.search(r"bash paused-runs\.sh docker-compose\.cells\.yml ([a-z ]+?) </dev/null", text).group(1).split()
+asked = len(pools) * paused.count("$(ask ") * one
+if f"+ {asked}s paused runs" not in block.group(0): print(f"the paused runs' {asked}s are not in it")
 PY
 )" || norm_sum="no sum found"
 [ -z "$norm_sum" ] || fail "the normal deploy's time in deploy-hetzner.yml: $norm_sum"
@@ -825,7 +852,9 @@ case "$cmd" in
     exit 0 ;;
   volume)
     if [ -f "$STUB_DIR/no_db_volume" ] || [ -f "$STUB_DIR/no_volume.${*: -1}" ]; then echo "no such volume" >&2; exit 1; fi
-    echo "${*: -1}"; exit 0 ;;
+    # The move file can't be read again from here on.
+    if [ "${STUB_FILE_CUT:-0}" = "1" ]; then printf '\nX=1\n' >> "$STUB_DIR/state/move-desktop.env"; exit 1; fi
+    echo "${*: -1}"; exit "${STUB_VOLUME_RC:-0}" ;;
   network)
     if [ "${1:-}" = "inspect" ]; then
       if [ "${STUB_NET_INSPECT_FAILS:-0}" = "1" ]; then exit 1; fi
@@ -1102,6 +1131,11 @@ print(json.dumps({"schema": "tamma.signed-flow-index.v1", "payload": b64, "signa
           if [ -n "${STUB_STUDIO_STAYS:-}" ]; then exit "$STUB_STUDIO_STAYS"; fi
           : > "$STUB_DIR/studio_off"; exit 0
         fi
+        # Docker has taken the stop but not ended it: the script is killed, or the command fails.
+        case "${STUB_STOP_CUT:-}" in
+          kill) kill -9 "$(find_script_pid)"; exit 1 ;;
+          fail) exit 1 ;;
+        esac
         if [ -n "${STUB_STOP_STARTED_MARKER:-}" ]; then : > "$STUB_STOP_STARTED_MARKER"; fi
         if [ "${STUB_STOP_FAIL_ONCE_KEEP_RUNNING:-0}" = "1" ] && [ ! -f "$STUB_DIR/stop_attempted" ]; then
           : > "$STUB_DIR/stop_attempted"
@@ -1163,10 +1197,14 @@ print(json.dumps({"schema": "tamma.signed-flow-index.v1", "payload": b64, "signa
         if [ -f "$STUB_DIR/removed.elsa-desktop-db" ] || { [ "${STUB_DB_NEW_ID:-0}" = "1" ] && [[ "$*" != *--no-recreate* ]]; }; then db_new_container; fi
         rm -f "$STUB_DIR/removed.elsa-desktop-db" "$STUB_DIR/stopped.elsa-desktop-db"
         if [ "${STUB_DB_NEW_ID:-0}" = "1" ]; then echo "${db_id}x" > "$STUB_DIR/db_id"; fi
+        # The database gets other data in the very start of the cells.
+        if [ "${STUB_DB_SWAP_UP:-0}" = "1" ] && [[ "$*" == *-cell-* ]]; then db_new_container; fi
         if [[ "$*" == *-cell-* ]]; then printf 'cells_on %s\n' "$(db_vol)" >> "$STUB_LOG"; fi
         # The move is killed when Compose has replaced the database and not yet started a cell.
         if [ "${STUB_KILL_IN_UP:-0}" = "1" ] && [[ "$*" == *-cell-* ]]; then kill -9 "$(find_script_pid)"; exit 1; fi
         case "${STUB_DB_AFTER_UP:-}" in none) touch "$STUB_DIR/removed.elsa-desktop-db" ;; two) touch "$STUB_DIR/two_dbs" ;; esac
+        # One cell comes up, and Compose gives up on the other.
+        if [ "${STUB_UP_BREAKS:-0}" = "1" ] && [[ "$*" == *-cell-* ]]; then echo "running true" > "$STUB_DIR/cell_state.desktop-cell-1"; echo "container is unhealthy" >&2; exit 1; fi
         # Cells that lost their database and neither end nor get healthy: Compose leaves them as they are and gives up.
         if [ "${STUB_CELLS_END:-}" = "never" ] && [[ "$*" == *-cell-* ]] && ls "$STUB_DIR"/old_db.* >/dev/null 2>&1; then echo "container is unhealthy" >&2; exit 1; fi
         # Record running container image IDs from .env (matching real Compose recreate/start).
@@ -1509,7 +1547,8 @@ add_checksum() {
   python3 -c 'import hashlib,json,sys; d=json.load(open(sys.argv[1])); d["checksum"]=hashlib.sha256(json.dumps(d,sort_keys=True).encode()).hexdigest(); json.dump(d,open(sys.argv[1],"w"),sort_keys=True)' "$1"
 }
 if ! command -v flock >/dev/null 2>&1; then
-  echo "SKIP: flock not installed on this host (live flock & upgrade-cell-pool.sh stub checks run on Linux/CI)"
+  if [ -n "${CI:-}" ]; then fail "flock is not installed: in CI the live flock & upgrade-cell-pool.sh stub checks have to run"
+  else echo "SKIP: flock not installed on this host (live flock & upgrade-cell-pool.sh stub checks run on Linux/CI)"; fi
 else
   # Point 3 live test: background process started under FD 9 (roll-cells watch_events) MUST NOT hold lock after parent dies!
   mkdir -p "$stub/fd9/bin"
@@ -5652,7 +5691,7 @@ e["payload"] = base64.urlsafe_b64encode(json.dumps(d).encode()).decode().rstrip(
   o_vol_new() {
     local act bad out rc
     for act in upgrade reset_empty; do
-      for bad in STUB_DB_VOLUME="$V2" STUB_MOUNTS=none STUB_MOUNTS=bind STUB_MOUNTS=inside STUB_MOUNTS_RC=1 STUB_DATA_ID_RC=1 STUB_DATA_DIR=/srv/pg; do
+      for bad in STUB_DB_VOLUME="$V2" STUB_MOUNTS=none STUB_MOUNTS=bind STUB_MOUNTS=inside STUB_MOUNTS_RC=1 STUB_DATA_ID_RC=1 STUB_DATA_DIR=/srv/pg STUB_VOLUME_RC=124; do
         f_reset
         rc=0; out="$(run_u op-o-v "$act" TARGET_IMAGE="$F_NEW" "$bad" STUB_OPEN_RUNS_ON="$V2" STUB_DB_NEW_ID=1 2>&1)" || rc=$?
         if [ "$rc" -eq 0 ] || ! grep -q "failed (preflight_db_volume)" <<<"$out" || ! grep -q "Pool 'desktop' was not closed" <<<"$out"; then fail "O18 (new $act, $bad): not refused, or not with the pool open (cells started: $(grep '^cells_on ' "$stub/u/log" | tr '\n' ' ')): $out"; fi
@@ -5743,6 +5782,26 @@ e["payload"] = base64.urlsafe_b64encode(json.dumps(d).encode()).decode().rstrip(
     if [ "$rc" -eq 0 ] || ! grep -q "failed (database_volume)" <<<"$out"; then fail "O18 (start_again without any trace of the volume): not refused: $out"; fi
     o_vol_untouched "start_again without any trace of the volume"
   }
+  # Compose replaces the database, brings up one cell and gives up: that cell doesn't go on working on other data either. If the
+  # database is the right one, the same failure is a failed start and nothing more.
+  o_vol_broken() {
+    local at="$1" out rc=0 bad=(STUB_NEW_DATA=1) act=upgrade code=database_after_start
+    case "$at" in
+      new) f_reset; bad+=(STUB_DB_NEW_ID=1 STUB_UP_BREAKS=1) ;;
+      first) f_reset; bad+=(STUB_DB_NEW_ID=1 TEST_KILL_AT=after_one_started) ;;
+      reopening) o_arrive upgrade/reopening//yes; bad+=(STUB_DB_NEW_ID=1 STUB_UP_BREAKS=1) ;;
+      back) o_arrive upgrade///no; bad+=(PULL_TARGET=1 STUB_REGISTRY_DOWN=1 STUB_DB_SWAP_UP=1 STUB_UP_BREAKS=1); code=pull_image ;;
+      right) f_reset; bad=(STUB_UP_BREAKS=1); code=start_cells ;;
+    esac
+    out="$(run_u op-o-br "$act" TARGET_IMAGE="$F_NEW" "${bad[@]}" 2>&1)" || rc=$?
+    if [ "$rc" -eq 0 ] || ! grep -q "failed ($code)" <<<"$out" || grep -q '/register' "$stub/u/log" || ! grep -q "remains CLOSED" <<<"$out"; then fail "O18 (a start that broke off, $at): not stopped with the pool closed: $out"; fi
+    if [ "$at" = right ]; then
+      if [ "$(cat "$stub/u/cell_state.desktop-cell-1")" != "running true" ] || grep -q 'tell the coordinator' <<<"$out"; then fail "O18 (a start that broke off, right data): more than a failed start: $out"; fi
+      return 0
+    fi
+    if grep -q 'running true' "$stub/u/cell_state.desktop-cell-"[12]; then fail "O18 (a start that broke off, $at): a cell still runs on other data: $out"; fi
+    if ! grep -q 'has other data than this move began with' <<<"$out" || ! grep -q 'both cells were stopped again' <<<"$out" || ! grep -q '^- Next step: .*tell the coordinator' <<<"$out"; then fail "O18 (a start that broke off, $at): does not say what was found and done: $out"; fi
+  }
   # The action that the saved state of a move names next.
   o_saved_act() {
     case "$1" in
@@ -5815,6 +5874,99 @@ e["payload"] = base64.urlsafe_b64encode(json.dumps(d).encode()).decode().rstrip(
       if [ "$at" = 2028-02-29T10:00:00.5Z ]; then [ "$out" = 2028-02-29T10:00:00.500000000 ] || fail "O22: the start time $at was not taken (rc=$rc): $out"
       elif [ "$rc" -eq 0 ] || [ -n "$out" ]; then fail "O22: the start time $at was taken: $out"; fi
     done
+  }
+
+  # O23: what was saved about the pool's cells counts only if it is both cells, each once. Otherwise nothing is confirmed by it:
+  # the pool is neither taken for closed, so that a cell is stopped, nor for open, and no cell is registered from it.
+  o_saved_cells() {
+    local from how out rc
+    for from in back reopening; do
+      for how in one twice; do
+        if [ "$from" = back ]; then
+          f_reset; o_run_killed upgrade after_stop TARGET_IMAGE="$F_NEW"
+          for c in desktop-cell-1 desktop-cell-2; do echo "running true" > "$stub/u/cell_state.$c"; done
+          echo active > "$stub/u/status.desktop-cell-2"
+        else o_arrive upgrade/reopening//yes; fi
+        cp "$stub/u/state/cells-desktop.json" "$stub/u/cells.keep"
+        python3 -c 'import json,sys; c=json.load(open(sys.argv[1])); json.dump(c[:1] * int(sys.argv[2]), open(sys.argv[1],"w"))' "$stub/u/state/cells-desktop.json" "$([ "$how" = one ] && echo 1 || echo 2)"
+        rc=0; out="$(run_u op-o-sc upgrade TARGET_IMAGE="$F_NEW" PULL_TARGET=1 STUB_REGISTRY_DOWN=1 STUB_OFFLINE_STAYS_ACTIVE="$([ "$from" = back ] && echo desktop-cell-2)" 2>&1)" || rc=$?
+        if [ "$rc" -eq 0 ] || grep -qE '^compose (stop|up|start) |/register' "$stub/u/log"; then fail "O23 ($from, saved: $how): a cell was stopped, started or registered (rc=$rc): $(o_order): $out"; fi
+        cp "$stub/u/cells.keep" "$stub/u/state/cells-desktop.json"
+        # The same for the opening alone, which registers what is saved.
+        rc=0; : > "$stub/u/log"
+        printf '%s' "$(python3 -c 'import json,sys; c=json.load(open(sys.argv[1])); print(json.dumps(c[:1] * int(sys.argv[2])))' "$stub/u/cells.keep" "$([ "$how" = one ] && echo 1 || echo 2)")" > "$stub/u/cells.cut"
+        STUB_LOG="$stub/u/log" bash -c 'eval "$(sed -n "/^open_pool()/,/^}/p" "$1")"
+          CELL1=desktop-cell-1 CELL2=desktop-cell-2 CELLS_FILE="$2" CMD_TIMEOUT=30 DETAIL_LOG=/dev/null
+          run_bounded() { shift; "$@"; }; test_hook() { :; }; admin_req() { echo "register $3" >> "$STUB_LOG"; }; gateway_cells() { :; }
+          open_pool' _ "$upgrade" "$stub/u/cells.cut" || rc=$?
+        if [ "$rc" -eq 0 ] || [ -s "$stub/u/log" ]; then fail "O23 (opening, saved: $how): counted as opened, or registered something (rc=$rc): $(cat "$stub/u/log")"; fi
+      done
+    done
+  }
+  # O24: a stop of both cells is in the move file before it is given, and goes out of it only once it is confirmed. So an attempt
+  # that finds both cells running and answering, because Docker has not ended that stop yet, stops them itself first.
+  o_stop_given() {
+    local from="$1" how="$2" out rc=0 want="closed stopped cells opened "
+    case "$how" in
+      stuck)
+        o_two_run "$from"; o_db_is stuck
+        run_u op-o-sg "${O17[@]}" STUB_STOP_CUT=kill >/dev/null 2>&1 || rc=$?
+        [ "$rc" -eq 137 ] || fail "O24 setup ($from, $how): not killed in the stop (rc=$rc)"
+        O17=("${O17[@]/STUB_CELLS_END=never/STUB_CELLS_END=opened}") ;;
+      candidate)
+        # The stop was for another image, whose checks had not begun.
+        o_arrive "$from"; O17=(upgrade TARGET_IMAGE="$F_NEW")
+        run_u op-o-sg upgrade TARGET_IMAGE="$O_NEXT" STUB_STOP_CUT=kill >/dev/null 2>&1 || rc=$?
+        [ "$rc" -eq 137 ] || fail "O24 setup ($from, $how): not killed in the stop (rc=$rc)" ;;
+      after-start)
+        # Stopped again because the database came up with other data, which could not be confirmed.
+        o_arrive "$from"; O17=(upgrade TARGET_IMAGE="$F_NEW")
+        out="$(run_u op-o-sg "${O17[@]}" STUB_DB_NEW_ID=1 STUB_NEW_DATA=1 STUB_STOP_CUT=fail 2>&1)" || true
+        grep -q 'could not be confirmed that both cells were stopped again' <<<"$out" || fail "O24 setup ($from, $how): the stop was confirmed: $out"
+        rm -f "$stub/u/data_id."* ;;
+    esac
+    [ "$(cat "$stub/u/cell_state.desktop-cell-"[12] | sort -u)" = "running true" ] || fail "O24 setup ($from, $how): not both cells run"
+    rm -f "$stub/u/old_db."*; : > "$stub/u/log"; rc=0
+    out="$(run_u op-o-sg2 "${O17[@]}" 2>&1)" || rc=$?
+    o_ended_well "$from" "$rc" "$out" || fail "O24 ($from, $how): the same action did not open the pool: $out"
+    # start_again names the database first; going back finds the pool closed already.
+    case "$from" in again) want="db $want" ;; back) want="${want#closed }" ;; esac
+    [ "$(o_order)" = "$want" ] || fail "O24 ($from, $how): order: $(o_order), want: $want"
+    if grep -qs '^STOP_GIVEN=yes' "$stub/u/state/"*-desktop.env; then fail "O24 ($from, $how): the confirmed stop is still in a file"; fi
+  }
+  # O25: the move file can't be read a second time. The step that is printed is still the saved one, not that of the image just asked for.
+  o_file_cut() {
+    local from="$1" out rc=0 line
+    o_arrive "$from"
+    out="$(run_u op-o-fc "${from%%/*}" TARGET_IMAGE="$O_NEXT" STUB_FILE_CUT=1 2>&1)" || rc=$?
+    line="$(grep '^- Next step: ' <<<"$out" || true)"
+    if [ "$rc" -eq 0 ] || ! grep -q "failed (database_volume)" <<<"$out"; then fail "O25 ($from): not stopped at the volume: $out"; fi
+    if [[ "$line" != *"tell the coordinator"*"pool_upgrade_action=${from%%/*}, "*"pool_upgrade_image_tag=${F_NEW##*:}"* ]] || [[ "$line" == *"${O_NEXT##*:}"* ]]; then fail "O25 ($from): the step is not that of the saved move: $line"; fi
+    sed -i.bak '/^X=1$/d' "$stub/u/state/move-desktop.env"; rm -f "$stub/u/state/move-desktop.env.bak"
+    out="$(o_step "$out")" || fail "O25 ($from): the printed step stopped: $out"
+    o_open || fail "O25 ($from): the printed step did not open the pool: $out"
+  }
+  # O26: a tag that the other pool has for another image stays as it is: this move refuses and says so. If the other pool has the
+  # recorded image, too, or doesn't have the tag, the tag is pointed to that image.
+  o_others_tag() {
+    local from="$1" how="$2" tag="ghcr.io/tam-ma/tamma-elsa:sha-7b9904a" id=sha256:stub-sha-7b9904a more=() out rc=0 c
+    if [ "$from" = back ]; then o_arrive upgrade///no; more=(PULL_TARGET=1 STUB_REGISTRY_DOWN=1)
+    else o_arrive upgrade/reopening//yes; tag="$F_NEW" id=sha256:stub-sha-e290001; fi
+    for c in desktop-cell-1 desktop-cell-2; do echo "$id" > "$stub/u/running_img.$c"; done
+    echo sha256:stub-moved > "$stub/u/tag.$(tr '/:@' '___' <<<"$tag")"
+    case "$how" in
+      other) printf 'TAMMA_ELSA_SAAS_IMAGE=%s\n' "$tag" >> "$stub/u/.env" ;;
+      same) printf 'TAMMA_ELSA_SAAS_IMAGE=%s\n' "$tag" >> "$stub/u/.env"; more+=(STUB_RUNNING_IMAGE_ID_CELL1="$id" STUB_RUNNING_IMAGE_ID_CELL2="$id") ;;
+      unread) more+=(STUB_LIVE_REF_RC=1) ;;
+    esac
+    out="$(run_u op-o-ot upgrade TARGET_IMAGE="$F_NEW" "${more[@]}" 2>&1)" || rc=$?
+    if [ "$how" = none ] || [ "$how" = same ]; then
+      grep -qF "docker_tag $id $tag" "$stub/u/log" || fail "O26 ($from, $how): the tag was not pointed to the recorded image: $out"
+      if [ "$from" = back ]; then went_back "O26 ($from, $how)" "$out" "$tag"; elif ! o_open; then fail "O26 ($from, $how): the pool is not open: $out"; fi
+      return 0
+    fi
+    if [ "$rc" -eq 0 ] || grep -qE '^docker_tag |^compose up |/register' "$stub/u/log"; then fail "O26 ($from, $how): the other pool's tag was changed, or a cell started: $(cat "$stub/u/log")"; fi
+    grep -q "saas has the tag ${tag##*:} for another image, or that could not be read; it was left as it is" <<<"$out" || fail "O26 ($from, $how): does not say why: $out"
   }
 
   # O8: every state a stopped move can leave, and every next dispatch, while a run is open.
@@ -6043,6 +6195,13 @@ TABLE
   o_run o1b o_restore_over; o_run o9 o_two_refusals; o_run o8b o_no_backup; o_run o10 o_no_way_out; o_run o11 o_cell_missing; o_run o13 o_db_image; o_run o14 o_db_no_pull
   o_run o18-new o_vol_new; o_run o18-unnamed o_vol_unnamed; o_run o19 o_drain_killed; o_run o20 o_saved_step; o_run o21 o_live_tag; o_run o22 o_bad_start_time
   for w in started drop load start back; do o_run "o18-$w" o_vol_late "$w"; done
+  for w in new first reopening back right; do o_run "o18-broken-$w" o_vol_broken "$w"; done
+  o_run o23 o_saved_cells
+  for w in "reopening stuck" "back stuck" "again stuck" "upgrade/reopening//yes candidate" "upgrade/reopening//yes after-start"; do
+    read -r -a sg_args <<<"$w"; o_run "o24-${sg_args[0]//\//-}-${sg_args[1]}" o_stop_given "${sg_args[@]}"
+  done
+  for from in upgrade///no upgrade/reopening//yes; do o_run "o25-${from//\//-}" o_file_cut "$from"; done
+  for from in back reopening; do for w in other unread same none; do o_run "o26-$from-$w" o_others_tag "$from" "$w"; done; done
   o18=0
   for vb in "upgrade///no upgrade named" "upgrade///no upgrade down" "upgrade///yes restore both-other" "upgrade///yes upgrade unread" "restore//restore/yes restore both-other" \
     "reset_empty/db_done//yes reset_empty named" "upgrade/reopening//yes upgrade on-other" "upgrade/reopening//yes upgrade new-data" "none start_again named" "none start_again down"; do
@@ -6094,7 +6253,7 @@ TABLE
     grep -qE "^${state} +(open|back|kept) " <<<"$o_table" || fail "O8: the script wrote the state ${state}, which has no line of its own or counts as never written"
   done < <(sort -u "$stub/o.states")
   unset STUB_STATES
-  echo "PASS group: open runs and the step that opens the pool (O1-O22)"
+  echo "PASS group: open runs and the step that opens the pool (O1-O26)"
   fi
 
   rm -f "$stub/u/state/move-desktop.env" "$stub/u/state/done-desktop.env" "$stub/u/state/pin-desktop.env" "$stub/u/cell_state."* "$stub/u/running_img."*

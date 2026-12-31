@@ -197,19 +197,26 @@ if [ "$1" = "--check-image" ]; then
 fi
 
 # Refuses unless the volume that the compose file names for the data of pool $pool is there, and every container of its
-# database, running or not, has that volume and nothing else where its data is.
+# database, running or not, has that volume and nothing else where its data is. Without such a container nothing shows where
+# the data of cells that run is; a pool whose cells don't run either is refused by the checks below.
 check_pool_volume() {
-  local db="elsa-${pool}-db" vol cids cid mounts
+  local db="elsa-${pool}-db" vol name cids cid mounts runs=0
   vol="$(python3 -c '
 import json, sys
 c = json.load(sys.stdin)
 vol, = [c["volumes"][v["source"]]["name"] for v in c["services"][sys.argv[1]]["volumes"] if v["type"] == "volume" and v["target"] == "/var/lib/postgresql/data"]
 print(vol)' "$db" <<<"$1" 2>/dev/null)" || refuse_volume "the compose file could not be read, or does not name one volume for the data of ${db}"
-  if [ -z "$vol" ] || [ "$(run_bounded "$PIN_CMD_TIMEOUT" docker volume inspect --format '{{.Name}}' "$vol" </dev/null 2>/dev/null)" != "$vol" ]; then
+  name="$(run_bounded "$PIN_CMD_TIMEOUT" docker volume inspect --format '{{.Name}}' "$vol" </dev/null 2>/dev/null)" || name=""
+  if [ -z "$vol" ] || [ "$name" != "$vol" ]; then
     refuse_volume "the volume with the data of ${db} (${vol}) is not there, or that could not be read"
   fi
   cids="$(run_bounded "$PIN_CMD_TIMEOUT" docker ps -aq --no-trunc --filter "$PROJECT_LABEL" --filter "label=com.docker.compose.service=${db}" --filter "label=com.docker.compose.oneoff=False" </dev/null)" \
     || refuse_volume "the containers of ${db} could not be read"
+  if [ -z "$cids" ]; then
+    pool_runs "$pool" || runs=$?
+    if [ "$runs" -eq 0 ]; then refuse_volume "the cells of ${pool} run, but ${db} has no container, so nothing shows that their data is on the volume that the compose file names (${vol})"; fi
+    if [ "$runs" -eq 2 ]; then refuse_volume "${db} has no container, and which cells of ${pool} run could not be read"; fi
+  fi
   for cid in $cids; do
     mounts="$(run_bounded "$PIN_CMD_TIMEOUT" docker inspect --format '{{json .Mounts}}' "$cid" </dev/null 2>/dev/null)" || mounts=""
     python3 -c '

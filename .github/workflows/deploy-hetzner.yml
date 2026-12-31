@@ -100,14 +100,14 @@ jobs:
       contents: read
       packages: read
     runs-on: ubuntu-latest
-    # Normal deploy: 156m, above the limits of all its steps, each with the time that its last call gets to end:
+    # Normal deploy: 157m, above the limits of all its steps, each with the time that its last call gets to end:
     #   900s lock wait + 40s project name + 250s pin checks (PIN_BUDGET) + 70s volume check
     #   + 440s cloudflared pull and up + 610s shared pull + 610s cells pull + 380s flow-store up x2 + 80s build-info inspect x2
-    #   + 60s paused runs + 610s shared/DB/gateway up + 80s roll-cells.sh before its budget starts + 900s its budget
+    #   + 120s paused runs + 610s shared/DB/gateway up + 80s roll-cells.sh before its budget starts + 900s its budget
     #   + 130s its last start beyond that + 40s diagnostics + 610s gateway remove-orphans up + 140s flow-store rm x2 + 120s /readyz
     #   + 2212s collect_cell for 4 cells (4 x [15 x (5s+30s) + 14 x 2s]) + 180s log summaries x4 + 95s cell-health-wait
     #   + 95s stuck runs + 50s unexpected runs
-    #   = 8702s (~145m). The other 10m are for checkout, SSH, upload, the relay key and the short local reads without a limit.
+    #   = 8762s (~146m). The other 10m are for checkout, SSH, upload, the relay key and the short local reads without a limit.
     # Whole-pool move/restore/reset_empty: 203m, above RUN_DEADLINE_SECONDS, which upgrade-cell-pool.sh gives no call
     # more than what is left of, except to its final report, which gets up to 400s of its own after it. What a fresh
     # upgrade that goes back at the last moment needs at most is added up there,
@@ -120,7 +120,7 @@ jobs:
     #     + move file/studio 120s + open/live/fallback/report 1144s)
     #   = 11341s (~189.0m) <= RUN_DEADLINE_SECONDS=11470s (191.2m); with the final report after the deadline at most
     #   = 11870s (~197.8m), which leaves 5m for checkout/SSH/upload even then -> 203m.
-    timeout-minutes: ${{ inputs.pool_upgrade_action != '' && 203 || 156 }}
+    timeout-minutes: ${{ inputs.pool_upgrade_action != '' && 203 || 157 }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
