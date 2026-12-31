@@ -58,8 +58,8 @@ dc() {
 LAST_SECTION="init"
 REHEARSAL_PART="${REHEARSAL_PART:-all}"
 case "$REHEARSAL_PART" in
-  all|part1|part2|part3) ;;
-  *) echo "::error::Invalid REHEARSAL_PART='${REHEARSAL_PART}' (expected all, part1, part2, or part3)" >&2; exit 2 ;;
+  all|part1|part2|part3|stores) ;;
+  *) echo "::error::Invalid REHEARSAL_PART='${REHEARSAL_PART}' (expected all, part1, part2, part3, or stores)" >&2; exit 2 ;;
 esac
 REHEARSAL_SUMMARY_DIR="${REHEARSAL_SUMMARY_DIR:-}"
 if [ -n "$REHEARSAL_SUMMARY_DIR" ]; then
@@ -74,6 +74,18 @@ section_done() {
   fi
 }
 
+# What Docker says of each cell, and its last lines: a cell that stays unhealthy tells nobody else.
+say_cells() {
+  local cell cid
+  for cell in desktop-cell-1 desktop-cell-2 saas-cell-1 saas-cell-2; do
+    echo "--- ${cell} ---"
+    cid="$(timeout -k 5 20 docker ps -a -q --no-trunc --filter "label=com.docker.compose.project=${PROJ}" \
+      --filter "label=com.docker.compose.service=${cell}" </dev/null 2>/dev/null | head -n1)" || true
+    [ -n "$cid" ] || continue
+    timeout -k 5 20 docker inspect --format '{{.State.Status}} {{if .State.Health}}{{.State.Health.Status}}{{end}} restarts={{.RestartCount}} started={{.State.StartedAt}} ended={{.State.FinishedAt}} exit={{.State.ExitCode}}' "$cid" </dev/null 2>&1 || true
+    timeout -k 5 20 docker logs --timestamps --tail 80 "$cid" </dev/null 2>&1 | cut -c1-400 || true
+  done
+}
 HELD_PGID=""  # process group of the move that kill_pg_at has started and not ended yet
 cleanup() {
   local rc=$?
@@ -84,6 +96,7 @@ cleanup() {
       tail -n 40 "${WORK_DIR}/last-move-output.log" >&2 || true
     fi
     echo "=== REHEARSAL FAILED after section '${LAST_SECTION}' (exit $rc) ===" >&2
+    say_cells >&2
     for dlog in "${STATE_DIR}/detail-desktop.log" "${STATE_DIR}/detail-saas.log"; do
       if [ -f "$dlog" ]; then
         echo "--- tail of $(basename "$dlog") ---" >&2
@@ -93,6 +106,7 @@ cleanup() {
   fi
   dc down -v --remove-orphans >/dev/null 2>&1 || true
   docker image rm "$NEW2_IMAGE" "$NEW_IMAGE" "$OLD_IMAGE" >/dev/null 2>&1 || true
+  for ((step = 1; step <= ${GATEWAY_STEP:-0}; step++)); do docker image rm "${PROJ}-gateway:${step}" >/dev/null 2>&1 || true; done
   rm -rf "$WORK_DIR" "$STORE_DIR"
 }
 trap cleanup EXIT
@@ -379,6 +393,28 @@ if [ "$new2_img_id" = "$old_img_id" ] || [ "$new2_img_id" = "$new_img_id" ]; the
   exit 1
 fi
 
+# The gateway image: the binary from above with the user, health check and entrypoint of our own
+# Dockerfile, so it starts and is watched as in production. One image per deploy, as every release has its own.
+gateway_dir="${WORK_DIR}/gateway-image"
+mkdir "$gateway_dir"
+install -m 0555 "$TAMMA_BRAIN_SERVER_BIN" "${gateway_dir}/tamma-brain-server"
+{
+  # shellcheck disable=SC2016
+  printf 'FROM ubuntu:24.04\nARG STEP\nLABEL rehearsal.step=$STEP\nCOPY --chown=0:0 --chmod=0555 tamma-brain-server /usr/local/bin/tamma-brain-server\n'
+  awk '/^FROM / { on = 0 } /^FROM \$\{RUNTIME_IMAGE\}/ { on = 1 } on && /^(USER|ENV TAMMA_BRAIN_ADDR|HEALTHCHECK|  CMD|ENTRYPOINT)/' Dockerfile
+} > "${gateway_dir}/Dockerfile"
+for want in USER HEALTHCHECK '  CMD' ENTRYPOINT; do
+  grep -q "^${want} " "${gateway_dir}/Dockerfile" || { echo "::error::could not take ${want} of the gateway from the Dockerfile" >&2; exit 1; }
+done
+# Builds the gateway image of one deploy and names it in .env, as the deploy does with its tag.
+next_gateway_image() {
+  GATEWAY_STEP=$((${GATEWAY_STEP:-0} + 1))
+  docker build -q -t "${PROJ}-gateway:${GATEWAY_STEP}" --build-arg "STEP=${GATEWAY_STEP}" "$gateway_dir" >/dev/null || return 1
+  sed -i.bak '/^TAMMA_BRAIN_IMAGE=/d' "${WORK_DIR}/.env" || return 1
+  rm -f "${WORK_DIR}/.env.bak"
+  echo "TAMMA_BRAIN_IMAGE=${PROJ}-gateway:${GATEWAY_STEP}" >> "${WORK_DIR}/.env"
+}
+
 git fetch -q --depth=1 origin main 2>/dev/null || true
 if git cat-file -e origin/main:deploy/docker-compose.cells.yml 2>/dev/null; then
   git show origin/main:deploy/docker-compose.cells.yml > "${WORK_DIR}/docker-compose.cells.yml"
@@ -396,8 +432,10 @@ ADMIN_TOK="$(openssl rand -hex 32)"
 ADMIN_SHA="$(printf '%s' "$ADMIN_TOK" | sha256sum | cut -d' ' -f1)"
 REDIS_PASS="$(openssl rand -hex 16)"
 
+# Part "stores" is only about the first deploy, with the engine that is live. The others begin with the one before a move.
+START_IMAGE="$OLD_IMAGE"
+if [ "$REHEARSAL_PART" = "stores" ]; then START_IMAGE="$NEW_IMAGE"; fi
 cat > "${WORK_DIR}/.env" <<ENV
-TAMMA_BRAIN_SERVER_BIN=${TAMMA_BRAIN_SERVER_BIN}
 TAMMA_BRAIN_BUILD_INFO_HOST_DIR=${WORK_DIR}/build-info
 TAMMA_BRAIN_HOST_BIND=127.0.0.1:${GW_PORT}
 TAMMA_BRAIN_SEAT_ISSUER=tamma-desktop-id
@@ -426,11 +464,13 @@ FLOWS_DESKTOP_RELAY_KEY=$(openssl rand -base64 32 | tr '/+' '_-' | tr -d =)
 FLOWS_SAAS_RELAY_URL=http://flow-relay-saas:8080/v1/lite/flow-store
 FLOWS_SAAS_RELAY_KEY_ID=rehearsal-saas
 FLOWS_SAAS_RELAY_KEY=$(openssl rand -base64 32 | tr '/+' '_-' | tr -d =)
-TAMMA_ELSA_DESKTOP_IMAGE=${OLD_IMAGE}
-TAMMA_ELSA_SAAS_IMAGE=${OLD_IMAGE}
+TAMMA_ELSA_DESKTOP_IMAGE=${START_IMAGE}
+TAMMA_ELSA_SAAS_IMAGE=${START_IMAGE}
 ENV
 chmod 600 "${WORK_DIR}/.env"
+next_gateway_image || { echo "::error::could not build the gateway image" >&2; exit 1; }
 
+dc up -d --wait --wait-timeout 60 redis
 dc up -d --wait --wait-timeout 240 \
   redis elsa-desktop-db elsa-saas-db flow-relay-desktop flow-relay-saas dispatch-observer \
   gateway desktop-cell-1 desktop-cell-2 saas-cell-1 saas-cell-2
@@ -464,19 +504,310 @@ for c in desktop-cell-1 desktop-cell-2 saas-cell-1 saas-cell-2; do
   MAIN_CIDS+=("$cid")
   MAIN_STARTS+=("$(docker inspect --format '{{.State.StartedAt}}' "$cid")")
 done
+store_images() { dc config --format json | jq -r '.services | to_entries[] | select(.key == "redis" or (.key | endswith("-db"))) | .key + " " + .value.image'; }
+db_ids() {
+  local pool
+  for pool in desktop saas; do
+    run_rehearsal_psql "elsa-${pool}-db" -A -t -c "SELECT '${pool}', (SELECT system_identifier FROM pg_control_system()),
+      (SELECT count(*) FROM information_schema.tables WHERE table_schema NOT IN ('pg_catalog', 'information_schema'))" </dev/null || return 1
+  done
+}
+CELL_ENTRIES=(desktop-cell-1=desktop desktop-cell-2=desktop saas-cell-1=saas saas-cell-2=saas)
+# Docker as the deploy calls it, with one compose file; here the project has more.
+as_deployed() { (cd "$WORK_DIR" && PATH="${WORK_DIR}/roll-bin:$PATH" "$@" </dev/null); }
+prepare_as_deployed() {
+  mkdir "${WORK_DIR}/roll-bin"
+  {
+    printf '#!/usr/bin/env bash\nset -euo pipefail\n'
+    # shellcheck disable=SC2016
+    printf 'if [ "${1:-}" = compose ] && [ "${2:-}" = -f ]; then shift 3; exec %q compose -p %q -f %q -f %q -f %q "$@"; fi\n' \
+      "$(command -v docker)" "$PROJ" "${WORK_DIR}/docker-compose.cells.yml" \
+      "${REPO_ROOT}/tests/cell-upgrade/compose.yml" "${REPO_ROOT}/tests/cell-contract/flow-store.yml"
+    printf 'exec %q "$@"\n' "$(command -v docker)"
+  } > "${WORK_DIR}/roll-bin/docker"
+  chmod 700 "${WORK_DIR}/roll-bin/docker"
+  # The deploy's own way to ask each cell, taken from its workflow, and its script that asks again.
+  {
+    printf 'PROFILES=(--profile shared-stores)\nFLOWS_ON=(desktop saas)\n'
+    awk '/^          b64\(\) \{/ { on = 1 } on { sub(/^          /, ""); print } on && /^}$/ { exit }' .github/workflows/deploy-hetzner.yml
+  } > "${WORK_DIR}/cell-collect.sh"
+  if ! grep -q '^collect_cell() {$' "${WORK_DIR}/cell-collect.sh" || ! bash -n "${WORK_DIR}/cell-collect.sh"; then
+    echo "::error::could not take collect_cell from the deploy workflow" >&2; exit 1
+  fi
+  sed "s|^cd /opt/tamma-brain/deploy$|cd '${WORK_DIR}'|" deploy/hetzner/cell-collect-again.sh > "${WORK_DIR}/cell-collect-again.sh"
+  # The deploy asks up to 15 times for the first rows and once for the later ones.
+  # shellcheck disable=SC2016
+  sed 's|^  collect_cell "\$entry" 1$|  collect_cell "$entry" 15|' "${WORK_DIR}/cell-collect-again.sh" > "${WORK_DIR}/cell-collect-first.sh"
+  # shellcheck disable=SC2016
+  if ! grep -qF "cd '${WORK_DIR}'" "${WORK_DIR}/cell-collect-again.sh" || \
+     ! grep -qF 'collect_cell "$entry" 15' "${WORK_DIR}/cell-collect-first.sh" || \
+     ! grep -qF 'collect_cell "$entry" 15' .github/workflows/deploy-hetzner.yml; then
+    echo "::error::could not prepare the deploy's check of the cells" >&2; exit 1
+  fi
+}
+# Reads each cell in turn into CELL_STATES: always the container from before. Fails while one isn't running and healthy.
+read_cells() {
+  local label="$1" idx c cid state healthy=0
+  CELL_STATES=""
+  for idx in 0 1 2 3; do
+    c="${CELL_ENTRIES[$idx]%%=*}"
+    cid="$(dc ps -a -q "$c")" || { echo "::error::${label}: could not read ${c}" >&2; exit 1; }
+    [ "$cid" = "${MAIN_CIDS[$idx]}" ] || { echo "::error::${label}: ${c} is not the container from before" >&2; exit 1; }
+    state="$(docker inspect --format '{{.State.Status}} {{.State.Health.Status}} restarts={{.RestartCount}} started={{.State.StartedAt}}' "$cid")" \
+      || { echo "::error::${label}: could not inspect ${c}" >&2; exit 1; }
+    [[ "$state" == "running healthy "* ]] || healthy=1
+    CELL_STATES+=">>> [stores ${label}] ${c}: ${state}"$'\n'
+  done
+  return "$healthy"
+}
+# Is the only thing wrong in this output of the deploy's check, which ended with status $2, that a cell's last read of its
+# flows met the change of its database? The cell keeps its flows then and reads again a minute later: the deploy sets that
+# (deploy/hetzner/flow-store-env.sh), and so does the rehearsal. The check has to have ended by itself: status 1, a line for
+# each cell, and an error for each cell_error in them.
+only_a_late_read() {
+  local errors entry
+  [ "$2" -eq 1 ] || return 1
+  for entry in "${CELL_ENTRIES[@]}"; do [ "$(grep -c "^${entry%%=*} cell_id=" "$1")" -eq 1 ] || return 1; done
+  errors="$(grep '^::error' "$1")" || return 1
+  if grep -qvE '^::error title=Elsa cell health::[a-z0-9-]+: last read of the flow store failed: cell_error\. To go back ' <<<"$errors"; then return 1; fi
+  [ "$(grep -c '"last_failure":"cell_error"' "$1")" -eq "$(wc -l <<<"$errors")" ]
+}
+# Says each cell_error in this output of the deploy's check, also one that is gone at the next look.
+say_late_reads() {
+  sed -n 's/^::error title=Elsa cell health::/deploy check: /p' "$2"
+  echo ">>> [stores $1] a real deploy would be red here, $((SECONDS - STORES_START))s after the stores began to start again: a cell's last read of its flows failed, possibly because its database was just being replaced. A clean read has to follow."
+}
+# Did the last read of every cell in these rows end after the stores were up again? The cells run on this host and have
+# its clock. Whole seconds are compared, so a read that ended in the very second of STORES_AT doesn't count.
+read_after_the_stores() {
+  jq -Rse --argjson since "$STORES_AT" --argjson cells "${#CELL_ENTRIES[@]}" '
+    def body: if . == "-" then {} else @base64d | fromjson end;
+    [split("\n")[] | select(. != "") | split("\t") | (.[5] | body | .flows) // (.[6] | body | .flow_store) | .checked_at
+      | capture("^(?<s>[0-9-]{10}T[0-9:]{8})([.][0-9]+)?([+]00:00|Z)$") | .s + "Z" | fromdateiso8601]
+    | length == $cells and all(.[]; . > $since)' "$1" >/dev/null 2>&1
+}
+# The deploy's own check of the cells, which also fails a cell whose last read of the flow store failed. That one failure
+# makes a real deploy red too; here it is said each time, and a clean read of every cell from after the stores were up
+# again has to follow. A cell can notice only after the roll that its database went, so then all four have to get healthy and stay
+# as they are for 30s.
+all_cells_as_before() {
+  local label="$1" before="" since=0 healthy left asked status=0 out="${WORK_DIR}/cell-check.txt" deadline=$((SECONDS + 180))
+  as_deployed env CELLS="${CELL_ENTRIES[*]}" bash "${WORK_DIR}/cell-collect-first.sh" > "${WORK_DIR}/cell-rows.tsv" \
+    || { echo "::error::${label}: could not ask the cells" >&2; exit 1; }
+  PATH="${WORK_DIR}/roll-bin:$PATH" bash deploy/hetzner/cell-health-wait.sh "${WORK_DIR}/cell-rows.tsv" "${WORK_DIR}/cell-collect-again.sh" "${CELL_ENTRIES[@]}" -- \
+    env CELLS="${CELL_ENTRIES[*]}" timeout --kill-after=5s 30s bash -s > "$out" 2>&1 || status=$?
+  if [ "$status" -eq 0 ]; then
+    cat "$out"
+    echo ">>> [stores ${label}] the deploy's own checks passed $((SECONDS - STORES_START))s after the stores began to start again"
+  elif only_a_late_read "$out" "$status"; then
+    grep -v '^::error' "$out" || true
+    say_late_reads "$label" "$out"
+  else
+    cat "$out"; echo "::error::${label}: the deploy's check of the cells failed" >&2; exit 1
+  fi
+  while :; do
+    healthy=0; read_cells "$label" || healthy=1
+    left=$((deadline - SECONDS))
+    if [ "$left" -le 0 ]; then
+      printf '%s' "$CELL_STATES"; cat "$out"
+      echo "::error::${label}: the cells did not get healthy and stay so, each with a clean read of its flows from after the stores were up again" >&2; exit 1
+    fi
+    if [ "$healthy" -ne 0 ]; then before=""
+    elif [ "$CELL_STATES" != "$before" ]; then before="$CELL_STATES"; since=$SECONDS
+    elif [ $((SECONDS - since)) -ge 30 ]; then
+      # A cell that started late has read its flows anew: ask all once more, strictly, and nothing may have changed meanwhile.
+      # They get the time that is left. What comes later doesn't count: the next look then ends this.
+      asked=0
+      as_deployed timeout -k 5 "$left" env CELLS="${CELL_ENTRIES[*]}" bash "${WORK_DIR}/cell-collect-again.sh" > "${WORK_DIR}/cell-rows.tsv" || asked=1
+      if [ "$SECONDS" -lt "$deadline" ]; then
+        [ "$asked" -eq 0 ] || { echo "::error::${label}: could not ask the cells again" >&2; exit 1; }
+        status=0; bash deploy/hetzner/cell-health-check.sh "${CELL_ENTRIES[@]}" < "${WORK_DIR}/cell-rows.tsv" > "$out" 2>&1 || status=$?
+        if [ "$status" -eq 0 ]; then
+          if read_after_the_stores "${WORK_DIR}/cell-rows.tsv" && [ "$SECONDS" -lt "$deadline" ]; then break; fi
+        elif only_a_late_read "$out" "$status"; then say_late_reads "$label" "$out"
+        else cat "$out"; echo "::error::${label}: a cell is not all right after all were healthy for 30s" >&2; exit 1
+        fi
+      fi
+    fi
+    sleep 2
+  done
+  printf '%s' "$CELL_STATES"
+  cat "$out"
+  curl -fsS --max-time 5 "${GATEWAY_URL}/readyz" 2>/dev/null | grep -q '"status":"ready"' \
+    || { echo "::error::${label}: the gateway is not ready any more" >&2; exit 1; }
+  if ! read_cells "$label" || [ "$CELL_STATES" != "$before" ]; then
+    echo "::error::${label}: a cell started again during the last check" >&2; exit 1
+  fi
+  if [ "$SECONDS" -ge "$deadline" ]; then
+    echo "::error::${label}: the cells did not get healthy and stay so within three minutes, with the last questions" >&2; exit 1
+  fi
+  echo ">>> [stores ${label}] healthy together for 30s from second $((since - STORES_START)), all with a clean read from after the stores were up again at second $((SECONDS - STORES_START)) after they began to start"
+}
+# Our own check before a deploy, on the real containers: it must let the deploy through with every cell. Without its
+# database a cell starts again and again and answers for a moment each time, so then it is asked up to ten times, must let
+# the deploy through each time, and has to have met a cell without an answer at least once.
+preflight() {
+  local label="$1" out tries=1
+  mkdir -p "${WORK_DIR}/pins-state"
+  if [ "$label" = "back without a database" ]; then tries=10; fi
+  while :; do
+    cp "${WORK_DIR}/.env" "${WORK_DIR}/env.incoming"
+    out="$(COMPOSE_PROJECT="$PROJ" SAVED_ELSA_TAG_DESKTOP="" SAVED_ELSA_TAG_SAAS="" bash deploy/hetzner/apply-pool-pins.sh \
+      "${WORK_DIR}/.env" "${WORK_DIR}/env.incoming" "${WORK_DIR}/pins-state" "${CELL_ENTRIES[*]}" 2>"${WORK_DIR}/preflight.err")" \
+      || { cat "${WORK_DIR}/preflight.err" >&2; echo "::error::${label}: the check before a deploy refused it" >&2; exit 1; }
+    cat "${WORK_DIR}/preflight.err" >&2
+    [ "$out" = "${CELL_ENTRIES[*]}" ] || { echo "::error::${label}: the check before a deploy left out a cell" >&2; exit 1; }
+    if [ "$label" != "back without a database" ] || grep -q '^Cell desktop-cell-[12] does not answer; ' "${WORK_DIR}/preflight.err"; then return 0; fi
+    tries=$((tries - 1))
+    if [ "$tries" -eq 0 ]; then echo "::error::${label}: the check before a deploy never met a cell without an answer" >&2; exit 1; fi
+    sleep 2
+  done
+}
+# The case in which the way back is needed: a database that is gone. Ends when each cell of its pool was found without an
+# answer once. Not both at the same moment: without its database a cell starts again and again and answers in between.
+lose_desktop_db() {
+  local c silent=" " deadline=$((SECONDS + 120))
+  docker stop -t 30 "$(dc ps -q elsa-desktop-db)" >/dev/null || return 1
+  while :; do
+    for c in desktop-cell-1 desktop-cell-2; do
+      [[ "$silent" != *" $c "* ]] || continue
+      dc exec -T "$c" curl --http2-prior-knowledge -sS --max-time 5 http://localhost:8080/internal/brain/v1/health </dev/null >/dev/null 2>&1 || silent+="$c "
+    done
+    if [[ "$silent" == *" desktop-cell-1 "* && "$silent" == *" desktop-cell-2 "* ]]; then break; fi
+    [ "$SECONDS" -lt "$deadline" ] || return 1
+    sleep 2
+  done
+  echo ">>> [stores] the desktop database is stopped, and each of its cells was found without an answer"
+}
+# Marks in part "stores": a row in each database and a key in Redis have to be there after each deploy.
+marks() {
+  local pool
+  for pool in desktop saas; do
+    run_rehearsal_psql "elsa-${pool}-db" -A -t -c "SELECT '${pool}', mark FROM rehearsal_mark" </dev/null || return 1
+  done
+  # shellcheck disable=SC2016
+  dc exec -T redis sh -c 'REDISCLI_AUTH="$REDIS_PASSWORD" redis-cli GET rehearsal:mark' </dev/null || return 1
+}
+set_marks() {
+  local pool
+  for pool in desktop saas; do
+    run_rehearsal_psql "elsa-${pool}-db" -c "CREATE TABLE rehearsal_mark (mark text); INSERT INTO rehearsal_mark VALUES ('kept')" </dev/null || return 1
+  done
+  # shellcheck disable=SC2016
+  dc exec -T redis sh -c 'REDISCLI_AUTH="$REDIS_PASSWORD" redis-cli SET rehearsal:mark kept' </dev/null >/dev/null || return 1
+  [ "$(marks)" = $'desktop|kept\nsaas|kept\nkept' ]
+}
+store_containers() {
+  local c id
+  for c in redis elsa-desktop-db elsa-saas-db; do
+    id="$(dc ps -a -q "$c")" || return 1
+    [[ "$id" =~ ^[0-9a-f]+$ ]] || return 1
+    echo "$c $id"
+  done
+}
+# The deploy's own steps, in its order and with its limits, when the compose file names another
+# image of a database or of Redis: pull, stores and the release's new gateway side by side, then
+# roll-cells.sh, the gateway again, its /readyz and every cell. A cell ends when its database goes and Docker starts it again: its
+# container has to stay the same, not its start time.
+deploy_changed_stores() {
+  local label="$1" ready=0 gateway_before gateway_after stores_before stores_after wanted c
+  local compose=(docker compose -f docker-compose.cells.yml --profile shared-stores)
+  gateway_before="$(dc ps -a -q gateway)"
+  next_gateway_image || { echo "::error::could not build the gateway image: ${label}" >&2; exit 1; }
+  preflight "$label"
+  as_deployed timeout -k 10 600 "${compose[@]}" pull -q redis elsa-desktop-db elsa-saas-db
+  stores_before="$(store_containers)" || { echo "::error::${label}: could not read the stores' containers" >&2; exit 1; }
+  wanted="$(store_images)"
+  if [ -z "$wanted" ] || [ "$(wc -l <<<"$wanted")" -ne 3 ]; then echo "::error::${label}: could not read the stores' images" >&2; exit 1; fi
+  STORES_START=$SECONDS
+  as_deployed timeout -k 10 600 "${compose[@]}" up --pull never -d --wait --wait-timeout 60 redis elsa-desktop-db elsa-saas-db gateway >/dev/null
+  STORES_AT="$(date +%s)" # until here a cell can have read its flows from the database before
+  gateway_after="$(dc ps -a -q gateway)"
+  if [ -z "$gateway_before" ] || [ -z "$gateway_after" ] || [ "$gateway_after" = "$gateway_before" ]; then
+    echo "::error::the gateway was not replaced together with the stores: ${label}" >&2; exit 1
+  fi
+  stores_after="$(store_containers)" || { echo "::error::${label}: could not read the stores' containers" >&2; exit 1; }
+  for c in $(diff <(echo "$STORES_NOW") <(echo "$wanted") | sed -n 's/^> \([^ ]*\) .*/\1/p'); do
+    if [ "$(grep "^$c " <<<"$stores_after")" = "$(grep "^$c " <<<"$stores_before")" ]; then
+      echo "::error::${label}: ${c} has another image now, but is the container from before" >&2; exit 1
+    fi
+    echo ">>> [stores ${label}] ${c}: a new container"
+  done
+  STORES_NOW="$wanted"
+  echo ">>> [stores ${label}] the deploy's first wait is over after $((SECONDS - STORES_START))s, $(docker inspect --format 'gateway restarts={{.RestartCount}}' "$gateway_after")"
+  as_deployed env CELL_FLOWS_ON="desktop saas" CELL_ROLL_BUDGET=900 \
+    bash "${REPO_ROOT}/deploy/hetzner/roll-cells.sh" docker-compose.cells.yml --profile shared-stores -- "${CELL_ENTRIES[@]}" \
+    2>&1 | tee "${WORK_DIR}/roll.log" \
+    || { echo "::error::roll-cells.sh did not get every cell healthy after the stores started again: ${label}" >&2; exit 1; }
+  as_deployed timeout -k 10 600 "${compose[@]}" up --pull never -d --remove-orphans --wait --wait-timeout 60 gateway >/dev/null
+  for _ in $(seq 1 30); do
+    if curl -fsS --max-time 2 "${GATEWAY_URL}/readyz" 2>/dev/null | grep -q '"status":"ready"'; then ready=1; break; fi
+    sleep 2
+  done
+  [ "$ready" -eq 1 ] || { echo "::error::gateway did not become ready after the stores started again: ${label}" >&2; exit 1; }
+  all_cells_as_before "$label"
+  # Only now: reading the logs takes time that a real deploy doesn't give the cells.
+  if grep -q 'starting it again once' "${WORK_DIR}/roll.log"; then say_cells; fi
+  # The same databases on their volumes, not new, empty ones.
+  [ "$(db_ids)" = "$MAIN_DBS" ] || { echo "::error::a database is not the one from before the deploy: ${label}" >&2; exit 1; }
+  if [ "$REHEARSAL_PART" = "stores" ]; then
+    [ "$(marks)" = "$MAIN_MARKS" ] || { echo "::error::${label}: a mark set before the deploy is gone" >&2; exit 1; }
+  fi
+}
+MAIN_STORES="$(store_images)"
+STORES_NOW="$MAIN_STORES"
+MAIN_MARKS=""
+if [ "$REHEARSAL_PART" = "stores" ]; then
+  set_marks || { echo "::error::could not set the marks before the first deploy" >&2; exit 1; }
+  MAIN_MARKS="$(marks)"
+fi
+MAIN_DBS="$(db_ids)"
+cp "${WORK_DIR}/docker-compose.cells.yml" "${WORK_DIR}/main.cells.yml"
 cp deploy/docker-compose.cells.yml "${WORK_DIR}/docker-compose.cells.yml"
-for c in desktop-cell-1 desktop-cell-2 saas-cell-1 saas-cell-2; do
-  dc up -d -t 60 --wait --wait-timeout 180 "$c" </dev/null >/dev/null
-done
+NEW_STORES="$(store_images)"
+if [ -z "$MAIN_STORES" ] || [ -z "$NEW_STORES" ] || [ -z "$MAIN_DBS" ]; then
+  echo "::error::could not read the stores before the first deploy" >&2; exit 1
+fi
+if [ "$NEW_STORES" = "$MAIN_STORES" ]; then
+  STORES_CHANGE=0
+  for c in desktop-cell-1 desktop-cell-2 saas-cell-1 saas-cell-2; do
+    dc up -d -t 60 --wait --wait-timeout 180 "$c" </dev/null >/dev/null
+  done
+else
+  # This branch names another image of a database or of Redis, so the deploy starts that
+  # store again, and its cells may start again, too.
+  STORES_CHANGE=1
+  echo ">>> [stores] this branch changes: $(diff <(echo "$MAIN_STORES") <(echo "$NEW_STORES") | sed -n 's/^> //p' | tr '\n' ' ')"
+  prepare_as_deployed
+  deploy_changed_stores "there"
+  if [ "$REHEARSAL_PART" = "stores" ] || [ "$REHEARSAL_PART" = "all" ]; then
+    # The way back is the same deploy with the compose file from before. Then there again, for the rest.
+    cp "${WORK_DIR}/main.cells.yml" "${WORK_DIR}/docker-compose.cells.yml"
+    [ "$(store_images)" = "$MAIN_STORES" ] || { echo "::error::the way back does not name the images from before" >&2; exit 1; }
+    deploy_changed_stores "back"
+    cp deploy/docker-compose.cells.yml "${WORK_DIR}/docker-compose.cells.yml"
+    deploy_changed_stores "there again"
+    # And the way back when it is really needed: a database is gone, and its cells don't answer.
+    lose_desktop_db || { echo "::error::could not take the desktop database away" >&2; exit 1; }
+    cp "${WORK_DIR}/main.cells.yml" "${WORK_DIR}/docker-compose.cells.yml"
+    deploy_changed_stores "back without a database"
+    cp deploy/docker-compose.cells.yml "${WORK_DIR}/docker-compose.cells.yml"
+    deploy_changed_stores "there at the end"
+  fi
+fi
 idx=0
 for c in desktop-cell-1 desktop-cell-2 saas-cell-1 saas-cell-2; do
   cid_after="$(dc ps -q "$c" | head -n1)"
   st_after="$(docker inspect --format '{{.State.StartedAt}}' "$cid_after")"
-  if [ "$cid_after" != "${MAIN_CIDS[$idx]}" ] || [ "$st_after" != "${MAIN_STARTS[$idx]}" ]; then
+  if [ "$cid_after" != "${MAIN_CIDS[$idx]}" ] || { [ "$STORES_CHANGE" -eq 0 ] && [ "$st_after" != "${MAIN_STARTS[$idx]}" ]; }; then
     echo "::error::first normal deploy with new compose file recreated/restarted ${c}!" >&2; exit 1
   fi
   idx=$((idx + 1))
 done
+if [ "$REHEARSAL_PART" = "stores" ]; then
+  echo "=== SECTION PASSED: first deploy with this branch's compose file on ${NEW_TAG} ==="
+  exit 0
+fi
 
 check_resume_env() {
   local svc="$1" want="$2" cid got
