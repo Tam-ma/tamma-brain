@@ -45,6 +45,8 @@ futures-util = { version = "0.3", default-features = false, features = ["alloc"]
 rsa = { version = "0.9", features = ["sha2"] }
 tamma-brain-redis = { workspace = true, features = ["mock"] }
 http-body-util.workspace = true
+# Counts what is allocated, for `tests/blocks_memory.rs`. No dependencies.
+peak_alloc = "0.3"
 tempfile.workspace = true
 # A clock a test can pause, for the routes' timeouts.
 tokio = { workspace = true, features = ["test-util"] }

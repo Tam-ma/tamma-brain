@@ -4119,6 +4119,92 @@ async fn the_list_of_flows_has_one_limit() {
     }
 }
 
+/// An answer about a run is never sent as zstd, which takes far more memory
+/// while it is read. Everything else is, as before.
+#[tokio::test]
+async fn an_answer_of_a_run_is_gzip_or_plain() {
+    let h = harness();
+    let c = h.client("tenant-1", "seat-p").await;
+    open(&c).await;
+    let run = json!({"run_id": RUN});
+    let plain = send(&c, "where", &run).await;
+    assert!(plain.raw.len() > 200);
+    for (takes, gets) in [
+        ("zstd", None),
+        ("gzip", Some("gzip")),
+        ("gzip, deflate, br, zstd", Some("gzip")),
+        ("identity", None),
+    ] {
+        let takes = [("accept-encoding", takes)];
+        let r = c
+            .post_with_headers(&path("where"), run.clone(), &takes)
+            .await;
+        assert_eq!(r.status, StatusCode::OK, "{takes:?}");
+        let is = r.headers.get("content-encoding").map(|v| v.as_bytes());
+        assert_eq!(is, gets.map(str::as_bytes), "{takes:?}");
+        match gets {
+            Some(_) => assert_eq!(r.raw[..2], [0x1f, 0x8b], "{takes:?}"),
+            None => assert_eq!(r.raw, plain.raw, "{takes:?}"),
+        }
+    }
+    cell(&h).catalog_reply(Some((200, cell_catalog())));
+    let r = c.catalog_with(&[("accept-encoding", "zstd")]).await;
+    assert_eq!(r.headers["content-encoding"], "zstd");
+}
+
+/// So many versions a list can name, the withdrawn ones and the others each.
+/// One more isn't clear, and an app of today notices nothing.
+#[tokio::test]
+async fn a_list_names_at_most_so_many_versions() {
+    const MOST: usize = 4_096;
+    let h = Harness::with(on());
+    let c = h.client("tenant-1", "seat-p").await;
+    let of = |n: usize, listed: bool| -> Vec<Value> {
+        let one = |k: usize| match listed {
+            true => json!({"flow": format!("flow-{}", k % 40), "version": format!("1.0.{k}"),
+                           "form_version": "4.0", "piece": 1, "title": "Sample",
+                           "delivers_changes": k % 2 == 0, "roles": [], "available": false}),
+            false => json!({"flow": format!("flow-{}", k % 40), "version": format!("2.0.{k}")}),
+        };
+        (0..n).map(one).collect()
+    };
+    for (flows, gone, clear) in [
+        (MOST, MOST, true),
+        (MOST + 1, 0, false),
+        (0, MOST + 1, false),
+        (0, 3 * MOST, false),
+    ] {
+        let name = format!("{flows}, {gone}");
+        let mut a = cell_catalog();
+        a["blocks_v1_workflows"] = json!(of(flows, true));
+        a["withdrawn_versions"] = json!(of(gone, false));
+        cell(&h).catalog_reply(Some((200, a.clone())));
+        let r = c.catalog_with(&NEW_APP).await;
+        if clear {
+            assert_eq!(r.status, StatusCode::OK, "{name}: {}", r.body);
+            assert_eq!(r.body["withdrawn_versions"], a["withdrawn_versions"]);
+            let listed = r.body["workflows"].as_array().expect("flows");
+            assert_eq!(listed.len(), flows + 2);
+            // Each flow's versions stay as the cell has them.
+            let first: Vec<_> = listed.iter().filter(|w| w["id"] == "flow-7").collect();
+            let want: Vec<_> = (7..flows).step_by(40).map(|k| format!("1.0.{k}")).collect();
+            let said: Vec<_> = first.iter().map(|w| w["version"].clone()).collect();
+            assert_eq!(json!(said), json!(want));
+        } else {
+            unclear(&name, &r);
+        }
+        assert_eq!(c.catalog().await.status, StatusCode::OK, "{name}");
+    }
+    // Too many, and something wrong behind them.
+    let mut a = cell_catalog();
+    a["blocks_v1_workflows"] = json!([]);
+    let mut gone = of(MOST + 1, false);
+    gone.push(json!(7));
+    a["withdrawn_versions"] = json!(gone);
+    cell(&h).catalog_reply(Some((200, a)));
+    unclear("wrong behind", &c.catalog_with(&NEW_APP).await);
+}
+
 #[tokio::test]
 async fn the_list_of_open_runs() {
     let file = shared("open-runs");

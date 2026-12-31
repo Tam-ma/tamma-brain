@@ -128,7 +128,7 @@ fn no_place(name: &str, r: &Resp) {
 
 #[tokio::test]
 async fn one_more_than_there_are_places_waits_for_one() {
-    assert_eq!((RUN_PLACES, RUN_PLACES_PER_SEAT), (60, 8));
+    assert_eq!((RUN_PLACES, RUN_PLACES_PER_SEAT), (40, 8));
     let h = harness();
     let c = h.client("tenant-1", "seat-p").await;
     let cell = &h.pools.as_ref().expect("cells").desktop;

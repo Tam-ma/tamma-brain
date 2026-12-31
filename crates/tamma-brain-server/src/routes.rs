@@ -4,7 +4,9 @@ use std::{sync::Arc, time::Duration};
 
 use axum::{
     extract::{DefaultBodyLimit, Extension, Request, State},
-    http::{header, HeaderMap, HeaderName, HeaderValue, Method, StatusCode, Uri},
+    http::{
+        header, Extensions, HeaderMap, HeaderName, HeaderValue, Method, StatusCode, Uri, Version,
+    },
     middleware,
     response::{IntoResponse, Response},
     routing::{get, post},
@@ -33,7 +35,10 @@ use tamma_brain_protocol::{
 };
 use tower::ServiceBuilder;
 use tower_http::{
-    compression::CompressionLayer,
+    compression::{
+        predicate::{DefaultPredicate, Predicate},
+        CompressionLayer,
+    },
     request_id::{MakeRequestUuid, PropagateRequestIdLayer, SetRequestIdLayer},
     sensitive_headers::SetSensitiveRequestHeadersLayer,
     timeout::TimeoutLayer,
@@ -58,6 +63,15 @@ use crate::{
 pub const ERASE_ROUTE_TIMEOUT: Duration = Duration::from_secs(20);
 
 pub fn build_router(state: AppState) -> Router {
+    // As gzip or as they are. zstd takes 5 MiB for each answer that is being
+    // read, and many are on their way at once ([`crate::state::RunPlaces`]).
+    let runs = Router::new()
+        .route("/v1/runs/start", post(blocks::start))
+        .route("/v1/runs/report", post(blocks::report))
+        .route("/v1/runs/where", post(blocks::where_is))
+        .route("/v1/runs/end", post(blocks::end))
+        .route("/v1/runs/copy", post(blocks::copy))
+        .layer(CompressionLayer::new().no_zstd());
     let pool_wait_api = Router::new()
         .route("/v1/workflows/start", post(start_run))
         .route("/v1/workflows/next-step", post(next_step))
@@ -67,11 +81,7 @@ pub fn build_router(state: AppState) -> Router {
         .route("/v1/workflows/open/cancel", post(cancel_open_run))
         .route("/v1/workflows/continue", post(continue_run))
         .route("/v1/workflows/cancel", post(cancel_run))
-        .route("/v1/runs/start", post(blocks::start))
-        .route("/v1/runs/report", post(blocks::report))
-        .route("/v1/runs/where", post(blocks::where_is))
-        .route("/v1/runs/end", post(blocks::end))
-        .route("/v1/runs/copy", post(blocks::copy))
+        .merge(runs)
         .layer(DefaultBodyLimit::max(MAX_BODY_BYTES))
         .layer(middleware::from_fn_with_state(
             state.clone(),
@@ -185,7 +195,13 @@ pub fn build_router(state: AppState) -> Router {
                     // Path only (no query, no headers, no body).
                     tracing::info_span!("http", method = %req.method(), path = %req.uri().path(), request_id = %rid)
                 }))
-                .layer(CompressionLayer::new().gzip(true).zstd(true)),
+                .layer(CompressionLayer::new().gzip(true).zstd(true).compress_when(
+                    DefaultPredicate::new().and(
+                        |_: StatusCode, _: Version, _: &HeaderMap, about: &Extensions| {
+                            about.get::<blocks::OfRun>().is_none()
+                        },
+                    ),
+                )),
         )
         // The outermost layer: add nothing outside it. A layer there could
         // answer under /v1/workflows/ without the header, which is contract
@@ -945,7 +961,7 @@ async fn workflow_catalog(
         Err(e) => return Err(e.into()),
     };
     let body = match new {
-        Some(new) => encode(&new.join(&resp)?)?,
+        Some(new) => encode(&new.join(resp))?,
         None => encode(&resp)?,
     };
     let etag = format!("\"{}\"", hex::encode(sha256(&[&body])));

@@ -41,6 +41,8 @@ use std::{
     borrow::Cow,
     collections::{BTreeMap, BTreeSet},
     convert::Infallible,
+    fmt,
+    marker::PhantomData,
 };
 
 use axum::{
@@ -51,7 +53,7 @@ use axum::{
     Json,
 };
 use serde::{
-    de::{DeserializeOwned, IgnoredAny, MapAccess, SeqAccess, Visitor},
+    de::{value::MapAccessDeserializer, IgnoredAny, MapAccess, SeqAccess, Visitor},
     Deserialize, Deserializer, Serialize,
 };
 use serde_json::{json, Map, Value};
@@ -845,14 +847,16 @@ impl Said {
             // Nothing has happened to it.
             (Said::Yes(was), Said::Yes(now)) if was == now => true,
             (Said::Yes(was), Said::Yes(now)) => {
-                let (Some(b), Some(a)) = (Answer::of(was), Answer::of(now)) else {
+                let (Some(before), Some(after)) = (Answer::of(was), Answer::of(now)) else {
                     return false;
                 };
-                let (b, a) = (&b, &a);
+                let (b, a) = (&before, &after);
                 let still = a.number == b.number;
                 let ahead = a.number.saturating_sub(b.number);
                 if b.ended.is_some() || (still && a.ended.is_none()) {
-                    // Nor here, whatever order the names have.
+                    // Nor here, whatever order the names have. Never more
+                    // than two answers are there as values at a time.
+                    drop((before, after));
                     return same_json(was, now);
                 }
                 // How many reports came since: one for each number, and one
@@ -1166,6 +1170,10 @@ impl AsRef<[u8]> for Outgoing {
     }
 }
 
+/// Marks an answer that keeps a place: only the routes themselves compress it.
+#[derive(Clone, Copy)]
+pub(crate) struct OfRun;
+
 /// The place is given back when the connection has let go of the bytes, not
 /// already when the handler is done.
 fn answered(bytes: Vec<u8>, place: RunPlace) -> Response {
@@ -1174,7 +1182,7 @@ fn answered(bytes: Vec<u8>, place: RunPlace) -> Response {
         _place: place,
     };
     let json = [(CONTENT_TYPE, "application/json")];
-    (json, Bytes::from_owner(out)).into_response()
+    (json, Extension(OfRun), Bytes::from_owner(out)).into_response()
 }
 
 type Deadline = Option<Extension<WaitDeadline>>;
@@ -1472,22 +1480,83 @@ pub(crate) struct NewVersions {
     withdrawn: Vec<Withdrawn>,
 }
 
-/// A list of objects, each read into a `T`. Without this a struct is also read
-/// from a list of its values.
-fn objects<T: DeserializeOwned>(list: Value) -> Option<Vec<T>> {
-    let Value::Array(items) = list else {
-        return None;
-    };
-    let read = |v: Value| match v.is_object() {
-        true => serde_json::from_value(v).ok(),
-        false => None,
-    };
-    items.into_iter().map(read).collect()
+/// The most versions of the form one list of a cell can name: no more are
+/// kept, all flows together. That is checked where they are published.
+pub const MAX_LISTED_VERSIONS: usize = 4_096;
+
+/// A list of objects, each read straight into a `T`: as JSON values first,
+/// many small ones would take many times their size.
+pub(crate) struct Listed<T> {
+    entries: Vec<T>,
+    /// There are more than [`MAX_LISTED_VERSIONS`]. Then none is kept, and
+    /// the others aren't read, only passed over.
+    too_many: bool,
 }
 
-/// A field that is there, also if it is `null`.
-pub(crate) fn there<'de, D: Deserializer<'de>>(d: D) -> Result<Option<Value>, D::Error> {
-    Value::deserialize(d).map(Some)
+/// A `T` from an object. By itself a struct is also read from a list of its
+/// values.
+struct FromObject<T>(T);
+
+impl<'de, T: Deserialize<'de>> Deserialize<'de> for FromObject<T> {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        struct Of<T>(PhantomData<T>);
+        impl<'de, T: Deserialize<'de>> Visitor<'de> for Of<T> {
+            type Value = FromObject<T>;
+            fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
+                f.write_str("an object")
+            }
+            fn visit_map<A: MapAccess<'de>>(self, map: A) -> Result<Self::Value, A::Error> {
+                T::deserialize(MapAccessDeserializer::new(map)).map(FromObject)
+            }
+        }
+        d.deserialize_map(Of(PhantomData))
+    }
+}
+
+impl<'de, T: Deserialize<'de>> Deserialize<'de> for Listed<T> {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        struct Of<T>(PhantomData<T>);
+        impl<'de, T: Deserialize<'de>> Visitor<'de> for Of<T> {
+            type Value = Listed<T>;
+            fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
+                f.write_str("a list")
+            }
+            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+                let mut entries = Vec::new();
+                while entries.len() < MAX_LISTED_VERSIONS {
+                    let Some(FromObject(entry)) = seq.next_element()? else {
+                        return Ok(Listed {
+                            entries,
+                            too_many: false,
+                        });
+                    };
+                    entries.push(entry);
+                }
+                let too_many = seq.next_element::<IgnoredAny>()?.is_some();
+                if too_many {
+                    entries = Vec::new();
+                    while seq.next_element::<IgnoredAny>()?.is_some() {}
+                }
+                Ok(Listed { entries, too_many })
+            }
+        }
+        d.deserialize_seq(Of(PhantomData))
+    }
+}
+
+/// A field that is there. `null` is no list.
+fn there<'de, D: Deserializer<'de>, T: Deserialize<'de>>(d: D) -> Result<Option<T>, D::Error> {
+    T::deserialize(d).map(Some)
+}
+
+/// The two lists of the form in a cell's list of flows. Everything else in it
+/// is passed over here.
+#[derive(Deserialize)]
+struct NewLists {
+    #[serde(default, deserialize_with = "there")]
+    blocks_v1_workflows: Option<Listed<NewVersion>>,
+    #[serde(default, deserialize_with = "there")]
+    withdrawn_versions: Option<Listed<Withdrawn>>,
 }
 
 /// Roles are texts; an enum is also read from `{"developer": null}`.
@@ -1532,14 +1601,29 @@ impl NewVersions {
     /// With one fault the whole answer fails: an app must not take a version
     /// for one that is not withdrawn. Only a title is put right instead:
     /// [`shown_title`].
-    /// Neither there: a cell from before them, which can't say.
-    pub(crate) fn read(flows: Option<Value>, gone: Option<Value>) -> CoreResult<Self> {
-        if flows.is_none() && gone.is_none() {
+    /// Neither there: a cell from before them, which can't say. More than
+    /// [`MAX_LISTED_VERSIONS`] in one: not clear either.
+    pub(crate) fn read(body: &[u8]) -> CoreResult<Self> {
+        let FromObject(lists) =
+            serde_json::from_slice::<FromObject<NewLists>>(body).map_err(|e| {
+                // Where, never what: the text of the error can repeat a name.
+                tracing::warn!(
+                    line = e.line(),
+                    column = e.column(),
+                    "elsa cell's list of the form did not decode"
+                );
+                wrong()
+            })?;
+        let (flows, withdrawn) = match (lists.blocks_v1_workflows, lists.withdrawn_versions) {
+            (None, None) => return Err(unavailable()),
+            (Some(flows), Some(withdrawn)) => (flows, withdrawn),
+            _ => return Err(wrong()),
+        };
+        if flows.too_many || withdrawn.too_many {
+            tracing::warn!("elsa cell listed too many versions");
             return Err(unavailable());
         }
-        let lists = || Some((objects(flows?)?, objects(gone?)?));
-        let (mut flows, withdrawn): (Vec<NewVersion>, Vec<Withdrawn>) =
-            lists().ok_or_else(wrong)?;
+        let (mut flows, withdrawn) = (flows.entries, withdrawn.entries);
         let mut seen = BTreeSet::new();
         let mut newest: BTreeMap<&str, (PlainVersion, bool)> = BTreeMap::new();
         for w in &withdrawn {
@@ -1575,15 +1659,20 @@ impl NewVersions {
     /// The list of today with an entry for each of these versions beside it.
     /// Today's entries stay as they are; one of these has no
     /// `workflow_version`, so nobody starts it the old way.
-    pub(crate) fn join(self, today: &WorkflowCatalogResponse) -> CoreResult<Value> {
-        let failed = |e: serde_json::Error| CoreError::Internal(e.to_string());
-        let mut out = serde_json::to_value(today).map_err(failed)?;
-        let mut listed = Vec::with_capacity(today.workflows.len() + self.flows.len());
-        for w in &today.workflows {
-            listed.push((w.id.clone(), serde_json::to_value(w).map_err(failed)?));
-        }
-        for f in self.flows {
-            let entry = WorkflowCatalogEntry {
+    pub(crate) fn join(self, today: WorkflowCatalogResponse) -> JoinedList {
+        // Each field by name, so that a new one can't be forgotten here.
+        let WorkflowCatalogResponse {
+            protocol_version,
+            pack_version,
+            workflows,
+            start_without_text,
+        } = today;
+        let of_today = workflows.into_iter().map(|entry| JoinedEntry {
+            entry,
+            version: None,
+        });
+        let new = self.flows.into_iter().map(|f| JoinedEntry {
+            entry: WorkflowCatalogEntry {
                 id: f.flow.clone(),
                 title: f.title,
                 workflow_version: None,
@@ -1592,20 +1681,55 @@ impl NewVersions {
                 roles: f.roles,
                 available: f.available,
                 unavailable_reason: (!f.available).then(|| WORKFLOW_UNAVAILABLE_REASON.into()),
-            };
-            let mut entry = serde_json::to_value(entry).map_err(failed)?;
-            entry["flow"] = json!(f.flow);
-            entry["version"] = json!(f.version);
-            entry["form_version"] = json!(f.form_version);
-            entry["piece"] = json!(f.piece);
-            listed.push((f.flow, entry));
-        }
+            },
+            version: Some(JoinedVersion {
+                flow: f.flow,
+                version: f.version,
+                form_version: f.form_version,
+                piece: f.piece,
+            }),
+        });
         // By flow: today's entry first, then the versions as the cell has them.
-        listed.sort_by(|a, b| a.0.cmp(&b.0));
-        out["workflows"] = listed.into_iter().map(|(_, entry)| entry).collect();
-        out["withdrawn_versions"] = serde_json::to_value(&self.withdrawn).map_err(failed)?;
-        Ok(out)
+        let mut workflows: Vec<_> = of_today.chain(new).collect();
+        workflows.sort_by(|a, b| a.entry.id.cmp(&b.entry.id));
+        JoinedList {
+            protocol_version,
+            pack_version,
+            workflows,
+            start_without_text,
+            withdrawn_versions: self.withdrawn,
+        }
     }
+}
+
+/// [`WorkflowCatalogResponse`] with the versions of the form, as it is
+/// written to the app.
+#[derive(Serialize)]
+pub(crate) struct JoinedList {
+    protocol_version: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pack_version: Option<String>,
+    workflows: Vec<JoinedEntry>,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    start_without_text: bool,
+    withdrawn_versions: Vec<Withdrawn>,
+}
+
+#[derive(Serialize)]
+struct JoinedEntry {
+    #[serde(flatten)]
+    entry: WorkflowCatalogEntry,
+    /// Only an entry of the form.
+    #[serde(flatten)]
+    version: Option<JoinedVersion>,
+}
+
+#[derive(Serialize)]
+struct JoinedVersion {
+    flow: String,
+    version: String,
+    form_version: String,
+    piece: u32,
 }
 
 // ---- The list of open runs ------------------------------------------------

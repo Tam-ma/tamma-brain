@@ -288,7 +288,7 @@ Tamma Desktop only.
   every call (`401`, `426`, `429`, `503`) has the usual error body.
 - **`503`, `408` or no answer: send the same message again.** It isn't known whether it was
   done. A repeated message never moves a run twice.
-- One gateway works on at most 60 of these messages at once, and on 8 of one person. One more
+- One gateway works on at most 40 of these messages at once, and on 8 of one person. One more
   waits up to 2 seconds and then gets `503` with `Retry-After`, before anything of it was read:
   send it again after that time. An answer counts until it is read, so read it at once.
 - **`500` with `{}`:** the server can't read what it keeps of the run, and guesses nothing. If

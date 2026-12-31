@@ -863,13 +863,25 @@ fn decode_body<Resp: DeserializeOwned + schemars::JsonSchema>(
     status: u16,
     buf: &[u8],
 ) -> CoreResult<Resp> {
+    let out = typed_body(cell, path, status, buf)?;
+    warn_unknown_step_keys(buf);
+    Ok(out)
+}
+
+/// [`decode_body`] for an answer that can have no step.
+fn typed_body<Resp: DeserializeOwned + schemars::JsonSchema>(
+    cell: &CellInfo,
+    path: &'static str,
+    status: u16,
+    buf: &[u8],
+) -> CoreResult<Resp> {
     // The typed decode also takes a list of a struct's fields in order.
     if buf.trim_ascii_start().first() == Some(&b'[') {
         tracing::warn!(cell_id = %cell.cell_id, endpoint = path, status, "elsa cell answered with a list");
         return Err(decode_error(buf));
     }
-    let out = match serde_json::from_slice(buf) {
-        Ok(out) => out,
+    match serde_json::from_slice(buf) {
+        Ok(out) => Ok(out),
         Err(e) => {
             let at = decode_path::<Resp>(buf);
             tracing::warn!(
@@ -883,11 +895,9 @@ fn decode_body<Resp: DeserializeOwned + schemars::JsonSchema>(
                 column = e.column(),
                 "elsa cell response did not decode"
             );
-            return Err(decode_error(buf));
+            Err(decode_error(buf))
         }
-    };
-    warn_unknown_step_keys(buf);
-    Ok(out)
+    }
 }
 
 /// Log step keys of a decoded cell response that the gateway does not read.
@@ -2376,11 +2386,6 @@ struct CellCatalogWire {
     workflows: Vec<serde_json::Value>,
     #[serde(default)]
     start_without_text: bool,
-    /// Only when asked, both ([`crate::blocks`]).
-    #[serde(default, deserialize_with = "crate::blocks::there")]
-    blocks_v1_workflows: Option<serde_json::Value>,
-    #[serde(default, deserialize_with = "crate::blocks::there")]
-    withdrawn_versions: Option<serde_json::Value>,
 }
 
 fn title_ok(title: &str) -> bool {
@@ -2769,7 +2774,10 @@ impl ElsaCellBackend {
         if resp.content_length().is_some_and(|n| n > max as u64) {
             return Err(upstream("cell response too large"));
         }
-        let mut buf = Vec::new();
+        // Of the right size at once: one that grows takes up to three times as
+        // much on the way. Its length was compared with `max` above.
+        let size = resp.content_length().and_then(|n| usize::try_from(n).ok());
+        let mut buf = Vec::with_capacity(size.unwrap_or(0));
         loop {
             match resp.chunk().await {
                 Ok(Some(chunk)) => {
@@ -3951,10 +3959,12 @@ impl ElsaCellBackend {
             computer: None,
         };
         let (path, tenant) = (PATH_WORKFLOW_CATALOG, &ctx.tenant_id);
+        let mut new = None;
         let answer: CoreResult<CellCatalogWire> = match new_too {
             true => {
                 let buf = self.list_body(&cell, path, tenant, &body, now_ms).await?;
-                decode_body(&cell, path, 200, &buf)
+                new = Some(NewVersions::read(&buf)?);
+                typed_body(&cell, path, 200, &buf)
             }
             false => {
                 self.call(&cell, ctx.pool, path, tenant, &body, now_ms)
@@ -3962,14 +3972,7 @@ impl ElsaCellBackend {
             }
         };
         match answer {
-            Ok(mut resp) => {
-                let new = match new_too {
-                    true => Some(NewVersions::read(
-                        resp.blocks_v1_workflows.take(),
-                        resp.withdrawn_versions.take(),
-                    )?),
-                    false => None,
-                };
+            Ok(resp) => {
                 let mut listed = public_catalog(resp, &cell.cell_id, negotiated)?;
                 // Elsewhere a start needs a title whatever the cell says.
                 listed.start_without_text &= ctx.pool == CellPool::Desktop;

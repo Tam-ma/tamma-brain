@@ -1,14 +1,17 @@
 //! How much memory the biggest messages of `blocks.v1` take when many people
-//! send them at once. Its own test binary: it looks at the
-//! memory of the whole process. So the cell here only hands out bytes that
-//! are ready, and the app drops an answer while it reads it.
+//! send them at once, beside the biggest lists of flows. Its own test binary:
+//! it looks at the memory of the whole process, and counts what is allocated.
+//! So the cell here only hands out bytes that are ready, and the app drops an
+//! answer while it reads it. The cell has a thread of its own: the gateway's
+//! are only the gateway's and the app's.
 
 mod common;
 
 use std::{
+    collections::HashMap,
     convert::Infallible,
     sync::{
-        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
         Arc,
     },
     time::Duration,
@@ -17,7 +20,7 @@ use std::{
 use axum::{
     body::{to_bytes, Body, Bytes},
     extract::{Request, State},
-    http::{header, Method, StatusCode},
+    http::{header, request::Builder, Method, StatusCode},
     response::IntoResponse,
 };
 use common::{
@@ -26,25 +29,46 @@ use common::{
 };
 use futures_util::{future::join_all, stream};
 use http_body_util::BodyExt;
+use peak_alloc::PeakAlloc;
 use serde_json::{json, Value};
-use tamma_brain_protocol::{internal::PATH_WORKFLOW_CATALOG, limits::MAX_BODY_BYTES, DPOP_HEADER};
-use tamma_brain_server::{backend::build_cell_http_client, state::RUN_PLACES};
+use tamma_brain_protocol::{
+    internal::PATH_WORKFLOW_CATALOG, limits::MAX_BODY_BYTES, CLIENT_CAPABILITIES_HEADER,
+    DPOP_HEADER, MAX_CATALOG_RESPONSE_BYTES, WORKFLOW_CATALOG_PATH,
+};
+use tamma_brain_server::{
+    backend::build_cell_http_client, blocks::MAX_LISTED_VERSIONS, state::RUN_PLACES,
+};
+use tokio::sync::watch;
 use tower::ServiceExt;
 
-/// So many people send so many each at once: four times as many as there are
+#[global_allocator]
+static COUNTED: PeakAlloc = PeakAlloc;
+
+/// The gateway has as many as its machine has processors: three on the one in
+/// `deploy/hetzner/tofu` (cpx21).
+const WORKERS: usize = 3;
+/// So many people send so many each at once: three times as many as there are
 /// places. Who gets none sends the same again.
 const SEATS: usize = 16;
-const EACH: usize = 15;
-/// What all of them together may take; one gateway has 512 MiB. One that
-/// waits for a place has nothing of its body yet. Each of the 60 at work holds
-/// its request (256 KiB, and under 1 MiB as values), what the cell said to
-/// `where` and to `start` (786,432 bytes each, in a buffer of 1 MiB) and about
-/// 1 MiB on its way in and out: 4 MiB, so 240 for all. An answer is read into
-/// values only while nothing waits, so once in each of the 4 threads: with
-/// small pieces up to 20 MiB, so 80.
+const EACH: usize = 8;
+/// What all of them together may take; one gateway has 512 MiB. If it is ever
+/// more, there are too many places ([`RUN_PLACES`]). One that waits for a
+/// place has nothing of its body yet. Each one at work holds its request
+/// (256 KiB, and under 1 MiB as values) and what the cell said to `where` and
+/// to `start` (786,432 bytes each). An answer is values only while nothing
+/// waits: at most two in each of the gateway's threads, up to 8 MiB each. The
+/// rest is what the process keeps of memory it had before.
 const BUDGET_MIB: u64 = 320;
-const RUN: &str = "3f0c8a52-1b7e-4a53-9f0e-2f6f5d0a7c11";
-const OTHER: &str = "3f0c8a52-1b7e-4a53-9f0e-2f6f5d0a7c12";
+/// The runs the cell knows. To a start it says of one: the same as to
+/// `where`, as one long text or in small pieces; the same with its names in
+/// another order; that three more blocks have reported since.
+const RUNS: [&str; 4] = [
+    "3f0c8a52-1b7e-4a53-9f0e-2f6f5d0a7c11",
+    "3f0c8a52-1b7e-4a53-9f0e-2f6f5d0a7c12",
+    "3f0c8a52-1b7e-4a53-9f0e-2f6f5d0a7c13",
+    "3f0c8a52-1b7e-4a53-9f0e-2f6f5d0a7c14",
+];
+const UNKNOWN: &str = "00000000-0000-4000-8000-000000000002";
 
 /// MiB of this process that are in memory now.
 fn in_memory() -> u64 {
@@ -56,109 +80,178 @@ fn in_memory() -> u64 {
     said.trim().parse::<u64>().expect("a number") / 1024
 }
 
-/// What `work` gives, and at most how many MiB the process had and how many
-/// places were taken meanwhile.
-async fn at_most<T>(
-    h: &'static Harness,
-    work: impl std::future::Future<Output = T>,
-) -> (T, u64, usize) {
-    let (over, most) = (
-        Arc::new(AtomicBool::new(false)),
-        Arc::new(AtomicU64::new(0)),
-    );
-    let places = Arc::new(AtomicUsize::new(0));
-    let (o, m, p) = (over.clone(), most.clone(), places.clone());
+/// What `work` gives, and how many MiB more than `before` the process had at
+/// most meanwhile, as it is seen from outside and as it is counted.
+async fn at_most<T>(before: [u64; 2], work: impl std::future::Future<Output = T>) -> (T, [u64; 2]) {
+    let over = Arc::new(AtomicBool::new(false));
+    let most = Arc::new(AtomicU64::new(0));
+    let (o, m) = (over.clone(), most.clone());
+    COUNTED.reset_peak_usage();
     let look = std::thread::spawn(move || {
         while !o.load(Ordering::Relaxed) {
             m.fetch_max(in_memory(), Ordering::Relaxed);
-            p.fetch_max(h.state.run_places.taken(), Ordering::Relaxed);
             std::thread::sleep(Duration::from_millis(5));
         }
     });
     let done = work.await;
-    most.fetch_max(in_memory(), Ordering::Relaxed);
+    let counted = (COUNTED.peak_usage() >> 20) as u64;
     over.store(true, Ordering::Relaxed);
     look.join().expect("look");
-    let places = places.load(Ordering::Relaxed);
-    (done, most.load(Ordering::Relaxed), places)
+    let seen = most.load(Ordering::Relaxed);
+    let more = [seen, counted].into_iter().zip(before);
+    let more: Vec<_> = more.map(|(m, b)| m.saturating_sub(b)).collect();
+    (done, [more[0], more[1]])
 }
 
-/// A cell with the run [`RUN`] and the run [`OTHER`], which says the same of
-/// each every time.
-async fn small_cell(run: Bytes, other: Bytes) -> String {
-    async fn say(State((run, other)): State<(Bytes, Bytes)>, req: Request) -> impl IntoResponse {
-        let path = req.uri().path().to_string();
-        if path == PATH_WORKFLOW_CATALOG {
-            let nothing = r#"{"pack_version":"tamma-elsa@1.0.0","workflows":[]}"#;
-            return (StatusCode::OK, Bytes::from(nothing));
-        }
-        let answer = {
-            let body = to_bytes(req.into_body(), 1 << 20).await.expect("body");
-            let names = |id: &str| body.windows(id.len()).any(|w| w == id.as_bytes());
-            names(RUN)
-                .then_some(run)
-                .or_else(|| names(OTHER).then_some(other))
-        };
-        // All of them wait at the same time.
-        tokio::time::sleep(Duration::from_millis(400)).await;
-        if let Some(answer) = answer {
-            (StatusCode::OK, answer)
-        } else if path.ends_with("/where") {
-            (
-                StatusCode::NOT_FOUND,
-                Bytes::from(r#"{"error":"unknown_run"}"#),
-            )
-        } else {
-            (
-                StatusCode::BAD_REQUEST,
-                Bytes::from(r#"{"error":"unknown_field"}"#),
-            )
-        }
+struct SmallCell {
+    /// What it says to `where` and to `start`.
+    runs: HashMap<&'static str, [Bytes; 2]>,
+    /// The list of flows for an app that asks for the form.
+    list: watch::Receiver<Bytes>,
+    /// Nothing is said of a run before this is `true`.
+    open: watch::Receiver<bool>,
+}
+
+async fn say(State(cell): State<Arc<SmallCell>>, req: Request) -> impl IntoResponse {
+    let path = req.uri().path().to_string();
+    let body = to_bytes(req.into_body(), 1 << 20).await.expect("body");
+    let names = |id: &str| body.windows(id.len()).any(|w| w == id.as_bytes());
+    if path == PATH_WORKFLOW_CATALOG {
+        let today = Bytes::from(r#"{"pack_version":"tamma-elsa@1.0.0","workflows":[]}"#);
+        let new = names("\"blocks_v1\":true").then(|| cell.list.borrow().clone());
+        return (StatusCode::OK, new.unwrap_or(today));
     }
-    let app = axum::Router::new().fallback(say).with_state((run, other));
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
-        .await
-        .expect("port");
+    let run = cell.runs.iter().find(|(id, _)| names(id));
+    let first = path.ends_with("/where");
+    let answer = run.map(|(_, said)| said[usize::from(!first)].clone());
+    drop(body);
+    let mut open = cell.open.clone();
+    open.wait_for(|open| *open).await.expect("open");
+    // All of them wait at the same time.
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    match answer {
+        Some(answer) => (StatusCode::OK, answer),
+        None if first => (StatusCode::NOT_FOUND, r#"{"error":"unknown_run"}"#.into()),
+        None => (
+            StatusCode::BAD_REQUEST,
+            r#"{"error":"unknown_field"}"#.into(),
+        ),
+    }
+}
+
+/// Where the cell is.
+fn small_cell(cell: SmallCell) -> String {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("port");
+    listener.set_nonblocking(true).expect("listener");
     let at = listener.local_addr().expect("address");
-    tokio::spawn(async move { axum::serve(listener, app).await });
+    let app = axum::Router::new().fallback(say).with_state(Arc::new(cell));
+    std::thread::spawn(move || {
+        let mut rt = tokio::runtime::Builder::new_current_thread();
+        rt.enable_all()
+            .build()
+            .expect("runtime")
+            .block_on(async move {
+                let listener = tokio::net::TcpListener::from_std(listener).expect("listener");
+                axum::serve(listener, app).await
+            })
+    });
     format!("http://{at}")
 }
 
-/// Sends a start until it gets a place, and counts the bytes of its answer
+/// How an app reads an answer.
+#[derive(Clone, Copy, PartialEq)]
+enum Reads {
+    AtOnce,
+    /// Compressed, and slowly: the first part, and the rest a second later.
+    Slowly,
+}
+
+fn request(c: &Client<'_>, method: &Method, path: &str) -> Builder {
+    Request::builder()
+        .method(method)
+        .uri(path)
+        .header(header::AUTHORIZATION, format!("Bearer {}", c.bearer))
+        .header(DPOP_HEADER, c.proof(method.as_str(), path))
+}
+
+/// The status and the bytes of an answer.
+async fn answer(h: &Harness, req: Request, reads: Reads) -> (StatusCode, usize) {
+    let answer = h.router.clone().oneshot(req).await.expect("an answer");
+    let packed = answer.headers().contains_key(header::CONTENT_ENCODING);
+    let (status, mut body, mut size) = (answer.status(), answer.into_body(), 0);
+    if status.is_success() {
+        assert_eq!(packed, reads == Reads::Slowly);
+    }
+    while let Some(part) = body.frame().await {
+        if size == 0 && reads == Reads::Slowly {
+            tokio::time::sleep(Duration::from_secs(1)).await;
+        }
+        size += part.expect("part").data_ref().map_or(0, Bytes::len);
+    }
+    (status, size)
+}
+
+/// Sends a start until it is answered, as an app does after a 503 or a 408
+/// (a test build is slow): the status, the bytes of the answer
 /// and how often it was sent.
-async fn sent(c: &Client<'_>, body: Bytes) -> (StatusCode, usize, usize) {
+async fn sent(c: &Client<'_>, body: Bytes, reads: Reads) -> (StatusCode, usize, usize) {
     let mut times = 1;
     loop {
-        let (status, size) = once(c, body.clone()).await;
-        if status != StatusCode::SERVICE_UNAVAILABLE || times == 30 {
+        // Each has bytes of its own, as from a network, once somebody reads them.
+        let body = body.clone();
+        let own = stream::once(async move { Ok::<_, Infallible>(Bytes::copy_from_slice(&body)) });
+        let mut req = request(c, &Method::POST, "/v1/runs/start")
+            .header(header::CONTENT_TYPE, "application/json");
+        if reads == Reads::Slowly {
+            req = req.header(header::ACCEPT_ENCODING, "gzip, br, zstd");
+        }
+        let req = req.body(Body::from_stream(own)).expect("request");
+        let (status, size) = answer(c.h, req, reads).await;
+        let again = [StatusCode::SERVICE_UNAVAILABLE, StatusCode::REQUEST_TIMEOUT];
+        if !again.contains(&status) || times == 60 {
             return (status, size, times);
         }
         times += 1;
     }
 }
 
-async fn once(c: &Client<'_>, body: Bytes) -> (StatusCode, usize) {
-    let path = "/v1/runs/start";
-    // Each has bytes of its own, as from a network, once somebody reads them.
-    let body = stream::once(async move { Ok::<_, Infallible>(Bytes::copy_from_slice(&body)) });
-    let req = Request::builder()
-        .method(Method::POST)
-        .uri(path)
-        .header(header::AUTHORIZATION, format!("Bearer {}", c.bearer))
-        .header(header::CONTENT_TYPE, "application/json")
-        .header(DPOP_HEADER, c.proof("POST", path))
-        .body(Body::from_stream(body));
-    let answer =
-        c.h.router
-            .clone()
-            .oneshot(req.expect("request"))
-            .await
-            .expect("an answer");
-    let (status, mut body, mut size) = (answer.status(), answer.into_body(), 0);
-    while let Some(part) = body.frame().await {
-        size += part.expect("part").data_ref().map_or(0, Bytes::len);
-    }
-    (status, size)
+/// The list of flows, for an app that knows the form.
+async fn list(c: &Client<'_>) -> (StatusCode, usize) {
+    let req = request(c, &Method::GET, WORKFLOW_CATALOG_PATH)
+        .header("x-tamma-protocol-version", "v2")
+        .header(CLIENT_CAPABILITIES_HEADER, "optional_max_turns, blocks_v1")
+        .body(Body::empty());
+    answer(c.h, req.expect("request"), Reads::AtOnce).await
+}
+
+/// A list of so many withdrawn versions; with the longest names a flow and a
+/// version can have, or the shortest.
+fn withdrawn(n: usize, long: bool) -> Bytes {
+    let one = |k: usize| match long {
+        true => format!(
+            r#"{{"flow":"{:x<100}","version":"{:09}.999999999.999999999"}}"#,
+            format!("f{k}-"),
+            100_000_000 + k
+        ),
+        false => format!(r#"{{"flow":"a","version":"1.0.{k}"}}"#),
+    };
+    let all: Vec<_> = (0..n).map(one).collect();
+    let all = all.join(",");
+    format!(
+        r#"{{"pack_version":"tamma-elsa@1.0.0","workflows":[],"blocks_v1_workflows":[],"withdrawn_versions":[{all}]}}"#
+    )
+    .into()
+}
+
+/// The same answer with its names in the opposite order.
+fn other_order(answer: &str) -> String {
+    let all: serde_json::Map<String, Value> = serde_json::from_str(answer).expect("an object");
+    let all: Vec<_> = all
+        .iter()
+        .rev()
+        .map(|(k, v)| format!("{}:{v}", json!(k)))
+        .collect();
+    format!("{{{}}}", all.join(","))
 }
 
 /// The biggest start, and what a cell says to it, for a flow with so many
@@ -170,7 +263,7 @@ async fn asked(of: (usize, usize), of_fields: usize) -> (Value, String) {
         let flow = big_flow(of, (of_fields, 24_950), &text);
         let names = flow["inputs"].as_object().expect("inputs").keys();
         let inputs: serde_json::Map<_, _> = names.map(|k| (k.clone(), json!(false))).collect();
-        let start = json!({"run_id": RUN, "computer": "7d1e4c90-52ab-4f6e-8a37-0c9b1f2d3e44",
+        let start = json!({"run_id": RUNS[0], "computer": "7d1e4c90-52ab-4f6e-8a37-0c9b1f2d3e44",
                            "flow": "big-flow", "inputs": inputs});
         let h = Harness::with(Options {
             blocks_v1: true,
@@ -194,8 +287,12 @@ async fn asked(of: (usize, usize), of_fields: usize) -> (Value, String) {
     said.expect("a start")
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
 async fn the_biggest_messages_leave_room_for_the_others() {
+    assert_eq!(
+        tokio::runtime::Handle::current().metrics().num_workers(),
+        WORKERS
+    );
     // As big as one can be published: 32,768 bytes of a message, written
     // plainly, and 786,432 of an answer, as one long text or in small pieces.
     // (Not all of these fields fit in one report. In a published flow they
@@ -206,15 +303,32 @@ async fn the_biggest_messages_leave_room_for_the_others() {
     // Of no flow, for a run that isn't there: as many inputs as fit.
     let many: Vec<_> = (0..25_000).map(|k| format!(r#""a{k:x}":0"#)).collect();
     let mut junk = start.clone();
-    junk["run_id"] = json!("00000000-0000-4000-8000-000000000002");
+    junk["run_id"] = json!(UNKNOWN);
     junk["inputs"] = json!("HERE");
     let junk = junk
         .to_string()
         .replace("\"HERE\"", &format!("{{{}}}", many.join(",")));
     let junk = format!("{junk}{}", " ".repeat(MAX_BODY_BYTES - junk.len()));
 
-    let mut other = start.clone();
-    other["run_id"] = json!(OTHER);
+    let empty = COUNTED.current_usage();
+    let values: Value = serde_json::from_str(&pieces).expect("an answer");
+    println!(
+        "one answer as values: {} KiB",
+        (COUNTED.current_usage() - empty) >> 10
+    );
+    drop(values);
+    let of = |k: usize| pieces.replace(RUNS[0], RUNS[k]);
+    let twice = |s: String| [Bytes::from(s.clone()), Bytes::from(s)];
+    let later = of(3).replace(r#""number":1,"#, r#""number":4,"#);
+    assert_ne!(later, of(3));
+    let runs = HashMap::from([
+        (RUNS[0], twice(text)),
+        (RUNS[1], twice(of(1))),
+        (RUNS[2], [of(2).into(), other_order(&of(2)).into()]),
+        (RUNS[3], [of(3).into(), later.into()]),
+    ]);
+    let (list_is, list_of) = watch::channel(withdrawn(MAX_LISTED_VERSIONS, true));
+    let (open, opened) = watch::channel(false);
 
     // All of this is slow in a test build, so the gateway waits longer for a
     // cell than it does elsewhere.
@@ -224,7 +338,11 @@ async fn the_biggest_messages_leave_room_for_the_others() {
     settings.http = build_cell_http_client(connect, wait, true).expect("http");
     let cells = Options::default().cells;
     let mut own = pools.desktop.registration();
-    own.base_url = small_cell(text.into(), pieces.replace(RUN, OTHER).into()).await;
+    own.base_url = small_cell(SmallCell {
+        runs,
+        list: list_of,
+        open: opened,
+    });
     cells.seed_cell(&own).expect("cell");
     // Kept to the end, for the tasks below.
     let h: &'static Harness = Box::leak(Box::new(Harness::with(Options {
@@ -240,26 +358,63 @@ async fn the_biggest_messages_leave_room_for_the_others() {
     let people: &'static [Client<'static>] = Box::leak(people.into());
     let old = h.client("tenant-2", "seat-old").await;
 
-    let (before, mut top) = (in_memory(), 0);
-    for (name, body, status) in [
-        ("as many inputs as fit", junk, StatusCode::BAD_REQUEST),
-        ("a long text", escaped(&start), StatusCode::OK),
-        ("small pieces", escaped(&other), StatusCode::OK),
+    let before = [in_memory(), (COUNTED.current_usage() >> 20) as u64];
+    let mut top = 0;
+    let of_run = |k: usize| {
+        let mut m = start.clone();
+        m["run_id"] = json!(RUNS[k]);
+        escaped(&m)
+    };
+    let good = StatusCode::OK;
+    for (name, body, status, reads) in [
+        ("inputs", junk, StatusCode::BAD_REQUEST, Reads::AtOnce),
+        ("a long text", of_run(0), good, Reads::AtOnce),
+        ("small pieces", of_run(1), good, Reads::AtOnce),
+        ("read slowly", of_run(1), good, Reads::Slowly),
+        ("another order", of_run(2), good, Reads::AtOnce),
+        ("gone on", of_run(3), good, Reads::AtOnce),
     ] {
         // So that all of them are let in again.
         h.advance(10_000);
+        // Slow to read here too. Once as many as there are places.
+        let lists_at_once = if name == "a long text" {
+            RUN_PLACES
+        } else {
+            SEATS
+        };
+        open.send_replace(false);
         let body = Bytes::from(body);
         let big = join_all((0..SEATS * EACH).map(|k| {
             let body = body.clone();
-            tokio::spawn(async move { sent(&people[k % SEATS], body).await })
+            tokio::spawn(async move { sent(&people[k % SEATS], body, reads).await })
         }));
-        let small = async {
-            tokio::time::sleep(Duration::from_millis(200)).await;
-            old.catalog().await
+        // Every place is taken when the others ask, and still when they have
+        // their answer: the cell says nothing before.
+        let others = async {
+            let begun = std::time::Instant::now();
+            while h.state.run_places.taken() < RUN_PLACES {
+                assert!(begun.elapsed().as_secs() < 20, "{name}: every place");
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            let lists =
+                || join_all((0..lists_at_once).map(|k| tokio::spawn(list(&people[k % SEATS]))));
+            let (today, new) = tokio::join!(old.catalog(), lists());
+            assert_eq!(h.state.run_places.taken(), RUN_PLACES, "{name}");
+            open.send_replace(true);
+            // And while the messages are answered.
+            (
+                today,
+                new.into_iter().chain(lists().await).collect::<Vec<_>>(),
+            )
         };
-        let ((big, small), most, places) = at_most(h, async { tokio::join!(big, small) }).await;
-        assert_eq!(places, RUN_PLACES, "{name}: all places are in use");
-        assert_eq!(small.status, StatusCode::OK, "{name}: {}", small.body);
+        let ((big, (today, new)), more) =
+            at_most(before, async { tokio::join!(big, others) }).await;
+        assert_eq!(today.status, StatusCode::OK, "{name}: {}", today.body);
+        for r in new {
+            let (status, size) = r.expect("a list");
+            assert_eq!(status, StatusCode::OK, "{name}");
+            assert!(size > MAX_LISTED_VERSIONS * 150, "{name}: {size}");
+        }
         let (mut said, mut again) = (0, 0);
         for r in big {
             let (got, size, times) = r.expect("an answer");
@@ -267,8 +422,24 @@ async fn the_biggest_messages_leave_room_for_the_others() {
             said += size;
             again += times - 1;
         }
-        println!("{name}: {before} MiB before, at most {most} MiB; {said} bytes of answers, {again} sent again");
-        top = top.max(most - before);
+        println!(
+            "{name}: {more:?} MiB more than {before:?}; {said} bytes of answers, {again} sent again"
+        );
+        top = top.max(more[0]).max(more[1]);
     }
+
+    // As many versions as fit in 4 MiB: refused, and none of them kept.
+    let dense = withdrawn(119_000, false);
+    assert!(dense.len() < MAX_CATALOG_RESPONSE_BYTES);
+    list_is.send_replace(dense);
+    let before = COUNTED.current_usage();
+    COUNTED.reset_peak_usage();
+    let (status, _) = list(&people[0]).await;
+    let more = COUNTED.peak_usage().saturating_sub(before) >> 20;
+    println!("too many versions: {more} MiB more");
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    // Its bytes, in a buffer that has just grown.
+    assert!(more <= 16, "{more} MiB more");
+
     assert!(top < BUDGET_MIB, "{top} MiB more");
 }

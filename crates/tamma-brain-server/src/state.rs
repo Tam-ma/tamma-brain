@@ -316,7 +316,7 @@ pub struct InFlightGuard {
 
 /// Messages of [`crate::blocks`] that one gateway works on at once, over all
 /// seats. `tests/blocks_memory.rs` measures what so many of the biggest take.
-pub const RUN_PLACES: usize = 60;
+pub const RUN_PLACES: usize = 40;
 /// How many of them one seat can have, so that no seat takes every place.
 pub const RUN_PLACES_PER_SEAT: usize = 8;
 /// How long a message waits for a place. It is part of the route's timeout.
