@@ -1585,12 +1585,13 @@ echo "TAMMA_BRAIN_IMAGE=ubuntu:24.04" >> "${WORK_DIR}/.env"  # what tests/cell-u
 checkout="${WORK_DIR}/checkout"
 mkdir -p "$checkout"; cp -R deploy "$checkout/"
 cp "${MOVE_SCRIPTS_DIR}/paused-runs.sh" "$checkout/deploy/hetzner/"  # it knows the engines of the images built here
+cp deploy/hetzner/apply-pool-pins.sh "${WORK_DIR}/"  # a normal deploy puts it there
 token_file="$(mktemp)"; before="${WORK_DIR}/by-hand.before"; now="${WORK_DIR}/by-hand.now"
 
 by_hand() {
   env SSH_BIN="${BIN_DIR}/ssh" SCP_BIN="${BIN_DIR}/scp" REMOTE_DEPLOY_DIR="$WORK_DIR" TAMMA_DEPLOY_DIR="$WORK_DIR" \
     TAMMA_STATE_DIR="$STATE_DIR" TAMMA_ELSA_IMAGE_REPO="$IMAGE_REPO" SKIP_DOCKER_PULL=1 GATEWAY_URL="$GATEWAY_URL" \
-    COMPOSE_PROJECT="$PROJ" EXTRA_COMPOSE_FILES="$EXTRA_FILES" STUCK_RUNS_SCRIPT="${WORK_DIR}/stuck-runs.sh" MIN_FREE_MIB=1 WAIT_TIMEOUT=180 \
+    COMPOSE_PROJECT="$PROJ" COMPOSE_PROJECT_NAME="$PROJ" EXTRA_COMPOSE_FILES="$EXTRA_FILES" STUCK_RUNS_SCRIPT="${WORK_DIR}/stuck-runs.sh" MIN_FREE_MIB=1 WAIT_TIMEOUT=180 \
     python3 -B tests/cell-upgrade/by_hand.py --computer-dir "$checkout" --token-file "$token_file" \
       --set pool=desktop --set "gateway address=${GATEWAY_URL}" --set "key file=${SSH_DIR}/id" \
       --set "known hosts file=${SSH_DIR}/known_hosts" --set "user and server=rehearsal@local" --set port=22 \
@@ -1654,9 +1655,27 @@ diff -u "${WORK_DIR}/reopening.before" "${WORK_DIR}/reopening.after" >&2 || { ec
 cp "$kept" "$move_file"
 section_done "H1. the move file says reopening: the steps stop at the first look, nothing changed"
 
-by_hand server:1 server:2 server:3 server:4 server:5 server:6 server:7 server:8 server:9 server:10 server:11 server:15 server:16
+way_a=(server:1 server:2 server:3 server:4 server:5 server:6 server:7 server:8 server:9 server:10 server:11 server:15 server:16)
+#    The database's container is gone, and the Compose file names another volume: the steps stop before anything starts,
+#    and no volume is made. Then the right Compose file, from step 1 again: the database comes back on its own volume.
+hand_volume="$(docker inspect --format '{{range .Mounts}}{{.Name}}{{end}}' "$(dc ps -q elsa-desktop-db)")"
+if [ -z "$hand_volume" ] || ! grep -q "^DB_VOLUME=${hand_volume}/[0-9]*\$" "$move_file"; then echo "::error::the move file does not name the volume of the database" >&2; exit 1; fi
+hand_second="${PROJ}-by-hand-second"
+dc stop -t 60 elsa-desktop-db >/dev/null; dc rm -f elsa-desktop-db >/dev/null
+cp "${WORK_DIR}/docker-compose.cells.yml" "${WORK_DIR}/by-hand.cells.yml"
+sed -i "s|^  elsa-desktop-pg: {}\$|  elsa-desktop-pg: {name: ${hand_second}}|" "${WORK_DIR}/docker-compose.cells.yml"
+grep -q "name: ${hand_second}" "${WORK_DIR}/docker-compose.cells.yml" || { echo "::error::could not name another volume" >&2; exit 1; }
+by_hand --stops-at "volume is not the one of the move file" "${way_a[@]:0:8}"
+if docker volume inspect "$hand_second" >/dev/null 2>&1 || [ -n "$(dc ps -aq elsa-desktop-db)" ] || [ -n "$(dc ps -q desktop-cell-1 desktop-cell-2)" ]; then
+  echo "::error::a step that stopped has made a volume, or started the database or a cell" >&2; exit 1
+fi
+cp "${WORK_DIR}/by-hand.cells.yml" "${WORK_DIR}/docker-compose.cells.yml"
+section_done "H2a. another volume in the Compose file: the steps stop, no volume is made, nothing is started"
+
+by_hand "${way_a[@]}"
+[ "$(docker inspect --format '{{range .Mounts}}{{.Name}}{{end}}' "$(dc ps -q elsa-desktop-db)")" = "$hand_volume" ] || { echo "::error::the database is not back on its volume" >&2; exit 1; }
 assert_by_hand_done "way A" same_containers
-section_done "H2. killed after closing, before a new cell: by hand back on the old cells, runs and flow list as before"
+section_done "H2. killed after closing, before a new cell, the database's container gone: by hand back on the old cells, runs and flow list as before"
 
 pool_as_it_is "$before" new_containers
 kill_pg_at "after_one_started" "rehearsal-by-hand-started" upgrade "$NEW_TAG"
