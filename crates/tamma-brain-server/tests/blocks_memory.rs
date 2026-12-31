@@ -47,10 +47,14 @@ static COUNTED: PeakAlloc = PeakAlloc;
 /// The gateway has as many as its machine has processors: three on the one in
 /// `deploy/hetzner/tofu` (cpx21).
 const WORKERS: usize = 3;
-/// So many people send so many each at once: three times as many as there are
-/// places. Who gets none sends the same again.
-const SEATS: usize = 16;
+/// So many people send so many each at once, with the subscription and without:
+/// three times as many as there are places. Who gets none sends the same again.
+const SEATS: usize = 12;
 const EACH: usize = 8;
+const UNPAID_SEATS: usize = 8;
+const EACH_UNPAID: usize = 4;
+/// So many lists of flows at once beside them.
+const LISTS: usize = 16;
 /// What all of them together may take; one gateway has 512 MiB. If it is ever
 /// more, there are too many places ([`RUN_PLACES`]). One that waits for a
 /// place has nothing of its body yet. Each one at work holds its request
@@ -124,12 +128,17 @@ async fn say(State(cell): State<Arc<SmallCell>>, req: Request) -> impl IntoRespo
     let run = cell.runs.iter().find(|(id, _)| names(id));
     let first = path.ends_with("/where");
     let answer = run.map(|(_, said)| said[usize::from(!first)].clone());
+    let unpaid = names("\"paid\":false");
     drop(body);
     let mut open = cell.open.clone();
     open.wait_for(|open| *open).await.expect("open");
     // All of them wait at the same time.
     tokio::time::sleep(Duration::from_millis(400)).await;
     match answer {
+        _ if unpaid => (
+            StatusCode::FORBIDDEN,
+            r#"{"error":"ENTITLEMENT.TAMMA_AI_REQUIRED"}"#.into(),
+        ),
         Some(answer) => (StatusCode::OK, answer),
         None if first => (StatusCode::NOT_FOUND, r#"{"error":"unknown_run"}"#.into()),
         None => (
@@ -191,17 +200,22 @@ async fn answer(h: &Harness, req: Request, reads: Reads) -> (StatusCode, usize) 
     (status, size)
 }
 
-/// Sends a start until it is answered, as an app does after a 503 or a 408
+/// Sends a message until it is answered, as an app does after a 503 or a 408
 /// (a test build is slow): the status, the bytes of the answer
 /// and how often it was sent.
-async fn sent(c: &Client<'_>, body: Bytes, reads: Reads) -> (StatusCode, usize, usize) {
+async fn sent(
+    c: &Client<'_>,
+    message: &str,
+    body: Bytes,
+    reads: Reads,
+) -> (StatusCode, usize, usize) {
     let mut times = 1;
     loop {
         // Each has bytes of its own, as from a network, once somebody reads them.
         let body = body.clone();
         let own = stream::once(async move { Ok::<_, Infallible>(Bytes::copy_from_slice(&body)) });
-        let mut req = request(c, &Method::POST, "/v1/runs/start")
-            .header(header::CONTENT_TYPE, "application/json");
+        let mut req =
+            request(c, &Method::POST, message).header(header::CONTENT_TYPE, "application/json");
         if reads == Reads::Slowly {
             req = req.header(header::ACCEPT_ENCODING, "gzip, br, zstd");
         }
@@ -356,6 +370,11 @@ async fn the_biggest_messages_leave_room_for_the_others() {
         people.push(h.client("tenant-1", &format!("seat-{k}")).await);
     }
     let people: &'static [Client<'static>] = Box::leak(people.into());
+    let mut unpaid = Vec::new();
+    for k in 0..UNPAID_SEATS {
+        unpaid.push(lapsed(&h.client("tenant-3", &format!("seat-{k}")).await));
+    }
+    let unpaid: &'static [Client<'static>] = Box::leak(unpaid.into());
     let old = h.client("tenant-2", "seat-old").await;
 
     let before = [in_memory(), (COUNTED.current_usage() >> 20) as u64];
@@ -366,28 +385,52 @@ async fn the_biggest_messages_leave_room_for_the_others() {
         escaped(&m)
     };
     let good = StatusCode::OK;
-    for (name, body, status, reads) in [
+    for (k, (name, body, status, reads)) in [
         ("inputs", junk, StatusCode::BAD_REQUEST, Reads::AtOnce),
         ("a long text", of_run(0), good, Reads::AtOnce),
         ("small pieces", of_run(1), good, Reads::AtOnce),
         ("read slowly", of_run(1), good, Reads::Slowly),
         ("another order", of_run(2), good, Reads::AtOnce),
         ("gone on", of_run(3), good, Reads::AtOnce),
-    ] {
+    ]
+    .into_iter()
+    .enumerate()
+    {
         // So that all of them are let in again.
         h.advance(10_000);
         // Slow to read here too. Once as many as there are places.
         let lists_at_once = if name == "a long text" {
             RUN_PLACES
         } else {
-            SEATS
+            LISTS
         };
         open.send_replace(false);
         let body = Bytes::from(body);
-        let big = join_all((0..SEATS * EACH).map(|k| {
+        // Without the subscription a start of a run that is there gets no
+        // answer to send on, and `where` gets one as big as any.
+        let (other, other_body, other_status) = match k % 2 {
+            0 => ("/v1/runs/start", body.clone(), StatusCode::FORBIDDEN),
+            _ => {
+                let mut look = json!({ "run_id": RUNS[1] }).to_string();
+                look += &" ".repeat(MAX_BODY_BYTES - look.len());
+                ("/v1/runs/where", look.into(), good)
+            }
+        };
+        let paid = (0..SEATS * EACH).map(|k| {
             let body = body.clone();
-            tokio::spawn(async move { sent(&people[k % SEATS], body, reads).await })
-        }));
+            tokio::spawn(async move {
+                let c = &people[k % SEATS];
+                (status, sent(c, "/v1/runs/start", body, reads).await)
+            })
+        });
+        let others = (0..UNPAID_SEATS * EACH_UNPAID).map(|k| {
+            let body = other_body.clone();
+            tokio::spawn(async move {
+                let c = &unpaid[k % UNPAID_SEATS];
+                (other_status, sent(c, other, body, reads).await)
+            })
+        });
+        let big = join_all(paid.chain(others).collect::<Vec<_>>());
         // Every place is taken when the others ask, and still when they have
         // their answer: the cell says nothing before.
         let others = async {
@@ -417,8 +460,8 @@ async fn the_biggest_messages_leave_room_for_the_others() {
         }
         let (mut said, mut again) = (0, 0);
         for r in big {
-            let (got, size, times) = r.expect("an answer");
-            assert_eq!(got, status, "{name}");
+            let (want, (got, size, times)) = r.expect("an answer");
+            assert_eq!(got, want, "{name}");
             said += size;
             again += times - 1;
         }

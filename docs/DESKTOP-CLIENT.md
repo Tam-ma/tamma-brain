@@ -290,7 +290,9 @@ Tamma Desktop only.
   done. A repeated message never moves a run twice.
 - One gateway works on at most 40 of these messages at once, and on 8 of one person. One more
   waits up to 2 seconds and then gets `503` with `Retry-After`, before anything of it was read:
-  send it again after that time. An answer counts until it is read, so read it at once.
+  send it again after that time. Of the 40, 30 are for people with the subscription and 10 for
+  all others (4 of one person), and an answer that isn't read within 30 seconds breaks off, so
+  read it at once.
 - **`500` with `{}`:** the server can't read what it keeps of the run, and guesses nothing. If
   `where` says so again and again, the run can only be ended: `end` still works. A list (below)
   that can't be read gets the same; keep what you knew before.

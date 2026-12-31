@@ -35,7 +35,8 @@
 //! One gateway works on a limited number of these messages at once
 //! ([`crate::state::RunPlaces`]). One takes its place after the sign-in and
 //! the limit on requests and before any of its body is read, and has it until
-//! the answer is out. Without a place it is `503`, and the app sends it again.
+//! the answer is out, at most [`crate::outgoing::ANSWER_TIME`] after that
+//! began. Without a place it is `503`, and the app sends it again.
 
 use std::{
     borrow::Cow,
@@ -72,6 +73,7 @@ use crate::{
     client_version::{self, PlainVersion},
     error::ApiError,
     extract::{is_json, RunAuthed},
+    outgoing::HasPlace,
     routes::{cell_failure, check_after_wait, wait_pool, WaitTokenCheck},
     state::{AppState, RunPlace, WaitDeadline},
 };
@@ -913,6 +915,8 @@ struct Asker<'a> {
     /// Only for a start: whether the cell may begin a new run. `false`: it
     /// answers for a run that is there and never begins one.
     may_begin: bool,
+    /// Counts the run of a start that may begin it.
+    count: &'a (dyn Fn() + Send + Sync),
     now_ms: u64,
     clock: &'a (dyn Fn() -> u64 + Send + Sync),
     /// No start goes to a cell after this.
@@ -939,6 +943,16 @@ impl ElsaCellBackend {
         if what == What::Start && (by.clock)() > by.start_until_ms {
             tracing::warn!(cell_id = %cell.cell_id, "a start took too long to go to a cell");
             return Err(unavailable());
+        }
+        // This notices an app that runs away; it is no exact limit. A run
+        // counts right before the start that may begin it goes out, whatever
+        // the cell then says and whether or not the app still waits for it.
+        // It counts once, however often that start is sent. One that is
+        // refused before, or whose run is there, doesn't count. The answer
+        // goes out all the same; a block holds from the next message on. The
+        // limit on requests is another one.
+        if what == What::Start && by.may_begin {
+            (by.count)();
         }
         let resp = self
             .send(cell, path, &by.ctx.tenant_id, bytes, by.now_ms, None)
@@ -1059,10 +1073,9 @@ impl ElsaCellBackend {
         found: Option<(CellInfo, Said)>,
         begin: bool,
         on: bool,
-    ) -> CoreResult<Option<Started>> {
-        let only = |said| Some(Started { said, new: false });
+    ) -> CoreResult<Option<Said>> {
         let (cell, before) = match found {
-            Some((_, Said::CantRead)) => return Ok(only(Said::CantRead)),
+            Some((_, Said::CantRead)) => return Ok(Some(Said::CantRead)),
             Some((cell, before)) => (cell, Some(before)),
             None => {
                 let own = match begin {
@@ -1078,7 +1091,7 @@ impl ElsaCellBackend {
                     let mut others = self.cells_of(by.ctx.pool);
                     others.retain(|c| own.as_ref().map_or(true, |o| c.cell_id != o.cell_id));
                     if let Some(said) = self.named(by, message, others).await? {
-                        return Ok(only(said));
+                        return Ok(Some(said));
                     }
                 }
                 let Some(own) = own else {
@@ -1106,18 +1119,8 @@ impl ElsaCellBackend {
             tracing::warn!(cell_id = %cell.cell_id, "elsa cell contradicts what it said of a run");
             return Err(unavailable());
         }
-        Ok(Some(Started {
-            new: new && matches!(said, Said::Yes(..)),
-            said,
-        }))
+        Ok(Some(said))
     }
-}
-
-/// What a cell said to a start, and whether the run wasn't there before it:
-/// two equal starts at once can both see that.
-struct Started {
-    said: Said,
-    new: bool,
 }
 
 // ---- The routes -----------------------------------------------------------
@@ -1151,8 +1154,13 @@ fn desktop_only(ctx: &AuthContext) -> Result<(), ApiError> {
 }
 
 /// A place for one message, or the `503` that lets the app send it again.
-async fn place(what: &'static str, st: &AppState, seat: &str) -> Result<RunPlace, ApiError> {
-    st.run_places.take(seat).await.ok_or_else(|| {
+async fn place(
+    what: &'static str,
+    st: &AppState,
+    seat: &str,
+    paid: bool,
+) -> Result<RunPlace, ApiError> {
+    st.run_places.take(seat, paid).await.ok_or_else(|| {
         tracing::warn!(what, "no place for a run message");
         unavailable().into()
     })
@@ -1170,15 +1178,15 @@ impl AsRef<[u8]> for Outgoing {
     }
 }
 
-/// The place is given back when the connection has let go of the bytes, not
-/// already when the handler is done.
+/// The place is given back when the bytes are out or their time is over
+/// ([`crate::outgoing`]), not already when the handler is done.
 fn answered(bytes: Vec<u8>, place: RunPlace) -> Response {
     let out = Outgoing {
         bytes,
         _place: place,
     };
     let json = [(CONTENT_TYPE, "application/json")];
-    (json, Bytes::from_owner(out)).into_response()
+    (Extension(HasPlace), json, Bytes::from_owner(out)).into_response()
 }
 
 type Deadline = Option<Extension<WaitDeadline>>;
@@ -1247,7 +1255,7 @@ pub(crate) async fn copy(
 ) -> Result<Response, ApiError> {
     let ctx = &auth.auth.ctx;
     desktop_only(ctx)?;
-    let _place = place("copy", &st, &ctx.seat_key()).await?;
+    let _place = place("copy", &st, &ctx.seat_key(), auth.paid).await?;
     let body = body_of(req, &st).await.unwrap_or_default();
     Ok(match read(&body, &[("flow", Kind::Flow)]) {
         Ok(_) => refusal(StatusCode::CONFLICT, "not_built_yet"),
@@ -1272,7 +1280,7 @@ async fn message(
         return Ok(too_old.refuse(&st));
     }
     let seat = ctx.seat_key();
-    let place = place(what.name(), &st, &seat).await?;
+    let place = place(what.name(), &st, &seat, paid).await?;
     let body = body_of(req, &st).await.unwrap_or_default();
     let sent = match read(&body, what.fields()) {
         Ok(sent) => sent,
@@ -1292,10 +1300,17 @@ async fn message(
         check_after_wait(&st, &auth, WaitTokenCheck::None, now_ms)?;
     }
     let clock = || st.now();
+    let count = || {
+        let run_id = text(&sent, "run_id").unwrap_or_default();
+        if st.anomaly.record_run(&seat, run_id, st.now()).is_err() {
+            st.metrics.anomaly_blocked();
+        }
+    };
     let mut by = Asker {
         ctx,
         paid,
         may_begin: false,
+        count: &count,
         now_ms,
         clock: &clock,
         start_until_ms: taken_ms.saturating_add(START_LIMIT_MS),
@@ -1312,26 +1327,13 @@ async fn message(
             check_after_wait(&st, &auth, WaitTokenCheck::None, by.now_ms)?;
             found = st.backend.look_for(&by, &sent).await;
         }
-        let started = match found {
+        match found {
             Ok(found) => {
                 let on = st.blocks_v1;
                 st.backend.run_start(&by, &sent, found, begin, on).await
             }
             Err(e) => Err(e),
-        };
-        // This notices an app that runs away; it is no exact limit. A run
-        // that began counts, once, and no repeat or refused start does: an
-        // app repeats a start until it hears. One whose answer got lost
-        // isn't counted, and starts already on their way can pass the
-        // border. The answer goes out all the same; a block holds from the
-        // next message on. The limit on requests is another one.
-        if matches!(started, Ok(Some(Started { new: true, .. }))) {
-            let run_id = text(&sent, "run_id").unwrap_or_default();
-            if st.anomaly.record_run(&seat, run_id, by.now_ms).is_err() {
-                st.metrics.anomaly_blocked();
-            }
         }
-        started.map(|s| s.map(|s| s.said))
     } else {
         st.backend.run_message(what, &by, &sent).await.map(Some)
     };

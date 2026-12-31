@@ -46,9 +46,10 @@ use crate::{
     admin, blocks, client_version,
     error::ApiError,
     extract::{
-        decode_wire, wire_bytes, Admin, Authed, RevokeCaller, SeatGate, WaitAuthed, WireJson,
+        decode_wire, wire_bytes, Admin, Authed, RevokeCaller, RunAuthed, SeatGate, WaitAuthed,
+        WireJson,
     },
-    github, metrics,
+    github, metrics, outgoing,
     state::{AppState, WaitDeadline, ROUTE_EXEC_TIMEOUT},
 };
 
@@ -186,6 +187,8 @@ pub fn build_router(state: AppState) -> Router {
                     tracing::info_span!("http", method = %req.method(), path = %req.uri().path(), request_id = %rid)
                 }))
                 .map_request(no_zstd_for_runs)
+                // Around the compression, which reads ahead of the app.
+                .map_response(outgoing::in_time)
                 .layer(CompressionLayer::new().gzip(true).zstd(true)),
         )
         // The outermost layer: add nothing outside it. A layer there could
@@ -1905,30 +1908,36 @@ async fn active_runs(
     let req = Request::from_parts(parts.clone(), body);
     let too_old = parts.extensions.get::<client_version::TooOld>().copied();
     let knows = st.blocks_v1 && blocks::app_knows(&parts.headers);
-    if let (false, Some(too_old)) = (knows, too_old) {
-        return Ok(too_old.refuse(&st));
-    }
-    // For these alone, whether today's rule holds is in the body.
-    let paid = knows.then(|| WaitAuthed::desktop_paid(&st, &parts));
-    let read = if matches!(paid.flatten(), Some(paid) if !paid || too_old.is_some()) {
-        Ok(wire_bytes(req, &st).await)
+    // For an app that names the form, whether the version and the
+    // subscription matter is in the body. That is read only after everything
+    // else about who asks: sign-in, block, limit on requests and device.
+    let (auth, mut body, alone) = if knows {
+        let RunAuthed { auth, paid } = RunAuthed::check(&st, &parts)?;
+        let body = wire_bytes(req, &st).await;
+        let refused = too_old.is_some() || !paid;
+        let alone = match &body {
+            Ok(body) if refused && auth.ctx.pool == CellPool::Desktop => {
+                !matches!(blocks::split_active(body.clone(), true), Ok((_, None)))
+            }
+            _ => false,
+        };
+        if refused && !alone {
+            // First the version, then the subscription.
+            if let Some(too_old) = too_old {
+                return Ok(too_old.refuse(&st));
+            }
+            st.metrics.entitlement_denied();
+            return Err(CoreError::EntitlementRequired.into());
+        }
+        (auth, body?, alone)
     } else {
-        Err(req)
+        if let Some(too_old) = too_old {
+            return Ok(too_old.refuse(&st));
+        }
+        let auth = WaitAuthed::run(&st, &parts)?;
+        (auth, wire_bytes(req, &st).await?, false)
     };
-    let alone = match &read {
-        Ok(Ok(body)) => !matches!(blocks::split_active(body.clone(), true), Ok((_, None))),
-        _ => false,
-    };
-    // First the sign-in, then the version, then the subscription.
-    let auth = WaitAuthed::check(&st, &parts, !alone && too_old.is_none())?;
-    if let (false, Some(too_old)) = (alone, too_old) {
-        return Ok(too_old.refuse(&st));
-    }
     let ctx = &auth.ctx;
-    let mut body = match read {
-        Ok(body) => body?,
-        Err(req) => wire_bytes(req, &st).await?,
-    };
     let mut computer = None;
     if st.blocks_v1 && ctx.pool == CellPool::Desktop {
         (body, computer) = match blocks::split_active(body, knows) {

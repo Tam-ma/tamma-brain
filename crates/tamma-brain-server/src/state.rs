@@ -316,16 +316,23 @@ pub struct InFlightGuard {
 
 /// Messages of [`crate::blocks`] that one gateway works on at once, over all
 /// seats. `tests/blocks_memory.rs` measures what so many of the biggest take.
-pub const RUN_PLACES: usize = 40;
-/// How many of them one seat can have, so that no seat takes every place.
+pub const RUN_PLACES: usize = RUN_PLACES_PAID + RUN_PLACES_UNPAID;
+/// Those for seats with the subscription. Neither kind takes one of the other.
+pub const RUN_PLACES_PAID: usize = 30;
+/// Those for all other seats.
+pub const RUN_PLACES_UNPAID: usize = 10;
+/// How many one seat can have, so that no seat takes every place.
 pub const RUN_PLACES_PER_SEAT: usize = 8;
+/// The same without the subscription.
+pub const RUN_PLACES_PER_UNPAID_SEAT: usize = 4;
 /// How long a message waits for a place. It is part of the route's timeout.
 pub const RUN_PLACE_WAIT: Duration = Duration::from_secs(2);
 
 /// The places for messages of [`crate::blocks`]. Who waits gets one in the
 /// order of coming.
 pub struct RunPlaces {
-    all: Arc<Semaphore>,
+    paid: Arc<Semaphore>,
+    unpaid: Arc<Semaphore>,
     /// Only seats with a message at work or waiting are kept alive.
     per_seat: Mutex<HashMap<String, Weak<Semaphore>>>,
 }
@@ -340,7 +347,8 @@ pub struct RunPlace {
 impl Default for RunPlaces {
     fn default() -> Self {
         Self {
-            all: Arc::new(Semaphore::new(RUN_PLACES)),
+            paid: Arc::new(Semaphore::new(RUN_PLACES_PAID)),
+            unpaid: Arc::new(Semaphore::new(RUN_PLACES_UNPAID)),
             per_seat: Mutex::default(),
         }
     }
@@ -362,11 +370,21 @@ impl RunPlaces {
 
     /// `None`: none was free within [`RUN_PLACE_WAIT`]. The seat's own place
     /// comes first: what waits for that one takes none from the others.
-    pub async fn take(&self, seat_key: &str) -> Option<RunPlace> {
+    ///
+    /// `paid`: whether the seat has the subscription. A message without it
+    /// takes two of the seat's own places, so the seat has at most
+    /// [`RUN_PLACES_PER_SEAT`] of both kinds together, also while its
+    /// subscription begins or ends.
+    pub async fn take(&self, seat_key: &str, paid: bool) -> Option<RunPlace> {
+        const UNPAID_TAKES: u32 = (RUN_PLACES_PER_SEAT / RUN_PLACES_PER_UNPAID_SEAT) as u32;
         let own = self.of_seat(seat_key);
+        let (of_kind, takes) = match paid {
+            true => (&self.paid, 1),
+            false => (&self.unpaid, UNPAID_TAKES),
+        };
         let both = async {
-            let seat = own.acquire_owned().await.ok()?;
-            let all = self.all.clone().acquire_owned().await.ok()?;
+            let seat = own.acquire_many_owned(takes).await.ok()?;
+            let all = of_kind.clone().acquire_owned().await.ok()?;
             Some(RunPlace {
                 _all: all,
                 _seat: seat,
@@ -377,7 +395,8 @@ impl RunPlaces {
 
     /// How many are taken now.
     pub fn taken(&self) -> usize {
-        RUN_PLACES.saturating_sub(self.all.available_permits())
+        let free = self.paid.available_permits() + self.unpaid.available_permits();
+        RUN_PLACES.saturating_sub(free)
     }
 
     pub fn prune(&self) {

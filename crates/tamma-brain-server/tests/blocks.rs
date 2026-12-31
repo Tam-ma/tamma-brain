@@ -18,7 +18,7 @@ use common::{
 };
 use futures_util::stream;
 use serde_json::{json, Value};
-use tamma_brain_core::limits::{AnomalyConfig, RateConfig};
+use tamma_brain_core::limits::{AnomalyConfig, RateConfig, Signal};
 use tamma_brain_protocol::{
     internal::PATH_ACTIVE, limits::MAX_BODY_BYTES, CellPool, SeatTier, CLIENT_CAPABILITIES_HEADER,
     DPOP_HEADER, GATEWAY_CAPABILITIES_HEADER, MAX_CATALOG_RESPONSE_BYTES,
@@ -65,20 +65,6 @@ fn cell_path(message: &str) -> &'static str {
         "end" => "/runs/end",
         "active" => PATH_ACTIVE,
         m => panic!("no message of a run: {m}"),
-    }
-}
-
-/// The same person after the subscription has ended.
-fn lapsed<'a>(c: &Client<'a>) -> Client<'a> {
-    let claims = c.h.state.auth.seats.verify(&c.bearer, c.h.now());
-    let claims = claims.expect("own bearer");
-    Client {
-        h: c.h,
-        bearer: c
-            .h
-            .bearer_for(&claims.tid, &claims.sub, SeatTier::Free, false),
-        device: c.device.clone(),
-        device_id: c.device_id.clone(),
     }
 }
 
@@ -1401,13 +1387,13 @@ async fn the_question_before_a_start_takes_only_what_can_be_its_answer() {
     }
 }
 
-/// An app repeats a start until it hears, for hours if need be. Only runs
-/// that began count against the limit on them.
+/// An app repeats a start until it hears, for hours if need be. A run counts
+/// once against the limit on them, whatever the cell says and however often.
 #[tokio::test]
-async fn repeated_and_refused_starts_count_for_nothing() {
+async fn a_repeated_start_counts_once() {
     let h = Harness::with(Options {
         anomaly: AnomalyConfig {
-            max_run_starts: 2,
+            max_run_starts: 4,
             ..AnomalyConfig::default()
         },
         ..on()
@@ -1433,7 +1419,7 @@ async fn repeated_and_refused_starts_count_for_nothing() {
         let r = send(&c, "start", &start()).await;
         right("repeated", &r, &json!({"status": 200, "number": 1}));
     }
-    // Refused, for one reason or another.
+    // Refused by the cell. The first is known there, the others could begin.
     let mut elsewhere = start();
     elsewhere["computer"] = json!(theirs);
     let mut unknown = with_id("00000000-0000-4000-8000-000000000002");
@@ -1448,21 +1434,90 @@ async fn repeated_and_refused_starts_count_for_nothing() {
             right(code, &r, &json!({"status": status, "code": code}));
         }
     }
-    // Runs that begin do count. The one too many is there, so its answer is
-    // too; what comes after it has to wait.
-    for n in 3..6 {
+    assert!(h.state.anomaly.check("tenant-1/seat-p", h.now()).is_ok());
+    // That makes three: the run that began, and two that the cell refused.
+    // The one too many is there, so its answer is too; what comes after it
+    // has to wait.
+    for n in 3..5 {
         let id = format!("00000000-0000-4000-8000-00000000000{n}");
         let r = send(&c, "start", &with_id(&id)).await;
         right("begun", &r, &json!({"status": 200, "number": 1}));
-        if h.state.anomaly.check("tenant-1/seat-p", h.now()).is_err() {
-            break;
-        }
+        let blocked = h.state.anomaly.check("tenant-1/seat-p", h.now());
+        assert_eq!(blocked.is_err(), n == 4, "{n}");
     }
-    // Theirs, the first one, whose answer was lost, and three more.
-    assert_eq!(cell(&h).blocks(|s| s.runs.len()), 5);
+    assert_eq!(cell(&h).blocks(|s| s.runs.len()), 4);
     let r = send(&c, "where", &json!({"run_id": RUN})).await;
     assert_eq!(r.status, StatusCode::TOO_MANY_REQUESTS, "{}", r.body);
     assert!(r.headers.contains_key("retry-after"));
+}
+
+/// A run counts when its start goes to the cell, so also if the app doesn't
+/// wait for the answer. The same run counts once then too.
+#[tokio::test]
+async fn a_start_nobody_waits_for_counts() {
+    let h = Harness::with(Options {
+        anomaly: AnomalyConfig {
+            max_run_starts: 2,
+            ..AnomalyConfig::default()
+        },
+        ..on()
+    });
+    cell(&h).knows_blocks(3);
+    cell(&h).aim(cell_path("start"));
+    let c = h.client("tenant-1", "seat-p").await;
+    let blocked = || h.state.anomaly.check("tenant-1/seat-p", h.now()).is_err();
+    for (n, times) in [(1, 5), (2, 5), (3, 1)] {
+        assert!(!blocked(), "{n}");
+        let mut m = start();
+        m["run_id"] = json!(format!("00000000-0000-4000-8000-00000000000{n}"));
+        for _ in 0..times {
+            // As if the run weren't there yet: the same start once more.
+            cell(&h).blocks(|s| s.runs.clear());
+            let gate = cell(&h).hold_next_request();
+            tokio::select! {
+                r = send(&c, "start", &m) => panic!("answered: {}", r.body),
+                () = gate.held() => {}
+            }
+            gate.open();
+        }
+    }
+    assert!(blocked());
+    let r = send(&c, "where", &json!({"run_id": RUN})).await;
+    assert_eq!(r.status, StatusCode::TOO_MANY_REQUESTS, "{}", r.body);
+}
+
+/// What the gateway refuses before a start goes to a cell doesn't count.
+#[tokio::test]
+async fn a_start_that_goes_to_no_cell_does_not_count() {
+    let agent = ("user-agent", "tamma-desktop/0.1.86");
+    for (name, switched_on, pays, headers, status) in [
+        ("no subscription", true, false, vec![NEW_APP[0]], 403),
+        ("too old", true, true, vec![NEW_APP[0], agent], 426),
+        ("switched off", false, true, vec![NEW_APP[0]], 503),
+    ] {
+        let h = Harness::with(Options {
+            anomaly: AnomalyConfig {
+                max_run_starts: 1,
+                ..AnomalyConfig::default()
+            },
+            min_desktop_version_start: Some(PlainVersion::new(0, 1, 87)),
+            blocks_v1: switched_on,
+            ..Options::default()
+        });
+        cell(&h).knows_blocks(3);
+        let c = h.client("tenant-1", "seat-p").await;
+        let c = if pays { c } else { lapsed(&c) };
+        for n in 1..6 {
+            let mut m = start();
+            m["run_id"] = json!(format!("00000000-0000-4000-8000-00000000000{n}"));
+            let r = c.post_with_headers(&path("start"), m, &headers).await;
+            assert_eq!(r.status, status, "{name}: {}", r.body);
+        }
+        // One is allowed, and it is still there.
+        let count = |id| h.state.anomaly.record_run("tenant-1/seat-p", id, h.now());
+        assert!(count("a").is_ok(), "{name}");
+        assert!(count("b").is_err(), "{name}");
+    }
 }
 
 /// Two equal starts at once both see that the run isn't there yet. One run
@@ -2541,6 +2596,10 @@ async fn a_start_goes_to_no_cell_after_two_minutes() {
                 max_wait: Duration::from_secs(20),
                 ..ClosedPoolWaitConfig::default()
             },
+            anomaly: AnomalyConfig {
+                max_run_starts: 1,
+                ..AnomalyConfig::default()
+            },
             ..on()
         });
         cell(&h).knows_blocks(3);
@@ -2574,9 +2633,14 @@ async fn a_start_goes_to_no_cell_after_two_minutes() {
         } else {
             unclear("too late", &r);
             assert_eq!(starts, 0);
+            // Nor does it count.
+            let count = |id| h.state.anomaly.record_run("tenant-1/seat-p", id, h.now());
+            assert!(count("a").is_ok());
+            assert!(count("b").is_err());
             assert_eq!(cell(&h).blocks(|s| s.runs.len()), usize::from(there));
         }
         // Sent again, it goes through.
+        h.state.anomaly.forget("tenant-1/seat-p");
         let c = c.refreshed();
         let r = send(&c, "start", &m).await;
         right("again", &r, &json!({"status": 200, "number": 1}));
@@ -4625,6 +4689,172 @@ async fn the_list_of_open_runs_after_the_subscription_has_ended() {
     for status in [StatusCode::OK, StatusCode::TOO_MANY_REQUESTS] {
         let r = send(&lapsed(&c), "active", &good).await;
         assert_eq!(r.status, status, "{}", r.body);
+    }
+}
+
+/// A request for the open runs whose body never ends: the answer comes
+/// without it, or not at all.
+async fn without_body(c: &Client<'_>, headers: &[(&str, &str)]) -> StatusCode {
+    let active = path("active");
+    let mut req = Request::builder()
+        .method(Method::POST)
+        .uri(&active)
+        .header("authorization", format!("Bearer {}", c.bearer))
+        .header("content-type", "application/json")
+        .header(DPOP_HEADER, c.proof("POST", &active));
+    for (k, v) in headers {
+        req = req.header(*k, *v);
+    }
+    let never = stream::pending::<Result<Bytes, std::io::Error>>();
+    let req = req.body(Body::from_stream(never)).expect("request");
+    let answer = tokio::time::timeout(Duration::from_secs(3), c.h.send(req));
+    answer.await.expect("an answer without the body").status
+}
+
+/// So often each of these was counted.
+fn counted(h: &Harness) -> [u64; 4] {
+    let all = h.state.metrics.render(0, 0);
+    [
+        "entitlement_denied",
+        "auth_failures",
+        "rate_limited",
+        "anomaly_blocked",
+    ]
+    .map(|k| {
+        let name = format!("tamma_brain_{k}_total ");
+        let mut lines = all.lines().filter_map(|l| l.strip_prefix(&name));
+        lines.next().expect("counted").parse().expect("a number")
+    })
+}
+
+const TOO_OLD: (&str, &str) = ("user-agent", "tamma-desktop/0.1.86");
+
+/// Whether somebody without the subscription, or with an older app, asks for
+/// the new list is in the body. It is read only after the sign-in, the block,
+/// the limit on requests and the proof of the device.
+#[tokio::test]
+async fn the_body_for_the_open_runs_is_read_after_every_check_of_who_asks() {
+    for (pays, headers) in [
+        (false, vec![NEW_APP[0]]),
+        (true, vec![NEW_APP[0], TOO_OLD]),
+        (false, vec![NEW_APP[0], TOO_OLD]),
+    ] {
+        let h = Harness::with(Options {
+            min_desktop_version: Some(PlainVersion::new(0, 1, 87)),
+            rate: RateConfig {
+                // One is for the sign-up of the computer.
+                burst: 4,
+                per_second: 0.001,
+            },
+            ..on()
+        });
+        cell(&h).knows_blocks(3);
+        let c = h.client("tenant-1", "seat-p").await;
+        let c = if pays { c } else { lapsed(&c) };
+        let with = |bearer: &str, device_id: &str| Client {
+            h: &h,
+            bearer: bearer.into(),
+            device: c.device.clone(),
+            device_id: device_id.into(),
+        };
+        let signed_out = with("nobody", &c.device_id);
+        let status = without_body(&signed_out, &headers).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+        let unknown = with(&c.bearer, "dev-unknown");
+        let status = without_body(&unknown, &headers).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+        assert_eq!(counted(&h), [0, 2, 0, 0]);
+        // Each request takes one from the limit: two are left.
+        let good = shared("open-runs")["send"].clone();
+        for (body, status) in [
+            (good, StatusCode::OK),
+            // Of today's list alone: the version first, then the subscription.
+            (
+                json!({}),
+                match headers.len() {
+                    1 => StatusCode::FORBIDDEN,
+                    _ => StatusCode::UPGRADE_REQUIRED,
+                },
+            ),
+        ] {
+            let r = c.post_with_headers(&path("active"), body, &headers).await;
+            assert_eq!(r.status, status, "{}", r.body);
+        }
+        let unpaid = u64::from(headers.len() == 1);
+        assert_eq!(counted(&h), [unpaid, 2, 0, 0]);
+        let status = without_body(&c, &headers).await;
+        assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(counted(&h), [unpaid, 2, 1, 0]);
+        // And a blocked seat.
+        while h
+            .state
+            .anomaly
+            .record("tenant-1/seat-p", Signal::AuthFailure, h.now())
+            .is_ok()
+        {}
+        let status = without_body(&c, &headers).await;
+        assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(counted(&h), [unpaid, 2, 1, 1]);
+    }
+}
+
+/// For an app that doesn't name the form the order is the old one, and so is
+/// what counts: the version, the sign-in, the subscription, the block, the
+/// limit on requests, the device, and then the body.
+#[tokio::test]
+async fn the_order_of_refusals_of_an_app_of_today_stays() {
+    for blocks_v1 in [false, true] {
+        let h = Harness::with(Options {
+            min_desktop_version: Some(PlainVersion::new(0, 1, 87)),
+            rate: RateConfig {
+                burst: 3,
+                per_second: 0.001,
+            },
+            blocks_v1,
+            ..Options::default()
+        });
+        let c = h.client("tenant-1", "seat-p").await;
+        let gone = lapsed(&c);
+        let with = |bearer: &str, device_id: &str| Client {
+            h: &h,
+            bearer: bearer.into(),
+            device: c.device.clone(),
+            device_id: device_id.into(),
+        };
+        let nobody = with("nobody", &c.device_id);
+        let gone_unknown = with(&gone.bearer, "dev-unknown");
+        let unknown = with(&c.bearer, "dev-unknown");
+        let other = (CLIENT_CAPABILITIES_HEADER, "optional_max_turns");
+        for (who, headers, status, counts) in [
+            (&nobody, vec![TOO_OLD], 426, [0, 0, 0, 0]),
+            (&nobody, vec![other], 401, [0, 1, 0, 0]),
+            // More often than the limit: it isn't asked.
+            (&gone_unknown, vec![], 403, [1, 1, 0, 0]),
+            (&gone_unknown, vec![other], 403, [2, 1, 0, 0]),
+            (&gone, vec![], 403, [3, 1, 0, 0]),
+            (&gone, vec![TOO_OLD], 426, [3, 1, 0, 0]),
+            (&unknown, vec![], 401, [3, 2, 0, 0]),
+        ] {
+            let got = without_body(who, &headers).await;
+            assert_eq!(got.as_u16(), status, "{headers:?}");
+            assert_eq!(counted(&h), counts, "{headers:?}");
+        }
+        // One was left, and a wrong body takes it.
+        let r = c.post(&path("active"), json!({"x": 1})).await;
+        assert_eq!(r.status, StatusCode::BAD_REQUEST, "{}", r.body);
+        assert_eq!(without_body(&unknown, &[]).await.as_u16(), 429);
+        assert_eq!(counted(&h), [3, 2, 1, 0]);
+        while h
+            .state
+            .anomaly
+            .record("tenant-1/seat-p", Signal::AuthFailure, h.now())
+            .is_ok()
+        {}
+        assert_eq!(without_body(&c, &[]).await.as_u16(), 429);
+        assert_eq!(counted(&h), [3, 2, 1, 1]);
+        assert_eq!(without_body(&gone, &[]).await.as_u16(), 403);
+        assert_eq!(counted(&h), [4, 2, 1, 1]);
+        assert_eq!(cell(&h).hits_on(PATH_ACTIVE).len(), 0);
     }
 }
 

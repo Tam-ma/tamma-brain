@@ -17,10 +17,15 @@ use serde_json::{json, Value};
 use tamma_brain_protocol::{CLIENT_CAPABILITIES_HEADER, DPOP_HEADER};
 use tamma_brain_server::{
     backend::MAX_CELL_ANSWER_BYTES,
-    state::{RUN_PLACES, RUN_PLACES_PER_SEAT, RUN_PLACE_WAIT},
+    outgoing::ANSWER_TIME,
+    state::{
+        RUN_PLACES, RUN_PLACES_PAID, RUN_PLACES_PER_SEAT, RUN_PLACES_PER_UNPAID_SEAT,
+        RUN_PLACES_UNPAID, RUN_PLACE_WAIT,
+    },
 };
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
+    net::TcpStream,
     sync::oneshot,
     task::JoinHandle,
 };
@@ -103,10 +108,19 @@ async fn taken(h: &Harness, n: usize) {
 
 /// So many messages more at work, of as few seats as can have them.
 async fn fill(h: &Harness, n: usize) -> Vec<Held> {
+    fill_with(h, n, true).await
+}
+
+async fn fill_with(h: &Harness, n: usize, paid: bool) -> Vec<Held> {
     let (mut all, before) = (Vec::new(), h.state.run_places.taken());
     while all.len() < n {
-        let c = h.client("tenant-3", &format!("seat-{}", all.len())).await;
-        for _ in 0..RUN_PLACES_PER_SEAT.min(n - all.len()) {
+        let name = format!("seat-{paid}-{}", all.len());
+        let c = h.client("tenant-3", &name).await;
+        let (c, most) = match paid {
+            true => (c, RUN_PLACES_PER_SEAT),
+            false => (lapsed(&c), RUN_PLACES_PER_UNPAID_SEAT),
+        };
+        for _ in 0..most.min(n - all.len()) {
             all.push(hold(&c));
         }
     }
@@ -128,14 +142,14 @@ fn no_place(name: &str, r: &Resp) {
 
 #[tokio::test]
 async fn one_more_than_there_are_places_waits_for_one() {
-    assert_eq!((RUN_PLACES, RUN_PLACES_PER_SEAT), (40, 8));
+    assert_eq!((RUN_PLACES_PAID, RUN_PLACES_PER_SEAT), (30, 8));
     let h = harness();
     let c = h.client("tenant-1", "seat-p").await;
     let cell = &h.pools.as_ref().expect("cells").desktop;
     let list = json!({"pack_version": "tamma-elsa@1.0.0", "workflows": [],
                       "withdrawn_versions": [], "blocks_v1_workflows": []});
     cell.catalog_reply(Some((200, list)));
-    let mut all = fill(&h, RUN_PLACES).await;
+    let mut all = fill(&h, RUN_PLACES_PAID).await;
 
     // One ends, and who waits goes on.
     let one = all.pop().expect("a message");
@@ -149,7 +163,7 @@ async fn one_more_than_there_are_places_waits_for_one() {
     // None ends: each message is told to come again. Every other call is
     // answered meanwhile, also the one about open runs.
     all.push(hold(&c));
-    taken(&h, RUN_PLACES).await;
+    taken(&h, RUN_PLACES_PAID).await;
     let asked = cell.hit_count();
     let begun = Instant::now();
     let sent = join_all(MESSAGES.map(|m| {
@@ -187,6 +201,75 @@ async fn one_more_than_there_are_places_waits_for_one() {
     taken(&h, 0).await;
 }
 
+/// The places are of two kinds, with the subscription and without. When all
+/// of one kind are taken, the other notices nothing.
+#[tokio::test]
+async fn neither_kind_takes_a_place_of_the_other() {
+    assert_eq!(
+        (RUN_PLACES, RUN_PLACES_PAID, RUN_PLACES_UNPAID),
+        (40, 30, 10)
+    );
+    let h = harness();
+    let c = h.client("tenant-1", "seat-p").await;
+    let q = h.client("tenant-1", "seat-q").await;
+    let gone = lapsed(&q);
+    for paid in [true, false] {
+        let (n, full, free) = match paid {
+            true => (RUN_PLACES_PAID, &c, &gone),
+            false => (RUN_PLACES_UNPAID, &gone, &c),
+        };
+        let mut all = fill_with(&h, n, paid).await;
+        let begun = Instant::now();
+        for _ in 0..RUN_PLACES {
+            assert_eq!(look(free).await.status, StatusCode::NOT_FOUND, "{paid}");
+        }
+        assert!(begun.elapsed() < RUN_PLACE_WAIT, "{paid}: at once");
+        for (m, r) in join_all(
+            MESSAGES.map(|m| async move { (m, full.post(&format!("/v1/runs/{m}"), run()).await) }),
+        )
+        .await
+        {
+            no_place(m, &r);
+        }
+        all.pop().expect("a message").finish().await;
+        assert_eq!(look(full).await.status, StatusCode::NOT_FOUND, "{paid}");
+        for one in all {
+            one.finish().await;
+        }
+        taken(&h, 0).await;
+    }
+    // All of them at once.
+    let h = harness();
+    let mut all = fill_with(&h, RUN_PLACES_UNPAID, false).await;
+    all.extend(fill(&h, RUN_PLACES_PAID).await);
+    taken(&h, RUN_PLACES).await;
+}
+
+/// Without the subscription a seat has fewer, and both kinds together are no
+/// more than with it: a subscription can begin or end meanwhile.
+#[tokio::test]
+async fn a_seat_without_the_subscription_has_fewer_places() {
+    assert_eq!(RUN_PLACES_PER_UNPAID_SEAT, 4);
+    let h = harness();
+    let c = h.client("tenant-1", "seat-p").await;
+    let gone = lapsed(&c);
+    let own: Vec<_> = (0..RUN_PLACES_PER_UNPAID_SEAT)
+        .map(|_| hold(&gone))
+        .collect();
+    taken(&h, RUN_PLACES_PER_UNPAID_SEAT).await;
+    no_place("the fifth", &look(&gone).await);
+    let other = lapsed(&h.client("tenant-2", "seat-p").await);
+    assert_eq!(look(&other).await.status, StatusCode::NOT_FOUND);
+    for one in own {
+        one.finish().await;
+    }
+    let mut own: Vec<_> = (0..RUN_PLACES_PER_SEAT - 1).map(|_| hold(&c)).collect();
+    taken(&h, RUN_PLACES_PER_SEAT - 1).await;
+    no_place("both kinds", &look(&gone).await);
+    own.pop().expect("a message").finish().await;
+    assert_eq!(look(&gone).await.status, StatusCode::NOT_FOUND);
+}
+
 /// It counts per person, on whichever computer, and what waits for a place of
 /// its own seat takes none from the others.
 #[tokio::test]
@@ -203,7 +286,7 @@ async fn one_seat_never_has_every_place() {
     let begun = Instant::now();
     assert_eq!(look(&other).await.status, StatusCode::NOT_FOUND);
     assert!(begun.elapsed() < RUN_PLACE_WAIT);
-    let rest = fill(&h, RUN_PLACES - RUN_PLACES_PER_SEAT).await;
+    let rest = fill(&h, RUN_PLACES_PAID - RUN_PLACES_PER_SEAT).await;
     for one in rest.into_iter().chain(waiting) {
         one.leave().await;
     }
@@ -253,6 +336,15 @@ async fn every_place_is_given_back() {
             assert_eq!(h.state.run_places.taken(), 0, "{round}, {status}");
         }
     }
+    // The same without the subscription.
+    let gone = lapsed(&c);
+    for round in 0..RUN_PLACES {
+        for (m, status) in [("where", 200), ("start", 400), ("copy", 400)] {
+            let r = gone.post(&format!("/v1/runs/{m}"), mine.clone()).await;
+            assert_eq!(r.status, status, "{round}, {m}: {}", r.body);
+            assert_eq!(h.state.run_places.taken(), 0, "{round}, {m}");
+        }
+    }
     let r = c.post("/v1/runs/end", mine.clone()).await;
     assert_eq!(r.status, StatusCode::OK, "{}", r.body);
     assert_eq!(h.state.run_places.taken(), 0);
@@ -297,57 +389,140 @@ async fn every_place_is_given_back() {
     assert_eq!(r.status, StatusCode::OK, "{}", r.body);
 }
 
-/// An answer keeps its place until the connection has let go of it: read to
-/// its end, or cut off.
+/// The gateway on a real connection, which keeps little by itself.
+fn serve(h: &Harness) -> (std::net::SocketAddr, JoinHandle<std::io::Result<()>>) {
+    let socket = tokio::net::TcpSocket::new_v4().expect("socket");
+    socket.set_send_buffer_size(32 * 1024).expect("small");
+    socket.bind(([127, 0, 0, 1], 0).into()).expect("port");
+    let listener = socket.listen(16).expect("listener");
+    let at = listener.local_addr().expect("address");
+    let router = h.router.clone();
+    let server = tokio::spawn(async move { axum::serve(listener, router).await });
+    (at, server)
+}
+
+/// Asks where the run is, and reads the beginning of the answer.
+async fn begun(c: &Client<'_>, at: std::net::SocketAddr, mine: &str, takes: &str) -> TcpStream {
+    let socket = tokio::net::TcpSocket::new_v4().expect("socket");
+    socket.set_recv_buffer_size(32 * 1024).expect("small");
+    let mut app = socket.connect(at).await.expect("connected");
+    let head = format!(
+        "POST /v1/runs/where HTTP/1.1\r\nhost: gateway\r\nauthorization: Bearer {}\r\n\
+         content-type: application/json\r\n{DPOP_HEADER}: {}\r\nconnection: close\r\n\
+         accept-encoding: {takes}\r\ncontent-length: {}\r\n\r\n{mine}",
+        c.bearer,
+        c.proof("POST", "/v1/runs/where"),
+        mine.len()
+    );
+    app.write_all(head.as_bytes()).await.expect("sent");
+    let mut first = [0; 12];
+    app.read_exact(&mut first).await.expect("an answer");
+    assert_eq!(&first, b"HTTP/1.1 200");
+    app
+}
+
+/// The rest of an answer, as far as it comes: its head and what follows.
+async fn rest_of(mut app: TcpStream) -> (String, Vec<u8>) {
+    let mut rest = Vec::new();
+    let mut part = vec![0; 64 * 1024];
+    // A connection that breaks off can end with an error.
+    while let Ok(n @ 1..) = app.read(&mut part).await {
+        rest.extend_from_slice(&part[..n]);
+    }
+    let end = rest.windows(4).position(|w| w == b"\r\n\r\n");
+    let body = rest.split_off(end.expect("a head") + 4);
+    (String::from_utf8_lossy(&rest).to_lowercase(), body)
+}
+
+/// An answer keeps its place while it is on its way, but not for ever: read
+/// to its end, cut off by the app, or not read in time. Then it breaks off
+/// and is no whole answer, compressed or not.
 #[tokio::test]
-async fn an_answer_on_its_way_keeps_its_place() {
+async fn an_answer_on_its_way_keeps_its_place_for_a_time() {
+    assert_eq!(ANSWER_TIME, Duration::from_secs(30));
     let h = harness();
     let c = h.client("tenant-1", "seat-p").await;
     let begins = common::blocks::shared("messages")["start"]["send"].clone();
     let r = c.post("/v1/runs/start", begins.clone()).await;
     let mine = json!({"run_id": begins["run_id"]}).to_string();
-    // Far more than the two ends of a connection keep by themselves.
-    let mut big = r.body.to_string();
+    // Far more than the two ends of a connection keep by themselves, also
+    // compressed.
+    let mut big = r.body.clone();
+    let mut state = 1_u64;
+    let text = |_| {
+        state = state
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1);
+        char::from(b'0' + (state >> 40) as u8 % 64)
+    };
+    let text: String = (0..900_000).map(text).collect();
+    big["texts"]["long"] = json!(text.replace('\\', "z"));
+    let mut big = big.to_string();
     big += &" ".repeat(MAX_CELL_ANSWER_BYTES - big.len());
     let cell = &h.pools.as_ref().expect("cells").desktop;
-
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
-        .await
-        .expect("port");
-    let at = listener.local_addr().expect("address");
-    let router = h.router.clone();
-    let server = tokio::spawn(async move { axum::serve(listener, router).await });
-    for read in [true, false] {
+    let (at, server) = serve(&h);
+    let almost = ANSWER_TIME - Duration::from_secs(5);
+    let later = |by| async move {
+        tokio::time::pause();
+        tokio::time::advance(by).await;
+        tokio::time::resume();
+    };
+    for takes in ["identity", "gzip"] {
+        // Read, also late; gone; and never read.
+        for (read, wait) in [(true, None), (true, Some(almost)), (false, None)] {
+            cell.fail_next_with_text(200, big.clone());
+            let app = begun(&c, at, &mine, takes).await;
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            if let Some(wait) = wait {
+                later(wait).await;
+            }
+            taken(&h, 1).await;
+            if read {
+                let (head, body) = rest_of(app).await;
+                assert!(
+                    head.contains("content-type: application/json\r\n"),
+                    "{head}"
+                );
+                if takes == "gzip" {
+                    assert!(head.contains("content-encoding: gzip\r\n"), "{head}");
+                    assert!(body.ends_with(b"\r\n0\r\n\r\n"));
+                    assert!(body.len() > 500_000, "{}", body.len());
+                } else {
+                    let size = format!("content-length: {}\r\n", big.len());
+                    assert!(head.contains(&size), "{head}");
+                    assert!(body == big.as_bytes());
+                }
+            } else {
+                drop(app);
+            }
+            taken(&h, 0).await;
+        }
         cell.fail_next_with_text(200, big.clone());
-        let mut app = tokio::net::TcpStream::connect(at).await.expect("connected");
-        let head = format!(
-            "POST /v1/runs/where HTTP/1.1\r\nhost: gateway\r\nauthorization: Bearer {}\r\n\
-             content-type: application/json\r\n{DPOP_HEADER}: {}\r\nconnection: close\r\n\
-             content-length: {}\r\n\r\n{mine}",
-            c.bearer,
-            c.proof("POST", "/v1/runs/where"),
-            mine.len()
-        );
-        app.write_all(head.as_bytes()).await.expect("sent");
-        let mut first = [0; 12];
-        app.read_exact(&mut first).await.expect("an answer");
-        assert_eq!(&first, b"HTTP/1.1 200");
+        let app = begun(&c, at, &mine, takes).await;
         tokio::time::sleep(Duration::from_millis(300)).await;
-        assert_eq!(h.state.run_places.taken(), 1, "still on its way");
-        if read {
-            let mut rest = Vec::new();
-            app.read_to_end(&mut rest).await.expect("the rest");
-            assert!(rest.ends_with(&big.as_bytes()[big.len() - 100..]));
-            let head = String::from_utf8_lossy(&rest[..400]).to_lowercase();
-            assert!(
-                head.contains("content-type: application/json\r\n"),
-                "{head}"
-            );
+        later(almost).await;
+        taken(&h, 1).await;
+        later(ANSWER_TIME - almost).await;
+        taken(&h, 0).await;
+        // The app reads only now, and sees that it isn't all.
+        let (head, body) = rest_of(app).await;
+        if takes == "gzip" {
+            assert!(head.contains("transfer-encoding: chunked\r\n"), "{head}");
+            assert!(!body.ends_with(b"\r\n0\r\n\r\n"));
+            assert!(body.len() < 500_000, "{}", body.len());
+        } else {
             let size = format!("content-length: {}\r\n", big.len());
             assert!(head.contains(&size), "{head}");
+            assert!(body.len() < big.len() / 2, "{}", body.len());
+            assert!(big.as_bytes().starts_with(&body));
         }
-        drop(app);
-        taken(&h, 0).await;
+        // Asked again, it is there.
+        assert_eq!(look_at(&c, &mine).await, StatusCode::OK);
     }
     server.abort();
+}
+
+async fn look_at(c: &Client<'_>, mine: &str) -> StatusCode {
+    let mine = serde_json::from_str(mine).expect("a message");
+    c.post("/v1/runs/where", mine).await.status
 }

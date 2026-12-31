@@ -15,6 +15,7 @@ pub mod error;
 pub mod extract;
 pub mod github;
 pub mod metrics;
+pub mod outgoing;
 pub mod replay;
 pub mod routes;
 pub mod state;

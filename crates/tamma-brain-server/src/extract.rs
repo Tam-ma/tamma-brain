@@ -27,7 +27,7 @@ use tamma_brain_core::{
     util::{ct_eq, sha256},
     CoreError,
 };
-use tamma_brain_protocol::{refuse_duplicate_keys, CellPool, ErrorCode, DPOP_HEADER};
+use tamma_brain_protocol::{refuse_duplicate_keys, ErrorCode, DPOP_HEADER};
 
 use crate::{error::ApiError, state::AppState};
 
@@ -196,24 +196,8 @@ impl FromRequestParts<AppState> for WaitAuthed {
 }
 
 impl WaitAuthed {
-    fn run(st: &AppState, parts: &Parts) -> Result<Self, ApiError> {
+    pub(crate) fn run(st: &AppState, parts: &Parts) -> Result<Self, ApiError> {
         Self::with(st, parts, &SeatGate::run(st, parts)?)
-    }
-
-    /// For a Desktop seat that is signed in: whether it has the entitlement.
-    /// It proves nothing else and counts nothing.
-    pub(crate) fn desktop_paid(st: &AppState, parts: &Parts) -> Option<bool> {
-        bearer_from_header(header_str(parts, AUTHORIZATION.as_str()))
-            .and_then(|bearer| st.auth.verify_seat(bearer, st.now()))
-            .ok()
-            .filter(|c| c.surface == CellPool::Desktop)
-            .map(|c| c.has_tamma_ai())
-    }
-
-    /// `paid_only`: as every [`WaitAuthed`]. Without it a seat passes that
-    /// has no entitlement.
-    pub(crate) fn check(st: &AppState, parts: &Parts, paid_only: bool) -> Result<Self, ApiError> {
-        Self::with(st, parts, &SeatGate::check(st, parts, paid_only)?)
     }
 
     fn with(st: &AppState, parts: &Parts, gate: &SeatGate) -> Result<Self, ApiError> {
@@ -256,6 +240,12 @@ impl FromRequestParts<AppState> for RunAuthed {
     type Rejection = ApiError;
 
     async fn from_request_parts(parts: &mut Parts, st: &AppState) -> Result<Self, Self::Rejection> {
+        Self::check(st, parts)
+    }
+}
+
+impl RunAuthed {
+    pub(crate) fn check(st: &AppState, parts: &Parts) -> Result<Self, ApiError> {
         let gate = SeatGate::check(st, parts, false)?;
         Ok(Self {
             auth: WaitAuthed::with(st, parts, &gate)?,

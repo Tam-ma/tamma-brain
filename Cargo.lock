@@ -2331,6 +2331,7 @@ dependencies = [
  "futures-util",
  "hex",
  "hmac",
+ "http-body",
  "http-body-util",
  "peak_alloc",
  "rand 0.8.8",

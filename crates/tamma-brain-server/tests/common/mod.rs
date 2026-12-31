@@ -14,11 +14,12 @@ use std::{
 };
 
 use axum::{
-    body::{to_bytes, Body},
+    body::Body,
     http::{HeaderMap, Method, Request, StatusCode},
     Router,
 };
 use ed25519_dalek::SigningKey;
+use http_body_util::BodyExt;
 use rand::rngs::OsRng;
 use serde_json::{json, Value};
 use tamma_brain_core::{
@@ -377,10 +378,14 @@ impl Harness {
         } else {
             assert!(lists.is_empty(), "{path}: HTTP {status}: {lists:?}");
         }
-        let raw = to_bytes(resp.into_body(), 64 * 1024 * 1024)
-            .await
-            .expect("body")
-            .to_vec();
+        // As a connection does it: a part is let go of before the next one.
+        // An answer about a run waits for that.
+        let (mut answer, mut raw) = (resp.into_body(), Vec::new());
+        while let Some(part) = answer.frame().await {
+            if let Some(part) = part.expect("body").data_ref() {
+                raw.extend_from_slice(part);
+            }
+        }
         let body = serde_json::from_slice(&raw).unwrap_or(Value::Null);
         Resp {
             status,
@@ -863,6 +868,20 @@ fn current_client(b: axum::http::request::Builder, path: &str) -> axum::http::re
         b.header(CLIENT_CAPABILITIES_HEADER, CAPABILITY_OPTIONAL_MAX_TURNS)
     } else {
         b
+    }
+}
+
+/// The same person after the subscription has ended.
+pub fn lapsed<'a>(c: &Client<'a>) -> Client<'a> {
+    let claims = c.h.state.auth.seats.verify(&c.bearer, c.h.now());
+    let claims = claims.expect("own bearer");
+    Client {
+        h: c.h,
+        bearer: c
+            .h
+            .bearer_for(&claims.tid, &claims.sub, SeatTier::Free, false),
+        device: c.device.clone(),
+        device_id: c.device_id.clone(),
     }
 }
 

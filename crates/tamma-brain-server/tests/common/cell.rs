@@ -38,13 +38,14 @@ use std::{
 
 use axum::http::StatusCode;
 use axum::{
-    body::{to_bytes, Body},
-    extract::{DefaultBodyLimit, Request, State},
+    body::{to_bytes, Body, Bytes},
+    extract::{rejection::JsonRejection, DefaultBodyLimit, FromRequest, Request, State},
     middleware::{self, Next},
     response::{IntoResponse, Response},
     routing::post,
     Extension, Json, Router,
 };
+use serde::de::DeserializeOwned;
 use serde_json::{json, Value};
 use tamma_brain_core::cells::{CellDirectory, CellServiceKey, SignedRequest};
 use tamma_brain_protocol::{
@@ -1143,15 +1144,41 @@ async fn start(
     .into_response()
 }
 
+/// A request as it was sent, with fields the protocol's own type doesn't have,
+/// beside what that type reads of it. A handler can note the first even if the
+/// second fails.
+struct AsSent<T> {
+    raw: Value,
+    req: Result<Json<T>, JsonRejection>,
+}
+
+impl<S: Send + Sync, T: DeserializeOwned> FromRequest<S> for AsSent<T> {
+    type Rejection = Response;
+
+    async fn from_request(req: Request, state: &S) -> Result<Self, Response> {
+        let (parts, body) = req.into_parts();
+        let whole = Request::from_parts(parts.clone(), body);
+        let body = Bytes::from_request(whole, state)
+            .await
+            .map_err(IntoResponse::into_response)?;
+        let again = || Request::from_parts(parts.clone(), Body::from(body.clone()));
+        let Json(raw) = Json::from_request(again(), state)
+            .await
+            .map_err(IntoResponse::into_response)?;
+        let req = Json::from_request(again(), state).await;
+        Ok(Self { raw, req })
+    }
+}
+
 async fn workflow_catalog(
     State(inner): State<Arc<Inner>>,
     Extension(VerifiedTenant(tenant)): Extension<VerifiedTenant>,
-    Json(raw): Json<Value>,
+    AsSent { raw, req }: AsSent<InternalCellCatalogRequest>,
 ) -> Response {
     if let Some(fail) = record(&inner, PATH_WORKFLOW_CATALOG, &tenant, &raw) {
         return fail;
     }
-    let Ok(req) = serde_json::from_value::<InternalCellCatalogRequest>(raw.clone()) else {
+    let Ok(Json(req)) = req else {
         return StatusCode::UNPROCESSABLE_ENTITY.into_response();
     };
     if req.caller.tenant_id != tenant || req.caller.pool != inner.pool {
@@ -2415,12 +2442,12 @@ async fn get_events(
 async fn active(
     State(inner): State<Arc<Inner>>,
     Extension(VerifiedTenant(tenant)): Extension<VerifiedTenant>,
-    Json(raw): Json<Value>,
+    AsSent { raw, req }: AsSent<InternalCellActiveRequest>,
 ) -> Response {
     if let Some(fail) = record(&inner, PATH_ACTIVE, &tenant, &raw) {
         return fail;
     }
-    let Ok(req) = serde_json::from_value::<InternalCellActiveRequest>(raw.clone()) else {
+    let Ok(Json(req)) = req else {
         return StatusCode::UNPROCESSABLE_ENTITY.into_response();
     };
     if req.caller.tenant_id != tenant || req.caller.pool != inner.pool {
