@@ -105,8 +105,10 @@ impl InTime {
         let shared = Arc::new(Shared::default());
         shared.rest().body = Some(body);
         let ends = shared.clone();
+        // From now on, not from when the task first gets its turn.
+        let time = tokio::time::sleep(ANSWER_TIME);
         let timer = tokio::spawn(async move {
-            tokio::time::sleep(ANSWER_TIME).await;
+            time.await;
             ends.end();
         });
         Self {
