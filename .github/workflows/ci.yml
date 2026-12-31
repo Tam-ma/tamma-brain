@@ -270,6 +270,9 @@ jobs:
       - uses: actions/checkout@v4
       - name: Move script & wiring (stub + structural)
         run: scripts/test-upgrade-cell-pool.sh ${{ matrix.part }}
+      - name: The guide's steps for a move that GitHub can't finish (stand-ins)
+        if: matrix.part == 'moves'
+        run: scripts/test-pool-move-by-hand.sh
       - name: Rehearsal flow-store & run-seeding self-test
         if: matrix.part == 'moves'
         run: python3 -B tests/cell-upgrade/seed.py self-test .
@@ -530,8 +533,9 @@ jobs:
         # stores: the first deploy with this compose file, on the engine that is live, also there and back.
         # studio: a real Studio through moves that go back; again: a pool without running cells;
         # silent: a cell that runs and doesn't answer.
-        # These four check their own cases and have no section or refusal in the summary below.
-        part: [part1, part2, part3, stores, studio, again, silent]
+        # by_hand: the steps of the guide for a move that GitHub can't finish.
+        # These five check their own cases and have no section or refusal in the summary below.
+        part: [part1, part2, part3, stores, studio, again, silent, by_hand]
     env:
       # Single place to pin the release/engine-29 commit for the rehearsal.
       ELSA_NEXT_REF: "a9aad36f6abba0a01efd943c667fa50d15798d24"
