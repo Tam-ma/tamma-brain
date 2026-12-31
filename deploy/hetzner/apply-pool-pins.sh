@@ -205,8 +205,9 @@ import json, sys
 c = json.load(sys.stdin)
 vol, = [c["volumes"][v["source"]]["name"] for v in c["services"][sys.argv[1]]["volumes"] if v["type"] == "volume" and v["target"] == "/var/lib/postgresql/data"]
 print(vol)' "$db" <<<"$1" 2>/dev/null)" || refuse_volume "the compose file could not be read, or does not name one volume for the data of ${db}"
-  [ -n "$vol" ] && [ "$(run_bounded "$PIN_CMD_TIMEOUT" docker volume inspect --format '{{.Name}}' "$vol" </dev/null 2>/dev/null)" = "$vol" ] \
-    || refuse_volume "the volume with the data of ${db} (${vol}) is not there, or that could not be read"
+  if [ -z "$vol" ] || [ "$(run_bounded "$PIN_CMD_TIMEOUT" docker volume inspect --format '{{.Name}}' "$vol" </dev/null 2>/dev/null)" != "$vol" ]; then
+    refuse_volume "the volume with the data of ${db} (${vol}) is not there, or that could not be read"
+  fi
   cids="$(run_bounded "$PIN_CMD_TIMEOUT" docker ps -aq --no-trunc --filter "$PROJECT_LABEL" --filter "label=com.docker.compose.service=${db}" --filter "label=com.docker.compose.oneoff=False" </dev/null)" \
     || refuse_volume "the containers of ${db} could not be read"
   for cid in $cids; do

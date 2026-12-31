@@ -465,7 +465,7 @@ if grep -q 'PULL_SVCS+=("${entry%%=\*}")' "$wf"; then fail "deploy-hetzner.yml p
 apply_block="$(awk '/^          CELLS="\$\(SAVED_ELSA_TAG_DESKTOP=/{on=1} on{print substr($0, 11)} on && /\.env\.incoming" \/opt\/tamma-brain\/deploy\/\.env$/{exit}' "$wf" | sed "s#/opt/tamma-brain/deploy#$stub/pins/deploy#g")"
 mkdir -p "$stub/pins/deploy" "$stub/pins/stage"; echo OLD > "$stub/pins/deploy/.env"; echo NEW > "$stub/pins/stage/.env.incoming"
 printf 'exit 3\n' > "$stub/pins/stage/apply-pool-pins.sh"; echo NEW > "$stub/pins/stage/docker-compose.cells.yml"
-rc=0; STAGE_DIR="$stub/pins/stage" STATE_DIR="$stub/pins/state" CELLS=x SAVED_ELSA_TAG_DESKTOP="" SAVED_ELSA_TAG_SAAS="" bash -euo pipefail -c "$apply_block" >/dev/null 2>&1 || rc=$?
+rc=0; STAGE_DIR="$stub/pins/stage" STATE_DIR="$stub/pins/state" CELLS=x SAVED_ELSA_TAG_DESKTOP="" SAVED_ELSA_TAG_SAAS="" bash -euo pipefail -c "cd \"\$STAGE_DIR/../deploy\"; $apply_block" >/dev/null 2>&1 || rc=$?
 if [ "$rc" -ne 3 ] || [ "$(cat "$stub/pins/deploy/.env")" != "OLD" ]; then fail "a refused deploy replaced .env or went on (rc=$rc)"; fi
 [ "$(ls -A "$stub/pins/deploy")" = ".env" ] || fail "a refused deploy installed files: $(ls -A "$stub/pins/deploy")"
 # The workflow finds the project's name once, for apply-pool-pins.sh and what follows. Without it nothing is changed.
@@ -495,7 +495,7 @@ while IFS='|' read -r want cells vols conts mounts conf; do
   rm -rf "$stub/pins/deploy" "$stub/pins/stage"; mkdir -p "$stub/pins/deploy" "$stub/pins/stage"
   echo OLD > "$stub/pins/deploy/.env"; cp "$stub/pins/new.env" "$stub/pins/stage/.env.incoming"; cp "$pins" "$stub/pins/stage/"; echo NEW > "$stub/pins/stage/docker-compose.cells.yml"
   rc=0; out="$(env ${conf:+"PINS_CONFIG=$conf"} STAGE_DIR="$stub/pins/stage" STATE_DIR="$stub/pins/state" CELLS="desktop-cell-1=desktop desktop-cell-2=desktop saas-cell-1=saas saas-cell-2=saas " \
-    SAVED_ELSA_TAG_DESKTOP="" SAVED_ELSA_TAG_SAAS="" PINS_CELLS="$conts" PINS_IMAGES="$local_imgs" PINS_VOLUMES="$vols" PINS_MOUNTS="$mounts" PATH="$stub/pins/bin:$PATH" bash -euo pipefail -c "$apply_block" 2>&1)" || rc=$?
+    SAVED_ELSA_TAG_DESKTOP="" SAVED_ELSA_TAG_SAAS="" PINS_CELLS="$conts" PINS_IMAGES="$local_imgs" PINS_VOLUMES="$vols" PINS_MOUNTS="$mounts" PATH="$stub/pins/bin:$PATH" bash -euo pipefail -c "cd \"\$STAGE_DIR/../deploy\"; $apply_block" 2>&1)" || rc=$?
   what="the deploy's volume check (cells: $cells, volumes: $vols, mounts: $mounts${conf:+, config: $conf})"
   [ "$rc" -eq "$want" ] || fail "$what: rc=$rc, want $want ($out)"
   if [ "$want" = 0 ]; then grep -q ELSA "$stub/pins/deploy/.env" || fail "$what: nothing was installed ($out)"
