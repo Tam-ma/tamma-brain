@@ -28,12 +28,43 @@ replay seat erasures made after the backup (step 5 of "Restoring production").
 
   The runner then copies the encrypted files and checks each one's size and
   SHA-256 against the server's. It uploads them to R2 and reads each one back
-  to compare. Last, it uploads `manifest.json`. Any mismatch, a missing store, a
-  file that is too small, or a server clock more than 10 minutes off the runner's
-  fails the run.
+  to compare. Last, it uploads `manifest.json`. Any mismatch, a missing store, or a
+  file that is too small fails the run. So does a start time from the server that,
+  once the dumps are done, is more than 10 minutes ahead of the runner's clock or
+  more than 60 minutes behind it.
 - **Where:** R2 bucket `tamma-backups` on the Tamma Cloudflare account, EU
-  jurisdiction, at `brain/<YYYY-MM-DD>/<object>`. A bucket lifecycle rule deletes
+  jurisdiction, at `brain/<name>/<object>`. A bucket lifecycle rule deletes
   objects after **30 days**.
+- **Names:** each successful run ends with the name of its set, in the log and in the summary.
+  Both forms start with the UTC time the dumps started.
+  - `<YYYY-MM-DD>-nightly`: the nightly run.
+  - `<YYYY-MM-DDTHHMMZ>-<run id>-<attempt>`, for example `2026-12-29T0230Z-52435394053-1`:
+    every other run (by hand, after a merge that changes the workflow, or a re-run of a
+    nightly run). No two runs share such a name.
+  - `<YYYY-MM-DD>`: a set from before these names.
+
+  Before the upload, a run asks Cloudflare for the list of its name and goes on only
+  if that is clearly empty. It asks up to three times when there is no answer. If it
+  fails there, start a new one by hand; if access was refused (HTTP 401 or 403 in the
+  log), repair that first.
+
+- **The change to these names.** A run from before it writes to the plain date of the day
+  it runs. So merge it between 00:00 and 02:00 UTC, as early as possible, not before
+  31 December 2026, with no backup running or waiting. Check right before that no backup
+  has run since midnight, so that no set with that day's plain date exists. If one has,
+  wait for the next night. Then every plain-date set is from an earlier day, and no older
+  run can reach it. Nobody starts or repeats a backup from the check until the merge's own
+  backup is done. Check again right after the merge: only that one may show. The pull
+  request has the command. It reads the runs, not the bucket.
+
+  **Never repeat a run from before the merge.** Start a new one. If the backup after the
+  merge fails, delete and rename nothing.
+- **`.github/workflows/backup-watch.yml`** opens an issue when the nightly backup failed,
+  when none has succeeded 4 hours after it was due, or when it can't read the result. One that is still running then is
+  late, not missing, if the night before was good. Only the nightly run itself counts: a
+  backup by hand, after a merge or by a re-run is looked at by whoever starts it. A night
+  that was missed while the watch did not run either, and was followed by a good one, is
+  not reported.
 - **Keys:** a backup opens with either of two age private keys:
   - the nightly key, GitHub secret `BACKUP_AGE_PRIVATE_KEY` (tamma-brain,
     environment `production`), which the restore test uses;
@@ -46,9 +77,11 @@ replay seat erasures made after the backup (step 5 of "Restoring production").
   private key on the server. The nightly run checks that each file has as many keys
   as there should be.
 - **`.github/workflows/backup-restore-test.yml`** runs weekly (Sunday 04:00 UTC),
-  and can also be run by hand with an optional `date`. It downloads the newest
-  backup, decrypts it, and restores it into throwaway Postgres and Redis
-  containers on the runner, with no network route out. It then checks that:
+  and can also be run by hand with the name of any set as `date`. Without one it
+  takes the newest nightly set of the last 4 days, or the newest plain date if there
+  is none. It never takes a set without a manifest, and it fails if a manifest can't
+  be read, isn't whole or has a field twice. It downloads the set, decrypts it, and restores it into throwaway Postgres
+  and Redis containers on the runner, with no network route out. It then checks that:
   - the Elsa tables exist;
   - Redis loaded the RDB;
   - an erased seat stays erased: it seeds two synthetic seats into the restored
@@ -72,6 +105,9 @@ replay seat erasures made after the backup (step 5 of "Restoring production").
   If a dump grows near that, switch to multipart uploads (`rclone` or the S3 API).
 
 ## Backups of a cell move
+
+Before a move, wait until a backup run is green and its named set is shown: neither a
+deploy nor a move waits for the upload.
 
 A whole-pool cell move writes a checked dump of the pool's database to
 `/opt/tamma-brain/upgrade-state/elsa-<pool>-<move id>.pgdump.gz` on the server and
@@ -100,31 +136,75 @@ stop while a move is unfinished. The private key is never on the server.
 
 ## Restoring production
 
-Pick the backup date first. A restore brings back data **up to 30 days old**,
-so see "After a restore" below. **Do not let the gateway take traffic until step
-5 (replay seat erasures) has succeeded.** The privacy policy promises that every
+Pick the backup first, by its name (see "Names"). A restore brings back data **up
+to 30 days old**, so see "After a restore" below. **Do not let the gateway take traffic
+until step 5 (replay seat erasures) has succeeded.** The privacy policy promises that every
 account deletion made since the backup is repeated before the service is used
 again.
 
-1. **Download and decrypt** on a trusted machine (not the server). Use the
-   recovery key from its owner, never a copy on disk that outlives this. All three
-   files must open before you stop anything in step 2.
+1. **Download, check and decrypt** on a trusted machine (not the server), in a new
+   empty folder outside any repository. Use the recovery key from its owner, never
+   a copy on disk that outlives this. All three files must be OK and open before you
+   stop anything in step 2.
+
+   First the manifest. The first line of `set.txt` is the backup time for step 5. The
+   others are the hashes of the three files as they are in the bucket. If `set.txt` is
+   empty, the manifest did not arrive or isn't good: download it again, and if that
+   doesn't help, take another backup.
+   ```sh
+   wrangler r2 object get "tamma-backups/brain/<name>/manifest.json" --file manifest.json --jurisdiction eu --remote
+   python3 -I <tamma-brain checkout>/deploy/hetzner/strict-json.py manifest manifest.json > set.txt
+   head -n 1 set.txt
+   ```
+   Check the backup's age now, before any writer is stopped: step 5 refuses a backup
+   older than 30 days less 2 hours, so leave enough time to get there.
+
+   Then the files, checked before anything is decrypted:
    ```sh
    for o in elsa-desktop.pgdump elsa-saas.pgdump redis.rdb; do
-     wrangler r2 object get "tamma-backups/brain/<date>/$o.gz.age" --file "$o.gz.age" --jurisdiction eu --remote
+     wrangler r2 object get "tamma-backups/brain/<name>/$o.gz.age" --file "$o.gz.age" --jurisdiction eu --remote
+   done
+   tail -n +2 set.txt | shasum -a 256 -c   # all three must be OK
+   ```
+   Then decrypt them:
+   ```sh
+   for o in elsa-desktop.pgdump elsa-saas.pgdump redis.rdb; do
      age -d -i <key-file> "$o.gz.age" | gunzip > "$o"
    done
-   wrangler r2 object get "tamma-backups/brain/<date>/manifest.json" --file manifest.json --jurisdiction eu --remote
-   jq .taken_at_ms manifest.json   # the backup time for step 5
    ```
-   A backup made for the nightly key only (see "Keys") doesn't open with the recovery
+
+   **A backup made for the nightly key only** (see "Keys") doesn't open with the recovery
    key. The nightly key is a secret of the environment `production`, so only a job on
-   `main` in that environment can read it: add a job that decrypts the three files and
-   encrypts them again for the recovery key, and go on with its result. Never print
-   the key or upload a decrypted file.
-   A backup made before `manifest.json` existed has none: use midnight UTC of its
-   date (`$(( $(date -u -d <date> +%s) * 1000 ))`). That is earlier than the 02:30
-   run, so the replay repeats more erasures, never fewer.
+   `main` in that environment can read it. Add a job that encrypts the three files again
+   for the recovery key. It starts like the restore test (checkout, Node 22, `age`) and has
+   `CLOUDFLARE_API_TOKEN`, `CLOUDFLARE_ACCOUNT_ID` and `BACKUP_AGE_PRIVATE_KEY` from the
+   secrets, `RECOVERY` from the variable `BACKUP_RECOVERY_RECIPIENT` and `SET`, the name
+   of the backup. It checks the originals against the manifest first, and prints the
+   hashes of its own copies, which are other files. It never prints the key and writes
+   no decrypted file:
+   ```sh
+   set -euo pipefail
+   object() { npx --yes wrangler@4.169.1 r2 object "$@" --jurisdiction eu --remote </dev/null >/dev/null; }
+   files="elsa-desktop.pgdump.gz.age elsa-saas.pgdump.gz.age redis.rdb.gz.age"
+   mkdir old new
+   for f in manifest.json $files; do object get "tamma-backups/brain/$SET/$f" --file "old/$f"; done
+   python3 -I deploy/hetzner/strict-json.py manifest old/manifest.json > set.txt
+   (cd old && tail -n +2 ../set.txt | shasum -a 256 -c)
+   for f in $files; do
+     age -d -i <(printf '%s\n' "$BACKUP_AGE_PRIVATE_KEY") "old/$f" | age -r "$RECOVERY" -o "new/$f"
+     object put "tamma-backups/recovery/$SET/$f" --file "new/$f"
+   done
+   (cd new && shasum -a 256 $files)
+   ```
+   Do the steps above with these changes: the manifest still comes from `brain/<name>/`,
+   and the time in `set.txt` stays the backup time for step 5. The three files come from
+   `recovery/<name>/`. Check them against the three lines at the end of the job's log, not
+   against `set.txt`: put those lines in `copies.txt` and run
+   ```sh
+   shasum -a 256 -c copies.txt   # all three must be OK
+   ```
+   Then decrypt them with the recovery key. Delete `recovery/<name>/` and the job once the
+   restore is done.
 2. **Stop the writers.** In `/opt/tamma-brain/deploy`, stop the gateway and the
    cells, and leave the databases and Redis running:
    ```sh

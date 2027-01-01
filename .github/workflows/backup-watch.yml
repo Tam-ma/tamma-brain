@@ -3,7 +3,9 @@ name: Backup watch
 # Opens an issue when the nightly backup or the weekly restore test failed,
 # or has not succeeded for too long, and closes it once a later run
 # succeeds. Runs after each of them, and on its own every morning so a
-# backup that never started is noticed too. Reads run results only.
+# backup that never started is noticed too. Reads run results only. For the
+# backup only the nightly run's first attempt counts: a backup made by hand,
+# by a merge or by a re-run says nothing about the nightly one.
 
 on:
   workflow_run:
@@ -26,7 +28,7 @@ jobs:
   watch:
     name: Check the last backup and restore test
     runs-on: ubuntu-latest
-    timeout-minutes: 5
+    timeout-minutes: 10
     steps:
       - name: Open or close the issues
         env:
@@ -36,48 +38,42 @@ jobs:
           set -euo pipefail
           now=$(date -u +%s)
 
-          # check <workflow file> <max hours since a success> <issue title>
-          check() {
-            local file="$1" max_hours="$2" title="$3"
-            local runs last_ok last last_conclusion last_url age_h problem="" key=""
-            runs="$(gh run list --workflow "$file" --branch main --limit 20 \
-              --json conclusion,status,createdAt,url)"
-            last_ok="$(jq -r '[.[] | select(.conclusion == "success")][0].createdAt // empty' <<<"$runs")"
-            last="$(jq -c '[.[] | select(.status == "completed")][0] // {}' <<<"$runs")"
-            last_conclusion="$(jq -r '.conclusion // empty' <<<"$last")"
-            last_url="$(jq -r '.url // empty' <<<"$last")"
-            if [ -z "$last_ok" ]; then
-              key="${last_url:-as of $(date -u +%F)}"
-              problem="No successful run among the last 20 ($key)."
-            else
-              age_h=$(( (now - $(date -u -d "$last_ok" +%s)) / 3600 ))
-              if [ "$last_conclusion" != "success" ]; then
-                problem="The last run ended \`$last_conclusion\`: $last_url (last success ${age_h}h ago)."
-                key="$last_url"
-              elif [ "$age_h" -gt "$max_hours" ]; then
-                key="as of $(date -u +%F)"
-                problem="No success for ${age_h}h (expected within ${max_hours}h), $key."
-              fi
-            fi
+          # No call takes longer than 14 seconds. At most 9 reads of runs and 12 calls for
+          # issues, with 8 pauses of 10 seconds: 374 seconds of the job's 600.
+          gh() { timeout -k 2 12 gh "$@"; }
 
+          # The newest 02:30 UTC that is at least 4 hours ago: a nightly backup is due.
+          due=$(( now - 4 * 3600 )); due=$(( due - (due - 9000) % 86400 ))
+
+          # Runs a command up to three times, until it succeeds and says something.
+          ask() {
+            local try said
+            for try in 1 2 3; do
+              [ "$try" = 1 ] || sleep 10
+              if said="$("$@" </dev/null)" && [ -n "$said" ]; then printf '%s\n' "$said"; return 0; fi
+            done
+            return 1
+          }
+
+          # Opens, comments on or closes the issue for the check that calls it. On a failure
+          # it is called once more and looks again first. If GitHub's search does not show a
+          # new issue yet, there can be a second one; later good runs close both.
+          tell() {
             # Only issues this workflow opened.
             local open opened_at
             open="$(gh issue list --state open --author app/github-actions \
               --search "in:title \"$title\"" --json number,title,createdAt \
-              | jq -c --arg t "$title" '[.[] | select(.title == $t)][0] // {}')"
-            opened_at="$(jq -r '.createdAt // empty' <<<"$open")"
-            open="$(jq -r '.number // empty' <<<"$open")"
+              | jq -c --arg t "$title" '[.[] | select(.title == $t)][0] // {}')" || return 1
+            opened_at="$(jq -r '.createdAt // empty' <<<"$open")" || return 1
+            open="$(jq -r '.number // empty' <<<"$open")" || return 1
             if [ -n "$problem" ]; then
-              echo "::warning::$title: $problem"
               if [ -z "$open" ]; then
                 gh issue create --title "$title" --body "$problem
 
-          Opened by the Backup watch workflow; it closes this issue once a later run succeeds. Restore steps: docs/BACKUPS.md."
-              else
-                # One comment per failing run (or day without one), not per watch run.
-                if ! gh issue view "$open" --json body,comments -q '.body, .comments[].body' | grep -qF "$key"; then
-                  gh issue comment "$open" --body "$problem"
-                fi
+          Opened by the Backup watch workflow; it closes this issue once a later ${event:+nightly }run succeeds. Restore steps: docs/BACKUPS.md."
+              # One comment per failing run (or day without one), not per watch run.
+              elif ! gh issue view "$open" --json body,comments -q '.body, .comments[].body' | grep -F "$key" >/dev/null; then
+                gh issue comment "$open" --body "$problem"
               fi
             elif [ -n "$open" ] && [[ "$last_ok" > "$opened_at" ]]; then
               # Only a success that started after the issue was opened, so a
@@ -86,7 +82,57 @@ jobs:
             fi
           }
 
-          # Nightly at 02:30 UTC: a day and a few hours of slack.
-          check backup.yml 27 "Nightly backup is failing"
+          # check <workflow file> <nightly, or max hours since a success> <issue title>
+          check() {
+            local file="$1" rule="$2" title="$3" event="" runs id attempt status conclusion created url
+            local at=0 waiting="" last="" last_ok="" last_url="" unread="" problem="" key
+            [ "$rule" != nightly ] || event=schedule
+            runs="$(ask gh run list --workflow "$file" --branch main ${event:+--event "$event"} --limit 20 \
+              --json attempt,conclusion,createdAt,databaseId,status,url \
+              | jq -r '.[] | [.databaseId, .attempt, .status, (.conclusion // "" | if . == "" then "-" else . end), .createdAt, .url] | @tsv')" \
+              || { unread="list of runs (as of $(date -u +%F))"; runs=""; }
+            # Newest first, up to the first one that has ended.
+            while IFS=$'\t' read -r id attempt status conclusion created url; do
+              [ -n "$id" ] || continue
+              if [ -n "$event" ] && [ "$attempt" -gt 1 ]; then
+                status=completed
+                conclusion="$(ask gh api "repos/$GH_REPO/actions/runs/$id/attempts/1" --jq '.conclusion // empty')" \
+                  || { unread="result of $url"; break; }
+              fi
+              at=$(date -u -d "$created" +%s)
+              if [ "$status" = completed ]; then
+                last="$conclusion"; last_ok="$created"; last_url="$url"; break
+              fi
+              if [ "$at" -ge "$due" ] && [ "$at" -lt $((due + 86400)) ]; then waiting=1; fi
+            done <<<"$runs"
+
+            key="as of $(date -u +%F)"
+            if [ -n "$unread" ]; then
+              key="$unread"
+              problem="The $unread could not be read."
+            elif [ -z "$last" ]; then
+              problem="None of the last 20 runs has ended, $key."
+            elif [ "$last" != success ]; then
+              key="$last_url"
+              problem="The last run ended \`$last\`: $last_url."
+            elif [ -n "$event" ]; then
+              # Good since it was due; or late, not missing, if the night before was good.
+              # The watch runs again when a late one ends.
+              [ "$at" -ge "$due" ] || { [ -n "$waiting" ] && [ "$at" -ge $((due - 86400)) ]; } \
+                || problem="No nightly backup since $last_ok, $key."
+            elif [ $((now - at)) -gt $((rule * 3600)) ]; then
+              problem="No success since $last_ok (expected within ${rule}h), $key."
+            fi
+
+            # In the log first, whatever happens to the issue.
+            [ -z "$problem" ] || echo "::warning::$title: $problem"
+            tell || { sleep 10; tell; }
+            [ -z "$unread" ]
+          }
+
+          # Each check on its own: a failure in one never stops the other.
+          set +e
+          (set -e; check backup.yml nightly "Nightly backup is failing"); backup=$?
           # Weekly on Sunday: a week and a day.
-          check backup-restore-test.yml 192 "Backup restore test is failing"
+          (set -e; check backup-restore-test.yml 192 "Backup restore test is failing"); restore=$?
+          [ "$backup" = 0 ] && [ "$restore" = 0 ]
