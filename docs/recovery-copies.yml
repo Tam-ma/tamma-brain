@@ -1,0 +1,93 @@
+name: Recovery copies
+
+# Not a workflow while it is in docs/. For a restore from a backup that opens with the
+# nightly key only: docs/BACKUPS.md, "Restoring production", step 1, says when and how to
+# use it. It encrypts the three files again for the recovery key and writes them to
+# recovery/<name>/ in the bucket. Nothing decrypted is ever written to a disk.
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: recovery-copies
+  cancel-in-progress: false
+
+env:
+  # The name of the backup set.
+  SET: ""
+  # The PUBLIC half of the recovery key, as its owner confirmed it over a second channel.
+  CONFIRMED: ""
+  # The public half of the nightly key, the same as in backup.yml. Never the one to use here.
+  AGE_RECIPIENT: age1jkek6e7ud4kg6xw26lz778ph464ca935r3h6fxvuh5jg58wmwfusqzzp6r
+  BUCKET: tamma-backups
+  WRANGLER: npx --yes wrangler@4.169.1
+
+jobs:
+  copies:
+    name: Encrypt again for the recovery key
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    environment: production
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - name: Install age
+        run: sudo apt-get update -qq >/dev/null && sudo apt-get install -y -qq age >/dev/null
+
+      - name: Check the recovery key
+        env:
+          RECOVERY: ${{ vars.BACKUP_RECOVERY_RECIPIENT }}
+        run: |
+          set -euo pipefail
+          deploy/hetzner/backup-name.sh check "$SET"
+          # No message repeats the value.
+          die() { echo "::error::$1"; exit 1; }
+          [[ "$RECOVERY" =~ ^age1[a-z0-9]{58}$ ]] || die "BACKUP_RECOVERY_RECIPIENT is not a public key"
+          [ "$RECOVERY" = "$CONFIRMED" ] || die "BACKUP_RECOVERY_RECIPIENT is not the key in CONFIRMED"
+          [ "$RECOVERY" != "$AGE_RECIPIENT" ] || die "BACKUP_RECOVERY_RECIPIENT is the nightly key"
+          # A typo can have the right form; age knows.
+          age -r "$RECOVERY" </dev/null >/dev/null 2>&1 || die "age does not take BACKUP_RECOVERY_RECIPIENT"
+
+      - name: Download and check
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+        run: |
+          set -euo pipefail
+          mkdir old
+          for f in manifest.json elsa-desktop.pgdump.gz.age elsa-saas.pgdump.gz.age redis.rdb.gz.age; do
+            $WRANGLER r2 object get "$BUCKET/brain/$SET/$f" --file "old/$f" --jurisdiction eu --remote </dev/null >/dev/null
+          done
+          python3 -I deploy/hetzner/strict-json.py manifest old/manifest.json > set.txt
+          (cd old && tail -n +2 ../set.txt | shasum -a 256 -c)
+
+      - name: Encrypt again
+        env:
+          BACKUP_AGE_PRIVATE_KEY: ${{ secrets.BACKUP_AGE_PRIVATE_KEY }}
+        run: |
+          set -euo pipefail
+          mkdir new
+          for f in old/*.age; do
+            age -d -i <(printf '%s\n' "$BACKUP_AGE_PRIVATE_KEY") "$f" | age -r "$CONFIRMED" -o "new/$(basename "$f")"
+          done
+
+      - name: Upload and print the hashes
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+        run: |
+          set -euo pipefail
+          cd new
+          for f in *.age; do
+            $WRANGLER r2 object put "$BUCKET/recovery/$SET/$f" --file "$f" --jurisdiction eu --remote </dev/null >/dev/null
+          done
+          # For the person who downloads them: these are other files than the originals.
+          shasum -a 256 -- *.age

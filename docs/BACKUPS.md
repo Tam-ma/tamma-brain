@@ -70,7 +70,8 @@ replay seat erasures made after the backup (step 5 of "Restoring production").
     environment `production`), which the restore test uses;
   - the recovery key, which its owner keeps outside GitHub. Its public half is the
     variable `BACKUP_RECOVERY_RECIPIENT` of the same environment. While that is
-    empty, backups are made for the nightly key only.
+    empty, backups are made for the nightly key only. Never put the private half
+    there: GitHub does not hide variables in logs.
 
   Backups made before the recovery key was added open with the nightly key only,
   so never delete or replace that secret while such a backup is kept. Never put a
@@ -175,36 +176,36 @@ again.
 
    **A backup made for the nightly key only** (see "Keys") doesn't open with the recovery
    key. The nightly key is a secret of the environment `production`, so only a job on
-   `main` in that environment can read it. Add a job that encrypts the three files again
-   for the recovery key. It starts like the restore test (checkout, Node 22, `age`) and has
-   `CLOUDFLARE_API_TOKEN`, `CLOUDFLARE_ACCOUNT_ID` and `BACKUP_AGE_PRIVATE_KEY` from the
-   secrets, `RECOVERY` from the variable `BACKUP_RECOVERY_RECIPIENT` and `SET`, the name
-   of the backup. It checks the originals against the manifest first, and prints the
-   hashes of its own copies, which are other files. It never prints the key and writes
-   no decrypted file:
-   ```sh
-   set -euo pipefail
-   object() { npx --yes wrangler@4.169.1 r2 object "$@" --jurisdiction eu --remote </dev/null >/dev/null; }
-   files="elsa-desktop.pgdump.gz.age elsa-saas.pgdump.gz.age redis.rdb.gz.age"
-   mkdir old new
-   for f in manifest.json $files; do object get "tamma-backups/brain/$SET/$f" --file "old/$f"; done
-   python3 -I deploy/hetzner/strict-json.py manifest old/manifest.json > set.txt
-   (cd old && tail -n +2 ../set.txt | shasum -a 256 -c)
-   for f in $files; do
-     age -d -i <(printf '%s\n' "$BACKUP_AGE_PRIVATE_KEY") "old/$f" | age -r "$RECOVERY" -o "new/$f"
-     object put "tamma-backups/recovery/$SET/$f" --file "new/$f"
-   done
-   (cd new && shasum -a 256 $files)
-   ```
+   `main` in that environment can read it.
+
+   First compare the recovery key with its owner, also when the variable
+   `BACKUP_RECOVERY_RECIPIENT` already has a value: the owner prints the public half
+   (`age-keygen -y <key-file>`), and you compare all of it over a second channel. If the
+   variable is empty or has another value, set it to the confirmed one. It is for the
+   PUBLIC half only: GitHub shows variables in logs.
+
+   Then copy `docs/recovery-copies.yml` to `.github/workflows/`, write the name of the
+   backup into `SET` and the confirmed public half into `CONFIRMED`, merge it, and run it
+   by hand on `main`. Before any download it stops unless the variable is a key that `age`
+   takes and equals `CONFIRMED`, and it refuses the nightly key. That one is `AGE_RECIPIENT`
+   in the file, copied from `backup.yml`, because one workflow can't read another's values.
+   The job then checks the originals against the manifest, encrypts them again and uploads
+   the copies. Only the step that encrypts has the private key, and no step writes a
+   decrypted file. The copies are other files, so it prints their own hashes.
+
    Do the steps above with these changes: the manifest still comes from `brain/<name>/`,
    and the time in `set.txt` stays the backup time for step 5. The three files come from
-   `recovery/<name>/`. Check them against the three lines at the end of the job's log, not
+   `recovery/<name>/`. Check them against the three lines in the log of the job's last step, not
    against `set.txt`: put those lines in `copies.txt` and run
    ```sh
    shasum -a 256 -c copies.txt   # all three must be OK
    ```
-   Then decrypt them with the recovery key. Delete `recovery/<name>/` and the job once the
-   restore is done.
+   Then decrypt them with the recovery key.
+
+   If the job fails, also in the middle of the upload, run the whole job again. Use only the
+   three hashes of the run that succeeded: each run makes new copies. The originals are not
+   changed. Delete `recovery/<name>/` and the workflow file once the restore is done, and
+   also if you give it up.
 2. **Stop the writers.** In `/opt/tamma-brain/deploy`, stop the gateway and the
    cells, and leave the databases and Redis running:
    ```sh
