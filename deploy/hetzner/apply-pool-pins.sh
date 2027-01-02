@@ -19,15 +19,21 @@
 #    deploy is refused before any container is touched; the whole-pool move is the only way.
 #    A tag can be published again, and .env can be missing, so what decides is the image ID of
 #    the pool's containers: the new image must be on this host already and be that very image.
-#    A pool without cell containers can't be checked: it is refused if its database volume
-#    exists, and new otherwise. Containers and volumes are those of this Compose project
-#    (COMPOSE_PROJECT, by default the name in docker-compose.cells.yml).
+#    A pool without cell containers can't be checked, so it is always refused, a brand-new one, too.
+#    roll-cells.sh asks here, too (--check-image), so this is decided in one place.
+#    Containers are those of this Compose project: COMPOSE_PROJECT, or else COMPOSE_PROJECT_NAME (the deploy
+#    finds it once, for all that follows), by default the name in docker-compose.cells.yml.
 # (The TAMMA_BRAIN_CELL_RESUME_UNCLAIMED switch lives in optional ./pool-<pool>.env,
 # which normal deploys never touch.)
 #
 # Usage:
 #   SAVED_ELSA_TAG_DESKTOP=<tag> SAVED_ELSA_TAG_SAAS=<tag> \
 #     apply-pool-pins.sh <old_env> <new_env> <state_dir> <cells_list>
+#   apply-pool-pins.sh --check-image <pool> <new_image> <cells_list>    (only rule 3's look at the containers; exit 3 = refused)
+#   apply-pool-pins.sh --check-volume <compose_file> <env_file> <cells_list>    (before a deploy starts the databases of these
+#     cells' pools: the volume that the compose file names is there, and a database container has its data on it; exit 3 = refused)
+# All questions of one call together take at most PIN_BUDGET seconds, and 10 more to end the last one. What gets no answer
+# by then counts as unreadable, which refuses.
 set -euo pipefail
 umask 077
 
@@ -36,11 +42,14 @@ OLD_ENV="$1"
 NEW_ENV="$2"
 STATE_DIR="$3"
 CELLS_IN="$4"
-PROJECT_LABEL="label=com.docker.compose.project=${COMPOSE_PROJECT:-tamma-cells}"
+PROJECT_LABEL="label=com.docker.compose.project=${COMPOSE_PROJECT:-${COMPOSE_PROJECT_NAME:-tamma-cells}}"
 PIN_CMD_TIMEOUT="${PIN_CMD_TIMEOUT:-30}"
+PIN_BUDGET="${PIN_BUDGET:-240}"
 
 run_bounded() {
-  local secs="$1"; shift
+  local secs="$1" left=$((PIN_BUDGET - SECONDS)); shift
+  if [ "$left" -lt 1 ]; then return 124; fi
+  if [ "$secs" -gt "$left" ]; then secs="$left"; fi
   timeout -k 10 "$secs" "$@" 9>&-
 }
 
@@ -70,7 +79,13 @@ preserve_pool_env() {
 }
 
 refuse_engine() {
-  echo "::error title=Engine change refused::Pool ${pool} $1. A normal deploy does not change a pool's engine: use pool_upgrade_action=upgrade${2:-}. No container, setting or pin was changed." >&2
+  echo "::error title=Engine change refused::Pool ${pool} $1. A normal deploy does not change a pool's engine: use pool_upgrade_action=upgrade${2:-}.${UNCHANGED}" >&2
+  exit 3
+}
+UNCHANGED=" No container, setting or pin was changed."
+
+refuse_no_cells() {
+  echo "::error title=Pool without cells::Pool ${pool} has no $1, so nothing shows which engine image belongs to its database. A normal deploy never starts such a pool; a brand-new pool is not possible with the normal deploy, by design. To start it on the image it last ran, with its database as it is: run workflow \"Deploy Hetzner Docker Compose\" with pool_upgrade_action=start_again, pool_upgrade_pool=${pool}.${UNCHANGED}" >&2
   exit 3
 }
 
@@ -80,7 +95,7 @@ refuse_channel() {
 }
 
 refuse_cells() {
-  echo "::error title=Cell containers refused::Pool ${pool} $1. No container, setting or pin was changed." >&2
+  echo "::error title=Cell containers refused::Pool ${pool} $1.${UNCHANGED}" >&2
   exit 3
 }
 
@@ -96,10 +111,36 @@ pool_containers() {
 
 # Prints the image ID of each container in this list of pool_containers.
 pool_image_ids() {
-  local service cid
+  local service cid out
   while read -r service cid; do
-    if [ -n "$service" ]; then run_bounded "$PIN_CMD_TIMEOUT" docker inspect --format '{{.Image}}' "$cid" </dev/null || return 1; fi
+    if [ -z "$service" ]; then continue; fi
+    if ! run_bounded "$PIN_CMD_TIMEOUT" docker inspect --format '{{.Image}}' "$cid" </dev/null 2>/dev/null; then
+      # Gone meanwhile is no container; anything else is no answer.
+      out="$(run_bounded "$PIN_CMD_TIMEOUT" docker inspect --format '{{.Image}}' "$cid" </dev/null 2>&1 || true)"
+      case "$out" in *"No such object"*|*"No such container"*) ;; *) return 1 ;; esac
+    fi
   done <<<"$1"
+}
+
+refuse_unread() {
+  echo "::error title=Running cells unknown::Pool ${pool} could not be asked which of its cells run, so it is not known whether it needs start_again. Start the deploy again.${UNCHANGED}" >&2
+  exit 3
+}
+
+refuse_volume() {
+  echo "::error title=Database volume refused::Pool ${pool}: $1. A deploy never makes a new volume for a pool that is there. No container, setting or pin was changed. Do nothing by hand and tell the coordinator." >&2
+  exit 3
+}
+
+# Whether a cell of this pool runs. Returns 2 if that can't be read: the containers that the checks below look at can be stopped ones.
+pool_runs() {
+  local entry cids
+  for entry in $CELLS_IN; do
+    if [ "${entry#*=}" != "$1" ]; then continue; fi
+    cids="$(run_bounded "$PIN_CMD_TIMEOUT" docker ps -q --no-trunc --filter "$PROJECT_LABEL" --filter "label=com.docker.compose.service=${entry%%=*}" --filter "label=com.docker.compose.oneoff=False" </dev/null)" || return 2
+    if [ -n "$cids" ]; then return 0; fi
+  done
+  return 1
 }
 
 # Prints the flow channel of each container in this list of pool_containers: what it reports via /internal/brain/v1/health.
@@ -132,6 +173,68 @@ pool_cell_channels() {
     fi
   done <<<"$1"
 }
+
+# Refuses unless pool $pool has cell containers, one of each cell at most, and every one has the image that $1 names on
+# this host. Sets $cells to the list of pool_containers.
+check_pool_image() {
+  local new_img="$1" new_id run_ids twice
+  cells="$(pool_containers "$pool")" || refuse_engine "could not be asked which image its cells run"
+  twice="$(cut -d' ' -f1 <<<"$cells" | sort | uniq -d)"
+  if [ -n "$twice" ]; then refuse_cells "has more than one container of ${twice//$'\n'/, }, and which of them counts is unknown"; fi
+  run_ids="$(pool_image_ids "$cells")" || refuse_engine "could not be asked which image its cells run"
+  run_ids="$(sort -u <<<"$run_ids")"
+  [ -n "$run_ids" ] || refuse_no_cells "cell container"
+  new_id="$(run_bounded "$PIN_CMD_TIMEOUT" docker image inspect --format '{{.Id}}' "$new_img" </dev/null 2>/dev/null || true)"
+  if [ "$run_ids" != "$new_id" ]; then
+    refuse_engine "has cells that do not all run the image that ${new_img##*:} names on this host"
+  fi
+}
+
+if [ "$1" = "--check-image" ]; then
+  pool="$2" UNCHANGED=""
+  check_pool_image "$3"
+  exit 0
+fi
+
+# Refuses unless the volume that the compose file names for the data of pool $pool is there, and every container of its
+# database, running or not, has that volume and nothing else where its data is. Without such a container nothing shows where
+# the data of cells that run is; a pool whose cells don't run either is refused by the checks below.
+check_pool_volume() {
+  local db="elsa-${pool}-db" vol name cids cid mounts runs=0
+  vol="$(python3 -c '
+import json, sys
+c = json.load(sys.stdin)
+vol, = [c["volumes"][v["source"]]["name"] for v in c["services"][sys.argv[1]]["volumes"] if v["type"] == "volume" and v["target"] == "/var/lib/postgresql/data"]
+print(vol)' "$db" <<<"$1" 2>/dev/null)" || refuse_volume "the compose file could not be read, or does not name one volume for the data of ${db}"
+  name="$(run_bounded "$PIN_CMD_TIMEOUT" docker volume inspect --format '{{.Name}}' "$vol" </dev/null 2>/dev/null)" || name=""
+  if [ -z "$vol" ] || [ "$name" != "$vol" ]; then
+    refuse_volume "the volume with the data of ${db} (${vol}) is not there, or that could not be read"
+  fi
+  cids="$(run_bounded "$PIN_CMD_TIMEOUT" docker ps -aq --no-trunc --filter "$PROJECT_LABEL" --filter "label=com.docker.compose.service=${db}" --filter "label=com.docker.compose.oneoff=False" </dev/null)" \
+    || refuse_volume "the containers of ${db} could not be read"
+  if [ -z "$cids" ]; then
+    pool_runs "$pool" || runs=$?
+    if [ "$runs" -eq 0 ]; then refuse_volume "the cells of ${pool} run, but ${db} has no container, so nothing shows that their data is on the volume that the compose file names (${vol})"; fi
+    if [ "$runs" -eq 2 ]; then refuse_volume "${db} has no container, and which cells of ${pool} run could not be read"; fi
+  fi
+  for cid in $cids; do
+    mounts="$(run_bounded "$PIN_CMD_TIMEOUT" docker inspect --format '{{json .Mounts}}' "$cid" </dev/null 2>/dev/null)" || mounts=""
+    python3 -c '
+import json, sys
+data = "/var/lib/postgresql/data/"
+at = [m for m in json.load(sys.stdin) if (m["Destination"].rstrip("/") + "/").startswith(data) or data.startswith(m["Destination"].rstrip("/") + "/")]
+assert [(m["Type"], m["Name"], m["Destination"] + "/") for m in at] == [("volume", sys.argv[1], data)]' "$vol" <<<"$mounts" 2>/dev/null \
+      || refuse_volume "the data of ${db} is not on the volume that the compose file names (${vol}) and on that alone, or that could not be read"
+  done
+}
+
+if [ "$1" = "--check-volume" ]; then
+  conf="$(run_bounded "$PIN_CMD_TIMEOUT" docker compose -f "$2" --env-file "$3" --profile shared-stores config --format json </dev/null 2>/dev/null)" || conf=""
+  for pool in desktop saas; do
+    if [[ " ${CELLS_IN} " == *"=${pool} "* ]]; then check_pool_volume "$conf"; fi
+  done
+  exit 0
+fi
 
 SKIP_POOLS=()
 CLEAR_PINS=()
@@ -174,36 +277,23 @@ for pool in desktop saas; do
     fi
   fi
 
+  # First, because an upgrade is not possible then either, whatever image this deploy has.
+  runs=0; pool_runs "$pool" || runs=$?
+  if [ "$runs" -eq 2 ]; then refuse_unread; elif [ "$runs" -ne 0 ]; then refuse_no_cells "running cell"; fi
   old_img="$(get_kv "$OLD_ENV" "$img_k")"
   if [ -z "$old_img" ]; then old_img="$(get_kv "$OLD_ENV" TAMMA_ELSA_SERVER_IMAGE)"; fi
   new_img="$(get_kv "$NEW_ENV" "$img_k")"
   if [ -n "$old_img" ] && [ "$new_img" != "$old_img" ]; then
     refuse_engine "runs ${old_img##*:}, this deploy has ${new_img##*:}" ", or set TAMMA_ELSA_TAG_${POOL_UPPER} back to ${old_img##*:}"
   fi
-  # One list for all checks of this pool. roll-cells.sh takes the first container of a cell, so there may be only one.
-  cells="$(pool_containers "$pool")" || refuse_engine "could not be asked which image its cells run"
-  twice="$(cut -d' ' -f1 <<<"$cells" | sort | uniq -d)"
-  if [ -n "$twice" ]; then refuse_cells "has more than one container of ${twice//$'\n'/, }, and a deploy looks at only one of them"; fi
+  # One list for all checks of this pool.
+  check_pool_image "$new_img"
   CHECKED_POOLS+=("$pool") CHECKED_CELLS+=("$cells")
-  run_ids="$(pool_image_ids "$cells")" || refuse_engine "could not be asked which image its cells run"
-  run_ids="$(sort -u <<<"$run_ids")"
-  if [ -n "$run_ids" ]; then
-    new_id="$(run_bounded "$PIN_CMD_TIMEOUT" docker image inspect --format '{{.Id}}' "$new_img" </dev/null 2>/dev/null || true)"
-    if [ "$run_ids" != "$new_id" ]; then
-      refuse_engine "has cells that do not all run the image that ${new_img##*:} names on this host"
-    fi
-    new_ch="$(get_kv "$NEW_ENV" FLOWS_CHANNEL)"; [ -n "$new_ch" ] || new_ch="production"
-    run_chs="$(pool_cell_channels "$cells")" || refuse_channel "could not read the flow channel of its cells"
-    run_chs="$(sort -u <<<"$run_chs")"
-    if [ -z "$run_chs" ] || [ "$run_chs" != "$new_ch" ]; then
-      refuse_channel "runs flow channel '${run_chs//$'\n'/,}', this deploy has '${new_ch}'"
-    fi
-  else
-    db_vol="$(run_bounded "$PIN_CMD_TIMEOUT" docker volume ls -q --filter "$PROJECT_LABEL" --filter "label=com.docker.compose.volume=elsa-${pool}-pg" </dev/null)" \
-      || refuse_engine "could not be asked whether it has a database"
-    if [ -n "$db_vol" ]; then
-      refuse_engine "has a database but no cells, so its engine image can't be checked; start its cells on their old image first"
-    fi
+  new_ch="$(get_kv "$NEW_ENV" FLOWS_CHANNEL)"; [ -n "$new_ch" ] || new_ch="production"
+  run_chs="$(pool_cell_channels "$cells")" || refuse_channel "could not read the flow channel of its cells"
+  run_chs="$(sort -u <<<"$run_chs")"
+  if [ -z "$run_chs" ] || [ "$run_chs" != "$new_ch" ]; then
+    refuse_channel "runs flow channel '${run_chs//$'\n'/,}', this deploy has '${new_ch}'"
   fi
 done
 # What was checked has to be what is there. A cell that only starts again keeps its container.

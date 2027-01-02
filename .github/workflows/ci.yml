@@ -260,18 +260,31 @@ jobs:
           test "$ver" = "2.29.2" || { echo "::error::Expected Compose 2.29.2, got $ver"; exit 1; }
           DOCKER_CONFIG="$dir" scripts/test-roll-cells.sh --docker
 
-  pool-move-script:
-    name: Whole-pool cell move script
+  pool-move-script-part:
+    name: Whole-pool cell move script (${{ matrix.part }})
     # Pinned to ubuntu-24.04 for GNU timeout (ubuntu-26.04 ships uutils timeout).
     runs-on: ubuntu-24.04
-    # Its own job: it waits for real time limits and signals, beside the store checks above.
-    timeout-minutes: 20
+    # Its own job: it waits for real time limits and signals, beside the store checks above. Two parts, side by side.
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [moves, open-runs]
     steps:
       - uses: actions/checkout@v4
       - name: Move script & wiring (stub + structural)
-        run: scripts/test-upgrade-cell-pool.sh
+        run: scripts/test-upgrade-cell-pool.sh ${{ matrix.part }}
       - name: Rehearsal flow-store & run-seeding self-test
+        if: matrix.part == 'moves'
         run: python3 -B tests/cell-upgrade/seed.py self-test .
+
+  pool-move-script:
+    name: Whole-pool cell move script
+    needs: pool-move-script-part
+    if: always()
+    runs-on: ubuntu-latest
+    steps:
+      - run: test "${{ needs.pool-move-script-part.result }}" = success
 
   guard:
     name: no-secret / no-instance guard
@@ -519,7 +532,10 @@ jobs:
       fail-fast: false
       matrix:
         # stores: the first deploy with this compose file, on the engine that is live, also there and back.
-        part: [part1, part2, part3, stores]
+        # studio: a real Studio through moves that go back; again: a pool without running cells;
+        # silent: a cell that runs and doesn't answer.
+        # These four check their own cases and have no section or refusal in the summary below.
+        part: [part1, part2, part3, stores, studio, again, silent]
     env:
       # Single place to pin the release/engine-29 commit for the rehearsal.
       ELSA_NEXT_REF: "a9aad36f6abba0a01efd943c667fa50d15798d24"

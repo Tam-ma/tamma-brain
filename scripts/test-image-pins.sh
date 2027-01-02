@@ -27,7 +27,8 @@ services() {
 }
 
 # images_run <check-move-backup.sh>: the image of each container that the script starts, one on a line. The script runs to
-# its end here, with stand-ins for docker and age; the image has to be the last word of the command, as it is there.
+# its end here, with stand-ins for docker and age. The one for `docker run` knows the options that are in use there, and
+# after them only the image may follow, no command for the container.
 images_run() {
   local dir rc=0
   dir="$(mktemp -d)"
@@ -35,7 +36,17 @@ images_run() {
   cat > "$dir/bin/docker" <<'STUB'
 #!/usr/bin/env bash
 case "$1 $*" in
-  "run "*) printf '%s\n' "${!#}" >> "$RUN_LOG"; echo made-up ;;
+  "run "*)
+    shift
+    while [[ "${1:-}" == -* ]]; do
+      case "$1" in
+        -d) shift ;;
+        --network|-e) shift 2 ;;
+        *) echo "an option this test doesn't know: $1" >&2; exit 2 ;;
+      esac
+    done
+    [ "$#" -eq 1 ] || { echo "not exactly one image after the options: $*" >&2; exit 2; }
+    printf '%s\n' "$1" >> "$RUN_LOG"; echo made-up ;;
   "logs "*) echo "PostgreSQL init process complete" ;;
   "exec "*"pg_restore -l"*) echo "1; 2 3 TABLE Elsa made-up" ;;
   "exec "*"count(distinct"*) echo 3 ;;
@@ -81,6 +92,10 @@ check() {
       echo "the check of a backup uses another PostgreSQL than $db"; bad=1
     fi
   done
+  # And it stands in the command itself, so no setting can put another one in its place.
+  if ! sed -e ':a' -e '/\\$/N; s/\\\n//; ta' "$2" | grep -E '^c="\$\(docker run ' | grep -qF " $(head -n1 <<<"$run"))\""; then
+    echo "the check of a backup does not name its PostgreSQL in the command itself"; bad=1
+  fi
   return "$bad"
 }
 
@@ -146,6 +161,18 @@ refused "a pinned PostgreSQL only in a comment beside the command" "the check of
 # shellcheck disable=SC2016 # the text as the file has it
 sed -E 's/ (postgres:[^ )]+)\)"$/ "${PG_IMAGE:-postgres}")" # \1/' "$backup" > "$work/backup.sh"
 refused "a PostgreSQL behind a setting" "the check of a backup uses another PostgreSQL"
+# What follows the image is given to the container, and says nothing about the image.
+sed -E 's/ (postgres:[^ )]+)\)"$/ postgres echo \1)"/' "$backup" > "$work/backup.sh"
+refused "a pinned PostgreSQL only behind the image" "not exactly one image after the options: postgres echo postgres:"
+# shellcheck disable=SC2016 # the text as the file has it
+sed -E 's/ (postgres:[^ )]+)\)"$/ "${PG_IMAGE:-\1}")"/' "$backup" > "$work/backup.sh"
+refused "a pinned PostgreSQL that a setting can replace" "the check of a backup does not name its PostgreSQL in the command itself"
+# shellcheck disable=SC2016 # the text as the file has it
+awk '/^c="/ { print "pinned=" ref } { sub(/postgres:[^ )]+/, "\"${PG_IMAGE:-$pinned}\""); print }' \
+  ref="$(grep -oE 'postgres:[^ )]+' "$backup")" "$backup" > "$work/backup.sh"
+refused "a setting beside a pinned PostgreSQL in a variable" "the check of a backup does not name its PostgreSQL in the command itself"
+sed -E 's/docker run -d /docker run -d --platform linux\/amd64 /' "$backup" > "$work/backup.sh"
+refused "an option that this test doesn't know" "an option this test doesn't know: --platform"
 # A command that is commented out doesn't count.
 awk '/^c="/ { print "# docker run -d postgres:15-alpine" } { print }' "$backup" > "$work/backup.sh"
 if cmp -s "$backup" "$work/backup.sh" || ! check "$work/compose.yml" "$work/backup.sh" >"$work/out"; then
