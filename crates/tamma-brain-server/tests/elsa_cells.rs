@@ -6497,12 +6497,48 @@ fn made_up_cycle(title: &str, labels: &[&str]) -> Value {
 const RB: &str = "Rollback check";
 const UP: &str = "Upgrade check";
 
+/// The new cells keep more about a run than the cells named by `cells` do, so they
+/// leave the runs those started as they are (run.sh reads it from both sources).
+fn leaves_the_runs_of(cells: &str) -> bool {
+    std::env::var(format!("CELL_CONTRACT_{cells}_RUNS_LEFT")).is_ok_and(|v| v == "1")
+}
+
+/// `refused` is the cell's `409 run_unreadable` to a request for a run that earlier
+/// cells started. The run stays open and listed without its decision, and its
+/// person can cancel it.
+async fn left_as_it_is(c: &Client<'_>, check: &str, what: &str, cur: &Cursor, refused: &Resp) {
+    assert_eq!(refused.status, StatusCode::CONFLICT, "{check}: {what}");
+    assert_eq!(
+        refused.body,
+        json!({"code": "conflict", "message": "conflict: run_unreadable",
+               "reason": "not_readable"}),
+        "{check}: {what}"
+    );
+    let unreadable_runs = || async {
+        let listed = c.post("/v1/workflows/active", json!({})).await;
+        assert_eq!(listed.status, StatusCode::OK, "{}", shown(&listed.body));
+        let runs = listed.body["runs"].as_array().expect("runs").clone();
+        runs.iter()
+            .filter(|r| r["decision_unreadable"] == true && r["decision"].is_null())
+            .count()
+    };
+    let before = unreadable_runs().await;
+    assert!(before > 0, "{check}: {what} is not listed as unreadable");
+    let ended = cancel(c, &cur.run_token).await;
+    assert_eq!(ended.status, StatusCode::OK, "{}", shown(&ended.body));
+    assert_eq!(ended.body["decision"]["kind"], "halt", "{check}: {what}");
+    assert_eq!(ended.body["decision"]["body"]["code"], "cancelled");
+    assert_eq!(unreadable_runs().await, before - 1, "{check}: {what}");
+    eprintln!(">>> {check}: {what}: left as it is, listed, and cancelled by its person");
+}
+
 /// Paused runs across the upgrade (run.sh, UPGRADE_RUNS=1, before
 /// real_cell_contract): on the cells in production (the S1 baseline image, as
 /// production runs them), (a) a run paused at a person's
 /// plan approval and (b) a run paused at a client step; the new cells then
 /// take their place on the same databases, and the answer to (a) and the
-/// receipt of (b) must carry both on.
+/// receipt of (b) must carry both on. New cells that leave the runs of the cells in
+/// production as they are refuse both by name, and both can be cancelled.
 #[tokio::test]
 #[ignore = "requires the compose cells on the S1 baseline image (run.sh)"]
 async fn real_cell_upgrade() {
@@ -6577,15 +6613,20 @@ async fn real_cell_upgrade() {
         answered.body["code"],
         answered.body["decision"]["kind"]
     );
-    assert_eq!(
-        answered.status,
-        StatusCode::OK,
-        "the new cells did not take (a) on: {}",
-        shown(&answered.body)
-    );
-    let kind = a.apply(&answered);
-    assert_eq!(kind, "execute", "{}", shown(&answered.body));
-    eprintln!(">>> {UP}: (a) went on to stage '{}'", a.stage);
+    let left = leaves_the_runs_of("BASELINE");
+    if left {
+        left_as_it_is(&c, UP, "(a)", &a, &answered).await;
+    } else {
+        assert_eq!(
+            answered.status,
+            StatusCode::OK,
+            "the new cells did not take (a) on: {}",
+            shown(&answered.body)
+        );
+        let kind = a.apply(&answered);
+        assert_eq!(kind, "execute", "{}", shown(&answered.body));
+        eprintln!(">>> {UP}: (a) went on to stage '{}'", a.stage);
+    }
 
     let receipted = after_swap(UP, "the receipt of (b)", || {
         c.next(&b.run_token, b.step_seq, &b.stage, cycle_receipt(&b.stage))
@@ -6597,6 +6638,10 @@ async fn real_cell_upgrade() {
         receipted.body["code"],
         receipted.body["decision"]["kind"]
     );
+    if left {
+        left_as_it_is(&c, UP, "(b)", &b, &receipted).await;
+        return;
+    }
     assert_eq!(
         receipted.status,
         StatusCode::OK,
@@ -7464,6 +7509,18 @@ async fn real_cell_rollback() {
     swap_cells(RB, "the new cells", &forward_image, &forward_files, true);
     all_cells_ready(RB, &http, "the new cells").await;
     store_in_use(RB, &forward_files).await;
+    if leaves_the_runs_of("ROLLBACK") {
+        let refused = after_swap(RB, "the rollback cells' own run on the new cells", || {
+            c.next(
+                &fresh_cur.run_token,
+                fresh_cur.step_seq,
+                &fresh_cur.stage,
+                cycle_receipt(&fresh_cur.stage),
+            )
+        })
+        .await;
+        left_as_it_is(&c, RB, "the rollback cells' own run", &fresh_cur, &refused).await;
+    }
     let resumed = after_swap(RB, "the left run on the new cells", || {
         c.next(
             &left.run_token,

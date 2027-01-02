@@ -59,6 +59,7 @@ engine_of() {
   6ddd6c0) echo 25 ;;
   7b9904a) echo 27 ;;
   a9aad36) echo 29 ;;
+  f246727) echo 29 ;;
   esac
 }
 
@@ -79,6 +80,7 @@ c9dc5e4a3c40d6edc0e7fff998dd8f7feed92bcf
 6ddd6c0feb22758234daa322f442d2be3559a416
 7b9904a13ccd3f97ef3648b87f1e6db6c467d0d9
 a9aad36f6abba0a01efd943c667fa50d15798d24
+f2467278282cf4e98f2c6a87ac831cf4182735e1
 "
 
 # engine_of_ref <image-ref>: the engine of a sha-<commit> image ref, or nothing.

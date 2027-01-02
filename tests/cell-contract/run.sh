@@ -39,6 +39,17 @@ STORE_DIR=""
 # A Tamma source tree (the folder that holds apps/tamma-elsa) whose cell reads its
 # flows from a signed store, and so can be built to trust this run's store.
 reads_store() { grep -q BRAIN_FLOWS_TEST_STORE_KEY "$1/apps/tamma-elsa/src/Tamma.ElsaServer/Dockerfile"; }
+# What the cells of the Tamma source tree $1 mark a run they start with, or nothing for
+# cells that do not mark it. Cells leave an open run with another mark than theirs as it is.
+run_format() {
+  sed -nE 's/^[[:space:]]*public const string RunFormat = "([^"]+)";.*/\1/p' \
+    "$1/apps/tamma-elsa/src/Tamma.ElsaServer/BrainCell/BrainCellBridgeService.cs"
+}
+# Whether the cells under test leave the runs of the cells of source tree $1 as they are: 1 or 0.
+leaves_runs_of() {
+  local own; own="$(run_format "$TAMMA_CHECKOUT")"
+  if [[ -n "$own" && "$own" != "$(run_format "$1")" ]]; then echo 1; else echo 0; fi
+}
 # The cell engine of the Tamma source tree $1 (commit $2): its one declaration
 # `const int ApiVersion = N;` in BrainEngine.cs, read in one pass. Anything else (no
 # file, no declaration, two, or N < 1) fails the run, except for the cells from
@@ -535,6 +546,9 @@ if [[ "${UPGRADE_RUNS:-0}" == "1" ]]; then
       "${baseline_dc[@]}" up -d --wait --wait-timeout 180 dispatch-observer desktop-cell-1 desktop-cell-2 saas-cell-1 saas-cell-2
   fi
   export CELL_CONTRACT_BASELINE_STORE="$BASELINE_STORE"
+  CELL_CONTRACT_BASELINE_RUNS_LEFT="$(leaves_runs_of "$PRE_UPGRADE_DIR")"
+  export CELL_CONTRACT_BASELINE_RUNS_LEFT
+  echo ">>> Upgrade check: the new cells leave the baseline's runs as they are: $CELL_CONTRACT_BASELINE_RUNS_LEFT"
   export DESKTOP_CELL_URL="http://127.0.0.1:$DESKTOP_CELL_1_PORT"
   export DESKTOP_CELL_2_URL="http://127.0.0.1:$DESKTOP_CELL_2_PORT"
   export SAAS_CELL_URL="http://127.0.0.1:$SAAS_CELL_1_PORT"
@@ -668,6 +682,9 @@ if [[ -n "${ROLLBACK_REF:-}" ]]; then
   fi
   CELL_CONTRACT_ROLLBACK_ENGINE="$(cell_engine "$ROLLBACK_DIR" "$rollback_sha")"
   export CELL_CONTRACT_ROLLBACK_ENGINE
+  CELL_CONTRACT_ROLLBACK_RUNS_LEFT="$(leaves_runs_of "$ROLLBACK_DIR")"
+  export CELL_CONTRACT_ROLLBACK_RUNS_LEFT
+  echo ">>> Rollback check: the new cells leave the rollback cells' runs as they are: $CELL_CONTRACT_ROLLBACK_RUNS_LEFT"
   echo ">>> Rollback check: the rollback cells are engine $CELL_CONTRACT_ROLLBACK_ENGINE, flow store: $CELL_CONTRACT_ROLLBACK_STORE"
   docker build -t "$ROLLBACK_IMAGE" ${ROLLBACK_BUILD_ARGS[@]+"${ROLLBACK_BUILD_ARGS[@]}"} \
     -f "$ROLLBACK_DIR/apps/tamma-elsa/src/Tamma.ElsaServer/Dockerfile" \

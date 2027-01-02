@@ -283,7 +283,7 @@ Both pools run `sha-6ddd6c0`. CI's cell contract job "live sha-6ddd6c0" checks `
 
 #### Moving the cells to `sha-7b9904a` (engine 27): done
 
-Both pools run `sha-7b9904a`. CI's cell contract job "live sha-7b9904a" checks `sha-7b9904a` on real cells (including engine 26 `approval_changes`, `#908` waiting-parent `continue`, unchanged old-client behaviour while the gateway does not declare `temporary_error_retry`, upgrade from `6ddd6c0f` with paused runs, and rollback to `6ddd6c0f`).
+Both pools ran `sha-7b9904a` until they moved to engine 29 (below). CI checked `sha-7b9904a` on real cells (including engine 26 `approval_changes`, `#908` waiting-parent `continue`, unchanged old-client behaviour while the gateway does not declare `temporary_error_retry`, upgrade from `6ddd6c0f` with paused runs, and rollback to `6ddd6c0f`).
 
 1. **SaaS first, then Desktop**, using a whole-pool move (`pool_upgrade_action=upgrade`, `pool_upgrade_image_tag=sha-7b9904a`), setting `TAMMA_ELSA_TAG_SAAS` and `TAMMA_ELSA_TAG_DESKTOP` to `sha-7b9904a`, and running one normal deploy afterwards to clear both pins.
 
@@ -297,7 +297,7 @@ Both pools run `sha-7b9904a`. CI's cell contract job "live sha-7b9904a" checks `
 
 #### Moving the cells to engine 29 (`release/engine-29`)
 
-Both pools run `sha-7b9904a` (engine 27). Engine 28 is skipped; the next move target is engine 29 (`release/engine-29`, which carries `#933`, `#934`, `#935`, `#938`, `#939` with engine 27's closing, retention, cancel, and list behaviour unchanged). CI's cell contract job checks the pinned engine 29 commit on real cells (`#934`, `#935`, `#938`, `#939`, upgrade from `7b9904a1` with paused runs, and rollback to `7b9904a1`). The whole-pool move rehearsal (`tests/cell-upgrade/rehearse.sh`) moves `sha-7b9904a` -> engine 29 -> restore `sha-7b9904a` end-to-end.
+Both pools run `sha-a9aad36` (engine 29, `release/engine-29`, which carries `#933`, `#934`, `#935`, `#938`, `#939` with engine 27's closing, retention, cancel, and list behaviour unchanged; engine 28 was skipped). The next move target is `sha-f246727` (`#946`), engine 29 as well. CI's cell contract jobs check both commits on real cells, each with an upgrade from the cells before it with paused runs and a rollback to them. `sha-f246727` leaves a run that `sha-a9aad36` started as it is: the run stays listed and its person can cancel it, but it does not go on there. So this move, like the way back and forward again, is made with no open run. The whole-pool move rehearsal (`tests/cell-upgrade/rehearse.sh`) moves `sha-7b9904a` -> `sha-f246727` -> restore `sha-7b9904a` end-to-end.
 
 Deploy in this order:
 
