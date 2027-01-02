@@ -586,10 +586,10 @@ async fn answered_step_and_ended_run_hold_after_48h_redis_expiry() {
     assert_eq!(early_dup.status, StatusCode::CONFLICT, "{}", early_dup.body);
     assert_eq!(t.desktop[0].hits_on(PATH_NEXT_STEP).len(), before_hits);
 
-    // 2. 3 days later: expire every TTL key (`:hwm:`, `:idem:`, `:dpop:`).
+    // 2. 3 days later: expire every key that lives no longer (`:hwm:`, `:idem:`, `:dpop:`).
     t.h.advance(3 * DAY_MS);
     for k in m.key_names() {
-        if m.pttl(&k).is_some() {
+        if m.pttl(&k).is_some_and(|ms| ms <= 3 * DAY_MS) {
             m.expire_now(&k);
         }
     }
@@ -626,13 +626,13 @@ async fn answered_step_and_ended_run_hold_after_48h_redis_expiry() {
     let after_complete_hits = t.desktop[0].hits_on(PATH_NEXT_STEP).len();
     assert_eq!(after_complete_hits, before_hits + 1);
 
-    // 4. Another 3 days later: expire every TTL key (`:hwm:`, `:idem:`, `:dpop:`)
-    //    again. The run has ended (`:pos:` was cleared, `:term:` remains).
+    // 4. Another 3 days later: expire those keys again. The run has ended
+    //    (`:pos:` was cleared, `:term:` stays for 7 days).
     //    Re-sending step 2's old token returns the recorded ending without
     //    calling the cell.
     t.h.advance(3 * DAY_MS);
     for k in m.key_names() {
-        if m.pttl(&k).is_some() {
+        if m.pttl(&k).is_some_and(|ms| ms <= 3 * DAY_MS) {
             m.expire_now(&k);
         }
     }

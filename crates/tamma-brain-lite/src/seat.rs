@@ -969,6 +969,10 @@ impl<S: SeatStorage> SeatService<S> {
                 match self.idem.lookup(&key, &fp, now) {
                     IdemOutcome::Hit(b) => return Ok(LiteResponse::replay(b.to_vec())),
                     IdemOutcome::Unavailable => return Err(STORAGE_UNAVAILABLE),
+                    IdemOutcome::SeatErased => {
+                        return Err(CoreError::Unauthorized("device has been revoked"))
+                    }
+                    IdemOutcome::RootClosed => return Err(CoreError::InstanceFinished),
                     IdemOutcome::Conflict => {
                         return Err(CoreError::Conflict(
                             "client_request_id reused with a different request",
@@ -1044,6 +1048,10 @@ impl<S: SeatStorage> SeatService<S> {
                 // The answer could not be cached: a retry would start a second
                 // run, so do not hand this one out.
                 IdemOutcome::Unavailable => return Err(STORAGE_UNAVAILABLE),
+                IdemOutcome::SeatErased => {
+                    return Err(CoreError::Unauthorized("device has been revoked"))
+                }
+                IdemOutcome::RootClosed => return Err(CoreError::InstanceFinished),
                 IdemOutcome::Conflict => return Err(STORAGE_UNAVAILABLE),
             }
         }
@@ -1163,6 +1171,10 @@ impl<S: SeatStorage> SeatService<S> {
         match self.idem.lookup(&key, &fp, now) {
             IdemOutcome::Hit(b) => return Ok(LiteResponse::replay(b.to_vec())),
             IdemOutcome::Unavailable => return Err(STORAGE_UNAVAILABLE),
+            IdemOutcome::SeatErased => {
+                return Err(CoreError::Unauthorized("device has been revoked"))
+            }
+            IdemOutcome::RootClosed => return Err(CoreError::InstanceFinished),
             IdemOutcome::Conflict => {
                 self.signal(&seat, Signal::OutOfOrder, now)?;
                 return Err(CoreError::Conflict(
@@ -1199,6 +1211,10 @@ impl<S: SeatStorage> SeatService<S> {
             IdemOutcome::Miss => {}
             IdemOutcome::Hit(existing) => return Ok(LiteResponse::replay(existing.to_vec())),
             IdemOutcome::Unavailable => return Err(STORAGE_UNAVAILABLE),
+            IdemOutcome::SeatErased => {
+                return Err(CoreError::Unauthorized("device has been revoked"))
+            }
+            IdemOutcome::RootClosed => return Err(CoreError::InstanceFinished),
             IdemOutcome::Conflict => {
                 return Err(CoreError::Conflict(
                     tamma_brain_core::error::DIFFERENT_RECEIPT,
@@ -1253,6 +1269,10 @@ impl<S: SeatStorage> SeatService<S> {
                 match self.idem.lookup(&key, &fp, now) {
                     IdemOutcome::Hit(b) => return Ok(LiteResponse::replay(b.to_vec())),
                     IdemOutcome::Unavailable => return Err(STORAGE_UNAVAILABLE),
+                    IdemOutcome::SeatErased => {
+                        return Err(CoreError::Unauthorized("device has been revoked"))
+                    }
+                    IdemOutcome::RootClosed => return Err(CoreError::InstanceFinished),
                     IdemOutcome::Conflict => {
                         cid_conflict = true;
                         None
@@ -1282,6 +1302,10 @@ impl<S: SeatStorage> SeatService<S> {
             match self.idem.lookup(&key, &fp, now) {
                 IdemOutcome::Hit(b) => return Ok(LiteResponse::replay(b.to_vec())),
                 IdemOutcome::Unavailable => return Err(STORAGE_UNAVAILABLE),
+                IdemOutcome::SeatErased => {
+                    return Err(CoreError::Unauthorized("device has been revoked"))
+                }
+                IdemOutcome::RootClosed => return Err(CoreError::InstanceFinished),
                 IdemOutcome::Conflict => {
                     wait_conflict = true;
                 }
@@ -1349,6 +1373,10 @@ impl<S: SeatStorage> SeatService<S> {
             IdemOutcome::Miss => {}
             IdemOutcome::Hit(existing) => return Ok(LiteResponse::replay(existing.to_vec())),
             IdemOutcome::Unavailable => return Err(STORAGE_UNAVAILABLE),
+            IdemOutcome::SeatErased => {
+                return Err(CoreError::Unauthorized("device has been revoked"))
+            }
+            IdemOutcome::RootClosed => return Err(CoreError::InstanceFinished),
             IdemOutcome::Conflict => {
                 return Err(CoreError::Conflict(
                     "a different response was already submitted for this wait",
@@ -1384,6 +1412,10 @@ impl<S: SeatStorage> SeatService<S> {
         match self.idem.lookup(&key, &fp, now) {
             IdemOutcome::Hit(b) => return Ok(LiteResponse::replay(b.to_vec())),
             IdemOutcome::Unavailable => return Err(STORAGE_UNAVAILABLE),
+            IdemOutcome::SeatErased => {
+                return Err(CoreError::Unauthorized("device has been revoked"))
+            }
+            IdemOutcome::RootClosed => return Err(CoreError::InstanceFinished),
             IdemOutcome::Conflict => {
                 self.signal(&seat, Signal::OutOfOrder, now)?;
                 return Err(CoreError::Conflict("cancel request conflict"));
@@ -1408,6 +1440,10 @@ impl<S: SeatStorage> SeatService<S> {
             IdemOutcome::Miss => {}
             IdemOutcome::Hit(existing) => return Ok(LiteResponse::replay(existing.to_vec())),
             IdemOutcome::Unavailable => return Err(STORAGE_UNAVAILABLE),
+            IdemOutcome::SeatErased => {
+                return Err(CoreError::Unauthorized("device has been revoked"))
+            }
+            IdemOutcome::RootClosed => return Err(CoreError::InstanceFinished),
             IdemOutcome::Conflict => return Err(CoreError::Conflict("cancel request conflict")),
         }
         self.note_head_of(packs, &advanced.response, now);

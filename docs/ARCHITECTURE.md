@@ -201,8 +201,10 @@ Redis is unreachable) and adds `redis_ok` to `/readyz`:
 | Devices | `dev:{<tenant>/<seat>}:active` (hash), `…:revoked` (set) | Lua register (tombstone / key / bootstrap / cap checks) and revoke |
 | Pins | `pin:{<pool>}:<tenant>`, `cell_cnt:{<pool>}` (hash) | Lua compare-and-set + count move |
 
-`{…}` are Redis Cluster hash tags, so each script's keys share a slot. Scripts return
-stored fingerprints and device keys, and the client compares them in constant time. Any
+Standalone Redis is the supported deployment (Redis Cluster is not supported);
+atomic Lua scripts may touch keys across namespaces (for example a run's key,
+its ownership index, and the seat's erasure marker). Scripts return stored
+fingerprints and device keys, and the client compares them in constant time. Any
 Redis error fails closed: a proof counts as replayed, idempotent paths return `409`,
 devices are unknown, and placement fails rather than guessing. Errors are logged with
 the operation name and error kind only.

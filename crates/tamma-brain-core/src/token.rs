@@ -78,6 +78,11 @@ const V5_FLAG_CONTINUED: u8 = 0x80;
 /// steps that announce `accepts_checks_absent`, so every other token stays
 /// byte-for-byte identical to v2–v7 and older tokens decode with an empty list.
 const PLAINTEXT_VERSION_V8: u8 = 8;
+/// v5 plus, in order: `ran_stages` (u64) when [`V5_FLAG_TRACKS_RAN`] is set,
+/// pending child instances/spawns (`u8` count, may be 0), `continued_at_ms`
+/// (u64) when [`V5_FLAG_CONTINUED`] is set, `step_accepts_checks_absent` (`u8`
+/// bitmask, may be 0), and a 16-byte `root_run_id` trailer when `depth >= 2`.
+const PLAINTEXT_VERSION_V9: u8 = 9;
 const ABSENT_MASK_BUILD: u8 = 0x01;
 const ABSENT_MASK_LINT: u8 = 0x02;
 const ABSENT_MASK_TYPECHECK: u8 = 0x04;
@@ -193,6 +198,9 @@ pub struct RunClaims {
     pub prev_receipt_hash: [u8; 32],
     /// Parent run for sub-workflow children.
     pub parent_run_id: Option<Uuid>,
+    /// Root run id for nested children (`depth >= 2`), so every run in a tree
+    /// maps to its root without extra lookups. `None` for depth 0 and 1.
+    pub root_run_id: Option<Uuid>,
     /// 0 for root runs; bounded by `MAX_WORKFLOW_DEPTH`.
     pub depth: u8,
     /// Children awaiting fan-in at the current (fan-out) stage.
@@ -321,6 +329,23 @@ impl RunClaims {
 
     pub fn is_v3(&self) -> bool {
         self.protocol_v3
+    }
+
+    /// The root run id for this run (self for roots, `parent_run_id` for
+    /// depth-1 children, or the explicit `root_run_id` for deeper children).
+    pub fn root_run_id(&self) -> Uuid {
+        self.root_run_id
+            .or(self.parent_run_id)
+            .unwrap_or(self.run_id)
+    }
+
+    /// Returns the root run id when unambiguous, or `Err(CoreError::UnknownInstance)`
+    /// for a nested (depth >= 2) token that lacks an explicit `root_run_id`.
+    pub fn require_known_root(&self) -> CoreResult<Uuid> {
+        if self.depth >= 2 && self.root_run_id.is_none() {
+            return Err(CoreError::UnknownInstance);
+        }
+        Ok(self.root_run_id())
     }
 
     /// True when this non-terminal run opted into `approval_changes`.
@@ -630,6 +655,7 @@ fn encode_claims(c: &RunClaims) -> Vec<u8> {
     let needs_v4 = c.total_steps > u16::MAX as u32;
     // Only a full, matching list: anything else would pair a child with
     // another child's instance.
+    let needs_v9 = c.root_run_id.is_some();
     let needs_v7 = !c.pending_child_instances.is_empty()
         && c.pending_child_instances.len() == c.pending_children.len()
         && c.pending_child_spawns.len() == c.pending_children.len()
@@ -639,8 +665,8 @@ fn encode_claims(c: &RunClaims) -> Vec<u8> {
     } else {
         absent_checks_to_mask(&c.step_accepts_checks_absent)
     };
-    let needs_v8 = accepts_mask != 0;
-    let needs_v6 = c.tracks_ran && !needs_v7 && !needs_v8;
+    let needs_v8 = accepts_mask != 0 && !needs_v9;
+    let needs_v6 = c.tracks_ran && !needs_v7 && !needs_v8 && !needs_v9;
     let sealed = (c.sealed_capabilities << V5_SEALED_SHIFT) & V5_SEALED_MASK;
     let needs_v5 = c.optional_max_turns
         || c.protocol_v3
@@ -648,6 +674,7 @@ fn encode_claims(c: &RunClaims) -> Vec<u8> {
         || needs_v6
         || needs_v7
         || needs_v8
+        || needs_v9
         || c.continued_at_ms != 0;
     if !needs_v4 && !needs_v5 && c.pending_wait.is_none() && c.user_decisions.is_empty() {
         w.0[0] = PLAINTEXT_VERSION_V2;
@@ -686,7 +713,9 @@ fn encode_claims(c: &RunClaims) -> Vec<u8> {
         w.str(d);
     }
     if needs_v4 || needs_v5 {
-        w.0[0] = if needs_v8 {
+        w.0[0] = if needs_v9 {
+            PLAINTEXT_VERSION_V9
+        } else if needs_v8 {
             PLAINTEXT_VERSION_V8
         } else if needs_v7 {
             PLAINTEXT_VERSION_V7
@@ -709,28 +738,36 @@ fn encode_claims(c: &RunClaims) -> Vec<u8> {
             if c.protocol_v3 {
                 v5 |= V5_FLAG_PROTOCOL_V3;
             }
-            if (needs_v7 || needs_v8) && c.tracks_ran {
+            if (needs_v7 || needs_v8 || needs_v9) && c.tracks_ran {
                 v5 |= V5_FLAG_TRACKS_RAN;
             }
             w.u8(v5);
         }
-        if needs_v6 || ((needs_v7 || needs_v8) && c.tracks_ran) {
+        if needs_v6 || ((needs_v7 || needs_v8 || needs_v9) && c.tracks_ran) {
             w.u64(c.ran_stages);
         }
-        if needs_v7 {
-            w.u8(c.pending_child_instances.len() as u8);
-            for i in &c.pending_child_instances {
+        if needs_v7 || needs_v9 {
+            let n = if needs_v7 {
+                c.pending_child_instances.len()
+            } else {
+                0
+            };
+            w.u8(n as u8);
+            for i in c.pending_child_instances.iter().take(n) {
                 w.str(i);
             }
-            for t in &c.pending_child_spawns {
+            for t in c.pending_child_spawns.iter().take(n) {
                 w.0.extend_from_slice(t);
             }
         }
         if c.continued_at_ms != 0 {
             w.u64(c.continued_at_ms);
         }
-        if needs_v8 {
+        if needs_v8 || needs_v9 {
             w.u8(accepts_mask);
+        }
+        if let Some(root) = c.root_run_id {
+            w.0.extend_from_slice(root.as_bytes());
         }
     }
     w.0
@@ -741,7 +778,8 @@ fn decode_claims(b: &[u8]) -> Option<RunClaims> {
     let version = r.u8()?;
     if !matches!(
         version,
-        PLAINTEXT_VERSION_V8
+        PLAINTEXT_VERSION_V9
+            | PLAINTEXT_VERSION_V8
             | PLAINTEXT_VERSION_V7
             | PLAINTEXT_VERSION_V6
             | PLAINTEXT_VERSION_V5
@@ -883,7 +921,7 @@ fn decode_claims(b: &[u8]) -> Option<RunClaims> {
         protocol_v3 = v5 & V5_FLAG_PROTOCOL_V3 != 0;
         sealed_capabilities = (v5 & V5_SEALED_MASK) >> V5_SEALED_SHIFT;
         continued = v5 & V5_FLAG_CONTINUED != 0;
-        if version == PLAINTEXT_VERSION_V7 || version == PLAINTEXT_VERSION_V8 {
+        if version >= PLAINTEXT_VERSION_V7 {
             tracks_ran = v5 & V5_FLAG_TRACKS_RAN != 0;
         }
     }
@@ -893,9 +931,9 @@ fn decode_claims(b: &[u8]) -> Option<RunClaims> {
     }
     let mut pending_child_instances = Vec::new();
     let mut pending_child_spawns = Vec::new();
-    if version == PLAINTEXT_VERSION_V7 {
+    if version == PLAINTEXT_VERSION_V7 || version == PLAINTEXT_VERSION_V9 {
         let n = r.u8()? as usize;
-        if n == 0 || n != pending_children.len() {
+        if (version == PLAINTEXT_VERSION_V7 && n == 0) || (n > 0 && n != pending_children.len()) {
             return None;
         }
         for _ in 0..n {
@@ -909,14 +947,19 @@ fn decode_claims(b: &[u8]) -> Option<RunClaims> {
     if continued {
         continued_at_ms = r.u64()?;
     }
-    let step_accepts_checks_absent = if version == PLAINTEXT_VERSION_V8 {
+    let step_accepts_checks_absent = if version >= PLAINTEXT_VERSION_V8 {
         let mask = r.u8()?;
-        if mask == 0 || (mask & !ABSENT_MASK_ALL) != 0 {
+        if (version == PLAINTEXT_VERSION_V8 && mask == 0) || (mask & !ABSENT_MASK_ALL) != 0 {
             return None;
         }
         absent_checks_from_mask(mask)
     } else {
         Vec::new()
+    };
+    let root_run_id = if version >= PLAINTEXT_VERSION_V9 {
+        Some(Uuid::from_slice(r.take(16)?).ok()?)
+    } else {
+        None
     };
     if !r.0.is_empty() {
         return None;
@@ -937,6 +980,7 @@ fn decode_claims(b: &[u8]) -> Option<RunClaims> {
         flags,
         prev_receipt_hash,
         parent_run_id,
+        root_run_id,
         depth,
         pending_children,
         pending_child_instances,
@@ -986,6 +1030,7 @@ mod tests {
             flags: 0,
             prev_receipt_hash: crate::util::sha256(&[b"genesis"]),
             parent_run_id: Some(Uuid::new_v4()),
+            root_run_id: None,
             depth: 1,
             pending_children: vec![Uuid::new_v4(), Uuid::new_v4()],
             pending_child_instances: Vec::new(),
@@ -1468,5 +1513,47 @@ mod tests {
         c.step_accepts_checks_absent.clear();
         assert_eq!(encode_claims(&c)[0], PLAINTEXT_VERSION_V6);
         assert_eq!(decode_claims(&encode_claims(&c)), Some(c));
+    }
+
+    #[test]
+    fn v9_round_trips_root_run_id_with_and_without_v7_v8_fields() {
+        use tamma_brain_protocol::AbsentCheck;
+        let codec = TokenCodec::generate(0);
+        let root = Uuid::new_v4();
+        let parent = Uuid::new_v4();
+
+        // 1. Minimal v9 (root_run_id only, no step_accepts_checks_absent, no pending children).
+        let mut c = fixed_claims();
+        c.parent_run_id = Some(parent);
+        c.root_run_id = Some(root);
+        c.depth = 2;
+        let bytes = encode_claims(&c);
+        assert_eq!(bytes[0], PLAINTEXT_VERSION_V9);
+        assert_eq!(decode_claims(&bytes), Some(c.clone()));
+        let sealed = codec.seal(&c).expect("seal");
+        assert_eq!(codec.open(&sealed, 2_000).expect("open"), c);
+
+        // 2. v9 combined with step_accepts_checks_absent, tracks_ran, continued_at_ms.
+        c.tracks_ran = true;
+        c.ran_stages = 0b101;
+        c.continued_at_ms = 9_999;
+        c.step_accepts_checks_absent = vec![AbsentCheck::Typecheck];
+        let bytes_full = encode_claims(&c);
+        assert_eq!(bytes_full[0], PLAINTEXT_VERSION_V9);
+        assert_eq!(decode_claims(&bytes_full), Some(c.clone()));
+
+        // 3. v9 with pending children (v7 fields + root_run_id).
+        c.step_accepts_checks_absent.clear();
+        let child = Uuid::new_v4();
+        c.pending_children = vec![child];
+        c.pending_child_instances = vec!["elsa-child-1".into()];
+        c.pending_child_spawns = vec![[0x42u8; 16]];
+        let bytes_children = encode_claims(&c);
+        assert_eq!(bytes_children[0], PLAINTEXT_VERSION_V9);
+        assert_eq!(decode_claims(&bytes_children), Some(c.clone()));
+
+        // 4. Truncated v9 trailer is rejected.
+        let truncated = &bytes[..bytes.len() - 1];
+        assert!(decode_claims(truncated).is_none());
     }
 }

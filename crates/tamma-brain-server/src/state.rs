@@ -535,6 +535,7 @@ impl AppState {
                 tick.tick().await;
                 let now = st.now();
                 st.idem.purge_expired(now);
+                st.auth.seats.purge_expired(now);
                 st.auth.dpop.replay_store().purge(now);
                 st.auth.devices.purge_erased(now);
                 st.limiter.purge_idle(now);
@@ -547,6 +548,7 @@ impl AppState {
                 st.engine
                     .watermarker()
                     .purge_before(now.saturating_sub(7 * 24 * 3_600_000));
+                st.engine.watermarker().purge_erased(now);
             }
         })
     }

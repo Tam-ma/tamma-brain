@@ -18,7 +18,8 @@
 //! with the server key. Without the key a tag can be neither forged nor
 //! linked to a seat.
 
-use dashmap::DashMap;
+use std::{collections::HashMap, sync::Mutex};
+
 use hmac::{Hmac, Mac};
 use sha2::Sha256;
 
@@ -131,18 +132,29 @@ pub struct Attribution {
     pub watermark_id: String,
 }
 
+#[derive(Default)]
+struct LedgerState {
+    ledger: HashMap<u32, Vec<Attribution>>,
+    erased: HashMap<(String, String), u64>,
+}
+
 pub struct Watermarker {
     mac: HmacSha256,
     /// Keyed with the child-run-id key ([`Watermarker::child_run_id`]).
     child_ids: HmacSha256,
-    ledger: DashMap<u32, Vec<Attribution>>,
+    state: Mutex<LedgerState>,
     ledger_cap_per_tag: usize,
 }
 
 impl std::fmt::Debug for Watermarker {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let len = self
+            .state
+            .lock()
+            .map(|s| s.ledger.len())
+            .unwrap_or_default();
         f.debug_struct("Watermarker")
-            .field("ledger_tags", &self.ledger.len())
+            .field("ledger_tags", &len)
             .finish_non_exhaustive()
     }
 }
@@ -156,7 +168,7 @@ impl Watermarker {
         Some(Self {
             mac: HmacSha256::new_from_slice(material).ok()?,
             child_ids: child_run_id_mac(material),
-            ledger: DashMap::new(),
+            state: Mutex::new(LedgerState::default()),
             ledger_cap_per_tag: 64,
         })
     }
@@ -168,9 +180,13 @@ impl Watermarker {
             mac: HmacSha256::new_from_slice(&material)
                 .unwrap_or_else(|_| unreachable!("hmac accepts any length")),
             child_ids: child_run_id_mac(&material),
-            ledger: DashMap::new(),
+            state: Mutex::new(LedgerState::default()),
             ledger_cap_per_tag: 64,
         }
+    }
+
+    fn lock_state(&self) -> std::sync::MutexGuard<'_, LedgerState> {
+        self.state.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     /// The run id a client gets for the Elsa child `instance` of the run
@@ -221,10 +237,19 @@ impl Watermarker {
     }
 
     /// Render the watermarked agreements block and record attribution.
+    /// Does nothing to the ledger if `(tenant, seat)` is currently erased.
     pub fn embed(&self, tenant: &str, seat: &str, step: &str, now_ms: u64) -> (String, String) {
         let tag = self.tag(tenant, seat, step);
         let id = self.watermark_id(tenant, seat, step);
-        let mut entry = self.ledger.entry(tag).or_default();
+        let mut st = self.lock_state();
+        let seat_key = (tenant.to_string(), seat.to_string());
+        if let Some(&until_ms) = st.erased.get(&seat_key) {
+            if now_ms < until_ms {
+                return (render(tag), id);
+            }
+            st.erased.remove(&seat_key);
+        }
+        let entry = st.ledger.entry(tag).or_default();
         if !entry
             .iter()
             .any(|a| a.step_id == step && a.seat_id == seat && a.tenant_id == tenant)
@@ -240,14 +265,15 @@ impl Watermarker {
                 watermark_id: id.clone(),
             });
         }
-        drop(entry);
+        drop(st);
         (render(tag), id)
     }
 
     /// Recover the seat a (possibly reformatted) leaked brief was issued to.
     pub fn attribute(&self, text: &str) -> Option<Attribution> {
         let tag = extract(text)?;
-        let candidates = self.ledger.get(&tag)?;
+        let st = self.lock_state();
+        let candidates = st.ledger.get(&tag)?;
         candidates
             .iter()
             .rev()
@@ -257,8 +283,9 @@ impl Watermarker {
 
     /// Drop every ledger entry of a seat (seat erasure). Returns how many.
     pub fn forget_seat(&self, tenant: &str, seat: &str) -> usize {
+        let mut st = self.lock_state();
         let mut n = 0;
-        self.ledger.retain(|_, v| {
+        st.ledger.retain(|_, v| {
             let before = v.len();
             v.retain(|a| !(a.tenant_id == tenant && a.seat_id == seat));
             n += before - v.len();
@@ -267,12 +294,39 @@ impl Watermarker {
         n
     }
 
+    /// Drop every ledger entry of a seat and block new ledger entries for it
+    /// until `until_ms` under the same lock.
+    pub fn forget_seat_until(&self, tenant: &str, seat: &str, until_ms: u64) -> usize {
+        let mut st = self.lock_state();
+        let mut n = 0;
+        st.ledger.retain(|_, v| {
+            let before = v.len();
+            v.retain(|a| !(a.tenant_id == tenant && a.seat_id == seat));
+            n += before - v.len();
+            !v.is_empty()
+        });
+        st.erased
+            .insert((tenant.to_string(), seat.to_string()), until_ms);
+        n
+    }
+
     /// Drop ledger entries older than `cutoff_ms` (persist via the audit sink first).
     pub fn purge_before(&self, cutoff_ms: u64) {
-        self.ledger.retain(|_, v| {
+        let mut st = self.lock_state();
+        st.ledger.retain(|_, v| {
             v.retain(|a| a.issued_at_ms >= cutoff_ms);
             !v.is_empty()
         });
+    }
+
+    /// Drop expired erased-seat markers.
+    pub fn purge_erased(&self, now_ms: u64) {
+        self.lock_state().erased.retain(|_, until| *until > now_ms);
+    }
+
+    /// Number of tracked erased-seat markers (for testing).
+    pub fn erased_len(&self) -> usize {
+        self.lock_state().erased.len()
     }
 }
 

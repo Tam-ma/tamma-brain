@@ -242,17 +242,17 @@ async fn a_run_that_ended_another_way_says_so() {
             open_actions: Vec::new(),
         })
     };
-    let cancel = || c.post(CANCEL, json!({"run_id": id}));
     home.cancel_next_with(ended(HaltCode::RunExpired));
-    let r = cancel().await;
+    let r = c.post(CANCEL, json!({"run_id": id})).await;
     assert_eq!(r.status, StatusCode::OK, "{}", r.body);
     assert_eq!(r.body["outcome"], "already_ended", "{}", r.body);
     assert_eq!(
         (&r.body["ended"], &r.body["ended_code"]),
         (&json!("halt"), &json!("run_expired"))
     );
+    let (id, _) = run(&c, true).await;
     home.cancel_next_with(InternalCellDecision::Complete(None));
-    let r = cancel().await;
+    let r = c.post(CANCEL, json!({"run_id": id})).await;
     assert_eq!(r.body["ended"], "complete", "{}", r.body);
     assert_eq!(r.body.get("ended_code"), None);
     assert_eq!(r.body.get("done_actions"), None);
@@ -288,8 +288,9 @@ async fn a_run_that_ended_another_way_says_so() {
             Value::Null,
         ),
     ] {
+        let (id, _) = run(&c, true).await;
         first.fail_next_with_body(200, done(decision));
-        let r = cancel().await;
+        let r = c.post(CANCEL, json!({"run_id": id})).await;
         assert_eq!(r.body["outcome"], outcome, "{}", r.body);
         assert_eq!(
             (&r.body["ended"], &r.body["ended_code"]),
@@ -302,23 +303,29 @@ async fn a_run_that_ended_another_way_says_so() {
             json!(["push", "merge_pull_request"])
         );
     }
+    let (id, _) = run(&c, true).await;
     first.fail_next_with_error(409, "instance_finished");
-    let r = cancel().await;
+    let r = c.post(CANCEL, json!({"run_id": id})).await;
     assert_eq!(r.body["outcome"], "already_ended", "{}", r.body);
     assert_eq!(r.body.get("open_actions"), None);
     // A merge that was on its way may have been done.
+    let (id, _) = run(&c, true).await;
     home.cancel_next_with(InternalCellDecision::Halt(HaltReason {
         code: HaltCode::Cancelled,
         message: "over".into(),
         reason_code: None,
         open_actions: vec!["merge_pull_request".into(), "not an\nid".into()],
     }));
-    let r = cancel().await;
+    let r = c.post(CANCEL, json!({"run_id": id})).await;
     assert_eq!(r.body["outcome"], "cancelled", "{}", r.body);
     assert_eq!(r.body["open_actions"], json!(["merge_pull_request"]));
     // Never taken for the end of the run.
+    let (id, _) = run(&c, true).await;
     home.cancel_next_with(execute("plan"));
-    assert_eq!(cancel().await.status, StatusCode::BAD_GATEWAY);
+    assert_eq!(
+        c.post(CANCEL, json!({"run_id": id})).await.status,
+        StatusCode::BAD_GATEWAY
+    );
 }
 
 fn waiting(n: u64, run_id: &str) -> InternalOpenRun {

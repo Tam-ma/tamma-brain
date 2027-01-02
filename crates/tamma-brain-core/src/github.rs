@@ -322,6 +322,7 @@ struct Mem {
 pub struct InMemoryGitHubStore {
     inner: Mutex<Mem>,
     limits: QueueLimits,
+    devices: Option<std::sync::Arc<dyn crate::auth::DeviceRegistry>>,
 }
 
 impl Default for InMemoryGitHubStore {
@@ -335,7 +336,22 @@ impl InMemoryGitHubStore {
         Self {
             inner: Mutex::new(Mem::default()),
             limits,
+            devices: None,
         }
+    }
+
+    pub fn with_devices(
+        mut self,
+        devices: std::sync::Arc<dyn crate::auth::DeviceRegistry>,
+    ) -> Self {
+        self.devices = Some(devices);
+        self
+    }
+
+    fn is_seat_erased(&self, seat: &SeatRef) -> bool {
+        self.devices
+            .as_ref()
+            .is_some_and(|d| d.seat_erased(&seat.tenant_id, &seat.seat_id))
     }
 
     fn mem(&self) -> std::sync::MutexGuard<'_, Mem> {
@@ -446,6 +462,9 @@ impl GitHubStore for InMemoryGitHubStore {
         }
         let tenant = link.seat.tenant_id.clone();
         let mut m = self.mem();
+        if self.is_seat_erased(&link.seat) {
+            return Err(CoreError::Unauthorized("device has been revoked"));
+        }
         if let Some(repos) = m.repos.get_mut(&installation_id) {
             // Repos the new link does not allow: unbind the tenant's seats.
             for (r, seats) in repos.iter_mut() {
@@ -510,6 +529,9 @@ impl GitHubStore for InMemoryGitHubStore {
         now_ms: u64,
     ) -> CoreResult<()> {
         let mut m = self.mem();
+        if self.is_seat_erased(seat) {
+            return Err(CoreError::Unauthorized("device has been revoked"));
+        }
         m.repos
             .entry(installation_id)
             .or_default()
@@ -621,6 +643,9 @@ impl GitHubStore for InMemoryGitHubStore {
     fn push(&self, seat: &SeatRef, payload: &str, now_ms: u64) -> CoreResult<u64> {
         let limits = self.limits;
         let mut m = self.mem();
+        if self.is_seat_erased(seat) {
+            return Ok(0);
+        }
         let q = m.queues.entry(seat.clone()).or_default();
         let seq = next_seq(q.last_seq, now_ms);
         q.last_seq = seq;
