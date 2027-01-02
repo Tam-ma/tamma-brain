@@ -1,0 +1,717 @@
+{
+ "about": "Two messages to one run that arrive together. `before` has been answered already. `first` was read and decided, but isn't saved yet, when `meanwhile` arrives, one after the other. Reading, deciding and saving is one operation for each run, so one of the two sides waits. The run stands afterwards as one of `at_the_end` says: as if the messages had come one after the other. No answer says something that isn't true then, and nothing is lost or moved twice. `two_people`: `first` waits for its turn or is being read when somebody else's messages arrive. Who asks, and whether they pay, belongs to each message and is fixed before it waits or reads. So everybody gets the answer they would get alone.",
+ "cases": [
+  {
+   "name": "a report, and meanwhile the person ends the run",
+   "piece": 1,
+   "before": [
+    {
+     "message": "start",
+     "send": {
+      "run_id": "3f0c8a52-1b7e-4a53-9f0e-2f6f5d0a7c11",
+      "computer": "7d1e4c90-52ab-4f6e-8a37-0c9b1f2d3e44",
+      "flow": "sample-flow",
+      "inputs": {
+       "mode": "file_and_link"
+      }
+     }
+    }
+   ],
+   "first": {
+    "message": "report",
+    "send": {
+     "computer": "7d1e4c90-52ab-4f6e-8a37-0c9b1f2d3e44",
+     "run_id": "3f0c8a52-1b7e-4a53-9f0e-2f6f5d0a7c11",
+     "flow": "sample-flow",
+     "version": "2.0.0",
+     "block": "look",
+     "number": 1,
+     "result": "ready",
+     "state": {
+      "tracker": "there"
+     }
+    }
+   },
+   "meanwhile": [
+    {
+     "message": "end",
+     "send": {
+      "run_id": "3f0c8a52-1b7e-4a53-9f0e-2f6f5d0a7c11"
+     }
+    }
+   ],
+   "at_the_end": [
+    {
+     "ended": "cancelled"
+    }
+   ]
+  },
+  {
+   "name": "two different reports of one block: only one is taken",
+   "piece": 1,
+   "before": [
+    {
+     "message": "start",
+     "send": {
+      "run_id": "3f0c8a52-1b7e-4a53-9f0e-2f6f5d0a7c11",
+      "computer": "7d1e4c90-52ab-4f6e-8a37-0c9b1f2d3e44",
+      "flow": "sample-flow",
+      "inputs": {
+       "mode": "file_and_link"
+      }
+     }
+    }
+   ],
+   "first": {
+    "message": "report",
+    "send": {
+     "computer": "7d1e4c90-52ab-4f6e-8a37-0c9b1f2d3e44",
+     "run_id": "3f0c8a52-1b7e-4a53-9f0e-2f6f5d0a7c11",
+     "flow": "sample-flow",
+     "version": "2.0.0",
+     "block": "look",
+     "number": 1,
+     "result": "ready",
+     "state": {
+      "tracker": "there"
+     }
+    }
+   },
+   "meanwhile": [
+    {
+     "message": "report",
+     "send": {
+      "computer": "7d1e4c90-52ab-4f6e-8a37-0c9b1f2d3e44",
+      "run_id": "3f0c8a52-1b7e-4a53-9f0e-2f6f5d0a7c11",
+      "flow": "sample-flow",
+      "version": "2.0.0",
+      "block": "look",
+      "number": 1,
+      "result": "stopped",
+      "state": {}
+     }
+    }
+   ],
+   "at_the_end": [
+    {
+     "block": "file_issue",
+     "number": 2
+    },
+    {
+     "ended": "stopped"
+    }
+   ],
+   "one_is_refused": "already_answered"
+  },
+  {
+   "name": "a second copy of a report, and the next report",
+   "piece": 1,
+   "before": [
+    {
+     "message": "start",
+     "send": {
+      "run_id": "3f0c8a52-1b7e-4a53-9f0e-2f6f5d0a7c11",
+      "computer": "7d1e4c90-52ab-4f6e-8a37-0c9b1f2d3e44",
+      "flow": "sample-flow",
+      "inputs": {
+       "mode": "file_and_link"
+      }
+     }
+    }
+   ],
+   "first": {
+    "message": "report",
+    "send": {
+     "computer": "7d1e4c90-52ab-4f6e-8a37-0c9b1f2d3e44",
+     "run_id": "3f0c8a52-1b7e-4a53-9f0e-2f6f5d0a7c11",
+     "flow": "sample-flow",
+     "version": "2.0.0",
+     "block": "look",
+     "number": 1,
+     "result": "ready",
+     "state": {
+      "tracker": "there"
+     }
+    }
+   },
+   "meanwhile": [
+    {
+     "message": "report",
+     "send": {
+      "computer": "7d1e4c90-52ab-4f6e-8a37-0c9b1f2d3e44",
+      "run_id": "3f0c8a52-1b7e-4a53-9f0e-2f6f5d0a7c11",
+      "flow": "sample-flow",
+      "version": "2.0.0",
+      "block": "look",
+      "number": 1,
+      "result": "ready",
+      "state": {
+       "tracker": "there"
+      }
+     }
+    },
+    {
+     "message": "report",
+     "send": {
+      "computer": "7d1e4c90-52ab-4f6e-8a37-0c9b1f2d3e44",
+      "run_id": "3f0c8a52-1b7e-4a53-9f0e-2f6f5d0a7c11",
+      "flow": "sample-flow",
+      "version": "2.0.0",
+      "block": "file_issue",
+      "number": 2,
+      "result": "filed",
+      "state": {
+       "filed": true,
+       "file_tries": 1
+      }
+     }
+    }
+   ],
+   "at_the_end": [
+    {
+     "block": "link",
+     "number": 3
+    }
+   ]
+  },
+  {
+   "name": "the same start twice",
+   "piece": 1,
+   "before": [],
+   "first": {
+    "message": "start",
+    "send": {
+     "run_id": "3f0c8a52-1b7e-4a53-9f0e-2f6f5d0a7c11",
+     "computer": "7d1e4c90-52ab-4f6e-8a37-0c9b1f2d3e44",
+     "flow": "sample-flow",
+     "inputs": {
+      "mode": "file_and_link"
+     }
+    }
+   },
+   "meanwhile": [
+    {
+     "message": "start",
+     "send": {
+      "run_id": "3f0c8a52-1b7e-4a53-9f0e-2f6f5d0a7c11",
+      "computer": "7d1e4c90-52ab-4f6e-8a37-0c9b1f2d3e44",
+      "flow": "sample-flow",
+      "inputs": {
+       "mode": "file_and_link"
+      }
+     }
+    }
+   ],
+   "at_the_end": [
+    {
+     "block": "look",
+     "number": 1
+    }
+   ]
+  }
+ ],
+ "two_people": [
+  {
+   "name": "a report, and meanwhile somebody else asks for their own run",
+   "piece": 1,
+   "before": [
+    {
+     "person": "p",
+     "message": "start",
+     "send": {
+      "run_id": "3f0c8a52-1b7e-4a53-9f0e-2f6f5d0a7c11",
+      "computer": "7d1e4c90-52ab-4f6e-8a37-0c9b1f2d3e44",
+      "flow": "sample-flow",
+      "inputs": {
+       "mode": "file_and_link"
+      }
+     }
+    },
+    {
+     "person": "q",
+     "message": "start",
+     "send": {
+      "run_id": "9b2d7f10-6c3e-4f58-8a41-1e5a7c0d2b33",
+      "computer": "7d1e4c90-52ab-4f6e-8a37-0c9b1f2d3e44",
+      "flow": "sample-flow",
+      "inputs": {
+       "mode": "file_and_link"
+      }
+     }
+    }
+   ],
+   "first": {
+    "person": "p",
+    "message": "report",
+    "send": {
+     "computer": "7d1e4c90-52ab-4f6e-8a37-0c9b1f2d3e44",
+     "run_id": "3f0c8a52-1b7e-4a53-9f0e-2f6f5d0a7c11",
+     "flow": "sample-flow",
+     "version": "2.0.0",
+     "block": "look",
+     "number": 1,
+     "result": "ready",
+     "state": {
+      "tracker": "there"
+     }
+    },
+    "expect": {
+     "status": 200,
+     "run_id": "3f0c8a52-1b7e-4a53-9f0e-2f6f5d0a7c11",
+     "number": 2
+    }
+   },
+   "meanwhile": [
+    {
+     "person": "q",
+     "message": "where",
+     "send": {
+      "run_id": "9b2d7f10-6c3e-4f58-8a41-1e5a7c0d2b33"
+     },
+     "expect": {
+      "status": 200,
+      "run_id": "9b2d7f10-6c3e-4f58-8a41-1e5a7c0d2b33",
+      "number": 1
+     }
+    }
+   ],
+   "open_at_the_end": {
+    "p": [
+     "3f0c8a52-1b7e-4a53-9f0e-2f6f5d0a7c11"
+    ],
+    "q": [
+     "9b2d7f10-6c3e-4f58-8a41-1e5a7c0d2b33"
+    ]
+   }
+  },
+  {
+   "name": "a start, and meanwhile somebody else starts one",
+   "piece": 1,
+   "before": [
+    {
+     "person": "p",
+     "message": "start",
+     "send": {
+      "run_id": "3f0c8a52-1b7e-4a53-9f0e-2f6f5d0a7c11",
+      "computer": "7d1e4c90-52ab-4f6e-8a37-0c9b1f2d3e44",
+      "flow": "sample-flow",
+      "inputs": {
+       "mode": "file_and_link"
+      }
+     }
+    },
+    {
+     "person": "q",
+     "message": "start",
+     "send": {
+      "run_id": "9b2d7f10-6c3e-4f58-8a41-1e5a7c0d2b33",
+      "computer": "7d1e4c90-52ab-4f6e-8a37-0c9b1f2d3e44",
+      "flow": "sample-flow",
+      "inputs": {
+       "mode": "file_and_link"
+      }
+     }
+    }
+   ],
+   "first": {
+    "person": "p",
+    "message": "start",
+    "send": {
+     "run_id": "00000000-0000-4000-8000-00000000000c",
+     "computer": "7d1e4c90-52ab-4f6e-8a37-0c9b1f2d3e44",
+     "flow": "sample-flow",
+     "inputs": {
+      "mode": "file_and_link"
+     }
+    },
+    "expect": {
+     "status": 200,
+     "run_id": "00000000-0000-4000-8000-00000000000c"
+    }
+   },
+   "meanwhile": [
+    {
+     "person": "q",
+     "message": "start",
+     "send": {
+      "run_id": "00000000-0000-4000-8000-00000000000d",
+      "computer": "7d1e4c90-52ab-4f6e-8a37-0c9b1f2d3e44",
+      "flow": "sample-flow",
+      "inputs": {
+       "mode": "file_and_link"
+      }
+     },
+     "expect": {
+      "status": 200,
+      "run_id": "00000000-0000-4000-8000-00000000000d"
+     }
+    }
+   ],
+   "open_at_the_end": {
+    "p": [
+     "3f0c8a52-1b7e-4a53-9f0e-2f6f5d0a7c11",
+     "00000000-0000-4000-8000-00000000000c"
+    ],
+    "q": [
+     "9b2d7f10-6c3e-4f58-8a41-1e5a7c0d2b33",
+     "00000000-0000-4000-8000-00000000000d"
+    ]
+   }
+  },
+  {
+   "name": "somebody asks where a run of somebody else is, and meanwhile its person asks too",
+   "piece": 1,
+   "before": [
+    {
+     "person": "p",
+     "message": "start",
+     "send": {
+      "run_id": "3f0c8a52-1b7e-4a53-9f0e-2f6f5d0a7c11",
+      "computer": "7d1e4c90-52ab-4f6e-8a37-0c9b1f2d3e44",
+      "flow": "sample-flow",
+      "inputs": {
+       "mode": "file_and_link"
+      }
+     }
+    },
+    {
+     "person": "q",
+     "message": "start",
+     "send": {
+      "run_id": "9b2d7f10-6c3e-4f58-8a41-1e5a7c0d2b33",
+      "computer": "7d1e4c90-52ab-4f6e-8a37-0c9b1f2d3e44",
+      "flow": "sample-flow",
+      "inputs": {
+       "mode": "file_and_link"
+      }
+     }
+    }
+   ],
+   "first": {
+    "person": "q",
+    "message": "where",
+    "send": {
+     "run_id": "3f0c8a52-1b7e-4a53-9f0e-2f6f5d0a7c11"
+    },
+    "expect": {
+     "status": 404,
+     "code": "unknown_run"
+    }
+   },
+   "meanwhile": [
+    {
+     "person": "p",
+     "message": "where",
+     "send": {
+      "run_id": "3f0c8a52-1b7e-4a53-9f0e-2f6f5d0a7c11"
+     },
+     "expect": {
+      "status": 200,
+      "run_id": "3f0c8a52-1b7e-4a53-9f0e-2f6f5d0a7c11"
+     }
+    }
+   ],
+   "open_at_the_end": {
+    "p": [
+     "3f0c8a52-1b7e-4a53-9f0e-2f6f5d0a7c11"
+    ],
+    "q": [
+     "9b2d7f10-6c3e-4f58-8a41-1e5a7c0d2b33"
+    ]
+   }
+  },
+  {
+   "name": "a run is ended, and meanwhile somebody else looks at their list",
+   "piece": 1,
+   "before": [
+    {
+     "person": "p",
+     "message": "start",
+     "send": {
+      "run_id": "3f0c8a52-1b7e-4a53-9f0e-2f6f5d0a7c11",
+      "computer": "7d1e4c90-52ab-4f6e-8a37-0c9b1f2d3e44",
+      "flow": "sample-flow",
+      "inputs": {
+       "mode": "file_and_link"
+      }
+     }
+    },
+    {
+     "person": "q",
+     "message": "start",
+     "send": {
+      "run_id": "9b2d7f10-6c3e-4f58-8a41-1e5a7c0d2b33",
+      "computer": "7d1e4c90-52ab-4f6e-8a37-0c9b1f2d3e44",
+      "flow": "sample-flow",
+      "inputs": {
+       "mode": "file_and_link"
+      }
+     }
+    }
+   ],
+   "first": {
+    "person": "p",
+    "message": "end",
+    "send": {
+     "run_id": "3f0c8a52-1b7e-4a53-9f0e-2f6f5d0a7c11"
+    },
+    "expect": {
+     "status": 200,
+     "ended": "cancelled"
+    }
+   },
+   "meanwhile": [
+    {
+     "person": "q",
+     "message": "active",
+     "send": {
+      "blocks_v1": true,
+      "computer": "7d1e4c90-52ab-4f6e-8a37-0c9b1f2d3e44"
+     },
+     "expect": {
+      "status": 200,
+      "runs": [
+       "9b2d7f10-6c3e-4f58-8a41-1e5a7c0d2b33"
+      ]
+     }
+    }
+   ],
+   "open_at_the_end": {
+    "p": [],
+    "q": [
+     "9b2d7f10-6c3e-4f58-8a41-1e5a7c0d2b33"
+    ]
+   }
+  },
+  {
+   "name": "the list of open runs, and meanwhile somebody else asks for theirs",
+   "piece": 1,
+   "before": [
+    {
+     "person": "p",
+     "message": "start",
+     "send": {
+      "run_id": "3f0c8a52-1b7e-4a53-9f0e-2f6f5d0a7c11",
+      "computer": "7d1e4c90-52ab-4f6e-8a37-0c9b1f2d3e44",
+      "flow": "sample-flow",
+      "inputs": {
+       "mode": "file_and_link"
+      }
+     }
+    },
+    {
+     "person": "q",
+     "message": "start",
+     "send": {
+      "run_id": "9b2d7f10-6c3e-4f58-8a41-1e5a7c0d2b33",
+      "computer": "7d1e4c90-52ab-4f6e-8a37-0c9b1f2d3e44",
+      "flow": "sample-flow",
+      "inputs": {
+       "mode": "file_and_link"
+      }
+     }
+    }
+   ],
+   "first": {
+    "person": "p",
+    "message": "active",
+    "send": {
+     "blocks_v1": true,
+     "computer": "7d1e4c90-52ab-4f6e-8a37-0c9b1f2d3e44"
+    },
+    "expect": {
+     "status": 200,
+     "runs": [
+      "3f0c8a52-1b7e-4a53-9f0e-2f6f5d0a7c11"
+     ]
+    }
+   },
+   "meanwhile": [
+    {
+     "person": "q",
+     "message": "active",
+     "send": {
+      "blocks_v1": true,
+      "computer": "7d1e4c90-52ab-4f6e-8a37-0c9b1f2d3e44"
+     },
+     "expect": {
+      "status": 200,
+      "runs": [
+       "9b2d7f10-6c3e-4f58-8a41-1e5a7c0d2b33"
+      ]
+     }
+    }
+   ],
+   "open_at_the_end": {
+    "p": [
+     "3f0c8a52-1b7e-4a53-9f0e-2f6f5d0a7c11"
+    ],
+    "q": [
+     "9b2d7f10-6c3e-4f58-8a41-1e5a7c0d2b33"
+    ]
+   }
+  },
+  {
+   "name": "a report of somebody who doesn't pay any more, and meanwhile one of somebody who does",
+   "piece": 1,
+   "before": [
+    {
+     "person": "p",
+     "message": "start",
+     "send": {
+      "run_id": "3f0c8a52-1b7e-4a53-9f0e-2f6f5d0a7c11",
+      "computer": "7d1e4c90-52ab-4f6e-8a37-0c9b1f2d3e44",
+      "flow": "sample-flow",
+      "inputs": {
+       "mode": "file_and_link"
+      }
+     }
+    },
+    {
+     "person": "q",
+     "message": "start",
+     "send": {
+      "run_id": "9b2d7f10-6c3e-4f58-8a41-1e5a7c0d2b33",
+      "computer": "7d1e4c90-52ab-4f6e-8a37-0c9b1f2d3e44",
+      "flow": "sample-flow",
+      "inputs": {
+       "mode": "file_and_link"
+      }
+     }
+    }
+   ],
+   "first": {
+    "person": "p",
+    "message": "report",
+    "given": "the subscription has ended",
+    "send": {
+     "computer": "7d1e4c90-52ab-4f6e-8a37-0c9b1f2d3e44",
+     "run_id": "3f0c8a52-1b7e-4a53-9f0e-2f6f5d0a7c11",
+     "flow": "sample-flow",
+     "version": "2.0.0",
+     "block": "look",
+     "number": 1,
+     "result": "ready",
+     "state": {
+      "tracker": "there"
+     }
+    },
+    "expect": {
+     "status": 403,
+     "code": "ENTITLEMENT.TAMMA_AI_REQUIRED"
+    }
+   },
+   "meanwhile": [
+    {
+     "person": "q",
+     "message": "report",
+     "send": {
+      "computer": "7d1e4c90-52ab-4f6e-8a37-0c9b1f2d3e44",
+      "run_id": "9b2d7f10-6c3e-4f58-8a41-1e5a7c0d2b33",
+      "flow": "sample-flow",
+      "version": "2.0.0",
+      "block": "look",
+      "number": 1,
+      "result": "ready",
+      "state": {
+       "tracker": "there"
+      }
+     },
+     "expect": {
+      "status": 200,
+      "number": 2
+     }
+    }
+   ],
+   "open_at_the_end": {
+    "p": [
+     "3f0c8a52-1b7e-4a53-9f0e-2f6f5d0a7c11"
+    ],
+    "q": [
+     "9b2d7f10-6c3e-4f58-8a41-1e5a7c0d2b33"
+    ]
+   }
+  },
+  {
+   "name": "a report of somebody who pays, and meanwhile one of somebody who doesn't any more",
+   "piece": 1,
+   "before": [
+    {
+     "person": "p",
+     "message": "start",
+     "send": {
+      "run_id": "3f0c8a52-1b7e-4a53-9f0e-2f6f5d0a7c11",
+      "computer": "7d1e4c90-52ab-4f6e-8a37-0c9b1f2d3e44",
+      "flow": "sample-flow",
+      "inputs": {
+       "mode": "file_and_link"
+      }
+     }
+    },
+    {
+     "person": "q",
+     "message": "start",
+     "send": {
+      "run_id": "9b2d7f10-6c3e-4f58-8a41-1e5a7c0d2b33",
+      "computer": "7d1e4c90-52ab-4f6e-8a37-0c9b1f2d3e44",
+      "flow": "sample-flow",
+      "inputs": {
+       "mode": "file_and_link"
+      }
+     }
+    }
+   ],
+   "first": {
+    "person": "p",
+    "message": "report",
+    "send": {
+     "computer": "7d1e4c90-52ab-4f6e-8a37-0c9b1f2d3e44",
+     "run_id": "3f0c8a52-1b7e-4a53-9f0e-2f6f5d0a7c11",
+     "flow": "sample-flow",
+     "version": "2.0.0",
+     "block": "look",
+     "number": 1,
+     "result": "ready",
+     "state": {
+      "tracker": "there"
+     }
+    },
+    "expect": {
+     "status": 200,
+     "number": 2
+    }
+   },
+   "meanwhile": [
+    {
+     "person": "q",
+     "message": "report",
+     "given": "the subscription has ended",
+     "send": {
+      "computer": "7d1e4c90-52ab-4f6e-8a37-0c9b1f2d3e44",
+      "run_id": "9b2d7f10-6c3e-4f58-8a41-1e5a7c0d2b33",
+      "flow": "sample-flow",
+      "version": "2.0.0",
+      "block": "look",
+      "number": 1,
+      "result": "ready",
+      "state": {
+       "tracker": "there"
+      }
+     },
+     "expect": {
+      "status": 403,
+      "code": "ENTITLEMENT.TAMMA_AI_REQUIRED"
+     }
+    }
+   ],
+   "open_at_the_end": {
+    "p": [
+     "3f0c8a52-1b7e-4a53-9f0e-2f6f5d0a7c11"
+    ],
+    "q": [
+     "9b2d7f10-6c3e-4f58-8a41-1e5a7c0d2b33"
+    ]
+   }
+  }
+ ]
+}

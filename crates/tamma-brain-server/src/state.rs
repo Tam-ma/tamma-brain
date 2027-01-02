@@ -21,7 +21,7 @@ use tamma_brain_core::{
     CoreError,
 };
 use tamma_brain_protocol::CellPool;
-use tokio::sync::{watch, OwnedMutexGuard, Semaphore, SemaphorePermit};
+use tokio::sync::{watch, OwnedMutexGuard, OwnedSemaphorePermit, Semaphore, SemaphorePermit};
 
 use crate::{
     backend::{ElsaCellBackend, ElsaCellSettings},
@@ -314,6 +314,97 @@ pub struct InFlightGuard {
     _guard: OwnedMutexGuard<()>,
 }
 
+/// Messages of [`crate::blocks`] that one gateway works on at once, over all
+/// seats. `tests/blocks_memory.rs` measures what so many of the biggest take.
+pub const RUN_PLACES: usize = RUN_PLACES_PAID + RUN_PLACES_UNPAID;
+/// Those for seats with the subscription. Neither kind takes one of the other.
+pub const RUN_PLACES_PAID: usize = 30;
+/// Those for all other seats.
+pub const RUN_PLACES_UNPAID: usize = 10;
+/// How many one seat can have, so that no seat takes every place.
+pub const RUN_PLACES_PER_SEAT: usize = 8;
+/// The same without the subscription.
+pub const RUN_PLACES_PER_UNPAID_SEAT: usize = 4;
+/// How long a message waits for a place. It is part of the route's timeout.
+pub const RUN_PLACE_WAIT: Duration = Duration::from_secs(2);
+
+/// The places for messages of [`crate::blocks`]. Who waits gets one in the
+/// order of coming.
+pub struct RunPlaces {
+    paid: Arc<Semaphore>,
+    unpaid: Arc<Semaphore>,
+    /// Only seats with a message at work or waiting are kept alive.
+    per_seat: Mutex<HashMap<String, Weak<Semaphore>>>,
+}
+
+/// One place. Dropping it gives it back, so an error, a timeout or an app
+/// that goes away does too.
+pub struct RunPlace {
+    _all: OwnedSemaphorePermit,
+    _seat: OwnedSemaphorePermit,
+}
+
+impl Default for RunPlaces {
+    fn default() -> Self {
+        Self {
+            paid: Arc::new(Semaphore::new(RUN_PLACES_PAID)),
+            unpaid: Arc::new(Semaphore::new(RUN_PLACES_UNPAID)),
+            per_seat: Mutex::default(),
+        }
+    }
+}
+
+impl RunPlaces {
+    fn of_seat(&self, seat_key: &str) -> Arc<Semaphore> {
+        let mut map = self.per_seat.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(there) = map.get(seat_key).and_then(Weak::upgrade) {
+            return there;
+        }
+        let fresh = Arc::new(Semaphore::new(RUN_PLACES_PER_SEAT));
+        map.insert(seat_key.to_owned(), Arc::downgrade(&fresh));
+        if map.len() > 256 {
+            map.retain(|_, w| w.strong_count() > 0);
+        }
+        fresh
+    }
+
+    /// `None`: none was free within [`RUN_PLACE_WAIT`]. The seat's own place
+    /// comes first: what waits for that one takes none from the others.
+    ///
+    /// `paid`: whether the seat has the subscription. A message without it
+    /// takes two of the seat's own places, so the seat has at most
+    /// [`RUN_PLACES_PER_SEAT`] of both kinds together, also while its
+    /// subscription begins or ends.
+    pub async fn take(&self, seat_key: &str, paid: bool) -> Option<RunPlace> {
+        const UNPAID_TAKES: u32 = (RUN_PLACES_PER_SEAT / RUN_PLACES_PER_UNPAID_SEAT) as u32;
+        let own = self.of_seat(seat_key);
+        let (of_kind, takes) = match paid {
+            true => (&self.paid, 1),
+            false => (&self.unpaid, UNPAID_TAKES),
+        };
+        let both = async {
+            let seat = own.acquire_many_owned(takes).await.ok()?;
+            let all = of_kind.clone().acquire_owned().await.ok()?;
+            Some(RunPlace {
+                _all: all,
+                _seat: seat,
+            })
+        };
+        tokio::time::timeout(RUN_PLACE_WAIT, both).await.ok()?
+    }
+
+    /// How many are taken now.
+    pub fn taken(&self) -> usize {
+        let free = self.paid.available_permits() + self.unpaid.available_permits();
+        RUN_PLACES.saturating_sub(free)
+    }
+
+    pub fn prune(&self) {
+        let mut map = self.per_seat.lock().unwrap_or_else(|p| p.into_inner());
+        map.retain(|_, w| w.strong_count() > 0);
+    }
+}
+
 /// Everything needed to build an [`AppState`].
 pub struct BrainSettings {
     pub tokens: TokenCodec,
@@ -353,6 +444,9 @@ pub struct BrainSettings {
     pub min_desktop_version_start: Option<PlainVersion>,
     /// First Tamma Desktop version that can pause a run for an update (`None` = off).
     pub desktop_pause_version: Option<PlainVersion>,
+    /// New runs of `blocks.v1` may start ([`crate::blocks`]); off in
+    /// production.
+    pub blocks_v1: bool,
     /// Hold requests when their pool is intentionally closed (cell move).
     pub closed_pool_wait: ClosedPoolWaitConfig,
 }
@@ -377,8 +471,12 @@ pub struct Inner {
     pub min_desktop_version: Option<PlainVersion>,
     pub min_desktop_version_start: Option<PlainVersion>,
     pub desktop_pause_version: Option<PlainVersion>,
+    /// New runs of `blocks.v1` may start ([`crate::blocks`]); off in
+    /// production.
+    pub blocks_v1: bool,
     pub closed_pool_wait: ClosedPoolWait,
     pub inflight: InFlightLocks,
+    pub run_places: RunPlaces,
     shutdown: watch::Sender<bool>,
     clock: Clock,
 }
@@ -440,8 +538,10 @@ impl AppState {
             min_desktop_version: s.min_desktop_version,
             min_desktop_version_start: s.min_desktop_version_start,
             desktop_pause_version: s.desktop_pause_version,
+            blocks_v1: s.blocks_v1,
             closed_pool_wait: ClosedPoolWait::new(s.closed_pool_wait),
             inflight: InFlightLocks::default(),
+            run_places: RunPlaces::default(),
             shutdown: watch::channel(false).0,
             clock: s.clock,
         };
@@ -544,6 +644,7 @@ impl AppState {
                 st.github.store().purge_expired(now);
                 st.github.waiters.purge();
                 st.inflight.prune();
+                st.run_places.prune();
                 st.engine
                     .watermarker()
                     .purge_before(now.saturating_sub(7 * 24 * 3_600_000));

@@ -173,11 +173,14 @@ impl Default for AnomalyConfig {
     }
 }
 
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Default)]
 struct SeatWindow {
     window_start: u64,
     prev: [u32; SIGNALS],
     curr: [u32; SIGNALS],
+    /// The runs counted by [`AnomalyDetector::record_run`] in the two.
+    prev_runs: Vec<String>,
+    curr_runs: Vec<String>,
     blocked_until: u64,
 }
 
@@ -214,16 +217,21 @@ impl AnomalyDetector {
         if now.saturating_add(window) < w.window_start {
             w.prev = [0; SIGNALS];
             w.curr = [0; SIGNALS];
+            w.prev_runs.clear();
+            w.curr_runs.clear();
             w.window_start = now;
         }
         let elapsed = now.saturating_sub(w.window_start);
         if elapsed >= 2 * window {
             w.prev = [0; SIGNALS];
             w.curr = [0; SIGNALS];
+            w.prev_runs.clear();
+            w.curr_runs.clear();
             w.window_start = now;
         } else if elapsed >= window {
             w.prev = w.curr;
             w.curr = [0; SIGNALS];
+            w.prev_runs = std::mem::take(&mut w.curr_runs);
             w.window_start += window;
         }
     }
@@ -256,6 +264,22 @@ impl AnomalyDetector {
     /// Record a signal; blocks the seat once its sliding-window rate exceeds
     /// the configured maximum.
     pub fn record(&self, seat: &str, signal: Signal, now_ms: u64) -> Result<(), u64> {
+        self.count(seat, signal, None, now_ms)
+    }
+
+    /// [`Signal::RunStarted`] for the run `run_id`, which counts at most once
+    /// in the window, however many requests began it at the same time.
+    pub fn record_run(&self, seat: &str, run_id: &str, now_ms: u64) -> Result<(), u64> {
+        self.count(seat, Signal::RunStarted, Some(run_id), now_ms)
+    }
+
+    fn count(
+        &self,
+        seat: &str,
+        signal: Signal,
+        run_id: Option<&str>,
+        now_ms: u64,
+    ) -> Result<(), u64> {
         let window = self.cfg.window_ms.max(1);
         let mut w = self.seats.entry(seat.to_owned()).or_insert(SeatWindow {
             window_start: now_ms,
@@ -265,6 +289,12 @@ impl AnomalyDetector {
             return Err(Self::clamp_block(&mut w, now_ms, self.cfg.block_ms, window));
         }
         Self::roll(&mut w, window, now_ms);
+        if let Some(id) = run_id {
+            if w.prev_runs.iter().chain(&w.curr_runs).any(|r| r == id) {
+                return Ok(());
+            }
+            w.curr_runs.push(id.to_owned());
+        }
         let i = signal.idx();
         w.curr[i] = w.curr[i].saturating_add(1);
         let into = now_ms.saturating_sub(w.window_start) as f64 / window as f64;
@@ -293,6 +323,29 @@ impl AnomalyDetector {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_run_counts_once_in_the_window() {
+        let ad = AnomalyDetector::new(AnomalyConfig {
+            window_ms: 1_000,
+            max_run_starts: 1,
+            ..AnomalyConfig::default()
+        });
+        for at in [0, 0, 500, 1_100, 1_900] {
+            assert!(ad.record_run("s", "a", at).is_ok(), "{at}");
+        }
+        assert!(ad.record_run("t", "a", 0).is_ok(), "another seat");
+        assert!(ad.record_run("t", "b", 0).is_err(), "another run");
+        assert!(ad.record_run("t", "a", 0).is_err(), "blocked");
+        // Forgotten after the window, as every count is.
+        ad.forget("t");
+        assert!(ad.record_run("t", "a", 0).is_ok());
+        assert!(ad.record_run("t", "a", 5_000).is_ok());
+        assert!(ad.record_run("t", "b", 5_000).is_err(), "counted anew");
+        // It adds to the starts of the other kind.
+        assert!(ad.record("u", Signal::RunStarted, 0).is_ok());
+        assert!(ad.record_run("u", "a", 0).is_err());
+    }
 
     #[test]
     fn bucket_allows_burst_then_limits_then_refills() {

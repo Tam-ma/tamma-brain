@@ -1,6 +1,7 @@
 //! In-process test harness. All key material is generated at runtime.
 #![allow(dead_code)]
 
+pub mod blocks;
 pub mod cell;
 pub mod github;
 
@@ -13,11 +14,12 @@ use std::{
 };
 
 use axum::{
-    body::{to_bytes, Body},
+    body::Body,
     http::{HeaderMap, Method, Request, StatusCode},
     Router,
 };
 use ed25519_dalek::SigningKey;
+use http_body_util::BodyExt;
 use rand::rngs::OsRng;
 use serde_json::{json, Value};
 use tamma_brain_core::{
@@ -77,6 +79,9 @@ pub struct Options {
     pub min_desktop_version_start: Option<PlainVersion>,
     /// First Tamma Desktop version that can pause a run for an update (`None` = off).
     pub desktop_pause_version: Option<PlainVersion>,
+    /// The runs of `blocks.v1` are switched on (off by default, as in
+    /// production).
+    pub blocks_v1: bool,
     /// Closed-pool wait policy (off by default in the test harness so existing
     /// offline-cell tests return `503` immediately).
     pub closed_pool_wait: ClosedPoolWaitConfig,
@@ -128,6 +133,7 @@ impl Default for Options {
             min_desktop_version: None,
             min_desktop_version_start: None,
             desktop_pause_version: None,
+            blocks_v1: false,
             closed_pool_wait: ClosedPoolWaitConfig {
                 max_wait: std::time::Duration::ZERO,
                 ..ClosedPoolWaitConfig::default()
@@ -253,6 +259,7 @@ impl Harness {
             min_desktop_version: opts.min_desktop_version,
             min_desktop_version_start: opts.min_desktop_version_start,
             desktop_pause_version: opts.desktop_pause_version,
+            blocks_v1: opts.blocks_v1,
             closed_pool_wait: opts.closed_pool_wait,
         });
         let h = Self {
@@ -358,18 +365,27 @@ impl Harness {
             .iter()
             .collect();
         if path.starts_with("/v1/workflows/") {
+            let on = if self.state.blocks_v1 {
+                ",blocks_v1"
+            } else {
+                ""
+            };
             assert_eq!(
                 lists,
-                ["refusal_tool_hash,requirements_settled_by,open_runs,step_waits_for_person,continue_run,approval_changes"],
+                [&format!("refusal_tool_hash,requirements_settled_by,open_runs,step_waits_for_person,continue_run,approval_changes{on}")],
                 "{path}: HTTP {status}"
             );
         } else {
             assert!(lists.is_empty(), "{path}: HTTP {status}: {lists:?}");
         }
-        let raw = to_bytes(resp.into_body(), 64 * 1024 * 1024)
-            .await
-            .expect("body")
-            .to_vec();
+        // As a connection does it: a part is let go of before the next one.
+        // An answer about a run waits for that.
+        let (mut answer, mut raw) = (resp.into_body(), Vec::new());
+        while let Some(part) = answer.frame().await {
+            if let Some(part) = part.expect("body").data_ref() {
+                raw.extend_from_slice(part);
+            }
+        }
         let body = serde_json::from_slice(&raw).unwrap_or(Value::Null);
         Resp {
             status,
@@ -852,6 +868,20 @@ fn current_client(b: axum::http::request::Builder, path: &str) -> axum::http::re
         b.header(CLIENT_CAPABILITIES_HEADER, CAPABILITY_OPTIONAL_MAX_TURNS)
     } else {
         b
+    }
+}
+
+/// The same person after the subscription has ended.
+pub fn lapsed<'a>(c: &Client<'a>) -> Client<'a> {
+    let claims = c.h.state.auth.seats.verify(&c.bearer, c.h.now());
+    let claims = claims.expect("own bearer");
+    Client {
+        h: c.h,
+        bearer: c
+            .h
+            .bearer_for(&claims.tid, &claims.sub, SeatTier::Free, false),
+        device: c.device.clone(),
+        device_id: c.device_id.clone(),
     }
 }
 

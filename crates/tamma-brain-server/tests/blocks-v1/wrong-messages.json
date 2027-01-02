@@ -1,0 +1,1131 @@
+{
+ "about": "Every wrong message and its code, with valid/state.json; number 1 is reported, number 2 (`file_issue`) is open. After each of them nothing has changed: no run, no number, no state. `table` stands in the order in which the server looks, so if two are true the upper one counts. The rows \"(as today)\" come before all others: first the sign-in, then the version of the app (426), then the message is read.",
+ "table": [
+  {
+   "code": "unknown_field",
+   "status": "400",
+   "when": "a field that isn't in the message",
+   "app": "a fault in the app"
+  },
+  {
+   "code": "invalid_state",
+   "status": "400",
+   "when": "a field is missing or has another type; an id that is no id; the body is too large; a number is over 32 bit",
+   "app": "a fault in the app"
+  },
+  {
+   "code": "unknown_run",
+   "status": "404",
+   "when": "no such run, the run of another person, or one at which two people are named, in every message",
+   "app": "says that the server can't find this run, never that it is over, and that the work is still here; never starts a new run by itself"
+  },
+  {
+   "code": "other_computer",
+   "status": "409",
+   "when": "start or report: the run was started on another computer of the same person",
+   "app": "says so; the run can be seen and ended here, not worked on"
+  },
+  {
+   "code": "not_built_yet",
+   "status": "409",
+   "when": "copy: the server doesn't have piece 3 yet",
+   "app": "says \"This version of Tamma can't do that yet.\""
+  },
+  {
+   "code": "ENTITLEMENT.TAMMA_AI_REQUIRED",
+   "status": "403",
+   "when": "start, report or copy: the subscription has ended",
+   "app": "keeps the answer, says so, and sends the same one when the person pays again, unless a late no took it back or \"Stop it\" put `stopped` in its place, and not while the card of a late no waits for its answer"
+  },
+  {
+   "code": "run_id_taken",
+   "status": "409",
+   "when": "start: this run has another flow or other inputs",
+   "app": "a fault in the app"
+  },
+  {
+   "code": "no_block_version",
+   "status": "404",
+   "when": "start or copy: the flow has no version in the new form",
+   "app": "starts the old way, but only if the entry of the flow in the list has no `form_version`; else it says \"This version of Tamma can't do that yet.\""
+  },
+  {
+   "code": "withdrawn",
+   "status": "409",
+   "when": "start or copy: every version in the new form is withdrawn",
+   "app": "says so and starts nothing"
+  },
+  {
+   "code": "other_form_version",
+   "status": "409",
+   "when": "start or copy: the newest version is in another version of the form",
+   "app": "says \"This version of Tamma can't do that yet.\" and never runs it the old way"
+  },
+  {
+   "code": "not_built_yet",
+   "status": "409",
+   "when": "start or copy: the flow needs a later piece",
+   "app": "the same"
+  },
+  {
+   "code": "other_way",
+   "status": "409",
+   "when": "a step alone is started, a flow with several blocks is copied, an old message for a new run or a new one for an old run",
+   "app": "a fault in the app"
+  },
+  {
+   "code": "not_this_step",
+   "status": "409",
+   "when": "report: another flow or version, or a number that belongs to another block",
+   "app": "asks where the run stands"
+  },
+  {
+   "code": "already_answered",
+   "status": "409",
+   "when": "report: another result or state was already taken for this number",
+   "app": "stops and asks where the run stands"
+  },
+  {
+   "code": "not_this_step",
+   "status": "409",
+   "when": "report: another number or block than the one handed out last",
+   "app": "asks where the run stands"
+  },
+  {
+   "code": "(no code)",
+   "status": "200",
+   "when": "report: the run has ended",
+   "app": "gets `ended`, shows what is true"
+  },
+  {
+   "code": "invalid_result",
+   "status": "400",
+   "when": "report: the result isn't one of the block's options",
+   "app": "a fault in the app"
+  },
+  {
+   "code": "unknown_field",
+   "status": "400",
+   "when": "a field in `state` or `inputs` that isn't declared; any field with `stopped`",
+   "app": "a fault in the app"
+  },
+  {
+   "code": "invalid_state",
+   "status": "400",
+   "when": "a declared field is missing, has another type, is off its list or outside its limits; the id of a run that isn't this person's",
+   "app": "a fault in the app"
+  },
+  {
+   "code": "(as today)",
+   "status": "403",
+   "when": "the sign-in isn't a desktop's",
+   "app": "a fault in the app; keeps the answer"
+  },
+  {
+   "code": "(as today)",
+   "status": "426",
+   "when": "start or report: the app is older than the oldest version the server accepts. Never `where`, `end` or the list of open runs, or a person couldn't see a run they may stop",
+   "app": "says that it needs the update. It keeps a report and sends the same one after the update, with the same exceptions as after a subscription that has ended; nothing is lost and nothing is done twice"
+  },
+  {
+   "code": "(as today)",
+   "status": "401, 408, 429, 503",
+   "when": "signed out, the request too slow, too many calls, server or connection down",
+   "app": "keeps the answer and sends the same one later; never changes the way"
+  }
+ ],
+ "cases": [
+  {
+   "name": "a field that isn't in the table",
+   "piece": 1,
+   "message": "report",
+   "send": {
+    "computer": "7d1e4c90-52ab-4f6e-8a37-0c9b1f2d3e44",
+    "run_id": "3f0c8a52-1b7e-4a53-9f0e-2f6f5d0a7c11",
+    "flow": "sample-flow",
+    "version": "2.0.0",
+    "block": "file_issue",
+    "number": 2,
+    "result": "filed",
+    "state": {
+     "filed": true,
+     "file_tries": 1
+    },
+    "title": "x"
+   },
+   "expect": {
+    "status": 400,
+    "code": "unknown_field"
+   }
+  },
+  {
+   "name": "a field is missing",
+   "piece": 1,
+   "message": "report",
+   "send": {
+    "computer": "7d1e4c90-52ab-4f6e-8a37-0c9b1f2d3e44",
+    "run_id": "3f0c8a52-1b7e-4a53-9f0e-2f6f5d0a7c11",
+    "flow": "sample-flow",
+    "version": "2.0.0",
+    "number": 2,
+    "result": "filed",
+    "state": {
+     "filed": true,
+     "file_tries": 1
+    }
+   },
+   "expect": {
+    "status": 400,
+    "code": "invalid_state"
+   }
+  },
+  {
+   "name": "a number over 32 bit",
+   "piece": 1,
+   "message": "report",
+   "send": {
+    "computer": "7d1e4c90-52ab-4f6e-8a37-0c9b1f2d3e44",
+    "run_id": "3f0c8a52-1b7e-4a53-9f0e-2f6f5d0a7c11",
+    "flow": "sample-flow",
+    "version": "2.0.0",
+    "block": "file_issue",
+    "number": 2147483648,
+    "result": "filed",
+    "state": {
+     "filed": true,
+     "file_tries": 1
+    }
+   },
+   "expect": {
+    "status": 400,
+    "code": "invalid_state"
+   }
+  },
+  {
+   "name": "the number is a word",
+   "piece": 1,
+   "message": "report",
+   "send": {
+    "computer": "7d1e4c90-52ab-4f6e-8a37-0c9b1f2d3e44",
+    "run_id": "3f0c8a52-1b7e-4a53-9f0e-2f6f5d0a7c11",
+    "flow": "sample-flow",
+    "version": "2.0.0",
+    "block": "file_issue",
+    "number": "2",
+    "result": "filed",
+    "state": {
+     "filed": true,
+     "file_tries": 1
+    }
+   },
+   "expect": {
+    "status": 400,
+    "code": "invalid_state"
+   }
+  },
+  {
+   "name": "the number is true",
+   "piece": 1,
+   "message": "report",
+   "send": {
+    "computer": "7d1e4c90-52ab-4f6e-8a37-0c9b1f2d3e44",
+    "run_id": "3f0c8a52-1b7e-4a53-9f0e-2f6f5d0a7c11",
+    "flow": "sample-flow",
+    "version": "2.0.0",
+    "block": "file_issue",
+    "number": true,
+    "result": "filed",
+    "state": {
+     "filed": true,
+     "file_tries": 1
+    }
+   },
+   "expect": {
+    "status": 400,
+    "code": "invalid_state"
+   }
+  },
+  {
+   "name": "the state is a list",
+   "piece": 1,
+   "message": "report",
+   "send": {
+    "computer": "7d1e4c90-52ab-4f6e-8a37-0c9b1f2d3e44",
+    "run_id": "3f0c8a52-1b7e-4a53-9f0e-2f6f5d0a7c11",
+    "flow": "sample-flow",
+    "version": "2.0.0",
+    "block": "file_issue",
+    "number": 2,
+    "result": "filed",
+    "state": []
+   },
+   "expect": {
+    "status": 400,
+    "code": "invalid_state"
+   }
+  },
+  {
+   "name": "the run id is made of words",
+   "piece": 1,
+   "message": "start",
+   "send": {
+    "run_id": "private words",
+    "computer": "7d1e4c90-52ab-4f6e-8a37-0c9b1f2d3e44",
+    "flow": "sample-flow",
+    "inputs": {
+     "mode": "file_and_link"
+    }
+   },
+   "expect": {
+    "status": 400,
+    "code": "invalid_state"
+   }
+  },
+  {
+   "name": "the id of the computer is no id",
+   "piece": 1,
+   "message": "start",
+   "send": {
+    "run_id": "00000000-0000-4000-8000-000000000002",
+    "computer": "my computer",
+    "flow": "sample-flow",
+    "inputs": {
+     "mode": "file_and_link"
+    }
+   },
+   "expect": {
+    "status": 400,
+    "code": "invalid_state"
+   }
+  },
+  {
+   "name": "nobody has this run",
+   "piece": 1,
+   "message": "report",
+   "send": {
+    "computer": "7d1e4c90-52ab-4f6e-8a37-0c9b1f2d3e44",
+    "run_id": "00000000-0000-4000-8000-000000000002",
+    "flow": "sample-flow",
+    "version": "2.0.0",
+    "block": "file_issue",
+    "number": 2,
+    "result": "filed",
+    "state": {
+     "filed": true,
+     "file_tries": 1
+    }
+   },
+   "expect": {
+    "status": 404,
+    "code": "unknown_run"
+   }
+  },
+  {
+   "name": "report: nobody has this run, on a server that has no steps started alone yet",
+   "piece": 1,
+   "message": "report",
+   "given": "the server has piece 1",
+   "send": {
+    "run_id": "00000000-0000-4000-8000-000000000003",
+    "computer": "7d1e4c90-52ab-4f6e-8a37-0c9b1f2d3e44",
+    "flow": "read-project",
+    "version": "1.0.0",
+    "block": "read",
+    "number": 1,
+    "result": "done",
+    "state": {}
+   },
+   "expect": {
+    "status": 404,
+    "code": "unknown_run"
+   }
+  },
+  {
+   "name": "report: nobody has this run, and the flow in the store is of an older form",
+   "piece": 1,
+   "message": "report",
+   "given": "the newest version says 3.9.2",
+   "send": {
+    "computer": "7d1e4c90-52ab-4f6e-8a37-0c9b1f2d3e44",
+    "run_id": "00000000-0000-4000-8000-000000000003",
+    "flow": "sample-flow",
+    "version": "2.1.0",
+    "block": "look",
+    "number": 1,
+    "result": "ready",
+    "state": {
+     "tracker": "there"
+    }
+   },
+   "expect": {
+    "status": 404,
+    "code": "unknown_run"
+   }
+  },
+  {
+   "name": "where: nobody has this run",
+   "piece": 1,
+   "message": "where",
+   "send": {
+    "run_id": "00000000-0000-4000-8000-000000000002"
+   },
+   "expect": {
+    "status": 404,
+    "code": "unknown_run"
+   }
+  },
+  {
+   "name": "end: nobody has this run",
+   "piece": 1,
+   "message": "end",
+   "send": {
+    "run_id": "00000000-0000-4000-8000-000000000002"
+   },
+   "expect": {
+    "status": 404,
+    "code": "unknown_run"
+   }
+  },
+  {
+   "name": "start: the run of another person",
+   "piece": 1,
+   "message": "start",
+   "given": "another person",
+   "send": {
+    "run_id": "3f0c8a52-1b7e-4a53-9f0e-2f6f5d0a7c11",
+    "computer": "7d1e4c90-52ab-4f6e-8a37-0c9b1f2d3e44",
+    "flow": "sample-flow",
+    "inputs": {
+     "mode": "file_and_link"
+    }
+   },
+   "expect": {
+    "status": 404,
+    "code": "unknown_run"
+   }
+  },
+  {
+   "name": "report: the run of another person",
+   "piece": 1,
+   "message": "report",
+   "given": "another person",
+   "send": {
+    "computer": "7d1e4c90-52ab-4f6e-8a37-0c9b1f2d3e44",
+    "run_id": "3f0c8a52-1b7e-4a53-9f0e-2f6f5d0a7c11",
+    "flow": "sample-flow",
+    "version": "2.0.0",
+    "block": "file_issue",
+    "number": 2,
+    "result": "filed",
+    "state": {
+     "filed": true,
+     "file_tries": 1
+    }
+   },
+   "expect": {
+    "status": 404,
+    "code": "unknown_run"
+   }
+  },
+  {
+   "name": "where: the run of another person",
+   "piece": 1,
+   "message": "where",
+   "given": "another person",
+   "send": {
+    "run_id": "3f0c8a52-1b7e-4a53-9f0e-2f6f5d0a7c11"
+   },
+   "expect": {
+    "status": 404,
+    "code": "unknown_run"
+   }
+  },
+  {
+   "name": "end: the run of another person",
+   "piece": 1,
+   "message": "end",
+   "given": "another person",
+   "send": {
+    "run_id": "3f0c8a52-1b7e-4a53-9f0e-2f6f5d0a7c11"
+   },
+   "expect": {
+    "status": 404,
+    "code": "unknown_run"
+   }
+  },
+  {
+   "name": "start: from another computer",
+   "piece": 1,
+   "message": "start",
+   "send": {
+    "run_id": "3f0c8a52-1b7e-4a53-9f0e-2f6f5d0a7c11",
+    "computer": "00000000-0000-4000-8000-000000000002",
+    "flow": "sample-flow",
+    "inputs": {
+     "mode": "file_and_link"
+    }
+   },
+   "expect": {
+    "status": 409,
+    "code": "other_computer"
+   }
+  },
+  {
+   "name": "report: from another computer",
+   "piece": 1,
+   "message": "report",
+   "send": {
+    "computer": "00000000-0000-4000-8000-000000000002",
+    "run_id": "3f0c8a52-1b7e-4a53-9f0e-2f6f5d0a7c11",
+    "flow": "sample-flow",
+    "version": "2.0.0",
+    "block": "file_issue",
+    "number": 2,
+    "result": "filed",
+    "state": {
+     "filed": true,
+     "file_tries": 1
+    }
+   },
+   "expect": {
+    "status": 409,
+    "code": "other_computer"
+   }
+  },
+  {
+   "name": "start: the subscription has ended",
+   "piece": 1,
+   "message": "start",
+   "given": "the subscription has ended",
+   "send": {
+    "run_id": "00000000-0000-4000-8000-000000000002",
+    "computer": "7d1e4c90-52ab-4f6e-8a37-0c9b1f2d3e44",
+    "flow": "sample-flow",
+    "inputs": {
+     "mode": "file_and_link"
+    }
+   },
+   "expect": {
+    "status": 403,
+    "code": "ENTITLEMENT.TAMMA_AI_REQUIRED"
+   }
+  },
+  {
+   "name": "report: the subscription has ended",
+   "piece": 1,
+   "message": "report",
+   "given": "the subscription has ended",
+   "send": {
+    "computer": "7d1e4c90-52ab-4f6e-8a37-0c9b1f2d3e44",
+    "run_id": "3f0c8a52-1b7e-4a53-9f0e-2f6f5d0a7c11",
+    "flow": "sample-flow",
+    "version": "2.0.0",
+    "block": "file_issue",
+    "number": 2,
+    "result": "filed",
+    "state": {
+     "filed": true,
+     "file_tries": 1
+    }
+   },
+   "expect": {
+    "status": 403,
+    "code": "ENTITLEMENT.TAMMA_AI_REQUIRED"
+   }
+  },
+  {
+   "name": "copy: the subscription has ended",
+   "piece": 3,
+   "message": "copy",
+   "given": "the subscription has ended",
+   "send": {
+    "flow": "read-project"
+   },
+   "expect": {
+    "status": 403,
+    "code": "ENTITLEMENT.TAMMA_AI_REQUIRED"
+   }
+  },
+  {
+   "name": "start: the same run id with other inputs",
+   "piece": 1,
+   "message": "start",
+   "send": {
+    "run_id": "3f0c8a52-1b7e-4a53-9f0e-2f6f5d0a7c11",
+    "computer": "7d1e4c90-52ab-4f6e-8a37-0c9b1f2d3e44",
+    "flow": "sample-flow",
+    "inputs": {
+     "mode": "file_only"
+    }
+   },
+   "expect": {
+    "status": 409,
+    "code": "run_id_taken"
+   }
+  },
+  {
+   "name": "start: the same run id with another flow",
+   "piece": 1,
+   "message": "start",
+   "send": {
+    "run_id": "3f0c8a52-1b7e-4a53-9f0e-2f6f5d0a7c11",
+    "computer": "7d1e4c90-52ab-4f6e-8a37-0c9b1f2d3e44",
+    "flow": "other-flow",
+    "inputs": {}
+   },
+   "expect": {
+    "status": 409,
+    "code": "run_id_taken"
+   }
+  },
+  {
+   "name": "start: a flow that isn't there",
+   "piece": 1,
+   "message": "start",
+   "send": {
+    "run_id": "00000000-0000-4000-8000-000000000002",
+    "computer": "7d1e4c90-52ab-4f6e-8a37-0c9b1f2d3e44",
+    "flow": "no-such-flow",
+    "inputs": {
+     "mode": "file_and_link"
+    }
+   },
+   "expect": {
+    "status": 404,
+    "code": "no_block_version"
+   }
+  },
+  {
+   "name": "start: a step alone",
+   "piece": 3,
+   "message": "start",
+   "send": {
+    "run_id": "00000000-0000-4000-8000-000000000002",
+    "computer": "7d1e4c90-52ab-4f6e-8a37-0c9b1f2d3e44",
+    "flow": "read-project",
+    "inputs": {}
+   },
+   "expect": {
+    "status": 409,
+    "code": "other_way"
+   }
+  },
+  {
+   "name": "copy: a flow with several blocks",
+   "piece": 3,
+   "message": "copy",
+   "send": {
+    "flow": "sample-flow"
+   },
+   "expect": {
+    "status": 409,
+    "code": "other_way"
+   }
+  },
+  {
+   "name": "start: every version is withdrawn",
+   "piece": 1,
+   "message": "start",
+   "given": "all versions of sample-flow are withdrawn",
+   "send": {
+    "run_id": "00000000-0000-4000-8000-000000000002",
+    "computer": "7d1e4c90-52ab-4f6e-8a37-0c9b1f2d3e44",
+    "flow": "sample-flow",
+    "inputs": {
+     "mode": "file_and_link"
+    }
+   },
+   "expect": {
+    "status": 409,
+    "code": "withdrawn"
+   }
+  },
+  {
+   "name": "start: the newest version has another version of the form",
+   "piece": 1,
+   "message": "start",
+   "given": "the newest version is in the form 3.9.2",
+   "send": {
+    "run_id": "00000000-0000-4000-8000-000000000002",
+    "computer": "7d1e4c90-52ab-4f6e-8a37-0c9b1f2d3e44",
+    "flow": "sample-flow",
+    "inputs": {
+     "mode": "file_and_link"
+    }
+   },
+   "expect": {
+    "status": 409,
+    "code": "other_form_version"
+   }
+  },
+  {
+   "name": "start: the flow needs a later piece",
+   "piece": 1,
+   "message": "start",
+   "given": "the server has piece 1",
+   "send": {
+    "run_id": "00000000-0000-4000-8000-000000000002",
+    "computer": "7d1e4c90-52ab-4f6e-8a37-0c9b1f2d3e44",
+    "flow": "sample-flow",
+    "inputs": {
+     "mode": "file_and_link"
+    }
+   },
+   "expect": {
+    "status": 409,
+    "code": "not_built_yet"
+   }
+  },
+  {
+   "name": "start: an input that isn't declared",
+   "piece": 1,
+   "message": "start",
+   "send": {
+    "run_id": "00000000-0000-4000-8000-000000000002",
+    "computer": "7d1e4c90-52ab-4f6e-8a37-0c9b1f2d3e44",
+    "flow": "sample-flow",
+    "inputs": {
+     "mode": "file_only",
+     "title": "x"
+    }
+   },
+   "expect": {
+    "status": 400,
+    "code": "unknown_field"
+   }
+  },
+  {
+   "name": "start: a value off its list",
+   "piece": 1,
+   "message": "start",
+   "send": {
+    "run_id": "00000000-0000-4000-8000-000000000002",
+    "computer": "7d1e4c90-52ab-4f6e-8a37-0c9b1f2d3e44",
+    "flow": "sample-flow",
+    "inputs": {
+     "mode": "my words"
+    }
+   },
+   "expect": {
+    "status": 400,
+    "code": "invalid_state"
+   }
+  },
+  {
+   "name": "a number that was never handed out",
+   "piece": 1,
+   "message": "report",
+   "send": {
+    "computer": "7d1e4c90-52ab-4f6e-8a37-0c9b1f2d3e44",
+    "run_id": "3f0c8a52-1b7e-4a53-9f0e-2f6f5d0a7c11",
+    "flow": "sample-flow",
+    "version": "2.0.0",
+    "block": "file_issue",
+    "number": 9,
+    "result": "filed",
+    "state": {
+     "filed": true,
+     "file_tries": 1
+    }
+   },
+   "expect": {
+    "status": 409,
+    "code": "not_this_step"
+   }
+  },
+  {
+   "name": "number 0",
+   "piece": 1,
+   "message": "report",
+   "send": {
+    "computer": "7d1e4c90-52ab-4f6e-8a37-0c9b1f2d3e44",
+    "run_id": "3f0c8a52-1b7e-4a53-9f0e-2f6f5d0a7c11",
+    "flow": "sample-flow",
+    "version": "2.0.0",
+    "block": "file_issue",
+    "number": 0,
+    "result": "filed",
+    "state": {
+     "filed": true,
+     "file_tries": 1
+    }
+   },
+   "expect": {
+    "status": 409,
+    "code": "not_this_step"
+   }
+  },
+  {
+   "name": "number -1",
+   "piece": 1,
+   "message": "report",
+   "send": {
+    "computer": "7d1e4c90-52ab-4f6e-8a37-0c9b1f2d3e44",
+    "run_id": "3f0c8a52-1b7e-4a53-9f0e-2f6f5d0a7c11",
+    "flow": "sample-flow",
+    "version": "2.0.0",
+    "block": "file_issue",
+    "number": -1,
+    "result": "filed",
+    "state": {
+     "filed": true,
+     "file_tries": 1
+    }
+   },
+   "expect": {
+    "status": 409,
+    "code": "not_this_step"
+   }
+  },
+  {
+   "name": "another version",
+   "piece": 1,
+   "message": "report",
+   "send": {
+    "computer": "7d1e4c90-52ab-4f6e-8a37-0c9b1f2d3e44",
+    "run_id": "3f0c8a52-1b7e-4a53-9f0e-2f6f5d0a7c11",
+    "flow": "sample-flow",
+    "version": "2.0.1",
+    "block": "file_issue",
+    "number": 2,
+    "result": "filed",
+    "state": {
+     "filed": true,
+     "file_tries": 1
+    }
+   },
+   "expect": {
+    "status": 409,
+    "code": "not_this_step"
+   }
+  },
+  {
+   "name": "another block",
+   "piece": 1,
+   "message": "report",
+   "send": {
+    "computer": "7d1e4c90-52ab-4f6e-8a37-0c9b1f2d3e44",
+    "run_id": "3f0c8a52-1b7e-4a53-9f0e-2f6f5d0a7c11",
+    "flow": "sample-flow",
+    "version": "2.0.0",
+    "block": "link",
+    "number": 2,
+    "result": "filed",
+    "state": {
+     "filed": true,
+     "file_tries": 1
+    }
+   },
+   "expect": {
+    "status": 409,
+    "code": "not_this_step"
+   }
+  },
+  {
+   "name": "an old number with another result",
+   "piece": 1,
+   "message": "report",
+   "send": {
+    "computer": "7d1e4c90-52ab-4f6e-8a37-0c9b1f2d3e44",
+    "run_id": "3f0c8a52-1b7e-4a53-9f0e-2f6f5d0a7c11",
+    "flow": "sample-flow",
+    "version": "2.0.0",
+    "block": "look",
+    "number": 1,
+    "result": "stopped",
+    "state": {}
+   },
+   "expect": {
+    "status": 409,
+    "code": "already_answered"
+   }
+  },
+  {
+   "name": "a result the block doesn't have",
+   "piece": 1,
+   "message": "report",
+   "send": {
+    "computer": "7d1e4c90-52ab-4f6e-8a37-0c9b1f2d3e44",
+    "run_id": "3f0c8a52-1b7e-4a53-9f0e-2f6f5d0a7c11",
+    "flow": "sample-flow",
+    "version": "2.0.0",
+    "block": "file_issue",
+    "number": 2,
+    "result": "maybe",
+    "state": {
+     "filed": true,
+     "file_tries": 1
+    }
+   },
+   "expect": {
+    "status": 400,
+    "code": "invalid_result"
+   }
+  },
+  {
+   "name": "a field of another block",
+   "piece": 1,
+   "message": "report",
+   "send": {
+    "computer": "7d1e4c90-52ab-4f6e-8a37-0c9b1f2d3e44",
+    "run_id": "3f0c8a52-1b7e-4a53-9f0e-2f6f5d0a7c11",
+    "flow": "sample-flow",
+    "version": "2.0.0",
+    "block": "file_issue",
+    "number": 2,
+    "result": "filed",
+    "state": {
+     "tracker": "there"
+    }
+   },
+   "expect": {
+    "status": 400,
+    "code": "unknown_field"
+   }
+  },
+  {
+   "name": "a field is missing in the state",
+   "piece": 1,
+   "message": "report",
+   "send": {
+    "computer": "7d1e4c90-52ab-4f6e-8a37-0c9b1f2d3e44",
+    "run_id": "3f0c8a52-1b7e-4a53-9f0e-2f6f5d0a7c11",
+    "flow": "sample-flow",
+    "version": "2.0.0",
+    "block": "file_issue",
+    "number": 2,
+    "result": "filed",
+    "state": {
+     "filed": true
+    }
+   },
+   "expect": {
+    "status": 400,
+    "code": "invalid_state"
+   }
+  },
+  {
+   "name": "1 instead of true",
+   "piece": 1,
+   "message": "report",
+   "send": {
+    "computer": "7d1e4c90-52ab-4f6e-8a37-0c9b1f2d3e44",
+    "run_id": "3f0c8a52-1b7e-4a53-9f0e-2f6f5d0a7c11",
+    "flow": "sample-flow",
+    "version": "2.0.0",
+    "block": "file_issue",
+    "number": 2,
+    "result": "filed",
+    "state": {
+     "filed": 1,
+     "file_tries": 1
+    }
+   },
+   "expect": {
+    "status": 400,
+    "code": "invalid_state"
+   }
+  },
+  {
+   "name": "`stopped` with a state",
+   "piece": 1,
+   "message": "report",
+   "send": {
+    "computer": "7d1e4c90-52ab-4f6e-8a37-0c9b1f2d3e44",
+    "run_id": "3f0c8a52-1b7e-4a53-9f0e-2f6f5d0a7c11",
+    "flow": "sample-flow",
+    "version": "2.0.0",
+    "block": "file_issue",
+    "number": 2,
+    "result": "stopped",
+    "state": {
+     "filed": true,
+     "file_tries": 1
+    }
+   },
+   "expect": {
+    "status": 400,
+    "code": "unknown_field"
+   }
+  },
+  {
+   "name": "another person's run and a wrong number",
+   "piece": 1,
+   "message": "report",
+   "given": "another person",
+   "send": {
+    "computer": "7d1e4c90-52ab-4f6e-8a37-0c9b1f2d3e44",
+    "run_id": "3f0c8a52-1b7e-4a53-9f0e-2f6f5d0a7c11",
+    "flow": "sample-flow",
+    "version": "2.0.0",
+    "block": "file_issue",
+    "number": 9,
+    "result": "filed",
+    "state": {
+     "filed": true,
+     "file_tries": 1
+    }
+   },
+   "expect": {
+    "status": 404,
+    "code": "unknown_run"
+   }
+  },
+  {
+   "name": "another computer and an ended subscription",
+   "piece": 1,
+   "message": "report",
+   "given": "the subscription has ended",
+   "send": {
+    "computer": "00000000-0000-4000-8000-000000000002",
+    "run_id": "3f0c8a52-1b7e-4a53-9f0e-2f6f5d0a7c11",
+    "flow": "sample-flow",
+    "version": "2.0.0",
+    "block": "file_issue",
+    "number": 2,
+    "result": "filed",
+    "state": {
+     "filed": true,
+     "file_tries": 1
+    }
+   },
+   "expect": {
+    "status": 409,
+    "code": "other_computer"
+   }
+  },
+  {
+   "name": "an ended subscription and a wrong number",
+   "piece": 1,
+   "message": "report",
+   "given": "the subscription has ended",
+   "send": {
+    "computer": "7d1e4c90-52ab-4f6e-8a37-0c9b1f2d3e44",
+    "run_id": "3f0c8a52-1b7e-4a53-9f0e-2f6f5d0a7c11",
+    "flow": "sample-flow",
+    "version": "2.0.0",
+    "block": "file_issue",
+    "number": 9,
+    "result": "filed",
+    "state": {
+     "filed": true,
+     "file_tries": 1
+    }
+   },
+   "expect": {
+    "status": 403,
+    "code": "ENTITLEMENT.TAMMA_AI_REQUIRED"
+   }
+  },
+  {
+   "name": "an unknown field and an unknown run",
+   "piece": 1,
+   "message": "report",
+   "send": {
+    "computer": "7d1e4c90-52ab-4f6e-8a37-0c9b1f2d3e44",
+    "run_id": "00000000-0000-4000-8000-000000000002",
+    "flow": "sample-flow",
+    "version": "2.0.0",
+    "block": "file_issue",
+    "number": 2,
+    "result": "filed",
+    "state": {
+     "filed": true,
+     "file_tries": 1
+    },
+    "title": "x"
+   },
+   "expect": {
+    "status": 400,
+    "code": "unknown_field"
+   }
+  },
+  {
+   "name": "a wrong number and a wrong result",
+   "piece": 1,
+   "message": "report",
+   "send": {
+    "computer": "7d1e4c90-52ab-4f6e-8a37-0c9b1f2d3e44",
+    "run_id": "3f0c8a52-1b7e-4a53-9f0e-2f6f5d0a7c11",
+    "flow": "sample-flow",
+    "version": "2.0.0",
+    "block": "file_issue",
+    "number": 9,
+    "result": "maybe",
+    "state": {
+     "filed": true,
+     "file_tries": 1
+    }
+   },
+   "expect": {
+    "status": 409,
+    "code": "not_this_step"
+   }
+  },
+  {
+   "name": "a wrong result and a wrong state",
+   "piece": 1,
+   "message": "report",
+   "send": {
+    "computer": "7d1e4c90-52ab-4f6e-8a37-0c9b1f2d3e44",
+    "run_id": "3f0c8a52-1b7e-4a53-9f0e-2f6f5d0a7c11",
+    "flow": "sample-flow",
+    "version": "2.0.0",
+    "block": "file_issue",
+    "number": 2,
+    "result": "maybe",
+    "state": {
+     "x": 1
+    }
+   },
+   "expect": {
+    "status": 400,
+    "code": "invalid_result"
+   }
+  },
+  {
+   "name": "a withdrawn flow and wrong inputs",
+   "piece": 1,
+   "message": "start",
+   "given": "all versions of sample-flow are withdrawn",
+   "send": {
+    "run_id": "00000000-0000-4000-8000-000000000002",
+    "computer": "7d1e4c90-52ab-4f6e-8a37-0c9b1f2d3e44",
+    "flow": "sample-flow",
+    "inputs": {
+     "x": 1
+    }
+   },
+   "expect": {
+    "status": 409,
+    "code": "withdrawn"
+   }
+  },
+  {
+   "name": "copy: the server has piece 1",
+   "piece": 1,
+   "message": "copy",
+   "given": "the server has piece 1",
+   "send": {
+    "flow": "read-project"
+   },
+   "expect": {
+    "status": 409,
+    "code": "not_built_yet"
+   }
+  },
+  {
+   "name": "copy: the server has piece 1, and the subscription has ended",
+   "piece": 1,
+   "message": "copy",
+   "given": "the server has piece 1, the subscription has ended",
+   "send": {
+    "flow": "read-project"
+   },
+   "expect": {
+    "status": 409,
+    "code": "not_built_yet"
+   }
+  }
+ ]
+}

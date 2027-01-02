@@ -630,6 +630,10 @@ mod tests {
         assert_eq!(need("POST", LITE_CONTINUE_PATH), Need::Lite);
         // The full Brain's: no token says where such a run is.
         assert_eq!(need("POST", "/v1/workflows/continue"), Need::Nothing);
+        // Runs of `blocks.v1` are only the full Brain's.
+        for m in ["start", "report", "where", "end", "copy"] {
+            assert_eq!(need("POST", &format!("/v1/runs/{m}")), Need::Nothing, "{m}");
+        }
         assert_eq!(need("POST", LITE_REGISTER_DEVICE_PATH), Need::Lite);
         assert_eq!(need("GET", LITE_START_PATH), Need::Nothing);
         assert_eq!(need("GET", LITE_FLOWS_PATH), Need::Lite);

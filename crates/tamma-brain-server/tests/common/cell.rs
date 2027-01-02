@@ -38,13 +38,14 @@ use std::{
 
 use axum::http::StatusCode;
 use axum::{
-    body::{to_bytes, Body},
-    extract::{DefaultBodyLimit, Request, State},
+    body::{to_bytes, Body, Bytes},
+    extract::{rejection::JsonRejection, DefaultBodyLimit, FromRequest, Request, State},
     middleware::{self, Next},
     response::{IntoResponse, Response},
     routing::post,
     Extension, Json, Router,
 };
+use serde::de::DeserializeOwned;
 use serde_json::{json, Value};
 use tamma_brain_core::cells::{CellDirectory, CellServiceKey, SignedRequest};
 use tamma_brain_protocol::{
@@ -216,10 +217,16 @@ struct Inner {
     /// When set, `/workflows/catalog` answers `(status, text)` as written,
     /// before `catalog_reply`.
     catalog_text: Mutex<Option<(u16, String)>>,
+    /// The next request is done, and its answer lost on the way back.
+    lose_reply: std::sync::atomic::AtomicBool,
+    aim: Mutex<&'static str>,
+    fail_after: Mutex<Option<(u16, Value)>>,
     /// Every start as it came, before the typed decode.
     start_bodies: Mutex<Vec<Value>>,
     /// Per tenant, before `catalog_reply`.
     catalog_by_tenant: Mutex<HashMap<String, (u16, Value)>>,
+    /// The cell's side of `blocks.v1`. `None`: a cell from before it.
+    blocks: Mutex<Option<super::blocks::Store>>,
 }
 
 /// A reply the stand-in cell holds back until the test says so: the
@@ -267,6 +274,11 @@ impl Pools {
         for c in [&self.desktop, &self.saas] {
             cells.seed_cell(&c.registration()).expect("cell");
         }
+    }
+
+    /// One more Desktop cell, with a database of its own.
+    pub fn another_desktop(&self, cell_id: &str) -> MockCell {
+        MockCell::spawn(cell_id, CellPool::Desktop, &self.keys[0])
     }
 
     pub fn settings(&self) -> ElsaCellSettings {
@@ -334,6 +346,10 @@ impl MockCell {
             catalog_text: Mutex::new(None),
             start_bodies: Mutex::new(Vec::new()),
             catalog_by_tenant: Mutex::new(HashMap::new()),
+            blocks: Mutex::new(None),
+            lose_reply: std::sync::atomic::AtomicBool::new(false),
+            aim: Mutex::new(""),
+            fail_after: Mutex::new(None),
         });
         let app = Router::new()
             .route(PATH_START, post(start))
@@ -348,6 +364,7 @@ impl MockCell {
             .route(PATH_CONTINUE, post(continue_run))
             .route(PATH_ERASE_SEAT, post(erase_seat))
             .route(PATH_WORKFLOW_CATALOG, post(workflow_catalog))
+            .route("/internal/brain/v1/runs/{what}", post(run_message))
             .layer(middleware::from_fn_with_state(inner.clone(), verify))
             .layer(DefaultBodyLimit::max(MAX_BODY_BYTES))
             .with_state(inner.clone());
@@ -661,6 +678,39 @@ impl MockCell {
         *self.inner.shared.lock().expect("lock") = Some(other.inner.clone());
     }
 
+    /// From now on a failure, a lost or a held reply waits for a request whose
+    /// path ends with this; the others pass it by.
+    pub fn aim(&self, path: &'static str) {
+        *self.inner.aim.lock().expect("lock") = path;
+    }
+
+    /// After a [`Self::fail_next_with_text`] the answer to the request after
+    /// it.
+    pub fn answer_after(&self, status: u16, body: Value) {
+        *self.inner.fail_after.lock().expect("lock") = Some((status, body));
+    }
+
+    /// The next request is done in the cell, and its answer gets lost.
+    pub fn lose_next_reply(&self) {
+        self.inner.lose_reply.store(true, Ordering::Relaxed);
+    }
+
+    /// From now on the cell knows `blocks.v1`, up to `piece`.
+    pub fn knows_blocks(&self, piece: u32) {
+        *self.inner.blocks.lock().expect("lock") = Some(super::blocks::Store::new(piece));
+    }
+
+    /// Look at or change what the cell keeps of `blocks.v1`.
+    pub fn blocks<T>(&self, f: impl FnOnce(&mut super::blocks::Store) -> T) -> T {
+        f(self
+            .inner
+            .blocks
+            .lock()
+            .expect("lock")
+            .as_mut()
+            .expect("a cell that knows blocks"))
+    }
+
     /// `/workflows/open` lists these too.
     pub fn also_open(&self, runs: Vec<InternalOpenRun>) {
         *self.inner.open_extra.lock().expect("lock") = Some(runs);
@@ -781,13 +831,20 @@ async fn verify(State(inner): State<Arc<Inner>>, req: Request, next: Next) -> Re
         inner.start_bodies.lock().expect("lock").push(raw);
     }
     parts.extensions.insert(VerifiedTenant(tenant));
+    let aimed = parts.uri.path().ends_with(*inner.aim.lock().expect("lock"));
     let resp = next
         .run(Request::from_parts(parts, Body::from(bytes)))
         .await;
+    if !aimed {
+        return resp;
+    }
     let gate = inner.request_gate.lock().expect("lock").take();
     if let Some(gate) = gate {
         gate.held.notify_one();
         gate.opened.notified().await;
+    }
+    if inner.lose_reply.swap(false, Ordering::Relaxed) {
+        return StatusCode::BAD_GATEWAY.into_response();
     }
     resp
 }
@@ -804,7 +861,11 @@ fn record<T: serde::Serialize>(
         tenant_id: tenant.into(),
         body: serde_json::to_value(req).unwrap_or(Value::Null),
     });
+    if !path.ends_with(*inner.aim.lock().expect("lock")) {
+        return None;
+    }
     if let Some((code, text)) = inner.fail_text.lock().expect("lock").take() {
+        *inner.fail_error.lock().expect("lock") = inner.fail_after.lock().expect("lock").take();
         return Some(
             (
                 StatusCode::from_u16(code).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR),
@@ -1083,14 +1144,43 @@ async fn start(
     .into_response()
 }
 
+/// A request as it was sent, with fields the protocol's own type doesn't have,
+/// beside what that type reads of it. A handler can note the first even if the
+/// second fails.
+struct AsSent<T> {
+    raw: Value,
+    req: Result<Json<T>, JsonRejection>,
+}
+
+impl<S: Send + Sync, T: DeserializeOwned> FromRequest<S> for AsSent<T> {
+    type Rejection = Response;
+
+    async fn from_request(req: Request, state: &S) -> Result<Self, Response> {
+        let (parts, body) = req.into_parts();
+        let whole = Request::from_parts(parts.clone(), body);
+        let body = Bytes::from_request(whole, state)
+            .await
+            .map_err(IntoResponse::into_response)?;
+        let again = || Request::from_parts(parts.clone(), Body::from(body.clone()));
+        let Json(raw) = Json::from_request(again(), state)
+            .await
+            .map_err(IntoResponse::into_response)?;
+        let req = Json::from_request(again(), state).await;
+        Ok(Self { raw, req })
+    }
+}
+
 async fn workflow_catalog(
     State(inner): State<Arc<Inner>>,
     Extension(VerifiedTenant(tenant)): Extension<VerifiedTenant>,
-    Json(req): Json<InternalCellCatalogRequest>,
+    AsSent { raw, req }: AsSent<InternalCellCatalogRequest>,
 ) -> Response {
-    if let Some(fail) = record(&inner, PATH_WORKFLOW_CATALOG, &tenant, &req) {
+    if let Some(fail) = record(&inner, PATH_WORKFLOW_CATALOG, &tenant, &raw) {
         return fail;
     }
+    let Ok(Json(req)) = req else {
+        return StatusCode::UNPROCESSABLE_ENTITY.into_response();
+    };
     if req.caller.tenant_id != tenant || req.caller.pool != inner.pool {
         return StatusCode::BAD_REQUEST.into_response();
     }
@@ -1108,7 +1198,14 @@ async fn workflow_catalog(
         .expect("lock")
         .get(&tenant)
         .cloned();
-    match own.or_else(|| inner.catalog_reply.lock().expect("lock").clone()) {
+    let mut reply = own.or_else(|| inner.catalog_reply.lock().expect("lock").clone());
+    if let (Some((200, body)), true) = (&mut reply, raw["blocks_v1"] == true) {
+        if let Some(store) = database_of(&inner).blocks.lock().expect("lock").as_mut() {
+            store.now_ms = inner.clock.get().map(|c| c()).unwrap_or(BASE_MS);
+            (body["blocks_v1_workflows"], body["withdrawn_versions"]) = store.listed();
+        }
+    }
+    match reply {
         Some((status, body)) => (
             StatusCode::from_u16(status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR),
             Json(body),
@@ -2345,11 +2442,14 @@ async fn get_events(
 async fn active(
     State(inner): State<Arc<Inner>>,
     Extension(VerifiedTenant(tenant)): Extension<VerifiedTenant>,
-    Json(req): Json<InternalCellActiveRequest>,
+    AsSent { raw, req }: AsSent<InternalCellActiveRequest>,
 ) -> Response {
-    if let Some(fail) = record(&inner, PATH_ACTIVE, &tenant, &req) {
+    if let Some(fail) = record(&inner, PATH_ACTIVE, &tenant, &raw) {
         return fail;
     }
+    let Ok(Json(req)) = req else {
+        return StatusCode::UNPROCESSABLE_ENTITY.into_response();
+    };
     if req.caller.tenant_id != tenant || req.caller.pool != inner.pool {
         return StatusCode::BAD_REQUEST.into_response();
     }
@@ -2401,12 +2501,55 @@ async fn active(
             })
         })
         .collect();
-    Json(InternalActiveRunsResponse {
+    let answer = InternalActiveRunsResponse {
         protocol_version: "v2".into(),
         runs,
         more: Some(false),
-    })
-    .into_response()
+    };
+    let mut answer = serde_json::to_value(answer).expect("json");
+    if raw["blocks_v1"] == true {
+        if let Some(store) = inner.blocks.lock().expect("lock").as_ref() {
+            let who = format!("{tenant}/{}", req.caller.seat_id);
+            let Some((runs, more)) = store.open_runs(&who, &raw["computer"]) else {
+                return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+            };
+            answer["blocks_v1_runs"] = runs;
+            answer["blocks_v1_more"] = json!(more);
+        }
+    }
+    Json(answer).into_response()
+}
+
+/// The four messages of a run in `blocks.v1`.
+async fn run_message(
+    State(inner): State<Arc<Inner>>,
+    Extension(VerifiedTenant(tenant)): Extension<VerifiedTenant>,
+    axum::extract::Path(what): axum::extract::Path<String>,
+    Json(raw): Json<Value>,
+) -> Response {
+    let db = database_of(&inner);
+    // As a cell image without the routes: 404 with no body.
+    if db.blocks.lock().expect("lock").is_none() {
+        return StatusCode::NOT_FOUND.into_response();
+    }
+    let path = format!("/internal/brain/v1/runs/{what}");
+    if let Some(fail) = record(&inner, &path, &tenant, &raw) {
+        return fail;
+    }
+    if raw["caller"]["tenant_id"] != tenant || raw["caller"]["pool"] != inner.pool.as_str() {
+        return StatusCode::BAD_REQUEST.into_response();
+    }
+    let who = format!(
+        "{tenant}/{}",
+        raw["caller"]["seat_id"].as_str().expect("seat")
+    );
+    let (status, body) = {
+        let mut store = db.blocks.lock().expect("lock");
+        let store = store.as_mut().expect("store");
+        store.now_ms = inner.clock.get().map(|c| c()).unwrap_or(BASE_MS);
+        store.message(&what, &who, &raw)
+    };
+    (StatusCode::from_u16(status).expect("status"), Json(body)).into_response()
 }
 
 /// The cell whose runs `inner` has: its own, or another's on one database.

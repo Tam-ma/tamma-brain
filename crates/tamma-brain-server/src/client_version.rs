@@ -130,6 +130,10 @@ pub enum RoutePolicy {
     RefuseInvalidRunToken,
 }
 
+const ACTIVE_RUNS_PATH: &str = "/v1/workflows/active";
+const RUN_START_PATH: &str = "/v1/runs/start";
+const RUN_REPORT_PATH: &str = "/v1/runs/report";
+
 /// Classify every gateway route for the hard floor. Unknown routes and
 /// cleanup/ops/admin/webhook routes default to [`RoutePolicy::Allow`].
 pub fn policy(method: &Method, path: &str) -> RoutePolicy {
@@ -142,10 +146,13 @@ pub fn policy(method: &Method, path: &str) -> RoutePolicy {
         | (&Method::GET | &Method::HEAD, WORKFLOW_CATALOG_PATH)
         | (&Method::POST, "/v1/workflows/events")
         | (&Method::POST, "/v1/workflows/evaluate")
-        | (&Method::POST, "/v1/workflows/active")
+        | (&Method::POST, ACTIVE_RUNS_PATH)
         | (&Method::POST, "/v1/workflows/open")
         | (&Method::POST, "/v1/workflows/continue")
         | (&Method::POST, "/v1/orc/decide")
+        // Only these of [`crate::blocks`]: a run that is there can always be
+        // looked at and ended.
+        | (&Method::POST, RUN_START_PATH | RUN_REPORT_PATH)
         | (&Method::GET | &Method::HEAD, gh::PATH_INSTALL)
         | (&Method::GET | &Method::HEAD | &Method::POST, gh::PATH_INSTALLATIONS)
         | (&Method::POST, gh::PATH_BINDINGS)
@@ -200,9 +207,31 @@ fn parse_user_agent(headers: &HeaderMap) -> AgentVersion {
     }
 }
 
+/// The client is below the hard floor. What [`crate::blocks`] answers gets
+/// this with a request and refuses it itself: a start and a report after the
+/// sign-in, the list of open runs by what is asked.
+#[derive(Clone, Copy)]
+pub(crate) struct TooOld(PlainVersion);
+
+impl TooOld {
+    pub(crate) fn refuse(self, st: &AppState) -> Response {
+        st.metrics.client_version(ClientVersionOutcome::Refused);
+        if self.0 >= UPDATE_REQUIRED_CODE_VERSION {
+            return protocol_update_required().into_response();
+        }
+        ApiError::new(
+            StatusCode::UPGRADE_REQUIRED,
+            ErrorCode::WorkflowVersionRetired,
+            UPDATE_MESSAGE,
+        )
+        .into_response()
+    }
+}
+
 /// Route middleware enforcing the hard floor (`TAMMA_BRAIN_MIN_DESKTOP_VERSION`)
 /// before body parsing, authentication, database/Redis access, or cell calls.
-pub async fn enforce(State(st): State<AppState>, req: Request, next: Next) -> Response {
+/// What gets a [`TooOld`] decides for itself.
+pub async fn enforce(State(st): State<AppState>, mut req: Request, next: Next) -> Response {
     let Some(min) = st.min_desktop_version else {
         return next.run(req).await;
     };
@@ -212,27 +241,25 @@ pub async fn enforce(State(st): State<AppState>, req: Request, next: Next) -> Re
         .map(|m| m.as_str())
         .unwrap_or_else(|| req.uri().path());
     let hard_policy = policy(req.method(), path);
+    let decides_itself = match path {
+        RUN_START_PATH | RUN_REPORT_PATH => true,
+        path => st.blocks_v1 && path == ACTIVE_RUNS_PATH,
+    };
     if hard_policy == RoutePolicy::Allow {
         return next.run(req).await;
     }
     match parse_user_agent(req.headers()) {
         AgentVersion::Desktop(v) if v < min => {
-            st.metrics.client_version(ClientVersionOutcome::Refused);
-            if v >= UPDATE_REQUIRED_CODE_VERSION {
-                return protocol_update_required().into_response();
+            if decides_itself {
+                req.extensions_mut().insert(TooOld(v));
+                return next.run(req).await;
             }
-            match hard_policy {
-                RoutePolicy::RefuseInvalidRunToken => {
-                    ApiError::from(CoreError::InvalidRunToken).into_response()
-                }
-                RoutePolicy::RefuseVersionRetired => ApiError::new(
-                    StatusCode::UPGRADE_REQUIRED,
-                    ErrorCode::WorkflowVersionRetired,
-                    UPDATE_MESSAGE,
-                )
-                .into_response(),
-                RoutePolicy::Allow => unreachable!(),
+            if hard_policy == RoutePolicy::RefuseInvalidRunToken && v < UPDATE_REQUIRED_CODE_VERSION
+            {
+                st.metrics.client_version(ClientVersionOutcome::Refused);
+                return ApiError::from(CoreError::InvalidRunToken).into_response();
             }
+            TooOld(v).refuse(&st)
         }
         AgentVersion::Desktop(_) | AgentVersion::OtherProduct => next.run(req).await,
         AgentVersion::NoVersion => {
@@ -246,8 +273,8 @@ pub async fn enforce(State(st): State<AppState>, req: Request, next: Next) -> Re
     }
 }
 
-/// Enforces `TAMMA_BRAIN_MIN_DESKTOP_VERSION_START` on a new
-/// `POST /v1/workflows/start` (called after the idempotency cache check so a
+/// Enforces `TAMMA_BRAIN_MIN_DESKTOP_VERSION_START` on a new run
+/// ([`crate::blocks`] too), on `POST /v1/workflows/start` (called after the idempotency cache check so a
 /// retry of an already-started `client_request_id` still replays, and before
 /// any pool wait or cell work).
 pub fn check_start(st: &AppState, headers: &HeaderMap) -> Result<(), ApiError> {

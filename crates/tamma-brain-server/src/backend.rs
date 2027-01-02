@@ -3,7 +3,8 @@
 //!
 //! Handlers only ever call it *after* the request has been authenticated,
 //! entitlement-checked and rate-limited, so a Free-tier seat can never cause
-//! traffic to an Elsa cell.
+//! traffic to an Elsa cell. Only the messages of [`crate::blocks`] ask a cell
+//! for a seat without the entitlement: its runs can still be seen and ended.
 
 use std::{
     collections::BTreeMap,
@@ -11,6 +12,7 @@ use std::{
     time::{Duration, Instant},
 };
 
+use crate::blocks::{NewList, NewVersions, OpenRuns, WithBlocks};
 use serde::{de::DeserializeOwned, Serialize};
 use tamma_brain_core::{
     auth::AuthContext,
@@ -217,7 +219,7 @@ pub fn build_cell_http_client(
 /// Forwards verified requests to the tenant's pinned Elsa cell.
 pub struct ElsaCellBackend {
     engine: Arc<Engine>,
-    cells: Arc<CellDirectory>,
+    pub(crate) cells: Arc<CellDirectory>,
     s: ElsaCellSettings,
     /// The shared idempotency store: where each child run stands
     /// ([`IdempotencyStore::run_mark`]), to mint its token again.
@@ -658,13 +660,13 @@ fn child_run_ids(
     ChildIds { named, pending }
 }
 
-fn unavailable() -> CoreError {
+pub(crate) fn unavailable() -> CoreError {
     CoreError::CellUnavailable {
         retry_after_ms: tamma_brain_core::cells::DEFAULT_CELL_RETRY_AFTER_MS,
     }
 }
 
-fn upstream(msg: &'static str) -> CoreError {
+pub(crate) fn upstream(msg: &'static str) -> CoreError {
     CoreError::CellUpstream(msg.to_string())
 }
 
@@ -830,6 +832,27 @@ pub(crate) fn unknown_call_type(v: &serde_json::Value) -> Option<String> {
         })
 }
 
+/// A key named twice inside a free-form value (a call's `params`, such as two
+/// `from`) passes the typed decode, which keeps the last; the cell's checker
+/// never makes one, so the answer is refused whole. Only a repeat is refused
+/// here: a body that is not JSON fails the typed decode.
+fn no_key_twice(cell: &CellInfo, path: &'static str, status: u16, buf: &[u8]) -> CoreResult<()> {
+    if tamma_brain_protocol::refuse_duplicate_keys(buf)
+        != Err(tamma_brain_protocol::ERROR_DUPLICATE_KEY)
+    {
+        return Ok(());
+    }
+    tracing::warn!(
+        cell_id = %cell.cell_id,
+        endpoint = path,
+        status,
+        body_bytes = buf.len(),
+        decode_kind = "duplicate_key",
+        "elsa cell response did not decode"
+    );
+    Err(decode_error(buf))
+}
+
 /// The typed decode of a cell's success body ([`ElsaCellBackend::call`]).
 /// A `not_delivered` body is typed (Tamma #803), so it decodes as it is and
 /// one out of bounds is malformed: no retry without it. A field named twice
@@ -840,13 +863,25 @@ fn decode_body<Resp: DeserializeOwned + schemars::JsonSchema>(
     status: u16,
     buf: &[u8],
 ) -> CoreResult<Resp> {
+    let out = typed_body(cell, path, status, buf)?;
+    warn_unknown_step_keys(buf);
+    Ok(out)
+}
+
+/// [`decode_body`] for an answer that can have no step.
+fn typed_body<Resp: DeserializeOwned + schemars::JsonSchema>(
+    cell: &CellInfo,
+    path: &'static str,
+    status: u16,
+    buf: &[u8],
+) -> CoreResult<Resp> {
     // The typed decode also takes a list of a struct's fields in order.
     if buf.trim_ascii_start().first() == Some(&b'[') {
         tracing::warn!(cell_id = %cell.cell_id, endpoint = path, status, "elsa cell answered with a list");
         return Err(decode_error(buf));
     }
-    let out = match serde_json::from_slice(buf) {
-        Ok(out) => out,
+    match serde_json::from_slice(buf) {
+        Ok(out) => Ok(out),
         Err(e) => {
             let at = decode_path::<Resp>(buf);
             tracing::warn!(
@@ -860,11 +895,9 @@ fn decode_body<Resp: DeserializeOwned + schemars::JsonSchema>(
                 column = e.column(),
                 "elsa cell response did not decode"
             );
-            return Err(decode_error(buf));
+            Err(decode_error(buf))
         }
-    };
-    warn_unknown_step_keys(buf);
-    Ok(out)
+    }
 }
 
 /// Log step keys of a decoded cell response that the gateway does not read.
@@ -1011,6 +1044,10 @@ fn cell_conflict(body: Option<&CellErrorCodeBody>) -> CoreError {
         CELL_CONFLICT_CODES, CELL_CONFLICT_INSTANCE_FINISHED, CELL_CONFLICT_NEEDS_NEWER_CELL,
         CELL_CONFLICT_RUN_UNREADABLE, CELL_CONFLICT_WORKFLOW_NOT_AVAILABLE,
     };
+    // A message of today for a run of `blocks.v1`.
+    if body.is_some_and(|b| b.has_code("other_way")) {
+        return CoreError::Conflict("other_way");
+    }
     let Some(code) = body.and_then(|b| CELL_CONFLICT_CODES.iter().find(|c| b.has_code(c)).copied())
     else {
         return CoreError::Conflict("workflow cell rejected the step");
@@ -1760,7 +1797,7 @@ fn action_keys(keys: &[String]) -> Vec<String> {
     known.take(MAX_CALL_LIST).cloned().collect()
 }
 
-fn caller(ctx: &AuthContext) -> InternalCaller {
+pub(crate) fn caller(ctx: &AuthContext) -> InternalCaller {
     InternalCaller {
         tenant_id: ctx.tenant_id.clone(),
         seat_id: ctx.seat_id.clone(),
@@ -2351,25 +2388,32 @@ struct CellCatalogWire {
     start_without_text: bool,
 }
 
+fn title_ok(title: &str) -> bool {
+    !title.trim().is_empty()
+        && title.chars().count() <= L::MAX_TITLE_CHARS
+        && !title.chars().any(char::is_control)
+}
+
+/// Each role once.
+pub(crate) fn roles_ok(roles: &[tamma_brain_protocol::Role]) -> bool {
+    !roles
+        .iter()
+        .enumerate()
+        .any(|(i, r)| roles[..i].contains(r))
+}
+
 /// Why one catalog entry was left out, for the log (never its text).
 fn catalog_entry_fault(w: &InternalCatalogWorkflow) -> Option<&'static str> {
     if !is_valid_id(&w.id) {
         return Some("id");
     }
-    if w.title.trim().is_empty()
-        || w.title.chars().count() > L::MAX_TITLE_CHARS
-        || w.title.chars().any(char::is_control)
-    {
+    if !title_ok(&w.title) {
         return Some("title");
     }
     if !opaque_ok(&w.workflow_version, MAX_VERSION_CHARS) {
         return Some("workflow_version");
     }
-    if w.roles
-        .iter()
-        .enumerate()
-        .any(|(i, r)| w.roles[..i].contains(r))
-    {
+    if !roles_ok(&w.roles) {
         return Some("roles");
     }
     None
@@ -2605,41 +2649,65 @@ impl ElsaCellBackend {
                 return Err(upstream("cell returned an error status"));
             }
         }
-        // A catalog answer may list 512 workflows: it has its own bound.
-        // Every other answer keeps `max_response_bytes`.
-        let max = if path == PATH_WORKFLOW_CATALOG {
+        let buf = self
+            .read_body_max(resp, self.max_body(path))
+            .await
+            .inspect_err(|e| log_unread_body(cell, path, status, e))?;
+        no_key_twice(cell, path, status, &buf)?;
+        Ok((buf, status))
+    }
+
+    /// The answer to a request for a list with the fields of `blocks.v1`. An
+    /// app acts on what such a list says and leaves out, so only a `200` is
+    /// one. `CellUpstream`: the cell can't read what it keeps, or its answer
+    /// can't be read. Whatever else it says, it isn't clear.
+    async fn list_body<Req: Serialize>(
+        &self,
+        cell: &CellInfo,
+        path: &'static str,
+        tenant_id: &str,
+        body: &Req,
+        now_ms: u64,
+    ) -> CoreResult<Vec<u8>> {
+        let no_answer = |e| match e {
+            CoreError::CellUpstream(_) => unavailable(),
+            e => e,
+        };
+        let bytes = serde_json::to_vec(body).map_err(|e| CoreError::Internal(e.to_string()))?;
+        let resp = self
+            .send(cell, path, tenant_id, bytes, now_ms, None)
+            .await
+            .map_err(no_answer)?;
+        let status = resp.status().as_u16();
+        let buf = self
+            .read_body_max(resp, self.max_body(path))
+            .await
+            .inspect_err(|e| log_unread_body(cell, path, status, e))
+            .map_err(no_answer)?;
+        if status == 200 {
+            no_key_twice(cell, path, status, &buf)?;
+            return Ok(buf);
+        }
+        tracing::warn!(cell_id = %cell.cell_id, endpoint = path, status, "elsa cell gave no list");
+        match status == 500 && crate::blocks::is_plain(&buf) {
+            true => Err(upstream("cell can't read what it keeps")),
+            false => Err(unavailable()),
+        }
+    }
+
+    /// A catalog answer may list 512 workflows: it has its own bound. Every
+    /// other answer keeps `max_response_bytes`.
+    fn max_body(&self, path: &str) -> usize {
+        if path == PATH_WORKFLOW_CATALOG {
             MAX_CATALOG_RESPONSE_BYTES
         } else {
             self.s.max_response_bytes
-        };
-        let buf = self
-            .read_body_max(resp, max)
-            .await
-            .inspect_err(|e| log_unread_body(cell, path, status, e))?;
-        // A key named twice inside a free-form value (a call's `params`,
-        // such as two `from`) passes the typed decode, which keeps the last;
-        // the cell's checker never makes one, so the answer is refused
-        // whole. Only a repeat is refused here: a body that is not JSON
-        // fails the typed decode below, as before.
-        if tamma_brain_protocol::refuse_duplicate_keys(&buf)
-            == Err(tamma_brain_protocol::ERROR_DUPLICATE_KEY)
-        {
-            tracing::warn!(
-                cell_id = %cell.cell_id,
-                endpoint = path,
-                status,
-                body_bytes = buf.len(),
-                decode_kind = "duplicate_key",
-                "elsa cell response did not decode"
-            );
-            return Err(decode_error(&buf));
         }
-        Ok((buf, status))
     }
 
     /// Sign `bytes` for `cell` and POST them. Transport failures map to
     /// `CellUnavailable` (connect / timeout) or `CellUpstream`.
-    async fn send(
+    pub(crate) async fn send(
         &self,
         cell: &CellInfo,
         path: &'static str,
@@ -2697,7 +2765,7 @@ impl ElsaCellBackend {
     }
 
     /// Read a success body, bounded by `max_response_bytes`.
-    async fn read_body(&self, resp: reqwest::Response) -> CoreResult<Vec<u8>> {
+    pub(crate) async fn read_body(&self, resp: reqwest::Response) -> CoreResult<Vec<u8>> {
         self.read_body_max(resp, self.s.max_response_bytes).await
     }
 
@@ -2706,7 +2774,10 @@ impl ElsaCellBackend {
         if resp.content_length().is_some_and(|n| n > max as u64) {
             return Err(upstream("cell response too large"));
         }
-        let mut buf = Vec::new();
+        // Of the right size at once: one that grows takes up to three times as
+        // much on the way. Its length was compared with `max` above.
+        let size = resp.content_length().and_then(|n| usize::try_from(n).ok());
+        let mut buf = Vec::with_capacity(size.unwrap_or(0));
         loop {
             match resp.chunk().await {
                 Ok(Some(chunk)) => {
@@ -3853,13 +3924,16 @@ impl ElsaCellBackend {
 
     /// The workflows a start from this client could pin, from the cell a
     /// start would go to. `probe` carries only the negotiated protocol and
-    /// capabilities. A cell without the route lists nothing.
-    pub async fn catalog(
+    /// capabilities. A cell without the route lists nothing. `new_too`: also
+    /// what it lists of `blocks.v1`; a cell that can't say it gives an error,
+    /// never the list of today.
+    pub(crate) async fn catalog(
         &self,
         ctx: &AuthContext,
         probe: &StartRunRequest,
+        new_too: bool,
         now_ms: u64,
-    ) -> CoreResult<WorkflowCatalogResponse> {
+    ) -> CoreResult<(WorkflowCatalogResponse, Option<NewVersions>)> {
         let negotiated = match probe.protocol_version.as_deref() {
             None | Some(PROTOCOL_VERSION) => PROTOCOL_VERSION,
             Some(PROTOCOL_VERSION_V2) => PROTOCOL_VERSION_V2,
@@ -3873,36 +3947,46 @@ impl ElsaCellBackend {
         check_capabilities(probe).map_err(|m| CoreError::BadRequest(m.into()))?;
         // Strict pool isolation, and the cell a start would pin.
         let cell = self.cells.assign_tenant(ctx.pool, &ctx.tenant_id)?;
-        let body = InternalCellCatalogRequest {
-            caller: caller(ctx),
-            protocol_version: Some(negotiated.into()),
-            capabilities: tamma_brain_protocol::known_capabilities(probe.capabilities.as_deref()),
+        let body = WithBlocks {
+            today: InternalCellCatalogRequest {
+                caller: caller(ctx),
+                protocol_version: Some(negotiated.into()),
+                capabilities: tamma_brain_protocol::known_capabilities(
+                    probe.capabilities.as_deref(),
+                ),
+            },
+            blocks_v1: new_too.then_some(true),
+            computer: None,
         };
-        match self
-            .call::<_, CellCatalogWire>(
-                &cell,
-                ctx.pool,
-                PATH_WORKFLOW_CATALOG,
-                &ctx.tenant_id,
-                &body,
-                now_ms,
-            )
-            .await
-        {
+        let (path, tenant) = (PATH_WORKFLOW_CATALOG, &ctx.tenant_id);
+        let mut new = None;
+        let answer: CoreResult<CellCatalogWire> = match new_too {
+            true => {
+                let buf = self.list_body(&cell, path, tenant, &body, now_ms).await?;
+                new = Some(NewVersions::read(&buf)?);
+                typed_body(&cell, path, 200, &buf)
+            }
+            false => {
+                self.call(&cell, ctx.pool, path, tenant, &body, now_ms)
+                    .await
+            }
+        };
+        match answer {
             Ok(resp) => {
                 let mut listed = public_catalog(resp, &cell.cell_id, negotiated)?;
                 // Elsewhere a start needs a title whatever the cell says.
                 listed.start_without_text &= ctx.pool == CellPool::Desktop;
-                Ok(listed)
+                Ok((listed, new))
             }
             // An older cell image without the route lists nothing.
             Err(CoreError::NotFound(_) | CoreError::UnknownInstance) => {
-                Ok(WorkflowCatalogResponse {
+                let nothing = WorkflowCatalogResponse {
                     protocol_version: negotiated.into(),
                     pack_version: None,
                     workflows: Vec::new(),
                     start_without_text: false,
-                })
+                };
+                Ok((nothing, None))
             }
             Err(e) => Err(e),
         }
@@ -4483,15 +4567,17 @@ impl ElsaCellBackend {
     /// The seat's unfinished runs on every reachable cell of its pool: every
     /// one, or a retryable error. A run or child that does not decode or
     /// breaks the bounds is counted in `metrics` as it is dropped
-    /// ([`ActiveDrops`]), and there is no list without it.
-    pub async fn active(
+    /// ([`ActiveDrops`]), and there is no list without it. With `computer`
+    /// also the open runs of `blocks.v1`, under the same rule.
+    pub(crate) async fn active(
         &self,
         ctx: &AuthContext,
         req: &ActiveRunsRequest,
+        new: Option<NewList<'_>>,
         declared: &[String],
         now_ms: u64,
         metrics: &crate::metrics::Metrics,
-    ) -> CoreResult<ActiveRunsResponse> {
+    ) -> CoreResult<(ActiveRunsResponse, Option<OpenRuns>)> {
         let can = ClientCan {
             disputes: client_declares(Some(declared), CAPABILITY_REFUSAL_DISPUTE),
             approval_changes: client_declares(Some(declared), CAPABILITY_APPROVAL_CHANGES),
@@ -4504,12 +4590,16 @@ impl ElsaCellBackend {
         if !ok(&req.device_id) || !ok(&req.thread_id) || !ok(&req.project_id) {
             return Err(CoreError::BadRequest("invalid active-runs filter".into()));
         }
-        let body = InternalCellActiveRequest {
-            caller: caller(ctx),
-            device_id: req.device_id.clone(),
-            thread_id: req.thread_id.clone(),
-            project_id: req.project_id.clone(),
-            approval_changes: says_approval_changes(declared),
+        let body = WithBlocks {
+            today: InternalCellActiveRequest {
+                caller: caller(ctx),
+                device_id: req.device_id.clone(),
+                thread_id: req.thread_id.clone(),
+                project_id: req.project_id.clone(),
+                approval_changes: says_approval_changes(declared),
+            },
+            blocks_v1: new.map(|_| true),
+            computer: new.map(|n| n.computer),
         };
         // A seat's runs live on whichever cells of its pool it was pinned
         // to over time, so ask every reachable cell of that pool only.
@@ -4524,9 +4614,18 @@ impl ElsaCellBackend {
         // Each answer's drops are counted in its own call, so the count
         // holds when another cell's call fails the request.
         let answers = futures_util::future::join_all(cells.iter().map(|cell| async move {
-            let (buf, status) = self
-                .call_body(cell, ctx.pool, PATH_ACTIVE, &ctx.tenant_id, body, now_ms)
-                .await?;
+            let (path, tenant) = (PATH_ACTIVE, &ctx.tenant_id);
+            let (buf, status) = match new {
+                Some(_) => (self.list_body(cell, path, tenant, body, now_ms).await?, 200),
+                None => {
+                    self.call_body(cell, ctx.pool, path, tenant, body, now_ms)
+                        .await?
+                }
+            };
+            let listed = new.map(|_| OpenRuns::read(&buf)).transpose()?;
+            if new.is_some_and(|n| n.alone) {
+                return Ok((Vec::new(), false, false, listed));
+            }
             let mut drops = ActiveDrops::new(cell, metrics);
             let runs = decode_active_runs(cell, status, &buf, &mut drops).map(|runs| {
                 runs.into_iter()
@@ -4543,14 +4642,18 @@ impl ElsaCellBackend {
                 .is_ok_and(|r| drops.cut && distinct(r) < L::MAX_ACTIVE_RUNS);
             let (incomplete, cut) = (drops.incomplete || short, drops.cut);
             drops.finish();
-            runs.map(|runs| (runs, incomplete, cut))
+            runs.map(|runs| (runs, incomplete, cut, listed))
         }))
         .await;
         let mut runs = Vec::new();
         let (mut incomplete, mut more) = (false, false);
+        let mut all_new = new.map(|_| OpenRuns::default());
         for answer in answers {
             match answer {
-                Ok((r, i, cut)) => {
+                Ok((r, i, cut, new)) => {
+                    if let (Some(all), Some(new)) = (&mut all_new, new) {
+                        all.add(new);
+                    }
                     runs.extend(r);
                     incomplete |= i;
                     more |= cut;
@@ -4572,18 +4675,19 @@ impl ElsaCellBackend {
             return Err(unavailable());
         }
         runs.truncate(L::MAX_ACTIVE_RUNS);
-        Ok(ActiveRunsResponse {
+        let listed = ActiveRunsResponse {
             protocol_version: PROTOCOL_VERSION_V2.into(),
             runs,
             more,
-        })
+        };
+        Ok((listed, all_new))
     }
 
     /// The cells of `pool` that can be asked. The cells of a pool share its
     /// database, so the others see the runs an offline one was running. A
     /// cell with a database of its own must not be set offline while it has
     /// open runs: they would be missing from these answers.
-    fn cells_of(&self, pool: CellPool) -> Vec<CellInfo> {
+    pub(crate) fn cells_of(&self, pool: CellPool) -> Vec<CellInfo> {
         self.cells
             .list_pool(pool)
             .into_iter()

@@ -43,10 +43,13 @@ use tower_http::{
 use tamma_brain_protocol::github as gh;
 
 use crate::{
-    admin, client_version,
+    admin, blocks, client_version,
     error::ApiError,
-    extract::{Admin, Authed, RevokeCaller, SeatGate, WaitAuthed, WireJson},
-    github, metrics,
+    extract::{
+        decode_wire, wire_bytes, Admin, Authed, RevokeCaller, RunAuthed, SeatGate, WaitAuthed,
+        WireJson,
+    },
+    github, metrics, outgoing,
     state::{AppState, WaitDeadline, ROUTE_EXEC_TIMEOUT},
 };
 
@@ -65,6 +68,11 @@ pub fn build_router(state: AppState) -> Router {
         .route("/v1/workflows/open/cancel", post(cancel_open_run))
         .route("/v1/workflows/continue", post(continue_run))
         .route("/v1/workflows/cancel", post(cancel_run))
+        .route("/v1/runs/start", post(blocks::start))
+        .route("/v1/runs/report", post(blocks::report))
+        .route("/v1/runs/where", post(blocks::where_is))
+        .route("/v1/runs/end", post(blocks::end))
+        .route("/v1/runs/copy", post(blocks::copy))
         .layer(DefaultBodyLimit::max(MAX_BODY_BYTES))
         .layer(middleware::from_fn_with_state(
             state.clone(),
@@ -140,7 +148,11 @@ pub fn build_router(state: AppState) -> Router {
         HeaderName::from_static(DPOP_HEADER),
         HeaderName::from_static(DPOP_AUTHORIZER_HEADER),
     ]);
-    let takes = HeaderValue::from_str(&GATEWAY_CAPABILITIES.join(","))
+    let mut takes = GATEWAY_CAPABILITIES.to_vec();
+    if state.blocks_v1 {
+        takes.push(blocks::CAPABILITY);
+    }
+    let takes = HeaderValue::from_str(&takes.join(","))
         .expect("the gateway's capabilities are plain ASCII names");
     Router::new()
         .merge(seat_api)
@@ -174,6 +186,9 @@ pub fn build_router(state: AppState) -> Router {
                     // Path only (no query, no headers, no body).
                     tracing::info_span!("http", method = %req.method(), path = %req.uri().path(), request_id = %rid)
                 }))
+                .map_request(no_zstd_for_runs)
+                // Around the compression, which reads ahead of the app.
+                .map_response(outgoing::in_time)
                 .layer(CompressionLayer::new().gzip(true).zstd(true)),
         )
         // The outermost layer: add nothing outside it. A layer there could
@@ -181,6 +196,32 @@ pub fn build_router(state: AppState) -> Router {
         // on every answer (tests/gateway_capabilities.rs).
         .layer(middleware::from_fn_with_state(takes, list_capabilities))
         .with_state(state)
+}
+
+/// Under `/v1/runs/` every answer goes out as gzip or as it is, an error too:
+/// `zstd` is taken out of what the app says it reads. It takes 5 MiB for each
+/// answer that is being read, and many of these are on their way at once
+/// ([`crate::state::RunPlaces`]).
+fn no_zstd_for_runs(mut req: Request) -> Request {
+    if !req.uri().path().starts_with("/v1/runs/") {
+        return req;
+    }
+    let named = req.headers().get_all(header::ACCEPT_ENCODING);
+    let others: Vec<_> = named
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .flat_map(|v| v.split(','))
+        .filter(|one| {
+            let name = one.split(';').next().unwrap_or_default();
+            !name.trim().eq_ignore_ascii_case("zstd")
+        })
+        .collect();
+    let others = HeaderValue::from_str(&others.join(","));
+    req.headers_mut().remove(header::ACCEPT_ENCODING);
+    if let Ok(others) = others {
+        req.headers_mut().insert(header::ACCEPT_ENCODING, others);
+    }
+    req
 }
 
 /// Keeps the 10 s execution timeout for normal traffic and adds only the time
@@ -231,7 +272,7 @@ where
 }
 
 /// Run-token expiry check paired with [`check_after_wait`].
-enum WaitTokenCheck<'a> {
+pub(crate) enum WaitTokenCheck<'a> {
     None,
     Step(&'a tamma_brain_core::token::RunClaims),
     Resume(&'a tamma_brain_core::token::RunClaims),
@@ -243,7 +284,7 @@ enum WaitTokenCheck<'a> {
 ///
 /// For [`WaitTokenCheck::Step`], returns `Ok(Some(ended))` when the token
 /// expired during the wait and the run already has a recorded ending.
-fn check_after_wait(
+pub(crate) fn check_after_wait(
     st: &AppState,
     auth: &WaitAuthed,
     token: WaitTokenCheck<'_>,
@@ -283,7 +324,7 @@ fn check_after_wait(
     Ok(None)
 }
 
-async fn wait_pool(
+pub(crate) async fn wait_pool(
     st: &AppState,
     pool: tamma_brain_protocol::CellPool,
     need: PoolNeed<'_>,
@@ -478,7 +519,7 @@ async fn metrics_text(State(st): State<AppState>) -> Response {
     ([(header::CONTENT_TYPE, "text/plain; version=0.0.4")], body).into_response()
 }
 
-fn json_bytes(body: Arc<[u8]>, replay: bool) -> Response {
+pub(crate) fn json_bytes(body: Arc<[u8]>, replay: bool) -> Response {
     let mut resp = (
         [(
             header::CONTENT_TYPE,
@@ -570,7 +611,7 @@ async fn register_device(
     Ok((StatusCode::CREATED, Json(resp)).into_response())
 }
 
-fn cell_failure(st: &AppState, e: &CoreError) {
+pub(crate) fn cell_failure(st: &AppState, e: &CoreError) {
     if matches!(
         e,
         CoreError::CellUnavailable { .. }
@@ -922,12 +963,21 @@ async fn workflow_catalog(
     };
     negotiate(&headers, &mut probe)?;
     tamma_brain_core::engine::require_current_client(&probe)?;
-    let resp = st
+    let new_too = st.blocks_v1 && ctx.pool == CellPool::Desktop && blocks::app_knows(&headers);
+    let listed = st
         .backend
-        .catalog(&ctx, &probe, now)
+        .catalog(&ctx, &probe, new_too, now)
         .await
-        .inspect_err(|e| cell_failure(&st, e))?;
-    let body = encode(&resp)?;
+        .inspect_err(|e| cell_failure(&st, e));
+    let (resp, new) = match listed {
+        Ok(listed) => listed,
+        Err(e) if new_too => return blocks::list_failed(e),
+        Err(e) => return Err(e.into()),
+    };
+    let body = match new {
+        Some(new) => encode(&new.join(resp))?,
+        None => encode(&resp)?,
+    };
     let etag = format!("\"{}\"", hex::encode(sha256(&[&body])));
     let fresh = headers
         .get_all(header::IF_NONE_MATCH)
@@ -1844,14 +1894,63 @@ async fn evaluate(
     Ok(Json(resp).into_response())
 }
 
+/// Without the subscription, and for an app below the minimum version, there
+/// are only the open runs of [`crate::blocks`], and only for an app that asks
+/// for them: `where` and `end` answer for those. The answer then has no
+/// `runs`, since an empty list would say that there are none.
 async fn active_runs(
     State(st): State<AppState>,
-    auth: WaitAuthed,
     deadline: Option<Extension<WaitDeadline>>,
     headers: HeaderMap,
-    WireJson(req): WireJson<ActiveRunsRequest>,
+    req: Request,
 ) -> Result<Response, ApiError> {
+    let (parts, body) = req.into_parts();
+    let req = Request::from_parts(parts.clone(), body);
+    let too_old = parts.extensions.get::<client_version::TooOld>().copied();
+    let knows = st.blocks_v1 && blocks::app_knows(&parts.headers);
+    // For an app that names the form, whether the version and the
+    // subscription matter is in the body. That is read only after everything
+    // else about who asks: sign-in, block, limit on requests and device.
+    let (auth, mut body, alone) = if knows {
+        let RunAuthed { auth, paid } = RunAuthed::check(&st, &parts)?;
+        let body = wire_bytes(req, &st).await;
+        let refused = too_old.is_some() || !paid;
+        let alone = match &body {
+            Ok(body) if refused && auth.ctx.pool == CellPool::Desktop => {
+                !matches!(blocks::split_active(body.clone(), true), Ok((_, None)))
+            }
+            _ => false,
+        };
+        if refused && !alone {
+            // First the version, then the subscription.
+            if let Some(too_old) = too_old {
+                return Ok(too_old.refuse(&st));
+            }
+            st.metrics.entitlement_denied();
+            return Err(CoreError::EntitlementRequired.into());
+        }
+        (auth, body?, alone)
+    } else {
+        if let Some(too_old) = too_old {
+            return Ok(too_old.refuse(&st));
+        }
+        let auth = WaitAuthed::run(&st, &parts)?;
+        (auth, wire_bytes(req, &st).await?, false)
+    };
     let ctx = &auth.ctx;
+    let mut computer = None;
+    if st.blocks_v1 && ctx.pool == CellPool::Desktop {
+        (body, computer) = match blocks::split_active(body, knows) {
+            Ok(split) => split,
+            Err(code) => return Ok(blocks::invalid(code)),
+        };
+    }
+    let req: ActiveRunsRequest = match decode_wire(&body) {
+        Ok(req) => req,
+        // Today's refusal can repeat a name out of the request.
+        Err(_) if computer.is_some() => return Ok(blocks::invalid(blocks::INVALID)),
+        Err(e) => return Err(e),
+    };
     let declared = declared_capabilities(&headers)?;
     let seat = ctx.seat_key();
     let waited = wait_pool(
@@ -1866,12 +1965,28 @@ async fn active_runs(
     if waited {
         check_after_wait(&st, &auth, WaitTokenCheck::None, now)?;
     }
-    let resp = st
+    let ask = computer
+        .as_deref()
+        .map(|computer| blocks::NewList { computer, alone });
+    let listed = st
         .backend
-        .active(ctx, &req, &declared, now, &st.metrics)
+        .active(ctx, &req, ask, &declared, now, &st.metrics)
         .await
-        .inspect_err(|e| cell_failure(&st, e))?;
-    Ok(Json(resp).into_response())
+        .inspect_err(|e| cell_failure(&st, e));
+    let (resp, new) = match listed {
+        Ok(listed) => listed,
+        Err(e) if ask.is_some() => return blocks::list_failed(e),
+        Err(e) => return Err(e.into()),
+    };
+    let Some(new) = new else {
+        return Ok(Json(resp).into_response());
+    };
+    let mut answer = serde_json::to_value(&resp).map_err(|e| CoreError::Internal(e.to_string()))?;
+    if alone {
+        answer.as_object_mut().and_then(|a| a.remove("runs"));
+    }
+    new.put_into(&mut answer);
+    Ok(Json(answer).into_response())
 }
 
 async fn open_runs(

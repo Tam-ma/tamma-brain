@@ -1,0 +1,306 @@
+{
+ "about": "Flow valid/state.json. The run was given number 2, block file_issue. The cases follow each other.",
+ "cases": [
+  {
+   "name": "first report",
+   "piece": 1,
+   "send": {
+    "computer": "7d1e4c90-52ab-4f6e-8a37-0c9b1f2d3e44",
+    "run_id": "3f0c8a52-1b7e-4a53-9f0e-2f6f5d0a7c11",
+    "flow": "sample-flow",
+    "version": "2.0.0",
+    "block": "file_issue",
+    "number": 2,
+    "result": "filed",
+    "state": {
+     "filed": true,
+     "file_tries": 1
+    }
+   },
+   "expect": {
+    "status": 200,
+    "moved": true,
+    "number": 3,
+    "block": "link"
+   }
+  },
+  {
+   "name": "the same again, any time later",
+   "piece": 1,
+   "send": {
+    "computer": "7d1e4c90-52ab-4f6e-8a37-0c9b1f2d3e44",
+    "run_id": "3f0c8a52-1b7e-4a53-9f0e-2f6f5d0a7c11",
+    "flow": "sample-flow",
+    "version": "2.0.0",
+    "block": "file_issue",
+    "number": 2,
+    "result": "filed",
+    "state": {
+     "filed": true,
+     "file_tries": 1
+    }
+   },
+   "expect": {
+    "status": 200,
+    "moved": false,
+    "number": 3,
+    "block": "link"
+   }
+  },
+  {
+   "name": "the same, state in another order",
+   "piece": 1,
+   "send": {
+    "computer": "7d1e4c90-52ab-4f6e-8a37-0c9b1f2d3e44",
+    "run_id": "3f0c8a52-1b7e-4a53-9f0e-2f6f5d0a7c11",
+    "flow": "sample-flow",
+    "version": "2.0.0",
+    "block": "file_issue",
+    "number": 2,
+    "result": "filed",
+    "state": {
+     "file_tries": 1,
+     "filed": true
+    }
+   },
+   "expect": {
+    "status": 200,
+    "moved": false,
+    "number": 3,
+    "block": "link"
+   }
+  },
+  {
+   "name": "another result for the same number",
+   "piece": 1,
+   "send": {
+    "computer": "7d1e4c90-52ab-4f6e-8a37-0c9b1f2d3e44",
+    "run_id": "3f0c8a52-1b7e-4a53-9f0e-2f6f5d0a7c11",
+    "flow": "sample-flow",
+    "version": "2.0.0",
+    "block": "file_issue",
+    "number": 2,
+    "result": "stopped",
+    "state": {
+     "filed": true,
+     "file_tries": 1
+    }
+   },
+   "expect": {
+    "status": 409,
+    "code": "already_answered",
+    "moved": false
+   }
+  },
+  {
+   "name": "the same result, another state",
+   "piece": 1,
+   "send": {
+    "computer": "7d1e4c90-52ab-4f6e-8a37-0c9b1f2d3e44",
+    "run_id": "3f0c8a52-1b7e-4a53-9f0e-2f6f5d0a7c11",
+    "flow": "sample-flow",
+    "version": "2.0.0",
+    "block": "file_issue",
+    "number": 2,
+    "result": "filed",
+    "state": {
+     "filed": true,
+     "file_tries": 2
+    }
+   },
+   "expect": {
+    "status": 409,
+    "code": "already_answered",
+    "moved": false
+   }
+  },
+  {
+   "name": "1 instead of true",
+   "piece": 1,
+   "send": {
+    "computer": "7d1e4c90-52ab-4f6e-8a37-0c9b1f2d3e44",
+    "run_id": "3f0c8a52-1b7e-4a53-9f0e-2f6f5d0a7c11",
+    "flow": "sample-flow",
+    "version": "2.0.0",
+    "block": "file_issue",
+    "number": 2,
+    "result": "filed",
+    "state": {
+     "filed": 1,
+     "file_tries": 1
+    }
+   },
+   "expect": {
+    "status": 409,
+    "code": "already_answered",
+    "moved": false
+   }
+  },
+  {
+   "name": "a number not given yet",
+   "piece": 1,
+   "send": {
+    "computer": "7d1e4c90-52ab-4f6e-8a37-0c9b1f2d3e44",
+    "run_id": "3f0c8a52-1b7e-4a53-9f0e-2f6f5d0a7c11",
+    "flow": "sample-flow",
+    "version": "2.0.0",
+    "block": "file_issue",
+    "number": 9,
+    "result": "filed",
+    "state": {
+     "filed": true,
+     "file_tries": 1
+    }
+   },
+   "expect": {
+    "status": 409,
+    "code": "not_this_step",
+    "moved": false
+   }
+  },
+  {
+   "name": "another block than the number has",
+   "piece": 1,
+   "send": {
+    "computer": "7d1e4c90-52ab-4f6e-8a37-0c9b1f2d3e44",
+    "run_id": "3f0c8a52-1b7e-4a53-9f0e-2f6f5d0a7c11",
+    "flow": "sample-flow",
+    "version": "2.0.0",
+    "block": "file_issue",
+    "number": 3,
+    "result": "filed",
+    "state": {
+     "filed": true,
+     "file_tries": 1
+    }
+   },
+   "expect": {
+    "status": 409,
+    "code": "not_this_step",
+    "moved": false
+   }
+  },
+  {
+   "name": "another version",
+   "piece": 1,
+   "send": {
+    "computer": "7d1e4c90-52ab-4f6e-8a37-0c9b1f2d3e44",
+    "run_id": "3f0c8a52-1b7e-4a53-9f0e-2f6f5d0a7c11",
+    "flow": "sample-flow",
+    "version": "2.0.1",
+    "block": "file_issue",
+    "number": 2,
+    "result": "filed",
+    "state": {
+     "filed": true,
+     "file_tries": 1
+    }
+   },
+   "expect": {
+    "status": 409,
+    "code": "not_this_step",
+    "moved": false
+   }
+  },
+  {
+   "name": "a result that is not an option",
+   "piece": 1,
+   "send": {
+    "computer": "7d1e4c90-52ab-4f6e-8a37-0c9b1f2d3e44",
+    "run_id": "3f0c8a52-1b7e-4a53-9f0e-2f6f5d0a7c11",
+    "flow": "sample-flow",
+    "version": "2.0.0",
+    "block": "link",
+    "number": 3,
+    "result": "maybe",
+    "state": {}
+   },
+   "expect": {
+    "status": 400,
+    "code": "invalid_result",
+    "moved": false
+   }
+  },
+  {
+   "name": "another block's field in state",
+   "piece": 1,
+   "send": {
+    "computer": "7d1e4c90-52ab-4f6e-8a37-0c9b1f2d3e44",
+    "run_id": "3f0c8a52-1b7e-4a53-9f0e-2f6f5d0a7c11",
+    "flow": "sample-flow",
+    "version": "2.0.0",
+    "block": "link",
+    "number": 3,
+    "result": "done",
+    "state": {
+     "filed": true
+    }
+   },
+   "expect": {
+    "status": 400,
+    "code": "unknown_field",
+    "moved": false
+   }
+  },
+  {
+   "name": "the last report",
+   "piece": 1,
+   "send": {
+    "computer": "7d1e4c90-52ab-4f6e-8a37-0c9b1f2d3e44",
+    "run_id": "3f0c8a52-1b7e-4a53-9f0e-2f6f5d0a7c11",
+    "flow": "sample-flow",
+    "version": "2.0.0",
+    "block": "link",
+    "number": 3,
+    "result": "done",
+    "state": {}
+   },
+   "expect": {
+    "status": 200,
+    "moved": true,
+    "ended": "completed"
+   }
+  },
+  {
+   "name": "the last report again",
+   "piece": 1,
+   "send": {
+    "computer": "7d1e4c90-52ab-4f6e-8a37-0c9b1f2d3e44",
+    "run_id": "3f0c8a52-1b7e-4a53-9f0e-2f6f5d0a7c11",
+    "flow": "sample-flow",
+    "version": "2.0.0",
+    "block": "link",
+    "number": 3,
+    "result": "done",
+    "state": {}
+   },
+   "expect": {
+    "status": 200,
+    "moved": false,
+    "ended": "completed"
+   }
+  },
+  {
+   "name": "an early report again, after the end",
+   "piece": 1,
+   "send": {
+    "computer": "7d1e4c90-52ab-4f6e-8a37-0c9b1f2d3e44",
+    "run_id": "3f0c8a52-1b7e-4a53-9f0e-2f6f5d0a7c11",
+    "flow": "sample-flow",
+    "version": "2.0.0",
+    "block": "file_issue",
+    "number": 2,
+    "result": "filed",
+    "state": {
+     "filed": true,
+     "file_tries": 1
+    }
+   },
+   "expect": {
+    "status": 200,
+    "moved": false,
+    "ended": "completed"
+   }
+  }
+ ]
+}

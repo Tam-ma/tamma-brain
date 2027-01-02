@@ -1,0 +1,250 @@
+{
+ "about": "The list of open runs in the new way. The fields of the old list stay as they are and are left out here.",
+ "send": {
+  "blocks_v1": true,
+  "computer": "7d1e4c90-52ab-4f6e-8a37-0c9b1f2d3e44"
+ },
+ "answer": {
+  "blocks_v1_runs": [
+   {
+    "run_id": "3f0c8a52-1b7e-4a53-9f0e-2f6f5d0a7c11",
+    "flow": "sample-flow",
+    "version": "2.0.0",
+    "block": "file_issue",
+    "on_this_computer": true
+   },
+   {
+    "run_id": "9b2d7f10-6c3e-4f58-8a41-1e5a7c0d2b33",
+    "flow": "sample-flow",
+    "version": "2.0.0",
+    "block": "look",
+    "on_this_computer": false
+   }
+  ],
+  "more": false
+ },
+ "server_cases": [
+  {
+   "name": "an older app sends neither field",
+   "piece": 1,
+   "expect": "no blocks_v1_runs in the answer, and no count that hints at them"
+  },
+  {
+   "name": "blocks_v1 without computer",
+   "piece": 1,
+   "expect": "400 invalid_state"
+  },
+  {
+   "name": "a field sent as null",
+   "piece": 1,
+   "expect": "400 invalid_state; only a field that isn't there is an older app"
+  },
+  {
+   "name": "a run of another person",
+   "piece": 1,
+   "expect": "not in the list"
+  },
+  {
+   "name": "more runs than fit",
+   "piece": 1,
+   "expect": "more is true"
+  },
+  {
+   "name": "an ended run",
+   "piece": 1,
+   "expect": "not in the list"
+  },
+  {
+   "name": "`end` for a run that is over",
+   "piece": 1,
+   "expect": "200 with run_id and the end it has; nothing else is in the answer"
+  },
+  {
+   "name": "a run whose record or note has a wrong value",
+   "piece": 1,
+   "expect": "one value of the record changed to another one that looks right (computer, version, flow, block, number, end, inputs, counters, state, reports), or the hash in the note: `where`, `start` and `report` 500 without a code, nothing changed, nothing guessed. In the list with run_id only, never left out. `end` 200 with run_id and `cancelled`; it is written down apart, so record and note stay as they are, and `where` is refused after it as before"
+  },
+  {
+   "name": "a damaged run of another person",
+   "piece": 1,
+   "expect": "404 unknown_run, as for every run of somebody else"
+  },
+  {
+   "name": "a record that contradicts its saved reports, though the note agrees with it",
+   "piece": 1,
+   "expect": "an end, a number, a block, a counter or a state the reports don't lead to, reports in another order or with a gap, or one that isn't a list of the three texts in the server's own writing: damaged"
+  },
+  {
+   "name": "`cancelled` on any run",
+   "piece": 1,
+   "expect": "it is trusted, whatever the reports say: it is the server's own word"
+  },
+  {
+   "name": "control: the same runs, undamaged",
+   "piece": 1,
+   "expect": "open, stopped and completed ones: every message answers as usual"
+  },
+  {
+   "name": "the same report again, its fields in another order",
+   "piece": 1,
+   "expect": "answered like the first time"
+  },
+  {
+   "name": "a record that is stored as JSON and read again",
+   "piece": 1,
+   "expect": "the same record, after one report and after more than ten: `where`, the list and the same report again answer as before. The saved reports are a list, the first is number 1"
+  },
+  {
+   "name": "a run whose flow or version isn't there",
+   "piece": 1,
+   "expect": "`cancelled`: over. Open, or any other end: in the list with run_id only, and `end` gives `cancelled`. Record and note agree, so the end goes into them"
+  },
+  {
+   "name": "a definition that isn't the one a run was started on",
+   "piece": 1,
+   "expect": "the record names the hash of its definition. A run that finds another one there is damaged; and if record and note agree, nothing new is started or published under this name, also if definition and mark were changed alike. A definition with another hash is never put back"
+  },
+  {
+   "name": "a run of a flow of another form version",
+   "piece": 1,
+   "expect": "it is never handed out: `other_form_version`, and the run can be ended; one that is over says its end. This holds only with its definition and the note of the run, as for every run. Without one of them it is damaged, and if record and note name two people, nobody gets it"
+  },
+  {
+   "name": "a state value that names a run which isn't this person's, or is damaged",
+   "piece": 1,
+   "expect": "400 invalid_state"
+  },
+  {
+   "name": "two runs of one person, each record or each note under the id of the other",
+   "piece": 1,
+   "expect": "both are damaged, and each can be ended by its id. Neither record nor note is changed by that"
+  },
+  {
+   "name": "a run of which only the record or only the note is there",
+   "piece": 1,
+   "expect": "damaged: 500, in the list with run_id only, `end` gives `cancelled`, and no new run begins under this id"
+  },
+  {
+   "name": "a record and a note that name two people",
+   "piece": 1,
+   "expect": "also if the records or the notes of two people are swapped: nobody gets the run, `unknown_run` for everybody. The people named there get no list; everybody else gets theirs"
+  },
+  {
+   "name": "an end that stands apart holds, also if the record is put right later",
+   "piece": 1,
+   "expect": "the run is over: not in the list, `end` says `cancelled` again, and `where` is still refused"
+  },
+  {
+   "name": "an end that stands apart and lies under the key of another run, or has a wrong value",
+   "piece": 1,
+   "expect": "two of its three places (key, run, hash) say whose end it is: that run is over, and no late report moves it. The run under whose key it lies is damaged until it is put right: in the list with run_id only, `where` 500, and it can be ended. Nothing is written over what lies there"
+  },
+  {
+   "name": "an end that is there, and nobody can tell whose it is",
+   "piece": 1,
+   "expect": "no two of its places (key, run, hash) name the same run. It isn't lost: every run it names is damaged until it is put right, so `where`, `start` and `report` are refused, and `end` works"
+  },
+  {
+   "name": "a new run under an id that something stored still names",
+   "piece": 1,
+   "expect": "an id is free only if no record and no note lies under it and no end names it, with its key, its run id or a hash that fits the person who asks. `start` and the one report of a step alone are refused in the same way: 500 without a code if nobody can tell whose it is, otherwise `unknown_run` for everybody else. Nothing is written"
+  },
+  {
+   "name": "a late report while the run is still damaged, and after the repair",
+   "piece": 1,
+   "expect": "refused without a code, as before the end: its end stands apart, its definition is lost, or the end of another run lies under its key. After the repair the answer is `cancelled` again"
+  },
+  {
+   "name": "a version whose definition or mark is lost",
+   "piece": 1,
+   "expect": "nothing new is started and no version published under this name, whichever version it is; never an older version instead. Only the lost definition may be put back, exactly, and only if nothing else contradicts; a lost mark is put right by whoever runs the server. An open run needs its definition and its note, not the mark: without the definition it is refused until that is back, without the mark it goes on. Runs on the other versions and other flows go on"
+  },
+  {
+   "name": "a definition or a mark that stands under another version or another flow",
+   "piece": 1,
+   "expect": "nothing new is started or published under this name, also if another version has the same content. An open run goes on if the definition under its version has the hash its record names, whatever the mark says; otherwise it is refused"
+  },
+  {
+   "name": "a definition or a mark with a wrong value",
+   "piece": 1,
+   "expect": "nothing new is started or published under this name. A wrong value in the mark stops no open run; one in the definition stops the runs on this version"
+  },
+  {
+   "name": "a definition, or something in a record, that is JSON of another kind",
+   "piece": 1,
+   "expect": "damage of its own flow or its own run only. Everybody else keeps list, `start`, `where`, `report` and `end`; the person of the damaged run can end it"
+  },
+  {
+   "name": "a stored value that can't be read, written or kept",
+   "piece": 1,
+   "expect": "a very long number, something nested without end, half a character, a zero byte: damage of this one entry, never an error. Everybody else keeps list, `start`, `where`, `report` and `end`, and the person of the damaged run can end it. In a flow or a message it is refused, so the server never stores one itself"
+  },
+  {
+   "name": "a version that is damaged after its run was ended, or before",
+   "piece": 1,
+   "expect": "the run still says that its version was there: nothing new is started or published under this name, before and after `end`"
+  },
+  {
+   "name": "a withdrawal that is lost, moved or changed in one of its two places",
+   "piece": 1,
+   "expect": "the list or the mark is enough: the version is withdrawn. If the two disagree, nothing new is started and nothing published under this name until it is put right; withdrawing it again writes both places. Open runs go on"
+  },
+  {
+   "name": "control: whole, withdrawn, or gone without a trace",
+   "piece": 1,
+   "expect": "a new start takes the newest version that isn't withdrawn. Withdrawing explains nothing away: a damaged version stops new starts also if it is withdrawn. A withdrawn number stays taken, also if nothing is left of it. If definition and mark are both gone, a whole run on that version, or its withdrawal in the list, still says that it was there, and nothing new is started or published. Without either nobody can notice it"
+  },
+  {
+   "name": "a flow that was published under an older rule of the checker",
+   "piece": 1,
+   "expect": "it runs on, and a new start is possible: only name, version and hash count. Published anew it would be refused"
+  },
+  {
+   "name": "a flow and what is written down about it, or a run and its note, are one write and are read in one go",
+   "piece": 1,
+   "expect": "a write that breaks off leaves both as they were; a list or a start that comes in between sees both as before or both as after"
+  }
+ ],
+ "app_cases": [
+  {
+   "name": "own run, in the list",
+   "piece": 1,
+   "expect": "goes_on"
+  },
+  {
+   "name": "own run, not in the list",
+   "piece": 1,
+   "expect": "asks_where; not ended"
+  },
+  {
+   "name": "own run, not in the list, no connection",
+   "piece": 1,
+   "expect": "goes_on inside the block; not ended"
+  },
+  {
+   "name": "run of another computer",
+   "piece": 1,
+   "expect": "shows it, offers only end"
+  },
+  {
+   "name": "on_this_computer is true, but the app has no record of it",
+   "piece": 1,
+   "expect": "says so, offers only end"
+  },
+  {
+   "name": "an entry with run_id only",
+   "piece": 1,
+   "expect": "asks_where; if that fails too, shows it and offers only end"
+  },
+  {
+   "name": "`where` answers 500 again and again for one run",
+   "piece": 1,
+   "expect": "says that the run can't be read, offers only end; not ended by itself"
+  },
+  {
+   "name": "the server answers `unknown_run` for a run the app knows as open",
+   "piece": 1,
+   "expect": "the card says that the server can't find this run and that the work is still here, never that the run is over; no new run starts by itself"
+  }
+ ]
+}

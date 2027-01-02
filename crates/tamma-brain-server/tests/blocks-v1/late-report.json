@@ -1,0 +1,353 @@
+{
+ "about": "Reports that come after something else happened.",
+ "cases": [
+  {
+   "name": "the first report of a block, after the run was cancelled elsewhere",
+   "piece": 1,
+   "send": {
+    "computer": "7d1e4c90-52ab-4f6e-8a37-0c9b1f2d3e44",
+    "run_id": "3f0c8a52-1b7e-4a53-9f0e-2f6f5d0a7c11",
+    "flow": "sample-flow",
+    "version": "2.0.0",
+    "block": "file_issue",
+    "number": 2,
+    "result": "filed",
+    "state": {
+     "filed": true,
+     "file_tries": 1
+    }
+   },
+   "expect": {
+    "status": 200,
+    "moved": false,
+    "ended": "cancelled"
+   },
+   "given": "number 2 is open, the run was ended on another device",
+   "app": "stops, shows what was already done, undoes nothing by itself"
+  },
+  {
+   "name": "ending a run twice",
+   "piece": 1,
+   "send": {
+    "run_id": "3f0c8a52-1b7e-4a53-9f0e-2f6f5d0a7c11"
+   },
+   "expect": {
+    "status": 200,
+    "ended": "cancelled"
+   },
+   "message": "end"
+  },
+  {
+   "name": "ending a run that was already completed",
+   "piece": 1,
+   "send": {
+    "run_id": "3f0c8a52-1b7e-4a53-9f0e-2f6f5d0a7c11"
+   },
+   "expect": {
+    "status": 200,
+    "ended": "completed"
+   },
+   "message": "end",
+   "given": "the run is completed"
+  },
+  {
+   "name": "the subscription has ended",
+   "piece": 1,
+   "send": {
+    "computer": "7d1e4c90-52ab-4f6e-8a37-0c9b1f2d3e44",
+    "run_id": "3f0c8a52-1b7e-4a53-9f0e-2f6f5d0a7c11",
+    "flow": "sample-flow",
+    "version": "2.0.0",
+    "block": "file_issue",
+    "number": 2,
+    "result": "filed",
+    "state": {
+     "filed": true,
+     "file_tries": 1
+    }
+   },
+   "expect": {
+    "status": 403,
+    "code": "ENTITLEMENT.TAMMA_AI_REQUIRED",
+    "moved": false
+   },
+   "given": "number 2 is open, the subscription has ended",
+   "app": "keeps the answer",
+   "then": {
+    "given": "the person pays again",
+    "send": {
+     "computer": "7d1e4c90-52ab-4f6e-8a37-0c9b1f2d3e44",
+     "run_id": "3f0c8a52-1b7e-4a53-9f0e-2f6f5d0a7c11",
+     "flow": "sample-flow",
+     "version": "2.0.0",
+     "block": "file_issue",
+     "number": 2,
+     "result": "filed",
+     "state": {
+      "filed": true,
+      "file_tries": 1
+     }
+    },
+    "expect": {
+     "status": 200,
+     "moved": true,
+     "number": 3,
+     "block": "link"
+    }
+   }
+  },
+  {
+   "name": "the way without a connection",
+   "piece": 1,
+   "send": {
+    "computer": "7d1e4c90-52ab-4f6e-8a37-0c9b1f2d3e44",
+    "run_id": "3f0c8a52-1b7e-4a53-9f0e-2f6f5d0a7c11",
+    "flow": "sample-flow",
+    "version": "2.0.0",
+    "block": "file_issue",
+    "number": 2,
+    "result": "filed",
+    "state": {
+     "filed": true,
+     "file_tries": 1
+    }
+   },
+   "expect": {
+    "status": 200,
+    "moved": true,
+    "number": 3,
+    "block": "link"
+   },
+   "given": "the app finished block file_issue without a connection, 60 days ago"
+  },
+  {
+   "name": "seeing the run after the subscription has ended",
+   "piece": 1,
+   "send": {
+    "run_id": "3f0c8a52-1b7e-4a53-9f0e-2f6f5d0a7c11"
+   },
+   "expect": {
+    "status": 200,
+    "number": 2,
+    "block": "file_issue"
+   },
+   "message": "where",
+   "given": "the subscription has ended"
+  },
+  {
+   "name": "ending the run after the subscription has ended",
+   "piece": 1,
+   "send": {
+    "run_id": "3f0c8a52-1b7e-4a53-9f0e-2f6f5d0a7c11"
+   },
+   "expect": {
+    "status": 200,
+    "ended": "cancelled"
+   },
+   "message": "end",
+   "given": "the subscription has ended"
+  },
+  {
+   "name": "a report from a second computer of the same person",
+   "piece": 1,
+   "send": {
+    "computer": "a2b8f013-6c7d-4e21-9b5a-4d3c2b1a0f99",
+    "run_id": "3f0c8a52-1b7e-4a53-9f0e-2f6f5d0a7c11",
+    "flow": "sample-flow",
+    "version": "2.0.0",
+    "block": "file_issue",
+    "number": 2,
+    "result": "filed",
+    "state": {
+     "filed": true,
+     "file_tries": 1
+    }
+   },
+   "expect": {
+    "status": 409,
+    "code": "other_computer",
+    "moved": false
+   },
+   "given": "sent from a second computer, with its own id",
+   "app": "says that the run belongs to another computer",
+   "then": {
+    "given": "the first computer reports",
+    "send": {
+     "computer": "7d1e4c90-52ab-4f6e-8a37-0c9b1f2d3e44",
+     "run_id": "3f0c8a52-1b7e-4a53-9f0e-2f6f5d0a7c11",
+     "flow": "sample-flow",
+     "version": "2.0.0",
+     "block": "file_issue",
+     "number": 2,
+     "result": "filed",
+     "state": {
+      "filed": true,
+      "file_tries": 1
+     }
+    },
+    "expect": {
+     "status": 200,
+     "moved": true,
+     "number": 3,
+     "block": "link"
+    }
+   }
+  },
+  {
+   "name": "the same start from a second computer",
+   "piece": 1,
+   "send": {
+    "run_id": "3f0c8a52-1b7e-4a53-9f0e-2f6f5d0a7c11",
+    "computer": "a2b8f013-6c7d-4e21-9b5a-4d3c2b1a0f99",
+    "flow": "sample-flow",
+    "inputs": {
+     "mode": "file_and_link"
+    }
+   },
+   "expect": {
+    "status": 409,
+    "code": "other_computer"
+   },
+   "message": "start",
+   "given": "sent from a second computer"
+  },
+  {
+   "name": "seeing the run from a second computer",
+   "piece": 1,
+   "send": {
+    "run_id": "3f0c8a52-1b7e-4a53-9f0e-2f6f5d0a7c11"
+   },
+   "expect": {
+    "status": 200,
+    "number": 2,
+    "block": "file_issue"
+   },
+   "message": "where",
+   "given": "sent from a second computer"
+  },
+  {
+   "name": "ending the run from a second computer",
+   "piece": 1,
+   "send": {
+    "run_id": "3f0c8a52-1b7e-4a53-9f0e-2f6f5d0a7c11"
+   },
+   "expect": {
+    "status": 200,
+    "ended": "cancelled"
+   },
+   "message": "end",
+   "given": "sent from a second computer"
+  },
+  {
+   "name": "signed out and in again on the same computer, then the report",
+   "piece": 1,
+   "send": {
+    "computer": "7d1e4c90-52ab-4f6e-8a37-0c9b1f2d3e44",
+    "run_id": "3f0c8a52-1b7e-4a53-9f0e-2f6f5d0a7c11",
+    "flow": "sample-flow",
+    "version": "2.0.0",
+    "block": "file_issue",
+    "number": 2,
+    "result": "filed",
+    "state": {
+     "filed": true,
+     "file_tries": 1
+    }
+   },
+   "expect": {
+    "status": 200,
+    "moved": true,
+    "number": 3,
+    "block": "link"
+   },
+   "given": "the sign-in and the computer key are new, `computer` is the same"
+  },
+  {
+   "name": "another person signs in on the same computer and reports",
+   "piece": 1,
+   "send": {
+    "computer": "7d1e4c90-52ab-4f6e-8a37-0c9b1f2d3e44",
+    "run_id": "3f0c8a52-1b7e-4a53-9f0e-2f6f5d0a7c11",
+    "flow": "sample-flow",
+    "version": "2.0.0",
+    "block": "file_issue",
+    "number": 2,
+    "result": "filed",
+    "state": {
+     "filed": true,
+     "file_tries": 1
+    }
+   },
+   "expect": {
+    "status": 404,
+    "code": "unknown_run",
+    "moved": false
+   },
+   "given": "another person, the same `computer`"
+  },
+  {
+   "name": "another person looks at the run",
+   "piece": 1,
+   "send": {
+    "run_id": "3f0c8a52-1b7e-4a53-9f0e-2f6f5d0a7c11"
+   },
+   "expect": {
+    "status": 404,
+    "code": "unknown_run"
+   },
+   "message": "where",
+   "given": "another person"
+  },
+  {
+   "name": "another person ends the run",
+   "piece": 1,
+   "send": {
+    "run_id": "3f0c8a52-1b7e-4a53-9f0e-2f6f5d0a7c11"
+   },
+   "expect": {
+    "status": 404,
+    "code": "unknown_run"
+   },
+   "message": "end",
+   "given": "another person"
+  },
+  {
+   "name": "the data of the app was deleted: seeing the run",
+   "piece": 1,
+   "send": {
+    "run_id": "3f0c8a52-1b7e-4a53-9f0e-2f6f5d0a7c11"
+   },
+   "expect": {
+    "status": 200,
+    "number": 2,
+    "block": "file_issue"
+   },
+   "message": "where",
+   "given": "the app made a new `computer`",
+   "app": "has no record of the run: shows it, offers to end it, never goes on"
+  },
+  {
+   "name": "the data of the app was deleted: a report",
+   "piece": 1,
+   "send": {
+    "computer": "a2b8f013-6c7d-4e21-9b5a-4d3c2b1a0f99",
+    "run_id": "3f0c8a52-1b7e-4a53-9f0e-2f6f5d0a7c11",
+    "flow": "sample-flow",
+    "version": "2.0.0",
+    "block": "file_issue",
+    "number": 2,
+    "result": "filed",
+    "state": {
+     "filed": true,
+     "file_tries": 1
+    }
+   },
+   "expect": {
+    "status": 409,
+    "code": "other_computer",
+    "moved": false
+   },
+   "given": "the app made a new `computer`"
+  }
+ ]
+}
