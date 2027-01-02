@@ -60,20 +60,27 @@ jobs:
           # new issue yet, there can be a second one; later good runs close both.
           tell() {
             # Only issues this workflow opened.
-            local open opened_at
+            local open opened_at text
             open="$(gh issue list --state open --author app/github-actions \
-              --search "in:title \"$title\"" --json number,title,createdAt \
+              --search "in:title \"$title\"" --json number,title,createdAt,body \
               | jq -c --arg t "$title" '[.[] | select(.title == $t)][0] // {}')" || return 1
+            text="$(jq -r '.body // empty' <<<"$open")" || return 1
             opened_at="$(jq -r '.createdAt // empty' <<<"$open")" || return 1
             open="$(jq -r '.number // empty' <<<"$open")" || return 1
             if [ -n "$problem" ]; then
               if [ -z "$open" ]; then
                 gh issue create --title "$title" --body "$problem
 
-          Opened by the Backup watch workflow; it closes this issue once a later ${event:+nightly }run succeeds. Restore steps: docs/BACKUPS.md."
-              # One comment per failing run (or day without one), not per watch run.
-              elif ! gh issue view "$open" --json body,comments -q '.body, .comments[].body' | grep -F "$key" >/dev/null; then
-                gh issue comment "$open" --body "$problem"
+          Opened by the Backup watch workflow; it closes this issue once a later ${event:+nightly }run succeeds. Restore steps: docs/BACKUPS.md.
+
+          $mark"
+              # Each case is said once, not in every watch run. It was said if its mark is a
+              # line of the issue or of a comment by this workflow; no other comment counts.
+              elif ! { printf '%s\n' "$text"; gh api "repos/$GH_REPO/issues/$open/comments?per_page=100" --paginate \
+                --jq '.[] | select(.user.login == "github-actions[bot]") | .body'; } | grep -Fx -e "$mark" >/dev/null; then
+                gh issue comment "$open" --body "$problem
+
+          $mark"
               fi
             elif [ -n "$open" ] && [[ "$last_ok" > "$opened_at" ]]; then
               # Only a success that started after the issue was opened, so a
@@ -85,44 +92,53 @@ jobs:
           # check <workflow file> <nightly, or max hours since a success> <issue title>
           check() {
             local file="$1" rule="$2" title="$3" event="" runs id attempt status conclusion created url
-            local at=0 waiting="" last="" last_ok="" last_url="" unread="" problem="" key
+            local at=0 waiting="" last="" last_ok="" last_url="" unread="" problem="" case="" mark today day
             [ "$rule" != nightly ] || event=schedule
+            today="$(date -u +%F)"
+            # The day a run is missing for: of the nightly backup the night that is due.
+            day="$today"; [ -z "$event" ] || day="$(date -u -d "@$due" +%F)"
             runs="$(ask gh run list --workflow "$file" --branch main ${event:+--event "$event"} --limit 20 \
               --json attempt,conclusion,createdAt,databaseId,status,url \
               | jq -r '.[] | [.databaseId, .attempt, .status, (.conclusion // "" | if . == "" then "-" else . end), .createdAt, .url] | @tsv')" \
-              || { unread="list of runs (as of $(date -u +%F))"; runs=""; }
+              || { unread="list of runs (as of $today)"; case="list unreadable $today"; runs=""; }
             # Newest first, up to the first one that has ended.
             while IFS=$'\t' read -r id attempt status conclusion created url; do
               [ -n "$id" ] || continue
               if [ -n "$event" ] && [ "$attempt" -gt 1 ]; then
                 status=completed
                 conclusion="$(ask gh api "repos/$GH_REPO/actions/runs/$id/attempts/1" --jq '.conclusion // empty')" \
-                  || { unread="result of $url"; break; }
+                  || { unread="result of $url"; case="run $id unreadable"; break; }
               fi
               at=$(date -u -d "$created" +%s)
               if [ "$status" = completed ]; then
-                last="$conclusion"; last_ok="$created"; last_url="$url"; break
+                last="$conclusion"; last_ok="$created"; last_url="$url"
+                # Of a nightly run the first attempt was looked at.
+                [ -z "$event" ] || attempt=1
+                break
               fi
               if [ "$at" -ge "$due" ] && [ "$at" -lt $((due + 86400)) ]; then waiting=1; fi
             done <<<"$runs"
 
-            key="as of $(date -u +%F)"
+            # The case is what the mark says: one for each thing that people have to hear of.
             if [ -n "$unread" ]; then
-              key="$unread"
               problem="The $unread could not be read."
             elif [ -z "$last" ]; then
-              problem="None of the last 20 runs has ended, $key."
+              case="none ended $day"
+              problem="None of the last 20 runs has ended, as of $today${event:+, looked for the night of $day}."
             elif [ "$last" != success ]; then
-              key="$last_url"
+              case="run $id attempt $attempt failed"
               problem="The last run ended \`$last\`: $last_url."
             elif [ -n "$event" ]; then
               # Good since it was due; or late, not missing, if the night before was good.
               # The watch runs again when a late one ends.
+              case="no good run $day"
               [ "$at" -ge "$due" ] || { [ -n "$waiting" ] && [ "$at" -ge $((due - 86400)) ]; } \
-                || problem="No nightly backup since $last_ok, $key."
+                || problem="No good nightly backup since $last_ok, looked for the night of $day."
             elif [ $((now - at)) -gt $((rule * 3600)) ]; then
-              problem="No success since $last_ok (expected within ${rule}h), $key."
+              case="no good run $day"
+              problem="No success since $last_ok (expected within ${rule}h), as of $today."
             fi
+            mark="<!-- backup-watch: $file $case -->"
 
             # In the log first, whatever happens to the issue.
             [ -z "$problem" ] || echo "::warning::$title: $problem"
